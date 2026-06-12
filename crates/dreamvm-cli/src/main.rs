@@ -635,6 +635,13 @@ fn cmd_run(
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
 
+    // Install the code search path so the scheduler's D1b auto-load hook can
+    // resolve cross-module calls at runtime (e.g. g1_counter -> gen_server ->
+    // gen -> proc_lib).  The path is already built above from --pa/--pz/
+    // ERL_LIBS/dream.toml; wiring it here enables the same lazy loading the
+    // daemon uses, without any structural changes to the boot path.
+    vm.configure_code_path(code_path);
+
     // Use the scheduled path for all calls: it handles both single-process
     // functions (like factorial) and multi-process functions (like ring) that
     // use spawn/send/receive. The v0.1 `Vm::call()` synchronous path is still

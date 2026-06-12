@@ -1,10 +1,10 @@
 //! `dreamvm`: top-level embeddable VM facade.
 //!
 //! Provides a unified, non-generic public API -- [`Vm::new()`], [`Vm::load()`],
-//! [`Vm::call()`], [`Vm::run_scheduled()`] -- that wires together
-//! `dreamvm-loader`, `dreamvm-ir`, `dreamvm-interp`, `dreamvm-bif-erlang`,
-//! `dreamvm-sched`, `dreamvm-atom-table`, and `dreamvm-term` into a single
-//! usable handle.
+//! [`Vm::call()`], [`Vm::run_scheduled()`], [`Vm::configure_code_path`] -- that
+//! wires together `dreamvm-loader`, `dreamvm-ir`, `dreamvm-interp`,
+//! `dreamvm-bif-erlang`, `dreamvm-sched`, `dreamvm-atom-table`,
+//! `dreamvm-code-server`, and `dreamvm-term` into a single usable handle.
 //!
 //! v0.1 is `Vm::call()`: one process per call, synchronous execution on the
 //! calling thread, no scheduler. v0.2 adds `Vm::run_scheduled()`: spawns the
@@ -12,6 +12,20 @@
 //! all processes exit, and returns the entry process's result. The non-generic
 //! surface is a forward-compat commitment: per-pool and per-policy machinery
 //! lives entirely behind the `Vm` handle.
+//!
+//! # Cross-module calls and lazy code loading
+//!
+//! When the entry MFA calls into other modules (e.g. a `gen_server` callback
+//! calling `gen_server:start_link/3`), those modules must be resolvable at
+//! runtime. `Vm::run_scheduled` uses the scheduler's D1b lazy code-loading
+//! path: on a cross-module `call_ext` miss, the scheduler calls
+//! [`dreamvm_sched::Scheduler::ensure_module_loaded`], which resolves the
+//! module's `.beam` from the configured code path, loads it, and re-runs the
+//! call.
+//!
+//! To enable this, call [`Vm::configure_code_path`] before `run_scheduled`,
+//! passing the directories to search. The `dreamvm-cli` `run` subcommand wires
+//! `--pa`/`--pz`/`ERL_LIBS` into this call automatically.
 //!
 //! # Example
 //!
@@ -35,6 +49,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, Repr, Term};
 
@@ -349,6 +364,17 @@ pub struct Vm {
     /// `current_thread` runtime entered via its `Handle` is valid on this
     /// non-worker thread and drives the future inline.
     runtime: tokio::runtime::Runtime,
+    /// Code search path for lazy module loading in `run_scheduled`.
+    ///
+    /// When `run_scheduled` dispatches a cross-module call to a not-yet-loaded
+    /// module, the scheduler's `ensure_module_loaded` hook resolves
+    /// `<module>.beam` from these directories and loads it on the fly.
+    /// Empty by default (no lazy loading); set via [`Vm::configure_code_path`].
+    ///
+    /// This is the `run` path's analogue of the daemon's `configure_code_path`
+    /// call (`dreamvm-cli/src/daemon_cmd.rs`), which wires `--pa`/`--pz`/
+    /// `ERL_LIBS`/`dream.toml [code] paths` into the same scheduler field.
+    code_path: dreamvm_code_server::CodePath,
 }
 
 impl Vm {
@@ -374,7 +400,30 @@ impl Vm {
             bif_table: build_bif_table(),
             modules: ModuleStore::new(),
             runtime,
+            code_path: dreamvm_code_server::CodePath::default(),
         }
+    }
+
+    /// Configure the code search path for lazy module loading in `run_scheduled`.
+    ///
+    /// Sets the directories that the scheduler's D1b auto-load hook searches
+    /// when a cross-module call targets a not-yet-loaded module. On a
+    /// `ModuleNotLoaded` miss the scheduler calls `ensure_module_loaded`, which
+    /// resolves `<module>.beam` on these directories, loads it, and re-runs the
+    /// call -- matching the behaviour of `erl -pa <dir>` and the DREAM daemon.
+    ///
+    /// **When to call this**: before [`Vm::run_scheduled`] when the entry MFA
+    /// calls into modules other than those already loaded with [`Vm::load`].
+    /// Examples: a `gen_server` client that calls `gen_server:start_link/3`
+    /// (which pulls in `gen` and `proc_lib`); a workload that calls helper
+    /// modules in a sibling directory.
+    ///
+    /// The `dreamvm-cli` `run` subcommand calls this automatically, wiring the
+    /// `--pa`/`--pz`/`ERL_LIBS`/`dream.toml [code] paths` flags into it.
+    ///
+    /// Replaces any previously-configured path in full.
+    pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
+        self.code_path = path;
     }
 
     /// Load a `.beam` file into the module registry.
@@ -559,6 +608,16 @@ impl Vm {
             dreamvm_atom_table::AtomTable::default(),
             build_bif_table(),
         );
+
+        // Wire the code search path so the scheduler's D1b auto-load hook can
+        // resolve cross-module calls at runtime.  When `configure_code_path` was
+        // not called (the path is empty / default), auto-load falls back to the
+        // already-registered modules only -- preserving the prior behaviour.
+        if !self.code_path.is_empty() {
+            sched
+                .code_path_mut()
+                .set_path(self.code_path.get_path().to_vec());
+        }
 
         // Register all loaded modules for cross-module dispatch (G1b).
         // This populates the module_table so CallExt/CallExtOnly can resolve
@@ -2797,5 +2856,85 @@ mod tests {
                 result
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // configure_code_path: lazy cross-module resolution via D1b auto-load.
+    //
+    // Verifies that `Vm::run_scheduled` with a configured code path resolves
+    // cross-module calls lazily from disk, WITHOUT requiring all modules to be
+    // pre-loaded with `Vm::load`.
+    //
+    // The canonical failing case was:
+    //   `dream run ping_pong_bench.beam 'ping_pong_bench:run/1' 5`
+    //   -> undef on `g1_counter:start_link/0`
+    // because `dream run` did not wire its `--pa` code path into the scheduler.
+    //
+    // OTP citation: the auto-load hook mirrors `error_handler:undefined_function/3`
+    // -> `code:ensure_loaded/1` in OTP's interactive mode
+    // (`code_server.erl:ensure_loaded/2`).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn configure_code_path_enables_lazy_cross_module_resolution() {
+        // This is the failing-test-first version of the D1b headless-runner fix.
+        //
+        // Load ONLY ping_pong_bench.beam (the entry module). Do NOT pre-load
+        // g1_counter, gen_server, gen, proc_lib, or any OTP stack module.
+        // The run must succeed via lazy loading from the code path.
+        //
+        // N=5: small enough to be fast; big enough to exercise the full
+        // round-trip (start_link, 5 increment calls, get_count, stop).
+        let mut vm = Vm::new();
+        vm.load(dreamvm_test_fixtures::fixture_path("ping_pong_bench"))
+            .expect("ping_pong_bench.beam must load into IR");
+
+        // Build a code path that points at both the flat fixtures dir (which
+        // has g1_counter.beam) and the otp/ subdir (gen_server, gen, proc_lib,
+        // sys, logger, maps, lists, ...). Both dirs are needed because
+        // g1_counter -> gen_server -> gen -> proc_lib -> logger -> maps/lists.
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // dreamvm-test-fixtures is a sibling crate in the same crates/ dir.
+        let fixture_root = manifest_dir
+            .parent() // crates/
+            .unwrap()
+            .join("dreamvm-test-fixtures")
+            .join("fixtures");
+        let flat_dir = fixture_root.clone();
+        let otp_dir = fixture_root.join("otp");
+
+        // Both dirs must exist or the test environment is broken.
+        assert!(
+            flat_dir.is_dir(),
+            "flat fixtures dir must exist: {}",
+            flat_dir.display()
+        );
+        assert!(
+            otp_dir.is_dir(),
+            "otp fixtures dir must exist: {}",
+            otp_dir.display()
+        );
+
+        use dreamvm_code_server::{CodePath, CodePathSources};
+        let sources = CodePathSources {
+            pa: vec![flat_dir, otp_dir],
+            ..Default::default()
+        };
+        let path = CodePath::from_sources(&sources);
+        vm.configure_code_path(path);
+
+        let result = vm
+            .run_scheduled("ping_pong_bench", "run", &[Term::from(5i64)])
+            .expect(
+                "ping_pong_bench:run(5) must complete without undef; \
+                 cross-module modules must be lazily resolved from the code path",
+            );
+
+        // FinalCount must equal N=5: one increment per round-trip.
+        assert_eq!(
+            result,
+            Term::from(5i64),
+            "ping_pong_bench:run(5) must return 5 (final count equals N)"
+        );
     }
 }

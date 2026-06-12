@@ -135,15 +135,12 @@ results equality-checked):
   Added to isolate the plain call/recursion cost from the bignum confound
   that factorial carries.
 
-**Blocked** (skipped loudly by the harness, never faked):
+**Previously blocked -- now covered**:
 
-- **gen_server ping-pong** (`ping_pong_bench:run/1`). BLOCKED on DREAM:
-  `dream run` single-shot loads only the *target* module and has no lazy
-  code-server, so the cross-module call `g1_counter:start_link` raises
-  `undef`. `erl` runs it fine. It unblocks when the headless run path
-  resolves modules on the code path (`--pa`) the way the daemon code server
-  does. DREAM-side perf is covered by criterion meanwhile
-  (`crates/dreamvm/benches/gen_server_ping_pong.rs`).
+- **gen_server ping-pong** (`ping_pong_bench:run/1`). Added as a 5th covered
+  workload after wiring lazy code-server loading into the `dream run` headless
+  path (`Vm::configure_code_path` + D1b ensure_module_loaded hook). See
+  "Update: gen_server un-blocked (2026-06-12)" below.
 
 ## How to re-run
 
@@ -157,6 +154,55 @@ The recipe is intentionally OUT of `just preflight` / CI (it spawns an
 external OTP toolchain and takes tens of seconds), exactly like the
 criterion benches.
 
+## Update: gen_server un-blocked (2026-06-12)
+
+`dream run` now resolves cross-module calls via the scheduler's D1b
+`ensure_module_loaded` hook -- the same lazy code-server path the daemon uses.
+The fix was bounded: `Vm::configure_code_path(path)` stores a `CodePath` on
+the `Vm` struct and wires it into the scheduler before the first run. No
+structural changes to the boot path; `cmd_run` already built the code path
+from `--pa`/`--pz`/`ERL_LIBS`/dream.toml -- it just wasn't passed to the VM.
+
+Run parameters: same harness as above (7 timed runs / VM, 1 warm-up,
+median; release `dreamvm-cli`; OTP 29 `erl`; 32-CPU shared dev box).
+Workload: `ping_pong_bench:run(1000)` -- spawn a gen_server-backed counter
+(`g1_counter`), increment 1000 times, get_count, stop; returns 1000.
+Both VMs use `--pa $FIXTURES --pa $FIXTURES/otp` so the gen_server stack
+(gen.beam, proc_lib.beam, etc.) is on the code path.
+
+```
+workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-1.5x?
+------------+----------+----------+----------+----------+---------+----------------
+gen_server  |    38.43 |   121.03 |    35.13 |     0.53 |   66.24 | FAIL(>1.5x) [C-floor]
+```
+
+- DREAM compute (startup-subtracted): 35.13 ms.
+- erl compute: 0.53 ms -- well below the 3ms noise floor. `[C-floor]` applies:
+  66x is a **lower bound** on the ratio (erl's real compute may be < 0.53ms,
+  so the actual ratio is likely higher). At minimum, DREAM takes ~66x longer
+  than C BEAM for 1000 gen_server ping-pong rounds with lazy module loading.
+- Correctness: DREAM returns 1000, erl returns 1000. Match.
+
+This is the **behaviour-call hot path** (gen_server -> gen -> proc_lib,
+message-passing loop, pattern-match dispatch). The number is consistent with
+the ring (~50x) and fib (~90-120x) results -- the interpreter dispatch loop
+is the common bottleneck, not any workload-specific code path.
+
+### Updated 5-workload table (same run, 2026-06-12)
+
+```
+workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-1.5x?
+------------+----------+----------+----------+----------+---------+----------------
+ring        |   201.60 |   123.19 |   198.30 |     2.69 |   73.70 | FAIL(>1.5x) [C-floor]
+sieve       |   797.95 |   117.97 |   794.65 |     0.00 |     inf | FAIL(>1.5x) [C-floor]
+factorial   |   447.96 |   767.35 |   444.66 |   646.85 |    0.69 | PASS
+fib         |  6300.52 |   172.98 |  6297.22 |    52.48 |  120.00 | FAIL(>1.5x)
+gen_server  |    38.43 |   121.03 |    35.13 |     0.53 |   66.24 | FAIL(>1.5x) [C-floor]
+```
+
+Floors (this run): DREAM 3.30ms, erl 120.50ms. Slight variation from the
+first-run floors (3.5ms / ~127ms) -- expected on a shared box.
+
 ## Follow-ups (backlog)
 
 1. **ring ~53x / sieve ~165x / fib ~90x are hard FAILs** -- these are now
@@ -167,10 +213,9 @@ criterion benches.
    CONTINGENT item now has hard ring, sieve, AND fib signals alongside the
    prior soft one. fib's ~90x specifically confirms the dispatch loop itself
    is the bottleneck, not bignum or list-allocation alone.
-2. **Unblock gen_server ping-pong** by giving the headless `dream run` path
-   (or a dedicated `dream eval`-style runner) a code server that resolves
-   `--pa` modules lazily, the way the daemon does. Then add it as a 5th
-   covered workload (behaviour-call hot path).
+2. ~~**Unblock gen_server ping-pong**~~ -- DONE. `Vm::configure_code_path`
+   wired; `ping_pong_bench:run(1000)` covered; result: ~66x FAIL (C-floor,
+   lower bound). Adds the behaviour-call hot path to the covered set.
 3. **Add an in-VM compute timer on the erl side** to replace the `[C-floor]`
    lower bound with an exact ratio for the light-compute workloads. Optional;
    the floor-subtracted from-process number already adjudicates the bar.

@@ -67,13 +67,12 @@
 #                   conflates with bignum arithmetic. fib(N) for moderate N
 #                   stays in small-integer range; result compared directly
 #                   (not digit-count) since it is a plain integer.
-#   Blocked (skipped with a loud note, NOT faked):
-#     * gen_server ping-pong -- needs cross-module code loading
-#       (g1_counter + OTP gen_server). `dream run` single-shot loads only
-#       the target module and has no lazy code-server path, so the call
-#       raises `undef` on `g1_counter:start_link`. erl runs it fine. This
-#       workload unblocks once the headless run path resolves modules on
-#       the code path (`--pa`) the way the daemon code server does.
+#     * gen_server ping-pong -- spawn gen_server, loop N times calling
+#       increment/1, then get_count/1 + stop/1. Exercises cross-module lazy
+#       loading (g1_counter + OTP gen_server stack). Requires --pa dirs on
+#       both VMs so the OTP stack is on the code path. gen_server stack
+#       loaded lazily by DREAM's D1b ensure_module_loaded hook (same as
+#       daemon); no pre-loading, just --pa pointing at fixtures + otp dir.
 #
 # USAGE
 #   scripts/perf-throughput.sh            # build (if needed) + measure
@@ -205,6 +204,7 @@ RING_N=1000;  RING_K=1000      # 1,000,000 hops
 SIEVE_N=2000                   # O(N^2)-ish list sieve; DREAM-heavy
 FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
 FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
+GENSERVER_N=1000               # 1000 ping-pong rounds; clears DREAM's ~4ms floor
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
 erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
@@ -233,6 +233,19 @@ erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
 dream_fib()   { "$DREAM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
 erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
                   "io:format(\"~p\",[fib:fib($FIB_N)]), halt()."; }
+
+# gen_server ping-pong: spawn a gen_server-backed counter (g1_counter), loop
+# GENSERVER_N times calling increment/1, then get_count/1, then stop/1.
+# Returns the final count (= GENSERVER_N). Both VMs need --pa pointing at the
+# fixtures flat dir (for g1_counter.beam + ping_pong_bench.beam) AND the otp
+# subdir (for gen_server, gen, proc_lib, etc.).  The result is the integer
+# GENSERVER_N on both VMs; compared verbatim (no digit-count needed).
+dream_genserver() { "$DREAM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
+                      'ping_pong_bench:run/1' "$GENSERVER_N" \
+                      --pa "$FIXTURES" --pa "$FIXTURES/otp"; }
+erl_genserver()   { mise exec -- erl -noshell \
+                      -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval \
+                      "io:format(\"~p\",[ping_pong_bench:run($GENSERVER_N)]), halt()."; }
 
 # ---------------------------------------------------------------------------
 # Drive one workload: measure both VMs, subtract floors, guard correctness.
@@ -295,13 +308,14 @@ echo "  fixtures   : $FIXTURES"
 echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on COMPUTE)"
 echo "  host       : $(uname -sm), $(nproc) CPUs"
 echo "  floors     : DREAM $(ns_to_ms "$DREAM_FLOOR_NS") ms boot, erl $(ns_to_ms "$ERL_FLOOR_NS") ms boot (subtracted)"
-echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)"
+echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)  gen_server($GENSERVER_N)"
 echo
 
-run_workload "ring"      dream_ring  erl_ring
-run_workload "sieve"     dream_sieve erl_sieve
-run_workload "factorial" dream_fact  erl_fact
-run_workload "fib"       dream_fib   erl_fib
+run_workload "ring"       dream_ring      erl_ring
+run_workload "sieve"      dream_sieve     erl_sieve
+run_workload "factorial"  dream_fact      erl_fact
+run_workload "fib"        dream_fib       erl_fib
+run_workload "gen_server" dream_genserver erl_genserver
 
 echo "workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-${BAR}x?"
 echo "------------+----------+----------+----------+----------+---------+----------------"
@@ -313,18 +327,6 @@ echo "  D-cmp/C-cmp = startup-subtracted COMPUTE (raw minus that VM's boot floor
 echo "  ratio       = D-cmp / C-cmp -- THIS is the perf-bar number (<= ${BAR} PASSES)."
 echo "  [C-floor]   = erl's compute is at/under the ~3ms from-process noise floor;"
 echo "                the ratio is a LOWER BOUND on DREAM's disadvantage (>= shown)."
-echo
-
-# ---------------------------------------------------------------------------
-# Blocked workloads -- named loudly, never faked.
-# ---------------------------------------------------------------------------
-echo "SKIPPED (blocked, not faked):"
-echo "  gen_server ping-pong (ping_pong_bench:run/1) -- BLOCKED on DREAM."
-echo "    'dream run' single-shot loads only the target module; it has no lazy"
-echo "    code-server, so g1_counter:start_link raises 'undef'. erl runs it fine."
-echo "    Unblocks when the headless run path resolves --pa modules the way the"
-echo "    daemon code server does. DREAM-side covered by criterion meanwhile"
-echo "    (crates/dreamvm/benches/gen_server_ping_pong.rs)."
 echo
 
 if [ "$MISMATCH" -ne 0 ]; then
