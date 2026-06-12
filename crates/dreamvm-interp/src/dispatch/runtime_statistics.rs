@@ -195,6 +195,85 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // `undefined` -- microstate accounting not implemented.
         // OTP returns `undefined` when msacc is disabled (which is the default).
         "microstate_accounting" => Some(atom("undefined")),
+
+        // `{N1, N2, ...}` -- run queue lengths as a TUPLE (one element per run queue).
+        //
+        // OTP 29.0.1 probe: erlang:statistics(run_queues) ->
+        //   {1,0,0,...,0}  -- a tuple with 34 elements on a 32-core machine
+        //   (32 normal + 1 dirty-cpu + 1 dirty-io per the scheduler layout).
+        // OTP source: statistics_1:4301 (ERTS_IS_ATOM_STR "run_queues").
+        //
+        // DISTINCT from `run_queue` (scalar total) and `run_queue_lengths` (list).
+        // This is a hidden key (not in public OTP docs) used by internal ERTS tools.
+        //
+        // DREAM is single-scheduler: return a 1-tuple {N} where N is the current
+        // run queue length proxy (process table length). This is consistent with the
+        // single-scheduler model and gives tools a valid non-empty tuple to iterate.
+        "run_queues" => {
+            let n = ctx.table.len() as i64;
+            Some(tuple(vec![int(n)]))
+        }
+
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_bif_erlang::ProcessBifTable;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{Repr, Term};
+    use std::sync::Arc;
+
+    use crate::ProcessBifCtx;
+
+    fn make_atom_table() -> dreamvm_atom_table::AtomTable {
+        dreamvm_atom_table::AtomTable::default()
+    }
+
+    fn stats(key: &str) -> Option<Term> {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        super::statistics_value(key, &ctx)
+    }
+
+    // MS-1: statistics(run_queues) -- MISSING key; OTP returns a tuple.
+    //
+    // OTP 29.0.1 probe: erlang:statistics(run_queues) ->
+    //   {1,0,0,...} -- a tuple with one element per run queue.
+    // OTP source: statistics_1:4301 (ERTS_IS_ATOM_STR "run_queues").
+    // DISTINCT from run_queue (scalar integer) and run_queue_lengths (list).
+    // With DREAM single-scheduler, return a 1-tuple {N} where N = run queue length.
+    #[test]
+    fn statistics_run_queues_returns_tuple() {
+        let t = stats("run_queues").expect(
+            "statistics(run_queues) must return Some (OTP statistics_1:4301 returns a tuple)",
+        );
+        match &t.0 {
+            Repr::Tuple(elems) => {
+                assert!(
+                    !elems.is_empty(),
+                    "statistics(run_queues) tuple must have at least 1 element"
+                );
+                for (i, elem) in elems.iter().enumerate() {
+                    assert!(
+                        matches!(elem.0, Repr::Int(_)),
+                        "statistics(run_queues) tuple element {i} must be integer, got {:?}",
+                        elem.0
+                    );
+                }
+            }
+            other => panic!(
+                "statistics(run_queues) must return a tuple (OTP returns {{N1,N2,...}}); \
+                 got {other:?}"
+            ),
+        }
     }
 }

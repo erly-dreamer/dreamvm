@@ -1,14 +1,12 @@
 //! `erlang:system_info/1` handler.
 //!
 //! Memory-related BIFs (memory/0, memory/1) and their shared helpers live in
-//! `dispatch::runtime_memory`. The `"memory"` key in `system_info_value` also
-//! delegates there.
+//! `dispatch::runtime_memory`. Note: `system_info(memory)` is NOT a valid OTP key;
+//! use `erlang:memory/0` instead.
 
 use dreamvm_term::{Repr, Term};
 
 use crate::ProcessBifCtx;
-
-use super::runtime_memory::memory_bytes;
 
 // ---------------------------------------------------------------------------
 // erlang:system_info/1
@@ -131,7 +129,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             };
             Some(tuple(vec![atom("unix"), family]))
         }
-        "thread_pool_size" => Some(Term::from(0_i64)),
+        // `thread_pool_size` -- async thread pool worker count (+A flag).
+        // OTP 29.0.1 probe: erlang:system_info(thread_pool_size) -> 1
+        // OTP source: erl_bif_info.c:3032; default +A = 1 on OTP 29.
+        // DREAM uses tokio (not the ERTS thread pool), but reports the
+        // OTP default of 1 for tool compatibility.
+        "thread_pool_size" => Some(Term::from(1_i64)),
         "smp_support" => {
             let smp = ctx
                 .scheduler_info
@@ -220,28 +223,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(limit))
         }
 
-        // `memory` -- delegates to erlang:memory/0 (returns proplist).
-        // OTP source: `erl_bif_info.c::system_info_1` `am_memory`.
-        "memory" => {
-            let categories: &[&str] = &[
-                "total",
-                "processes",
-                "processes_used",
-                "system",
-                "atom",
-                "atom_used",
-                "binary",
-                "code",
-                "ets",
-            ];
-            let mut list = Term(Repr::Nil);
-            for cat in categories.iter().rev() {
-                let bytes = memory_bytes(cat, ctx);
-                let pair = Term(Repr::Tuple(vec![atom(cat), Term::from(bytes as i64)]));
-                list = Term(Repr::Cons(Box::new((pair, list))));
-            }
-            Some(list)
-        }
+        // NOTE: `memory` is NOT a system_info key (OTP 29 raises badarg).
+        // Use erlang:memory/0 instead. Removed as DREAM-EXTRA cleanup --
+        // OTP probe confirms: erlang:system_info(memory) -> {'EXIT',{badarg,...}}.
 
         // `allocated_areas` -- allocator area breakdown. Not tracked at v0.6
         // (no dedicated allocator). OTP returns a list of `{Name, Alloc, Used}`
@@ -326,13 +310,11 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             }
             Some(list)
         }
-        // `backtrace_depth` -- VM-wide stacktrace frame cap.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_backtrace_depth`
-        // returns `erts_backtrace_depth`.
-        "backtrace_depth" => {
-            let d = dreamvm_process::SpawnDefaults::get();
-            Some(Term::from(d.backtrace_depth as i64))
-        }
+        // NOTE: `backtrace_depth` is NOT a system_info key (OTP 29 raises badarg).
+        // It is a system_flag key (bif.c:5098 in system_flag_2). Removed as
+        // DREAM-EXTRA cleanup -- OTP probe confirms: erlang:system_info(backtrace_depth)
+        // -> {'EXIT',{badarg,...}}.
+
         // `max_heap_size` -- VM-wide default max-heap-size as a 4-key map.
         //
         // OTP probe (29.0.1):
@@ -544,8 +526,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `multi_scheduling` -- state of the multi-scheduler flag.
         // OTP: `enabled` | `disabled` | `blocked` | `blocked_normal`.
         // OTP source: `erl_bif_info.c::system_info_1` `am_multi_scheduling`.
-        // DREAM is single-scheduler at v0.6; there is nothing to block or enable.
-        "multi_scheduling" => Some(atom("disabled")),
+        // OTP 29.0.1 probe: erlang:system_info(multi_scheduling) -> enabled
+        // OTP returns `enabled` when multi-scheduling is on and no blocker is active.
+        // DREAM is single-scheduler but the observable state is `enabled` -- there
+        // is nothing blocking multi-scheduling. `disabled` would mean it was never
+        // started; `blocked` means an active blocker is in place. Neither applies.
+        "multi_scheduling" => Some(atom("enabled")),
 
         // `kernel_poll` -- whether ERTS kernel-poll (kqueue/epoll) is active.
         // OTP: returns `true` when started with `+K true`; the emulator uses
@@ -575,14 +561,38 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(charlist_from_str(&triple))
         }
 
-        // `alloc_util_allocators` -- list of ERTS allocator names.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_alloc_util_allocators`;
-        // returns a list of atoms naming the active alloc_util allocators
-        // (e.g. `[temp_alloc, sl_alloc, std_alloc, ll_alloc, eheap_alloc, ...]`).
-        // Used by `observer_cli_system:sys_info/1` to populate the allocator
-        // table. DREAM has no ERTS alloc_util allocators; return `[]`
-        // (safe: observer_cli guards on an empty list).
-        "alloc_util_allocators" => Some(Term(Repr::Nil)),
+        // `alloc_util_allocators` -- list of ERTS allocator-name atoms.
+        //
+        // OTP 29.0.1 probe: erlang:system_info(alloc_util_allocators) ->
+        //   [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,
+        //    literal_alloc,binary_alloc,driver_alloc]
+        // OTP source: `erl_bif_info.c::system_info_1` `am_alloc_util_allocators`.
+        // Used by observer_cli to build the allocator table; an empty list was
+        // silently returning incorrect results (empty table vs the named breakdown).
+        //
+        // DREAM has no ERTS alloc_util allocators but reports the OTP 29 default
+        // name list for tool compatibility. This is the same "emulated name" pattern
+        // as system_info(version) returning the ERTS version string -- shape parity
+        // lets observer_cli iterate the list without crashing on nil/empty.
+        "alloc_util_allocators" => {
+            let names = [
+                "temp_alloc",
+                "sl_alloc",
+                "std_alloc",
+                "ll_alloc",
+                "eheap_alloc",
+                "ets_alloc",
+                "fix_alloc",
+                "literal_alloc",
+                "binary_alloc",
+                "driver_alloc",
+            ];
+            let mut list = Term(Repr::Nil);
+            for name in names.iter().rev() {
+                list = Term(Repr::Cons(Box::new((atom(name), list))));
+            }
+            Some(list)
+        }
 
         // `cpu_topology` -- detected CPU topology, READ shape.
         //
@@ -981,6 +991,135 @@ mod tests {
             ),
             other => panic!("port_limit must be Repr::Int, got {other:?}"),
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // WS-1: garbage_collection -- max_heap_size must be integer 0, not a map.
+    //
+    // OTP 29.0.1 probe:
+    //   erlang:system_info(garbage_collection) ->
+    //   [{max_heap_size,0},{min_bin_vheap_size,46422},{min_heap_size,233},{fullsweep_after,65535}]
+    // OTP source: erl_bif_info.c:2905 -- erts_max_heap_size_to_int returns an integer.
+    // DISTINCT from system_info(max_heap_size) which IS the 4-key map.
+    #[test]
+    fn garbage_collection_max_heap_size_is_integer_not_map() {
+        let t = si("garbage_collection").expect("garbage_collection must be Some");
+        let val = proplist_find(&t, "max_heap_size")
+            .expect("garbage_collection must contain {max_heap_size, _}");
+        assert!(
+            matches!(val.0, Repr::Int(0)),
+            "garbage_collection max_heap_size must be integer 0 (OTP erl_bif_info.c:2905), \
+             not a map; got {:?}",
+            val.0
+        );
+    }
+
+    // WS-4: multi_scheduling must return `enabled`, not `disabled`.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(multi_scheduling) -> enabled
+    // OTP source: erl_bif_info.c:2790 -- returns am_enabled when no blockers active.
+    // DREAM is single-scheduler but the observable state is enabled (nothing blocked).
+    #[test]
+    fn multi_scheduling_returns_enabled() {
+        let t = si("multi_scheduling").expect("multi_scheduling must be Some");
+        match &t.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "enabled",
+                "multi_scheduling must be 'enabled' (OTP erl_bif_info.c:2790); got '{}'",
+                a.atom().as_str()
+            ),
+            other => panic!("multi_scheduling must be Atom, got {other:?}"),
+        }
+    }
+
+    // WS-6: thread_pool_size must return 1, not 0.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(thread_pool_size) -> 1
+    // OTP source: erl_bif_info.c:3032 -- returns the +A async thread pool size (default 1).
+    #[test]
+    fn thread_pool_size_returns_one() {
+        let t = si("thread_pool_size").expect("thread_pool_size must be Some");
+        assert_eq!(
+            t,
+            Term::from(1_i64),
+            "thread_pool_size must be 1 (OTP +A default, erl_bif_info.c:3032); got {:?}",
+            t.0
+        );
+    }
+
+    // WS-7: alloc_util_allocators must return the OTP 29 default 10-atom list.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(alloc_util_allocators) ->
+    //   [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,
+    //    literal_alloc,binary_alloc,driver_alloc]
+    // OTP source: erl_bif_info.c:3039. observer_cli reads this list.
+    #[test]
+    fn alloc_util_allocators_returns_otp_list() {
+        let t = si("alloc_util_allocators").expect("alloc_util_allocators must be Some");
+        let mut names: Vec<String> = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            match &cur.0 {
+                Repr::Cons(pair) => {
+                    let head = &pair.0;
+                    let tail = pair.1.clone();
+                    match &head.0 {
+                        Repr::Atom(a) => names.push(a.atom().as_str().to_owned()),
+                        other => {
+                            panic!("alloc_util_allocators element must be atom, got {other:?}")
+                        }
+                    }
+                    cur = tail;
+                }
+                Repr::Nil => break,
+                other => panic!("alloc_util_allocators must be a proper list, got {other:?}"),
+            }
+        }
+        let expected = [
+            "temp_alloc",
+            "sl_alloc",
+            "std_alloc",
+            "ll_alloc",
+            "eheap_alloc",
+            "ets_alloc",
+            "fix_alloc",
+            "literal_alloc",
+            "binary_alloc",
+            "driver_alloc",
+        ];
+        assert_eq!(
+            names, expected,
+            "alloc_util_allocators must match OTP 29 default list (erl_bif_info.c:3039)"
+        );
+    }
+
+    // DREAM-EXTRA-1: system_info(backtrace_depth) must raise badarg (return None).
+    //
+    // OTP 29.0.1 probe: erlang:system_info(backtrace_depth) -> {'EXIT',{badarg,...}}
+    // OTP source: backtrace_depth is a system_flag key (bif.c:5098), not system_info.
+    #[test]
+    fn backtrace_depth_is_not_a_system_info_key() {
+        assert_eq!(
+            si("backtrace_depth"),
+            None,
+            "system_info(backtrace_depth) must return None (-> badarg); \
+             it is a system_flag key, not system_info (OTP bif.c:5098)"
+        );
+    }
+
+    // DREAM-EXTRA-2: system_info(memory) must raise badarg (return None).
+    //
+    // OTP 29.0.1 probe: erlang:system_info(memory) -> {'EXIT',{badarg,...}}
+    // Correct API is erlang:memory/0; system_info has no 'memory' key in OTP.
+    #[test]
+    fn memory_is_not_a_system_info_key() {
+        assert_eq!(
+            si("memory"),
+            None,
+            "system_info(memory) must return None (-> badarg); \
+             use erlang:memory/0 instead (not a system_info_1 key in OTP)"
+        );
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
