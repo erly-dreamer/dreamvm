@@ -2893,34 +2893,12 @@ pub fn bif_cipher_suites_3(
     }
 }
 
-/// `ssl:filter_cipher_suites(Suites, Filters) -> Ciphers`
-///
-/// Filters the cipher suite list using caller-supplied filter funs.
-///
-/// ## Filter fun invocation constraint
-///
-/// OTP's `filter_cipher_suites/2` accepts a proplist of funs keyed by
-/// `key_exchange | cipher | mac | prf`. Calling an Erlang fun from a BIF
-/// body requires the trap+resume substrate (the fun may be a closure over
-/// Erlang heap data and must be dispatched through the interpreter).
-/// That infrastructure is not available at the `BifFn` call site (which
-/// carries only `&[Term]` -- no process table, no scheduler slot).
-///
-/// Therefore: when `Filters` is `[]` (the common case used by Phoenix /
-/// Bandit after `ssl:cipher_suites/2`), the input list is returned unchanged.
-/// When `Filters` is non-empty, the filters are NOT applied and the full
-/// input list is returned, with a warning logged once. Correct fun-based
-/// filtering requires the caller to implement the filter loop in Erlang code
-/// and call DREAM's `ssl:cipher_suites/2` to get the base list.
-///
-/// Tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
-///
 /// `ssl:filter_cipher_suites(Suites, []) -> Suites` -- empty-filter fast path.
 ///
-/// This is the inner function callable from unit tests for the empty-filter
-/// passthrough case. The live dispatch path goes through
-/// `ssl_filter_cipher_suites_2_ho` via `SslHoBifTable`; this function is NOT
-/// registered in `BIF_REGISTRY` or the global `inventory`.
+/// Test-only helper for the passthrough case. The live dispatch path goes
+/// through `ssl_filter_cipher_suites_2_ho` via `SslHoBifTable`; non-empty
+/// filters are handled there. This function is NOT registered in
+/// `BIF_REGISTRY` or the global `inventory`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
 #[cfg(test)]

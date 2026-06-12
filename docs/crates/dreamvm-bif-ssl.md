@@ -573,11 +573,6 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
   are accepted but ignored. Full client-cert support requires loading the cert
   + key and building `rustls::ClientConfig::with_client_auth_cert(...)`.
 
-- **`ssl:filter_cipher_suites/2` with non-empty filters.** The passthrough
-  is correct for the `filter_cipher_suites(Suites, [])` idiom (most callers).
-  A consumer passing actual key/cipher/mac/prf filter closures will get back
-  the unfiltered list. Tracked in backlog Network/TLS cluster.
-
 - **OCSP stapling.** `{ocsp_stapling, true}` in `ssl:listen/2` opts. Not
   required for Phoenix. Deferred.
 

@@ -827,9 +827,6 @@ Lower-priority modules classified but not swept at per-BIF resolution:
   `BifFn` type).
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
-- `ssl:filter_cipher_suites/2` with non-empty filter closures
-  (passthrough is correct for `[]` filters; non-empty filters not
-  yet applied).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`
   time with honest error; full crossing of the tokio/rustls boundary
   into an Erlang fun deferred.
