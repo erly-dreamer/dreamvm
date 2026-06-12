@@ -145,6 +145,32 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   suite for the deque internals. R6 installs the cross-scheduler outbox across
   N threads + wires the steal-on-idle probe. See ADR 0014 /
   `docs/design/multi-scheduler-runtime.md` (R3).
+- Shared halt cell + runtime scheduler count (multi-scheduler R5):
+  `Environment::halt_cell` is a `SharedHaltCell` (an `AtomicI64` with `i64::MIN`
+  = unset; halt codes are `i32`, so reboot `-1` and the full `i32` range round-
+  trip without colliding the sentinel). Whichever scheduler observes a local
+  halt request (`init:stop` / `init:reboot` / `erlang:halt` -> `pending_halt`)
+  publishes the code into the cell first-writer-wins (OTP's first-`init:stop`
+  wins); every scheduler polls the cell in a minimal slot-entry prologue
+  (distinct from O4a's `drain_scheduler_inbox` arm and from the post-slot
+  `pending_halt` arming) and arms a local `HaltDrain` if it has no halt activity
+  of its own -- so at N>1 a sibling's halt winds the whole VM down. **N=1
+  byte-identical:** the publishing scheduler already armed its drain via the
+  existing `pending_halt` path before its poll runs next slot, so the poll is a
+  strict no-op; the existing real-`.beam` halt-drain tests pass unchanged.
+  `Scheduler::request_global_halt(code)` is the public face (callable on a
+  shared `Arc<Environment>` from any thread). `Environment::scheduler_count` is
+  an `AtomicU32` (=1 at v0.6), the single source for
+  `erlang:system_info(schedulers / schedulers_online)`: each slot copies it into
+  `ProcessBifCtx::scheduler_info` so the `system_info` reader returns the live
+  value, not a literal. `Scheduler::set_scheduler_count(n)` is the one place R6
+  flips. `smp_support` derives `scheduler_count > 1` (false at N=1, true at R6).
+  **OTP divergence flagged, not silent:** OTP's `system_info(smp_support)`
+  returns `am_true` UNCONDITIONALLY (even at `+S 1`) since SMP became mandatory
+  in OTP 21 (`erl_bif_info.c:3249`); DREAM keeps it count-derived through R5 to
+  preserve N=1 byte-identical behaviour, and the OTP-truth flip (always-true,
+  alongside `multi_scheduling -> enabled`) lands with the R6 cardinality change.
+  See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R5).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

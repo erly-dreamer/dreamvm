@@ -289,6 +289,100 @@ fn erlang_halt_integer_status_surfaces_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// R5 shared halt cell: a halt published into the VM-global cell by some
+/// *other* agent (at N>1, a sibling scheduler that ran `init:stop`) is observed
+/// by a scheduler's slot-entry poll and surfaces `HaltRequested`, even though
+/// this scheduler never set its own local `pending_halt`. This is the path that
+/// becomes load-bearing at the R6 N>1 flip: a scheduler that did not run the
+/// halt learns of it solely through the shared cell.
+///
+/// Constructed (no `.beam` needed): the test drives a long-running spinner so
+/// the scheduler keeps slotting, publishes the halt via `request_global_halt`
+/// (the public face of the cell), and asserts the next slots wind down to
+/// `HaltRequested` with the published code. At N=1 this is the same scheduler,
+/// but the assertion proves the poll arms a drain from the *cell* (not from a
+/// local `pending_halt`), which is exactly the sibling-observation contract.
+#[test]
+fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sharedhalt");
+
+    // A tight tail-recursive spinner: it yields each slot (reduction budget)
+    // and re-enqueues, so the run queue never empties on its own. The ONLY way
+    // this loop ends is the halt-cell poll arming a drain whose backstop
+    // surfaces the halt.
+    compile(
+        &erlc,
+        &dir,
+        "spinner_loop",
+        "-module(spinner_loop).\n\
+         -export([run/0]).\n\
+         run() -> run().\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("spinner_loop.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Run a few slots so the spinner is genuinely live and yielding, with NO
+    // halt pending: the scheduler must keep yielding, never halt.
+    for _ in 0..3 {
+        match sched.run_one() {
+            RunResult::Yielded(_) => {}
+            other => panic!("spinner must yield each slot before any halt; got {other:?}"),
+        }
+    }
+
+    // Publish a halt into the shared cell (simulating a sibling scheduler's
+    // `init:stop` at N>1). This call did NOT set any local `pending_halt`.
+    assert!(
+        sched.request_global_halt(3),
+        "the first global-halt request must win"
+    );
+
+    // The slot-entry poll now arms a drain; the spinner never lets the queue
+    // empty, so the HALT_DRAIN_SLOT_BUDGET backstop surfaces the halt.
+    let mut halt_code = None;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Yielded(_) => {}
+            RunResult::Drained => panic!("a live spinner must not drain"),
+            other => panic!("unexpected slot result: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        halt_code,
+        Some(3),
+        "the shared halt cell's code (3) must surface via the slot-entry poll, \
+         even though this scheduler set no local pending_halt"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:halt()` invoked through a *dynamic* `apply(M, F, [])` (variable
 /// M/F) must also route through the flush-drain. This is the path that
 /// actually matters for the REPL: `erl_eval` evaluates every shell call via

@@ -37,7 +37,7 @@
 
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use dreamvm_atom_table::AtomTable;
@@ -89,6 +89,74 @@ impl AtomicBootMode {
 
     pub fn set(&self, mode: BootMode) {
         self.0.store(mode as u8, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SharedHaltCell -- VM-global halt trigger (multi-scheduler R5 / decomp H7)
+// ---------------------------------------------------------------------------
+
+/// VM-global halt trigger shared across every scheduler thread.
+///
+/// At N>1 any scheduler can run `init:stop/{0,1}`, `init:reboot/0`, or
+/// `erlang:halt/{0,1}`; the halt must take down the *whole* VM, not just the
+/// requesting scheduler. This cell is the publication point: the scheduler that
+/// observes a halt request publishes the code here (first-writer-wins, matching
+/// OTP's "first `init:stop` wins" semantics -- later requests land in a dead
+/// init mailbox), and every scheduler polls it at slot entry so a sibling's
+/// halt arms a local drain on each of them.
+///
+/// Encoded as an `AtomicI64`: the halt code is an `i32` (`>= 0` exit code, `-1`
+/// reboot), so the full negative `i32` range is a valid code and cannot serve
+/// as the "unset" sentinel. We reserve `i64::MIN` as `UNSET` and store codes
+/// widened from `i32`. Load/store/CAS are `Relaxed`: a halt is a one-way latch,
+/// there is no other state to order against it, and the slot-boundary poll on
+/// every scheduler bounds the publication-to-observation latency to one slot
+/// (the same bound the existing dist-inbox / signal-wakeup drains accept).
+///
+/// At **N=1** this cell is published *and* read by the same scheduler that runs
+/// the halt, and that scheduler's existing `pending_halt -> halt_drain` path
+/// already armed the drain before the poll runs -- so the poll is a strict
+/// no-op and N=1 behaviour is byte-identical. The cell becomes load-bearing
+/// only at the R6 N>1 flip, where sibling schedulers have no local
+/// `pending_halt` and learn of the halt solely through this poll.
+pub struct SharedHaltCell(AtomicI64);
+
+impl SharedHaltCell {
+    /// The "no halt requested" sentinel. `i64::MIN` is outside the `i32` code
+    /// range, so it can never collide with a real halt code.
+    const UNSET: i64 = i64::MIN;
+
+    pub fn new() -> Self {
+        Self(AtomicI64::new(Self::UNSET))
+    }
+
+    /// Publish a halt code, first-writer-wins. Returns `true` if this call set
+    /// the cell (it was previously unset), `false` if a halt was already
+    /// pending (the earlier code stands -- OTP's first-`init:stop`-wins).
+    pub fn request(&self, code: i32) -> bool {
+        self.0
+            .compare_exchange(
+                Self::UNSET,
+                code as i64,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// Read the pending halt code, or `None` if no halt is pending.
+    pub fn get(&self) -> Option<i32> {
+        match self.0.load(Ordering::Relaxed) {
+            Self::UNSET => None,
+            code => Some(code as i32),
+        }
+    }
+}
+
+impl Default for SharedHaltCell {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -328,6 +396,28 @@ pub struct Environment {
     /// `AtomicU64` for `Arc<Environment>` readiness (Chunk 2). Load/store
     /// use `Ordering::Relaxed`; see module-level doc for ordering rationale.
     pub dist_buf_busy_limit: AtomicU64,
+
+    /// VM-global halt trigger (multi-scheduler R5 / decomposition H7).
+    ///
+    /// Set by whichever scheduler observes a halt request (`init:stop`,
+    /// `init:reboot`, `erlang:halt`); polled by every scheduler at slot entry so
+    /// a sibling's halt arms a drain on all of them. See [`SharedHaltCell`].
+    /// N=1 byte-identical: the publishing scheduler already armed its own drain
+    /// via the existing `pending_halt` path before its poll runs, so the poll
+    /// is a no-op until N>1.
+    pub halt_cell: SharedHaltCell,
+
+    /// Runtime BEAM-scheduler count (`+S`), the single source of truth for
+    /// `erlang:system_info(schedulers / schedulers_online)` (multi-scheduler
+    /// R5). Each slot copies this into `ProcessBifCtx::scheduler_info` so the
+    /// `system_info` reader returns the live value rather than a literal. At
+    /// v0.6 R5 this is fixed at 1; the R6 N>1 flip sets it once here when
+    /// spawning N scheduler threads, and every `system_info` reply follows.
+    ///
+    /// `AtomicU32` for `Arc<Environment>` readiness; `Relaxed` load/store --
+    /// the count is set once at boot before BEAM code runs and never races a
+    /// reader after that.
+    pub scheduler_count: AtomicU32,
 }
 
 impl Environment {
@@ -377,6 +467,9 @@ impl Environment {
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
+            halt_cell: SharedHaltCell::new(),
+            // R5: single-scheduler at v0.6. The R6 flip sets this to `+S`.
+            scheduler_count: AtomicU32::new(1),
         }
     }
 }
@@ -398,3 +491,60 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Environment>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::SharedHaltCell;
+
+    #[test]
+    fn halt_cell_starts_unset() {
+        let cell = SharedHaltCell::new();
+        assert_eq!(cell.get(), None, "a fresh halt cell must report no halt");
+    }
+
+    #[test]
+    fn halt_cell_request_publishes_code() {
+        let cell = SharedHaltCell::new();
+        assert!(cell.request(0), "the first request must win");
+        assert_eq!(cell.get(), Some(0), "exit code 0 must be readable");
+    }
+
+    #[test]
+    fn halt_cell_first_writer_wins() {
+        // OTP's init consumes one `{stop, _}`; a later request lands in a dead
+        // mailbox and the earlier code stands. The cell mirrors that: the first
+        // `request` wins, a second returns `false` and leaves the code intact.
+        let cell = SharedHaltCell::new();
+        assert!(cell.request(7), "first request wins");
+        assert!(!cell.request(42), "second request must NOT overwrite");
+        assert_eq!(cell.get(), Some(7), "the first code stands");
+    }
+
+    #[test]
+    fn halt_cell_roundtrips_reboot_sentinel() {
+        // `-1` is the reboot code -- a valid negative `i32`, NOT the unset
+        // sentinel (`i64::MIN`). It must round-trip as `Some(-1)`, proving the
+        // sentinel choice does not collide with a real code.
+        let cell = SharedHaltCell::new();
+        assert!(cell.request(-1), "reboot request wins");
+        assert_eq!(
+            cell.get(),
+            Some(-1),
+            "reboot (-1) must not be mistaken for the unset sentinel"
+        );
+    }
+
+    #[test]
+    fn halt_cell_roundtrips_extreme_codes() {
+        // The full i32 range is a valid code; none may collide with the
+        // i64::MIN unset sentinel.
+        for code in [i32::MIN, i32::MIN + 1, -2, 0, 255, i32::MAX] {
+            let cell = SharedHaltCell::new();
+            assert!(
+                cell.request(code),
+                "request({code}) must win on a fresh cell"
+            );
+            assert_eq!(cell.get(), Some(code), "code {code} must round-trip");
+        }
+    }
+}

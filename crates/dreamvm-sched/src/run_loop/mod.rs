@@ -157,6 +157,29 @@ impl Scheduler {
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
+        // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
+        // published a halt and this scheduler has no local halt activity of its
+        // own yet, arm a drain from the shared code so this scheduler also winds
+        // down toward `HaltRequested`. This is the *only* way a scheduler that
+        // did not itself run `init:stop` learns of a peer's halt.
+        //
+        // Distinct from the cross-scheduler signal-inbox drain
+        // (`drain_scheduler_inbox`) and from the local `pending_halt` arming in
+        // the post-slot epilogue: the halt latch is VM-global state in
+        // `Environment`, not a per-scheduler signal. At N=1 there is no sibling
+        // publisher and the requesting scheduler already armed its own drain in
+        // the epilogue before this poll runs next slot, so this is a strict
+        // no-op (the `halt_drain.is_none()` guard short-circuits).
+        if self.io.halt_drain.is_none()
+            && self.io.pending_halt.is_none()
+            && let Some(code) = self.env.halt_cell.get()
+        {
+            self.io.halt_drain = Some(crate::io::HaltDrain {
+                code,
+                slots_left: HALT_DRAIN_SLOT_BUDGET,
+            });
+        }
+
         // Fire any timers due as of now (scheduler-polled expiry, option A).
         // `expire_timers` delivers the timer message into each fired timer's
         // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
@@ -353,6 +376,15 @@ impl Scheduler {
             // snapshot for the rest of the slot without holding any Environment
             // lock -- the last slot-long Environment borrow is now gone.
             let init_args_arc = Arc::clone(&*self.env.init_args.read().unwrap());
+            // R5: snapshot the runtime scheduler count for this slot's
+            // `system_info` replies (Relaxed: set once at boot, never races a
+            // reader). Bound before `proc_ctx` so the `&mut self.io`/`&mut
+            // self.table` borrows below do not conflict with the `&self.env`
+            // read.
+            let scheduler_count = self
+                .env
+                .scheduler_count
+                .load(std::sync::atomic::Ordering::Relaxed);
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.env.bifs.process_bif_table,
@@ -384,14 +416,24 @@ impl Scheduler {
                 halt_request: Some(&mut self.io.pending_halt),
                 persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {
-                    // N=1 today: one scheduler thread, SMP disabled. The id is
-                    // sourced from self.id (SchedulerId::FIRST == 1) so it tracks
-                    // the real per-scheduler identity rather than a literal. The
-                    // multi-scheduler runtime (ADR 0014) supplies count > 1 and
-                    // smp_support = true.
-                    scheduler_count: 1,
+                    // R5: the scheduler count is sourced from the runtime
+                    // `Environment::scheduler_count` (=1 at v0.6) rather than a
+                    // literal, so the R6 N>1 flip changes `system_info(schedulers)`
+                    // in ONE place. The id is sourced from self.id
+                    // (SchedulerId::FIRST == 1 at N=1) so it tracks the real
+                    // per-scheduler identity.
+                    scheduler_count,
                     scheduler_id: self.id.get(),
-                    smp_support: false,
+                    // `smp_support` derives from the runtime count: false at
+                    // N=1, true once R6 flips the count > 1. NOTE: this is a
+                    // deliberate, documented divergence from OTP, which returns
+                    // `am_true` UNCONDITIONALLY (even at `+S 1`) since SMP became
+                    // mandatory in OTP 21 (`erl_bif_info.c:3249`). DREAM keeps it
+                    // count-derived through R5 to preserve N=1 byte-identical
+                    // behaviour; the OTP-truth flip to always-true lands with the
+                    // R6 cardinality change (alongside `multi_scheduling ->
+                    // enabled`). See docs/crates/dreamvm-sched.md (R5).
+                    smp_support: scheduler_count > 1,
                     dist_buf_busy_limit: self
                         .env
                         .dist_buf_busy_limit
@@ -682,13 +724,21 @@ impl Scheduler {
         // daemon caller tears down after the loop exits via the existing
         // EPMD-unregister / peer-disconnect path). A future v0.6 chunk can
         // add the full teardown walk when `-shutdown_time` semantics land.
-        if let Some(code) = self.io.pending_halt.take()
-            && self.io.halt_drain.is_none()
-        {
-            self.io.halt_drain = Some(crate::io::HaltDrain {
-                code,
-                slots_left: HALT_DRAIN_SLOT_BUDGET,
-            });
+        if let Some(code) = self.io.pending_halt.take() {
+            // R5: publish to the VM-global halt cell so siblings (at N>1) arm
+            // their own drains via the slot-entry poll. First-writer-wins
+            // (OTP's first-`init:stop` wins); a later request finds the cell
+            // already set and the earlier code stands. At N=1 this is the same
+            // scheduler that arms the local drain just below, so the cell is
+            // published and (next slot) re-read by self -- a no-op given the
+            // drain is already armed.
+            self.env.halt_cell.request(code);
+            if self.io.halt_drain.is_none() {
+                self.io.halt_drain = Some(crate::io::HaltDrain {
+                    code,
+                    slots_left: HALT_DRAIN_SLOT_BUDGET,
+                });
+            }
         }
         // Backstop: a busy-looping process must not postpone the halt
         // forever (OTP guarantees the halt via force-kill in

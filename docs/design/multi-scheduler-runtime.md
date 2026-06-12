@@ -719,21 +719,55 @@ oracle harness (a separate K3 chunk), and the overshoot fix is a
 strict, locally-provable arithmetic correction that the unit test
 nails without it.
 
-### R5: VM-shutdown coordinator + per-scheduler trap/timer drains
+### R5: shared halt cell + runtime scheduler count -- LANDED
 
 The VM-global concerns that need cross-scheduler coordination but are
-still exercisable at N=1: shared halt trigger (decomposition H7 -- an
-`AtomicI32` halt cell in `Environment`, set by whichever scheduler runs
-`init:stop`, polled by all at slot boundaries), and confirming
-`resume_completed_traps` / `expire_timers` operate per-scheduler-table
-(automatic once tables are per-scheduler). Add the
-`erlang:system_info(schedulers/schedulers_online/logical_processors)`
-wiring reading the (still 1) scheduler count, and
-`statistics(reductions)` cross-scheduler sum.
-DoD: halt cell shared + polled; system_info reports the scheduler count
-(=1 now); suite green incl. the `init:stop` / daemon-shutdown tests;
-loom harness #4 (port notify) lands.
-Commit: `feat(sched): shared halt cell + scheduler system_info (multi-sched R5)`.
+still exercisable at N=1: a shared halt trigger (decomposition H7) and
+the `erlang:system_info(schedulers/...)` count reading a runtime source
+so the R6 flip changes it in one place.
+DoD: halt cell shared + polled; `system_info` reports the runtime
+scheduler count (=1 now); suite green incl. the `init:stop` /
+`erlang:halt` halt-drain tests; N=1 byte-identical.
+Commit: `feat(sched): shared halt cell + runtime scheduler count (multi-sched R5)`.
+
+**Landed shape (R5).** `Environment::halt_cell` is a `SharedHaltCell`
+(an `AtomicI64`; sentinel `i64::MIN` = unset, halt codes are `i32` so
+reboot `-1` and the whole `i32` range round-trip without colliding the
+sentinel). The scheduler that observes a local halt request (the existing
+`pending_halt` path from `init:stop` / `init:reboot` / `erlang:halt`)
+publishes the code into the cell first-writer-wins; every scheduler polls
+the cell in a *minimal* slot-entry prologue (deliberately distinct from
+the cross-scheduler signal-inbox drain that O4a owns and from the
+post-slot `pending_halt` arming) and arms a local `HaltDrain` if it has no
+halt activity of its own. At N>1 a sibling's halt thus winds the whole VM
+down. **N=1 byte-identical:** the publishing scheduler already armed its
+own drain via the existing `pending_halt` path before its poll runs next
+slot, so the poll short-circuits on `halt_drain.is_none()`; the four
+existing real-`.beam` halt-drain tests pass unchanged, plus a new
+`shared_halt_cell_poll_surfaces_halt_without_local_pending` (a compiled
+`spinner_loop` that never empties the run queue; a halt published *only*
+into the cell via `Scheduler::request_global_halt` surfaces
+`HaltRequested` through the poll + backstop -- the sibling-observation
+contract). `Environment::scheduler_count` is an `AtomicU32` (=1), the
+single source each slot copies into `ProcessBifCtx::scheduler_info`, so
+`system_info(schedulers / schedulers_online)` reads the live value;
+`Scheduler::set_scheduler_count(n)` is the one place R6 flips.
+`smp_support` derives `scheduler_count > 1`. **Flagged OTP divergence:**
+OTP returns `am_true` for `smp_support` UNCONDITIONALLY since OTP 21
+(`erl_bif_info.c:3249`); DREAM keeps it count-derived through R5 for N=1
+byte-identical behaviour and flips to OTP-truth (always-true, with
+`multi_scheduling -> enabled`) at R6. `resume_completed_traps` /
+`expire_timers` already operate on `self.table` (per-scheduler once tables
+split at R6) -- no change needed, confirmed by inspection. The
+`statistics(reductions)` cross-scheduler sum is deferred to R6: at N=1 the
+single table's per-process `reductions` (corrected by R4) is already the
+VM total summed on read; the multi-table sum is only meaningful once R6
+creates sibling tables. loom harness #4 (port notify) likewise lands with
+R6's `PortTable` work -- `dreamvm-sched` cannot build under `--cfg loom`
+(its transitive `tokio::net` dep is `#![cfg(not(loom))]`), the same
+constraint that kept R1/R2's loom harness in `dreamvm-resources`; the
+halt cell is a plain atomic latch whose first-writer-wins + round-trip
+semantics the unit tests cover directly.
 
 ### R6: the N>1 flip -- spawn N threads, wire stealing + pokes
 

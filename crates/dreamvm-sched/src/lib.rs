@@ -626,6 +626,30 @@ impl Scheduler {
         self.env.boot_mode.set(mode);
     }
 
+    /// Trigger the VM-global halt (multi-scheduler R5 / decomposition H7).
+    ///
+    /// Publishes `code` into the shared `Environment` halt cell (first-writer-
+    /// wins). Every scheduler polls the cell at slot entry, so at N>1 this halts
+    /// the whole VM regardless of which thread calls it. Returns `true` if this
+    /// call set the cell (it was previously unset), `false` if a halt was
+    /// already pending. Takes `&self` (interior atomic) so it is callable on a
+    /// shared `Arc<Environment>` and from any scheduler thread.
+    pub fn request_global_halt(&self, code: i32) -> bool {
+        self.env.halt_cell.request(code)
+    }
+
+    /// Set the runtime BEAM-scheduler count (`+S`) that
+    /// `erlang:system_info(schedulers / schedulers_online)` reports
+    /// (multi-scheduler R5). At v0.6 R5 the count is fixed at 1; the R6 N>1 flip
+    /// calls this once when spawning the scheduler-thread pool, and every
+    /// `system_info` reply across all schedulers follows the new value. Takes
+    /// `&self` (interior atomic) for the shared `Arc<Environment>`.
+    pub fn set_scheduler_count(&self, n: u32) {
+        self.env
+            .scheduler_count
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Install the parsed command-line flags for `init:get_argument/1`.
     ///
     /// The CLI calls this once after it parses `--vm-args` + any inline
