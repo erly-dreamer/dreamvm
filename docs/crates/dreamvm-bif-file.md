@@ -350,3 +350,9 @@ amendment in ADR 0012.
   `file:*` BIF surface grows substantially it may warrant moving to a
   separate intercept module. Currently co-located with the other module
   intercepts (`code`, `init`, `erl_prim_loader`) -- no reason to split yet.
+- `read_handle_info` uses `/proc/self/fd/{N}` to route through
+  `fs_ops::read_file_info` (Linux-only procfs symlink). The cleaner
+  cross-platform alternative is a new `pub fn read_handle_info(file:
+  &File, fmt: FileTimeFormat) -> Result<FileInfo, PosixError>` in
+  `erly-file-host-core::fs_ops`. Proposing to erly when the need for
+  non-Linux portability arises; fine for v0.6 (Linux target).
