@@ -5880,4 +5880,76 @@ mod tests {
             "guard is_record with non-atom tag must drop the row"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // dmc_list + do_catch interaction
+    //
+    // A failing sub-expression INSIDE a body list element must produce 'EXIT'
+    // for that element (body do_catch model), not drop the whole row.
+    //
+    // OTP 29.0.1 probes (all confirmed live):
+    //   body [[{hd,'$1'}, foo]] over {not_a_list}   -> [['EXIT', foo]]
+    //   body [[{hd,'$1'}]]      over {not_a_list}   -> [['EXIT']]
+    //   body [['$1', {'+','$1',1}]] over {not_a_num} -> [[not_a_num, 'EXIT']]
+    //
+    // Each case: the list is constructed element-by-element via the
+    // eval_expr_body path; a failing element is substituted with 'EXIT' while
+    // the surrounding list cons cell is still built.
+    // -----------------------------------------------------------------------
+
+    /// OTP 29.0.1: body `[[{hd,'$1'}, foo]]` over `{not_a_list}` ->
+    /// `[['EXIT', foo]]`.
+    ///
+    /// `{hd,'$1'}` raises because `$1 = not_a_list` is not a list.  Under body
+    /// do_catch the failing element is substituted with `'EXIT'`; the second
+    /// element `foo` (a literal) is kept.  The row is included in the result.
+    #[test]
+    fn body_list_failing_element_substitutes_exit() {
+        // head = {'$1'}, guard = [], body = [[{hd,'$1'}, foo]]
+        let hd_call = tuple(vec![atom("hd"), atom("$1")]);
+        let inner = list(vec![hd_call, atom("foo")]);
+        let spec_term = build_spec(tuple(vec![atom("$1")]), vec![], list(vec![inner]));
+        let spec = compile_match_spec(&spec_term).expect("spec must compile");
+        // $1 = not_a_list; hd fails -> 'EXIT', foo -> foo
+        assert_eq!(
+            spec.run(&tuple(vec![atom("not_a_list")])),
+            Some(list(vec![atom("EXIT"), atom("foo")])),
+            "failing hd inside body list must yield 'EXIT' for that element"
+        );
+    }
+
+    /// OTP 29.0.1: body `[[{hd,'$1'}]]` over `{not_a_list}` -> `[['EXIT']]`.
+    ///
+    /// Single-element list; the only element fails -> `['EXIT']`.
+    #[test]
+    fn body_list_single_failing_element_substitutes_exit() {
+        let hd_call = tuple(vec![atom("hd"), atom("$1")]);
+        let inner = list(vec![hd_call]);
+        let spec_term = build_spec(tuple(vec![atom("$1")]), vec![], list(vec![inner]));
+        let spec = compile_match_spec(&spec_term).expect("spec must compile");
+        assert_eq!(
+            spec.run(&tuple(vec![atom("not_a_list")])),
+            Some(list(vec![atom("EXIT")])),
+            "single failing element inside body list must yield ['EXIT']"
+        );
+    }
+
+    /// OTP 29.0.1: body `[['$1', {'+','$1',1}]]` over `{not_a_number}` ->
+    /// `[[not_a_number, 'EXIT']]`.
+    ///
+    /// `$1` evaluates to the bound atom (infallible); `{'+','$1',1}` raises
+    /// because the atom is not a number.  The bound value is kept in slot 0;
+    /// `'EXIT'` appears in slot 1.
+    #[test]
+    fn body_list_partial_failure_mixes_bound_value_and_exit() {
+        let plus_call = tuple(vec![atom("+"), atom("$1"), int(1)]);
+        let inner = list(vec![atom("$1"), plus_call]);
+        let spec_term = build_spec(tuple(vec![atom("$1")]), vec![], list(vec![inner]));
+        let spec = compile_match_spec(&spec_term).expect("spec must compile");
+        assert_eq!(
+            spec.run(&tuple(vec![atom("not_a_number")])),
+            Some(list(vec![atom("not_a_number"), atom("EXIT")])),
+            "bound value kept; failing arith yields 'EXIT' in the list"
+        );
+    }
 }
