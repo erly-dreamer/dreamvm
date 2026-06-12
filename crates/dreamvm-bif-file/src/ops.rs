@@ -214,7 +214,7 @@ fn read_file_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Te
 ///   unknown `TimeType`, so it raises `function_clause` which is caught by
 ///   `read_info_1`'s outer `catch error:_ -> {error, badarg}`.
 ///   (`erts/preloaded/src/prim_file.erl:683-691`)
-enum TimeOpt {
+pub(crate) enum TimeOpt {
     Known(FileTimeFormat),
     Badarg,
 }
@@ -248,7 +248,7 @@ enum TimeOpt {
 /// We mirror that exactly: `Err(function_clause)` for the no-clause cases,
 /// `Ok(TimeOpt::Badarg)` for an unrecognised time atom,
 /// `Ok(TimeOpt::Known(fmt))` otherwise.
-fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
+pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
     let mut cur = opts;
     loop {
         match &cur.0 {
@@ -884,6 +884,82 @@ pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
         return Err(Exception::badarg_no_interner());
     }
     crate::sync_datasync::datasync(&args[0])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_line/1
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:read_line/1`.
+///
+/// `prim_file:read_line(Fd) -> eof | {ok, Binary} | {error, Reason}`.
+/// Reads bytes from the open handle up to and including the next `\n` (or EOF).
+/// CRLF (`\r\n`) is normalised to `\n`.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:206`.
+pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 1 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_line::read_line(&args[0])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_handle_info/1
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:read_handle_info/1`.
+///
+/// `prim_file:read_handle_info(Fd) -> {ok, #file_info{}} | {error, Posix}`.
+/// fstat on the open handle, returning a `#file_info{}` with local times.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:667`.
+pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 1 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_line::read_handle_info_1(&args[0]).map(BifReturn::Term)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_handle_info/2
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:read_handle_info/2`.
+///
+/// `prim_file:read_handle_info(Fd, Opts) -> {ok, #file_info{}} | {error, Posix}`.
+/// fstat on the open handle with `{time, posix | local | universal}` option.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:669`.
+pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_line::read_handle_info_2(&args[0], &args[1]).map(BifReturn::Term)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:altname/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:altname(Path) -> {ok, AltName} | {error, Posix}`.
+///
+/// Returns the Windows 8.3 short name (alternative filename) for `Path`.
+/// On Linux and all non-Windows platforms the underlying NIF (`altname_nif/1`)
+/// is not implemented and the kernel has no concept of 8.3 names; the correct
+/// OTP-faithful return is `{error, enotsup}`.
+///
+/// OTP 29.0.1 probe:
+///   `prim_file:altname("/etc/hostname") -> {error, enotsup}`
+///   `prim_file:altname("/no/such/path") -> {error, enotsup}`
+///
+/// Reference: `erts/preloaded/src/prim_file.erl:842` `altname/1` ->
+///   `altname_nif/1` -- on Linux the NIF is not compiled in and the
+///   `erts/emulator/nifs/unix/unix_prim_file.c` does not implement
+///   `efile_altname`; the NIF returns `ENOTSUP`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "altname", arity = 1, cost = 1)]
+pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
+    Ok(error_named_reason("enotsup"))
 }
 
 // ---------------------------------------------------------------------------

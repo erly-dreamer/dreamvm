@@ -88,6 +88,7 @@ mod iolist;
 mod ops;
 mod path;
 mod pread_pwrite;
+mod read_line;
 mod read_pos;
 mod reply;
 mod sendfile;

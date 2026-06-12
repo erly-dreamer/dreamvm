@@ -126,6 +126,29 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 - **`prim_file:read_link_info/2`** -> `{ok, #file_info{}} | {error, Posix}`.
   lstat with `{time, posix | local | universal}` option.
 
+### prim_file stdlib sweep continuation (v0.6)
+
+- **`prim_file:read_line/1`** -> `{ok, Binary} | eof | {error, Posix}`.
+  Reads one line from an open raw file handle, up to and including the
+  trailing `\n` (or to EOF). CRLF (`\r\n`) is normalised to `\n` per
+  OTP `prim_file.erl:239`. Returns `eof` at end of file with no bytes
+  buffered. OTP 29.0.1 probe shapes pinned by 5 integration tests.
+  Reference: `erts/preloaded/src/prim_file.erl:206`.
+- **`prim_file:read_handle_info/1`** -> `{ok, #file_info{}} | {error, Posix}`.
+  fstat on an already-open file handle; returns the same `#file_info{}`
+  shape as `read_file_info/1` with `{time, local}` default. Implemented
+  via `/proc/self/fd/{N}` routing through `erly_file_host_core::fs_ops::
+  read_file_info` to reuse the `localtime_r`-backed calendar conversion.
+  Reference: `erts/preloaded/src/prim_file.erl:667`.
+- **`prim_file:read_handle_info/2`** -> `{ok, #file_info{}} | {error, Posix}`.
+  fstat with `{time, posix | local | universal}` option. Stat-first +
+  badarg ordering matches OTP (`read_handle_info_1/2` `catch error:_`
+  arm). Reference: `erts/preloaded/src/prim_file.erl:669`.
+- **`prim_file:altname/1`** -> `{error, enotsup}`. The Windows 8.3
+  short-name NIF is not implemented on Linux; returns `{error, enotsup}`
+  unconditionally per OTP 29.0.1 probe. Reference:
+  `erts/preloaded/src/prim_file.erl:842`.
+
 ### prim_file streaming handle surface
 
 - **`prim_file:open/2`** -> `{ok, #file_descriptor{}} | {error, Posix}`.

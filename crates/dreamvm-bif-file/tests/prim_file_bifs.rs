@@ -1277,6 +1277,346 @@ fn prim_file_write_to_closed_handle_is_einval() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// prim_file:read_line/1
+// ---------------------------------------------------------------------------
+//
+// OTP contract (probed against OTP 29.0.1 via `prim_file:read_line/1`):
+//   - Returns `{ok, Binary}` including the trailing `\n`.
+//   - Returns `{ok, Binary}` without `\n` when at EOF before a newline.
+//   - Returns `eof` immediately when at end of file.
+//   - Normalises `\r\n` to `\n` (confirmed: `<<"line1\r\n">>` -> `{ok, <<"line1\n">>`).
+//
+// Reference: `erts/preloaded/src/prim_file.erl:206` `read_line/1`.
+
+#[test]
+fn prim_file_read_line_single_line_with_newline() {
+    // OTP 29.0.1 probe:
+    //   {ok,F}=prim_file:open(File,[read,raw,binary]),
+    //   prim_file:read_line(F) -> {ok, <<"hello\n">>}
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "single_line.txt", b"hello\n");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed, got {open_reply:?}");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_line", 1);
+    let reply = expect_term((bif.func)(&[fd]).expect("read_line BIF body ok"));
+    assert_eq!(
+        reply,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"hello\n".to_vec()))]),
+        "single line: expected {{ok, <<\"hello\\n\">>}}"
+    );
+}
+
+#[test]
+fn prim_file_read_line_multiple_lines_in_order() {
+    // Two lines; second read_line returns the second line; third returns eof.
+    // OTP 29.0.1 probe:
+    //   R1={ok,<<"line1\n">>}, R2={ok,<<"line2\n">>}, R3=eof
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "two_lines.txt", b"line1\nline2\n");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_line", 1);
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r3 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+
+    assert_eq!(
+        r1,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"line1\n".to_vec()))])
+    );
+    assert_eq!(
+        r2,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"line2\n".to_vec()))])
+    );
+    assert_eq!(
+        r3,
+        atom_term("eof"),
+        "at end of file: expected bare eof atom"
+    );
+}
+
+#[test]
+fn prim_file_read_line_eof_on_empty_file() {
+    // OTP 29.0.1 probe: prim_file:read_line on /dev/null -> eof
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "empty.txt", b"");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_line", 1);
+    let reply = expect_term((bif.func)(&[fd]).expect("read_line BIF body ok"));
+    assert_eq!(
+        reply,
+        atom_term("eof"),
+        "empty file: expected bare eof atom"
+    );
+}
+
+#[test]
+fn prim_file_read_line_no_trailing_newline_returns_partial() {
+    // OTP 29.0.1 probe: file with no trailing newline -> {ok, <<"hello">>} then eof.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "no_newline.txt", b"hello");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_line", 1);
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+
+    assert_eq!(
+        r1,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"hello".to_vec()))]),
+        "no trailing newline: last partial line still returned as {{ok, Bin}}"
+    );
+    assert_eq!(r2, atom_term("eof"));
+}
+
+#[test]
+fn prim_file_read_line_crlf_normalized_to_lf() {
+    // OTP 29.0.1 probe: CRLF -> {ok, <<"line1\n">>} (CR stripped).
+    // Reference: `prim_file.erl:239` `read_line_1/4` CRLF branch:
+    //   `<<Line:CRIndex/binary, "\r\n">> -> {ok, <<Line/binary, "\n">>}`.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "crlf.txt", b"line1\r\nline2\n");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_line", 1);
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+
+    assert_eq!(
+        r1,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"line1\n".to_vec()))]),
+        "CRLF line: \\r\\n must be normalised to \\n (OTP prim_file.erl:239)"
+    );
+    assert_eq!(
+        r2,
+        tuple([atom_term("ok"), Term(Repr::Binary(b"line2\n".to_vec()))])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_handle_info/1,2
+// ---------------------------------------------------------------------------
+//
+// OTP contract (probed against OTP 29.0.1):
+//   prim_file:read_handle_info(Fd) -> {ok, #file_info{}} -- same shape as
+//   read_file_info/1 (local time by default).
+//   prim_file:read_handle_info(Fd, [{time, posix}]) -> {ok, #file_info{}} with
+//   posix integer times.
+//
+// Reference: `erts/preloaded/src/prim_file.erl:667` `read_handle_info/1,2`.
+
+#[test]
+fn prim_file_read_handle_info_1_matches_read_file_info_1() {
+    // OTP 29.0.1 probe:
+    //   {ok,F}=prim_file:open(File,[read,raw]),
+    //   {ok,HInfo}=prim_file:read_handle_info(F),
+    //   {ok,PInfo}=prim_file:read_file_info(File),
+    //   HInfo =:= PInfo -> true (modulo timing)
+    // Shape: {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "handle_info.txt", b"12345");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_handle_info", 1);
+    let reply = expect_term((bif.func)(&[fd]).expect("read_handle_info BIF body ok"));
+
+    // Outer shape: {ok, {file_info, ...}}.
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer ok-tuple, got {reply:?}");
+    };
+    assert_eq!(outer.len(), 2, "outer tuple must be 2-element");
+    assert_eq!(outer[0], atom_term("ok"));
+
+    // Inner #file_info{}: 14-element tuple with file_info tag.
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected file_info tuple, got {:?}", outer[1]);
+    };
+    assert_eq!(info.len(), 14, "#file_info{{}} must be 14 elements");
+    assert_eq!(info[0], atom_term("file_info"));
+    // Size field: 5 bytes.
+    assert_eq!(info[1], Term::from(5i64), "size must be 5");
+    // Type field: regular.
+    assert_eq!(info[2], atom_term("regular"));
+}
+
+#[test]
+fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
+    // OTP 29.0.1 probe:
+    //   prim_file:read_handle_info(F, [{time,posix}]) -> {ok, {file_info,...}}
+    //   with integer mtime/atime/ctime fields.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "handle_info_posix.txt", b"hello");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_handle_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
+    let reply = expect_term((bif.func)(&[fd, opts]).expect("read_handle_info/2 BIF body ok"));
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer ok-tuple");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected file_info tuple");
+    };
+    assert_eq!(info.len(), 14);
+    // Posix time: atime (index 4), mtime (5), ctime (6) must be integers.
+    assert!(
+        matches!(info[4].0, Repr::Int(_)),
+        "atime must be an integer in posix mode, got {:?}",
+        info[4]
+    );
+    assert!(
+        matches!(info[5].0, Repr::Int(_)),
+        "mtime must be an integer in posix mode, got {:?}",
+        info[5]
+    );
+    assert!(
+        matches!(info[6].0, Repr::Int(_)),
+        "ctime must be an integer in posix mode, got {:?}",
+        info[6]
+    );
+}
+
+#[test]
+fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
+    // OTP 29.0.1 probe:
+    //   prim_file:read_handle_info(F, [{time, bogus}]) -> {error, badarg}
+    // Reference: `prim_file.erl:672-681` -- stat succeeds, adjust_times/2
+    //   raises function_clause on unknown TimeType -> catch error:_ -> {error, badarg}.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "handle_info_bogus.txt", b"x");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("read"), atom_term("binary")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_handle_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
+    let reply = expect_term(
+        (bif.func)(&[fd, opts]).expect("read_handle_info/2 must not raise on bogus time"),
+    );
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("badarg")]),
+        "bogus time atom on open fd must yield {{error, badarg}}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:altname/1
+// ---------------------------------------------------------------------------
+//
+// OTP contract (probed against OTP 29.0.1):
+//   prim_file:altname(Path) -> {error, enotsup}
+// This is the Windows 8.3 short name; on Linux it is always enotsup.
+// Reference: `erts/preloaded/src/prim_file.erl:842` `altname/1` ->
+//   `altname_nif/1` -- on Linux the NIF returns ENOTSUP.
+
+#[test]
+fn prim_file_altname_returns_enotsup_on_linux() {
+    // OTP 29.0.1 probe:
+    //   prim_file:altname("/etc/hostname") -> {error, enotsup}
+    let bif = lookup("prim_file", "altname", 1);
+    let reply =
+        expect_term((bif.func)(&[binary_term(b"/etc/hostname")]).expect("altname BIF body ok"));
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("enotsup")]),
+        "prim_file:altname/1 must return {{error, enotsup}} on Linux (OTP 29.0.1 probed)"
+    );
+}
+
+#[test]
+fn prim_file_altname_on_nonexistent_path_still_enotsup() {
+    // Linux altname NIF returns enotsup unconditionally (does not stat the path).
+    // OTP 29.0.1: prim_file:altname("/no/such/path") -> {error, enotsup}
+    let bif = lookup("prim_file", "altname", 1);
+    let reply =
+        expect_term((bif.func)(&[binary_term(b"/no/such/path")]).expect("altname BIF body ok"));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotsup")]));
+}
+
 #[test]
 fn prim_file_open_append_mode_appends() {
     let dir = TempDir::new().unwrap();

@@ -680,24 +680,16 @@ The scope doc (`docs/crates/dreamvm-bif-file.md`) already tracks
 Three additional prim_file functions are absent from DREAM and from
 the scope doc:
 
-- `prim_file:read_line/1` -- reads one line from an open raw file
-  handle; called by `file:read_line/1` in `{raw}` mode
-  (`file.erl:1688`; `raw_file_io.erl` delegates to module's
-  `read_line`). Needed for raw-mode log-file processing. Fix: add to
-  `crates/dreamvm-bif-file/src/` (new `read_line.rs` or extend
-  `read_pos.rs`) + wire in `dispatch.rs`. prim_file source:
-  `erts/preloaded/src/prim_file.erl:206`. (P) **v0.6-IN**.
-- `prim_file:read_handle_info/1,2` -- reads file metadata from an
-  already-opened file descriptor (as opposed to filename); called by
-  `file:read_file_info/2` when the first arg is an open fd
-  (`file.erl:791-792`). Distinct from `read_file_info/1,2` which
-  takes a path. Fix: add to `dispatch.rs` + implement in
-  `ops.rs`/new file; call `read_handle_info_nif` equivalent via
-  `std::fs::File::metadata()`. (P) **v0.6-IN** (medium priority).
-- `prim_file:altname/1` -- returns the Windows 8.3 short name for a
-  path. Linux-irrelevant; returns `{error, enotsup}` on non-Windows.
-  Fix: add stub returning `{error, enotsup}`. Low priority, Linux
-  only. (SI) **v0.6-IN** (trivial stub; low priority).
+- `prim_file:read_line/1` -- RESOLVED. Implemented in
+  `crates/dreamvm-bif-file/src/read_line.rs`; CRLF normalised to LF
+  per `prim_file.erl:239`; OTP 29.0.1 probe shapes pinned by 5
+  integration tests.
+- `prim_file:read_handle_info/1,2` -- RESOLVED. fstat via
+  `/proc/self/fd/{N}` routes through `fs_ops::read_file_info` for
+  time rendering; stat-first + badarg ordering matches OTP; 3
+  integration tests.
+- `prim_file:altname/1` -- RESOLVED. Stub returning `{error,
+  enotsup}` on Linux per OTP 29.0.1 probe; 2 integration tests.
 
 `prim_file:list_dir_all/1` is already handled: the interp
 (`dreamvm-interp/src/lib.rs:2669`) delegates it to `list_dir/1`
@@ -740,7 +732,7 @@ the scope doc:
 `internal_run/4`), `zlib` (7 gaps: `deflateReset/1`, `inflateReset/1`,
 `deflateParams/3`, `inflateInit/3`, `inflateSetDictionary/2`,
 `inflateGetDictionary/1`, `set_controlling_process/2`), `file`/prim_file
-(3 new gaps: `read_line/1`, `read_handle_info/1,2`, `altname/1`).
+(3 gaps -- RESOLVED: `read_line/1`, `read_handle_info/1,2`, `altname/1`).
 Lower-priority modules classified but not swept at per-BIF resolution:
 `logger`, `sasl`, `observer`, `runtime_tools`, `inet_db`, `net_kernel`
 (one ERLY-OWNED NIF), `mnesia`, `dets`, `dialyzer`/`typer`.
