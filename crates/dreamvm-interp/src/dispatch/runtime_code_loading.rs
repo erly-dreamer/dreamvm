@@ -83,6 +83,7 @@ pub(crate) fn dispatch_code_loading_bif(
             });
             let in_code_server = ctx
                 .code_server
+                .as_deref()
                 .map(|mu| mu.lock().unwrap())
                 .as_deref()
                 .is_some_and(|server| server.is_loaded(&m_atom));
@@ -137,6 +138,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 })
                 .or_else(|| {
                     ctx.code_server
+                        .as_deref()
                         .map(|mu| mu.lock().unwrap())
                         .as_deref()
                         .and_then(|cs| cs.lookup_current(&m_atom))
@@ -245,7 +247,7 @@ pub(crate) fn dispatch_code_loading_bif(
             }
 
             // All modules lowered successfully -- commit to CodeServer.
-            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let mut server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
             for (dm, repr) in lowered {
                 server.load_module(Arc::new(dm), Arc::new(repr));
@@ -288,7 +290,7 @@ pub(crate) fn dispatch_code_loading_bif(
             };
 
             // Wire to the real code server when available.
-            if let Some(mu) = ctx.code_server {
+            if let Some(mu) = ctx.code_server.as_deref() {
                 let mut server_guard = mu.lock().unwrap();
                 use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
                 let result = if keep {
@@ -384,6 +386,7 @@ pub(crate) fn dispatch_code_loading_bif(
             };
             let has_old = ctx
                 .code_server
+                .as_deref()
                 .map(|mu| mu.lock().unwrap())
                 .as_deref()
                 .and_then(|cs| cs.entry(&m_atom))

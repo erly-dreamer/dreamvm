@@ -311,14 +311,18 @@ pub struct ProcessBifCtx<'a> {
     /// via `call_function` that do not need ETS). Must be `Some` when
     /// `ets_bif_table` is `Some`.
     ///
-    /// Chunk 3 of `docs/design/scheduler-environment-decomposition.md`: the
-    /// field holds `&RwLock<EtsRegistry>` rather than `&mut EtsRegistry`. Each
+    /// Chunk 3 of `docs/design/scheduler-environment-decomposition.md`: each
     /// BIF acquires the appropriate lock per-operation (read for data ops,
     /// write for directory-mutating ops such as `new/2`, `delete/1`, `rename/2`),
-    /// not per-slot. This is the first step toward `Arc<Environment>` sharing:
-    /// a shared reference to the `RwLock` can safely cross scheduler threads
-    /// once `Environment` becomes `Arc<Environment>` (Chunk 8).
-    pub ets_registry: Option<&'a RwLock<EtsRegistry>>,
+    /// not per-slot.
+    ///
+    /// Chunk 8: the field holds an owned `Arc<RwLock<EtsRegistry>>` clone rather
+    /// than an `&'a RwLock` borrow. Building the ctx is a cheap `Arc::clone`; it
+    /// carries no `'a` lifetime tie to the shared `Environment`, which is what
+    /// lets a future per-thread scheduler hold its own ctx with no borrow of the
+    /// `Arc<Environment>`. Read/write sites are unchanged: `&Arc<RwLock<_>>`
+    /// derefs to `&RwLock<_>` so `.read()` / `.write()` resolve transparently.
+    pub ets_registry: Option<Arc<RwLock<EtsRegistry>>>,
     /// The per-scheduler port table, required for port BIF dispatch.
     ///
     /// When `Some`, the dispatch loop intercepts `erlang:open_port/2`,
@@ -384,20 +388,27 @@ pub struct ProcessBifCtx<'a> {
     /// stay covariant like the other `Option<&'a _>` fields. `None` disables
     /// the `code:*` interception.
     ///
-    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: the
-    /// field holds `&Mutex<CodeServer>` rather than `&mut CodeServer`. Each
+    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: each
     /// BIF that mutates the code server acquires the mutex per-operation (not
-    /// per-slot), which is the discipline that makes `Arc<Environment>` sharing
-    /// safe across scheduler threads.
-    pub code_server: Option<&'a Mutex<dreamvm_code_server::CodeServer>>,
+    /// per-slot).
+    ///
+    /// Chunk 8: holds an owned `Arc<Mutex<CodeServer>>` clone rather than an
+    /// `&'a Mutex` borrow -- a cheap `Arc::clone` at ctx-build with no `'a` tie
+    /// to the shared `Environment`. `&Arc<Mutex<_>>` derefs to `&Mutex<_>` so
+    /// `.lock()` resolves transparently.
+    pub code_server: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     ///
-    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: holds
-    /// `&RwLock<CodePath>` rather than `&mut CodePath`. Read-only accesses
-    /// (which/where_is_file/get_path) take a read guard; mutations
-    /// (add_path*/set_path) take the write guard per-operation.
-    pub code_path: Option<&'a RwLock<dreamvm_code_server::CodePath>>,
+    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`:
+    /// read-only accesses (which/where_is_file/get_path) take a read guard;
+    /// mutations (add_path*/set_path) take the write guard per-operation.
+    ///
+    /// Chunk 8: holds an owned `Arc<RwLock<CodePath>>` clone rather than an
+    /// `&'a RwLock` borrow -- a cheap `Arc::clone` at ctx-build with no `'a` tie
+    /// to the shared `Environment`. `&Arc<RwLock<_>>` derefs to `&RwLock<_>` so
+    /// `.read()` / `.write()` resolve transparently.
+    pub code_path: Option<Arc<RwLock<dreamvm_code_server::CodePath>>>,
     /// The parsed command-line flag table read back by
     /// `init:get_argument/1` and `init:get_arguments/0`.
     ///
@@ -1876,6 +1887,7 @@ fn dispatch_init<P: SchedulingPolicy>(
 
     let root = ctx
         .code_path
+        .as_deref()
         .map(|r| r.read().unwrap())
         .as_deref()
         .and_then(derive_otp_root_from_code_path);
@@ -2472,6 +2484,7 @@ fn dispatch_erl_prim_loader(
             // unconfigured emulator.
             let dirs: Vec<Term> = ctx
                 .code_path
+                .as_deref()
                 .map(|r| r.read().unwrap())
                 .as_deref()
                 .map(|cp| {
@@ -2530,7 +2543,7 @@ fn dispatch_erl_prim_loader(
 
             // Clear form: set_primary_archive(undefined, undefined, undefined, _).
             if file_str.is_none() {
-                if let Some(rw) = ctx.code_path {
+                if let Some(rw) = ctx.code_path.as_ref() {
                     rw.write().unwrap().clear_primary_archive();
                 }
                 let empty_list = Term(Repr::Nil);
@@ -2547,7 +2560,7 @@ fn dispatch_erl_prim_loader(
 
             // Register in the code path so `which`/`read_module_bytes` can
             // resolve modules from virtual paths under the archive root.
-            if let Some(rw) = ctx.code_path {
+            if let Some(rw) = ctx.code_path.as_ref() {
                 let mut cp = rw.write().unwrap();
                 cp.set_primary_archive(archive_path, archive_bytes.clone());
                 let ebin_dirs = cp.enumerate_archive_ebin_dirs();
@@ -3074,9 +3087,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Err(Exception::badarg_no_interner()));
             };
             let atom_table = ctx.atom_table;
-            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             // code:load_file/1 forces a (re)load even if already loaded; but the
             // common boot path is ensure_loaded, and a forced reload that lands
@@ -3152,12 +3167,13 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let atom_table = ctx.atom_table;
 
             let mut errors: Vec<Term> = Vec::new();
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             for m in &modules {
                 // Skip modules that are already in the code server -- same as
                 // OTP's `erlang:module_loaded(M)` check in `prepare_ensure/2`.
                 {
-                    let server = ctx.code_server.map(|mu| mu.lock().unwrap());
+                    let server = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
                     if server.as_deref().map(|s| s.is_loaded(m)).unwrap_or(false) {
                         continue;
                     }
@@ -3167,7 +3183,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 let lower = |repr: &dreamvm_loader::ModuleRepr| {
                     dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
                 };
-                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server_arc = ctx.code_server.clone();
+                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
                 let path = path_guard.as_deref().unwrap();
                 match server.ensure_loaded(m, path, lower) {
@@ -3205,7 +3222,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             match path.which(&m) {
                 Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
@@ -3221,7 +3239,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(filename) = term_to_path_string(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             match path.where_is_file(&filename) {
                 Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
@@ -3240,7 +3259,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
             if server.is_loaded(&m) {
                 // Return the recorded source path if available; fall back to
@@ -3257,7 +3276,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         }
         // code:get_path() -> [Dir]
         ("get_path", 0) => {
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             let dirs: Vec<Term> = path
                 .get_path()
@@ -3276,7 +3296,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(dir) = term_to_path_string(&args[0]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             };
-            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
             if func_name == "add_patha" {
@@ -3293,7 +3313,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 .filter_map(|d| term_to_path_string(&d))
                 .map(std::path::PathBuf::from)
                 .collect();
-            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
             if func_name == "add_pathsa" {
@@ -3366,7 +3386,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
-            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
             if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
                 == dreamvm_code_server::LoadResult::NotPurged
@@ -3419,7 +3440,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if !dir.is_dir() {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             }
-            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             path_guard
                 .as_deref_mut()
@@ -3461,7 +3482,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //
         // OTP source: `lib/kernel/src/code_server.erl:1029`.
         ("root_dir", 0) => {
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let dir = resolve_dream_root(path_guard.as_deref());
             Some(Ok(charlist_from_str(&dir)))
         }
@@ -3473,7 +3495,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //
         // OTP source: `lib/kernel/src/code_server.erl:1027`.
         ("lib_dir", 0) => {
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let root = resolve_dream_root(path_guard.as_deref());
             let lib = format!("{root}/lib");
             Some(Ok(charlist_from_str(&lib)))
@@ -3497,7 +3520,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             let purger = dreamvm_code_server::PurgerState::new();
             let killed = {
-                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server_arc = ctx.code_server.clone();
+                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
                 let outcome = purger.purge(&m, server, ctx.table);
                 outcome.did_kill
@@ -3519,7 +3543,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             let purger = dreamvm_code_server::PurgerState::new();
             let ok = {
-                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server_arc = ctx.code_server.clone();
+                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
                 purger.soft_purge(&m, server, ctx.table)
             };
@@ -3550,7 +3575,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
             let result = match server.entry_mut(&m) {
                 None => false, // module not loaded
@@ -3621,7 +3647,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             // Register in the two-version model. Returns NotPurged when old slot
             // is occupied (OTP: `{error, not_purged}`).
-            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
             if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
                 == dreamvm_code_server::LoadResult::NotPurged
@@ -3788,7 +3815,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 prepare_one(m, b, &mut prepared, &mut errors);
             }
             for m in mods {
-                let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+                let path_arc = ctx.code_path.clone();
+                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
                 let path = path_guard.as_deref().unwrap();
                 let bytes = match path.which(&m).map(std::fs::read) {
                     Some(Ok(b)) => b,
@@ -3835,7 +3863,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
 
             // Stage 4: finish-time not_purged check.
             {
-                let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref().unwrap();
                 let np_errors: Vec<Term> = prepared
                     .iter()
@@ -3859,7 +3887,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // NotPurged here is an invariant violation, not an operational
             // error.
             for (m, dm, repr) in prepared {
-                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server_arc = ctx.code_server.clone();
+                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
                 let result = server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
                 debug_assert!(
@@ -3959,7 +3988,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // + `lib/kernel/src/code_server.erl:1427-1429` (`all_loaded/1`: ETS select
         // on `{M, _}` where `is_atom(M)`, which is every loaded module record).
         ("all_loaded", 0) => {
-            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
             // Collect {Module, Loaded} pairs for every module with a current
             // generation. Ordering is unspecified in OTP (ETS select order); we
@@ -3998,9 +4027,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP: `module_status/0` added in OTP 23.0
         // (see `lib/kernel/src/code.erl` changelog).
         ("module_status", 0) => {
-            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             // Collect every loaded module name then compute status for each.
             let modules: Vec<erly_symbols::Atom> = server
@@ -4078,9 +4108,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
-            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             let status = code_module_status(&m, server, path);
             Some(Ok(Term::atom(
@@ -4213,7 +4244,8 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
     }) else {
         return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]));
     };
-    let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+    let path_arc = ctx.code_path.clone();
+    let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
     let path = match path_guard.as_deref() {
         Some(p) => p,
         None => return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")])),
@@ -4974,8 +5006,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // Try autoload.
                         let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
                             (Some(c), Some(bt)) => {
-                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
-                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                let mut server_guard =
+                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                                let path_guard =
+                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
                                 match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
@@ -5160,8 +5194,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     None => {
                         let loaded = match ctx.as_deref_mut() {
                             Some(c) => {
-                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
-                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                let mut server_guard =
+                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                                let path_guard =
+                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
                                 match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
@@ -5234,8 +5270,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }) => {
                         let loaded = match ctx.as_deref_mut() {
                             Some(c) => {
-                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
-                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                let mut server_guard =
+                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                                let path_guard =
+                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
                                 match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
@@ -5322,8 +5360,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // before the closure is invoked from a HO BIF.
                         let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
                             (Some(c), Some(bt)) => {
-                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
-                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                let mut server_guard =
+                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                                let path_guard =
+                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
                                 match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
@@ -5461,8 +5501,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     // there is nothing to load against -> undef.
                     let loaded = match ctx.as_deref_mut() {
                         Some(c) => {
-                            let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
-                            let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                            let mut server_guard =
+                                c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                            let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
                             match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                 (Some(server), Some(path)) => inline_load_module(
                                     server,
@@ -23906,7 +23947,7 @@ mod tests {
         bif_table: &'a ProcessBifTable,
         atom_table: &'a AtomTable,
         ets_bif_table: &'a EtsBifTable,
-        ets_registry: &'a RwLock<EtsRegistry>,
+        ets_registry: Arc<RwLock<EtsRegistry>>,
     ) -> ProcessBifCtx<'a> {
         let mut ctx = ProcessBifCtx::for_test(table, bif_table, atom_table);
         ctx.ets_bif_table = Some(ets_bif_table);
@@ -23931,7 +23972,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = RwLock::new(EtsRegistry::new());
+        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
         let owner_erl = test_owner_pid();
 
         // Create an empty set table (anonymous: name is just an atom used as Tid term).
@@ -23952,7 +23993,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &reg,
+            Arc::clone(&reg),
         );
         let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_first",
@@ -23979,7 +24020,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = RwLock::new(EtsRegistry::new());
+        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
         let owner_erl = test_owner_pid();
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test_pop").unwrap());
@@ -24011,7 +24052,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &reg,
+            Arc::clone(&reg),
         );
         let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_first",
@@ -24040,7 +24081,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = RwLock::new(EtsRegistry::new());
+        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
         let owner_erl = test_owner_pid();
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_next_test").unwrap());
@@ -24069,7 +24110,7 @@ mod tests {
                 &process_bif_table,
                 &atom_table,
                 &ets_bif_table,
-                &reg,
+                Arc::clone(&reg),
             );
             dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
                 "ets_raw_first",
@@ -24089,7 +24130,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &reg,
+            Arc::clone(&reg),
         );
         let next_result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_next",
@@ -24314,14 +24355,14 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let code_server = std::sync::Mutex::new(CodeServer::new());
-        let code_path = std::sync::RwLock::new(CodePath::new());
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
         let init_args = InitArgs::new();
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&code_server);
-        ctx.code_path = Some(&code_path);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
         ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(
@@ -24391,8 +24432,8 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let code_server = std::sync::Mutex::new(CodeServer::new());
-        let code_path = std::sync::RwLock::new(CodePath::new());
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
         let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
             .parent()
             .expect("fixture dir")
@@ -24416,8 +24457,8 @@ mod tests {
         process.x_regs[0] = list;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&code_server);
-        ctx.code_path = Some(&code_path);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
         ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(
@@ -24455,8 +24496,8 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let code_server = std::sync::Mutex::new(CodeServer::new());
-        let code_path = std::sync::RwLock::new(CodePath::new());
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
         let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
             .parent()
             .expect("fixture dir")
@@ -24479,8 +24520,8 @@ mod tests {
         process.x_regs[0] = list;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&code_server);
-        ctx.code_path = Some(&code_path);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
         ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(

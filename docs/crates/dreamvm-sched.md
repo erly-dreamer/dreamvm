@@ -287,6 +287,43 @@ can depend on the other without a layer violation. `Task<P>` at layer 7
 is the correct composition point; it imports both without creating a
 cycle.
 
+### `Scheduler` field set + lock ordering (decomposition chunks 1-8)
+
+The `Scheduler` struct splits into five sub-structs plus an identity:
+
+```
+Scheduler
+├── pool: Pool<LatencyPolicy>   (PS: run queues)
+├── table: ProcessTable          (PS: process registry)
+├── env: Arc<Environment>        (SV: VM-wide shared state -- shareable)
+├── controllers: Mutex<ControllerSet>  (CTL: OTP services, e.g. the AC)
+├── io: SchedulerIo              (PS: per-scheduler I/O glue)
+└── id: SchedulerId              (per-scheduler identity, 1-based; 1 today)
+```
+
+`Environment` is `Arc<Environment>` and provably `Send + Sync` (a
+compile-gate in `environment.rs` asserts it), so it can be cloned into N
+scheduler threads. Its mutable interior is locked per-operation, never
+per-slot: `ets_registry: Arc<RwLock<EtsRegistry>>` (directory lock; data
+ops use per-table locks), `code_server: Arc<Mutex<CodeServer>>` (load/purge
+serialised), `code_path: Arc<RwLock<CodePath>>` (read-mostly),
+`modules: RwLock<ModuleRegistry>` (snapshot-clone the dispatch `Arc<HashMap>`),
+with the frozen BIF tables behind `bifs: Arc<BifDispatch>` (no lock).
+
+**Global lock ordering** (deadlock-avoidance invariant):
+
+```
+controllers -> ets_registry -> code_server -> code_path -> modules
+```
+
+`controllers` is the outermost lock; never acquire it while holding any
+`Environment` lock. At N=1 every lock is uncontended, so the behaviour is
+byte-identical to the prior borrow-based scheduler. The N>1 runtime (spawning
+the scheduler threads, cross-scheduler send/migration, shared halt) is the
+multi-scheduler runtime program (ADR 0014), which depends on this decomposition
+but is separate from it. See
+`docs/design/scheduler-environment-decomposition.md`.
+
 ## ProcessTable threading for BIFs (B3)
 
 B3's process BIFs (`spawn/1,3`, `send/2,3`, `link/1`, `monitor/2,3`,

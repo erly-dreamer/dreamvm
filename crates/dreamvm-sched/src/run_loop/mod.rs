@@ -313,7 +313,7 @@ impl Scheduler {
                 lists_ho_bif_table: Some(&self.env.bifs.lists_ho_bif_table),
                 maps_ho_bif_table: Some(&self.env.bifs.maps_ho_bif_table),
                 ets_bif_table: Some(&self.env.bifs.ets_bif_table),
-                ets_registry: Some(&self.env.ets_registry),
+                ets_registry: Some(Arc::clone(&self.env.ets_registry)),
                 ets_ho_bif_table: Some(&self.env.bifs.ets_ho_bif_table),
                 ssl_ho_bif_table: Some(&self.env.bifs.ssl_ho_bif_table),
                 // Snapshot the dispatch table: read lock held only for the
@@ -323,8 +323,8 @@ impl Scheduler {
                 module_table: Some(Arc::clone(
                     self.env.modules.read().unwrap().dispatch_table(),
                 )),
-                code_server: Some(&self.env.code_server),
-                code_path: Some(&self.env.code_path),
+                code_server: Some(Arc::clone(&self.env.code_server)),
+                code_path: Some(Arc::clone(&self.env.code_path)),
                 loaded_modules: Vec::new(),
                 init_args: Some(init_args_arc),
                 // Port BIF dispatch: wire the port table so open_port/2,
@@ -334,8 +334,13 @@ impl Scheduler {
                 halt_request: Some(&mut self.io.pending_halt),
                 persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {
+                    // N=1 today: one scheduler thread, SMP disabled. The id is
+                    // sourced from self.id (SchedulerId::FIRST == 1) so it tracks
+                    // the real per-scheduler identity rather than a literal. The
+                    // multi-scheduler runtime (ADR 0014) supplies count > 1 and
+                    // smp_support = true.
                     scheduler_count: 1,
-                    scheduler_id: 1,
+                    scheduler_id: self.id.get(),
                     smp_support: false,
                     dist_buf_busy_limit: self
                         .env

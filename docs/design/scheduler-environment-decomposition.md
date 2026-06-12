@@ -601,21 +601,54 @@ is now the discipline; full test suite green (`cargo test --workspace`);
 
 Commit: `refactor(interp,sched): ProcessBifCtx holds lock handles, locks per-op (decomposition chunk 7 / H1)`.
 
-### Chunk 8: `env: Arc<Environment>` + `SchedulerId`
+### Chunk 8: `env: Arc<Environment>` + `SchedulerId` -- LANDED
 
-The flip. `Scheduler::env: Environment` becomes `env: Arc<Environment>`;
-`build()` constructs the `Arc`; add `id: SchedulerId`. Wire real
-`scheduler_info` (count/id/smp_support, fixing the `multi_scheduling`
-parity bug, `key-parity-sweep-2026-06-12.md:74`). Still **one** scheduler
-constructed at this point -- this chunk only changes ownership, not
-cardinality, so it is fully testable single-stream. Every accessor that
-returned `&self.env.X` now returns through the `Arc` (mostly unchanged --
-deref coercion handles `&Arc<Environment> -> &Environment`).
+The flip. `Scheduler::env: Environment` became `env: Arc<Environment>`;
+`build()` constructs the `Arc`; `id: SchedulerId` added (`SchedulerId::FIRST`
+== 1 for the single scheduler the VM constructs today, matching OTP's 1-based
+numbering). Still **one** scheduler constructed -- this chunk changed ownership,
+not cardinality, and is fully testable single-stream. Accessors that returned
+`&self.env.X` are unchanged: deref coercion handles `&Arc<Environment> ->
+&Environment`, and the two `&RwLock<EtsRegistry>` accessors deref the inner
+`Arc` transparently.
 
-DoD: `env` is `Arc`-wrapped; one scheduler still constructed; the whole
-suite green; `cargo xtask check-layers` clean; `just preflight` green.
+The three `ProcessBifCtx` fields that Chunk 7 left as `&'a RwLock<>` / `&'a
+Mutex<>` shared-ref borrows of the lock objects (`ets_registry`, `code_server`,
+`code_path`) became owned `Arc<RwLock<>>` / `Arc<Mutex<>>` clones, dropping the
+`'a` lifetime constraint on those fields entirely. The matching `Environment`
+fields are now `Arc<RwLock<EtsRegistry>>`, `Arc<Mutex<CodeServer>>`,
+`Arc<RwLock<CodePath>>`; the per-slot ctx-build is a cheap `Arc::clone`. This is
+the change that lets a future scheduler thread hold its own ctx with no borrow
+of the shared `Environment`. At the BIF call sites the field-type change is
+transparent: `&Arc<Lock<_>>` derefs to `&Lock<_>` so `.read()` / `.write()` /
+`.lock()` resolve unchanged; sites that previously relied on the `Copy`-ness of
+`&Lock` (`Option::map(|l| l.lock())`, `if let Some(l) = ctx.code_server`) switch
+to `.as_deref()` (yielding `Option<&Lock>`), and the load-path sites that hold a
+guard across a later `&mut ctx` (`splice_and_track_loaded`) clone the `Arc`
+into a local first so the guard borrows the local, not `ctx`.
 
-Commit: `refactor(sched): share Environment via Arc, add SchedulerId`.
+`Environment` is now provably `Send + Sync`: a dependency-free
+`assert_send_sync::<Environment>()` compile-gate in `environment.rs` is the
+precondition for the `Arc` share (every field reduces to `Arc<T: Send+Sync>` /
+`RwLock<T: Send>` / `Mutex<T: Send>` / atomic; no `Send+Sync` gap had to be
+fixed). `scheduler_info` now sources `scheduler_id` from `self.id` rather than a
+literal `1`; `scheduler_count` stays 1 and `smp_support` stays false at N=1
+(those flip to N / true with the multi-scheduler runtime, which supplies the
+real cardinality -- not this chunk).
+
+`code_path_mut` changed from `&mut self -> &mut CodePath` (which relied on
+`RwLock::get_mut`, unavailable through `Arc`) to `&self -> RwLockWriteGuard<'_,
+CodePath>` (a per-op write lock). All call sites use the chained
+`code_path_mut().method(...)` form, transparent to the guard via `DerefMut`.
+
+DoD met: `env` is `Arc`-wrapped; the three ctx lock-handle fields are owned
+`Arc` clones (no `'a` borrow of `Environment`); `SchedulerId` wired; one
+scheduler still constructed; `Environment: Send + Sync` asserted; full
+`cargo test --workspace` green (5531 passed, 0 failed); `just gate` clean.
+**The decomposition is complete (chunks 1-8 done); the multi-scheduler runtime
+(ADR 0014 / R1-R6) is unblocked.**
+
+Commit: `refactor(sched): Arc<Environment> + SchedulerId -- decomposition chunk 8 (shareable env)`.
 
 ### After Chunk 8: multi-scheduler runtime (separate series)
 

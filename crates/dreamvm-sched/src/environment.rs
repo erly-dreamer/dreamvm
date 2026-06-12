@@ -196,7 +196,13 @@ pub struct Environment {
     /// No lock is held across an ETS BIF dispatch call or across a fold
     /// snapshot; the read guard is dropped before re-entering the interpreter
     /// to eliminate any risk of re-entrant acquisition.
-    pub ets_registry: RwLock<EtsRegistry>,
+    ///
+    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
+    /// `Arc<RwLock<EtsRegistry>>` clone (a cheap `Arc::clone`, no borrow of the
+    /// shared `Environment`). With `Environment` now `Arc<Environment>`, the
+    /// `&Environment` reached through the outer `Arc` cannot hand out an
+    /// `&'a RwLock` tied to a slot; the inner `Arc` clone is the share handle.
+    pub ets_registry: Arc<RwLock<EtsRegistry>>,
 
     /// Per-Scheduler module + export view (Phase 1 of the dreamvm-sched
     /// god-object decomposition; see `docs/design/sched-decomposition.md`).
@@ -236,7 +242,10 @@ pub struct Environment {
     ///
     /// Lock ordering (per the design doc):
     ///   controllers -> ets_registry -> **code_server** -> code_path -> modules
-    pub code_server: Mutex<CodeServer>,
+    ///
+    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
+    /// `Arc<Mutex<CodeServer>>` clone instead of an `&'a Mutex` borrow.
+    pub code_server: Arc<Mutex<CodeServer>>,
 
     /// The ordered list of `ebin` directories searched for `<module>.beam`.
     ///
@@ -248,7 +257,10 @@ pub struct Environment {
     ///
     /// Lock ordering (per the design doc):
     ///   controllers -> ets_registry -> code_server -> **code_path** -> modules
-    pub code_path: RwLock<CodePath>,
+    ///
+    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
+    /// `Arc<RwLock<CodePath>>` clone instead of an `&'a RwLock` borrow.
+    pub code_path: Arc<RwLock<CodePath>>,
 
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Arc<PtTable>,
@@ -354,10 +366,10 @@ impl Environment {
         Self {
             atom_table,
             bifs,
-            ets_registry: RwLock::new(ets_registry),
+            ets_registry: Arc::new(RwLock::new(ets_registry)),
             modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
-            code_server: Mutex::new(CodeServer::new()),
-            code_path: RwLock::new(CodePath::new()),
+            code_server: Arc::new(Mutex::new(CodeServer::new())),
+            code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
@@ -368,3 +380,21 @@ impl Environment {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Send + Sync gate (Chunk 8)
+// ---------------------------------------------------------------------------
+
+/// Compile-time proof that `Environment` is `Send + Sync`, the precondition for
+/// wrapping it in `Arc<Environment>` and sharing it across scheduler threads
+/// (Chunk 8 of `docs/design/scheduler-environment-decomposition.md`).
+///
+/// Every field reduces to a `Send + Sync` building block: `Arc<T: Send + Sync>`,
+/// `RwLock<T: Send>`, `Mutex<T: Send>`, or an atomic. If a future field
+/// introduces a non-`Sync` interior (e.g. a stray `Rc` or `Cell`), this fails to
+/// compile loudly here rather than silently blocking the `Arc<Environment>`
+/// share. Dependency-free equivalent of `static_assertions::assert_impl_all!`.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Environment>();
+};

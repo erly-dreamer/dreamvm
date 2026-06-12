@@ -107,7 +107,7 @@ pub use task::Task;
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -313,6 +313,35 @@ pub struct NoprocReply {
 }
 
 // ---------------------------------------------------------------------------
+// SchedulerId
+// ---------------------------------------------------------------------------
+
+/// Per-scheduler identity (`1..=N`), the home for future per-scheduler state
+/// and `erlang:system_info(scheduler_id)`-style queries.
+///
+/// OTP numbers schedulers `1..=erlang:system_info(schedulers)`
+/// (`erts/emulator/beam/erl_process.h` -- `ErtsSchedulerData.no`). DREAM
+/// mirrors that 1-based numbering: the single scheduler the VM constructs today
+/// is `SchedulerId(1)`. The `N > 1` use (multiple scheduler threads, each with
+/// its own id) is the multi-scheduler runtime program (ADR 0014 / R1-R6 in
+/// `docs/design/multi-scheduler-runtime.md`), not this chunk. Chunk 8 only
+/// gives the scheduler a home for the id; it spawns no threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SchedulerId(pub u32);
+
+impl SchedulerId {
+    /// The id of the single scheduler the VM constructs today. 1-based to match
+    /// OTP's `1..=schedulers` numbering.
+    pub const FIRST: SchedulerId = SchedulerId(1);
+
+    /// The raw 1-based scheduler number (the value
+    /// `erlang:system_info(scheduler_id)` returns).
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Scheduler
 // ---------------------------------------------------------------------------
 
@@ -338,10 +367,15 @@ pub struct Scheduler {
     table: ProcessTable,
     /// VM environment: atoms, BIF tables, ETS registry, module registry,
     /// code server, code path, persistent terms, and VM-wide registries.
-    /// Bundled here as the first step toward `Arc<Environment>` for
-    /// multi-scheduler sharing (Phase 3 of the god-object decomposition;
-    /// see `docs/design/sched-decomposition.md`).
-    env: Environment,
+    ///
+    /// `Arc<Environment>` (decomposition chunk 8): the VM-wide shared state is
+    /// now a shareable handle. At N=1 (today) exactly one `Arc` exists and the
+    /// behaviour is byte-identical to the prior owned `Environment` -- an
+    /// uncontended `RwLock`/`Mutex` on a single thread changes nothing
+    /// observable. The multi-scheduler runtime (ADR 0014) clones this `Arc`
+    /// into N scheduler threads; that program is separate from this chunk.
+    /// See `docs/design/scheduler-environment-decomposition.md` Chunk 8.
+    env: Arc<Environment>,
     /// OTP-service controllers bundled together (Phase 4 of the god-object
     /// decomposition). Holds the `ApplicationController` and any future
     /// controller-shaped state that belongs to OTP services rather than the
@@ -367,6 +401,14 @@ pub struct Scheduler {
     /// All are per-scheduler at v0.6. See `docs/design/sched-decomposition.md`
     /// Phase 5 and `crates/dreamvm-sched/src/io.rs`.
     io: SchedulerIo,
+    /// Per-scheduler identity (`1..=N`); `SchedulerId::FIRST` (1) for the single
+    /// scheduler the VM constructs today.
+    ///
+    /// The home for future per-scheduler state and the
+    /// `erlang:system_info(scheduler_id)` answer. Wired minimally in Chunk 8
+    /// (field + accessor + `scheduler_info`); the `N > 1` use is the
+    /// multi-scheduler runtime program (ADR 0014), not this chunk.
+    id: SchedulerId,
 }
 
 impl Scheduler {
@@ -499,9 +541,13 @@ impl Scheduler {
         Self {
             pool: Pool::new(),
             table,
-            env,
+            env: Arc::new(env),
             controllers,
             io: SchedulerIo::new(),
+            // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
+            // OTP's 1-based scheduler numbering. The multi-scheduler runtime
+            // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
+            id: SchedulerId::FIRST,
         }
     }
 
@@ -609,8 +655,8 @@ impl Scheduler {
     /// (`-pa` / `-pz` / `ERL_LIBS` / `dream.toml [code]` / `.boot {path}`) so
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
-    pub fn code_path_mut(&mut self) -> &mut CodePath {
-        self.env.code_path.get_mut().expect("code_path lock")
+    pub fn code_path_mut(&self) -> RwLockWriteGuard<'_, CodePath> {
+        self.env.code_path.write().expect("code_path lock")
     }
 
     /// Read-only access to the runtime code search path (D1b).
@@ -621,6 +667,16 @@ impl Scheduler {
     /// Read-only access to the runtime code-server registry (D1b).
     pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
         self.env.code_server.lock().unwrap()
+    }
+
+    /// This scheduler's identity (`1..=N`; `SchedulerId::FIRST` today).
+    ///
+    /// The source of truth for `erlang:system_info(scheduler_id)` and the
+    /// future per-scheduler state keying. Single-scheduler today (always 1);
+    /// the multi-scheduler runtime (ADR 0014) mints `2..=N` for the extra
+    /// threads.
+    pub fn scheduler_id(&self) -> SchedulerId {
+        self.id
     }
 
     /// Access the port table for opening ports.

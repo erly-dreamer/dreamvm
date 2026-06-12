@@ -67,7 +67,7 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 fn sched_with_code_path(dir: &std::path::Path) -> Scheduler {
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_persistent_term());
+    let sched = Scheduler::new(AtomTable::default(), bif_table_with_persistent_term());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched
 }
