@@ -89,6 +89,56 @@ wrapper) is the shape.
   consumer exists; with pg as the sole host this milestone, a generic trait
   would be a single-user abstraction (a "costume" per simplicity.md). Revisit
   when a second `erly-*-host-tokio` needs the same supervision wrapper.
+  **The second consumer is now named: the `file_server_2` host** (Chain A; see
+  the decided seam below). When that lands, the supervision shape (tokio task +
+  `RustProcess` lifecycle + async<->sync mpsc/oneshot bridge) is shared between
+  pg and file; whether that justifies extracting a generic trait or stays two
+  concrete adapters is a judgment to make *at* the file-host chunk, not before.
+
+### `file_server_2` host seam -- DECIDED (2026-06-12)
+
+The `erly-file-host` open question (plan.md) is settled. The erly
+`FileHost` (`erly-file-host-core`, ADR-0034 substrate-generic over
+`NodeSubstrate`) and DREAM's K1 async-BIF trap/resume convention do
+**not** conflict; they meet at two different boundaries:
+
+- **Host-loop side (this crate).** erly's `FileHost` is a
+  driver-supplied-waiting host: its drive loop is
+  `host.mailbox().recv().await` then `host.handle_event(&mut sub, ev)`
+  (`erly-file-host-tokio::handle_mailbox_event`). That loop runs inside a
+  tokio task supervised by a DREAM `RustProcess`, registered as the
+  `file_server_2` named process -- the **exact pg-host pattern this crate
+  already implements** (`task::run` + `SupervisedPgHost`). DREAM
+  implements `NodeSubstrate` once (already done here for pg via
+  `erly-node-tokio`'s Mode-A node) and the file host wires in for free.
+  Inbound `'$gen_call'` envelopes arrive on the host's `AsyncMailbox`;
+  the host serves them against a sandbox `FileRoot` via `std::fs` and
+  replies via `NodeSubstrate::reply_gen_call`. erly does **not** expose a
+  future-shaped surface DREAM `Trap`s on, and it does not need to: the
+  host loop owns its own waiting.
+
+- **Caller side (interp + sched, unchanged).** A BEAM process executing
+  `gen_server:call(file_server_2, {open, Name, Modes})` blocks on the
+  *reply message*, which is ordinary mailbox-receive scheduling -- it
+  parks on `receive` like any `gen_server:call`, **not** on a
+  `BifReturn::Trap`. The trap/resume model is for a BIF body that owns an
+  in-flight future (socket recv, pg query); `file_server_2` is a
+  registered gen_server, so its concurrency is the process model's, not a
+  trap's. No new trap future is introduced for the registered-process
+  path.
+
+So the adapter is: **this crate (`dreamvm-host-runtime`) grows a
+`SupervisedFileHost` alongside `SupervisedPgHost`** -- same tokio-task +
+`RustProcess` + async<->sync bridge. The pure `prim_file:*` BIFs in
+`dreamvm-bif-file` (whole-file read/write, stat) keep their existing
+direct-`fs_ops` path (no registered process needed); `file:open/2` and the
+Pid-device streaming surface route through the registered `file_server_2`
+process once it boots under the kernel supervisor (Chain A). Long-running
+positioned/streaming I/O *inside* the host still offloads to the tokio
+blocking pool exactly as the current `dreamvm-bif-file` streaming ops do
+(`BifReturn::Trap` on the calling slot), so a slow `pread` does not wedge
+the host task. erly-boundary doctrine holds: erly owns the host loop and
+file semantics; DREAM owns only the supervision + substrate wiring.
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it

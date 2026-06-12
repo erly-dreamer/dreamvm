@@ -339,6 +339,83 @@ is the remaining divergence -- documented here, not silent. Promote if a consume
 requires distinct MGF1 md (the forcing function is adding a PSS backend that
 accepts two independent digests).
 
+## Password hashing -- DECIDED (2026-06-12)
+
+The open "Password hashing strategy" backlog item is settled:
+**ship a native-Rust password-hashing surface** (option (a), the
+production answer) and **intercept the well-known community-NIF MFAs**
+so unmodified Phoenix/Elixir apps work without a C-NIF ABI.
+
+### Why this is forced
+
+Real Phoenix/Elixir auth (`mix phx.gen.auth`, the dominant path) depends
+on a password-hashing library, none of which OTP ships:
+
+- `:bcrypt_elixir` (the `phx.gen.auth` default) -- a C NIF
+  (`bcrypt_nif`).
+- `:argon2_elixir` -- a C/Rust NIF (`Argon2.Base` -> the `argon2` NIF).
+- `:pbkdf2_elixir` -- **pure Elixir over `:crypto:mac/4`**; it needs no
+  NIF and already works on DREAM via the existing `pbkdf2` / `mac` BIFs.
+  (Verify on the next acceptance touch; no new code expected.)
+
+DREAM has no C-NIF ABI (and `mix`-time NIF compilation against DREAM is
+out of v0.6 scope), so a community NIF's `:erlang.load_nif/2` fails and
+every `Bcrypt.hash_pwd_salt/1` raises. "Document as a limitation" (option
+(c)) means DREAM cannot run the single most common Elixir auth flow --
+unacceptable for a production-grade drop-in. Clear NIF-load guidance
+(option (b)) is a fallback message, not a fix.
+
+### The design
+
+1. **A native-Rust primitive crate, `dreamvm-bif-password`** (layer 6,
+   sibling to this crate). Algorithms, all from the maintained RustCrypto
+   password-hash family (same `password-hash` trait family this crate's
+   `digest`/`hmac` deps already live in):
+   - **Argon2id** via `argon2` (the OWASP-recommended default).
+   - **bcrypt** via `bcrypt` (the `phx.gen.auth` default; PHC/`$2b$`
+     output).
+   - **scrypt** via `scrypt`.
+   - PBKDF2 stays in this crate (`:crypto:mac`-backed), already present.
+
+   These crates produce/parse the standard PHC string and bcrypt
+   `$2b$`/`$2a$` encodings byte-for-byte, so a hash DREAM writes verifies
+   on C BEAM + the community NIF and vice-versa (cross-VM credential
+   round-trip is a hard requirement -- a password DB must survive a
+   VM swap).
+
+2. **Surfacing: intercept the community-NIF MFAs at the dispatch level**
+   (the established `code:*` / `prim_file:*` / `init:*` intercept pattern
+   in `dreamvm-interp`). The Elixir wrapper modules (`Bcrypt.Base`,
+   `Argon2.Base`, ...) are pure Elixir over a thin NIF module; DREAM
+   loads the wrapper `.beam` normally and intercepts only the **NIF-stub
+   MFAs** (e.g. `bcrypt_nif:*`, the `argon2` NIF entries), routing them to
+   the native impl. This keeps the wrappers' option handling / salt
+   generation / encoding exactly as the library author wrote it (so
+   library-version differences ride along) and replaces only the C kernel
+   -- the same posture as intercepting `prim_file`'s NIF surface rather
+   than reimplementing `file.erl`.
+
+   The exact NIF module/function/arity set is **pinned empirically at the
+   implementation chunk** against the actual hex packages at their
+   `mix.exs`-locked versions (do not fabricate arities from memory --
+   `mix deps.get` the packages, read their `*_nif.ex` / `*_nif.erl`, and
+   pin both argument acceptance and return shape in a test, per the
+   NIF-surface fabricated-shape lesson in test-discipline.md).
+
+3. **Fallback honesty.** For a password NIF DREAM does **not** intercept
+   (an unrecognised community lib), the `load_nif/2` failure surfaces a
+   clear, actionable error naming the supported set -- option (b) as the
+   *residual* path, not the primary one.
+
+This is additive (pure-BEAM password verification is unchanged where it
+already works via `:crypto`) and erly-boundary-clean: password hashing is
+pure BIF computation with no runtime, so by the erly-boundary test it is a
+candidate to live in **erly** long-term (a non-DREAM Rust BEAM node would
+want it too). v0.6 ships it as `dreamvm-bif-password`; a later forcing
+function migrates the primitive to erly with DREAM keeping the intercept
+wiring. Captured here so the chunk has a home; the crate scope doc lands
+with the crate (ADR 0005).
+
 ## Out of scope
 
 ### Out of domain

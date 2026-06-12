@@ -48,7 +48,14 @@ Consumed by `dreamvm-jit-cranelift` (C1).
 
 - **Tier 2 type specialisation.** Type-guarded specialised code paths
   (polymorphic inline caches, guard-tree generation) are v0.6-CONTINGENT
-  (perf bar) per the Tier 2 timing decision at C1.
+  (perf bar) per the Tier 2 timing decision at C1. **Sequencing DECIDED
+  (2026-06-12): substrate-first.** With the bar now MEASURED (4/5 workloads
+  FAIL; root cause = the 56-byte boxed `Term`, ADR 0013), this consumer is
+  pursued only *after* the substrate wins (narrow-`Term`, multi-scheduler,
+  dispatch-loop) land and the bar is RE-MEASURED, and only if the substrate
+  path still misses 1.5x. Full reasoning in
+  `docs/crates/dreamvm-jit-cranelift.md` *JIT Tier 2 trigger -- DECIDED:
+  substrate-first*.
 
 ## Out of scope
 

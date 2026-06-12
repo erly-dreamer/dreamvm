@@ -264,3 +264,35 @@ None. All C1 design questions resolved:
 - Call opcode support: deferred (interpreter fallback).
 - Y-register operands in comparison/BIF positions: deopt-to-interpreter via
   pre-scan. Tier 2 will pre-materialize Y->X before comparison ops.
+
+### JIT Tier 2 trigger -- DECIDED (2026-06-12): substrate-first
+
+The plan.md "JIT Tier 2 trigger condition" open question is settled.
+Tier 2 (type-specialized dispatch) + the `dreamvm-types` lattice consumer
+stay **CONTINGENT** and are sequenced **after** the substrate program, not
+in parallel with it. The reasoning:
+
+- The perf bar is now MEASURED, not hypothetical: 4 of 5 compute
+  workloads FAIL 1.5x (`docs/process/perf-throughput-2026-06-12.md`) --
+  fib 125x, sieve 1513x, ring 98x, gen_server 17.5x; factorial passes.
+- Three independent analyses (ADR 0013) trace the gap to a **single root
+  cause**: `Term` is a 56-byte boxed enum with manual `Clone`/`Drop`, not
+  an immediate tagged word. fib's clones are 100% `Int` clones; sieve is
+  `Box`-per-cons; 248 kB/proc is the 56-byte slot times every per-process
+  term store. This is the **interpreter's** data representation, below the
+  JIT.
+- The substrate program (narrow-`Term` N0-N5 per ADR 0013, multi-scheduler
+  decomposition, dispatch-loop A1-A5) attacks that exact cause. Tier 2 JIT
+  is a *different* lever (specializing already-emitted machine code); it
+  cannot recover the cost of a boxed `Term` that the interpreter and any
+  deopt path still pay. Spending Tier 2 effort before the rep is narrowed
+  would optimize on top of the wrong substrate.
+
+So: **land the substrate wins, RE-MEASURE the bar, and trigger Tier 2 only
+if the substrate path still misses 1.5x on a workload class.** Verified
+against `docs/stewardship/performance-bar.md` (Tier 2 is named there as
+"the lever if Tier 1 + LatencyPolicy + multi-scheduler does not meet it" --
+i.e. explicitly downstream of the substrate baseline), so deferring Tier 2
+is consistent with the bar, not a deviation from it. The `JitFrame::fcalls`
+reservation and the Y->X pre-materialization note above remain the Tier 2
+design hooks for when (if) it triggers.

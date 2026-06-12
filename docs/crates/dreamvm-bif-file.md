@@ -342,10 +342,19 @@ amendment in ADR 0012.
 
 ## Open questions
 
-- The eventual `file_server_2` host-loop shape (driver-supplied waiting via
-  `NodeSubstrate`) vs DREAM's K1 trap/resume convention -- confirm the seam
-  matches the async-BIF trap model when async file I/O is eventually wired
-  (deferred to Chain A above).
+- **DECIDED (2026-06-12).** The `file_server_2` host-loop shape
+  (driver-supplied waiting via `NodeSubstrate`) vs DREAM's K1 trap/resume
+  convention. They do not conflict: the erly `FileHost` loop runs in a
+  tokio task supervised by a DREAM `RustProcess` (the pg-host pattern in
+  `dreamvm-host-runtime`, registered as `file_server_2`); the trap model
+  lives on the **caller** side, where a BEAM process doing
+  `gen_server:call(file_server_2, ...)` parks on the reply message via
+  the process model, not on a `BifReturn::Trap`. The pure `prim_file:*`
+  BIFs here keep their existing direct-`fs_ops` path; `file:open/2` + the
+  Pid-device streaming surface route through the registered process under
+  Chain A. Full seam in `docs/crates/dreamvm-host-runtime.md`
+  (*`file_server_2` host seam -- DECIDED*). Now queued Chain-A work, not an
+  open question.
 - The `dispatch_file_bif` intercept lives in `dreamvm-interp`; if the
   `file:*` BIF surface grows substantially it may warrant moving to a
   separate intercept module. Currently co-located with the other module

@@ -412,11 +412,21 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without
   `:os_mon`, Prometheus VM metrics are missing/crash. Dependency:
   `open_port({spawn_executable, ...})` + `erlang:memory`.
-- `ets:tab2file/2` + `ets:file2tab/1` -- standard ETS persistence.
-  Used by `:cover`, dialyzer PLT, operator warm-cache scripts.
-  Current DREAM impl uses a DREAM-native ETF format that operators
-  cannot round-trip with OTP; document the divergence loudly or
-  switch to OTP's `disk_log` format.
+- `ets:tab2file/2` + `ets:file2tab/1` -- standard ETS persistence
+  (`:cover`, dialyzer PLT, operator warm-cache scripts). **DECIDED
+  (2026-06-12): switch to OTP's exact `disk_log` on-disk format** so files
+  round-trip with C BEAM (BEAM-compat is non-negotiable; the DREAM-native
+  format has zero users, so nothing to preserve). Read side is already in
+  erly (`erly-ets-snapshot` over `erly-disk-log` parses the real `.ets`
+  format) and is sans-io `std::fs` -- consumable **now**, no Chain A
+  dependency; land it first and retire the native reader. Write side needs
+  an **erly-owned** `disk_log` halt-log writer (both erly crates are
+  read-only today; the framing is fully specified by the read parser, so a
+  bounded small crate) -- also whole-file `std::fs`, **not** Chain-A-blocked.
+  Until the writer lands, `tab2file/2` may keep the native format behind a
+  loud divergence note; the decided direction is OTP-faithful both ways, no
+  dual-format pre-1.0. Full rationale + OTP source cites in
+  `docs/crates/dreamvm-ets.md` (*tab2file/file2tab on-disk format -- DECIDED*).
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
   `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
   `code:reset_coverage/1`, `code:set_coverage_mode/1` -- stubs
@@ -509,20 +519,48 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Crypto
 
-- **Password hashing strategy.** OTP doesn't ship argon2/bcrypt/scrypt;
-  community NIFs (`:argon2_elixir`, `:bcrypt_elixir`, `:comeonin`) do.
-  DREAM has no C NIF ABI. **Decision needed:** (a) ship
-  `dreamvm-bif-password` (Argon2id + bcrypt + scrypt native Rust);
-  (b) make NIF load failure surface clearly with guidance;
-  (c) document as v0.6 limitation. (a) is the right production
-  answer; (c) is the minimum acceptable.
+- **Password hashing -- DECIDED (2026-06-12): ship native + intercept the
+  community NIFs.** OTP ships no argon2/bcrypt/scrypt; the dominant Elixir
+  auth path (`mix phx.gen.auth`) depends on `:bcrypt_elixir` (default),
+  `:argon2_elixir`, or `:pbkdf2_elixir`, and DREAM has no C-NIF ABI. The
+  decision: (1) a native-Rust **`dreamvm-bif-password`** crate (Argon2id via
+  `argon2`, bcrypt via `bcrypt`, scrypt via `scrypt`; PBKDF2 stays in
+  `dreamvm-bif-crypto` over `:crypto:mac`), all RustCrypto password-hash
+  crates emitting standard PHC / `$2b$` encodings so hashes round-trip with
+  C BEAM; (2) **intercept the community libs' NIF-stub MFAs** at the
+  dispatch level (the `code:*`/`prim_file:*` intercept pattern) so the pure-
+  Elixir wrappers (`Bcrypt.Base`, `Argon2.Base`) run unchanged and only the
+  C kernel is replaced; (3) unrecognised password NIFs surface a clear
+  load-failure error naming the supported set. `:pbkdf2_elixir` is pure
+  Elixir over `:crypto` and should already work (verify, no code expected).
+  Pin the exact NIF MFAs/arities empirically against the hex packages at the
+  implementation chunk (no fabricated shapes -- test-discipline.md).
+  Full design + erly-boundary note (password hashing is pure BIF compute, an
+  erly-migration candidate long-term) in `docs/crates/dreamvm-bif-crypto.md`
+  *Password hashing -- DECIDED*. The `dreamvm-bif-password` scope doc lands
+  with the crate (ADR 0005).
 
 ## File I/O
 
-- `file_server_2` registered process. Deferred to Chain A (needs
-  OTP AC boot to spawn `file_server.beam` as a registered process).
+- **`file_server_2` registered process -- seam DECIDED (2026-06-12).**
+  The host-loop / trap-model seam (plan.md open question) is settled: spawn
+  the **erly `FileHost`** (`erly-file-host-core`, ADR-0034 substrate-generic
+  over `NodeSubstrate`) as a tokio task supervised by a DREAM `RustProcess`
+  registered as `file_server_2` -- the proven `dreamvm-host-runtime` pg-host
+  pattern (this is the second host consumer that the host-runtime *Option B*
+  deferred entry named). DREAM does **not** load OTP's `file_server.beam`; it
+  owns file semantics in Rust via erly. The K1 trap/resume convention is
+  untouched: a caller's `gen_server:call(file_server_2, ...)` parks on the
+  reply via the process model, not on a `BifReturn::Trap`. The adapter
+  (`SupervisedFileHost`) lives in `dreamvm-host-runtime`. Still Chain-A work
+  (needs OTP AC boot so the host registers under the kernel supervisor), but
+  no longer an open *design* question. Full seam in
+  `docs/crates/dreamvm-host-runtime.md` (*`file_server_2` host seam --
+  DECIDED*) + `docs/crates/dreamvm-bif-file.md` *Open questions*.
 - Async file I/O off scheduler thread (currently blocks). Trigger:
-  profiler shows file I/O blocking a scheduler thread.
+  profiler shows file I/O blocking a scheduler thread. (Long-running I/O
+  *inside* the host task offloads to the tokio blocking pool via
+  `BifReturn::Trap`, as the current streaming `prim_file` ops already do.)
 - `{time, T}` badarg parity in `prim_file:read_{file,link}_info/2`:
   unknown time value coerced to `local` instead of OTP's stat-first
   `{error, badarg}`; fix delegates time rendering to erly's
@@ -1430,7 +1468,17 @@ says it does. "We might need this someday" is not a trigger.
 
 - **JIT Tier 2** (type-specialized dispatch) + `dreamvm-types`
   lattice consumer. Trigger: Tier 1 + LatencyPolicy + multi-scheduler
-  does not meet the perf bar.
+  does not meet the perf bar. **Sequencing DECIDED (2026-06-12):
+  substrate-first.** The bar is now MEASURED (4/5 workloads FAIL) and the
+  root cause is the 56-byte boxed `Term` (ADR 0013), which the substrate
+  program (narrow-`Term`, multi-scheduler, dispatch-loop) attacks directly
+  -- a layer below the JIT. Tier 2 is NOT pursued until those substrate
+  wins land and the bar is RE-MEASURED; it triggers only if the substrate
+  path still misses 1.5x. Optimizing emitted machine code cannot recover a
+  boxed-`Term` cost the interpreter + deopt path still pay, so Tier 2 before
+  narrow-`Term` would build on the wrong substrate. Full reasoning in
+  `docs/crates/dreamvm-jit-cranelift.md` (*JIT Tier 2 trigger -- DECIDED:
+  substrate-first*).
 - **JIT y_stack model port** -- only if JIT grows cross-catch
   unwinding.
 - **JIT reduction accounting (Tier 1)** -- correctness item
@@ -1505,10 +1553,17 @@ criterion sweep against `main`. Outcome for the CONTINGENT gates:
   `dreamvm-process` per-proc floor (PCB/heap), not register file -- the
   two must land together. The old "add a peak-RSS measurement" prereq is
   CLOSED.
-- **Blocked-on-harness (cannot trigger or clear yet):** JIT Tier 2,
+- **JIT Tier 2 -- now adjudicable, sequenced substrate-first.** The C-BEAM
+  throughput oracle now exists (`scripts/perf-throughput.sh`) and says 4/5
+  workloads FAIL, so the Tier-1-misses-the-bar trigger condition is met in
+  principle. But the decided sequencing (above + the JIT scope doc) is to
+  land the substrate wins (narrow-`Term`, multi-scheduler, dispatch-loop --
+  all targeting the boxed-`Term` root cause), RE-MEASURE, and trigger Tier 2
+  only if the bar is still missed. So Tier 2 stays held, deliberately, behind
+  the substrate program -- not blocked on a missing harness.
+- **Blocked-on-harness (cannot trigger or clear yet):**
   CATree ETS, decentralized_counters, lock-free atom-table, HAMT
-  large-map -- all need harnesses that still do not exist (C BEAM
-  throughput oracle `scripts/perf-throughput.sh`, an ETS criterion
+  large-map -- all need harnesses that still do not exist (an ETS criterion
   bench, multi-scheduler contention, Phoenix-under-load load rig).
 - **Cleared / deferred-correctly:** `unsafe-gc` arena stays
   unevidenced (safe GC clears budget by wide margin); `unsafe-mailbox`

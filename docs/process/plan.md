@@ -242,14 +242,37 @@ Genuinely-undecided items only. Decided-but-not-done is
 `backlog.md`; per-crate questions live in each crate's scope-doc
 *Open questions* section.
 
-- **`erly-file-host` host-loop shape** (driver-supplied waiting)
-  vs DREAM's trap/resume convention -- confirm seam matches the
-  K1 async-BIF trap model when a v0.6 chunk drives `file_server_2`.
-- **JIT Tier 2 trigger condition.** "Perf bar measurement says
-  Tier 1 doesn't meet it" is the trigger; the exact bar shape
-  for each workload class is named in
-  `docs/stewardship/performance-bar.md`. The chunk that runs
-  the measurement is itself the trigger evaluator.
+- **DECIDED (2026-06-12).** `erly-file-host` host-loop shape vs
+  DREAM's trap/resume convention. The two conventions do **not**
+  conflict -- they meet at two different boundaries. The erly
+  `FileHost` host loop (`host.mailbox().recv().await` +
+  `handle_event`, ADR-0034 substrate-generic) runs inside a tokio
+  task supervised by a DREAM `RustProcess`, exactly the proven
+  `dreamvm-host-runtime` pg-host pattern (this is the "second host
+  consumer" that the host-runtime *Generic host-trait adapter
+  (Option B)* deferred entry named as its forcing function). The
+  trap/resume model lives on the **caller** side: a BEAM process
+  doing `gen_server:call(file_server_2, ...)` parks on the reply,
+  not on the host loop. The adapter lives in `dreamvm-host-runtime`
+  (generalised from pg-only to a small host-supervision substrate).
+  Full seam in `docs/crates/dreamvm-host-runtime.md` *Deferred ->
+  decided* + `docs/crates/dreamvm-bif-file.md` *Open questions*;
+  backlog reframed under File I/O. **Not** an open question; it is
+  queued Chain-A implementation work.
+- **DECIDED (2026-06-12).** JIT Tier 2 sequencing is
+  **substrate-first**. The perf bar is now MEASURED (4/5 workloads
+  FAIL; `docs/process/perf-throughput-2026-06-12.md`) and the three
+  converging analyses (ADR 0013) pin the root cause to the 56-byte
+  boxed `Term`, which the substrate program (narrow-Term N0-N5,
+  multi-scheduler decomposition, dispatch-loop A1-A5) targets
+  directly. Tier 2 + the `dreamvm-types` lattice stay CONTINGENT and
+  are **not** pursued until the substrate wins land and the bar is
+  RE-MEASURED; Tier 2 triggers only if the substrate path still
+  misses 1.5x. Confirmed against `docs/stewardship/performance-bar.md`
+  (narrow-Term attacks exactly the boxed-Term cause behind fib 125x /
+  sieve 1513x, so deferring Tier 2 is sound). Recorded in
+  `docs/crates/dreamvm-jit-cranelift.md` *Open questions* +
+  `docs/crates/dreamvm-types.md`.
 - **DECIDED (ADR 0013).** The narrow `Term` representation, the
   foundation-tier unsafe posture, *and* the `os:putenv`/`os:unsetenv`
   forbid-unsafe blocker are all settled by ADR 0013 (Accepted,

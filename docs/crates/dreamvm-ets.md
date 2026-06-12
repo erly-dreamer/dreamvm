@@ -172,15 +172,19 @@ is deferred.
     serialisation. DREAM continuations are pure term tuples (no embedded
     MSRef), so they survive serialisation intact; this BIF validates inputs
     and returns the continuation unchanged. OTP: `ets.erl::repair_continuation/2`.
-  - `ets:tab2file/2` -- dump a table to a file. **DREAM-native format**: a
-    magic-prefixed `term_to_binary({tab2file_v1, Info, Objects})` payload, NOT
-    OTP's `disk_log` format. The dump is round-trippable by DREAM's own
-    `file2tab/1` (preserving type, protection, named_table, keypos, and the
-    concurrency flags) but is not interoperable with OTP's `tab2file` output.
+  - `ets:tab2file/2` -- dump a table to a file. Today a **DREAM-native
+    format** (magic-prefixed `term_to_binary({tab2file_v1, Info, Objects})`,
+    NOT OTP's `disk_log` format); round-trippable by DREAM's own `file2tab/1`
+    but not interoperable with C BEAM. **DECIDED (2026-06-12): switch to OTP's
+    exact `disk_log` on-disk format** so files round-trip with C BEAM (see the
+    *tab2file/file2tab on-disk format -- DECIDED* deferred entry below).
     OTP: `ets.erl::tab2file/2,3` (disk_log-based).
-  - `ets:file2tab/1` -- restore a table written by DREAM's `tab2file/2`,
-    rebuilding the full option set from the saved `ets:info/1` snapshot.
-    Reads the DREAM-native format only (not OTP `disk_log`). OTP:
+  - `ets:file2tab/1` -- restore a table written by `tab2file/2`, rebuilding the
+    full option set from the saved `ets:info/1` snapshot. Today reads the
+    DREAM-native format only; **DECIDED: switch to OTP's `disk_log` format**.
+    The OTP-faithful **read** path is already available -- `erly-ets-snapshot`
+    (over `erly-disk-log`) parses the real `.ets` format -- so `file2tab/1` can
+    consume C-BEAM-written files even before the writer lands. OTP:
     `ets.erl::file2tab/1,2`.
 - Match-spec compiler and evaluator for the `ets:select*`/`match*` family
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
@@ -322,6 +326,47 @@ is deferred.
   from in-memory ETS.
 
 ### Deferred (with engineering reason)
+
+- **`tab2file`/`file2tab` on-disk format -- DECIDED (2026-06-12): OTP-faithful
+  `disk_log`.** DREAM ships a DREAM-native ETF format today; this is replaced by
+  OTP's exact `disk_log` halt-log internal format so `.ets` files round-trip
+  with C BEAM. Rationale: `:cover`, dialyzer's PLT, and operator warm-cache
+  scripts all read/write `.ets` files, and BEAM-compatibility is non-negotiable
+  -- an operator who dumps a table on C BEAM must restore it on DREAM and
+  vice-versa. DREAM's native format has **zero users** (pre-1.0, no backcompat
+  obligation), so there is nothing to preserve; the OTP-faithful answer wins
+  outright.
+
+  **Cost is bounded and mostly already paid in erly.** The format is a
+  `disk_log` halt-log: an 8-byte file header (`LOGMAGIC` + status word) followed
+  by per-entry frames `[u32 size][u32 BIGMAGIC][term_to_binary]` (large entries
+  >= 65528 carry an MD5-wrapped size word) -- the first entry is the ETS info
+  header tuple, then objects (OTP writes them 100 at a time via
+  `ets:select(Tab, [{'_',[],['$_']}], 100)`), then an optional
+  `['$end_of_table', InfoList]` footer when `extended_info` (`object_count` /
+  `md5sum`) is set. OTP source: `ets.erl::tab2file/3` (lines ~2777-2980),
+  `disk_log.hrl`, `disk_log_1.erl`.
+  - **Read** (`file2tab/1`): `erly-ets-snapshot::open/parse` (over
+    `erly-disk-log`) already decodes this exact format -- header tuple, objects,
+    `$end_of_table` trailer, count + MD5 verify. It is sans-io + `std::fs`, so
+    DREAM can consume it **now**, with no Chain A / `file_server_2` dependency
+    (same posture as the existing whole-file `prim_file:read_file` path).
+  - **Write** (`tab2file/2`): needs a `disk_log` halt-log **writer**, which both
+    `erly-disk-log` and `erly-ets-snapshot` explicitly defer (v0.1 is
+    read-only). Per erly-boundary doctrine the writer is **erly-owned**
+    (a `disk_log` halt-log writer + an `erly-ets-snapshot` write surface); DREAM
+    wraps it. The framing is fully specified by the read parser, so the writer is
+    a small, well-bounded crate -- not prohibitive. It is whole-file `std::fs`
+    output, so it likewise does **not** block on Chain A (`file_server_2` is a
+    convenience the path does not require; OTP's `tab2file` itself goes straight
+    to `disk_log` over the file driver, not through a streaming io_server).
+
+  Sequencing: land the OTP-faithful **read** path first (consume
+  `erly-ets-snapshot`, retire the DREAM-native reader), then the **write** path
+  once the erly `disk_log` writer lands. Until the writer exists, `tab2file/2`
+  may keep emitting the DREAM-native format behind a loud divergence note, but
+  the *decided direction* is OTP-faithful both ways; the native format is
+  removed when the writer arrives (no dual-format support pre-1.0).
 
 - **Match-spec guard language: the full `guard_tab[]` set is
   implemented.** Arithmetic
