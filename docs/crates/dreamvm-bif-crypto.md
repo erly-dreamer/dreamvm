@@ -170,12 +170,71 @@ implements an algorithm.
 - **`crypto:verify/5`** -- RSA PKCS1v1.5 and ECDSA verify. Returns `true`/`false`.
   ECDSA public keys: `[Point, Curve]`. `Data` accepts the same `iodata()` /
   `{digest, Binary}` forms as `sign/4`; a `{digest, H}` signature verifies
-  against the plaintext message and vice versa (OTP invariant).
+  against the plaintext message and vice versa (OTP invariant). The ECDSA digest
+  is **independent of the curve** -- any of `sha`/`sha224`/`sha256`/`sha384`/
+  `sha512` pairs with `secp256r1` or `secp384r1` (verified against OTP 29.0.1).
+  See "The `crypto:verify/5` -> `pkix_path_validation/3` chain" below.
 - **`crypto:verify/6`** -- `verify/5` with the RSA `Options` proplist (the
   counterpart of `sign/5`). PSS verification is strict on salt length (it honours
   the `{rsa_pss_saltlen, N}` option rather than auto-detecting). OTP-produced PSS
   signatures verify under the matching options (cross-verified KAT against OTP
   29.0.1). OTP source: `lib/crypto/src/crypto.erl:verify/6`.
+
+### The `crypto:verify/5` -> `pkix_path_validation/3` chain
+
+`public_key:pkix_path_validation/3` (and `public_key:pkix_verify/2`) are
+pure-BEAM OTP code that ships in `public_key.beam`; DREAM runs that bytecode
+directly. The **only native leaf** the chain bottoms out on is this crate's
+`crypto:verify/{5,6}`. The per-certificate call, traced through the OTP source:
+
+```
+pubkey_cert:verify_signature/4          (lib/public_key/src/pubkey_cert.erl)
+  -> public_key:verify/5                (lib/public_key/src/public_key.erl:1665)
+    -> crypto:verify(Algorithm, DigestType, PlainText, Signature, CryptoKey, Options)
+```
+
+with, per `format_verify_key/1` and `extract_verify_data/2`:
+
+- `Algorithm` = `rsa` | `ecdsa` (DSS/EdDSA/ML-DSA out of scope -- see deferred).
+- `DigestType` = the certificate signature digest atom from `pkix_sign_types/1`
+  (`sha` | `sha256` | `sha384` | `sha512`).
+- `PlainText` = the encoded TBSCertificate **plaintext DER bytes** (the
+  `iodata()` Msg form, *not* `{digest, _}`); `crypto:verify` hashes it with
+  `DigestType`.
+- `Signature` = the certificate's signature `binary()`.
+- `CryptoKey` = `[E, N]` for RSA, `[Point, CurveAtom]` for ECDSA (the curve OID
+  resolved to its atom name, e.g. `secp256r1`, by
+  `pubkey_cert_records:namedCurves/1`).
+- `Options` = `[]` for a plain cert; PSS options for an RSASSA-PSS cert.
+
+**Critical OTP-compat invariant:** for ECDSA the `DigestType` is **independent
+of the curve**. OTP/OpenSSL hash the message with whatever digest the
+certificate names, then run the curve operation over the digest, truncating it
+to the field bit-length per SEC1. Probed against OTP 29.0.1: every pairing in
+`{sha, sha224, sha256, sha384, sha512} x {secp256r1, secp384r1}` verifies. A
+P-256 leaf signed under `ecdsa-with-SHA384` is routine in web PKI, so
+`ecdsa_verify` must accept any supported digest for any wired curve. (DREAM
+previously hard-coupled `(secp256r1, sha256)` / `(secp384r1, sha384)` and raised
+`notsup` on every other pairing -- silently breaking `pkix_path_validation` at
+the leaf. Fixed: the digest is now decoupled, hashed via the named digest and
+fed to the curve's prehash-verify API, whose SEC1 truncation matches OTP for
+over- and under-sized digests -- KAT-verified against OTP 29.0.1.)
+
+**Error semantics (probed against OTP 29.0.1, fail-closed):** a bad / wrong /
+unparseable signature verifies as `false` (never a spurious `true`); a malformed
+EC public-key point (not a curve element) raises `error:badarg` ("Could not get
+ECDSA public key"); an unsupported curve raises `error:notsup`; a `{digest, H}`
+whose length mismatches the named digest raises `error:badarg`. A wrong `true`
+on an invalid signature would be a security defect; the implementation fails
+closed throughout.
+
+**In scope here:** the `crypto:verify/{5,6}` leaf for RSA and ECDSA cert
+signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic
+*above* the leaf -- name-constraint and policy processing, full
+`pkix_path_validation/3` end-to-end in the VM -- is exercised by acceptance/
+integration tests, not by this crate's unit tests. Residual chain gaps (e.g.
+DSS/EdDSA/ML-DSA leaf algorithms, RSASSA-PSS certs with distinct MGF1 md) are
+routed to the backlog.
 
 ### Supports audit
 
@@ -276,10 +335,18 @@ accepts two independent digests).
 - **Typed extension records in OTPCertificate.** Engineering reason: SAN/SubjectKeyId are
   the only extensions cert-pinning consumers need; raw DER bytes cover that use case.
   Promote when a consumer pattern-matches on parsed extension records.
-- **`public_key:pkix_path_validation/3`.** Full chain validation against a trust store.
-  Engineering reason: rustls handles chain validation for TLS; no acceptance consumer
-  does manual PKIX path validation in BEAM code. Backlog entry retained under
-  `:public_key` surface section.
+- **`public_key:pkix_path_validation/3` -- pure-BEAM chain logic above the leaf.**
+  The native `crypto:verify/{5,6}` **leaf** the chain calls is now correct for
+  RSA and ECDSA cert signatures (any digest x any wired curve -- see "The
+  `crypto:verify/5` -> `pkix_path_validation/3` chain" above), so the common
+  Phoenix / web-PKI path validates correctly. The chain *logic* itself
+  (name-constraint / policy-tree processing, end-to-end `pkix_path_validation/3`
+  run inside the VM) is OTP `public_key.beam` bytecode -- it belongs to
+  acceptance/integration tests, not this crate. Remaining leaf gaps that would
+  still break a non-standard chain: DSS / EdDSA / ML-DSA leaf algorithms (DREAM's
+  verify supports only `rsa`/`ecdsa`) and RSASSA-PSS certs that demand a distinct
+  MGF1 md (see "Bounded PSS residual"). Both raise loud (`notsup`), not a silent
+  wrong answer; routed to the backlog.
 
 ## Definition of done (v0.6 extended surface)
 
@@ -478,6 +545,13 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
   `pbkdf2_hmac` (RFC 6070 vectors). These are deterministic per-key and assert
   cross-form OTP invariants (e.g. a `{digest, H}` signature verifies against the
   plaintext message).
+- **`tests/pkix_verify_chain.rs`** pins the `crypto:verify/5` leaf that
+  `public_key:pkix_path_validation/3` drives: a matrix of OTP-29.0.1-generated
+  ECDSA vectors covering `{sha, sha224, sha256, sha384, sha512} x {secp256r1,
+  secp384r1}` (the digest-curve independence the chain requires), plus a
+  tampered-signature `false` case and a malformed-point `badarg` case. The
+  matrix is red against the pre-fix digest-curve-coupled `ecdsa_verify` (which
+  raised `notsup` on every non-default pairing).
 - **Residual oracle gap**: the value-comparison oracle does not yet carry
   cipher / AEAD / public-key / `pbkdf2` / `generate_key` known-answer vectors
   generated against OTP. Those BIFs are pinned by the round-trip and RFC-vector

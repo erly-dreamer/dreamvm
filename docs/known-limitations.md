@@ -362,14 +362,22 @@ Workaround: generate keys with `openssl` CLI and load as PEM; avoid
 runtime key generation in code targeting DREAM.
 Backlog: "`crypto:generate_key/2`" in Crypto.
 
-**MISSING: `public_key:pkix_path_validation/3`.**
-The certificate chain validation function calls `crypto:verify/5`
-which is not fully implemented. Custom certificate chain validation
-will produce wrong results.
-Workaround: use TLS via `ssl:listen/2` and `ssl:connect/3,4` where
-the chain validation is handled by rustls internally.
-Backlog: "`public_key:pkix_path_validation/3` chain broken" in
-Security primitives.
+**PARTIAL: `public_key:pkix_path_validation/3`.**
+The native leaf the chain calls per certificate -- `crypto:verify/{5,6}`
+for RSA and ECDSA signatures -- is correct (any digest paired with any
+wired curve; KAT-verified against OTP 29.0.1). The earlier breakage was
+an ECDSA `crypto:verify/5` that hard-coupled digest to curve and raised
+`notsup` on common pairings (e.g. a P-256 leaf under SHA-384), silently
+failing chain validation; that is fixed. Remaining leaf gaps that would
+still break a non-standard chain: DSS / EdDSA / ML-DSA leaf signature
+algorithms and RSASSA-PSS certs needing a distinct MGF1 md -- both raise
+loud (`notsup`), not a silent wrong answer. The pure-BEAM chain logic
+above the leaf (name-constraint / policy processing) runs OTP
+`public_key.beam` bytecode and is covered by acceptance tests, not the
+crypto unit tests.
+Workaround for the residual: use TLS via `ssl:listen/2` and
+`ssl:connect/3,4` where rustls handles chain validation internally.
+Backlog: residual leaf-algorithm gaps under the `:public_key` surface.
 
 **PARTIAL: `ssl` (client mutual TLS).**
 Server-side TLS (Bandit listener, Phoenix HTTPS, distribution over

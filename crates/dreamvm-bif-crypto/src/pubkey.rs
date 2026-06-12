@@ -1066,6 +1066,51 @@ fn rsa_verify_with_options(
 // ECDSA sign / verify
 // ---------------------------------------------------------------------------
 
+/// Hash plaintext bytes with a named OTP digest type, returning the raw digest.
+///
+/// ECDSA's message digest is **independent of the curve**: OTP/OpenSSL hash the
+/// message with whatever digest the caller (or the certificate's signature
+/// algorithm) names, then run the curve operation over the resulting digest
+/// (truncating to the field bit-length per SEC1 / RFC 6979). Verified against
+/// OTP 29.0.1: `crypto:verify(ecdsa, Dg, ...)` accepts `sha`, `sha224`,
+/// `sha256`, `sha384`, `sha512` on both secp256r1 and secp384r1.
+///
+/// Returns `None` for a digest type ECDSA does not support (the caller maps it
+/// to `notsup`, matching OTP's behaviour on an unbuilt digest).
+fn ecdsa_digest(digest_type: &str, msg: &[u8]) -> Option<Vec<u8>> {
+    use digest::Digest;
+    let out = match digest_type {
+        "sha" | "sha1" => sha1::Sha1::digest(msg).to_vec(),
+        "sha224" => sha2::Sha224::digest(msg).to_vec(),
+        "sha256" => sha2::Sha256::digest(msg).to_vec(),
+        "sha384" => sha2::Sha384::digest(msg).to_vec(),
+        "sha512" => sha2::Sha512::digest(msg).to_vec(),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Resolve the ECDSA `Data` argument to the digest bytes that the curve
+/// operation runs over, decoupled from the curve.
+///
+/// - `Plaintext(msg)`: hash `msg` with the named digest (`ecdsa_digest`).
+/// - `{digest, D}`: `D` is already the digest -- validate its length against the
+///   named digest (OTP's `get_pkey_sign_digest` `EVP_MD_size` check) and use it
+///   directly.
+///
+/// Returns `notsup` for an unsupported digest type, `badarg` for a `{digest,_}`
+/// length mismatch -- both matching OTP.
+fn ecdsa_prehash(digest_type: &str, input: &SignInput) -> Result<Vec<u8>, Exception> {
+    match input {
+        SignInput::Plaintext(msg) => ecdsa_digest(digest_type, msg)
+            .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone()))),
+        SignInput::Prehashed(prehash) => {
+            check_prehash_len(digest_type, prehash)?;
+            Ok(prehash.clone())
+        }
+    }
+}
+
 /// Left-pad a big-endian scalar to exactly `width` bytes, mirroring OTP's
 /// acceptance of a `key_integer()` private scalar of any width (OpenSSL's
 /// `EC_KEY` left-pads the BN to the field order size). `key_integer_to_biguint`
@@ -1087,12 +1132,18 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
     Ok(padded)
 }
 
+/// ECDSA sign. The digest type is independent of the curve (see `ecdsa_digest`):
+/// the message is hashed with the named digest, then the curve operation signs
+/// the digest via the prehash API. This mirrors OTP, which pairs any supported
+/// digest with any curve (e.g. a P-256 key signing under SHA-384, as web-PKI
+/// certificates routinely do).
 fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
     let dt = match &digest_type.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
+    let prehash = ecdsa_prehash(&dt, &input)?;
 
     let items = collect_list(key)?;
     if items.len() < 2 {
@@ -1104,45 +1155,46 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    match (curve.as_str(), dt.as_str()) {
-        ("secp256r1" | "prime256v1", "sha256") => {
-            use p256::ecdsa::signature::Signer;
+    let der = match curve.as_str() {
+        "secp256r1" | "prime256v1" => {
             use p256::ecdsa::signature::hazmat::PrehashSigner;
             use p256::ecdsa::{Signature, SigningKey};
             let priv_bytes = pad_scalar_be(&priv_bytes_raw, 32)?;
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig: Signature = match &input {
-                SignInput::Plaintext(msg) => sk.sign(msg),
-                SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    sk.sign_prehash(prehash)
-                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-                }
-            };
-            Ok(Term(Repr::Binary(sig.to_der().as_bytes().to_vec())))
+            let sig: Signature = sk
+                .sign_prehash(&prehash)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            sig.to_der().as_bytes().to_vec()
         }
-        ("secp384r1", "sha384") => {
-            use p384::ecdsa::signature::Signer;
+        "secp384r1" => {
             use p384::ecdsa::signature::hazmat::PrehashSigner;
             use p384::ecdsa::{Signature, SigningKey};
             let priv_bytes = pad_scalar_be(&priv_bytes_raw, 48)?;
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig: Signature = match &input {
-                SignInput::Plaintext(msg) => sk.sign(msg),
-                SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    sk.sign_prehash(prehash)
-                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-                }
-            };
-            Ok(Term(Repr::Binary(sig.to_der().as_bytes().to_vec())))
+            let sig: Signature = sk
+                .sign_prehash(&prehash)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            sig.to_der().as_bytes().to_vec()
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
-    }
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+    Ok(Term(Repr::Binary(der)))
 }
 
+/// ECDSA verify. As with `ecdsa_sign`, the digest type is independent of the
+/// curve: the message is hashed with the named digest and the curve operation
+/// verifies the resulting digest via the prehash API. This is the path
+/// `public_key:pkix_path_validation/3` drives per certificate (Msg = the TBS
+/// DER plaintext, DigestType = the certificate's signature digest), so the
+/// digest must not be constrained by the curve.
+///
+/// Error semantics match OTP 29.0.1 (probed): a malformed EC public key (point
+/// that is not a valid curve element) raises `badarg` ("Couldn't get ECDSA
+/// public key"); a bad / unparseable / wrong signature verifies as `false`
+/// (fail closed, never a spurious `true`); an unsupported curve raises `notsup`;
+/// a `{digest,_}` length mismatch raises `badarg`.
 fn ecdsa_verify(
     digest_type: &Term,
     data: &Term,
@@ -1154,6 +1206,7 @@ fn ecdsa_verify(
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
+    let prehash = ecdsa_prehash(&dt, &input)?;
     let sig_bytes = flatten_iodata(signature)?;
 
     let items = collect_list(key)?;
@@ -1169,38 +1222,29 @@ fn ecdsa_verify(
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    match (curve.as_str(), dt.as_str()) {
-        ("secp256r1" | "prime256v1", "sha256") => {
-            use p256::ecdsa::signature::Verifier;
+    match curve.as_str() {
+        "secp256r1" | "prime256v1" => {
             use p256::ecdsa::signature::hazmat::PrehashVerifier;
             use p256::ecdsa::{Signature, VerifyingKey};
+            // A malformed public-key point is a bad ARGUMENT (OTP raises badarg:
+            // "Couldn't get ECDSA public key"). A bad/unparseable signature is
+            // just a non-verifying input -- OTP returns `false`.
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig = Signature::from_der(&sig_bytes)
-                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            Ok(match &input {
-                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
-                SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    vk.verify_prehash(prehash, &sig).is_ok()
-                }
-            })
+            let Ok(sig) = Signature::from_der(&sig_bytes) else {
+                return Ok(false);
+            };
+            Ok(vk.verify_prehash(&prehash, &sig).is_ok())
         }
-        ("secp384r1", "sha384") => {
-            use p384::ecdsa::signature::Verifier;
+        "secp384r1" => {
             use p384::ecdsa::signature::hazmat::PrehashVerifier;
             use p384::ecdsa::{Signature, VerifyingKey};
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig = Signature::from_der(&sig_bytes)
-                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            Ok(match &input {
-                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
-                SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    vk.verify_prehash(prehash, &sig).is_ok()
-                }
-            })
+            let Ok(sig) = Signature::from_der(&sig_bytes) else {
+                return Ok(false);
+            };
+            Ok(vk.verify_prehash(&prehash, &sig).is_ok())
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }

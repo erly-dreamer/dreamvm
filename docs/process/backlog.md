@@ -825,10 +825,33 @@ BIFs, `mnesia` / `dets`, `logger`, `dialyzer` / `typer` stdlib deps.
 
 ### `:public_key` surface
 
-- **`public_key:pkix_path_validation/3` chain broken at
-  `crypto:verify/5`.** Silently returns wrong results rather than
-  raising undef. Document the call chain in the crypto cluster
-  explicitly.
+- **`public_key:pkix_path_validation/3` leaf -- residual non-standard
+  cert algorithms.** The `crypto:verify/{5,6}` leaf is now correct for
+  RSA + ECDSA cert signatures (any digest x any wired curve; the
+  digest-curve hard-coupling that silently raised `notsup` on common
+  pairings like P-256/SHA-384 is fixed and KAT-verified against OTP
+  29.0.1). The call chain is documented explicitly in
+  `docs/crates/dreamvm-bif-crypto.md` ("The `crypto:verify/5` ->
+  `pkix_path_validation/3` chain"). Residual leaf gaps that still break
+  a non-standard chain, each raising loud `notsup` (not a silent wrong
+  answer): (a) DSS / EdDSA (ed25519/ed448) / ML-DSA leaf signature
+  algorithms -- `crypto:verify` supports only `rsa`/`ecdsa`; (b)
+  RSASSA-PSS certs that demand a distinct MGF1 md (the `rsa` crate ties
+  MGF1 to the signing digest -- see "Bounded PSS residual"). Promote
+  per consumer: EdDSA cert chains need an ed25519/ed448 verify backend;
+  ML-DSA needs a PQC backend. Out of immediate v0.6 web-PKI scope.
+- **`crypto:verify(ecdsa, ...)` narrow error-parity residuals (pre-existing,
+  loud, never silent-wrong).** Probed against OTP 29.0.1: (a) an unknown/bogus
+  curve atom -> OTP raises `error:badarg` ("Could not get ECDSA public key"),
+  DREAM raises `error:notsup`; (b) an `md5` digest -> OTP hashes and returns
+  `false` (md5 is a built digest), DREAM raises `error:notsup` (md5 absent from
+  `ecdsa_digest`); (c) error *ordering* when both curve and digest are bad --
+  OTP resolves the key first (badarg dominates), DREAM checks the digest first.
+  All three are loud errors, not a silent wrong `true`/`false`, and exercise no
+  real web-PKI cert (md5/bogus-curve ECDSA certs do not occur). Promote only if
+  a differential-oracle parity sweep flags them. Curve coverage beyond
+  secp256r1/secp384r1 (secp521r1 is actually built in OTP-29) tracks under the
+  existing "ECDSA with curves beyond secp256r1/secp384r1" deferred item.
 - **`PrivateKeyInfo` (PKCS#8) `der_decode` gap.** `pem_decode/1`
   tags PKCS#8 entries correctly; `der_decode('PrivateKeyInfo', Der)`
   returns unknown-type. Phoenix mTLS with PKCS#8-provisioned keys
