@@ -83,7 +83,7 @@ pub fn bif_pbkdf2_hmac_5(
 /// different RustCrypto digest type so we get one HMAC type per supported
 /// algorithm. SHA-1 routes through ring like `mac.rs` does, since ring's
 /// SHA-1 does not implement the RustCrypto digest trait.
-fn pbkdf2_hmac(
+pub(crate) fn pbkdf2_hmac(
     algo: &str,
     pw: &[u8],
     salt: &[u8],
