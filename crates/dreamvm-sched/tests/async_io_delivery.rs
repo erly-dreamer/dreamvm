@@ -417,3 +417,100 @@ fn port_stdout_delivered_to_owner_mailbox() {
         .process_table_mut()
         .exit_process(&spinner, ExitReason::Normal);
 }
+
+/// Natural child EOF on a plain port (no `exit_status`, no `eof` option) must
+/// deliver the OTP-faithful default port-exit signal to the owner.
+///
+/// OTP probe (29.0.1): a trapping owner spawning a port whose child exits
+/// immediately (`/bin/true`) receives `{'EXIT', Port, normal}`. OTP source:
+/// `erts/emulator/beam/io.c` `driver_failure_eof` -> `driver_failure_term(ix,
+/// NIL, 1)` -> (no SOFT_EOF) `erts_deliver_port_exit(prt, prt->common.id,
+/// am_normal, 0, 0)`.
+#[test]
+fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
+    use dreamvm_port::PortConfig;
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut sched = scheduler();
+
+    // A trapping owner, parked in a receive.
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&owner)
+            .expect("owner live");
+        proc.flags.trap_exit = true;
+        proc.status = ProcessStatus::Waiting;
+    }
+
+    // `/bin/true` exits immediately: stdout hits EOF and the child reaps with
+    // status 0. No `exit_status`, no `eof` -- the default exit-signal path.
+    let cfg = PortConfig {
+        program: "/bin/true".to_string(),
+        binary_mode: true,
+        ..Default::default()
+    };
+    let handle = tokio::runtime::Handle::current();
+    let port = sched
+        .port_table_mut()
+        .open_port(&cfg, owner.clone(), &handle)
+        .expect("open /bin/true port");
+
+    // A spinner keeps run_one slotting while the reader task observes EOF.
+    let atom_table = AtomTable::default();
+    let (module, func) = spinner_module(&atom_table, "spinner_eof");
+    let spinner = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for _ in 0..50 {
+        sched.run_one();
+        let got = sched
+            .process_table()
+            .get(&owner)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if got {
+            break;
+        }
+    }
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let exit_msg = proc.mailbox.peek_all().into_iter().find(|m| {
+        matches!(&m.0, Repr::Tuple(e) if e.len() == 3
+            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"))
+    });
+    let exit_msg = exit_msg.expect("trapping owner must receive {'EXIT', Port, normal}");
+    if let Repr::Tuple(e) = &exit_msg.0 {
+        assert!(
+            matches!(&e[1].0, Repr::Port(p) if *p.inner() == port),
+            "element 1 must be the dying Port, got {:?}",
+            e[1]
+        );
+        assert!(
+            matches!(&e[2].0, Repr::Atom(a) if a.atom().as_str() == "normal"),
+            "natural EOF exit reason must be `normal`, got {:?}",
+            e[2]
+        );
+    }
+
+    // The terminated port must be removed from the table (OTP terminates the
+    // port on EOF; it does not linger).
+    assert!(
+        !sched.port_table_mut().port_erl_ids().any(|id| id == port),
+        "the EOF'd port must be removed from the port table"
+    );
+
+    sched
+        .process_table_mut()
+        .exit_process(&spinner, ExitReason::Normal);
+}

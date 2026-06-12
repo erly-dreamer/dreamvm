@@ -473,11 +473,15 @@ Per `docs/stewardship/scope-and-completeness.md`:
   the BIF does NOT send any message; the bang-op path
   `Port ! {Owner, {connect, NewOwner}}` sends `{Port, connected}`
   to the OLD owner. v0.6-IN; no current test consumer.
-- **`{Port, eof}` exit-signal delivery.** OTP-faithful: by default,
-  port close sends a port-exit signal to the owner; the `eof`
-  open_port option REPLACES that exit with a `{Port, eof}` message
-  instead. Default exit-signal path requires `Signal::PortExit` in
-  the process signal infrastructure; substrate gap.
+- ~~**`{Port, eof}` exit-signal delivery.**~~ DONE. By default a natural
+  child EOF sends a port-exit signal (`{'EXIT', Port, normal}` to a
+  trapping owner, silent for a non-trapping owner); the `eof` option
+  suppresses that and delivers `{Port, eof}` instead. Wired via
+  `PortMessage::Exit` + `Scheduler::deliver_port_exit_signal` (no new
+  `Signal` variant needed -- the port-exit `From` is a Port, so it
+  reuses the exit-signal trap/consume rule at the drain site rather than
+  going through the Pid-keyed signal queue). See the `## Signal /
+  process` Port-exit DONE entry for details.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
@@ -1188,12 +1192,17 @@ direction already settled.
   (Dist `DemonitorPName` does NOT need this -- it only removes a `monitors_in`
   entry on the named process; done in the live-path name/alias resolution
   chunk above.)
-- **`Signal::PortExit` on natural child EOF.** A plain spawned port hitting EOF
-  without soft-EOF should deliver `{'EXIT', Port, normal}` to a trapping owner
-  (OTP `io.c` `driver_failure_term` -> `erts_deliver_port_exit(am_normal)`);
-  DREAM emits nothing. FIX: a port-exit signal variant in sched/process wired
-  through port `drain.rs`. (The v0.3 "port owner-EOL" smell; the owner-exit
-  half is wired.)
+- ~~**`Signal::PortExit` on natural child EOF.**~~ DONE. A plain spawned port
+  hitting EOF without soft-EOF now delivers the OTP-default port-exit signal to
+  its owner: `{'EXIT', Port, normal}` to a trapping owner, silent unlink for a
+  non-trapping owner (reason `normal`), matching `io.c` `driver_failure_term` ->
+  `erts_deliver_port_exit(am_normal)`. Implemented as `PortMessage::Exit(reason)`
+  in `dreamvm-port` routed through `Scheduler::deliver_port_exit_signal` (reuses
+  the process exit-signal trap/consume rule) + `PortTable::remove_port`. The
+  `eof` (soft-eof) option still suppresses the signal and delivers `{Port, eof}`;
+  `exit_status` still fires its message first and does NOT replace the signal
+  (OTP 29.0.1 probe matrix in `docs/crates/dreamvm-port.md`). The `{Port, eof}`
+  option-message path was already implemented and is now locked in by test.
 - **pg per-scope host isolation + `demonitor/2` flush.** `PgHostHandle`
   (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
   one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope

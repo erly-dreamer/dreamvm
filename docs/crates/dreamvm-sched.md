@@ -603,8 +603,15 @@ reduction-accounting cluster (see the K3 deferral below).
   - **Ports**: `PortTable::drain_port_messages` -- which existed since v0.3 but
     was **never called** in `run_one`, so port stdout never reached a mailbox
     (the long-standing `dreamvm-port` idle-poll / delivery gap noted above) --
-    is now wired here. Each `PortMessage` becomes `{Port, {data, B}}` /
-    `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
+    is now wired here. Each mailbox `PortMessage` becomes `{Port, {data, B}}` /
+    `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`. The
+    `PortMessage::Exit(reason)` variant (natural child EOF without the `eof`
+    option) is **not** a mailbox tuple: `deliver_port_exit_signal` routes it as
+    a port-exit *signal*, reusing the process exit-signal trap/consume rule --
+    `{'EXIT', Port, normal}` to a trapping owner (note `From` is the Port, not a
+    Pid), silently consumed for a non-trapping owner on reason `normal`. The
+    terminated port is then removed via `PortTable::remove_port` (OTP
+    `terminate_port`). OTP: `erts/emulator/beam/io.c` `erts_deliver_port_exit`.
 
   Delivery uses `ProcessTable::send` (append-only; no status change) plus an
   explicit Waiting -> Runnable wake of a parked owner (the A4 park/unpark

@@ -85,6 +85,14 @@ command.
   `locking` keys (some stubbed -- see BEAM-compat deviations).
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
+- **Natural-child-EOF port-exit signal (v0.6-IN closed)**: a plain port (no
+  `eof`, no `exit_status`) delivers the OTP-default port-exit signal to its
+  owner on child EOF -- `{'EXIT', Port, normal}` to a trapping owner, silent
+  unlink for a non-trapping owner. Implemented via `PortMessage::Exit(reason)`
+  (reader task) routed through `Scheduler::deliver_port_exit_signal` reusing the
+  existing exit-signal trap/consume semantics; the terminated port is removed
+  via `PortTable::remove_port`. `exit_status` still fires first and does not
+  replace the signal; the `eof` option still suppresses it.
 - `PortTable::close_ports_for_owner`: owner-EOL hook (wired in scheduler).
 - `{packet, N}` framing: `PacketMode` enum in `PortConfig`; applied at read
   time in the stdout-reader task. Raw, N1, N2, N4, Line modes.
@@ -149,11 +157,13 @@ command.
 
 ## Test strategy
 
-- **61 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
+- **64 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
   and `cat`, write/read, close, connect, info query (including `connected` key
   and `name`-as-charlist), message shape, iodata flattening, owner-exit cleanup,
   spawn shell-mode, packet mode framing, `stderr_to_stdout` merge, `{args, [...]}`
-  badarg for spawn mode.
+  badarg for spawn mode, plus the natural-EOF port-exit trio: `Exit(Normal)`
+  emitted without options, `eof` option suppresses the exit signal, and
+  `exit_status` is followed by (not replaced by) the exit signal.
 - **3 integration / oracle tests** (tests/oracle.rs): oracle shape tests +
   `integration_cat_echo` (spawn /bin/cat, write "line\n", read back via
   `drain_port_messages`).
@@ -194,15 +204,29 @@ now merges child stderr into the port data stream (see "Implemented").
 Known divergences from C BEAM semantics. Each entry records the deviation,
 the engineering reason for deferral, and the milestone target.
 
-- **`{Port, eof}` only delivered when `eof` option is set; no exit-signal
-  without option.** PARTIAL. Correct per OTP: without the `eof` option, EOF
-  sends a port-exit signal to the owner instead. The `eof` message path is
-  implemented and working. The exit-signal delivery path (scheduler wiring for
-  the `Signal::PortExit` variant) is not yet closed; the reader task emits no
-  message when neither `eof` nor `exit_status` is set. This means the owner is
-  not notified when a port's child exits without either option. The exit-signal
-  path requires adding `Signal::PortExit` to the process signal infrastructure
-  -- v0.6-IN, tracked in backlog.
+- ~~**`{Port, eof}` only delivered when `eof` option is set; no exit-signal
+  without option.**~~ RESOLVED. Both halves are now OTP-faithful. Without the
+  `eof` option, a natural child EOF delivers a port-exit *signal* to the owner:
+  the reader task emits `PortMessage::Exit(ExitReason::Normal)`, and the
+  scheduler drain (`run_loop/drain.rs::deliver_port_exit_signal`) routes it
+  exactly like a process exit signal -- `{'EXIT', Port, normal}` to a trapping
+  owner, silently consumed for a non-trapping owner (reason `normal`). The
+  terminated port is removed from the table (`PortTable::remove_port`, OTP
+  `terminate_port`). The exit signal fires regardless of the `exit_status`
+  option, which only *adds* the `{Port, {exit_status, N}}` message ahead of the
+  signal (OTP probe 29.0.1; matches Case 3/4 below). The `eof` (soft-eof)
+  option suppresses the exit signal and delivers `{Port, eof}` instead (OTP:
+  `driver_failure_term` with the `SOFT_EOF` state flag). OTP source:
+  `erts/emulator/beam/io.c` `driver_failure_eof` -> `driver_failure_term(ix,
+  NIL, 1)` -> `erts_deliver_port_exit(prt, prt->common.id, am_normal, 0, 0)`.
+
+  OTP 29.0.1 probe matrix (`exit_status` x `trap_exit` x `eof` -> owner sees):
+  | exit_status | eof | trapping owner          | non-trapping owner       |
+  | ----------- | --- | ----------------------- | ------------------------ |
+  | no          | no  | `{'EXIT',Port,normal}`  | (silent; owner survives) |
+  | yes         | no  | `{Port,{exit_status,N}}` then `{'EXIT',Port,normal}` | `{Port,{exit_status,N}}` then silent |
+  | no          | yes | `{Port,eof}` (port may stay open) | `{Port,eof}` |
+  | yes         | yes | `{Port,{exit_status,N}}` then `{Port,eof}` | same |
 
 - **`{connect, Pid}` option in `port_command/2`.** Not implemented. OTP supports
   `port_command(Port, {command, {connect, Pid}})` as a command-form of ownership

@@ -223,6 +223,23 @@ impl PortTable {
         out
     }
 
+    /// Remove a terminated port's entry without killing/reaping a child.
+    ///
+    /// Used by the scheduler when a port reports natural child EOF
+    /// (`PortMessage::Exit`): the child was already reaped by the reader task,
+    /// so the port entry is simply dropped. Unlike [`Self::close_port`], this
+    /// does not call [`Port::close`] (no child kill, no `{Port, closed}`
+    /// follow-up) -- the port is already dead.
+    ///
+    /// Returns `true` if a port was removed, `false` if the id was unknown
+    /// (already removed -- e.g. a concurrent `port_close/1`).
+    ///
+    /// OTP: the terminated port is removed from the port table in
+    /// `erts_deliver_port_exit` -> `terminate_port` (`erts/emulator/beam/io.c`).
+    pub fn remove_port(&mut self, port_id: u64) -> bool {
+        self.ports.remove(&port_id).is_some()
+    }
+
     /// Iterate over the `erly_symbols::Port` identifiers of all open ports.
     ///
     /// Returns one `ErlPort` per open port, in unspecified order (matching OTP's

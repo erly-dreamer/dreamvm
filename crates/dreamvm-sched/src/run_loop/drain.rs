@@ -828,11 +828,32 @@ impl Scheduler {
         for (port, owner_pid, msg) in port_msgs {
             // Skip if the owner has already exited.
             if self.table.get(&owner_pid).is_none() {
+                // The port may still be lingering after a natural EOF whose
+                // owner has since died; drop its table entry so it does not
+                // leak. (`close_ports_for_owner` already ran on owner exit for
+                // ports that were still open then, but an EOF event can arrive
+                // a slot later.)
+                if matches!(msg, PortMessage::Exit(_)) {
+                    self.io.port_table.remove_port(port.id());
+                }
                 continue;
             }
-            let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
-            let msg_term = self.port_message_term(&port_term, &msg);
-            self.deliver_to_mailbox(&owner_pid, msg_term);
+            match msg {
+                // Natural child EOF without the `eof` option: the port
+                // terminates and the owner receives a port-exit *signal*, not a
+                // mailbox tuple. OTP: `erts_deliver_port_exit(prt,
+                // prt->common.id, am_normal, 0, 0)` (`io.c`).
+                PortMessage::Exit(reason) => {
+                    self.deliver_port_exit_signal(&port, &owner_pid, reason);
+                    // The terminated port leaves the table (OTP `terminate_port`).
+                    self.io.port_table.remove_port(port.id());
+                }
+                other => {
+                    let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
+                    let msg_term = self.port_message_term(&port_term, &other);
+                    self.deliver_to_mailbox(&owner_pid, msg_term);
+                }
+            }
         }
 
         // --- OS signals (os:set_signal/2 with handle) ---
@@ -1021,7 +1042,54 @@ impl Scheduler {
                 port_term.clone(),
                 self.intern_atom("closed"),
             ])),
+            // `Exit` is a port-exit signal, not a mailbox tuple. The drain loop
+            // routes it to `deliver_port_exit_signal` before reaching here.
+            PortMessage::Exit(_) => {
+                unreachable!("PortMessage::Exit is handled as a signal, not a mailbox term")
+            }
         }
+    }
+
+    /// Deliver a port-exit signal to the port's owner on natural child EOF.
+    ///
+    /// OTP routes this through `erts_deliver_port_exit(prt, prt->common.id,
+    /// reason, ...)` (`erts/emulator/beam/io.c`), which is the port analogue of
+    /// a link-propagated process exit. The owner's `trap_exit` flag decides the
+    /// outcome, exactly as for a process exit signal
+    /// (`erl_proc_sig_queue.c::handle_exit_signal`):
+    ///
+    /// - **Trapping owner**: the signal becomes an `{'EXIT', Port, Reason}`
+    ///   message in the mailbox. Note `From` is the *Port*, not a Pid.
+    /// - **Non-trapping owner, reason `normal`**: silently consumed -- the
+    ///   owner does not die and receives no message (the port link is simply
+    ///   removed). This is the common case for a clean child EOF.
+    /// - **Non-trapping owner, abnormal reason**: the owner exits with that
+    ///   reason. (Natural EOF only ever produces `normal`; the abnormal arm is
+    ///   here for faithfulness to the general port-exit contract, e.g. a future
+    ///   `driver_failure_atom` path.)
+    fn deliver_port_exit_signal(
+        &mut self,
+        port: &erly_symbols::Port,
+        owner_pid: &ErlPid,
+        reason: ExitReason,
+    ) {
+        let trapping = self
+            .table
+            .get(owner_pid)
+            .map(|p| p.flags.trap_exit)
+            .unwrap_or(false);
+
+        if trapping {
+            let exit_atom = self.intern_atom("EXIT");
+            let port_term = Term(Repr::Port(dreamvm_term::Port::new(port.clone())));
+            let reason_term = reason.into_term(&self.env.atom_table);
+            let msg = Term(Repr::Tuple(vec![exit_atom, port_term, reason_term]));
+            self.deliver_to_mailbox(owner_pid, msg);
+        } else if !reason.is_normal() {
+            // Non-trapping owner, abnormal reason: the owner dies with it.
+            self.table.exit_process(owner_pid, reason);
+        }
+        // Non-trapping owner + `normal`: silently consumed (owner survives).
     }
 
     /// Drain spawn intents from the `ProcessTable` and create `Task<P>`s.

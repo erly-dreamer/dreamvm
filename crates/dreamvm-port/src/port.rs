@@ -43,6 +43,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use dreamvm_error::{BifReturn, Exception};
+use dreamvm_process::ExitReason;
 use dreamvm_term::Term;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -127,9 +128,10 @@ pub struct PortConfig {
     /// OTP: when `eof` is set, the port is not closed at EOF and a
     /// `{Port, eof}` message is sent to the owner instead of an exit signal
     /// (`erts/preloaded/src/erlang.erl` line 7960, `eof` option docs).
-    /// When `false` (the default), EOF closes the port and sends an exit
-    /// signal to the owner (scheduler wiring for the exit-signal path defers
-    /// to G1; see BEAM-compat deviation note in the scope doc).
+    /// When `false` (the default), EOF closes the port and sends a port-exit
+    /// signal (`{'EXIT', Port, normal}` to a trapping owner) to the owner --
+    /// wired through `PortMessage::Exit` and the scheduler's
+    /// `deliver_port_exit_signal`.
     pub eof: bool,
 
     /// `true` when the `exit_status` option was passed.
@@ -173,19 +175,33 @@ pub struct PortConfig {
 ///
 /// OTP message shapes (all cite `erts/emulator/beam/io.c`):
 /// - `{Port, {data, Bytes}}` -- stdout data arrived.
-/// - `{Port, eof}` -- stdout reached EOF (child closed its write end).
-/// - `{Port, {exit_status, N}}` -- child exited with status `N`.
-/// - `{Port, closed}` -- port was closed (by owner or by child exit).
+/// - `{Port, eof}` -- stdout reached EOF (child closed its write end), only
+///   with the `eof` (soft-eof) open_port option.
+/// - `{Port, {exit_status, N}}` -- child exited with status `N` (only with the
+///   `exit_status` option).
+/// - `{Port, closed}` -- port was closed (by `port_close/1` or owner exit).
+/// - `Exit` -- the port terminated on natural child EOF without the `eof`
+///   option. Carries an [`ExitReason`] (`normal` for a clean EOF). This is
+///   *not* a mailbox message: the scheduler converts it into a port-exit
+///   signal to the owner (`{'EXIT', Port, Reason}` to a trapping owner, or a
+///   silent unlink for a non-trapping owner on a `normal` reason). OTP:
+///   `driver_failure_eof` -> `driver_failure_term(ix, NIL, 1)` ->
+///   `erts_deliver_port_exit(prt, prt->common.id, am_normal, 0, 0)`.
 #[derive(Debug, Clone)]
 pub enum PortMessage {
     /// Stdout data arrived from the child.
     Data(Vec<u8>),
-    /// Child stdout closed (EOF on the pipe).
+    /// Child stdout closed (EOF on the pipe). Emitted only with the `eof`
+    /// (soft-eof) option; otherwise EOF produces an [`Exit`](Self::Exit).
     Eof,
     /// Child exited with the given status code.
     ExitStatus(i32),
     /// Port was closed (port_close/1 or owner exit).
     Closed,
+    /// The port terminated on natural child EOF (no `eof` option). Carries the
+    /// port-exit reason (`ExitReason::Normal` for a clean EOF). Delivered to
+    /// the owner as a port-exit *signal*, not a mailbox tuple.
+    Exit(ExitReason),
 }
 
 // ---------------------------------------------------------------------------
@@ -354,11 +370,14 @@ impl Port {
         // 1. Reads stdout into Data messages (framed per `config.packet`).
         // 2. After EOF, awaits child.wait() and conditionally emits ExitStatus
         //    (only when the `exit_status` open_port option was set).
-        // 3. Conditionally emits Eof (only when the `eof` open_port option was
-        //    set; otherwise the port-exit-signal path applies -- scheduler
-        //    wiring defers to G1, see scope doc BEAM-compat deviation).
+        // 3. On EOF, with the `eof` (soft-eof) option emits `Eof` and the port
+        //    stays open; without it emits `Exit(Normal)` -- the port-exit
+        //    signal the scheduler delivers to the owner and then terminates the
+        //    port. `exit_status` and the exit signal are independent: with
+        //    `exit_status` the `ExitStatus` message precedes the `Exit` signal.
         //
-        // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line 3353.
+        // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line 3353;
+        // `driver_failure_eof` / `erts_deliver_port_exit` for the EOF signal.
         if let Some(stdout) = stdout {
             let want_eof = config.eof;
             let want_exit_status = config.exit_status;
@@ -382,12 +401,28 @@ impl Port {
                     {
                         notify_for_task.notify_one();
                     }
-                    if want_eof && tx.send(PortMessage::Eof).await.is_ok() {
-                        notify_for_task.notify_one();
+                    if want_eof {
+                        // `eof` (soft-eof) option: deliver the `{Port, eof}`
+                        // message and suppress the port-exit signal. OTP:
+                        // `driver_failure_term` with the `SOFT_EOF` state flag
+                        // delivers `am_eof` and does *not* call
+                        // `erts_deliver_port_exit` (`io.c` line 3955).
+                        if tx.send(PortMessage::Eof).await.is_ok() {
+                            notify_for_task.notify_one();
+                        }
+                    } else {
+                        // No `eof` option: the port terminates on EOF and the
+                        // owner receives a port-exit signal with reason
+                        // `normal`. This fires regardless of the `exit_status`
+                        // option (which only *adds* the `{Port, {exit_status,
+                        // N}}` message ahead of the signal). OTP:
+                        // `driver_failure_eof` -> `driver_failure_term(ix, NIL,
+                        // 1)` -> `erts_deliver_port_exit(prt, prt->common.id,
+                        // am_normal, 0, 0)` (`io.c` lines 7213, 7268).
+                        if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+                            notify_for_task.notify_one();
+                        }
                     }
-                    // If neither option is set: no message is emitted here.  The
-                    // port-exit-signal to the owner is the correct OTP behaviour
-                    // (scheduler wiring defers to G1; see scope doc).
                 }
             });
 
@@ -945,6 +980,111 @@ mod tests {
         assert!(
             !has_exit,
             "without exit_status option, no ExitStatus message must be emitted"
+        );
+    }
+
+    #[test]
+    fn natural_eof_emits_port_exit_normal_without_options() {
+        // No `eof`, no `exit_status`: a clean child EOF emits a single
+        // `PortMessage::Exit(Normal)` -- the port-exit signal the scheduler
+        // delivers to the owner. OTP: `driver_failure_eof` ->
+        // `erts_deliver_port_exit(prt, id, am_normal, 0, 0)`.
+        let handle = local_handle();
+        let cfg = raw_config("/bin/true", vec![]);
+        let id = make_port_id(7);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/true must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        let exit_reason = msgs.iter().find_map(|m| {
+            if let PortMessage::Exit(r) = m {
+                Some(r.clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            exit_reason,
+            Some(ExitReason::Normal),
+            "natural EOF without options must emit Exit(Normal), got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, PortMessage::Eof)),
+            "no `eof` option => no {{Port, eof}} message"
+        );
+    }
+
+    #[test]
+    fn eof_option_suppresses_port_exit_signal() {
+        // With the `eof` (soft-eof) option, EOF delivers `{Port, eof}` and the
+        // port-exit signal is suppressed. OTP: `driver_failure_term` with the
+        // `SOFT_EOF` state flag delivers `am_eof` and does *not* call
+        // `erts_deliver_port_exit`.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/true".to_string(),
+            binary_mode: true,
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(8);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/true must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        assert!(
+            msgs.iter().any(|m| matches!(m, PortMessage::Eof)),
+            "`eof` option must deliver {{Port, eof}}, got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, PortMessage::Exit(_))),
+            "`eof` option must suppress the port-exit signal, got {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn exit_status_still_followed_by_port_exit_signal() {
+        // With `exit_status` but no `eof`: OTP delivers `{Port, {exit_status,
+        // N}}` AND then the `{'EXIT', Port, normal}` signal. The status message
+        // does not replace the exit signal. Probed against OTP 29.0.1.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/true".to_string(),
+            binary_mode: true,
+            exit_status: true,
+            ..Default::default()
+        };
+        let id = make_port_id(9);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/true must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        assert!(
+            msgs.iter().any(|m| matches!(m, PortMessage::ExitStatus(0))),
+            "exit_status:true must deliver ExitStatus(0), got {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, PortMessage::Exit(ExitReason::Normal))),
+            "exit_status does not replace the port-exit signal, got {msgs:?}"
+        );
+        // Ordering: the status message precedes the exit signal.
+        let status_pos = msgs
+            .iter()
+            .position(|m| matches!(m, PortMessage::ExitStatus(_)));
+        let exit_pos = msgs.iter().position(|m| matches!(m, PortMessage::Exit(_)));
+        assert!(
+            status_pos < exit_pos,
+            "{{Port,{{exit_status,N}}}} must precede the exit signal, got {msgs:?}"
         );
     }
 }
