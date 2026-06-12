@@ -988,6 +988,30 @@ direction already settled.
   `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM
   compile error. Unverified -- probe first, same family as the
   is_record landing.
+- **Match-spec body error model: OTP substitutes `'EXIT'` per
+  failing instruction, DREAM excludes the row.** OTP body eval runs
+  under `do_catch` (`erl_db_util.c` matchCatch at :5677, FAIL_TERM =
+  `am_EXIT` at :2241): `[{is_record,'$1',42,3}]` body yields
+  `['EXIT','EXIT','EXIT']`, `{{a,{hd,'$1'}}}` yields `{a,'EXIT'}`
+  (probed on 29.0.1). Pre-existing (`[{hd,'$1'}]` bodies diverge
+  today, predates the DBIF_ALL lift); fix = thread a do_catch
+  equivalent through `eval_expr`/`eval_guard`. Documented loudly
+  in-test; deserves its own chunk.
+- **Match-spec `and`/`or` strictness + guard-compiled operands.**
+  OTP's matchAnd/matchOr evaluate ALL operands and fail on
+  non-boolean (`erl_db_util.c:2679-2714`); DREAM short-circuits
+  (probed divergence: guard `{'or',{is_tuple,'$1'},{hd,'$1'}}` ->
+  OTP `[]`, DREAM all rows). Also `not/and/or` operands compile as
+  guards, so OTP-legal `{'not','$1'}` / `{'and',true,5}` are
+  compile-time badarg in DREAM.
+- **Match-spec `Guard::Truthy` is wrong.** OTP's matchTrue requires
+  exactly `true` (`erl_db_util.c:2675-2678`); DREAM treats any
+  non-false/non-nil as true (probed: guard `[{'+',1,1}]` -> OTP `[]`,
+  DREAM all rows). The `is_truthy` comment's OTP citation is
+  paraphrase, not source. Small, sharp fix.
+- **Match-spec remaining `guard_tab[]` entries**: `is_integer/3`
+  (range form), `is_bitstring/1`, `map_get/2`, `node/0`, `node/1`,
+  `min/2`, `max/2`, `binary_part/2,3`, `self/0` (process context).
 - **`xtask gen-ets-oracle` spot-checks are hardcoded 1-13.** An
   is_record spot-check (entry 14) would extend coverage; xtask was
   outside the is_record chunk's crate constraint.

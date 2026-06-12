@@ -211,8 +211,8 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
-- **Match-spec guard language: shipped.** As of the v0.6 match-spec guard
-  buildout the full OTP `guard_tab[]` set is implemented: arithmetic
+- **Match-spec guard language: the common `guard_tab[]` set is
+  implemented** (NOT the full set -- see the gap list): arithmetic
   (`+/-/*/div/rem/band/bor/bxor/bnot/bsl/bsr`), BIF calls (`abs`, `float`,
   `round`, `trunc`, `ceil`, `floor`, `hd`, `tl`, `length`, `size`,
   `tuple_size`, `byte_size`, `bit_size`, `map_size`, `element/2`), type tests
@@ -220,11 +220,25 @@ is deferred.
   `is_pid`, `is_number`, `is_reference`, `is_port`, `is_function/1`,
   `is_function/2`, `is_record/3`, `is_map`, `is_map_key`, `is_boolean`),
   logical operators
-  (`not`, `and`, `or`, `andalso`, `orelse`, `xor`), and comparison operators.
-  `eval_expr`/`eval_guard` use the correct `Option<Term>` / `Option<bool>`
-  error model (guard-fail propagation). `is_record`'s arity-3 entry is in
+  (`not`, `and`, `or`, `andalso`, `andthen`, `orelse`, `xor`), and
+  comparison operators -- all of these in both guard AND body position
+  (OTP's `DBIF_ALL`; the body lift landed 2026-06-12).
+  `eval_expr`/`eval_guard` use the `Option<Term>` / `Option<bool>`
+  guard-fail propagation model. `is_record`'s arity-3 entry is in
   `guard_tab[]` at `erl_db_util.c` line 671; there is no arity-2 entry, so
   the 3-element guard form stays badarg.
+  **Remaining `guard_tab[]` gaps** (unsupported in both positions):
+  `is_integer/3` (range form), `is_bitstring/1`, `map_get/2`,
+  `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`, and the
+  `self/0` special form (needs process context).
+  **Known semantic divergences** (probed on OTP 29.0.1, queued in
+  `backlog.md`): OTP body evaluation runs under `do_catch` and
+  substitutes `'EXIT'` per failing instruction while keeping the row
+  (DREAM excludes the row); OTP's `and`/`or` evaluate ALL operands and
+  fail on non-boolean (DREAM short-circuits, and compiles `not/and/or`
+  operands as guards so OTP-legal `{'not','$1'}` is a compile-time
+  badarg); OTP's `matchTrue` requires exactly `true` where DREAM's
+  `Guard::Truthy` accepts any non-false/non-nil value.
 - **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
   for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
