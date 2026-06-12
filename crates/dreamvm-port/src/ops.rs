@@ -1736,7 +1736,7 @@ mod tests {
         assert!(
             matches!(name.view(), ReprView::Cons(_, _)),
             "name must be a charlist (cons), not a binary; got {:?}",
-            name.0
+            name
         );
         assert_eq!(charlist_to_string(&name), "/bin/cat");
     }

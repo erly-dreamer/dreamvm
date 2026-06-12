@@ -51,7 +51,8 @@ use num_bigint::BigInt as NumBigInt;
 use crate::bit_binary::BitBinary;
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
-use crate::term::{FunClosure, Repr, SortedMap, Term};
+use crate::tagged::{self, Boxed};
+use crate::term::{FunClosure, SortedMap, Term};
 use crate::{AtomIndex, Pid, Port, Ref};
 
 /// A borrowed projection of a [`Term`]'s representation.
@@ -214,92 +215,27 @@ impl Term {
     /// call-site change. See the [module docs](self::repr_view).
     #[inline]
     pub fn view(&self) -> ReprView<'_> {
-        match &self.0 {
-            Repr::Int(n) => ReprView::Int(*n),
-            Repr::BigInt(n) => ReprView::BigInt(n),
-            Repr::Float(v) => ReprView::Float(*v),
-            Repr::Atom(a) => ReprView::Atom(a),
-            Repr::Ref(r) => ReprView::Ref(r),
-            Repr::Fun(c) => ReprView::Fun(c),
-            Repr::Port(p) => ReprView::Port(p),
-            Repr::Resource(r) => ReprView::Resource(r),
-            Repr::Pid(p) => ReprView::Pid(p),
-            Repr::Tuple(elems) => ReprView::Tuple(elems),
-            Repr::Map(sm) => ReprView::Map(sm),
-            Repr::HamtMap(hamt) => ReprView::HamtMap(hamt),
-            Repr::Nil => ReprView::Nil,
-            Repr::Cons(cell) => ReprView::Cons(&cell.0, &cell.1),
-            Repr::Binary(bytes) => ReprView::Binary(bytes),
-            Repr::BitBinary(bb) => ReprView::BitBinary(bb),
-            Repr::NonValue => ReprView::NonValue,
-            Repr::MatchContext(c) => ReprView::MatchContext(c),
-        }
+        tagged::view(self)
     }
 
     /// Project this term as a mutably-borrowed [`ReprViewMut`].
     ///
-    /// For the rare in-place mutation sites. TODAY a thin shim over the boxed
-    /// N0 enum; step 4 re-implements it over the tagged word. See the
-    /// [module docs](self::repr_view).
+    /// For the rare in-place mutation sites. Re-implemented over the tagged
+    /// `u64` word in `tagged::view_mut`; the unsafe deref is internal there.
     #[inline]
     pub fn view_mut(&mut self) -> ReprViewMut<'_> {
-        match &mut self.0 {
-            Repr::Int(n) => ReprViewMut::Int(*n),
-            Repr::BigInt(n) => ReprViewMut::BigInt(n),
-            Repr::Float(v) => ReprViewMut::Float(*v),
-            Repr::Atom(a) => ReprViewMut::Atom(a),
-            Repr::Ref(r) => ReprViewMut::Ref(r),
-            Repr::Fun(c) => ReprViewMut::Fun(c),
-            Repr::Port(p) => ReprViewMut::Port(p),
-            Repr::Resource(r) => ReprViewMut::Resource(r),
-            Repr::Pid(p) => ReprViewMut::Pid(p),
-            Repr::Tuple(elems) => ReprViewMut::Tuple(elems),
-            Repr::Map(sm) => ReprViewMut::Map(sm),
-            Repr::HamtMap(hamt) => ReprViewMut::HamtMap(hamt),
-            Repr::Nil => ReprViewMut::Nil,
-            Repr::Cons(cell) => {
-                let (head, tail) = &mut **cell;
-                ReprViewMut::Cons(head, tail)
-            }
-            Repr::Binary(bytes) => ReprViewMut::Binary(bytes),
-            Repr::BitBinary(bb) => ReprViewMut::BitBinary(bb),
-            Repr::NonValue => ReprViewMut::NonValue,
-            Repr::MatchContext(c) => ReprViewMut::MatchContext(c),
-        }
+        tagged::view_mut(self)
     }
 
     /// Consume this term, projecting it as an owned [`ReprOwned`].
     ///
     /// The projection-model sibling of [`Term::into_repr`], for consumers that
-    /// want to *own* the payload without cloning. TODAY this moves the
-    /// payloads out of the boxed N0 enum (unboxing each `Box`); step 4
-    /// `cons_dealloc`/`box_dealloc`s the tagged word. See the
-    /// [module docs](self::repr_view).
+    /// want to *own* the payload without cloning. Re-implemented over the
+    /// tagged `u64` word in `tagged::into_owned` (it `cons_take`/`boxed_take`s
+    /// the word); the unsafe take is internal there.
     #[inline]
     pub fn into_repr_owned(self) -> ReprOwned {
-        match self.into_repr() {
-            Repr::Int(n) => ReprOwned::Int(n),
-            Repr::BigInt(n) => ReprOwned::BigInt(*n),
-            Repr::Float(v) => ReprOwned::Float(v),
-            Repr::Atom(a) => ReprOwned::Atom(a),
-            Repr::Ref(r) => ReprOwned::Ref(*r),
-            Repr::Fun(c) => ReprOwned::Fun(*c),
-            Repr::Port(p) => ReprOwned::Port(*p),
-            Repr::Resource(r) => ReprOwned::Resource(*r),
-            Repr::Pid(p) => ReprOwned::Pid(*p),
-            Repr::Tuple(elems) => ReprOwned::Tuple(*elems),
-            Repr::Map(sm) => ReprOwned::Map(*sm),
-            Repr::HamtMap(hamt) => ReprOwned::HamtMap(*hamt),
-            Repr::Nil => ReprOwned::Nil,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                ReprOwned::Cons(head, tail)
-            }
-            Repr::Binary(bytes) => ReprOwned::Binary(*bytes),
-            Repr::BitBinary(bb) => ReprOwned::BitBinary(*bb),
-            Repr::NonValue => ReprOwned::NonValue,
-            Repr::MatchContext(c) => ReprOwned::MatchContext(*c),
-        }
+        tagged::into_owned(self)
     }
 
     /// Reconstruct a [`Term`] from an owned [`ReprOwned`] projection.
@@ -313,24 +249,24 @@ impl Term {
     /// [module docs](self::repr_view).
     pub fn from_repr_owned(owned: ReprOwned) -> Term {
         match owned {
-            ReprOwned::Int(n) => Term(Repr::Int(n)),
-            ReprOwned::BigInt(n) => Term(Repr::BigInt(Box::new(n))),
-            ReprOwned::Float(v) => Term(Repr::Float(v)),
-            ReprOwned::Atom(a) => Term(Repr::Atom(a)),
-            ReprOwned::Ref(r) => Term(Repr::Ref(Box::new(r))),
-            ReprOwned::Fun(c) => Term(Repr::Fun(Box::new(c))),
-            ReprOwned::Port(p) => Term(Repr::Port(Box::new(p))),
-            ReprOwned::Resource(r) => Term(Repr::Resource(Box::new(r))),
-            ReprOwned::Pid(p) => Term(Repr::Pid(Box::new(p))),
-            ReprOwned::Tuple(elems) => Term(Repr::Tuple(Box::new(elems))),
-            ReprOwned::Map(sm) => Term(Repr::Map(Box::new(sm))),
-            ReprOwned::HamtMap(hamt) => Term(Repr::HamtMap(Box::new(hamt))),
-            ReprOwned::Nil => Term(Repr::Nil),
-            ReprOwned::Cons(head, tail) => Term(Repr::Cons(Box::new((head, tail)))),
-            ReprOwned::Binary(bytes) => Term(Repr::Binary(Box::new(bytes))),
-            ReprOwned::BitBinary(bb) => Term(Repr::BitBinary(Box::new(bb))),
-            ReprOwned::NonValue => Term(Repr::NonValue),
-            ReprOwned::MatchContext(c) => Term(Repr::MatchContext(Box::new(c))),
+            ReprOwned::Int(n) => Term::int(n),
+            ReprOwned::BigInt(n) => Term::from_boxed(Boxed::BigInt(n)),
+            ReprOwned::Float(v) => Term::float(v),
+            ReprOwned::Atom(a) => Term::from_boxed(Boxed::Atom(a)),
+            ReprOwned::Ref(r) => Term::from_boxed(Boxed::Ref(r)),
+            ReprOwned::Fun(c) => Term::from_boxed(Boxed::Fun(c)),
+            ReprOwned::Port(p) => Term::from_boxed(Boxed::Port(p)),
+            ReprOwned::Resource(r) => Term::from_boxed(Boxed::Resource(r)),
+            ReprOwned::Pid(p) => Term::from_boxed(Boxed::Pid(p)),
+            ReprOwned::Tuple(elems) => Term::from_boxed(Boxed::Tuple(elems)),
+            ReprOwned::Map(sm) => Term::from_boxed(Boxed::Map(sm)),
+            ReprOwned::HamtMap(hamt) => Term::from_boxed(Boxed::HamtMap(hamt)),
+            ReprOwned::Nil => Term::nil(),
+            ReprOwned::Cons(head, tail) => Term::cons(head, tail),
+            ReprOwned::Binary(bytes) => Term::from_boxed(Boxed::Binary(bytes)),
+            ReprOwned::BitBinary(bb) => Term::from_boxed(Boxed::BitBinary(bb)),
+            ReprOwned::NonValue => Term::NON_VALUE,
+            ReprOwned::MatchContext(c) => Term::from_boxed(Boxed::MatchContext(c)),
         }
     }
 }

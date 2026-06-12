@@ -49,7 +49,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -110,11 +110,11 @@ fn run_fixture(fixture_name: &str) -> Term {
 fn list_elems(mut term: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     loop {
-        match &term.0 {
-            Repr::Nil => return out,
-            Repr::Cons(pair) => {
-                out.push(pair.0.clone());
-                term = &pair.1;
+        match term.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(head, tail) => {
+                out.push(head.clone());
+                term = tail;
             }
             other => panic!("expected proper list, found {other:?}"),
         }
@@ -124,18 +124,18 @@ fn list_elems(mut term: &Term) -> Vec<Term> {
 /// Pull `{M, F, A, Loc}` out of a stacktrace frame, returning the names + arity
 /// + the raw location term. Panics if the frame is not the 4-tuple OTP shape.
 fn frame_mfa(frame: &Term) -> (String, String, i64, Term) {
-    match &frame.0 {
-        Repr::Tuple(elems) if elems.len() == 4 => {
-            let m = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match frame.view() {
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            let m = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("frame module must be an atom, got {other:?}"),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("frame function must be an atom, got {other:?}"),
             };
-            let a = match &elems[2].0 {
-                Repr::Int(n) => *n,
+            let a = match elems[2].view() {
+                ReprView::Int(n) => n,
                 other => panic!("frame arity must be an integer, got {other:?}"),
             };
             (m, f, a, elems[3].clone())
@@ -150,31 +150,31 @@ fn process_info_cross_current_stacktrace_matches_otp() {
     // `process_info(B, current_stacktrace)` served via the O4a substrate.
     let result = run_fixture("process_info_cross_stacktrace");
 
-    let top = match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Stacktrace}}, got {other:?}"),
     };
 
     // elems[0] = ok
-    match &top[0].0 {
-        Repr::Atom(a) if a.atom().as_str() == "ok" => {}
+    match top[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
         other => panic!("expected leading `ok`, got {other:?}"),
     }
 
     // elems[1] = B's pid, pinned by POSITION: a live pid distinct from A. We do
     // not assert its exact value (pid/ref structural pinning, section-7 rule).
-    let b_pid = match &top[1].0 {
-        Repr::Pid(_) => top[1].clone(),
+    let b_pid = match top[1].view() {
+        ReprView::Pid(_) => top[1].clone(),
         other => panic!("expected B to be a pid, got {other:?}"),
     };
 
     // elems[2] = {current_stacktrace, [Frame | ...]}
-    let st = match &top[2].0 {
-        Repr::Tuple(elems) if elems.len() == 2 => elems,
+    let st = match top[2].view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => elems,
         other => panic!("expected {{current_stacktrace, List}}, got {other:?}"),
     };
-    match &st[0].0 {
-        Repr::Atom(a) if a.atom().as_str() == "current_stacktrace" => {}
+    match st[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "current_stacktrace" => {}
         other => panic!("expected `current_stacktrace` key, got {other:?}"),
     }
 
@@ -188,9 +188,9 @@ fn process_info_cross_current_stacktrace_matches_otp() {
             // a list -- DREAM's structural shape is well-formed -- without
             // pinning the layout-dependent contents.
             assert!(
-                matches!(&loc.0, Repr::Nil | Repr::Cons(_)),
+                matches!(loc.view(), ReprView::Nil | ReprView::Cons(_, _)),
                 "frame location must be a list (DREAM: [], OTP: [{{file,_}},{{line,_}}]); got {:?}",
-                loc.0
+                loc
             );
             (m, fun, a)
         })
@@ -234,8 +234,8 @@ fn mk_atom(s: &str) -> Term {
 
 /// The atom name of a `Repr::Atom`, or a panic with context.
 fn atom_str(term: &Term, what: &str) -> String {
-    match &term.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match term.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         other => panic!("{what} must be an atom, got {other:?}"),
     }
 }
@@ -245,7 +245,7 @@ fn atom_str(term: &Term, what: &str) -> String {
 /// fixture/serve bug worth failing loud on).
 fn proplist_get(list: &Term, key: &str) -> Term {
     for entry in list_elems(list) {
-        if let Repr::Tuple(pair) = &entry.0
+        if let ReprView::Tuple(pair) = entry.view()
             && pair.len() == 2
             && atom_str(&pair[0], "proplist key") == key
         {
@@ -257,8 +257,8 @@ fn proplist_get(list: &Term, key: &str) -> Term {
 
 /// Decompose a `{Key, Value}` 2-tuple, returning `(key_string, value)`.
 fn key_value(term: &Term, what: &str) -> (String, Term) {
-    match &term.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => (
+    match term.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (
             atom_str(&elems[0], &format!("{what} key")),
             elems[1].clone(),
         ),
@@ -272,9 +272,9 @@ fn key_value(term: &Term, what: &str) -> (String, Term) {
 fn dict_pairs_sorted(list: &Term) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = list_elems(list)
         .iter()
-        .map(|entry| match &entry.0 {
-            Repr::Tuple(pair) if pair.len() == 2 => {
-                (format!("{:?}", pair[0].0), format!("{:?}", pair[1].0))
+        .map(|entry| match entry.view() {
+            ReprView::Tuple(pair) if pair.len() == 2 => {
+                (format!("{:?}", pair[0]), format!("{:?}", pair[1]))
             }
             other => panic!("dictionary entry must be a {{K, V}} 2-tuple, got {other:?}"),
         })
@@ -291,16 +291,16 @@ fn process_info_cross_o4b_keys_match_otp() {
     // values captured live from OTP 29.0.1.
     let result = run_fixture("process_info_cross_o4b");
 
-    let top = match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
     // B pinned by position: a live pid (pid/ref structural pinning, section-7).
     assert!(
-        matches!(&top[1].0, Repr::Pid(_)),
+        matches!(top[1].view(), ReprView::Pid(_)),
         "expected B to be a pid, got {:?}",
-        top[1].0
+        top[1]
     );
     let pl = &top[2];
 
@@ -310,18 +310,18 @@ fn process_info_cross_o4b_keys_match_otp() {
     assert_eq!(k, "dictionary");
     let mut expected_dict = vec![
         (
-            format!("{:?}", mk_atom("colour").0),
-            format!("{:?}", mk_atom("blue").0),
+            format!("{:?}", mk_atom("colour")),
+            format!("{:?}", mk_atom("blue")),
         ),
         (
-            format!("{:?}", mk_atom("count").0),
-            format!("{:?}", Term::int(7).0),
+            format!("{:?}", mk_atom("count")),
+            format!("{:?}", Term::int(7)),
         ),
         (
-            format!("{:?}", mk_atom("$process_label").0),
+            format!("{:?}", mk_atom("$process_label")),
             format!(
                 "{:?}",
-                Term::tuple(vec![mk_atom("my_worker"), Term::int(1)]).0
+                Term::tuple(vec![mk_atom("my_worker"), Term::int(1)])
             ),
         ),
     ];
@@ -334,10 +334,10 @@ fn process_info_cross_o4b_keys_match_otp() {
 
     // {dictionary, colour}: {{dictionary, colour}, blue}.
     let dict_colour = proplist_get(pl, "dict_colour");
-    match &dict_colour.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            match &elems[0].0 {
-                Repr::Tuple(kt) if kt.len() == 2 => {
+    match dict_colour.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            match elems[0].view() {
+                ReprView::Tuple(kt) if kt.len() == 2 => {
                     assert_eq!(atom_str(&kt[0], "dict-key tag"), "dictionary");
                     assert_eq!(atom_str(&kt[1], "dict lookup key"), "colour");
                 }
@@ -350,8 +350,8 @@ fn process_info_cross_o4b_keys_match_otp() {
 
     // {dictionary, no_such_key}: {{dictionary, no_such_key}, undefined}.
     let dict_absent = proplist_get(pl, "dict_absent");
-    match &dict_absent.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match dict_absent.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(
                 atom_str(&elems[1], "absent dict value"),
                 "undefined",
@@ -366,8 +366,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     // count (section-8 normalisation: same rule as garbage_collection_info).
     let (k, ss_val) = key_value(&proplist_get(pl, "stack_size"), "stack_size reply");
     assert_eq!(k, "stack_size");
-    match &ss_val.0 {
-        Repr::Int(n) => assert!(*n >= 0, "stack_size must be non-negative, got {n}"),
+    match ss_val.view() {
+        ReprView::Int(n) => assert!(n >= 0, "stack_size must be non-negative, got {n}"),
         other => panic!("stack_size value must be an integer, got {other:?}"),
     }
 
@@ -376,21 +376,21 @@ fn process_info_cross_o4b_keys_match_otp() {
     // in DREAM and OTP -- pinned exactly.
     let (k, cl_val) = key_value(&proplist_get(pl, "catchlevel"), "catchlevel reply");
     assert_eq!(k, "catchlevel");
-    match &cl_val.0 {
-        Repr::Int(n) => assert_eq!(*n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.1)"),
+    match cl_val.view() {
+        ReprView::Int(n) => assert_eq!(n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.1)"),
         other => panic!("catchlevel value must be an integer, got {other:?}"),
     }
 
     // label: {label, {my_worker, 1}} -- the '$process_label' pdict entry.
     let (k, label_val) = key_value(&proplist_get(pl, "label"), "label reply");
     assert_eq!(k, "label");
-    match &label_val.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match label_val.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(atom_str(&elems[0], "label tag"), "my_worker");
             assert!(
-                matches!(&elems[1].0, Repr::Int(1)),
+                matches!(elems[1].view(), ReprView::Int(1)),
                 "label tuple must be {{my_worker, 1}}, got {:?}",
-                elems[1].0
+                elems[1]
             );
         }
         other => panic!("label must be {{my_worker, 1}}, got {other:?}"),
@@ -401,8 +401,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     // (section-8: backtrace asserts text presence + names, not byte-exact).
     let (k, bt_val) = key_value(&proplist_get(pl, "backtrace"), "backtrace reply");
     assert_eq!(k, "backtrace");
-    let bt_bytes: Vec<u8> = match &bt_val.0 {
-        Repr::Binary(b) => (**b).clone(),
+    let bt_bytes: Vec<u8> = match bt_val.view() {
+        ReprView::Binary(b) => b.to_vec(),
         other => panic!("backtrace value must be a binary, got {other:?}"),
     };
     assert!(!bt_bytes.is_empty(), "backtrace binary must be non-empty");
@@ -428,8 +428,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     // self_dict: {{dictionary, run_marker}, found} -- A's own live pdict via the
     // self-intercept's {dictionary, Key} path.
     let self_dict = proplist_get(pl, "self_dict");
-    match &self_dict.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match self_dict.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(
                 atom_str(&elems[1], "self dict value"),
                 "found",
@@ -447,12 +447,12 @@ fn process_info_cross_o4b_keys_match_otp() {
 
 /// Pull `{M, F, A}` out of a 3-tuple MFA term. Panics on the wrong shape.
 fn mfa_3tuple(term: &Term, what: &str) -> (String, String, i64) {
-    match &term.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => (
+    match term.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => (
             atom_str(&elems[0], &format!("{what} module")),
             atom_str(&elems[1], &format!("{what} function")),
-            match &elems[2].0 {
-                Repr::Int(n) => *n,
+            match elems[2].view() {
+                ReprView::Int(n) => n,
                 other => panic!("{what} arity must be an integer, got {other:?}"),
             },
         ),
@@ -476,16 +476,16 @@ fn process_info_cross_o4c_keys_match_otp() {
     //     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]}  (11 keys, fixed order)
     let result = run_fixture("process_info_cross_o4c");
 
-    let top = match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => elems,
+    let top = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => elems,
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
     // B pinned by position: a live pid (pid/ref structural pinning, section-7).
     assert!(
-        matches!(&top[1].0, Repr::Pid(_)),
+        matches!(top[1].view(), ReprView::Pid(_)),
         "expected B to be a pid, got {:?}",
-        top[1].0
+        top[1]
     );
     let pl = &top[2];
 
@@ -513,12 +513,12 @@ fn process_info_cross_o4c_keys_match_otp() {
         "current_location reply",
     );
     assert_eq!(k, "current_location");
-    match &cl_val.0 {
-        Repr::Tuple(elems) if elems.len() == 4 => {
+    match cl_val.view() {
+        ReprView::Tuple(elems) if elems.len() == 4 => {
             let m = atom_str(&elems[0], "current_location module");
             let f = atom_str(&elems[1], "current_location function");
-            let a = match &elems[2].0 {
-                Repr::Int(n) => *n,
+            let a = match elems[2].view() {
+                ReprView::Int(n) => n,
                 other => panic!("current_location arity must be an integer, got {other:?}"),
             };
             assert_eq!(
@@ -527,10 +527,10 @@ fn process_info_cross_o4c_keys_match_otp() {
                 "cross-process current_location MFA must match OTP 29.0.1"
             );
             assert!(
-                matches!(&elems[3].0, Repr::Nil | Repr::Cons(_)),
+                matches!(elems[3].view(), ReprView::Nil | ReprView::Cons(_, _)),
                 "current_location Loc must be a list (DREAM: [], OTP: [{{file,_}},{{line,_}}]); \
                  got {:?}",
-                elems[3].0
+                elems[3]
             );
         }
         other => panic!("current_location value must be a {{M,F,A,Loc}} 4-tuple, got {other:?}"),
@@ -572,10 +572,10 @@ fn process_info_cross_o4c_keys_match_otp() {
                 "{what}: garbage_collection_info key order must match OTP's fixed order"
             );
             assert!(
-                matches!(&value.0, Repr::Int(n) if *n >= 0),
+                matches!(value.view(), ReprView::Int(n) if n >= 0),
                 "{what}: garbage_collection_info `{key}` value must be a non-negative \
                  integer, got {:?}",
-                value.0
+                value
             );
         }
     };

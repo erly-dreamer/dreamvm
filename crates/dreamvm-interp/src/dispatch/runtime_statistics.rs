@@ -266,7 +266,7 @@ mod tests {
                     assert!(
                         matches!(elem.view(), ReprView::Int(_)),
                         "statistics(run_queues) tuple element {i} must be integer, got {:?}",
-                        elem.0
+                        elem
                     );
                 }
             }

@@ -59,6 +59,22 @@
 //!
 //! then review the `git diff` of `term_golden.txt` and confirm every change
 //! is expected.
+//!
+//! # N3 i61-boundary regeneration (narrow-Term N3 step 4, ADR 0013)
+//!
+//! The tagged-word flip (N3) made the immediate small-int range `i61`
+//! (`[-2^60, 2^60-1]`); an `i64` outside it now boxes as a `BigInt`. Three
+//! corpus values cross that boundary -- `int_i64_max`, `int_i64_min`, and
+//! `bigint_just_past_i61` (2^60) -- so their INTERNAL projections shifted:
+//! `debug=Int(..)` -> `debug=BigInt(..)` and their fixed-seed `hash=` value
+//! changed (the discriminant byte differs). This fixture was regenerated for
+//! exactly those lines. The change is **not BEAM-observable**: every
+//! `display=` (`~p`) line and the entire `[ord]` / `[eq]` matrix are
+//! byte-identical (the value is the same; the small/big tag is invisible to
+//! Erlang, and OTP -- whose own small is `i60` -- likewise bignums these).
+//! The `Eq`/`Hash` contract holds because each value now has exactly one
+//! canonical representation (always `BigInt`). See ADR 0013
+//! "`i61` small-int range vs OTP's `i60`" and the N3 playbook section 6.4.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;

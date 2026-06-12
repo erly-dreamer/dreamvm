@@ -356,7 +356,7 @@ mod tests {
         let r = maps_next_inner(iter).unwrap();
         // Should be {1, 10, {2, 20, none}}.
         let ReprView::Tuple(parts) = r.view() else {
-            panic!("expected 3-tuple, got {:?}", r.0);
+            panic!("expected 3-tuple, got {:?}", r);
         };
         assert_eq!(parts[0], int(1));
         assert_eq!(parts[1], int(10));

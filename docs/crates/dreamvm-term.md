@@ -6,8 +6,8 @@ Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-The foundational data model for DREAM. Owns the `Term(Repr)`
-newtype that every other DREAM crate uses as the currency of
+The foundational data model for DREAM. Owns the `Term(u64)`
+tagged-word newtype that every other DREAM crate uses as the currency of
 values, plus the in-VM identity wrappers (`AtomIndex`, `Pid`, `Ref`,
 `Port`, `BifRef`) that appear inside `Repr` variants.
 
@@ -20,48 +20,109 @@ identity remains in erly.
 
 ## Scope
 
-- **`pub struct Term(Repr)`** with `#[repr(transparent)]`. The
-  universal currency type across the BEAM-facing surface (BIFs,
-  interpreter, mailbox, distribution).
-- **`Repr` enum** -- the v0.1 representation extended through v0.4. Boxed-tagged
-  variant per the term-representation design. Variants cover the BEAM term universe.
+- **`pub struct Term(u64)`** -- a tagged 64-bit machine word (narrow-Term
+  chunk N3, ADR 0013; **LANDED**). The universal currency type across the
+  BEAM-facing surface (BIFs, interpreter, mailbox, distribution).
+  `size_of::<Term>() == 8` (OTP's word-faithful `Eterm` width), locked by a
+  `const` static assertion in `term.rs`.
 
-  **Narrow-Term chunk N0 (ADR 0013):** every rare/large variant is boxed so the
-  inline enum footprint dropped from 56 bytes to **32 bytes** (`size_of::<Repr>()`
-  == `size_of::<Term>()` == 32). A `const` static assertion in `term.rs` locks the
-  32-byte bound in -- a future variant that re-widens the enum fails the build.
-  The 32-byte floor is set by the *unboxed* `Atom(AtomIndex)` variant (a 16-byte
-  `Arc<str>` plus a packed `u64`); boxing `Atom` is rejected for N0 because atoms
-  are on the dispatch hot path. Reaching OTP's 8-byte word is N3 (the tagged-`u64`
-  flip, which makes the atom immediate via its packed index). The inline variants
-  are `Int(i64)`, `Float(f64)`, `Atom(AtomIndex)`, `Nil`, `NonValue`; every other
-  variant holds a `Box<...>`. The boxing is a pure storage change -- the public
-  `Term` API and all observable semantics are unchanged.
+  **The tagged-word layout** (low 3 bits = primary tag, see `tagged.rs`):
+  `0b010` small int (sign-extended `i61` immediate -- the measured fib lever),
+  `0b001` cons (a `*const ConsCell`), `0b110` special (nil = 6, non_value = 14
+  via a `[5:3]` subtag), `0b000` boxed (a `*const Boxed` to a heap payload).
+  Every other value -- bignum, float, atom, ref, fun, port, resource, pid,
+  tuple, flat/HAMT map, binary, bitstring, match-context -- is a `0b000`-boxed
+  payload (`Boxed { tag, payload }`); the payload types are byte-identical to
+  the N0 enum's. The tagged-word storage flip is the C1 perf lever: an
+  immediate small int clones as a word copy with no drop glue, and the
+  per-process term store (X-register file, young-heap floor, mailbox/pdict/
+  literal slots) shrinks ~4x (32 -> 8 bytes per slot).
 
-  - `Atom(AtomIndex)` -- inline (the 32-byte floor; see N0 note above)
-  - `Int(i64)` (small integers) -- inline
-  - `BigInt(Box<num_bigint::BigInt>)` -- arbitrary-precision integer (v0.4 P2; boxed
-    at N0). Arithmetic BIFs promote `Int` to `BigInt` on overflow and demote back to
-    `Int` when the result fits in `i64`, matching OTP's normalize-to-small behaviour.
-    OTP source: `erl_arith.c` `IS_SSMALL` check.
-  - `Float(f64)` -- inline
-  - `Pid(Box<Pid>)`, `Ref(Box<Ref>)`, `Port(Box<Port>)` -- all boxed at N0.
-    At N3 local/dense-node `Pid`/`Port` become immediate via the N2
-    `node_index` packed-word (`node_index:24 | serial:16 | id:21` /
-    `node_index:24 | id:37`); `Ref` stays boxed (160-bit ids, as OTP boxes
-    refs). See the `NodeIndexTable` scope entry below.
-  - `Resource(Box<ResourceRef>)` -- opaque resource handle (v0.4 P1; boxed at N0).
-    Identity-compared; not ETF-serialisable. Ranks with references (rank 2) in the
-    term ordering, matching OTP's magic-reference implementation of NIF resources.
-  - `Cons(Box<(Term, Term)>)` -- list cell (already boxed pre-N0)
-  - `Nil` -- inline
-  - `Tuple(Box<Vec<Term>>)` -- boxed at N0
-  - `Map(Box<SortedMap>)` / `HamtMap(Box<imbl::HashMap<Term, Term>>)` --
-    small/large map representations, both boxed at N0 (per the
-    map-representation follow-on)
-  - `Binary(Box<Vec<u8>>)` -- the byte-aligned, owned binary fast path
-    (boxed at N0).
-  - `BitBinary(Box<BitBinary>)` -- a bit-granular bitstring (boxed at N0): a `bit_len`-bit
+  **The unsafe kernel (`tagged.rs`).** The tag/untag/deref/alloc/dealloc
+  primitives (Strict/Exposed Provenance: `map_addr` / `expose_provenance` /
+  `with_exposed_provenance_mut`, no int-to-ptr casts) live behind safe
+  wrappers (`classify` / `view` / `view_mut` / `into_owned` / `drop_word` /
+  `clone_word`). `dreamvm-term` relaxes `#![forbid(unsafe_code)]` to
+  `#![deny]` + the single `#[allow(unsafe_code)] mod tagged;` (ADR 0013
+  section 4). Miri (`cargo +nightly miri test -p dreamvm-term`) gates the
+  provenance/UB soundness; the frozen golden-vector oracle
+  (`tests/golden/term_golden.txt`) gates the BEAM-observable projections.
+
+  **The `Repr`-shaped match surface** survives as the `ReprView` /
+  `ReprViewMut` / `ReprOwned` projections (`repr_view.rs`) produced by
+  `view()` / `view_mut()` / `into_repr_owned()`; the storage flip bounded its
+  own blast radius to `term.rs` / `tagged.rs` because no consumer matches on
+  storage. `Drop` (boxed free + iterative cons-spine walk via the
+  `mem::forget` ownership dance) and `Clone` (immediate word-copy; boxed
+  deep-clone; iterative cons rebuild) delegate to the kernel.
+
+  **Atom / pid / port are boxed, NOT immediate (a documented deviation from
+  ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
+  reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`
+  delegates `Eq`/`Ord`/`Hash` to the canonical `erly_symbols::Atom`, an
+  `Arc<str>`, per ADR 0004), pid/port identity needs the canonical node
+  `Atom` + `creation`, and `Term`'s `Eq`/`Ord`/`Hash`/`Display` are
+  **table-free trait impls** -- DREAM has no process-global index ->
+  `Arc<str>` registry, and the per-node `NodeIndexTable` is unreachable from
+  those impls (the playbook's own section 5.4 wrinkle). The frozen oracle
+  proves the constraint: two distinct atoms packed at the same `index=0`
+  would collapse to one immediate word. So every identity type carrying a
+  node `Arc<str>` (atom, pid, port, ref) stays a boxed payload for N3; the
+  headline levers (immediate small int, `size_of` 8) land regardless. Making
+  atom/pid/port immediate is a future additive chunk (it needs the global
+  atom registry the ADR presupposes) -- the projection makes it invisible to
+  consumers, so it lands later with zero downstream churn.
+
+  **i61 boundary (ADR 0013).** The immediate small range is `i61`
+  (`[-2^60, 2^60-1]`); an `i64` outside it boxes as a `BigInt` (a
+  value-identical integer term). This is *wider* than OTP's `i60`, so any
+  integer OTP keeps small DREAM also keeps small -- no BEAM-observable
+  divergence (Display / `cmp` / `eq` / ETF identical; OTP itself bignums
+  `i64::MAX`). The golden oracle's three boundary entries
+  (`int_i64_max` / `int_i64_min` / `bigint_just_past_i61`) had their internal
+  `Debug` label and fixed-seed `hash` regenerated for the new canonical-`BigInt`
+  form; no `display`/`ord`/`eq` line changed.
+
+  The per-variant disposition under the N3 tagged word (the projection
+  arm names are the `ReprView` / `ReprOwned` arms; the storage column is
+  the tagged-word encoding, not an enum variant):
+
+  - `Int(i64)` (small integers) -- **immediate** (`0b010`, sign-extended
+    `i61`). The fib lever.
+  - `Nil` -- **immediate** (`0b110`, subtag 0 -- word = 6).
+  - `NonValue` -- **immediate** (`0b110`, subtag 1 -- word = 14); see below.
+  - `Cons(head, tail)` -- **cons** (`0b001`, a `*const ConsCell`).
+  - `Atom(AtomIndex)` -- **boxed** (`Boxed::Atom`). NOT immediate: atom
+    identity is the canonical `Arc<str>` (ADR 0004), unrecoverable from a
+    table-free trait impl; see the boxed-atom deviation note above.
+  - `BigInt(num_bigint::BigInt)` -- **boxed** (`Boxed::BigInt`).
+    Arithmetic BIFs promote `Int` to `BigInt` on overflow and demote back
+    to `Int` when the result fits the `i61` immediate range, matching OTP's
+    normalize-to-small behaviour. OTP source: `erl_arith.c` `IS_SSMALL`
+    check. The demote invariant keeps a `BigInt` always out of `i61` range,
+    so each integer value has exactly one canonical representation
+    (`Eq`/`Ord`/`Hash` soundness).
+  - `Float(f64)` -- **boxed** (`Boxed::Float`); DREAM is integer-bound, so
+    boxing the float dodges NaN-boxing at no cost on the named workloads.
+  - `Pid(Pid)`, `Port(Port)`, `Ref(Ref)` -- **boxed** (`Boxed::Pid` /
+    `Boxed::Port` / `Boxed::Ref`). ADR 0013 reserved `0b100`/`0b101` for
+    immediate local pid/port via the N2 `node_index` packed-word, but N3
+    kept them boxed (the boxed-atom deviation note above applies: the
+    canonical node `Atom` + `creation` is unrecoverable from a table-free
+    `Eq`/`Ord`/`Hash`/`Display`). `Ref` was always boxed (160-bit ids, as
+    OTP boxes refs). The N2 `NodeIndexTable` pack/unpack helpers remain for
+    the dense-channel-number / `pid_to_list` fix (they key on the packed
+    word independently of the `Term`'s storage).
+  - `Resource(ResourceRef)` -- **boxed** (`Boxed::Resource`); opaque
+    resource handle (v0.4 P1). Identity-compared; not ETF-serialisable.
+    Ranks with references (rank 2) in the term ordering, matching OTP's
+    magic-reference implementation of NIF resources.
+  - `Tuple(Vec<Term>)` -- **boxed** (`Boxed::Tuple`).
+  - `Map(SortedMap)` / `HamtMap(imbl::HashMap<Term, Term>)` -- **boxed**
+    (`Boxed::Map` / `Boxed::HamtMap`); small/large map representations.
+  - `Binary(Vec<u8>)` -- **boxed** (`Boxed::Binary`); the byte-aligned,
+    owned binary fast path.
+  - `BitBinary(BitBinary)` -- **boxed** (`Boxed::BitBinary`); a bit-granular bitstring: a `bit_len`-bit
     view at `bit_offset` over shared `Arc<[u8]>` backing bytes (OTP's
     `ErlSubBits` + `BinRef` fused; `erl_bits.h:60`/`:135`). Ranks with
     `Binary` (rank 10) and compares against it by bits then bit length
@@ -80,7 +141,7 @@ identity remains in erly.
     exception (via `process.set_exception`) and the caller must
     propagate it. Must never appear in a mailbox, a live register
     that escapes the BIF-dispatch boundary, or ETF-encoded output.
-  - `MatchContext(Box<BinaryMatchContext>)` -- internal binary
+  - `MatchContext(BinaryMatchContext)` -- **boxed** (`Boxed::MatchContext`); internal binary
     pattern-match cursor (v0.5 A1); not a user-visible BEAM term.
     Threaded through the `bs_start_match*` / `bs_match` / `bs_get_tail`
     opcode sequence and discarded when matching completes. Like
@@ -90,7 +151,7 @@ identity remains in erly.
     Erlang. `term_rank`/`Ord`/`Hash` treat it as a sentinel (panic on
     rank/ordering; deterministic discriminant-only hash).
 - **`Term::NON_VALUE: Term`** -- associated constant; the canonical
-  sentinel value (`Term(Repr::NonValue)`). The dispatch loop checks
+  sentinel value (`Term(tagged::NON_VALUE_WORD)`, word = 14). The dispatch loop checks
   `Term::is_non_value()` after every BIF wrapper call.
 - **`Term::is_non_value() -> bool`** -- returns `true` iff the term
   is the `NonValue` sentinel.
@@ -101,11 +162,11 @@ identity remains in erly.
 - **`AtomIndex`** -- the packed in-VM atom identity. Wraps
   `erly_symbols::AtomId`; carries the 24-bit index + 16-bit
   generation that the atom table assigns at intern time. Packed
-  layout: 24-bit index + 16-bit generation + 24-bit reserved. The
-  Rust enum discriminant for `Repr::Atom` is compiler-managed; v0.1
-  does not manually pack a tag into `AtomIndex`.
+  layout: 24-bit index + 16-bit generation + 24-bit reserved. Under N3
+  an atom is a `Boxed::Atom(AtomIndex)` payload; `v0.1` does not manually
+  pack a tag into `AtomIndex`.
 - **`Pid`, `Ref`, `Port`** -- `#[repr(transparent)]` in-VM wrappers over
-  the `erly_symbols` canonical types. They appear inside `Repr` variants,
+  the `erly_symbols` canonical types. They appear inside `Boxed` payloads,
   so they carry DREAM's in-VM packing while delegating identity semantics
   to `erly-symbols` (ADR 0004).
 - **`NodeName`** -- a bare `pub use erly_symbols::NodeName` re-export, not a
@@ -185,10 +246,10 @@ identity remains in erly.
   at VM startup (a static array at v0.1; the `inventory`-driven
   shape lands with the `#[bif]` macro at v0.2 per ADR 0003).
   Stable within a `dreamvm` instance; re-resolved on restart.
-- **Conversion helpers** between `Term`, `Repr`, and the underlying
-  identity types. Zero-cost where the layouts permit (
-  `#[repr(transparent)]` newtypes; `Term::from(AtomIndex)`
-  constructs a `Term(Repr::Atom(...))`).
+- **Conversion helpers** between `Term`, the `ReprView` / `ReprOwned`
+  projections, and the underlying identity types. Zero-cost where the
+  layouts permit (`#[repr(transparent)]` newtypes; `Term::from(AtomIndex)`
+  constructs a `Boxed::Atom(...)` payload).
 - **`PartialEq` / `Eq` / `PartialOrd` / `Ord` / `Hash` impls** on
   `Term`. `Eq` matches BEAM's `=:=` (exact equality: same type AND same
   value; `Int` never equals `Float`). `Ord` is BEAM's total term ordering
@@ -494,7 +555,7 @@ constructors, and the projection shims) are step 4's fix list.
 - **Atom interning and table management.** That is
   `dreamvm-atom-table`. `dreamvm-term` owns the `AtomIndex` shape;
   the table that allocates indices lives one layer up. The split
-  resolves the would-be circular dep (`Repr::Atom(AtomIndex)` in
+  resolves the would-be circular dep (`Boxed::Atom(AtomIndex)` in
   `dreamvm-term` would otherwise need to depend on `dreamvm-atom-
   table`).
 - **Exception machinery.** Three-class taxonomy (error / exit /

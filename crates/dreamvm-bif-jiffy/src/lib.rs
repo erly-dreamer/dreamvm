@@ -523,14 +523,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_i64_max_stays_int() {
-        // i64::MAX fits in i64; should remain Int, not BigInt.
+    fn decode_i64_max_decodes_to_that_integer() {
+        // i64::MAX exceeds the narrow-Term `i61` immediate range (2^60), so it
+        // decodes to a value-identical boxed `BigInt` rather than an immediate
+        // small int -- exactly as OTP (whose small max is i60) bignums it. The
+        // decoded VALUE is i64::MAX either way (ADR 0013 "i61 vs i60").
+        use num_bigint::BigInt as NumBigInt;
         let json = binary(b"9223372036854775807");
         let result = bif_decode_inner(json).unwrap();
-        assert!(
-            matches!(result.view(), ReprView::Int(9223372036854775807)),
-            "i64::MAX should decode to Int(i64::MAX)"
+        assert_eq!(
+            result,
+            Term::bigint(NumBigInt::from(i64::MAX)),
+            "i64::MAX must decode to the integer i64::MAX"
         );
+        assert!(result.is_integer(), "decoded i64::MAX is an integer term");
     }
 
     #[test]

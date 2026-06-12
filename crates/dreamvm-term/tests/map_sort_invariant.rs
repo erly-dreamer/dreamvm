@@ -37,7 +37,7 @@
 //! 3. Proptest: for randomly generated key sets, a map built in sorted
 //!    order satisfies the invariant.
 
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -119,7 +119,7 @@ proptest! {
         )
     ) {
         let t = build_sorted_map(pairs);
-        if let Repr::Map(ref kv) = t.0 {
+        if let ReprView::Map(kv) = t.view() {
             prop_assert!(
                 is_map_sorted(kv),
                 "Map built in sorted order must have strictly ascending keys; \
@@ -135,7 +135,7 @@ proptest! {
     #[test]
     fn empty_map_satisfies_invariant(_dummy in 0u8..1) {
         let t = Term::map_from_pairs(vec![]);
-        if let Repr::Map(ref kv) = t.0 {
+        if let ReprView::Map(kv) = t.view() {
             prop_assert!(is_map_sorted(kv), "empty map is trivially sorted");
         }
     }
@@ -144,7 +144,7 @@ proptest! {
     #[test]
     fn singleton_map_satisfies_invariant(k in key_strategy(), v in value_strategy()) {
         let t = Term::map_from_pairs(vec![(k, v)]);
-        if let Repr::Map(ref kv) = t.0 {
+        if let ReprView::Map(kv) = t.view() {
             prop_assert!(is_map_sorted(kv), "singleton map is trivially sorted");
         }
     }
@@ -205,7 +205,7 @@ fn build_sorted_map_deduplicates_and_sorts() {
         (atom_term("b"), Term::from(3i64)),
     ];
     let t = build_sorted_map(pairs);
-    if let Repr::Map(ref kv) = t.0 {
+    if let ReprView::Map(kv) = t.view() {
         assert!(is_map_sorted(kv), "deduped+sorted map satisfies invariant");
         assert_eq!(kv.len(), 2, "one 'b' key after dedup");
         // 'a' < 'b' in atom order.
@@ -231,7 +231,7 @@ fn map_from_pairs_sorts_unsorted_input() {
         (atom_term("a"), Term::from(1i64)),
     ];
     let t = Term::map_from_pairs(unsorted);
-    if let Repr::Map(ref kv) = t.0 {
+    if let ReprView::Map(kv) = t.view() {
         assert!(
             is_map_sorted(kv),
             "map_from_pairs must produce a sorted map regardless of input order"
@@ -254,7 +254,7 @@ fn map_from_pairs_deduplicates_last_value_wins() {
         (atom_term("x"), Term::from(2i64)), // second 'x' wins
     ];
     let t = Term::map_from_pairs(pairs);
-    if let Repr::Map(ref kv) = t.0 {
+    if let ReprView::Map(kv) = t.view() {
         assert!(is_map_sorted(kv));
         assert_eq!(kv.len(), 2, "duplicate 'x' collapsed");
         // Find 'x' and verify value is 2 (last write wins).

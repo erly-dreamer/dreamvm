@@ -520,16 +520,44 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   table-derived for keying). *Oracle: pid/port/ref `to_list`/`from_list`
   + dist round-trip fixtures.*
 
-- **N3 -- The tagged-word `Term` (UNSAFE kernel, canonical).** Flip
+- **N3 -- The tagged-word `Term` (UNSAFE kernel, canonical). LANDED.** Flip
   `Term` from the enum to the tagged `u64`. The audited `tagged.rs`
-  unsafe module (tag/untag/deref/box-alloc/box-dealloc with Strict
-  Provenance), behind safe wrappers; `Drop` frees boxed/cons,
-  immediates are no-op. Immediate small int / atom / nil / non_value /
-  **pid / port** (via N2's table); boxed bignum/float/tuple/map/binary/
-  bitstring/fun/resource/**ref**/match-context; `001`-tagged cons
-  pointer. `#![forbid]` -> `#![deny]` + the one allow-module. Miri in CI;
-  property-oracle against N0's frozen golden vectors. *Oracle: the full
-  ADR-0008 differential pass -- the gating bar for the whole ADR.*
+  unsafe module (tag/untag/deref/box-alloc/box-dealloc with Strict/Exposed
+  Provenance -- `map_addr` / `expose_provenance` / `with_exposed_provenance_mut`,
+  no int-to-ptr casts), behind safe wrappers; `Drop` frees boxed/cons
+  (cons spine walked iteratively via a `mem::forget` ownership dance),
+  immediates are no-op; `Clone` is an immediate word-copy / boxed deep-clone /
+  iterative cons rebuild. Immediate small int (`i61`) / nil / non_value;
+  `001`-tagged cons pointer; everything else `000`-boxed. `#![forbid]` ->
+  `#![deny]` + the one allow-module. Miri-gated; the frozen golden-vector
+  oracle (`tests/golden/term_golden.txt`) replays the BEAM-observable
+  projections. *Oracle: the full ADR-0008 differential pass -- the gating
+  bar for the whole ADR.*
+
+  **N3-as-built deviation: atom / pid / port stayed BOXED, not immediate.**
+  Section 1's `0b011` atom / `0b100` pid / `0b101` port immediate tags are
+  reserved-unused as built. The immediate-atom design (section 1.3) and
+  immediate-pid/port design (section 2) both assume the canonical
+  `Arc<str>` / node `Atom` + `creation` is recoverable from the packed word
+  via the atom table / `NodeIndexTable` "lossy-reverse" path. But `Term`'s
+  `Eq`/`Ord`/`Hash`/`Display` are **table-free trait impls**, DREAM has **no
+  process-global index -> `Arc<str>` registry** (`dreamvm-atom-table` is a
+  per-runtime sharded instance whose `n(index)` needs `&self` and returns
+  `None` for stale generations), and atom identity is string-based (ADR
+  0004). The frozen oracle proves the gap: two distinct atoms packed at the
+  same `index=0, generation=0` would collapse to one immediate word,
+  breaking `atom_a != atom_b` / `atom_a < atom_b`. So every identity type
+  carrying a node `Arc<str>` (atom, pid, port -- and ref, always boxed)
+  stays a `000`-boxed payload for N3. This is reversible and invisible to
+  consumers (the projection model): a future additive chunk that builds the
+  global atom registry the ADR presupposes can make atom/pid/port immediate
+  with **zero downstream churn**. The headline levers -- **immediate small
+  int** (100% of fib's measured clones) and **`size_of::<Term>() == 8`** for
+  every term -- land regardless; the deferred atom/pid/port-immediate
+  dispatch micro-wins are off the fib critical path. The dense-channel-number
+  / `pid_to_list` round-trip fix and the ref-normalize-shim collapse remain
+  banked from N2 (they key on the packed word independently of whether the
+  pid/port `Term` itself is immediate).
   **Must not overlap the in-flight bit-binary work** (chunks 1-4 landed;
   remaining chunks 5/6 touch `Repr::Binary`/`BitBinary`): sequence
   bit-binary chunk 5 either fully before N3 or after N3, never during

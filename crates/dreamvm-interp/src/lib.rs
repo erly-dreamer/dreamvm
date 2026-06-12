@@ -19473,7 +19473,7 @@ mod tests {
         assert!(
             matches!(big_map.view(), ReprView::HamtMap(_)),
             "64 entries must build a HamtMap, got {:?}",
-            std::mem::discriminant(&big_map.0)
+            big_map
         );
 
         let module = minimal_module(vec![

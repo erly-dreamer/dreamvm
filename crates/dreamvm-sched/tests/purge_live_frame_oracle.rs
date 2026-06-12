@@ -48,7 +48,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -138,8 +138,8 @@ fn run_soft_purge_driver(sched: &mut Scheduler, module: &DreamModule, mod_atom: 
 }
 
 fn atom_str(term: &Term) -> Option<String> {
-    match &term.0 {
-        Repr::Atom(idx) => Some(idx.atom().as_str().to_string()),
+    match term.view() {
+        ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
         _ => None,
     }
 }

@@ -8275,7 +8275,7 @@ mod tests {
         let input = crate::stdlib::string_to_charlist("<0.42.0>");
         let result = bif_list_to_pid_proc_inner(&caller, input, &mut pt).unwrap();
         let ReprView::Pid(p) = result.view() else {
-            panic!("expected Pid, got {:?}", result.0)
+            panic!("expected Pid, got {:?}", result)
         };
         assert_eq!(p.inner().id(), 42);
         assert_eq!(p.inner().serial(), 0);
@@ -8298,7 +8298,7 @@ mod tests {
         let recovered = bif_list_to_pid_proc_inner(&caller, list, &mut pt).unwrap();
 
         let ReprView::Pid(rp) = recovered.view() else {
-            panic!("expected Pid, got {:?}", recovered.0)
+            panic!("expected Pid, got {:?}", recovered)
         };
         assert_eq!(rp.inner().id(), 7);
         assert_eq!(rp.inner().serial(), 3);
@@ -11408,7 +11408,7 @@ mod tests {
                                     assert!(
                                         matches!(elems[1].view(), ReprView::Map(_)),
                                         "gc_list max_heap_size value must be a map, got {:?}",
-                                        &elems[1].0
+                                        &elems[1]
                                     );
                                 } else {
                                     assert!(
@@ -12929,7 +12929,7 @@ mod tests {
         assert!(
             matches!(val.view(), ReprView::Nil),
             "sequential_trace_token must be [] (empty list) when no token is set, got {:?}",
-            val.0
+            val
         );
     }
 
@@ -12953,7 +12953,7 @@ mod tests {
         assert!(
             map_term.is_map(),
             "max_heap_size must be a map, got {:?}",
-            map_term.0
+            map_term
         );
 
         // Must contain `include_shared_binaries` key.
@@ -12970,7 +12970,7 @@ mod tests {
             has_isb,
             "max_heap_size map must include `include_shared_binaries` key (OTP 4-key shape); \
              got {:?}",
-            map_term.0
+            map_term
         );
     }
 
@@ -13012,7 +13012,7 @@ mod tests {
         assert!(
             map_term.is_map(),
             "garbage_collection max_heap_size entry must be a map (not integer), got {:?}",
-            map_term.0
+            map_term
         );
         let has_isb = match map_term.view() {
             ReprView::Map(sm) => sm
@@ -13027,7 +13027,7 @@ mod tests {
             has_isb,
             "garbage_collection's max_heap_size map must contain `include_shared_binaries`; \
              got {:?}",
-            map_term.0
+            map_term
         );
     }
 }

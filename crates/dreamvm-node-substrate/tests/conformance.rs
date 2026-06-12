@@ -68,7 +68,7 @@ use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::signal_queue::{Signal, down_message};
 use dreamvm_process::{ExitReason, RegName, SignalDispatch, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Repr, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -590,13 +590,13 @@ impl ConformanceSubject for DreamConformance {
 
 /// The atom `killed` as a DREAM term -- the kill->killed rewrite reason.
 fn killed_atom(at: &AtomTable) -> DreamTerm {
-    DreamTerm(Repr::Atom(at.intern("killed").expect("atom cap")))
+    DreamTerm::from(at.intern("killed").expect("atom cap"))
 }
 
 /// Render an `ExitReason` as an etf reason term for the `Observed` vocabulary.
 fn exit_reason_to_etf(reason: &ExitReason, at: &AtomTable) -> EtfTerm {
     let term = match reason {
-        ExitReason::Normal => DreamTerm(Repr::Atom(at.intern("normal").expect("atom cap"))),
+        ExitReason::Normal => DreamTerm::from(at.intern("normal").expect("atom cap")),
         ExitReason::Kill => killed_atom(at),
         ExitReason::Abnormal(t) => t.clone(),
     };
@@ -625,25 +625,25 @@ fn clone_reason(reason: &ExitReason, at: &AtomTable) -> ExitReason {
 ///   preserved, the node half dropped since it is the subject's own node);
 /// - anything else -> a plain [`Observed::Message`].
 fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         if elems.len() == 3
-            && let Repr::Atom(tag) = &elems[0].0
+            && let ReprView::Atom(tag) = elems[0].view()
             && tag.atom().as_str() == "EXIT"
         {
             let reason = dream_to_etf(&elems[2], at).expect("exit reason converts to etf");
             return Observed::Exit { reason };
         }
         if elems.len() == 5
-            && let Repr::Atom(tag) = &elems[0].0
+            && let ReprView::Atom(tag) = elems[0].view()
             && tag.atom().as_str() == "DOWN"
         {
             let reason = dream_to_etf(&elems[4], at).expect("down reason converts to etf");
             // Classify the DOWN object's shape: a `{Name, Node}` 2-tuple is a
             // name-target monitor (the registered name preserved, atom-stable);
             // anything else (a pid) is pid-target.
-            let target = match &elems[3].0 {
-                Repr::Tuple(obj) if obj.len() == 2 => match (&obj[0].0, &obj[1].0) {
-                    (Repr::Atom(name), Repr::Atom(_node)) => DownTarget::Name {
+            let target = match elems[3].view() {
+                ReprView::Tuple(obj) if obj.len() == 2 => match (obj[0].view(), obj[1].view()) {
+                    (ReprView::Atom(name), ReprView::Atom(_node)) => DownTarget::Name {
                         name: name.atom().clone(),
                     },
                     _ => DownTarget::Pid,

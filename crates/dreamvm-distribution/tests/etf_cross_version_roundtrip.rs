@@ -252,7 +252,7 @@ fn rt_atom_short() {
     let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
     let ReprView::Atom(out_idx) = out.view() else {
-        panic!("expected Atom repr, got {:?}", out.0);
+        panic!("expected Atom repr, got {out:?}");
     };
     assert_eq!(at.by_index(out_idx.clone()).unwrap().as_ref(), "hello");
 }
@@ -267,7 +267,7 @@ fn rt_atom_unicode() {
     let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
     let ReprView::Atom(out_idx) = out.view() else {
-        panic!("expected Atom repr, got {:?}", out.0);
+        panic!("expected Atom repr, got {out:?}");
     };
     assert_eq!(
         at.by_index(out_idx.clone()).unwrap().as_ref(),

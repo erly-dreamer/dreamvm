@@ -75,6 +75,12 @@ fn get(table: &BifTable, r: &Term, ix: i64) -> i64 {
         .into_repr_owned()
     {
         ReprOwned::Int(n) => n,
+        // A counter value at the i64 extremes (i64::MIN/MAX) is outside the
+        // narrow-Term `i61` immediate range, so it comes back as a boxed
+        // `BigInt` -- still the same integer value (ADR 0013).
+        ReprOwned::BigInt(n) => {
+            num_traits::ToPrimitive::to_i64(&n).expect("counter value fits i64")
+        }
         other => panic!("get returned non-int: {other:?}"),
     }
 }

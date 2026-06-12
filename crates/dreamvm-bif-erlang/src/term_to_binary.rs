@@ -596,7 +596,7 @@ mod tests {
     fn rt(term: Term) {
         let bin = bif_term_to_binary_1_inner(term.clone()).unwrap();
         let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary, got {:?}", bin.0);
+            panic!("term_to_binary must return a binary, got {:?}", bin);
         };
         assert_eq!(bytes[0], 131, "external format must carry the 131 prefix");
         let out = bif_binary_to_term_1_inner(bin).unwrap();

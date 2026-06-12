@@ -194,7 +194,14 @@ match C BEAM.
   ADR 0013 also sanctions the same `forbid` -> `deny` + audited-
   wrapper posture for unavoidable *OS-primitive* `unsafe` in the BIF
   tier (`os:putenv`/`os:unsetenv` under edition 2024), distinct from
-  this ADR's *perf* gate.
+  this ADR's *perf* gate. **As of N3 step 4 (LANDED) this canonical
+  kernel now exists:** `crates/dreamvm-term/src/tagged.rs` holds the
+  tag/untag/deref/alloc/dealloc primitives (Strict/Exposed Provenance,
+  no int-to-ptr casts) behind safe wrappers, `dreamvm-term/Cargo.toml`
+  inlines the workspace rust lints with `unsafe_code = "deny"`, and
+  `lib.rs` carries the single `#[allow(unsafe_code)] mod tagged;`. Miri
+  (`cargo +nightly miri test -p dreamvm-term`) is the soundness gate;
+  no other module in the crate or the workspace writes `unsafe`.
 - This does not retroactively affect existing crates. v0.1
   crates ship safe; v0.2 crates ship safe; the unsafe paths
   land when (and only when) C4 benchmarks justify a specific

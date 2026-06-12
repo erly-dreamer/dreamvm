@@ -2043,7 +2043,7 @@ mod tests {
                 // (which lands exactly on zero). This makes the overshoot
                 // deterministic.
                 Instruction::Move {
-                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(ok))),
+                    src: Operand::Literal(Term::from(ok)),
                     dst: Register::X(0),
                 },
                 timestamp_call(os.clone(), timestamp_fn.clone()),

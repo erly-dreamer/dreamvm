@@ -169,7 +169,7 @@ mod tests {
     /// distinctly.
     fn same(a: &Result<Term, Exception>, b: &Result<Term, Exception>) -> bool {
         match (a, b) {
-            (Ok(ta), Ok(tb)) => format!("{:?}", ta.0) == format!("{:?}", tb.0),
+            (Ok(ta), Ok(tb)) => format!("{:?}", ta) == format!("{:?}", tb),
             (Err(_), Err(_)) => true,
             _ => false,
         }

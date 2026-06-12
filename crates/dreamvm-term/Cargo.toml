@@ -15,5 +15,19 @@ imbl = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 
-[lints]
-workspace = true
+# Narrow-Term N3 (ADR 0013 section 4): the workspace default is
+# `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
+# true` and also override `unsafe_code`, so it inlines the workspace rust
+# lints here and relaxes `unsafe_code` to "deny" -- so the single audited
+# `#[allow(unsafe_code)] mod tagged;` (the tagged-word kernel) can carry the
+# tag/untag/deref/alloc/dealloc primitives behind safe wrappers. No other
+# module in the crate -- or the workspace -- may write `unsafe`. Keep these
+# in sync with `[workspace.lints.rust]` in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }

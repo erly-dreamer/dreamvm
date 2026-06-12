@@ -51,7 +51,7 @@ use std::path::Path;
 
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
-pub use dreamvm_term::{AtomIndex, Repr, ReprView, Term};
+pub use dreamvm_term::{AtomIndex, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Public: build_bif_table

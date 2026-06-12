@@ -313,7 +313,7 @@ mod tests {
         let m = map_of(vec![(atom("a"), int(1))]);
         let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
-            panic!("expected 3-tuple, got {:?}", r.0);
+            panic!("expected 3-tuple, got {:?}", r);
         };
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0], atom("a"));
@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(outer[0], atom("a"));
         assert_eq!(outer[1], int(1));
         let ReprView::Tuple(inner) = outer[2].view() else {
-            panic!("inner must be a 3-tuple, got {:?}", outer[2].0);
+            panic!("inner must be a 3-tuple, got {:?}", outer[2]);
         };
         assert_eq!(inner[0], atom("b"));
         assert_eq!(inner[1], int(2));
@@ -428,7 +428,7 @@ mod tests {
         let path = Term::cons(int(2), Term::cons(int(1), Term::nil()));
         let r = bif_map_next_inner(path, m, atom("iterator")).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
-            panic!("expected 3-tuple, got {:?}", r.0);
+            panic!("expected 3-tuple, got {:?}", r);
         };
         assert_eq!(parts[0], int(2), "path order: key 2 visited first");
         assert_eq!(parts[1], int(20));

@@ -45,7 +45,8 @@ use num_traits::ToPrimitive;
 use crate::bit_binary::{self, BitBinary};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
-use crate::{AtomIndex, Pid, Port, Ref};
+use crate::tagged::{self, Boxed};
+use crate::{AtomIndex, Pid, Port, Ref, ReprView};
 
 /// Sentinel generation for atoms constructed via `Term::atom()` that bypass
 /// the atom table. The real atom table uses `generation < 0xFFFF` for live
@@ -337,424 +338,94 @@ pub struct FunClosure {
 }
 
 // ---------------------------------------------------------------------------
-// Repr
-// ---------------------------------------------------------------------------
-
-/// The internal representation of a BEAM term.
-///
-/// Each variant covers one shape in the BEAM term universe.
-/// The `#[repr(transparent)]` on `Term` makes `Term` layout-identical
-/// to `Repr`; the discriminant lives in `Repr`.
-///
-/// ## Placeholder variants
-///
-/// `Map` and `Binary` are present but carry minimal data. Their full
-/// representation (hash-array-mapped-trie for large maps, refc-binary
-/// for heap binaries) lands at v0.2 with `dreamvm-gc`.
-///
-/// ## `BifRef`
-///
-/// `BifRef` is NOT a variant of `Repr`. It is a sibling type in this
-/// crate used as an IR operand; it is not a BEAM term and must not
-/// participate in `Term`'s `Ord` / `Eq` surface.
-pub enum Repr {
-    // --- number rank (rank 0) ---
-    /// A small integer. BEAM's `INTEGER_EXT` / `SMALL_INTEGER_EXT` shapes
-    /// decoded into a signed 64-bit integer. Arithmetic that overflows `i64`
-    /// promotes to `BigInt` transparently.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus` line 336
-    /// (`IS_SSMALL(ires)` check): if the result fits in a small integer,
-    /// return it as a small; otherwise box it as a bignum.
-    Int(i64),
-    /// A bignum integer. Arbitrary-precision, heap-allocated. BEAM's
-    /// `SMALL_BIG_EXT` (tag 110) / `LARGE_BIG_EXT` (tag 111) shapes.
-    ///
-    /// Arithmetic BIFs promote `Int` to `BigInt` on overflow and demote
-    /// `BigInt` back to `Int` when the result fits in `i64`. This matches
-    /// OTP's normalize-to-small behaviour after bignum arithmetic.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus` --
-    /// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` check gates whether
-    /// the sum is returned as a small integer or boxed as a bignum.
-    ///
-    /// Boxed (narrow-Term chunk N0): `NumBigInt` is 32 bytes; boxing keeps the
-    /// rare bignum payload off the inline `Repr` footprint.
-    BigInt(Box<NumBigInt>),
-    /// An IEEE 754 double. BEAM's `NEW_FLOAT_EXT` (tag 70).
-    Float(f64),
-
-    // --- atom rank (rank 1) ---
-    /// An atom, identified by its in-VM `AtomIndex`.
-    Atom(AtomIndex),
-
-    // --- ref rank (rank 2) ---
-    /// An Erlang reference. BEAM's `NEWER_REFERENCE_EXT` (tag 90).
-    ///
-    /// Boxed (narrow-Term chunk N0): `Ref` is 48 bytes (the `[u32; 5]` id array
-    /// plus the node `Atom`) -- the single widest variant, so it set the old
-    /// 56-byte enum width. Boxing it is the largest contributor to the shrink.
-    Ref(Box<Ref>),
-
-    // --- fun rank (rank 3) ---
-    /// A closure (fun term). Created by `make_fun3`; called by `call_fun` /
-    /// `call_fun2`. The `FunClosure` carries the closure's identity (module,
-    /// function name, arity), the captured free variables (`env`), and the
-    /// module-level label used to locate the entry point.
-    ///
-    /// ## BEAM term ordering
-    ///
-    /// Funs occupy rank 3 in the BEAM total order:
-    /// `number < atom < ref < fun < port < pid < tuple < map < nil < list < binary`
-    /// OTP source: `erts/emulator/beam/utils.c` `compare_terms` (rank table).
-    Fun(Box<FunClosure>),
-
-    // --- port rank (rank 4) ---
-    /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
-    ///
-    /// Boxed (narrow-Term chunk N0): `Port` is 32 bytes (carries the node
-    /// `Atom`); boxing keeps it off the inline `Repr` footprint.
-    Port(Box<Port>),
-
-    // --- resource (rank 2, with references) ---
-    /// A resource term: an opaque, reference-counted handle to a Rust value.
-    ///
-    /// Resources are BEAM's equivalent of NIF resources (`enif_make_resource`).
-    /// They are:
-    ///
-    /// - **Opaque**: Erlang code cannot inspect the inner value.
-    /// - **Identity-compared**: two resource terms are `=:=` iff they share
-    ///   the same underlying `Arc` allocation.
-    ///   OTP source: `enif_is_identical` in `erts/emulator/beam/erl_nif.c`.
-    /// - **Not ETF-serialisable**: attempts to encode a resource via the
-    ///   distribution protocol raise an error, matching OTP behaviour.
-    ///   OTP source: `erts_encode_ext` in `erts/emulator/beam/external.c`
-    ///   returns `EXP_FAIL` for resource type.
-    /// - **GC-traced without structural descent**: the GC visits the
-    ///   `ResourceRef` (calling `ResourceDropHook::on_term_dropped`) but does
-    ///   not recurse into it -- a resource has no embedded `Term` children.
-    ///
-    /// ## Term ordering
-    ///
-    /// Resources rank with references (rank 2). OTP implements NIF resources
-    /// as magic references: they carry the `_TAG_HEADER_REF` header
-    /// (`erl_term.h:1024`) and `tag_val_def` maps them to REF_DEF
-    /// (`erl_term.h:1452` = 0x0b) -- the same type tag ordinary references use
-    /// in `compare_terms` (`utils.c:2255`). They therefore sort with refs:
-    /// after atoms (rank 1) and before funs (rank 3).
-    ///
-    /// Within the reference rank, two resources from the same `Arc` compare
-    /// equal; resources from different `Arc`s order by pointer address; and an
-    /// ordinary reference sorts before a resource. OTP does not expose
-    /// resource-vs-ref ordering to Erlang comparison operators, so the
-    /// sub-rank tiebreak is a deterministic DREAM choice consistent with the
-    /// `Ord`/`Eq` contract.
-    ///
-    /// Boxed (narrow-Term chunk N0): `ResourceRef` is 32 bytes; boxing keeps
-    /// the rare resource payload off the inline `Repr` footprint.
-    Resource(Box<ResourceRef>),
-
-    // --- pid rank (rank 5) ---
-    /// An Erlang process identifier. BEAM's `NEW_PID_EXT` (tag 88).
-    ///
-    /// Boxed (narrow-Term chunk N0): `Pid` is 32 bytes (carries the node
-    /// `Atom`); boxing keeps it off the inline `Repr` footprint. N3 will make
-    /// local pids immediate via the dense node-index table.
-    Pid(Box<Pid>),
-
-    // --- tuple rank (rank 6) ---
-    /// A tuple of arbitrary arity. BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`.
-    ///
-    /// Boxed (narrow-Term chunk N0): the `Vec<Term>` handle is 24 bytes; boxing
-    /// it shrinks the inline `Repr` footprint at the cost of one pointer
-    /// indirection (the element storage was already heap-allocated).
-    Tuple(Box<Vec<Term>>),
-
-    // --- map rank (rank 7) ---
-    /// A small map term (up to `MAP_SMALL_MAP_LIMIT` = 32 entries).
-    ///
-    /// Backed by a `SortedMap` whose keys are guaranteed (by construction)
-    /// to be in strictly-ascending BEAM term order with no duplicates.
-    /// The invariant is unforgeable: `SortedMap`'s private inner field
-    /// can only be written via `SortedMap::new` (sorts + deduplicates) or
-    /// `SortedMap::from_sorted_unchecked` (asserts in both build modes;
-    /// caller documents the invariant guarantor).
-    ///
-    /// Maps with more than 32 entries are represented as `HamtMap`.
-    /// Conversion happens automatically at the `Term::map_from_pairs` /
-    /// `Term::map_from_sorted_unchecked` constructors.
-    ///
-    /// ## OTP correspondence
-    ///
-    /// OTP uses `flatmap_t` (a sorted key-tuple + values array) for maps
-    /// with <= `MAP_SMALL_MAP_LIMIT` (32) entries.
-    /// (`erts/emulator/beam/erl_map.h`, `MAP_SMALL_MAP_LIMIT` = 32.)
-    ///
-    /// Boxed (narrow-Term chunk N0): the `SortedMap` handle is 24 bytes; boxing
-    /// it shrinks the inline `Repr` footprint (entry storage was already heap).
-    Map(Box<SortedMap>),
-
-    // --- map rank (rank 7) -- HAMT for >32 entries ---
-    /// A large map term (more than `MAP_SMALL_MAP_LIMIT` = 32 entries).
-    ///
-    /// Backed by `imbl::HashMap<Term, Term>`: an immutable, persistent hash-
-    /// array-mapped trie. Lookups, insertions, and deletions are O(log n);
-    /// structural sharing keeps clone cost low.
-    ///
-    /// `HamtMap` degrades back to `Map` when deletions bring the entry
-    /// count to <= 32.
-    ///
-    /// ## OTP correspondence
-    ///
-    /// OTP uses a HAMT (`hashmap_t`) for maps with > 32 entries.
-    /// (`erts/emulator/beam/erl_map.h` `hashmap_head_t`.)
-    ///
-    /// Boxed (narrow-Term chunk N0): the `imbl::HashMap` handle is 32 bytes;
-    /// boxing keeps the large-map payload off the inline `Repr` footprint.
-    HamtMap(Box<imbl::HashMap<Term, Term>>),
-
-    // --- nil rank (rank 8) ---
-    /// The empty list, `[]`. BEAM's `NIL_EXT` (tag 106).
-    Nil,
-
-    // --- list rank (rank 9) ---
-    /// A list cons cell: a head and a tail. BEAM's `LIST_EXT` (tag 108).
-    ///
-    /// Proper lists are a chain of `Cons` cells terminated by `Nil`.
-    /// Improper lists terminate with a non-`Nil` tail.
-    Cons(Box<(Term, Term)>),
-
-    // --- binary rank (rank 10) -- placeholder for v0.1 ---
-    /// A binary. Representation deferred to v0.2.
-    ///
-    /// The `Vec<u8>` is a minimal placeholder carrying the raw bytes.
-    /// The full heap-binary / refc-binary / sub-binary representation
-    /// lands at v0.2 with `dreamvm-gc`.
-    ///
-    /// Boxed (narrow-Term chunk N0): the `Vec<u8>` handle is 24 bytes; boxing
-    /// it shrinks the inline `Repr` footprint (byte storage was already heap).
-    Binary(Box<Vec<u8>>),
-
-    // --- binary rank (rank 10) -- bit-granular bitstring ---
-    /// A bit-granular bitstring: a `bit_len`-bit view starting at
-    /// `bit_offset` within shared backing bytes. Covers OTP's `ErlSubBits`
-    /// (a bit-offset/bit-length view) and `BinRef` (the shared, refcounted
-    /// backing store) fused into one term (`erl_bits.h:60`, `erl_bits.h:135`).
-    ///
-    /// ## Canonical-repr invariant
-    ///
-    /// A byte-aligned, whole-byte value is **always** `Repr::Binary`, never
-    /// `BitBinary`: the [`Term::bitstring`] constructor eagerly demotes a
-    /// byte-aligned view back to the `Repr::Binary` fast path, exactly as
-    /// [`Term::bigint`] demotes an in-range bignum to `Repr::Int`. This keeps
-    /// `Eq` / `Ord` / `Hash` sound (one canonical `Repr` per value) and keeps
-    /// every byte-aligned consumer byte-for-byte unchanged. See
-    /// `docs/design/bit-level-binary-representation.md` Section 3.2.
-    ///
-    /// Ranks with `Binary` (rank 10): OTP gives a whole-byte binary and a
-    /// sub-byte bitstring the same `BITSTRING_DEF` tag and compares them by
-    /// bits then bit length (`utils.c` `compare_terms`, line ~2322).
-    ///
-    /// As of bit-binary chunk 1 nothing constructs a sub-byte `BitBinary`
-    /// (the match/construct sites are chunks 2-3), so no genuinely sub-byte
-    /// value flows through the term layer yet.
-    ///
-    /// Boxed (narrow-Term chunk N0): `BitBinary` is 32 bytes; boxing keeps the
-    /// rare sub-byte bitstring payload off the inline `Repr` footprint.
-    BitBinary(Box<BitBinary>),
-
-    // --- internal sentinel -- not a BEAM term ---
-    /// Internal sentinel: not a valid BEAM term.
-    ///
-    /// `NonValue` is DREAM's equivalent of BEAM's `THE_NON_VALUE` sentinel
-    /// (the bit pattern `0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). It is used
-    /// exclusively by `#[bif]`-generated wrappers to signal that the BIF
-    /// raised an exception (via `process.set_exception`) and the caller
-    /// must propagate that exception rather than consume the returned term.
-    ///
-    /// ## Visibility rules
-    ///
-    /// - The dispatch loop checks `Term::is_non_value()` after every BIF
-    ///   call site and routes to exception handling.
-    /// - User-visible BIF bodies (`_inner` functions) must never return
-    ///   `NonValue`; the `#[bif]` wrapper is the only constructor site.
-    /// - `NonValue` must never appear in a mailbox, a register file that
-    ///   escapes the BIF-dispatch boundary, or an ETF-encoded term.
-    ///
-    /// ## Match behaviour
-    ///
-    /// `Debug`, `PartialEq`, `Ord`, `Hash`, and `Clone` handle `NonValue`
-    /// with `unreachable!()` or identity semantics as documented on each
-    /// impl. `term_rank` panics on `NonValue`; callers must gate on
-    /// `is_non_value()` before comparing or ordering.
-    NonValue,
-
-    // --- internal: binary match cursor -- not a BEAM term ---
-    /// A binary pattern-match context: a transient cursor over a binary's
-    /// bits, threaded through the `bs_start_match*` / `bs_match` /
-    /// `bs_get_tail` opcode sequence.
-    ///
-    /// Like `NonValue`, this is an internal interpreter value, not a BEAM
-    /// term ordinary code can observe. OTP's match context (`ErlSubBits`
-    /// flagged `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT`) is likewise opaque to
-    /// Erlang comparison operators. `term_rank` and `Ord` panic on it (the
-    /// dispatch loop never orders or compares a match context); `Hash` and
-    /// `PartialEq` are total -- they fold it to a sentinel discriminant -- but
-    /// no path ever sends, orders, or ETF-encodes a match context, so those
-    /// are never exercised in practice. It is boxed so the common `Repr`
-    /// variants stay small.
-    MatchContext(Box<BinaryMatchContext>),
-}
-
-// ---------------------------------------------------------------------------
-// Repr / Term size assertion -- narrow-Term chunk N0 (ADR 0013).
+// Repr (deleted as storage -- narrow-Term N3 step 4)
 // ---------------------------------------------------------------------------
 //
-// N0 ("shrink the enum") boxes every rare/large `Repr` variant so the inline
-// enum footprint drops from the pre-N0 56 bytes toward ADR 0013's ~16-byte
-// target. The realised bound is 32 bytes, not 16: the floor is set by the
-// `Atom(AtomIndex)` variant, which carries the canonical `erly_symbols::Atom`
-// (an `Arc<str>`, 16 bytes) plus a packed `u64` (8 bytes) = 24 bytes inline.
-// Boxing `Atom` is rejected for N0 -- atoms are on the dispatch hot path, and a
-// heap allocation per atom term would be a real regression, the opposite of
-// what N0 banks. The remaining inline variants (`Int(i64)`, `Float(f64)`,
-// `Nil`, `NonValue`) are all <= 8 bytes; `Cons`, `Fun`, `MatchContext` were
-// already boxed. Reaching 8 bytes is N3's job (the tagged `u64` word, which
-// makes the atom *immediate* via its packed index -- impossible without the
-// unsafe representation flip). N0 is the safe down payment: 56 -> 32 banks the
-// per-process memory axis (X-register file, young-heap floor, mailbox slots)
-// with zero `unsafe` and no semantic change.
-//
-// This assertion locks the win in: a future variant that re-widens the inline
-// enum past 32 bytes fails the build instead of silently regressing the
-// per-process memory budget.
-const _: () = assert!(
-    std::mem::size_of::<Repr>() <= 32,
-    "Repr must stay <= 32 bytes (narrow-Term N0). A new large variant must be \
-     boxed; see ADR 0013 and the size-assertion comment in term.rs."
-);
-const _: () = assert!(
-    std::mem::size_of::<Term>() == std::mem::size_of::<Repr>(),
-    "Term is #[repr(transparent)] over Repr; sizes must match."
-);
-
-// Manual Debug to give clean output even for the boxed variants.
-impl std::fmt::Debug for Repr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Int(n) => write!(f, "Int({n})"),
-            Self::BigInt(n) => write!(f, "BigInt({n})"),
-            Self::Float(v) => write!(f, "Float({v})"),
-            Self::Atom(a) => write!(f, "Atom({:?})", a.atom()),
-            Self::Ref(r) => write!(f, "Ref({r:?})"),
-            Self::Fun(c) => write!(
-                f,
-                "Fun({:?}/{}/env_len={})",
-                c.function.atom(),
-                c.arity,
-                c.env.len()
-            ),
-            Self::Port(p) => write!(f, "Port({p:?})"),
-            Self::Resource(r) => write!(f, "Resource({})", r.type_name()),
-            Self::Pid(p) => write!(f, "Pid({p:?})"),
-            Self::Tuple(elems) => write!(f, "Tuple({elems:?})"),
-            Self::Map(sm) => write!(f, "Map({:?})", sm.as_slice()),
-            Self::HamtMap(m) => write!(f, "HamtMap(size={})", m.len()),
-            Self::Nil => write!(f, "Nil"),
-            Self::Cons(_) => {
-                // Iterative Cons debug -- avoids stack overflow on long lists.
-                // Formats proper lists as `[h1, h2, h3]` and improper lists
-                // as `[h1, h2 | T]`.  The old recursive `Cons({:?}, {:?})`
-                // shape overflowed the stack when a Phoenix routing table or
-                // similar long list hit a panic/trace callsite (F15).
-                write!(f, "[")?;
-                let mut cur: &Repr = self;
-                let mut first = true;
-                loop {
-                    match cur {
-                        Repr::Cons(cell) => {
-                            if !first {
-                                write!(f, ", ")?;
-                            }
-                            first = false;
-                            write!(f, "{:?}", cell.0)?;
-                            cur = &cell.1.0;
-                        }
-                        Repr::Nil => break,
-                        other => {
-                            // Improper list: emit the tail with a pipe separator.
-                            write!(f, " | {:?}", other)?;
-                            break;
-                        }
-                    }
-                }
-                write!(f, "]")
-            }
-            Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
-            Self::BitBinary(bb) => write!(f, "{bb:?}"),
-            Self::NonValue => write!(f, "NonValue"),
-            Self::MatchContext(c) => write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len()),
-        }
-    }
-}
-
+// The boxed `Repr` enum that used to BE `Term`'s storage is gone. `Term` is
+// now a tagged `u64` word (see the `Term` struct below + `tagged.rs`). The
+// `Repr`-shaped match surface lives on as the borrowed/owned projections
+// `ReprView` / `ReprViewMut` / `ReprOwned` (`repr_view.rs`), produced by
+// `view()` / `view_mut()` / `into_repr_owned()`. Every former `match &t.0 {
+// Repr::X => }` site reads `match t.view() { ReprView::X => }`; the heap
+// payload variants live behind the word as `tagged::Boxed` arms.
 // ---------------------------------------------------------------------------
-// Term
+// Term -- the tagged u64 word
 // ---------------------------------------------------------------------------
 
-/// The universal BEAM value type.
+/// The universal BEAM value type: a single tagged `u64` machine word.
 ///
 /// All BEAM-facing surfaces in DREAM (BIFs, interpreter, mailbox,
-/// distribution) pass values as `Term`. The internal shape is `Repr`;
-/// `Term` is a newtype wrapper for a coherent public API.
+/// distribution) pass values as `Term`. The storage is a tagged word
+/// (narrow-`Term` N3, ADR 0013): immediate small ints / nil / non_value ride
+/// in the word; cons is a `0b001`-tagged `ConsCell` pointer; every other
+/// value is a `0b000`-tagged [`tagged::Boxed`] pointer. The `Repr`-shaped
+/// match surface is the [`ReprView`](crate::ReprView) /
+/// [`ReprViewMut`](crate::ReprViewMut) / [`ReprOwned`](crate::ReprOwned)
+/// projections produced by [`view`](Self::view) / [`view_mut`](Self::view_mut)
+/// / [`into_repr_owned`](Self::into_repr_owned).
 ///
-/// ## BEAM term ordering
+/// ## BEAM term ordering / Equality / Ord tie-break
 ///
-/// `PartialOrd` / `Ord` implement BEAM's total term ordering. See
-/// the module-level documentation for the rank table.
-///
-/// ## Equality
-///
-/// `PartialEq` / `Eq` match BEAM's `=:=` operator semantics (exact
-/// equality: same type AND same value). In particular:
-///
-/// - `Int(a) == Int(b)` iff `a == b`.
-/// - `Float(a) == Float(b)` iff `a.to_bits() == b.to_bits()` (bit-exact;
-///   NaN equals itself only if bit patterns match; `Float(-0.0) != Float(0.0)`).
-/// - `Int(_) == Float(_)` is always `false` regardless of numeric value.
-///   BEAM's loose `==` (`1 == 1.0`) is a separate BIF-level operation not
-///   reflected in the Rust `Eq` impl; modelling it here would violate the
-///   `Hash` and `Ord` contracts.
-/// - For `Ref`, `Pid`, and `Port`, equality is defined by `cmp() == Equal`
-///   using the normalised comparison (trailing-zero stripping for refs;
-///   creation-ignoring for pids and ports) that matches BEAM `=:=`
-///   semantics for identity types. `Hash` is consistent with this.
-///
-/// ## Ord tie-break for cross-type numerics
-///
-/// Within the number rank, when `Int(a)` and `Float(b)` are numerically
-/// equal, `Ord` returns `Int < Float` as a deterministic tie-break.
-/// OTP's `erts_float_comp` returns 0 on numeric equality, making it
-/// non-total in the lossless range; Rust's `Ord` requires a total order.
-/// `Int < Float` on tie is DREAM's sound-Rust-Ord departure from OTP `==`.
-/// It is consistent with `Eq` (which returns `false` for cross-type pairs),
-/// satisfying the Rust contract `cmp() == Equal iff ==`.
-#[repr(transparent)]
-pub struct Term(pub Repr);
+/// `PartialOrd` / `Ord` implement BEAM's total term ordering (rank table in
+/// the module docs). `PartialEq` / `Eq` match `=:=` (same type AND value):
+/// `Float` compares bit-exact (`Float(-0.0) != Float(0.0)`); `Int(_) ==
+/// Float(_)` is always false; `Ref`/`Pid`/`Port` equality is `cmp() ==
+/// Equal`. Within the number rank an `Int`/`Float` numeric tie orders
+/// `Int < Float` (DREAM's sound-Rust-`Ord` tie-break, consistent with `Eq`).
+pub struct Term(u64);
+
+// ---------------------------------------------------------------------------
+// Term / word size assertion -- narrow-Term N3 step 4 (ADR 0013).
+// ---------------------------------------------------------------------------
+//
+// N3 flips `Term` from the N0 boxed enum (32 bytes) to a single tagged `u64`
+// (8 bytes): OTP's word-faithful `Eterm` width. This locks the win in -- a
+// future change that re-widens `Term` past 8 bytes fails the build instead of
+// silently regressing the per-process memory budget (X-register file, young-
+// heap floor, mailbox/pdict/literal slots).
+const _: () = assert!(
+    std::mem::size_of::<Term>() == 8,
+    "Term must be a single 8-byte tagged word (narrow-Term N3). See ADR 0013."
+);
 
 impl Term {
-    /// Extract the inner [`Repr`] by value, leaving `Repr::Nil` in place.
-    ///
-    /// Needed because [`Term`] has a manual `Drop` impl (see the
-    /// `Drop` impl's doc-comment for the recursive-cons-drop
-    /// rationale). The Drop impl forbids the partial-move that a
-    /// direct `match t.0 { ... }` would otherwise allow; this helper
-    /// is the idiomatic replacement, and it is cheap (a discriminant
-    /// swap + the original Repr by value). The empty `Term(Repr::Nil)`
-    /// shell then drops as a no-op via the Drop fast path.
+    /// Wrap a raw tagged word. The word MUST be a valid `Term` encoding
+    /// (a `tagged::*_alloc` output or an immediate); the resulting `Term`
+    /// owns any heap payload the word points to.
     #[inline]
-    pub fn into_repr(mut self) -> Repr {
-        std::mem::replace(&mut self.0, Repr::Nil)
+    pub(crate) fn from_raw_word(w: u64) -> Term {
+        Term(w)
+    }
+
+    /// The raw tagged word, by copy. The borrow does NOT transfer ownership;
+    /// the `Term` keeps owning any heap payload.
+    #[inline]
+    pub(crate) fn raw_word(&self) -> u64 {
+        self.0
+    }
+
+    /// Take the raw word and forget `self`, so its `Drop` does not free the
+    /// payload. The caller becomes responsible for the word's heap payload.
+    #[inline]
+    pub(crate) fn into_raw_forget(self) -> u64 {
+        let w = self.0;
+        std::mem::forget(self);
+        w
+    }
+
+    /// Construct a `Term` from a boxed heap payload (the `0b000` tag).
+    #[inline]
+    pub(crate) fn from_boxed(b: tagged::Boxed) -> Term {
+        Term(tagged::boxed_alloc(b))
+    }
+
+    /// Consume this term, projecting it as an owned [`ReprOwned`].
+    ///
+    /// Retained name for the call sites that destructure a term by value.
+    /// Equivalent to [`into_repr_owned`](Self::into_repr_owned).
+    #[inline]
+    pub fn into_repr(self) -> crate::ReprOwned {
+        self.into_repr_owned()
     }
 
     /// Internal sentinel used by `#[bif]`-generated wrappers to signal that
@@ -767,7 +438,7 @@ impl Term {
     /// Corresponds conceptually to BEAM's `THE_NON_VALUE` sentinel
     /// (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). DREAM uses an enum variant
     /// rather than a raw bit pattern because `Term` is not pointer-sized.
-    pub const NON_VALUE: Term = Term(Repr::NonValue);
+    pub const NON_VALUE: Term = Term(tagged::NON_VALUE_WORD);
 
     /// Returns `true` iff this term is the internal `NON_VALUE` sentinel.
     ///
@@ -775,7 +446,7 @@ impl Term {
     /// on this before using the value.
     #[inline]
     pub fn is_non_value(&self) -> bool {
-        matches!(self.0, Repr::NonValue)
+        self.0 == tagged::NON_VALUE_WORD
     }
 
     /// Construct an atom Term outside the live atom table.
@@ -801,7 +472,7 @@ impl Term {
     /// `#[bif]` macro's OnceLock-cached `rust_panic` atom.
     #[inline]
     pub fn atom(a: Atom) -> Term {
-        Term(Repr::Atom(AtomIndex::pack(a, 0, UNTABLED_GEN)))
+        Term::from_boxed(Boxed::Atom(AtomIndex::pack(a, 0, UNTABLED_GEN)))
     }
 
     /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
@@ -821,8 +492,8 @@ impl Term {
     #[inline]
     pub fn bigint(n: NumBigInt) -> Term {
         match n.to_i64() {
-            Some(i) => Term(Repr::Int(i)),
-            None => Term(Repr::BigInt(Box::new(n))),
+            Some(i) => Term::int(i),
+            None => Term::from_boxed(Boxed::BigInt(n)),
         }
     }
 
@@ -840,7 +511,7 @@ impl Term {
     /// internal use where the representation distinction matters.
     #[inline]
     pub fn is_bigint(&self) -> bool {
-        matches!(self.0, Repr::BigInt(_))
+        matches!(self.view(), ReprView::BigInt(_))
     }
 
     /// Returns `true` iff this term is an integer (either `Int` or `BigInt`).
@@ -853,7 +524,7 @@ impl Term {
     /// covers both `is_small` and `is_big`.
     #[inline]
     pub fn is_integer(&self) -> bool {
-        matches!(self.0, Repr::Int(_) | Repr::BigInt(_))
+        matches!(self.view(), ReprView::Int(_) | ReprView::BigInt(_))
     }
 
     /// Returns `true` iff this term is a number (`Int`, `BigInt`, or `Float`).
@@ -866,7 +537,10 @@ impl Term {
     /// `is_small`, `is_big`, and `is_float`.
     #[inline]
     pub fn is_number(&self) -> bool {
-        matches!(self.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_))
+        matches!(
+            self.view(),
+            ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_)
+        )
     }
 
     /// Returns `true` iff this term is a float (`Repr::Float`).
@@ -878,7 +552,7 @@ impl Term {
     /// `if (is_float(BIF_ARG_1)) BIF_RET(am_true);`
     #[inline]
     pub fn is_float(&self) -> bool {
-        matches!(self.0, Repr::Float(_))
+        matches!(self.view(), ReprView::Float(_))
     }
 
     /// Returns `true` iff this term is an atom (`Repr::Atom`).
@@ -889,7 +563,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_atom_1` line 133.
     #[inline]
     pub fn is_atom(&self) -> bool {
-        matches!(self.0, Repr::Atom(_))
+        matches!(self.view(), ReprView::Atom(_))
     }
 
     /// Returns `true` iff this term is a whole-byte binary.
@@ -909,7 +583,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_binary_1` (line 195).
     #[inline]
     pub fn is_binary(&self) -> bool {
-        matches!(self.0, Repr::Binary(_))
+        matches!(self.view(), ReprView::Binary(_))
     }
 
     /// Returns `true` iff this term is a bitstring -- a binary OR a sub-byte
@@ -923,7 +597,7 @@ impl Term {
     /// (line 209).
     #[inline]
     pub fn is_bitstring(&self) -> bool {
-        matches!(self.0, Repr::Binary(_) | Repr::BitBinary(_))
+        matches!(self.view(), ReprView::Binary(_) | ReprView::BitBinary(_))
     }
 
     /// Returns the number of significant bits in a bitstring term.
@@ -940,9 +614,9 @@ impl Term {
     /// `erl_bits.h` `bitstring_size` returns bits directly.
     #[inline]
     pub fn bit_size(&self) -> Option<u64> {
-        match &self.0 {
-            Repr::Binary(bytes) => Some((bytes.len() as u64) * 8),
-            Repr::BitBinary(bb) => Some(bb.bit_len()),
+        match self.view() {
+            ReprView::Binary(bytes) => Some((bytes.len() as u64) * 8),
+            ReprView::BitBinary(bb) => Some(bb.bit_len()),
             _ => None,
         }
     }
@@ -963,9 +637,9 @@ impl Term {
     /// `erl_bits.h` `NBYTES` macro.
     #[inline]
     pub fn byte_size(&self) -> Option<u64> {
-        match &self.0 {
-            Repr::Binary(bytes) => Some(bytes.len() as u64),
-            Repr::BitBinary(bb) => Some(bb.bit_len().div_ceil(8)),
+        match self.view() {
+            ReprView::Binary(bytes) => Some(bytes.len() as u64),
+            ReprView::BitBinary(bb) => Some(bb.bit_len().div_ceil(8)),
             _ => None,
         }
     }
@@ -979,7 +653,7 @@ impl Term {
     /// `if (is_list(BIF_ARG_1) || is_nil(BIF_ARG_1)) BIF_RET(am_true);`
     #[inline]
     pub fn is_list(&self) -> bool {
-        matches!(self.0, Repr::Nil | Repr::Cons(_))
+        matches!(self.view(), ReprView::Nil | ReprView::Cons(_, _))
     }
 
     /// Returns `true` iff this term is a tuple (`Repr::Tuple`).
@@ -990,7 +664,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_tuple_1`.
     #[inline]
     pub fn is_tuple(&self) -> bool {
-        matches!(self.0, Repr::Tuple(_))
+        matches!(self.view(), ReprView::Tuple(_))
     }
 
     /// Returns `true` iff this term is a map (`Repr::Map`).
@@ -1000,7 +674,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_map_1`.
     #[inline]
     pub fn is_map(&self) -> bool {
-        matches!(self.0, Repr::Map(_) | Repr::HamtMap(_))
+        matches!(self.view(), ReprView::Map(_) | ReprView::HamtMap(_))
     }
 
     /// Returns `true` iff this term is a pid (`Repr::Pid`).
@@ -1010,7 +684,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_pid_1`.
     #[inline]
     pub fn is_pid(&self) -> bool {
-        matches!(self.0, Repr::Pid(_))
+        matches!(self.view(), ReprView::Pid(_))
     }
 
     /// Returns `true` iff this term is a reference (`Repr::Ref`).
@@ -1022,7 +696,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1`.
     #[inline]
     pub fn is_reference(&self) -> bool {
-        matches!(self.0, Repr::Ref(_))
+        matches!(self.view(), ReprView::Ref(_))
     }
 
     /// Returns `true` iff this term is a port (`Repr::Port`).
@@ -1032,7 +706,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_port_1`.
     #[inline]
     pub fn is_port(&self) -> bool {
-        matches!(self.0, Repr::Port(_))
+        matches!(self.view(), ReprView::Port(_))
     }
 
     /// Returns `true` iff this term is a fun/closure (`Repr::Fun`).
@@ -1047,7 +721,7 @@ impl Term {
     /// where the BEAM BIF correspondence should be obvious.
     #[inline]
     pub fn is_function(&self) -> bool {
-        matches!(self.0, Repr::Fun(_))
+        matches!(self.view(), ReprView::Fun(_))
     }
 
     /// Construct a resource Term from a `ResourceRef`.
@@ -1057,7 +731,7 @@ impl Term {
     /// `dreamvm_resources::Resource<T>::as_resource_ref()`.
     #[inline]
     pub fn resource(r: ResourceRef) -> Term {
-        Term(Repr::Resource(Box::new(r)))
+        Term::from_boxed(Boxed::Resource(r))
     }
 
     /// Returns `true` iff this term is a resource term.
@@ -1066,7 +740,7 @@ impl Term {
     /// identity only and are not ETF-serialisable.
     #[inline]
     pub fn is_resource(&self) -> bool {
-        matches!(self.0, Repr::Resource(_))
+        matches!(self.view(), ReprView::Resource(_))
     }
 
     /// Construct a fun (closure) `Term` from a `FunClosure`.
@@ -1074,13 +748,13 @@ impl Term {
     /// Called by the `make_fun3` opcode dispatch arm in `dreamvm-interp`.
     #[inline]
     pub fn fun(closure: FunClosure) -> Term {
-        Term(Repr::Fun(Box::new(closure)))
+        Term::from_boxed(Boxed::Fun(closure))
     }
 
     /// Returns `true` iff this term is a fun (closure).
     #[inline]
     pub fn is_fun(&self) -> bool {
-        matches!(self.0, Repr::Fun(_))
+        matches!(self.view(), ReprView::Fun(_))
     }
 
     /// Construct the empty-list (`[]`) `Term`.
@@ -1090,17 +764,25 @@ impl Term {
     /// of `Term(Repr::Nil)` so nil construction has a single named site.
     #[inline]
     pub fn nil() -> Term {
-        Term(Repr::Nil)
+        Term(tagged::NIL_WORD)
     }
 
-    /// Construct a small-integer `Term`.
+    /// Construct an integer `Term` from an `i64`.
     ///
-    /// Demotes nothing: callers with arbitrary-precision values should use
-    /// [`Term::bigint_or_int`]. This is the named constructor for the common
-    /// `i64`-fits case, equivalent to `Term::from(n)`.
+    /// An `i64` in the `i61` immediate range `[-2^60, 2^60-1]` rides inline in
+    /// the tagged word (the dispatch hot path -- the measured fib lever). An
+    /// `i64` outside that range cannot be an immediate, so it boxes as a
+    /// `BigInt` -- a value-identical integer term whose Display / `cmp` / `eq`
+    /// / `Hash` / ETF are indistinguishable from a small int (the small/big
+    /// boundary is not observable to Erlang; ADR 0013 "i61 vs i60"). So every
+    /// `i64` is representable and `Term::int(i64::MAX)` is still an integer.
     #[inline]
     pub fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        match tagged::small_encode(n) {
+            Some(w) => Term(w),
+            // Out of i61 range: box as a bignum carrying the exact i64 value.
+            None => Term::from_boxed(Boxed::BigInt(NumBigInt::from(n))),
+        }
     }
 
     /// Construct a map `Term` from owned key-value pairs, sorted into
@@ -1120,9 +802,9 @@ impl Term {
         let sm = SortedMap::new(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term(Repr::HamtMap(Box::new(hamt)))
+            Term::from_boxed(Boxed::HamtMap(hamt))
         } else {
-            Term(Repr::Map(Box::new(sm)))
+            Term::from_boxed(Boxed::Map(sm))
         }
     }
 
@@ -1150,9 +832,9 @@ impl Term {
         let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term(Repr::HamtMap(Box::new(hamt)))
+            Term::from_boxed(Boxed::HamtMap(hamt))
         } else {
-            Term(Repr::Map(Box::new(sm)))
+            Term::from_boxed(Boxed::Map(sm))
         }
     }
 
@@ -1168,9 +850,9 @@ impl Term {
     pub fn map_from_sorted_map(sm: SortedMap) -> Term {
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term(Repr::HamtMap(Box::new(hamt)))
+            Term::from_boxed(Boxed::HamtMap(hamt))
         } else {
-            Term(Repr::Map(Box::new(sm)))
+            Term::from_boxed(Boxed::Map(sm))
         }
     }
 
@@ -1186,7 +868,7 @@ impl Term {
     /// pre-N3 behaviour of the inline construction.
     #[inline]
     pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
-        Term(Repr::HamtMap(Box::new(hamt)))
+        Term::from_boxed(Boxed::HamtMap(hamt))
     }
 
     /// Construct a binary `Term` from owned bytes.
@@ -1198,7 +880,7 @@ impl Term {
     /// materialise extracted sub-binaries.
     #[inline]
     pub fn binary(bytes: Vec<u8>) -> Term {
-        Term(Repr::Binary(Box::new(bytes)))
+        Term::from_boxed(Boxed::Binary(bytes))
     }
 
     /// Construct a bitstring `Term` from a bit-granular view, demoting to the
@@ -1232,11 +914,9 @@ impl Term {
         if bit_offset.is_multiple_of(8) && bit_len.is_multiple_of(8) {
             let start = (bit_offset / 8) as usize;
             let end = start + (bit_len / 8) as usize;
-            Term(Repr::Binary(Box::new(data[start..end].to_vec())))
+            Term::from_boxed(Boxed::Binary(data[start..end].to_vec()))
         } else {
-            Term(Repr::BitBinary(Box::new(BitBinary::new(
-                data, bit_offset, bit_len,
-            ))))
+            Term::from_boxed(Boxed::BitBinary(BitBinary::new(data, bit_offset, bit_len)))
         }
     }
 
@@ -1248,14 +928,14 @@ impl Term {
     /// term, or any comparison. See [`BinaryMatchContext`] for the OTP model.
     #[inline]
     pub fn match_context(ctx: BinaryMatchContext) -> Term {
-        Term(Repr::MatchContext(Box::new(ctx)))
+        Term::from_boxed(Boxed::MatchContext(ctx))
     }
 
     /// Borrow the inner [`BinaryMatchContext`], if this term is one.
     #[inline]
     pub fn as_match_context(&self) -> Option<&BinaryMatchContext> {
-        match &self.0 {
-            Repr::MatchContext(c) => Some(c),
+        match self.view() {
+            ReprView::MatchContext(c) => Some(c),
             _ => None,
         }
     }
@@ -1263,8 +943,8 @@ impl Term {
     /// Mutably borrow the inner [`BinaryMatchContext`], if this term is one.
     #[inline]
     pub fn as_match_context_mut(&mut self) -> Option<&mut BinaryMatchContext> {
-        match &mut self.0 {
-            Repr::MatchContext(c) => Some(c),
+        match self.view_mut() {
+            crate::ReprViewMut::MatchContext(c) => Some(c),
             _ => None,
         }
     }
@@ -1283,9 +963,9 @@ impl Term {
     /// callers that accept sub-byte bitstrings must match `as_bit_binary`.
     #[inline]
     pub fn as_binary(&self) -> Option<&[u8]> {
-        match &self.0 {
-            Repr::Binary(b) => Some(b),
-            Repr::BitBinary(bb) if bb.is_byte_aligned() => {
+        match self.view() {
+            ReprView::Binary(b) => Some(b),
+            ReprView::BitBinary(bb) if bb.is_byte_aligned() => {
                 let start = (bb.bit_offset() / 8) as usize;
                 let end = start + (bb.bit_len() / 8) as usize;
                 Some(&bb.data()[start..end])
@@ -1301,8 +981,8 @@ impl Term {
     /// genuinely sub-byte.
     #[inline]
     pub fn as_bit_binary(&self) -> Option<&BitBinary> {
-        match &self.0 {
-            Repr::BitBinary(bb) => Some(bb),
+        match self.view() {
+            ReprView::BitBinary(bb) => Some(bb),
             _ => None,
         }
     }
@@ -1323,7 +1003,7 @@ impl Term {
     /// `Repr::Float`; use instead of `Term(Repr::Float(v))`.
     #[inline]
     pub fn float(v: f64) -> Term {
-        Term(Repr::Float(v))
+        Term::from_boxed(Boxed::Float(v))
     }
 
     /// Construct a list cons cell `Term` from a head and a tail.
@@ -1334,7 +1014,7 @@ impl Term {
     /// `Term(Repr::Cons(Box::new((head, tail))))`.
     #[inline]
     pub fn cons(head: Term, tail: Term) -> Term {
-        Term(Repr::Cons(Box::new((head, tail))))
+        Term(tagged::cons_alloc(head, tail))
     }
 
     /// Construct a tuple `Term` from its elements.
@@ -1344,7 +1024,7 @@ impl Term {
     /// `Term(Repr::Tuple(Box::new(elems)))`.
     #[inline]
     pub fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(Box::new(elems)))
+        Term::from_boxed(Boxed::Tuple(elems))
     }
 
     /// Construct a pid `Term` from an in-VM [`Pid`].
@@ -1355,7 +1035,7 @@ impl Term {
     /// constructor is the single site that decision routes through.
     #[inline]
     pub fn pid(pid: Pid) -> Term {
-        Term(Repr::Pid(Box::new(pid)))
+        Term::from_boxed(Boxed::Pid(pid))
     }
 
     /// Construct a port `Term` from an in-VM [`Port`].
@@ -1364,7 +1044,7 @@ impl Term {
     /// `Repr::Port`; use instead of `Term(Repr::Port(Box::new(port)))`.
     #[inline]
     pub fn port(port: Port) -> Term {
-        Term(Repr::Port(Box::new(port)))
+        Term::from_boxed(Boxed::Port(port))
     }
 
     /// Construct a reference `Term` from an in-VM [`Ref`].
@@ -1374,7 +1054,7 @@ impl Term {
     /// stay boxed in N3 (160-bit id array; OTP boxes refs too).
     #[inline]
     pub fn reference(r: Ref) -> Term {
-        Term(Repr::Ref(Box::new(r)))
+        Term::from_boxed(Boxed::Ref(r))
     }
 
     /// Construct an atom `Term` directly from an in-VM [`AtomIndex`].
@@ -1386,7 +1066,7 @@ impl Term {
     /// constructor for `Repr::Atom`; use instead of `Term(Repr::Atom(idx))`.
     #[inline]
     pub fn atom_indexed(idx: AtomIndex) -> Term {
-        Term(Repr::Atom(idx))
+        Term::from_boxed(Boxed::Atom(idx))
     }
 
     /// Borrow the inner `i64`, if this term is a small integer (`Repr::Int`).
@@ -1396,8 +1076,8 @@ impl Term {
     /// so the `Some` case is exactly the small-integer fast path.
     #[inline]
     pub fn as_int(&self) -> Option<i64> {
-        match &self.0 {
-            Repr::Int(n) => Some(*n),
+        match self.view() {
+            ReprView::Int(n) => Some(n),
             _ => None,
         }
     }
@@ -1405,8 +1085,8 @@ impl Term {
     /// Borrow the inner `f64`, if this term is a float (`Repr::Float`).
     #[inline]
     pub fn as_float(&self) -> Option<f64> {
-        match &self.0 {
-            Repr::Float(v) => Some(*v),
+        match self.view() {
+            ReprView::Float(v) => Some(v),
             _ => None,
         }
     }
@@ -1417,8 +1097,8 @@ impl Term {
     /// `Repr::BigInt`) or any non-integer term.
     #[inline]
     pub fn as_bigint(&self) -> Option<&NumBigInt> {
-        match &self.0 {
-            Repr::BigInt(n) => Some(n),
+        match self.view() {
+            ReprView::BigInt(n) => Some(n),
             _ => None,
         }
     }
@@ -1426,8 +1106,8 @@ impl Term {
     /// Borrow the inner [`AtomIndex`], if this term is an atom (`Repr::Atom`).
     #[inline]
     pub fn as_atom(&self) -> Option<&AtomIndex> {
-        match &self.0 {
-            Repr::Atom(a) => Some(a),
+        match self.view() {
+            ReprView::Atom(a) => Some(a),
             _ => None,
         }
     }
@@ -1438,15 +1118,15 @@ impl Term {
     /// [`is_list`](Self::is_list), which is also `true` for cons cells.
     #[inline]
     pub fn is_nil(&self) -> bool {
-        matches!(self.0, Repr::Nil)
+        matches!(self.view(), ReprView::Nil)
     }
 
     /// Borrow the head and tail of a cons cell, if this term is one
     /// (`Repr::Cons`). Returns `None` for nil and every non-cons term.
     #[inline]
     pub fn as_cons(&self) -> Option<(&Term, &Term)> {
-        match &self.0 {
-            Repr::Cons(cell) => Some((&cell.0, &cell.1)),
+        match self.view() {
+            ReprView::Cons(head, tail) => Some((head, tail)),
             _ => None,
         }
     }
@@ -1454,8 +1134,8 @@ impl Term {
     /// Borrow the elements of a tuple, if this term is one (`Repr::Tuple`).
     #[inline]
     pub fn as_tuple(&self) -> Option<&[Term]> {
-        match &self.0 {
-            Repr::Tuple(elems) => Some(elems),
+        match self.view() {
+            ReprView::Tuple(elems) => Some(elems),
             _ => None,
         }
     }
@@ -1463,8 +1143,8 @@ impl Term {
     /// Borrow the inner [`Pid`], if this term is a pid (`Repr::Pid`).
     #[inline]
     pub fn as_pid(&self) -> Option<&Pid> {
-        match &self.0 {
-            Repr::Pid(p) => Some(p),
+        match self.view() {
+            ReprView::Pid(p) => Some(p),
             _ => None,
         }
     }
@@ -1472,8 +1152,8 @@ impl Term {
     /// Borrow the inner [`Port`], if this term is a port (`Repr::Port`).
     #[inline]
     pub fn as_port(&self) -> Option<&Port> {
-        match &self.0 {
-            Repr::Port(p) => Some(p),
+        match self.view() {
+            ReprView::Port(p) => Some(p),
             _ => None,
         }
     }
@@ -1481,8 +1161,8 @@ impl Term {
     /// Borrow the inner [`Ref`], if this term is a reference (`Repr::Ref`).
     #[inline]
     pub fn as_reference(&self) -> Option<&Ref> {
-        match &self.0 {
-            Repr::Ref(r) => Some(r),
+        match self.view() {
+            ReprView::Ref(r) => Some(r),
             _ => None,
         }
     }
@@ -1491,8 +1171,8 @@ impl Term {
     /// (`Repr::Resource`).
     #[inline]
     pub fn as_resource(&self) -> Option<&ResourceRef> {
-        match &self.0 {
-            Repr::Resource(r) => Some(r),
+        match self.view() {
+            ReprView::Resource(r) => Some(r),
             _ => None,
         }
     }
@@ -1500,8 +1180,8 @@ impl Term {
     /// Borrow the inner [`FunClosure`], if this term is a fun (`Repr::Fun`).
     #[inline]
     pub fn as_fun(&self) -> Option<&FunClosure> {
-        match &self.0 {
-            Repr::Fun(c) => Some(c),
+        match self.view() {
+            ReprView::Fun(c) => Some(c),
             _ => None,
         }
     }
@@ -1547,20 +1227,24 @@ impl Term {
     /// are switched to `cmp_equiv_eq` in the same chunk.
     #[inline]
     pub fn cmp_equiv_eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        match (self.view(), other.view()) {
             // Numeric cross-type: exact integer-vs-float comparison.
             // OTP source: `erts/emulator/beam/utils.c` compare_terms,
             // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG cases (~lines 2392-2445):
             // OTP converts the float to a bignum (double_to_big) and uses big_comp
             // to avoid precision loss. DREAM mirrors this via compare_i64_to_float
             // / compare_bigint_to_float for exact integer-vs-float comparison.
-            (Repr::Int(a), Repr::Float(b)) => compare_i64_to_float(*a, *b) == Ordering::Equal,
-            (Repr::Float(a), Repr::Int(b)) => compare_i64_to_float(*b, *a) == Ordering::Equal,
-            (Repr::BigInt(a), Repr::Float(b)) => compare_bigint_to_float(a, *b) == Ordering::Equal,
-            (Repr::Float(a), Repr::BigInt(b)) => compare_bigint_to_float(b, *a) == Ordering::Equal,
+            (ReprView::Int(a), ReprView::Float(b)) => compare_i64_to_float(a, b) == Ordering::Equal,
+            (ReprView::Float(a), ReprView::Int(b)) => compare_i64_to_float(b, a) == Ordering::Equal,
+            (ReprView::BigInt(a), ReprView::Float(b)) => {
+                compare_bigint_to_float(a, b) == Ordering::Equal
+            }
+            (ReprView::Float(a), ReprView::BigInt(b)) => {
+                compare_bigint_to_float(b, a) == Ordering::Equal
+            }
             // BigInt vs Int cross-type: numeric equality (same rank).
-            (Repr::Int(a), Repr::BigInt(b)) => NumBigInt::from(*a) == **b,
-            (Repr::BigInt(a), Repr::Int(b)) => **a == NumBigInt::from(*b),
+            (ReprView::Int(a), ReprView::BigInt(b)) => NumBigInt::from(a) == *b,
+            (ReprView::BigInt(a), ReprView::Int(b)) => *a == NumBigInt::from(b),
             // All other cases: strict equality (`=:=`), same as Rust `==`.
             _ => self == other,
         }
@@ -1590,32 +1274,75 @@ impl Term {
 /// observed cliff.
 impl Drop for Term {
     fn drop(&mut self) {
-        // Fast path: anything but a cons drops via the compiler-
-        // generated field drops with the usual depth bound.
-        if !matches!(self.0, Repr::Cons(_)) {
-            return;
-        }
-        // Walk the cons spine iteratively. `take` swaps in `Nil` so the
-        // implicit field drop at end of this method is a no-op; we own
-        // the original payload locally and dispose of it in the loop.
-        let mut cur = std::mem::replace(&mut self.0, Repr::Nil);
-        while let Repr::Cons(boxed) = cur {
-            let (head, mut tail) = *boxed;
-            // Head drops here recursively. Head depth is the structural
-            // nesting of the *element*, not the list length; for real
-            // iolists / charlists this is shallow.
-            drop(head);
-            // Move tail's payload out before the tail Term itself
-            // goes out of scope. The tail Term then drops with `Nil`,
-            // which short-circuits via the fast-path check above.
-            cur = std::mem::replace(&mut tail.0, Repr::Nil);
-        }
+        // Delegate to the tagged kernel: immediates no-op, boxed frees its
+        // single payload, and a cons spine is walked ITERATIVELY (the
+        // `mem::forget` ownership dance) so a million-element list does not
+        // overflow the stack. See `tagged::drop_word`.
+        tagged::drop_word(self.0);
     }
 }
 
 impl std::fmt::Debug for Term {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        // Debug formats through `view()` over the tagged word, reproducing the
+        // pre-N3 `Repr` Debug shape byte-for-byte (the frozen golden oracle
+        // pins these strings).
+        debug_term(self, f)
+    }
+}
+
+/// `Debug` helper for [`Term`], projecting through [`Term::view`]. Reproduces
+/// the exact pre-N3 boxed-`Repr` Debug output (the frozen golden oracle pins
+/// it): `Int(42)`, `Atom("a")`, `Tuple([..])`, the iterative `[h1, h2 | T]`
+/// cons walk, etc.
+fn debug_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match t.view() {
+        ReprView::Int(n) => write!(f, "Int({n})"),
+        ReprView::BigInt(n) => write!(f, "BigInt({n})"),
+        ReprView::Float(v) => write!(f, "Float({v})"),
+        ReprView::Atom(a) => write!(f, "Atom({:?})", a.atom()),
+        ReprView::Ref(r) => write!(f, "Ref({r:?})"),
+        ReprView::Fun(c) => write!(
+            f,
+            "Fun({:?}/{}/env_len={})",
+            c.function.atom(),
+            c.arity,
+            c.env.len()
+        ),
+        ReprView::Port(p) => write!(f, "Port({p:?})"),
+        ReprView::Resource(r) => write!(f, "Resource({})", r.type_name()),
+        ReprView::Pid(p) => write!(f, "Pid({p:?})"),
+        ReprView::Tuple(elems) => write!(f, "Tuple({elems:?})"),
+        ReprView::Map(sm) => write!(f, "Map({:?})", sm.as_slice()),
+        ReprView::HamtMap(m) => write!(f, "HamtMap(size={})", m.len()),
+        ReprView::Nil => write!(f, "Nil"),
+        ReprView::Cons(head, tail) => {
+            // Iterative cons Debug -- avoids stack overflow on long lists.
+            // Proper lists print as `[h1, h2, h3]`, improper as `[h1, h2 | T]`.
+            write!(f, "[")?;
+            write!(f, "{head:?}")?;
+            let mut cur: &Term = tail;
+            loop {
+                match cur.view() {
+                    ReprView::Cons(h, t) => {
+                        write!(f, ", {h:?}")?;
+                        cur = t;
+                    }
+                    ReprView::Nil => break,
+                    _ => {
+                        write!(f, " | {cur:?}")?;
+                        break;
+                    }
+                }
+            }
+            write!(f, "]")
+        }
+        ReprView::Binary(bytes) => write!(f, "Binary({bytes:?})"),
+        ReprView::BitBinary(bb) => write!(f, "{bb:?}"),
+        ReprView::NonValue => write!(f, "NonValue"),
+        ReprView::MatchContext(c) => {
+            write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len())
+        }
     }
 }
 
@@ -1712,39 +1439,39 @@ impl std::fmt::Display for Term {
 /// re-entrant trait dispatch overhead. All internal formatting decisions are
 /// documented on the `Display` impl above.
 fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match &t.0 {
+    match t.view() {
         // --- integers ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` SMALL_DEF case:
         // `integer_to_list(Term)`.
-        Repr::Int(n) => write!(f, "{n}"),
+        ReprView::Int(n) => write!(f, "{n}"),
         // BigInt: decimal representation.
         // OTP source: `erts/emulator/beam/erl_printf_term.c` BIG_DEF case:
         // `erts_big_to_string(wobj, 10, ...)`.
-        Repr::BigInt(n) => write!(f, "{n}"),
+        ReprView::BigInt(n) => write!(f, "{n}"),
         // Float: OTP routes `~w`/`~p` through `io_lib_format:fwrite_g/1` ->
         // `float_to_list(F, [short])` -> Ryu shortest digits laid out by
         // `erts/emulator/ryu/to_chars.h`. `crate::float_fmt::format_float`
         // is a faithful port of that layout. See that module for the algorithm
         // and the OTP-28 golden values pinning it.
         // OTP source: `lib/stdlib/src/io_lib.erl` `write1` float case (line ~817).
-        Repr::Float(v) => write!(f, "{}", crate::float_fmt::format_float(*v)),
+        ReprView::Float(v) => write!(f, "{}", crate::float_fmt::format_float(v)),
 
         // --- atom ---
-        Repr::Atom(a) => display_atom(a.atom().as_str(), f),
+        ReprView::Atom(a) => display_atom(a.atom().as_str(), f),
 
         // --- nil ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` NIL_DEF: `"[]"`.
-        Repr::Nil => write!(f, "[]"),
+        ReprView::Nil => write!(f, "[]"),
 
         // --- list (cons) ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` LIST_DEF case (~line 540):
         // detects printable strings first, then falls through to `[H|T]` notation.
-        Repr::Cons(cell) => display_list(&cell.0, &cell.1, f),
+        ReprView::Cons(head, tail) => display_list(head, tail, f),
 
         // --- tuple ---
         // OTP source: `lib/stdlib/src/io_lib.erl` `write1` tuple case (line ~828):
         // `{e1,e2,...}`.
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             write!(f, "{{")?;
             for (i, e) in elems.iter().enumerate() {
                 if i > 0 {
@@ -1769,7 +1496,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // is not required to) reproduce byte-for-byte. DREAM instead prints in
         // deterministic sorted-key order; only `io_lib:format("~pk", ...)` /
         // the `maps_order => ordered` option produces sorted output on OTP.
-        Repr::Map(sm) => {
+        ReprView::Map(sm) => {
             write!(f, "#{{")?;
             // SortedMap invariant: pairs are already in sorted key order.
             for (i, (k, v)) in sm.as_slice().iter().enumerate() {
@@ -1787,7 +1514,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Display in sorted-key order for deterministic output. See the
         // `Repr::Map` arm above for the deliberate divergence from OTP's
         // default unsorted `~p` map output.
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             write!(f, "#{{")?;
             let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -1805,7 +1532,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- binary ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` `write_binary_body`
         // (line ~916): `<<b0,b1,...>>` decimal bytes comma-separated.
-        Repr::Binary(bytes) => {
+        ReprView::Binary(bytes) => {
             write!(f, "<<")?;
             for (i, b) in bytes.iter().enumerate() {
                 if i > 0 {
@@ -1820,7 +1547,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // OTP source: `erts/emulator/beam/erl_printf_term.c` `write_binary_body`:
         // full bytes comma-separated as decimals, then a trailing `Value:Bits`
         // for a sub-byte tail, e.g. `<<1,2,5:3>>`.
-        Repr::BitBinary(bb) => {
+        ReprView::BitBinary(bb) => {
             write!(f, "<<")?;
             bit_binary::display_bits(f, bb.data(), bb.bit_offset(), bb.bit_len())?;
             write!(f, ">>")
@@ -1829,7 +1556,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- pid ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case (line ~509):
         // `<channel_no.pid_number.pid_serial>` where channel_no = creation.
-        Repr::Pid(p) => {
+        ReprView::Pid(p) => {
             let ip = p.inner();
             write!(f, "<{}.{}.{}>", ip.creation(), ip.id(), ip.serial())
         }
@@ -1837,7 +1564,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- ref ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case (line ~498):
         // `#Ref<channel_no.ids[n-1]...ids[0]>` (creation first, then ids high-to-low).
-        Repr::Ref(r) => {
+        ReprView::Ref(r) => {
             let ir = r.inner();
             write!(f, "#Ref<{}", ir.creation())?;
             // ids() returns the significant slice; OTP prints from highest index
@@ -1852,7 +1579,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- port ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case (line ~521):
         // `#Port<channel_no.id>` where channel_no = creation.
-        Repr::Port(p) => {
+        ReprView::Port(p) => {
             let ip = p.inner();
             write!(f, "#Port<{}.{}>", ip.creation(), ip.id())
         }
@@ -1869,7 +1596,7 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // compiler-emitted funs. The divergence (and why we do not thread the
         // table position through the IR for a print-only field) is documented
         // on `FunClosure.index`.
-        Repr::Fun(c) => match c.kind {
+        ReprView::Fun(c) => match c.kind {
             FunKind::Local => {
                 let mod_str = c.module.atom().as_str();
                 write!(f, "#Fun<")?;
@@ -1892,18 +1619,18 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // additive extension (pure-BEAM code does not produce Resource terms from
         // Erlang source). Any downstream tool that parses DREAM output must handle
         // this form.
-        Repr::Resource(r) => write!(f, "#Resource<{}>", r.type_name()),
+        ReprView::Resource(r) => write!(f, "#Resource<{}>", r.type_name()),
 
         // --- NonValue ---
         // Internal sentinel. Printed in a distinct form that is clearly not a BEAM
         // term, to aid debugging of call sites that incorrectly propagate NonValue
         // beyond the BIF-dispatch boundary.
-        Repr::NonValue => write!(f, "#NonValue<sentinel>"),
+        ReprView::NonValue => write!(f, "#NonValue<sentinel>"),
 
         // --- MatchContext ---
         // Internal binary-match cursor; never a user-visible term. Printed in
         // a distinct form for debugging, like NonValue.
-        Repr::MatchContext(c) => write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.bit_len()),
+        ReprView::MatchContext(c) => write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.bit_len()),
     }
 }
 
@@ -2078,11 +1805,11 @@ fn collect_proper_list<'a>(head: &'a Term, tail: &'a Term) -> Option<Vec<&'a Ter
     let mut t = tail;
     loop {
         elems.push(h);
-        match &t.0 {
-            Repr::Nil => return Some(elems),
-            Repr::Cons(cell) => {
-                h = &cell.0;
-                t = &cell.1;
+        match t.view() {
+            ReprView::Nil => return Some(elems),
+            ReprView::Cons(head, tail) => {
+                h = head;
+                t = tail;
             }
             _ => return None,
         }
@@ -2098,8 +1825,8 @@ fn display_list(head: &Term, tail: &Term, f: &mut std::fmt::Formatter<'_>) -> st
     if let Some(elems) = collect_proper_list(head, tail) {
         // Check every element is an Int in the printable range.
         let all_printable = elems.iter().all(|e| {
-            if let Repr::Int(n) = &e.0 {
-                is_printable_char_code(*n)
+            if let ReprView::Int(n) = e.view() {
+                is_printable_char_code(n)
             } else {
                 false
             }
@@ -2110,8 +1837,8 @@ fn display_list(head: &Term, tail: &Term, f: &mut std::fmt::Formatter<'_>) -> st
             // (~line 541): `is_printable_string` branch emits `"..."`.
             write!(f, "\"")?;
             for e in &elems {
-                if let Repr::Int(n) = &e.0 {
-                    let c = *n as u8;
+                if let ReprView::Int(n) = e.view() {
+                    let c = n as u8;
                     match c {
                         b'\n' => write!(f, "\\n")?,
                         b'\r' => write!(f, "\\r")?,
@@ -2131,12 +1858,12 @@ fn display_list(head: &Term, tail: &Term, f: &mut std::fmt::Formatter<'_>) -> st
     display_term(head, f)?;
     let mut cur = tail;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(h, t) => {
                 write!(f, ",")?;
-                display_term(&cell.0, f)?;
-                cur = &cell.1;
+                display_term(h, f)?;
+                cur = t;
             }
             _ => {
                 // Improper list tail.
@@ -2174,13 +1901,13 @@ mod display_tests {
         Term::nil()
     }
     fn cons(h: Term, t: Term) -> Term {
-        Term(Repr::Cons(Box::new((h, t))))
+        Term::cons(h, t)
     }
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(Box::new(elems)))
+        Term::from_boxed(Boxed::Tuple(elems))
     }
     fn binary(bytes: Vec<u8>) -> Term {
-        Term(Repr::Binary(Box::new(bytes)))
+        Term::from_boxed(Boxed::Binary(bytes))
     }
 
     fn display(t: &Term) -> String {
@@ -2319,7 +2046,7 @@ mod display_tests {
     #[test]
     fn map_from_pairs_sorts_keys_into_otp_order() {
         let t = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
-        let Repr::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
         assert_eq!(sm.len(), 2);
@@ -2338,7 +2065,7 @@ mod display_tests {
             (atom("a"), int(2)),
             (atom("a"), int(3)),
         ]);
-        let Repr::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
         assert_eq!(sm.len(), 1, "duplicate keys must collapse to one");
@@ -2349,7 +2076,7 @@ mod display_tests {
     #[test]
     fn map_from_pairs_handles_empty_input() {
         let t = Term::map_from_pairs(vec![]);
-        let Repr::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
         assert!(sm.is_empty());
@@ -2361,7 +2088,7 @@ mod display_tests {
         let pairs: Vec<(Term, Term)> = (0..=32).map(|i| (int(i), int(i * 10))).collect();
         let t = Term::map_from_pairs(pairs);
         assert!(
-            matches!(t.0, Repr::HamtMap(_)),
+            matches!(t.view(), ReprView::HamtMap(_)),
             "map with 33 entries must be HamtMap"
         );
     }
@@ -2372,7 +2099,7 @@ mod display_tests {
         let pairs: Vec<(Term, Term)> = (0..32).map(|i| (int(i), int(i * 10))).collect();
         let t = Term::map_from_pairs(pairs);
         assert!(
-            matches!(t.0, Repr::Map(_)),
+            matches!(t.view(), ReprView::Map(_)),
             "map with 32 entries must be Map(SortedMap)"
         );
     }
@@ -2882,7 +2609,7 @@ mod display_tests {
     /// Internal sentinel -- never a valid BEAM term. Must not panic.
     #[test]
     fn display_non_value_sentinel() {
-        let t = Term(Repr::NonValue);
+        let t = Term::NON_VALUE;
         assert_eq!(display(&t), "#NonValue<sentinel>");
     }
 
@@ -3027,13 +2754,13 @@ mod display_tests {
 /// | 8    | nil            |
 /// | 9    | list (cons)    |
 /// | 10   | binary         |
-fn term_rank(repr: &Repr) -> u8 {
+fn term_rank(repr: ReprView<'_>) -> u8 {
     match repr {
-        Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => 0,
-        Repr::Atom(_) => 1,
-        Repr::Ref(_) => 2,
-        Repr::Fun(_) => 3,
-        Repr::Port(_) => 4,
+        ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => 0,
+        ReprView::Atom(_) => 1,
+        ReprView::Ref(_) => 2,
+        ReprView::Fun(_) => 3,
+        ReprView::Port(_) => 4,
         // Resources rank with references (rank 2). OTP implements NIF
         // resources as magic references: they carry the `_TAG_HEADER_REF`
         // header (`erl_term.h:1024`) and `tag_val_def` maps them to REF_DEF
@@ -3042,25 +2769,25 @@ fn term_rank(repr: &Repr) -> u8 {
         // refs -- after atoms (rank 1), before funs (rank 3). The within-rank
         // tiebreak (resource vs ordinary ref) lives in the cmp arm below:
         // resources sort after ordinary refs via Arc-pointer order.
-        Repr::Resource(_) => 2,
-        Repr::Pid(_) => 5,
-        Repr::Tuple(_) => 6,
-        Repr::Map(_) | Repr::HamtMap(_) => 7,
-        Repr::Nil => 8,
-        Repr::Cons(_) => 9,
+        ReprView::Resource(_) => 2,
+        ReprView::Pid(_) => 5,
+        ReprView::Tuple(_) => 6,
+        ReprView::Map(_) | ReprView::HamtMap(_) => 7,
+        ReprView::Nil => 8,
+        ReprView::Cons(_, _) => 9,
         // A whole-byte binary and a sub-byte bitstring share rank 10: OTP
         // gives both the `BITSTRING_DEF` tag and compares them by bits then
         // bit length (`utils.c` `compare_terms`, line ~2322).
-        Repr::Binary(_) | Repr::BitBinary(_) => 10,
+        ReprView::Binary(_) | ReprView::BitBinary(_) => 10,
         // NonValue is not a BEAM term and has no rank. The dispatch loop gates
         // on is_non_value() before invoking any comparison; reaching here is
         // a bug in the calling code.
-        Repr::NonValue => {
+        ReprView::NonValue => {
             panic!("term_rank called on Term::NON_VALUE -- caller must check is_non_value() first")
         }
         // A match context is an internal interpreter value, never compared,
         // ordered, sent, or ETF-encoded. Reaching here is a bug in the caller.
-        Repr::MatchContext(_) => {
+        ReprView::MatchContext(_) => {
             panic!("term_rank called on a binary match context -- internal value, never ordered")
         }
     }
@@ -3089,26 +2816,26 @@ impl PartialEq for Term {
     /// `Int(1).cmp(&Float(1.0)) == Less`, so `eq` must also return `false`
     /// for that pair -- which is exactly what `=:=` gives us.
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        match (self.view(), other.view()) {
             // Numeric variants: strict type-and-value equality.
             // =:= never considers Int == BigInt even when numerically equal;
             // they are different representations. OTP source: `erl_bif_op.c`
             // `seqeq_2` uses `CMP_EQ` which compares the tag (small vs bignum).
-            (Repr::Int(a), Repr::Int(b)) => a == b,
-            (Repr::BigInt(a), Repr::BigInt(b)) => a == b,
-            (Repr::Float(a), Repr::Float(b)) => a.to_bits() == b.to_bits(),
+            (ReprView::Int(a), ReprView::Int(b)) => a == b,
+            (ReprView::BigInt(a), ReprView::BigInt(b)) => a == b,
+            (ReprView::Float(a), ReprView::Float(b)) => a.to_bits() == b.to_bits(),
             // Cross-type numeric: always false under =:= .
-            (Repr::Int(_), Repr::Float(_))
-            | (Repr::Float(_), Repr::Int(_))
-            | (Repr::Int(_), Repr::BigInt(_))
-            | (Repr::BigInt(_), Repr::Int(_))
-            | (Repr::BigInt(_), Repr::Float(_))
-            | (Repr::Float(_), Repr::BigInt(_)) => false,
+            (ReprView::Int(_), ReprView::Float(_))
+            | (ReprView::Float(_), ReprView::Int(_))
+            | (ReprView::Int(_), ReprView::BigInt(_))
+            | (ReprView::BigInt(_), ReprView::Int(_))
+            | (ReprView::BigInt(_), ReprView::Float(_))
+            | (ReprView::Float(_), ReprView::BigInt(_)) => false,
             // Atom: delegates to AtomIndex's PartialEq (canonical AtomId).
-            (Repr::Atom(a), Repr::Atom(b)) => a == b,
+            (ReprView::Atom(a), ReprView::Atom(b)) => a == b,
             // Identity types: use cmp() == Equal (normalised comparison
             // matching BEAM =:= for refs/pids/ports).
-            (Repr::Ref(_), Repr::Ref(_)) => self.cmp(other) == Ordering::Equal,
+            (ReprView::Ref(_), ReprView::Ref(_)) => self.cmp(other) == Ordering::Equal,
             // Fun: OTP `=:=` keys off the fun kind (`utils.c:1257-1278`):
             //   - local funs compare the `entry.fun` pointer (module + index +
             //     old_uniq) plus num_free and the env elements; the function
@@ -3118,7 +2845,7 @@ impl PartialEq for Term {
             //     function + arity); they carry no env.
             //   - a local fun is never `=:=` an external fun (different kinds).
             // This keeps `=:=` consistent with `cmp` (Ord/Eq contract).
-            (Repr::Fun(a), Repr::Fun(b)) => match (a.kind, b.kind) {
+            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
                 (FunKind::Local, FunKind::Local) => {
                     a.module == b.module
                         && a.index == b.index
@@ -3130,26 +2857,27 @@ impl PartialEq for Term {
                 }
                 _ => false,
             },
-            (Repr::Port(_), Repr::Port(_)) => self.cmp(other) == Ordering::Equal,
-            (Repr::Pid(_), Repr::Pid(_)) => self.cmp(other) == Ordering::Equal,
+            (ReprView::Port(_), ReprView::Port(_)) => self.cmp(other) == Ordering::Equal,
+            (ReprView::Pid(_), ReprView::Pid(_)) => self.cmp(other) == Ordering::Equal,
             // Resource: identity equality (same Arc allocation).
             // OTP source: `enif_is_identical` in erts/emulator/beam/erl_nif.c
             // uses pointer comparison for resource terms.
-            (Repr::Resource(a), Repr::Resource(b)) => a.ptr_eq(b),
+            (ReprView::Resource(a), ReprView::Resource(b)) => a.ptr_eq(b),
             // Structural variants.
-            (Repr::Tuple(a), Repr::Tuple(b)) => a == b,
+            (ReprView::Tuple(a), ReprView::Tuple(b)) => a == b,
             // Map equality: same key set and same values. Both representations
             // compare logically; a SortedMap and a HamtMap with the same
             // key-value pairs are equal.
-            (Repr::Map(a), Repr::Map(b)) => a.as_slice() == b.as_slice(),
-            (Repr::HamtMap(a), Repr::HamtMap(b)) => a == b,
-            (Repr::Map(sm), Repr::HamtMap(hamt)) | (Repr::HamtMap(hamt), Repr::Map(sm)) => {
+            (ReprView::Map(a), ReprView::Map(b)) => a.as_slice() == b.as_slice(),
+            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => a == b,
+            (ReprView::Map(sm), ReprView::HamtMap(hamt))
+            | (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
                 if sm.len() != hamt.len() {
                     return false;
                 }
                 sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
             }
-            (Repr::Nil, Repr::Nil) => true,
+            (ReprView::Nil, ReprView::Nil) => true,
             // Iterative cons equality -- avoids recursive stack overflow on
             // long lists. The auto-derived Box<(Term,Term)> == would recurse
             // on the tail up to N frames for an N-element list; the same
@@ -3158,24 +2886,24 @@ impl PartialEq for Term {
             // Walk both spines in lock-step: compare heads, advance to next
             // tail. A non-Cons tail terminates the list (Nil for proper,
             // or an improper tail); compare it as a plain Term.
-            (Repr::Cons(_), Repr::Cons(_)) => {
+            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
                 let mut la = self;
                 let mut lb = other;
                 loop {
-                    match (&la.0, &lb.0) {
-                        (Repr::Cons(ca), Repr::Cons(cb)) => {
-                            if ca.0 != cb.0 {
+                    match (la.view(), lb.view()) {
+                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
+                            if ha != hb {
                                 return false;
                             }
-                            la = &ca.1;
-                            lb = &cb.1;
+                            la = ta;
+                            lb = tb;
                         }
                         // Both tails are non-Cons (proper or improper terminus).
                         _ => return la == lb,
                     }
                 }
             }
-            (Repr::Binary(a), Repr::Binary(b)) => a == b,
+            (ReprView::Binary(a), ReprView::Binary(b)) => a == b,
             // Bitstring `=:=`: compare significant bits then bit length. A
             // whole-byte binary and a sub-byte bitstring share rank 10 and
             // compare against each other bit-for-bit (`utils.c`
@@ -3184,7 +2912,7 @@ impl PartialEq for Term {
             // `BitBinary` is sub-byte, so the cross-variant arms can only be
             // unequal by bit length today -- but the comparison is total over
             // any offset, so chunks 2-3 need no change here.
-            (Repr::BitBinary(a), Repr::BitBinary(b)) => bit_binary::bits_eq(
+            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
                 a.data(),
                 a.bit_offset(),
                 a.bit_len(),
@@ -3192,7 +2920,7 @@ impl PartialEq for Term {
                 b.bit_offset(),
                 b.bit_len(),
             ),
-            (Repr::Binary(a), Repr::BitBinary(b)) => bit_binary::bits_eq(
+            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
                 a,
                 0,
                 (a.len() as u64) * 8,
@@ -3200,7 +2928,7 @@ impl PartialEq for Term {
                 b.bit_offset(),
                 b.bit_len(),
             ),
-            (Repr::BitBinary(a), Repr::Binary(b)) => bit_binary::bits_eq(
+            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::bits_eq(
                 a.data(),
                 a.bit_offset(),
                 a.bit_len(),
@@ -3211,7 +2939,7 @@ impl PartialEq for Term {
             // NonValue == NonValue: true, so that `result == Term::NON_VALUE`
             // works in the dispatch loop. NonValue != any valid BEAM term
             // (cross-type wildcard below handles those cases).
-            (Repr::NonValue, Repr::NonValue) => true,
+            (ReprView::NonValue, ReprView::NonValue) => true,
             // Cross-type (different discriminants): never equal.
             _ => false,
         }
@@ -3262,33 +2990,33 @@ impl Ord for Term {
     /// (`SMALL_FLOAT` case) and `erts/emulator/beam/erl_utils.h` line 187
     /// (`erts_float_comp` macro: `(x<y)?-1:((x==y)?0:1)`).
     fn cmp(&self, other: &Self) -> Ordering {
-        let ra = term_rank(&self.0);
-        let rb = term_rank(&other.0);
+        let ra = term_rank(self.view());
+        let rb = term_rank(other.view());
         if ra != rb {
             return ra.cmp(&rb);
         }
         // Same rank -- compare within the type.
-        match (&self.0, &other.0) {
-            (Repr::Int(a), Repr::Int(b)) => a.cmp(b),
+        match (self.view(), other.view()) {
+            (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
             // BigInt/BigInt: delegate to num_bigint's Ord.
             // OTP source: `erts/emulator/beam/utils.c` `compare_terms` BIG_BIG
             // case -- compares sign then magnitude word-by-word.
-            (Repr::BigInt(a), Repr::BigInt(b)) => a.cmp(b),
+            (ReprView::BigInt(a), ReprView::BigInt(b)) => a.cmp(b),
             // Int vs BigInt: promote Int to BigInt for comparison.
             // OTP source: `erts/emulator/beam/utils.c` SMALL_BIG case
             // (line ~2340): converts small to bignum then does big_comp.
-            (Repr::Int(a), Repr::BigInt(b)) => {
-                let a_big = NumBigInt::from(*a);
-                a_big.cmp(b.as_ref())
+            (ReprView::Int(a), ReprView::BigInt(b)) => {
+                let a_big = NumBigInt::from(a);
+                a_big.cmp(b)
             }
-            (Repr::BigInt(a), Repr::Int(b)) => {
-                let b_big = NumBigInt::from(*b);
-                a.as_ref().cmp(&b_big)
+            (ReprView::BigInt(a), ReprView::Int(b)) => {
+                let b_big = NumBigInt::from(b);
+                a.cmp(&b_big)
             }
             // Float/Float: numeric order first; on IEEE tie (covers +/-0.0),
             // use bit-pattern ordering to stay consistent with Eq (which
             // is bit-exact). This ensures cmp == Equal iff bits equal.
-            (Repr::Float(a), Repr::Float(b)) => compare_float_terms(*a, *b),
+            (ReprView::Float(a), ReprView::Float(b)) => compare_float_terms(a, b),
             // Mixed numbers (rank 0 but different variant):
             // compare numerically (exactly, no precision loss), then apply the
             // BEAM type tie-break: integer < float on numeric equality.
@@ -3298,43 +3026,43 @@ impl Ord for Term {
             // mirrors this via compare_i64_to_float / compare_bigint_to_float.
             // The helpers compute INTEGER-vs-FLOAT order; Float arms reverse
             // the direction and swap the tie-break to Float > Integer.
-            (Repr::Int(a), Repr::Float(b)) => {
-                match compare_i64_to_float(*a, *b) {
+            (ReprView::Int(a), ReprView::Float(b)) => {
+                match compare_i64_to_float(a, b) {
                     Ordering::Equal => Ordering::Less, // Int < Float tie-break
                     other => other,
                 }
             }
-            (Repr::Float(a), Repr::Int(b)) => {
+            (ReprView::Float(a), ReprView::Int(b)) => {
                 // compare_i64_to_float computes Int-vs-Float; reverse for Float-vs-Int.
-                match compare_i64_to_float(*b, *a) {
+                match compare_i64_to_float(b, a) {
                     Ordering::Equal => Ordering::Greater, // Float > Int tie-break
                     Ordering::Less => Ordering::Greater,  // Int < Float => Float > Int
                     Ordering::Greater => Ordering::Less,  // Int > Float => Float < Int
                 }
             }
-            (Repr::BigInt(a), Repr::Float(b)) => {
-                match compare_bigint_to_float(a, *b) {
+            (ReprView::BigInt(a), ReprView::Float(b)) => {
+                match compare_bigint_to_float(a, b) {
                     Ordering::Equal => Ordering::Less, // BigInt < Float tie-break
                     other => other,
                 }
             }
-            (Repr::Float(a), Repr::BigInt(b)) => {
+            (ReprView::Float(a), ReprView::BigInt(b)) => {
                 // compare_bigint_to_float computes BigInt-vs-Float; reverse for Float-vs-BigInt.
-                match compare_bigint_to_float(b, *a) {
+                match compare_bigint_to_float(b, a) {
                     Ordering::Equal => Ordering::Greater, // Float > BigInt tie-break
                     Ordering::Less => Ordering::Greater,  // BigInt < Float => Float > BigInt
                     Ordering::Greater => Ordering::Less,  // BigInt > Float => Float < BigInt
                 }
             }
-            (Repr::Atom(a), Repr::Atom(b)) => a.cmp(b),
-            (Repr::Ref(a), Repr::Ref(b)) => compare_refs(a, b),
+            (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
+            (ReprView::Ref(a), ReprView::Ref(b)) => compare_refs(a, b),
             // Resources share the reference rank (rank 2). Within that rank an
             // ordinary reference sorts before a resource: refs occupy the
             // primary sub-slot, resources the secondary one. This is a
             // deterministic DREAM tiebreak; OTP does not expose resource-vs-ref
             // ordering to Erlang comparison operators.
-            (Repr::Ref(_), Repr::Resource(_)) => Ordering::Less,
-            (Repr::Resource(_), Repr::Ref(_)) => Ordering::Greater,
+            (ReprView::Ref(_), ReprView::Resource(_)) => Ordering::Less,
+            (ReprView::Resource(_), ReprView::Ref(_)) => Ordering::Greater,
             // Fun: OTP keys comparison off the fun kind (`utils.c:2157-2210`):
             //   - local vs local:    module -> index -> old_uniq -> num_free
             //     -> env elements. The function name and arity do NOT
@@ -3343,7 +3071,7 @@ impl Ord for Term {
             //   - external vs external: module -> function -> arity.
             //   - local vs external: external funs sort *after* local funs
             //     (`is_external_fun(f1) - is_external_fun(f2)`).
-            (Repr::Fun(a), Repr::Fun(b)) => match (a.kind, b.kind) {
+            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
                 (FunKind::Local, FunKind::Local) => a
                     .module
                     .cmp(&b.module)
@@ -3360,13 +3088,13 @@ impl Ord for Term {
                 (FunKind::Local, FunKind::External) => Ordering::Less,
                 (FunKind::External, FunKind::Local) => Ordering::Greater,
             },
-            (Repr::Port(a), Repr::Port(b)) => compare_ports(a, b),
+            (ReprView::Port(a), ReprView::Port(b)) => compare_ports(a, b),
             // Resource: order by Arc pointer address for a deterministic total order.
             // Two Resources from the same Arc compare Equal (consistent with Eq).
             // Two Resources from different Arcs compare by address (arbitrary but
             // stable within a single VM run). OTP does not define cross-resource
             // term ordering; pointer ordering is the safe choice for Rust's Ord.
-            (Repr::Resource(a), Repr::Resource(b)) => {
+            (ReprView::Resource(a), ReprView::Resource(b)) => {
                 if a.ptr_eq(b) {
                     Ordering::Equal
                 } else {
@@ -3376,21 +3104,21 @@ impl Ord for Term {
                     (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
                 }
             }
-            (Repr::Pid(a), Repr::Pid(b)) => compare_pids(a, b),
-            (Repr::Tuple(a), Repr::Tuple(b)) => compare_tuples(a, b),
+            (ReprView::Pid(a), ReprView::Pid(b)) => compare_pids(a, b),
+            (ReprView::Tuple(a), ReprView::Tuple(b)) => compare_tuples(a, b),
             // Map comparison: normalise both to sorted-key order, then compare
             // size first, then key-value pairs in sorted order.
-            (Repr::Map(a), Repr::Map(b)) => compare_maps_sorted(a.as_slice(), b.as_slice()),
-            (Repr::HamtMap(a), Repr::HamtMap(b)) => compare_hamt_maps(a, b),
-            (Repr::Map(sm), Repr::HamtMap(hamt)) => {
+            (ReprView::Map(a), ReprView::Map(b)) => compare_maps_sorted(a.as_slice(), b.as_slice()),
+            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => compare_hamt_maps(a, b),
+            (ReprView::Map(sm), ReprView::HamtMap(hamt)) => {
                 let b_pairs = sorted_hamt_pairs(hamt);
                 compare_maps_sorted(sm.as_slice(), &b_pairs)
             }
-            (Repr::HamtMap(hamt), Repr::Map(sm)) => {
+            (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
                 let a_pairs = sorted_hamt_pairs(hamt);
                 compare_maps_sorted(&a_pairs, sm.as_slice())
             }
-            (Repr::Nil, Repr::Nil) => Ordering::Equal,
+            (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
             // Iterative cons comparison -- avoids recursive stack overflow on
             // long lists. `compare_cons` delegates to `a.1.cmp(&b.1)` which
             // recurses into the tail up to N frames for an N-element list.
@@ -3398,30 +3126,30 @@ impl Ord for Term {
             // Walk both spines in lock-step: compare heads, advance to the
             // next tail. A non-Cons tail terminates the list; compare it
             // directly (covers Nil-terminated proper lists and improper tails).
-            (Repr::Cons(_), Repr::Cons(_)) => {
+            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
                 let mut la: &Term = self;
                 let mut lb: &Term = other;
                 loop {
-                    match (&la.0, &lb.0) {
-                        (Repr::Cons(ca), Repr::Cons(cb)) => {
-                            let head_ord = ca.0.cmp(&cb.0);
+                    match (la.view(), lb.view()) {
+                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
+                            let head_ord = ha.cmp(hb);
                             if head_ord != Ordering::Equal {
                                 return head_ord;
                             }
-                            la = &ca.1;
-                            lb = &cb.1;
+                            la = ta;
+                            lb = tb;
                         }
                         // At least one spine is exhausted or improper.
                         _ => return la.cmp(lb),
                     }
                 }
             }
-            (Repr::Binary(a), Repr::Binary(b)) => compare_binaries(a, b),
+            (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
             // Bitstring ordering: compare significant bits MSB-first up to the
             // shorter length, then by bit length. A whole-byte binary and a
             // sub-byte bitstring share rank 10 (`utils.c` `compare_terms`
             // BITSTRING case, line ~2322).
-            (Repr::BitBinary(a), Repr::BitBinary(b)) => bit_binary::compare_bits(
+            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
                 a.data(),
                 a.bit_offset(),
                 a.bit_len(),
@@ -3429,7 +3157,7 @@ impl Ord for Term {
                 b.bit_offset(),
                 b.bit_len(),
             ),
-            (Repr::Binary(a), Repr::BitBinary(b)) => bit_binary::compare_bits(
+            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
                 a,
                 0,
                 (a.len() as u64) * 8,
@@ -3437,7 +3165,7 @@ impl Ord for Term {
                 b.bit_offset(),
                 b.bit_len(),
             ),
-            (Repr::BitBinary(a), Repr::Binary(b)) => bit_binary::compare_bits(
+            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::compare_bits(
                 a.data(),
                 a.bit_offset(),
                 a.bit_len(),
@@ -3494,10 +3222,10 @@ impl Hash for Term {
     /// - `Pid`: hashed on serial + id + node atom (not creation), matching
     ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match &self.0 {
+        match self.view() {
             // Int: discriminant 0u8 + i64 value. Int never equals Float or
             // BigInt under =:=, so they need not share a hash tag.
-            Repr::Int(n) => {
+            ReprView::Int(n) => {
                 0u8.hash(state);
                 n.hash(state);
             }
@@ -3506,18 +3234,18 @@ impl Hash for Term {
             // num_bigint::BigInt implements Hash consistently with its Eq.
             // BigInt never equals Int or Float under =:=, so distinct
             // discriminants are correct.
-            Repr::BigInt(n) => {
+            ReprView::BigInt(n) => {
                 12u8.hash(state);
                 n.hash(state);
             }
             // Float: discriminant 1u8 + bit-exact f64 representation.
             // Consistent with Eq (Float(a) == Float(b) iff a.to_bits() ==
             // b.to_bits()), so bit-pattern hashing is correct.
-            Repr::Float(v) => {
+            ReprView::Float(v) => {
                 1u8.hash(state);
                 v.to_bits().hash(state);
             }
-            Repr::Atom(a) => {
+            ReprView::Atom(a) => {
                 2u8.hash(state);
                 a.hash(state);
             }
@@ -3532,7 +3260,7 @@ impl Hash for Term {
             // The `kind` discriminant is hashed first so a local and an external
             // fun (never `=:=`) need not collide. Discriminant 13u8 (outside
             // 0..12 used above).
-            Repr::Fun(c) => {
+            ReprView::Fun(c) => {
                 13u8.hash(state);
                 match c.kind {
                     FunKind::Local => {
@@ -3553,7 +3281,7 @@ impl Hash for Term {
             // Ref: hash only the fields that define equality: node atom and
             // the significant id words (trailing zeros stripped), matching
             // compare_refs. creation is NOT hashed.
-            Repr::Ref(r) => {
+            ReprView::Ref(r) => {
                 3u8.hash(state);
                 let ir = r.inner();
                 ir.node().hash(state);
@@ -3563,7 +3291,7 @@ impl Hash for Term {
                 ids[..sig_len].hash(state);
             }
             // Port: hash node atom + id (not creation), matching compare_ports.
-            Repr::Port(p) => {
+            ReprView::Port(p) => {
                 4u8.hash(state);
                 let ip = p.inner();
                 ip.node().hash(state);
@@ -3576,28 +3304,28 @@ impl Hash for Term {
             // collision is allowed; it only means extra equality checks.
             // Discriminant 11u8 (outside 0..10 used by BEAM terms, 255 for NonValue).
             // `ResourceRef::as_ptr` is the thin half of the fat pointer.
-            Repr::Resource(r) => {
+            ReprView::Resource(r) => {
                 11u8.hash(state);
                 (r.as_ptr() as usize).hash(state);
             }
             // Pid: hash serial + id + node atom (not creation), matching compare_pids.
-            Repr::Pid(p) => {
+            ReprView::Pid(p) => {
                 5u8.hash(state);
                 let ip = p.inner();
                 ip.serial().hash(state);
                 ip.id().hash(state);
                 ip.node().hash(state);
             }
-            Repr::Tuple(elems) => {
+            ReprView::Tuple(elems) => {
                 6u8.hash(state);
                 elems.hash(state);
             }
-            Repr::Map(sm) => {
+            ReprView::Map(sm) => {
                 7u8.hash(state);
                 // SortedMap is in sorted order; hash pairs directly.
                 sm.as_slice().hash(state);
             }
-            Repr::HamtMap(hamt) => {
+            ReprView::HamtMap(hamt) => {
                 7u8.hash(state);
                 // Normalise to sorted order so equal maps hash equal (Eq/Hash contract).
                 let mut pairs: Vec<_> = hamt.iter().collect();
@@ -3607,7 +3335,7 @@ impl Hash for Term {
                     v.hash(state);
                 }
             }
-            Repr::Nil => {
+            ReprView::Nil => {
                 8u8.hash(state);
             }
             // Iterative cons hashing -- avoids recursive stack overflow on
@@ -3621,14 +3349,17 @@ impl Hash for Term {
             // with Eq: two lists are == iff they have identical heads and
             // identical tails, so feeding the same sequence of heads + the
             // same terminal tail into the hasher yields the same hash.
-            Repr::Cons(_) => {
-                let mut cur = self;
+            ReprView::Cons(head, tail) => {
+                // Hash the first head, then walk the tail spine iteratively.
+                9u8.hash(state);
+                head.hash(state);
+                let mut cur: &Term = tail;
                 loop {
-                    match &cur.0 {
-                        Repr::Cons(cell) => {
+                    match cur.view() {
+                        ReprView::Cons(h, t) => {
                             9u8.hash(state);
-                            cell.0.hash(state);
-                            cur = &cell.1;
+                            h.hash(state);
+                            cur = t;
                         }
                         // Terminal (Nil or improper tail): hash it and stop.
                         _ => {
@@ -3638,7 +3369,7 @@ impl Hash for Term {
                     }
                 }
             }
-            Repr::Binary(bytes) => {
+            ReprView::Binary(bytes) => {
                 10u8.hash(state);
                 bytes.hash(state);
             }
@@ -3650,21 +3381,21 @@ impl Hash for Term {
             // bit-level `Eq` between two BitBinaries. The `BitBinary` Hash impl
             // does not write the rank discriminant, so write it here to mirror
             // the `Binary` arm.
-            Repr::BitBinary(bb) => {
+            ReprView::BitBinary(bb) => {
                 10u8.hash(state);
                 bb.hash(state);
             }
             // NonValue: stable hash for the sentinel. Uses discriminant 255u8
             // (outside the 0..10 range used by valid BEAM terms) so it cannot
             // collide with any valid term's hash under any reasonable hasher.
-            Repr::NonValue => {
+            ReprView::NonValue => {
                 255u8.hash(state);
             }
             // A match context is never used as a map key or hashed in practice
             // (it never escapes the binary-match opcode sequence). Hash only
             // the discriminant so the impl is total; collisions are irrelevant
             // because no two match contexts are ever compared for equality.
-            Repr::MatchContext(_) => {
+            ReprView::MatchContext(_) => {
                 254u8.hash(state);
             }
         }
@@ -3677,50 +3408,13 @@ impl Hash for Term {
 
 impl Clone for Term {
     fn clone(&self) -> Self {
-        match &self.0 {
-            Repr::Int(n) => Self(Repr::Int(*n)),
-            Repr::BigInt(n) => Self(Repr::BigInt(n.clone())),
-            Repr::Float(v) => Self(Repr::Float(*v)),
-            Repr::Atom(a) => Self(Repr::Atom(a.clone())),
-            Repr::Ref(r) => Self(Repr::Ref(r.clone())),
-            Repr::Fun(c) => Self(Repr::Fun(c.clone())),
-            Repr::Port(p) => Self(Repr::Port(p.clone())),
-            Repr::Resource(r) => Self(Repr::Resource(r.clone())),
-            Repr::Pid(p) => Self(Repr::Pid(p.clone())),
-            Repr::Tuple(elems) => Self(Repr::Tuple(elems.clone())),
-            Repr::Map(sm) => Self(Repr::Map(sm.clone())),
-            Repr::HamtMap(hamt) => Self(Repr::HamtMap(hamt.clone())),
-            Repr::Nil => Self(Repr::Nil),
-            // Iterative cons clone -- avoids recursive stack overflow on long
-            // lists. The default Box<(Term,Term)>::clone recurses on the tail
-            // up to N frames for an N-element list (same class as Drop/Hash/Eq).
-            //
-            // Walk the original spine, building the clone from the tail end:
-            // collect all (head, &tail) pairs, then fold from the terminus
-            // backwards to produce a properly linked clone spine.
-            Repr::Cons(_) => {
-                // Collect (head_clone, original_tail_ref) pairs along the spine.
-                let mut heads: Vec<Term> = Vec::new();
-                let mut cur: &Term = self;
-                while let Repr::Cons(cell) = &cur.0 {
-                    heads.push(cell.0.clone());
-                    cur = &cell.1;
-                }
-                // `cur` is now the terminal (Nil or improper tail); clone it.
-                let mut tail = cur.clone();
-                // Fold the collected heads back from the end to reconstruct the spine.
-                for head in heads.into_iter().rev() {
-                    tail = Self(Repr::Cons(Box::new((head, tail))));
-                }
-                tail
-            }
-            Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
-            // Cloning a BitBinary clones the `Arc` header (cheap), not the
-            // backing bytes -- the refc-binary semantic.
-            Repr::BitBinary(bb) => Self(Repr::BitBinary(bb.clone())),
-            Repr::NonValue => Self(Repr::NonValue),
-            Repr::MatchContext(c) => Self(Repr::MatchContext(c.clone())),
-        }
+        // Delegate to the tagged kernel: an immediate clones as a word copy
+        // (the fib lever -- no allocation, no drop glue); a boxed payload
+        // deep-clones (Arc-backed payloads bump their refcount inside their own
+        // `Clone`); a cons spine is rebuilt ITERATIVELY (collect-heads-then-
+        // fold) so a long list does not overflow the stack. See
+        // `tagged::clone_word`.
+        Term(tagged::clone_word(self.0))
     }
 }
 
@@ -4099,9 +3793,9 @@ fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
 fn otp_map_compare_order(pairs: &[(Term, Term)]) -> Vec<&(Term, Term)> {
     // Find the contiguous atom partition.
     // In BEAM term order atoms follow numbers (rank 0) and precede refs/funs/etc.
-    let atom_start = pairs.partition_point(|(k, _)| !matches!(k.0, Repr::Atom(_)));
-    let atom_end =
-        atom_start + pairs[atom_start..].partition_point(|(k, _)| matches!(k.0, Repr::Atom(_)));
+    let atom_start = pairs.partition_point(|(k, _)| !matches!(k.view(), ReprView::Atom(_)));
+    let atom_end = atom_start
+        + pairs[atom_start..].partition_point(|(k, _)| matches!(k.view(), ReprView::Atom(_)));
 
     let mut result: Vec<&(Term, Term)> = Vec::with_capacity(pairs.len());
 
@@ -4111,12 +3805,12 @@ fn otp_map_compare_order(pairs: &[(Term, Term)]) -> Vec<&(Term, Term)> {
     // Atom section: re-sort by atom-table-index.
     let mut atoms: Vec<&(Term, Term)> = pairs[atom_start..atom_end].iter().collect();
     atoms.sort_unstable_by(|(ka, _), (kb, _)| {
-        let ia = match &ka.0 {
-            Repr::Atom(a) => a.index(),
+        let ia = match ka.view() {
+            ReprView::Atom(a) => a.index(),
             _ => unreachable!("atom partition contains non-atom"),
         };
-        let ib = match &kb.0 {
-            Repr::Atom(b) => b.index(),
+        let ib = match kb.view() {
+            ReprView::Atom(b) => b.index(),
             _ => unreachable!("atom partition contains non-atom"),
         };
         ia.cmp(&ib)
@@ -4140,8 +3834,8 @@ fn otp_map_compare_order(pairs: &[(Term, Term)]) -> Vec<&(Term, Term)> {
 /// Flatmap atom-KEY comparison is different: it uses the `Eterm` integer value
 /// directly (which encodes the atom-table index) per `compare_flatmap_atom_keys`.
 fn otp_map_key_cmp(a: &Term, b: &Term) -> Ordering {
-    match (&a.0, &b.0) {
-        (Repr::Atom(ai), Repr::Atom(bi)) => ai.index().cmp(&bi.index()),
+    match (a.view(), b.view()) {
+        (ReprView::Atom(ai), ReprView::Atom(bi)) => ai.index().cmp(&bi.index()),
         _ => a.cmp(b),
     }
 }
@@ -4180,7 +3874,7 @@ fn compare_binaries(a: &[u8], b: &[u8]) -> Ordering {
 impl From<i64> for Term {
     /// Construct an integer `Term` from an `i64`. Zero-cost.
     fn from(n: i64) -> Self {
-        Self(Repr::Int(n))
+        Term::int(n)
     }
 }
 
@@ -4197,49 +3891,49 @@ impl From<NumBigInt> for Term {
 impl From<i32> for Term {
     /// Construct an integer `Term` from an `i32`. Widens to `i64`. Zero-cost.
     fn from(n: i32) -> Self {
-        Self(Repr::Int(i64::from(n)))
+        Term::int(i64::from(n))
     }
 }
 
 impl From<u32> for Term {
     /// Construct an integer `Term` from a `u32`. Widens to `i64`. Zero-cost.
     fn from(n: u32) -> Self {
-        Self(Repr::Int(i64::from(n)))
+        Term::int(i64::from(n))
     }
 }
 
 impl From<f64> for Term {
     /// Construct a float `Term` from an `f64`. Zero-cost.
     fn from(v: f64) -> Self {
-        Self(Repr::Float(v))
+        Term::float(v)
     }
 }
 
 impl From<AtomIndex> for Term {
     /// Construct an atom `Term` from an `AtomIndex`.
     fn from(a: AtomIndex) -> Self {
-        Self(Repr::Atom(a))
+        Term::from_boxed(Boxed::Atom(a))
     }
 }
 
 impl From<Pid> for Term {
     /// Construct a pid `Term` from a `Pid`.
     fn from(p: Pid) -> Self {
-        Self(Repr::Pid(Box::new(p)))
+        Term::from_boxed(Boxed::Pid(p))
     }
 }
 
 impl From<Ref> for Term {
     /// Construct a ref `Term` from a `Ref`.
     fn from(r: Ref) -> Self {
-        Self(Repr::Ref(Box::new(r)))
+        Term::from_boxed(Boxed::Ref(r))
     }
 }
 
 impl From<Port> for Term {
     /// Construct a port `Term` from a `Port`.
     fn from(p: Port) -> Self {
-        Self(Repr::Port(Box::new(p)))
+        Term::from_boxed(Boxed::Port(p))
     }
 }
 
@@ -4271,8 +3965,8 @@ impl TryFrom<Term> for i64 {
     type Error = TermExtractError;
 
     fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
-            Repr::Int(n) => Ok(n),
+        match t.into_repr_owned() {
+            crate::ReprOwned::Int(n) => Ok(n),
             _ => Err(TermExtractError::WrongType { expected: "Int" }),
         }
     }
@@ -4282,8 +3976,8 @@ impl TryFrom<Term> for f64 {
     type Error = TermExtractError;
 
     fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
-            Repr::Float(v) => Ok(v),
+        match t.into_repr_owned() {
+            crate::ReprOwned::Float(v) => Ok(v),
             _ => Err(TermExtractError::WrongType { expected: "Float" }),
         }
     }
@@ -4298,9 +3992,9 @@ impl TryFrom<Term> for f64 {
 impl TryFrom<Term> for AtomIndex {
     type Error = TermExtractError;
 
-    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
-        match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Atom(a) => Ok(a),
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.into_repr_owned() {
+            crate::ReprOwned::Atom(a) => Ok(a),
             _ => Err(TermExtractError::WrongType { expected: "Atom" }),
         }
     }
@@ -4309,9 +4003,9 @@ impl TryFrom<Term> for AtomIndex {
 impl TryFrom<Term> for Pid {
     type Error = TermExtractError;
 
-    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
-        match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Pid(p) => Ok(*p),
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.into_repr_owned() {
+            crate::ReprOwned::Pid(p) => Ok(p),
             _ => Err(TermExtractError::WrongType { expected: "Pid" }),
         }
     }
@@ -4320,9 +4014,9 @@ impl TryFrom<Term> for Pid {
 impl TryFrom<Term> for Ref {
     type Error = TermExtractError;
 
-    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
-        match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Ref(r) => Ok(*r),
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.into_repr_owned() {
+            crate::ReprOwned::Ref(r) => Ok(r),
             _ => Err(TermExtractError::WrongType { expected: "Ref" }),
         }
     }
@@ -4331,9 +4025,9 @@ impl TryFrom<Term> for Ref {
 impl TryFrom<Term> for Port {
     type Error = TermExtractError;
 
-    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
-        match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Port(p) => Ok(*p),
+    fn try_from(t: Term) -> Result<Self, Self::Error> {
+        match t.into_repr_owned() {
+            crate::ReprOwned::Port(p) => Ok(p),
             _ => Err(TermExtractError::WrongType { expected: "Port" }),
         }
     }
@@ -4366,11 +4060,11 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(Box::new(elems)))
+        Term::from_boxed(Boxed::Tuple(elems))
     }
 
     fn cons(head: Term, tail: Term) -> Term {
-        Term(Repr::Cons(Box::new((head, tail))))
+        Term::cons(head, tail)
     }
 
     fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
@@ -5217,7 +4911,7 @@ mod tests {
         let n = NumBigInt::from(42i64);
         let t = Term::bigint_or_int(n);
         assert!(
-            matches!(t.0, Repr::Int(42)),
+            matches!(t.view(), ReprView::Int(42)),
             "bigint_or_int(42) should demote to Int(42)"
         );
         assert!(!t.is_bigint(), "demoted term is not is_bigint()");
@@ -5575,7 +5269,7 @@ mod tests {
     fn term_atom_carries_untabled_gen_sentinel() {
         let a: erly_symbols::Atom = "badarg".parse().expect("valid atom");
         let t = Term::atom(a.clone());
-        if let Repr::Atom(ref ai) = t.0 {
+        if let ReprView::Atom(ai) = t.view() {
             assert_eq!(
                 ai.generation(),
                 UNTABLED_GEN,
@@ -5719,10 +5413,10 @@ mod tests {
 
     /// Borrow the discriminant of a Term's Repr for assertions.
     fn is_repr_binary(t: &Term) -> bool {
-        matches!(t.0, Repr::Binary(_))
+        matches!(t.view(), ReprView::Binary(_))
     }
     fn is_repr_bit_binary(t: &Term) -> bool {
-        matches!(t.0, Repr::BitBinary(_))
+        matches!(t.view(), ReprView::BitBinary(_))
     }
 
     #[test]

@@ -324,6 +324,13 @@ fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
 fn int64_arg(t: &Term) -> Result<i64, Exception> {
     match t.view() {
         ReprView::Int(n) => Ok(n),
+        // An `i64` outside the `i61` immediate range (e.g. `i64::MIN`) is stored
+        // as a boxed `BigInt` after the narrow-Term flip; it is still a valid
+        // 64-bit atomics operand, so accept any bignum that fits `i64`.
+        // (ADR 0013 "i61 vs i60": the small/big boundary is not observable.)
+        ReprView::BigInt(n) => {
+            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }

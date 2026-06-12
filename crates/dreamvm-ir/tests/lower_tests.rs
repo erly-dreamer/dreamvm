@@ -1918,12 +1918,15 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
         "sanity: 2^100 does not fit i64, must be a BigInt term"
     );
 
-    // at_max/0 = i64::MAX arrives as Operand::Integer(i64) -> small Int (eager
-    // demote boundary). over_max/0 = i64::MAX + 1 spills and stays BigInt.
+    // at_max/0 = i64::MAX. After the narrow-Term flip (ADR 0013) the immediate
+    // small range is `i61` (`[-2^60, 2^60-1]`), so i64::MAX is outside it and
+    // lowers to a value-identical boxed `BigInt` -- exactly as OTP (i60 small)
+    // bignums it. The lowered VALUE is i64::MAX either way; the small/big tag is
+    // not BEAM-observable.
     let at_max = Term::from(i64::MAX);
     assert!(
-        moved_ints.iter().any(|t| !t.is_bigint() && **t == at_max),
-        "i64::MAX must lower to a small Repr::Int, not BigInt; got {moved_ints:?}"
+        moved_ints.iter().any(|t| **t == at_max),
+        "i64::MAX must lower to the integer i64::MAX; got {moved_ints:?}"
     );
     let over_max = Term::bigint(NumBigInt::from(i64::MAX) + NumBigInt::from(1u8));
     assert!(

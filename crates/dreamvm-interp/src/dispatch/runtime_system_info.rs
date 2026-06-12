@@ -681,17 +681,16 @@ mod tests {
     #[test]
     fn end_time_is_positive_integer() {
         // OTP 29.0.1 verified: erlang:system_info(end_time) = 8646911283000000000.
+        // 8.6e18 exceeds the narrow-Term `i61` immediate range (2^60 ~= 1.15e18),
+        // so it is a boxed `BigInt` -- the same integer value (ADR 0013), and OTP
+        // (i60 small) likewise bignums it.
         let t = si("end_time").expect("end_time must be Some");
-        match t.view() {
-            ReprView::Int(n) => {
-                assert!(n > 0, "end_time must be positive integer, got {n}");
-                assert_eq!(
-                    n, 8_646_911_283_000_000_000_i64,
-                    "end_time must match OTP 29 constant"
-                );
-            }
-            other => panic!("end_time must be Repr::Int, got {other:?}"),
-        }
+        assert!(t.is_integer(), "end_time must be an integer, got {t:?}");
+        assert_eq!(
+            t,
+            Term::bigint(num_bigint::BigInt::from(8_646_911_283_000_000_000_i64)),
+            "end_time must match OTP 29 constant"
+        );
     }
 
     #[test]
@@ -826,7 +825,7 @@ mod tests {
         assert!(
             t.is_map(),
             "system_info(max_heap_size) must return a map (OTP shape); got {:?}",
-            t.0
+            t
         );
 
         // The map must contain `include_shared_binaries` (OTP 4-key shape).
@@ -843,7 +842,7 @@ mod tests {
             has_isb,
             "system_info(max_heap_size) map must include `include_shared_binaries` key; \
              got {:?}",
-            t.0
+            t
         );
 
         // `size` key must be 0 (default: no limit).
@@ -998,7 +997,7 @@ mod tests {
             matches!(val.view(), ReprView::Int(0)),
             "garbage_collection max_heap_size must be integer 0 (OTP erl_bif_info.c:2905), \
              not a map; got {:?}",
-            val.0
+            val
         );
     }
 
@@ -1032,7 +1031,7 @@ mod tests {
             t,
             Term::from(1_i64),
             "thread_pool_size must be 1 (OTP +A default, erl_bif_info.c:3032); got {:?}",
-            t.0
+            t
         );
     }
 

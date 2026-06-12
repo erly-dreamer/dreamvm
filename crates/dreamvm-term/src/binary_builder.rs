@@ -29,7 +29,7 @@
 
 use num_bigint::{BigInt as NumBigInt, Sign};
 
-use crate::{BitBinary, Repr, Term};
+use crate::{BitBinary, ReprView, Term};
 
 /// Why a binary-construction segment or the final result could not be built.
 ///
@@ -274,9 +274,9 @@ impl BinaryBuilder {
         // A `Repr::Binary` is offset 0; a `Repr::BitBinary` carries its own
         // bit offset (and is never byte-aligned, per the canonical-repr
         // invariant). Anything else is a type error.
-        let (bytes, src_offset, avail_bits) = match &value.0 {
-            Repr::Binary(b) => (b.as_slice(), 0usize, b.len() * 8),
-            Repr::BitBinary(bb) => (
+        let (bytes, src_offset, avail_bits) = match value.view() {
+            ReprView::Binary(b) => (b, 0usize, b.len() * 8),
+            ReprView::BitBinary(bb) => (
                 bb.data().as_ref(),
                 bb.bit_offset() as usize,
                 bb.bit_len() as usize,
@@ -383,10 +383,10 @@ impl BinaryBuilder {
         num_bits: usize,
         flags: BuildFlags,
     ) -> Result<(), BuildError> {
-        let f = match &value.0 {
-            Repr::Float(v) => *v,
-            Repr::Int(n) => *n as f64,
-            Repr::BigInt(n) => bigint_to_f64(n),
+        let f = match value.view() {
+            ReprView::Float(v) => v,
+            ReprView::Int(n) => n as f64,
+            ReprView::BigInt(n) => bigint_to_f64(n),
             _ => return Err(BuildError::Badarg),
         };
         let little = flags.resolved_little();
@@ -455,9 +455,9 @@ impl BinaryBuilder {
 
 /// Extract an integer term's value as a `BigInt`, or `None` for a non-integer.
 fn integer_value(value: &Term) -> Option<NumBigInt> {
-    match &value.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some((**n).clone()),
+    match value.view() {
+        ReprView::Int(n) => Some(NumBigInt::from(n)),
+        ReprView::BigInt(n) => Some(n.clone()),
         _ => None,
     }
 }
@@ -478,8 +478,8 @@ fn byte_at(magnitude: &NumBigInt, k: usize) -> u8 {
 /// utf8/utf16/utf32 construction (`erl_bits.c` `erts_bs_put_utf8` validates
 /// via `0x10FFFF` and surrogate checks). `char::from_u32` enforces both.
 fn codepoint(value: &Term) -> Result<char, BuildError> {
-    let n = match &value.0 {
-        Repr::Int(n) => *n,
+    let n = match value.view() {
+        ReprView::Int(n) => n,
         _ => return Err(BuildError::Badarg),
     };
     u32::try_from(n)
@@ -841,7 +841,7 @@ mod tests {
     fn float_64_big_endian() {
         // <<1.0:64/float>> = the IEEE-754 big-endian bytes of 1.0.
         let mut b = BinaryBuilder::new();
-        b.push_float(&Term(Repr::Float(1.0)), 64, BuildFlags::default())
+        b.push_float(&Term::float(1.0), 64, BuildFlags::default())
             .unwrap();
         assert_eq!(b.finish(), Term::binary(1.0f64.to_be_bytes().to_vec()));
     }
@@ -875,7 +875,7 @@ mod tests {
         for (n, want) in cases {
             let value = 1.0_f64 + f64::from(n) * (0.5 / 1024.0);
             let mut b = BinaryBuilder::new();
-            b.push_float(&Term(Repr::Float(value)), 16, BuildFlags::default())
+            b.push_float(&Term::float(value), 16, BuildFlags::default())
                 .unwrap();
             assert_eq!(
                 b.finish(),
@@ -1049,7 +1049,7 @@ mod tests {
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
             vec = match b.finish().into_repr() {
-                crate::Repr::Binary(bytes) => *bytes,
+                crate::ReprOwned::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };
         }
@@ -1064,7 +1064,7 @@ mod tests {
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
             slow_acc = match b.finish().into_repr() {
-                crate::Repr::Binary(bytes) => *bytes,
+                crate::ReprOwned::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };
         }

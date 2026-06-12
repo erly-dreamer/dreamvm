@@ -26,7 +26,7 @@
 //! dreamvm-bif-erlang C2 oracles. There is no standalone term-ordering
 //! oracle generator.
 
-use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, Repr, Term};
+use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -120,7 +120,7 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
         let idx = dreamvm_term::AtomIndex::pack(atom, i as u32, 0);
         Term::from(idx)
     });
-    let nil_strat = Just(Term(Repr::Nil));
+    let nil_strat = Just(Term::nil());
 
     // Small fixed Pid set: two nodes, two serials, two ids.
     // Exercises serial-first ordering (Critical #1).
@@ -190,14 +190,14 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
     }
 
     // Recursive strategies.
-    let tuple_strat = prop::collection::vec(term_strategy_depth(depth - 1), 0..4)
-        .prop_map(|elems| Term(Repr::Tuple(Box::new(elems))));
+    let tuple_strat =
+        prop::collection::vec(term_strategy_depth(depth - 1), 0..4).prop_map(Term::tuple);
 
     let cons_strat = (
         term_strategy_depth(depth - 1),
         term_strategy_depth(depth - 1),
     )
-        .prop_map(|(h, t)| Term(Repr::Cons(Box::new((h, t)))));
+        .prop_map(|(h, t)| Term::cons(h, t));
 
     prop_oneof![leaf, tuple_strat, cons_strat].boxed()
 }
@@ -298,9 +298,9 @@ proptest! {
 // ---------------------------------------------------------------------------
 
 fn build_cons_chain(n: usize) -> Term {
-    let mut t = Term(Repr::Nil);
+    let mut t = Term::nil();
     for i in (0..n as i64).rev() {
-        t = Term(Repr::Cons(Box::new((Term(Repr::Int(i)), t))));
+        t = Term::cons(Term::int(i), t);
     }
     t
 }

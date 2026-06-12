@@ -55,6 +55,8 @@ pub mod match_context;
 pub mod node_index;
 mod repr_view;
 pub mod resource;
+#[allow(unsafe_code)]
+mod tagged;
 mod term;
 
 pub use atom_index::AtomIndex;
@@ -67,4 +69,4 @@ pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use node_index::{LOCAL_NODE_INDEX, NodeIndexTable, PackedWord, RefKey, channel_no};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
-pub use term::{FunClosure, FunKind, Repr, SortedMap, Term, UNTABLED_GEN};
+pub use term::{FunClosure, FunKind, SortedMap, Term, UNTABLED_GEN};

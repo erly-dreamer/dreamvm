@@ -1,0 +1,612 @@
+//! The tagged-`u64` unsafe kernel -- narrow-`Term` N3 step 4 (ADR 0013).
+//!
+//! # What this is
+//!
+//! `Term` is a single `u64`. Heap payloads are `Box`-allocated (>= 8-byte
+//! aligned), so the low 3 bits are a primary tag. This module is the ONLY
+//! place in the workspace permitted `unsafe`: every tag/untag/deref/alloc/
+//! dealloc primitive lives here behind a safe wrapper, with a `# Safety`
+//! contract on each `unsafe fn`. `term.rs` and every downstream crate call
+//! only the safe facade (`classify` / `word_of_*` / the alloc/dealloc/ref
+//! helpers) and never write `unsafe`.
+//!
+//! The workspace default is `#![forbid(unsafe_code)]`; `dreamvm-term` relaxes
+//! to `#![deny(unsafe_code)]` and re-allows exactly this module via
+//! `#[allow(unsafe_code)] mod tagged;` in `lib.rs` (ADR 0013 section 4).
+//!
+//! # The bit layout (as built)
+//!
+//! | tag `[2:0]` | name        | bits `[63:3]`                                |
+//! |-------------|-------------|----------------------------------------------|
+//! | `0b000`     | **boxed**   | `*const Boxed` (tag masked off); every heap   |
+//! |             |             | payload variant, see [`Boxed`].               |
+//! | `0b001`     | **cons**    | `*const ConsCell` (tag masked off).           |
+//! | `0b010`     | **small int** | sign-extended `i61` in `[63:3]`.            |
+//! | `0b110`     | **special** | `nil` / `non_value` via a subtag in `[5:3]`. |
+//! | other       | reserved    | `0b011`/`0b100`/`0b101`/`0b111` are unused.   |
+//!
+//! ## Deviation from the playbook's atom/pid/port-immediate tags (documented)
+//!
+//! ADR 0013 section 1 reserved `0b011` for an atom immediate (40-bit packed
+//! index), `0b100`/`0b101` for immediate pid/port (N2's `PackedWord`). N3
+//! step 4 as built keeps atom, pid, port, and ref as **boxed** payloads
+//! instead. The reason is load-bearing and unavoidable:
+//!
+//! - DREAM atom identity is **string-based** (`AtomIndex`'s `Eq`/`Ord`/`Hash`
+//!   delegate to the canonical `erly_symbols::Atom`, an `Arc<str>` -- ADR
+//!   0004). A 40-bit packed index does NOT carry the string.
+//! - `Term`'s `PartialEq`/`Ord`/`Hash`/`Display` are trait impls with **no
+//!   atom-table parameter**, and DREAM has **no process-global index ->
+//!   `Arc<str>` registry** (the `dreamvm-atom-table` is a per-runtime sharded
+//!   instance whose `n(index)` lookup needs `&self` and returns `None` for
+//!   stale generations). So the canonical `Arc<str>` is **not recoverable**
+//!   from the packed word inside those trait impls.
+//! - The frozen golden oracle (`tests/golden_vectors.rs`) carries two distinct
+//!   atoms (`"a"`, `"b"`) both packed at `index=0, generation=0`. An
+//!   index-only immediate would encode them to the *same word*, collapsing
+//!   `atom_a != atom_b` and `atom_a < atom_b` -- a silent BEAM divergence the
+//!   oracle catches by construction.
+//! - The identical argument applies to pid/port: their `Eq`/`Ord`/`Hash`/
+//!   `Display` need the canonical node `Atom` + `creation`, recoverable only
+//!   through the per-node `NodeIndexTable` (the playbook's own section 5.4
+//!   wrinkle), which the trait impls cannot reach. Refs were always boxed.
+//!
+//! Making atom/pid/port immediate requires a process-global atom registry
+//! (the lossy-reverse path the ADR presupposes but DREAM does not yet have);
+//! that is a separate, additive chunk that the projection model makes
+//! invisible to consumers (it can land later with zero downstream churn).
+//! N3 banks the headline levers regardless: **immediate small int** (100% of
+//! fib's clones, the measured dominant cost) and **`size_of::<Term>() == 8`**
+//! for every term. See `docs/decisions/0013-narrow-term-representation.md`
+//! and `docs/design/narrow-term-n3-playbook.md`.
+//!
+//! # Provenance discipline (the subtlest correctness risk)
+//!
+//! Pointers round-trip through the `u64` word, so the kernel uses STRICT /
+//! EXPOSED provenance, never an int-to-ptr cast:
+//! - [`ptr::map_addr`](https://doc.rust-lang.org/std/primitive.pointer.html#method.map_addr)
+//!   to OR the tag into the address (provenance-preserving),
+//! - `expose_provenance()` at allocation,
+//! - `core::ptr::with_exposed_provenance_mut(addr)` to recover.
+//!
+//! `with_addr` (non-exposed) is unavailable at the recovery site: `box_ptr`
+//! has no live ancestor pointer to copy provenance from -- the address came
+//! out of a `u64` register, not from the allocating pointer. Exposed
+//! provenance is the only sound round-trip. `cargo +nightly miri test -p
+//! dreamvm-term` validates this (no provenance-losing cast, no UAF in the
+//! cons/box dealloc paths, the `mem::forget` ownership dance in the iterative
+//! Drop).
+
+use num_bigint::BigInt as NumBigInt;
+
+use crate::bit_binary::BitBinary;
+use crate::match_context::BinaryMatchContext;
+use crate::repr_view::{ReprOwned, ReprView, ReprViewMut};
+use crate::resource::ResourceRef;
+use crate::term::{FunClosure, SortedMap, Term};
+use crate::{AtomIndex, Pid, Port, Ref};
+
+// ---------------------------------------------------------------------------
+// Tag constants (define once).
+// ---------------------------------------------------------------------------
+
+/// Width of the primary tag in the low bits.
+pub(crate) const TAG_BITS: u32 = 3;
+/// Mask selecting the primary tag (`word & TAG_MASK`).
+pub(crate) const TAG_MASK: u64 = 0b111;
+/// Mask selecting the pointer/payload bits (the complement of the tag).
+const PTR_MASK: u64 = !TAG_MASK;
+
+/// `0b000` -- a pointer to a heap [`Boxed`] payload.
+const TAG_BOXED: u64 = 0b000;
+/// `0b001` -- a pointer to a heap [`ConsCell`].
+const TAG_CONS: u64 = 0b001;
+/// `0b010` -- a small integer; bits `[63:3]` are a sign-extended `i61`.
+const TAG_SMALL: u64 = 0b010;
+/// `0b110` -- a special immediate; bits `[5:3]` select the subtag.
+const TAG_SPECIAL: u64 = 0b110;
+
+/// Shift of the special immediate's secondary subtag (bits `[5:3]`).
+const SPECIAL_SUBTAG_SHIFT: u32 = 3;
+/// `nil` (`[]`) subtag.
+const SPECIAL_NIL: u64 = 0;
+/// `non_value` (the `THE_NON_VALUE` sentinel) subtag.
+const SPECIAL_NON_VALUE: u64 = 1;
+
+/// The `nil` immediate word: `(SPECIAL_NIL << 3) | TAG_SPECIAL` = `0b110` = 6.
+pub(crate) const NIL_WORD: u64 = (SPECIAL_NIL << SPECIAL_SUBTAG_SHIFT) | TAG_SPECIAL;
+/// The `non_value` immediate word: `(SPECIAL_NON_VALUE << 3) | TAG_SPECIAL`
+/// = `0b01_110` = 14.
+pub(crate) const NON_VALUE_WORD: u64 = (SPECIAL_NON_VALUE << SPECIAL_SUBTAG_SHIFT) | TAG_SPECIAL;
+
+/// The `i61` small-integer range: `[-2^60, 2^60 - 1]`.
+const SMALL_MIN: i64 = -(1i64 << 60);
+const SMALL_MAX: i64 = (1i64 << 60) - 1;
+
+// ---------------------------------------------------------------------------
+// Heap payloads.
+// ---------------------------------------------------------------------------
+
+/// The discriminant carried in a [`Boxed`] header word (OTP's boxed-object
+/// header-tag analogue). Every payload type is the IDENTICAL owned value the
+/// pre-N3 boxed enum held -- N3 is a storage flip (where the discriminant
+/// lives: inline in the word vs. a heap header), not a payload redesign.
+#[derive(Debug)]
+pub(crate) enum Boxed {
+    /// A bignum (always outside `i64` range by the demote invariant).
+    BigInt(NumBigInt),
+    /// An IEEE 754 double (boxed per ADR 0013; DREAM is integer-bound).
+    Float(f64),
+    /// An atom -- boxed, NOT immediate (see the module-level deviation note).
+    Atom(AtomIndex),
+    /// An Erlang reference (160-bit id array; OTP boxes refs too).
+    Ref(Ref),
+    /// A closure (fun term).
+    Fun(FunClosure),
+    /// A port identifier -- boxed (canonical identity needs the node table).
+    Port(Port),
+    /// A resource (opaque, reference-counted NIF handle).
+    Resource(ResourceRef),
+    /// A process identifier -- boxed (canonical identity needs the node table).
+    Pid(Pid),
+    /// A tuple of arbitrary arity.
+    Tuple(Vec<Term>),
+    /// A small (sorted-Vec) map (<= 32 entries).
+    Map(SortedMap),
+    /// A large (HAMT) map (> 32 entries).
+    HamtMap(imbl::HashMap<Term, Term>),
+    /// A whole-byte binary.
+    Binary(Vec<u8>),
+    /// A sub-byte bitstring.
+    BitBinary(BitBinary),
+    /// An internal binary match context (transient interpreter value).
+    MatchContext(BinaryMatchContext),
+}
+
+/// A list cons cell: head (CAR) and tail (CDR). 16 bytes, 8-aligned.
+#[derive(Debug)]
+#[repr(C)]
+pub(crate) struct ConsCell {
+    pub head: Term,
+    pub tail: Term,
+}
+
+// ---------------------------------------------------------------------------
+// The classified tag (safe surface).
+// ---------------------------------------------------------------------------
+
+/// The classification of a `Term` word: the primary shape, decided by a single
+/// 3-bit mask. Heap shapes carry no payload here -- callers deref via
+/// [`boxed_ref`] / [`cons_ref`] when they need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tag {
+    /// A boxed heap payload (`0b000`).
+    Boxed,
+    /// A cons cell (`0b001`).
+    Cons,
+    /// A small integer; the decoded value rides along.
+    Small(i64),
+    /// The empty list `[]`.
+    Nil,
+    /// The internal `non_value` sentinel.
+    NonValue,
+}
+
+/// Classify a word by its primary tag. Pure bit ops; no `unsafe`.
+#[inline]
+pub(crate) fn classify(w: u64) -> Tag {
+    match w & TAG_MASK {
+        TAG_SMALL => Tag::Small(small_decode(w)),
+        TAG_BOXED => Tag::Boxed,
+        TAG_CONS => Tag::Cons,
+        TAG_SPECIAL => {
+            if w == NIL_WORD {
+                Tag::Nil
+            } else if w == NON_VALUE_WORD {
+                Tag::NonValue
+            } else {
+                panic!("Term word has an unclaimed special subtag: {w:#x}")
+            }
+        }
+        other => panic!("Term word has a reserved/unclaimed primary tag {other:#b}: {w:#x}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immediate encode/decode (no `unsafe`; pure bit ops, here for locality).
+// ---------------------------------------------------------------------------
+
+/// Range-check `n` and encode it as a small-int word, or `None` if it must box.
+#[inline]
+pub(crate) fn small_encode(n: i64) -> Option<u64> {
+    if (SMALL_MIN..=SMALL_MAX).contains(&n) {
+        // Shift the value left past the tag; the value's high bits are clear
+        // within the i61 range, so the OR cannot clobber them.
+        Some(((n as u64) << TAG_BITS) | TAG_SMALL)
+    } else {
+        None
+    }
+}
+
+/// Decode a small-int word. ARITHMETIC right shift sign-extends, mirroring
+/// OTP `_unchecked_signed_val` (`erl_term.h:280`).
+#[inline]
+pub(crate) fn small_decode(w: u64) -> i64 {
+    (w as i64) >> TAG_BITS
+}
+
+// ---------------------------------------------------------------------------
+// Pointer primitives -- the actual `unsafe`, with Strict/Exposed Provenance.
+// ---------------------------------------------------------------------------
+
+/// Recover the boxed pointer from a `0b000` word.
+///
+/// # Safety
+/// `w` MUST be a `0b000`-tagged word produced by [`boxed_alloc`] from a live,
+/// not-yet-freed allocation whose provenance was exposed. `Term`'s `Drop` is
+/// the only freer; the caller guarantees the allocation is alive for the
+/// duration of the returned pointer's use.
+#[inline]
+unsafe fn boxed_ptr(w: u64) -> *mut Boxed {
+    core::ptr::with_exposed_provenance_mut((w & PTR_MASK) as usize)
+}
+
+/// Recover the cons pointer from a `0b001` word.
+///
+/// # Safety
+/// As [`boxed_ptr`], for a `0b001`-tagged cons word.
+#[inline]
+unsafe fn cons_ptr(w: u64) -> *mut ConsCell {
+    core::ptr::with_exposed_provenance_mut((w & PTR_MASK) as usize)
+}
+
+/// Allocate a boxed payload, expose its provenance, and return the tagged word.
+///
+/// `expose_provenance()` returns the allocation's address *and* records its
+/// exposure, so the later `with_exposed_provenance_mut` recovery in
+/// [`boxed_ptr`] is sound. The tag is OR-ed into the known-zero low 3 bits of
+/// the 8-aligned address -- no pointer-to-int `as` cast, no provenance loss.
+#[inline]
+pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
+    let addr = Box::into_raw(Box::new(b)).expose_provenance();
+    (addr as u64) | TAG_BOXED
+}
+
+/// Allocate a cons cell, expose its provenance, and return the tagged word.
+/// See [`boxed_alloc`] for the provenance discipline.
+#[inline]
+pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
+    let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
+    (addr as u64) | TAG_CONS
+}
+
+/// Borrow a boxed payload from a live word.
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word; the returned reference must not outlive
+/// the owning `Term`.
+#[inline]
+pub(crate) unsafe fn boxed_ref<'a>(w: u64) -> &'a Boxed {
+    // SAFETY: by the fn contract `w` is a live boxed word, so `boxed_ptr`
+    // yields a valid, properly-aligned, initialized pointer; the borrow is
+    // tied to the caller-supplied lifetime which does not outlive the Term.
+    unsafe { &*boxed_ptr(w) }
+}
+
+/// Mutably borrow a boxed payload from a live word.
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word uniquely owned by the caller's `&mut
+/// Term`; the returned reference must not outlive that borrow and no other
+/// reference to the payload may exist.
+#[inline]
+pub(crate) unsafe fn boxed_mut<'a>(w: u64) -> &'a mut Boxed {
+    // SAFETY: by the fn contract `w` is a live boxed word uniquely owned via
+    // the caller's `&mut Term`, so `boxed_ptr` yields a valid unique pointer.
+    unsafe { &mut *boxed_ptr(w) }
+}
+
+/// Borrow a cons cell from a live word.
+///
+/// # Safety
+/// `w` is a live `0b001` cons word; the returned reference must not outlive
+/// the owning `Term`.
+#[inline]
+pub(crate) unsafe fn cons_ref<'a>(w: u64) -> &'a ConsCell {
+    // SAFETY: by the fn contract `w` is a live cons word, so `cons_ptr` yields
+    // a valid, properly-aligned, initialized pointer.
+    unsafe { &*cons_ptr(w) }
+}
+
+/// Mutably borrow a cons cell from a live word.
+///
+/// # Safety
+/// As [`cons_ref`], plus the caller holds unique `&mut Term` ownership.
+#[inline]
+pub(crate) unsafe fn cons_mut<'a>(w: u64) -> &'a mut ConsCell {
+    // SAFETY: by the fn contract `w` is a live cons word uniquely owned via
+    // the caller's `&mut Term`.
+    unsafe { &mut *cons_ptr(w) }
+}
+
+/// Take ownership of a boxed payload, freeing the allocation.
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word, consumed EXACTLY ONCE, never used after.
+#[inline]
+pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
+    // SAFETY: by the fn contract `w` is a live boxed word consumed once;
+    // `Box::from_raw` reclaims the exact allocation `boxed_alloc` produced.
+    unsafe { *Box::from_raw(boxed_ptr(w)) }
+}
+
+/// Take ownership of a cons cell, freeing the allocation, yielding (head, tail).
+///
+/// # Safety
+/// `w` is a live `0b001` cons word, consumed EXACTLY ONCE, never used after.
+#[inline]
+pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
+    // SAFETY: by the fn contract `w` is a live cons word consumed once;
+    // `Box::from_raw` reclaims the exact allocation `cons_alloc` produced.
+    let cell = unsafe { *Box::from_raw(cons_ptr(w)) };
+    (cell.head, cell.tail)
+}
+
+// ---------------------------------------------------------------------------
+// Drop / Clone bodies (the safe facade `term.rs` calls).
+// ---------------------------------------------------------------------------
+
+/// The `Drop` body for a `Term` word. Immediates no-op; boxed frees its single
+/// payload; cons walks the spine ITERATIVELY (mirrors the pre-N3 iterative
+/// drop) so a million-element list does not blow the stack.
+pub(crate) fn drop_word(w: u64) {
+    match w & TAG_MASK {
+        TAG_BOXED => {
+            // SAFETY: a `0b000` word here is a live boxed allocation reached
+            // exactly once via the owning Term's Drop; `boxed_take` frees it.
+            let payload = unsafe { boxed_take(w) };
+            drop(payload); // the payload's own Drop runs (Arc decrements, etc.)
+        }
+        TAG_CONS => {
+            // Iterative spine walk. Each step takes ownership of one cons cell,
+            // drops its head (element nesting is shallow for real iolists), and
+            // continues into the tail's raw word -- forgetting the tail `Term`
+            // so its own `Drop` does not double-free the word we now own.
+            let mut cur = w;
+            while cur & TAG_MASK == TAG_CONS {
+                // SAFETY: `cur` is a live cons word (loop invariant: only set
+                // from `w` or a prior cons cell's tail word, each consumed
+                // once); `cons_take` frees this cell exactly once.
+                let (head, tail) = unsafe { cons_take(cur) };
+                drop(head);
+                let next = tail.into_raw_forget();
+                cur = next;
+            }
+            drop_word(cur); // terminal: Nil / improper boxed / immediate
+        }
+        _ => {} // immediate (small / nil / non_value): no owned heap, no-op
+    }
+}
+
+/// The `Clone` body for a `Term` word. Immediates return the word verbatim (the
+/// fib lever: a register move, no allocation, no drop glue); boxed deep-clones
+/// its payload; cons rebuilds the spine ITERATIVELY (mirrors the pre-N3
+/// collect-heads-then-fold clone) so a long list does not blow the stack.
+pub(crate) fn clone_word(w: u64) -> u64 {
+    match w & TAG_MASK {
+        TAG_BOXED => {
+            // SAFETY: `w` is a live boxed word borrowed (not consumed) for the
+            // duration of the clone; `boxed_ref`'s borrow ends before return.
+            let payload = unsafe { boxed_ref(w) };
+            boxed_alloc(clone_boxed(payload))
+        }
+        TAG_CONS => {
+            // Collect cloned heads down the original spine, then fold from the
+            // terminal back up to rebuild a fresh, properly-linked clone.
+            let mut heads: Vec<Term> = Vec::new();
+            let mut cur = w;
+            while cur & TAG_MASK == TAG_CONS {
+                // SAFETY: `cur` is a live cons word borrowed for this step only.
+                let cell = unsafe { cons_ref(cur) };
+                heads.push(cell.head.clone());
+                cur = cell.tail.raw_word();
+            }
+            // `cur` is the terminal (Nil / improper / boxed): clone it as a word.
+            let mut tail_word = clone_word(cur);
+            for head in heads.into_iter().rev() {
+                tail_word = cons_alloc(head, Term::from_raw_word(tail_word));
+            }
+            tail_word
+        }
+        _ => w, // immediate: a true word copy
+    }
+}
+
+/// Deep-clone a boxed payload. Mirrors the pre-N3 per-variant `Clone`: the
+/// `Arc`-backed payloads (`BitBinary`, `Resource`) clone their `Arc` header
+/// (refcount bump), everything else deep-clones its owned value.
+fn clone_boxed(b: &Boxed) -> Boxed {
+    match b {
+        Boxed::BigInt(n) => Boxed::BigInt(n.clone()),
+        Boxed::Float(v) => Boxed::Float(*v),
+        Boxed::Atom(a) => Boxed::Atom(a.clone()),
+        Boxed::Ref(r) => Boxed::Ref(r.clone()),
+        Boxed::Fun(c) => Boxed::Fun(c.clone()),
+        Boxed::Port(p) => Boxed::Port(p.clone()),
+        Boxed::Resource(r) => Boxed::Resource(r.clone()),
+        Boxed::Pid(p) => Boxed::Pid(p.clone()),
+        Boxed::Tuple(elems) => Boxed::Tuple(elems.clone()),
+        Boxed::Map(sm) => Boxed::Map(sm.clone()),
+        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
+        Boxed::Binary(bytes) => Boxed::Binary(bytes.clone()),
+        Boxed::BitBinary(bb) => Boxed::BitBinary(bb.clone()),
+        Boxed::MatchContext(c) => Boxed::MatchContext(c.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projection facade (safe; the unsafe deref is discharged internally).
+// ---------------------------------------------------------------------------
+
+/// Project a borrowed `Term` word as a [`ReprView`]. SAFE: the unsafe deref is
+/// internal; the returned borrow is tied to the input `Term`'s lifetime.
+pub(crate) fn view(t: &Term) -> ReprView<'_> {
+    let w = t.raw_word();
+    match classify(w) {
+        Tag::Small(n) => ReprView::Int(n),
+        Tag::Nil => ReprView::Nil,
+        Tag::NonValue => ReprView::NonValue,
+        Tag::Cons => {
+            // SAFETY: `w` is a live cons word owned by `t`; the borrow is tied
+            // to `t`'s lifetime and does not outlive it.
+            let cell = unsafe { cons_ref(w) };
+            ReprView::Cons(&cell.head, &cell.tail)
+        }
+        Tag::Boxed => {
+            // SAFETY: `w` is a live boxed word owned by `t`; the borrow is tied
+            // to `t`'s lifetime and does not outlive it.
+            match unsafe { boxed_ref(w) } {
+                Boxed::BigInt(n) => ReprView::BigInt(n),
+                Boxed::Float(v) => ReprView::Float(*v),
+                Boxed::Atom(a) => ReprView::Atom(a),
+                Boxed::Ref(r) => ReprView::Ref(r),
+                Boxed::Fun(c) => ReprView::Fun(c),
+                Boxed::Port(p) => ReprView::Port(p),
+                Boxed::Resource(r) => ReprView::Resource(r),
+                Boxed::Pid(p) => ReprView::Pid(p),
+                Boxed::Tuple(elems) => ReprView::Tuple(elems),
+                Boxed::Map(sm) => ReprView::Map(sm),
+                Boxed::HamtMap(hamt) => ReprView::HamtMap(hamt),
+                Boxed::Binary(bytes) => ReprView::Binary(bytes),
+                Boxed::BitBinary(bb) => ReprView::BitBinary(bb),
+                Boxed::MatchContext(c) => ReprView::MatchContext(c),
+            }
+        }
+    }
+}
+
+/// Project a mutably-borrowed `Term` word as a [`ReprViewMut`]. SAFE: the
+/// unsafe deref is internal; the unique borrow is tied to `t`.
+pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
+    let w = t.raw_word();
+    match classify(w) {
+        Tag::Small(n) => ReprViewMut::Int(n),
+        Tag::Nil => ReprViewMut::Nil,
+        Tag::NonValue => ReprViewMut::NonValue,
+        Tag::Cons => {
+            // SAFETY: `w` is a live cons word uniquely owned via `&mut t`.
+            let cell = unsafe { cons_mut(w) };
+            ReprViewMut::Cons(&mut cell.head, &mut cell.tail)
+        }
+        Tag::Boxed => {
+            // SAFETY: `w` is a live boxed word uniquely owned via `&mut t`.
+            match unsafe { boxed_mut(w) } {
+                Boxed::BigInt(n) => ReprViewMut::BigInt(n),
+                Boxed::Float(v) => ReprViewMut::Float(*v),
+                Boxed::Atom(a) => ReprViewMut::Atom(a),
+                Boxed::Ref(r) => ReprViewMut::Ref(r),
+                Boxed::Fun(c) => ReprViewMut::Fun(c),
+                Boxed::Port(p) => ReprViewMut::Port(p),
+                Boxed::Resource(r) => ReprViewMut::Resource(r),
+                Boxed::Pid(p) => ReprViewMut::Pid(p),
+                Boxed::Tuple(elems) => ReprViewMut::Tuple(elems),
+                Boxed::Map(sm) => ReprViewMut::Map(sm),
+                Boxed::HamtMap(hamt) => ReprViewMut::HamtMap(hamt),
+                Boxed::Binary(bytes) => ReprViewMut::Binary(bytes),
+                Boxed::BitBinary(bb) => ReprViewMut::BitBinary(bb),
+                Boxed::MatchContext(c) => ReprViewMut::MatchContext(c),
+            }
+        }
+    }
+}
+
+/// Consume a `Term`, projecting it as an owned [`ReprOwned`]. SAFE: the unsafe
+/// take is internal; `t` is forgotten so its `Drop` does not double-free.
+pub(crate) fn into_owned(t: Term) -> ReprOwned {
+    let w = t.into_raw_forget();
+    match classify(w) {
+        Tag::Small(n) => ReprOwned::Int(n),
+        Tag::Nil => ReprOwned::Nil,
+        Tag::NonValue => ReprOwned::NonValue,
+        Tag::Cons => {
+            // SAFETY: `w` is a live cons word; `t` was forgotten so we are the
+            // sole owner. `cons_take` frees it exactly once.
+            let (head, tail) = unsafe { cons_take(w) };
+            ReprOwned::Cons(head, tail)
+        }
+        Tag::Boxed => {
+            // SAFETY: `w` is a live boxed word; `t` was forgotten so we are the
+            // sole owner. `boxed_take` frees it exactly once.
+            match unsafe { boxed_take(w) } {
+                Boxed::BigInt(n) => ReprOwned::BigInt(n),
+                Boxed::Float(v) => ReprOwned::Float(v),
+                Boxed::Atom(a) => ReprOwned::Atom(a),
+                Boxed::Ref(r) => ReprOwned::Ref(r),
+                Boxed::Fun(c) => ReprOwned::Fun(c),
+                Boxed::Port(p) => ReprOwned::Port(p),
+                Boxed::Resource(r) => ReprOwned::Resource(r),
+                Boxed::Pid(p) => ReprOwned::Pid(p),
+                Boxed::Tuple(elems) => ReprOwned::Tuple(elems),
+                Boxed::Map(sm) => ReprOwned::Map(sm),
+                Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt),
+                Boxed::Binary(bytes) => ReprOwned::Binary(bytes),
+                Boxed::BitBinary(bb) => ReprOwned::BitBinary(bb),
+                Boxed::MatchContext(c) => ReprOwned::MatchContext(c),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_int_round_trips_across_the_i61_boundary() {
+        for n in [0i64, 1, -1, 42, -42, SMALL_MAX, SMALL_MIN] {
+            let w = small_encode(n).expect("in i61 range");
+            assert_eq!(w & TAG_MASK, TAG_SMALL);
+            assert_eq!(small_decode(w), n, "round-trip for {n}");
+            assert_eq!(classify(w), Tag::Small(n));
+        }
+    }
+
+    #[test]
+    fn out_of_range_small_must_box() {
+        assert!(small_encode(SMALL_MAX + 1).is_none());
+        assert!(small_encode(SMALL_MIN - 1).is_none());
+        assert!(small_encode(i64::MAX).is_none());
+        assert!(small_encode(i64::MIN).is_none());
+    }
+
+    #[test]
+    fn special_words_classify() {
+        assert_eq!(NIL_WORD, 6);
+        assert_eq!(NON_VALUE_WORD, 14);
+        assert_eq!(classify(NIL_WORD), Tag::Nil);
+        assert_eq!(classify(NON_VALUE_WORD), Tag::NonValue);
+    }
+
+    #[test]
+    fn boxed_word_round_trips_and_frees() {
+        let w = boxed_alloc(Boxed::Float(1.5));
+        assert_eq!(w & TAG_MASK, TAG_BOXED);
+        assert_eq!(classify(w), Tag::Boxed);
+        // SAFETY: `w` is a live boxed word; borrow then take exactly once.
+        let borrowed = unsafe { boxed_ref(w) };
+        assert!(matches!(borrowed, Boxed::Float(v) if *v == 1.5));
+        let taken = unsafe { boxed_take(w) };
+        assert!(matches!(taken, Boxed::Float(v) if v == 1.5));
+    }
+
+    #[test]
+    fn cons_word_round_trips_and_frees() {
+        let w = cons_alloc(Term::int(1), Term::nil());
+        assert_eq!(w & TAG_MASK, TAG_CONS);
+        assert_eq!(classify(w), Tag::Cons);
+        // SAFETY: `w` is a live cons word; take exactly once.
+        let (head, tail) = unsafe { cons_take(w) };
+        assert_eq!(head.as_int(), Some(1));
+        assert!(tail.is_nil());
+    }
+}

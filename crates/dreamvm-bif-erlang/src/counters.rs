@@ -165,11 +165,16 @@ fn cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
 /// Extract an `i64` increment / value, `badarg` on non-integer.
 ///
 /// OTP accepts the full 64-bit signed range (`term_to_Sint64` /
-/// `term_to_Uint64`). DREAM's `Repr::Int` is `i64`; a bignum outside i64 range
-/// is rejected as `badarg` (the wrap arithmetic is defined on i64).
+/// `term_to_Uint64`). After the narrow-Term flip (ADR 0013) an `i64` outside
+/// the `i61` immediate range is stored as a boxed `BigInt`, so accept any
+/// bignum that fits `i64`; a bignum genuinely outside i64 range is rejected as
+/// `badarg` (the wrap arithmetic is defined on i64).
 fn int_arg(t: &Term) -> Result<i64, Exception> {
     match t.view() {
         ReprView::Int(n) => Ok(n),
+        ReprView::BigInt(n) => {
+            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }

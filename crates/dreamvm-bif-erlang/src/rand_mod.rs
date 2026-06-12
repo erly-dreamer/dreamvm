@@ -1697,7 +1697,7 @@ mod tests {
             bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(4711), &mut table)
                 .unwrap();
         let ReprView::Tuple(parts) = result.view() else {
-            panic!("expected tuple, got {:?}", result.0);
+            panic!("expected tuple, got {:?}", result);
         };
         assert_eq!(parts.len(), 2, "state() is a 2-tuple per OTP");
         assert!(
@@ -1764,7 +1764,7 @@ mod tests {
         bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(99), &mut table).unwrap();
         let result = bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
         let ReprView::Float(f) = result.view() else {
-            panic!("uniform/0 must return a float, got {:?}", result.0);
+            panic!("uniform/0 must return a float, got {:?}", result);
         };
         assert!(
             (0.0..1.0).contains(&f),
@@ -1941,7 +1941,7 @@ mod tests {
             panic!()
         };
         let ReprView::Float(f) = parts[0].view() else {
-            panic!("expected float, got {:?}", parts[0].0);
+            panic!("expected float, got {:?}", parts[0]);
         };
         assert!((0.0..1.0).contains(&f), "uniform_s/1 must be in [0.0, 1.0)");
     }
@@ -1954,7 +1954,7 @@ mod tests {
             panic!()
         };
         let ReprView::Int(n) = parts[0].view() else {
-            panic!("expected int, got {:?}", parts[0].0);
+            panic!("expected int, got {:?}", parts[0]);
         };
         assert!(
             (1..=100).contains(&n),

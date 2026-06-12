@@ -716,7 +716,7 @@ mod tests {
                     }
                     cur = cell_t;
                 }
-                _ => panic!("not a proper list: {:?}", cur.0),
+                _ => panic!("not a proper list: {:?}", cur),
             }
         }
         out

@@ -71,6 +71,11 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
 fn as_int(t: &Term) -> i64 {
     match t.view() {
         ReprView::Int(n) => n,
+        // Nanosecond wall-clock timestamps (~1.78e18) exceed the narrow-Term
+        // `i61` immediate range (2^60 ~= 1.15e18), so they are boxed `BigInt`s
+        // -- exactly as OTP bignums them (its small max is i60 ~= 5.76e17).
+        // Same integer value (ADR 0013).
+        ReprView::BigInt(n) => num_traits::ToPrimitive::to_i64(n).expect("timestamp fits i64"),
         other => panic!("expected integer, got {other:?}"),
     }
 }
