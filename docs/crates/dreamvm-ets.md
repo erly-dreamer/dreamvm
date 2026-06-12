@@ -160,6 +160,17 @@ is deferred.
   BEAM total term order via `Term`'s `Ord` (number < atom < reference < fun <
   port < pid < tuple < map < nil < list < binary; arithmetic order within
   numbers). Head patterns: wildcard `_`, variable `$N`, literal, tuple.
+  List construction in expr position (`dmc_list`, `erl_db_util.c:4269`,
+  dispatched from `dmc_expr` line 5610) compiles EACH element recursively
+  via the same expression compiler, for both proper and improper lists, in
+  guard and body position: a `'$N'` element substitutes its BOUND value (not
+  the literal atom -- a body `[['$1','$2']]` over `{a,1,2}` returns `[[1,2]]`,
+  not `['$1','$2']`), a call form is evaluated, and an OTP-illegal element
+  (bare tuple, unsupported call, unbound `$N`) raises `badarg` at compile
+  time. Proper lists nest `Expr::List(head, tail)` cons cells terminating in
+  a `[]` literal; improper lists end in any non-nil tail expression
+  (`['$1'|'$2']` builds the cons of bound values). Verified live against OTP
+  29.0.1; `[]` itself stays a literal (OTP `simple_term`).
   Expression position (both guard operands and result bodies) is STRICT,
   matching OTP's `dmc_expr` (`erl_db_util.c`): only the constant-tuple
   constructor `{{ ... }}` (an arity-1 tuple wrapping a tuple, building that
@@ -401,6 +412,17 @@ is deferred.
       and resolve at eval time. Verified live against OTP 29.0.1 via
       escript probe; 7 oracle entries (every script run verbatim) + 9
       unit tests.
+- [x] List construction in expr position compiles each element recursively
+      via the same expression compiler (`dmc_list`, `erl_db_util.c:4269`,
+      dispatched from `dmc_expr` line 5610), for proper AND improper lists,
+      in guard AND body position. Fixes a silent BEAM divergence: a body
+      `[['$1','$2']]` over `{a,1,2}` previously returned the literal atoms
+      `['$1','$2']` (compiled as an `Expr::Literal`); it now returns the
+      bound values `[1,2]`. OTP-illegal list elements (bare tuple, unbound
+      `$N`) raise `badarg` at compile time where OTP does. `Expr::List(head,
+      tail)` cons cell; `[]` stays a literal (OTP `simple_term`). Verified
+      live against OTP 29.0.1; 5 oracle entries + 11 unit tests (including a
+      guard-fail-propagates-through-a-list-element vector).
 
 ## Performance budget
 
@@ -413,14 +435,17 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 95 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 100 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
   expr position + v0.6 BIF surface chunk + 3 `is_record/3` guard entries
   verified live via escript probe + 4 body-position `DBIF_ALL` lift
   entries + 7 truth-semantics entries (matchTrue exactness, strict
-  variadic `and`/`or`, `andalso`/`orelse` passthrough, strict `not`/`xor`),
+  variadic `and`/`or`, `andalso`/`orelse` passthrough, strict `not`/`xor`)
+  + 5 `dmc_list` list-construction entries (bound-value substitution in
+  proper/improper lists, call-form elements, guard-position list compare,
+  and bare-tuple/unbound-var elements raising `badarg`),
   every `otp_verification` script run verbatim on OTP 29.0.1). The artifact is parsed and pinned to
   OTP 29.0.1 by the `ets_oracle_artifact_matches` test; the B5 correctness
   vectors are also live-verified by `gen-ets-oracle` spot-checks 10-12.

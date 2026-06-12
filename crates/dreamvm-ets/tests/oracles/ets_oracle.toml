@@ -606,6 +606,84 @@ ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
 expected_value = "[false]"
 
 # ---------------------------------------------------------------------------
+# Match-spec list construction in expr position (dmc_list)
+#
+# OTP routes a LIST in a match-spec body/guard through dmc_list
+# (erl_db_util.c:4269, dispatched from dmc_expr at line 5610), which compiles
+# the CAR and the CDR recursively via dmc_expr. A '$N' list element therefore
+# substitutes its BOUND value (not the literal atom), a call form is
+# evaluated, and an OTP-illegal element (bare tuple, unbound var) fails to
+# compile -> badarg. Proper lists nest cons cells terminating in the literal
+# []; improper lists end in a non-nil tail. Every otp_verification below was
+# run verbatim on OTP 29.0.1.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_body_list_substitutes_bound_vars"
+bif = "select_body_list_ctor"
+description = "a list in the body compiles each element recursively (dmc_list); '$N' elements substitute bound values"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {a, 1, 2}),
+[[1, 2]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [['$2', '$3']]}]),
+[[a, 1]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [['$1', '$2']]}]),
+[[1, foo]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [['$2', foo]]}]),
+[[[1]]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [[['$2']]]}]).
+"""
+expected_value = "[[1,2]] / [[a,1]] / [[1,foo]] / [[[1]]]"
+
+[[entries]]
+name = "select_body_improper_list_substitutes_both_ends"
+bif = "select_body_list_ctor"
+description = "dmc_list handles improper lists: CAR and CDR are both compiled recursively"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {a, 1, 2}),
+[[1 | 2]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [['$2' | '$3']]}]),
+[[1 | foo]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [['$2' | foo]]}]).
+"""
+expected_value = "[[1|2]] / [[1|foo]]"
+
+[[entries]]
+name = "select_body_list_element_evaluates_calls"
+bif = "select_body_list_ctor"
+description = "list elements that are call forms ({'+',..}, {{..}} tuple ctor, {const,..}) are evaluated, not literal"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {a, 1, 2}),
+[[2]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [[{'+', '$2', 1}]]}]),
+[[{1, 2}]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [[{{'$2', '$3'}}]]}]),
+[[{x, y}]] = ets:select(T, [{{'$1', '$2', '$3'}, [], [[{const, {x, y}}]]}]).
+"""
+expected_value = "[[2]] / [[{1,2}]] / [[{x,y}]]"
+
+[[entries]]
+name = "select_guard_list_construction_compares_values"
+bif = "select_body_list_ctor"
+description = "a list built in a guard compares by value: ['$2'] builds [1] and equals the literal [1]"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {a, 1, 2}),
+[a] = ets:select(T, [{{'$1', '$2', '$3'}, [{'==', ['$2'], [1]}], ['$1']}]),
+[] = ets:select(T, [{{'$1', '$2', '$3'}, [{'==', ['$2'], [9]}], ['$1']}]).
+"""
+expected_value = "[a] / []"
+
+[[entries]]
+name = "select_body_list_bare_tuple_element_raises_badarg"
+bif = "select_body_list_ctor"
+description = "an OTP-illegal element inside a list (a bare tuple) is rejected: dmc_list recurses into dmc_expr which raises badarg"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {a, 1, 2}),
+{'EXIT', {badarg, _}} =
+    (catch ets:select(T, [{{'$1', '$2', '$3'}, [], [[{'$1', '$2'}]]}])),
+{'EXIT', {badarg, _}} =
+    (catch ets:select(T, [{{'$1', '$2', '$3'}, [], [['$5']]}])).
+"""
+expected_value = "badarg / badarg"
+
+# ---------------------------------------------------------------------------
 # ets:select/3 + ets:select/1 -- batched match-spec query with continuation
 #
 # Phoenix.Tracker.State.foldl/3 folds over ets:select(table, ms, batch_size)

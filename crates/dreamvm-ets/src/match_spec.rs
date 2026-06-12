@@ -336,6 +336,19 @@ pub enum Expr {
     /// `None` (guard-fail) when E does not produce a tuple or N is
     /// out-of-range. OTP: `element_2` / `dmc_fun` in `erl_db_util.c`.
     Element(usize, Box<Expr>),
+    /// A list cons cell `[Head | Tail]` in expression position.
+    ///
+    /// OTP routes a LIST through `dmc_list` (`erl_db_util.c:4269`,
+    /// dispatched from `dmc_expr` at line 5610), which compiles the CAR and
+    /// the CDR recursively via `dmc_expr`. So each element is a full
+    /// expression: a `'$N'` element substitutes its BOUND value, a call form
+    /// is evaluated, and an OTP-illegal element (a bare tuple, an unsupported
+    /// call, an unbound variable) fails to compile -> `badarg`. Proper lists
+    /// are nested cons cells terminating in `Repr::Nil` (a literal); improper
+    /// lists have a non-`Nil` tail expression. `None` (guard-fail) propagates
+    /// from either side. Probed live on OTP 29.0.1: body `[['$1','$2']]` over
+    /// `{a,1,2}` -> `[[1,2]]`; `[['$2'|'$3']]` -> `[[1|2]]`.
+    List(Box<Expr>, Box<Expr>),
 
     // --- Arithmetic (OTP guard_tab[] `am_Plus/Minus/Times/Div/div/rem`) ---
     /// `{'+', A, B}` -- addition. `am_Plus` / `splus_2`.
@@ -925,6 +938,17 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 t
             ))
         }
+        // A LIST is `dmc_list` (erl_db_util.c:4269, dispatched from dmc_expr
+        // at line 5610): compile CAR and CDR recursively as expressions so
+        // a `'$N'` element substitutes its bound value (not the literal atom),
+        // and an OTP-illegal element fails to compile (-> badarg). Proper
+        // lists nest cons cells down to a `Repr::Nil` literal; improper lists
+        // end in any other tail expression.
+        Repr::Cons(cell) => {
+            let head = compile_expr(&cell.0)?;
+            let tail = compile_expr(&cell.1)?;
+            Ok(Expr::List(Box::new(head), Box::new(tail)))
+        }
         _ => Ok(Expr::Literal(t.clone())),
     }
 }
@@ -1227,6 +1251,10 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
             Ok(())
         }
         Expr::Element(_, inner) => check_expr_vars(inner, bound),
+        Expr::List(head, tail) => {
+            check_expr_vars(head, bound)?;
+            check_expr_vars(tail, bound)
+        }
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
@@ -1517,6 +1545,16 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
                 .map(|ex| eval_expr(ex, obj, bindings))
                 .collect::<Option<Vec<_>>>()?;
             Some(Term(Repr::Tuple(elems)))
+        }
+        // `[Head | Tail]` -- build a cons cell from the evaluated CAR and CDR.
+        // OTP's `dmc_list` emits matchConsA/matchConsB; the result is the same
+        // cons as `[eval(Head) | eval(Tail)]`. A guard-fail (None) on either
+        // side propagates. Improper tails fall out naturally: the tail
+        // expression evaluates to whatever non-list value it produces.
+        Expr::List(head, tail) => {
+            let h = eval_expr(head, obj, bindings)?;
+            let t = eval_expr(tail, obj, bindings)?;
+            Some(Term(Repr::Cons(Box::new((h, t)))))
         }
         // `{element, N, E}` -- 1-based tuple element.
         // `None` when E is not a tuple or N is out of range.
@@ -2322,6 +2360,11 @@ mod tests {
         vec_to_list(v)
     }
 
+    // Build an improper list `[head | tail]` (a single cons cell).
+    fn cons(head: Term, tail: Term) -> Term {
+        Term(Repr::Cons(Box::new((head, tail))))
+    }
+
     // Build a match spec term: [{Head, Guards, Body}]
     fn build_spec(head: Term, guards: Vec<Term>, body: Term) -> Term {
         let guards_list = list(guards);
@@ -2441,6 +2484,170 @@ mod tests {
         assert!(spec.run(&tuple(vec![int(5)])).is_some());
         assert!(spec.run(&tuple(vec![int(10)])).is_none());
         assert!(spec.run(&tuple(vec![int(15)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // List construction in expr position (dmc_list)
+    //
+    // OTP routes a LIST in a match-spec body/guard through `dmc_list`
+    // (erl_db_util.c:4269), which compiles CAR and CDR recursively via
+    // `dmc_expr` (dispatched at line 5610). A list element that is a
+    // variable must therefore resolve to its BOUND value, not the literal
+    // `'$N'` atom. All expected values probed live on OTP 29.0.1.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn body_flat_list_substitutes_bound_vars() {
+        // OTP 29.0.1: body ['$1','$2'] over row {a,1,2} -> [a,1]
+        //   [{{'$1','$2','$3'}, [], [['$1','$2']]}]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let body_list = list(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, vec![], list(vec![body_list]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(list(vec![atom("a"), int(1)])));
+    }
+
+    #[test]
+    fn body_nested_list_substitutes_bound_vars() {
+        // OTP 29.0.1: body [['$2','$3']] over row {a,1,2} -> [[1,2]]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let inner = list(vec![atom("$2"), atom("$3")]);
+        let spec_term = build_spec(head, vec![], list(vec![inner]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(list(vec![int(1), int(2)])));
+    }
+
+    #[test]
+    fn body_improper_list_substitutes_both_ends() {
+        // OTP 29.0.1: body [['$2'|'$3']] over row {a,1,2} -> [[1|2]]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let improper = cons(atom("$2"), atom("$3"));
+        let spec_term = build_spec(head, vec![], list(vec![improper.clone()]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        // Expected: [1 | 2] (improper).
+        assert_eq!(spec.run(&obj), Some(cons(int(1), int(2))));
+    }
+
+    #[test]
+    fn body_list_mixes_bound_vars_and_literals() {
+        // OTP 29.0.1: body [['$2',foo]] over row {a,1,2} -> [[1,foo]]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let body_list = list(vec![atom("$2"), atom("foo")]);
+        let spec_term = build_spec(head, vec![], list(vec![body_list]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(list(vec![int(1), atom("foo")])));
+    }
+
+    #[test]
+    fn body_list_element_evaluates_calls() {
+        // OTP 29.0.1: body [[{'+','$2',1}]] over row {a,1,2} -> [[2]]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let plus = tuple(vec![atom("+"), atom("$2"), int(1)]);
+        let inner = list(vec![plus]);
+        let spec_term = build_spec(head, vec![], list(vec![inner]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(list(vec![int(2)])));
+    }
+
+    #[test]
+    fn guard_list_construction_compares_values() {
+        // OTP 29.0.1: guard [{'==',['$2'],[1]}] over row {a,1,2} -> selects.
+        //   [{{'$1','$2','$3'}, [{'==',['$2'],[1]}], ['$1']}]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let guard = tuple(vec![atom("=="), list(vec![atom("$2")]), list(vec![int(1)])]);
+        let spec_term = build_spec(head, vec![guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // Row {a,1,2}: ['$2'] -> [1], equals [1] -> selects, body '$1' -> a.
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(atom("a")));
+        // Row {a,9,2}: [9] /= [1] -> excluded.
+        let obj2 = tuple(vec![atom("a"), int(9), int(2)]);
+        assert_eq!(spec.run(&obj2), None);
+    }
+
+    #[test]
+    fn body_empty_list_is_literal_nil() {
+        // OTP 29.0.1: body [[]] over row {a,1,2} -> [[]]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let spec_term = build_spec(head, vec![], list(vec![nil()]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(nil()));
+    }
+
+    #[test]
+    fn body_list_with_bare_tuple_element_is_badarg() {
+        // OTP 29.0.1: body [[{'$1','$2'}]] -> error:badarg (bare tuple in
+        // expr position; tuples are written {{ ... }}). dmc_list recurses
+        // into dmc_expr which rejects the bare tuple.
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let bare = tuple(vec![atom("$1"), atom("$2")]);
+        let inner = list(vec![bare]);
+        let spec_term = build_spec(head, vec![], list(vec![inner]));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "a bare tuple inside a list must raise badarg like OTP's dmc_list"
+        );
+    }
+
+    #[test]
+    fn body_list_with_unbound_var_is_badarg() {
+        // OTP 29.0.1: body [['$5']] over a head binding $1..$3 -> error:badarg.
+        // check_expr_vars must recurse into list elements.
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let inner = list(vec![atom("$5")]);
+        let spec_term = build_spec(head, vec![], list(vec![inner]));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "an unbound variable inside a list must raise badarg"
+        );
+    }
+
+    #[test]
+    fn body_improper_list_with_bare_tuple_tail_is_badarg() {
+        // OTP 29.0.1: body [['$2'|{'$3','$1'}]] -> error:badarg. The improper
+        // tail is a bare tuple; dmc_list recurses CDR into dmc_expr -> reject.
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let bad_tail = tuple(vec![atom("$3"), atom("$1")]);
+        let improper = cons(atom("$2"), bad_tail);
+        let spec_term = build_spec(head, vec![], list(vec![improper]));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "a bare-tuple improper tail must raise badarg"
+        );
+    }
+
+    #[test]
+    fn guard_list_with_failing_element_fails_guard() {
+        // A guard-fail (None) inside a list element propagates out of the
+        // list build, failing the guard (the row is excluded). Probed on OTP
+        // 29.0.1: guard [{'==', [{element,99,'$1'}], [foo]}] over {a,1,2}
+        // -> [] (the out-of-range element/2 fails the guard).
+        //   [{{'$1','$2','$3'}, [{'==',[{element,99,'$1'}],[foo]}], ['$1']}]
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let bad_elem = tuple(vec![atom("element"), int(99), atom("$1")]);
+        let guard = tuple(vec![
+            atom("=="),
+            list(vec![bad_elem]),
+            list(vec![atom("foo")]),
+        ]);
+        let spec_term = build_spec(head, vec![guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("a"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), None);
     }
 
     // -----------------------------------------------------------------------

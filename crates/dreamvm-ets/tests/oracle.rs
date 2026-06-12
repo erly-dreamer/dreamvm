@@ -69,6 +69,11 @@ fn term_to_list_vec(t: &Term) -> Vec<Term> {
     term_to_list(t).unwrap_or_default()
 }
 
+/// Build an improper list cons cell `[head | tail]`.
+fn cons(head: Term, tail: Term) -> Term {
+    Term(Repr::Cons(Box::new((head, tail))))
+}
+
 // ---------------------------------------------------------------------------
 // Oracle tests -- each matches an entry in ets_oracle.toml
 // ---------------------------------------------------------------------------
@@ -2831,6 +2836,203 @@ fn oracle_repair_continuation_bad_cont_raises_badarg() {
     assert!(
         reg.repair_continuation(&atom_term("bad_cont"), &ms)
             .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Match-spec list construction in expr position (dmc_list)
+//
+// OTP routes a LIST in a match-spec body/guard through `dmc_list`
+// (erl_db_util.c:4269, dispatched from dmc_expr at line 5610), which compiles
+// the CAR and the CDR recursively via `dmc_expr`. A `'$N'` list element
+// substitutes its BOUND value (not the literal atom), a call form is
+// evaluated, and an OTP-illegal element (bare tuple, unbound var) fails to
+// compile -> badarg. Proper lists nest cons cells down to a literal `[]`;
+// improper lists end in a non-nil tail expression. All expected values probed
+// live on OTP 29.0.1 -- see the otp_verification scripts in the matching
+// ets_oracle.toml entries.
+// ---------------------------------------------------------------------------
+
+/// A public set table holding the single row {a,1,2}, keyed on element 1.
+fn list_ctor_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::Set,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, owner, tuple(vec![atom_term("a"), int(1), int(2)]))
+        .unwrap();
+    tid
+}
+
+/// Run `ets:select(T, [{Head, Guards, [BodyExpr]}])` and return the rows.
+fn select_one_body(
+    reg: &EtsRegistry,
+    tid: &Term,
+    owner: &ErlPid,
+    head: Term,
+    guards: Vec<Term>,
+    body_expr: Term,
+) -> Vec<Term> {
+    let clause = tuple(vec![head, list(guards), list(vec![body_expr])]);
+    let result = reg.select(tid, owner, &list(vec![clause])).unwrap();
+    term_to_list_vec(&result)
+}
+
+fn head3() -> Term {
+    tuple(vec![atom_term("$1"), atom_term("$2"), atom_term("$3")])
+}
+
+#[test]
+fn oracle_select_body_list_substitutes_bound_vars() {
+    // OTP 29.0.1 (escript probe, row {a,1,2}):
+    //   [[1,2]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$2','$3']]}]),
+    //   [[a,1]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$1','$2']]}]),
+    //   [[1,foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2',foo]]}]),
+    //   [[[1]]]   = ets:select(T, [{{'$1','$2','$3'}, [], [[['$2']]]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let nested = list(vec![atom_term("$2"), atom_term("$3")]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], nested),
+        vec![list(vec![int(1), int(2)])]
+    );
+
+    let flat = list(vec![atom_term("$1"), atom_term("$2")]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], flat),
+        vec![list(vec![atom_term("a"), int(1)])]
+    );
+
+    let mixed = list(vec![atom_term("$2"), atom_term("foo")]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], mixed),
+        vec![list(vec![int(1), atom_term("foo")])]
+    );
+
+    let deep = list(vec![list(vec![atom_term("$2")])]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], deep),
+        vec![list(vec![list(vec![int(1)])])]
+    );
+}
+
+#[test]
+fn oracle_select_body_improper_list_substitutes_both_ends() {
+    // OTP 29.0.1 (row {a,1,2}):
+    //   [[1|2]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|'$3']]}]),
+    //   [[1|foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|foo]]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let improper_vars = cons(atom_term("$2"), atom_term("$3"));
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], improper_vars),
+        vec![cons(int(1), int(2))]
+    );
+
+    let improper_lit = cons(atom_term("$2"), atom_term("foo"));
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], improper_lit),
+        vec![cons(int(1), atom_term("foo"))]
+    );
+}
+
+#[test]
+fn oracle_select_body_list_element_evaluates_calls() {
+    // OTP 29.0.1 (row {a,1,2}):
+    //   [[2]]     = ets:select(T, [{{'$1','$2','$3'}, [], [[{'+','$2',1}]]}]),
+    //   [[{1,2}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{{'$2','$3'}}]]}]),
+    //   [[{x,y}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{const,{x,y}}]]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let plus = list(vec![tuple(vec![atom_term("+"), atom_term("$2"), int(1)])]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], plus),
+        vec![list(vec![int(2)])]
+    );
+
+    // {{'$2','$3'}} -- the tuple ctor inside the list builds {1,2}.
+    let tuple_ctor = list(vec![tuple(vec![tuple(vec![
+        atom_term("$2"),
+        atom_term("$3"),
+    ])])]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], tuple_ctor),
+        vec![list(vec![tuple(vec![int(1), int(2)])])]
+    );
+
+    // {const, {x,y}} inside the list -- a literal tuple value.
+    let const_form = list(vec![tuple(vec![
+        atom_term("const"),
+        tuple(vec![atom_term("x"), atom_term("y")]),
+    ])]);
+    assert_eq!(
+        select_one_body(&reg, &tid, &owner, head3(), vec![], const_form),
+        vec![list(vec![tuple(vec![atom_term("x"), atom_term("y")])])]
+    );
+}
+
+#[test]
+fn oracle_select_guard_list_construction_compares_values() {
+    // OTP 29.0.1 (row {a,1,2}):
+    //   [a] = ets:select(T, [{{'$1','$2','$3'}, [{'==',['$2'],[1]}], ['$1']}]).
+    // The guard builds [1] from ['$2'] and compares to the literal [1].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let guard = tuple(vec![
+        atom_term("=="),
+        list(vec![atom_term("$2")]),
+        list(vec![int(1)]),
+    ]);
+    let clause = tuple(vec![
+        head3(),
+        list(vec![guard]),
+        list(vec![atom_term("$1")]),
+    ]);
+    let rows = term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap());
+    assert_eq!(rows, vec![atom_term("a")]);
+}
+
+#[test]
+fn oracle_select_body_list_with_bare_tuple_element_raises_badarg() {
+    // OTP 29.0.1: body [[{'$1','$2'}]] -> error:badarg. The bare tuple inside
+    // the list is rejected by dmc_list's recursive dmc_expr (tuples are
+    // written {{ ... }}). DREAM must raise from select, not silently accept.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let bare = list(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
+    let clause = tuple(vec![head3(), nil(), list(vec![bare])]);
+    assert!(
+        reg.select(&tid, &owner, &list(vec![clause])).is_err(),
+        "a bare tuple inside a body list must raise badarg like OTP's dmc_list"
+    );
+}
+
+#[test]
+fn oracle_select_body_list_with_unbound_var_raises_badarg() {
+    // OTP 29.0.1: body [['$5']] over a head binding $1..$3 -> error:badarg.
+    // The unbound-var check must recurse into list elements.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = list_ctor_table(&mut reg, &owner);
+
+    let unbound = list(vec![atom_term("$5")]);
+    let clause = tuple(vec![head3(), nil(), list(vec![unbound])]);
+    assert!(
+        reg.select(&tid, &owner, &list(vec![clause])).is_err(),
+        "an unbound variable inside a body list must raise badarg"
     );
 }
 
