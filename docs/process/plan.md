@@ -63,37 +63,52 @@ BIF batches, prim_file, the zlib family, EdDSA, mTLS, port-exit,
 jiffy, re/unicode), and daemon/shell UX hygiene -- fixing a long run
 of real BEAM divergences along the way.
 
-**What remains is NOT 4-way-parallel-shaped, and the perf bar is now
-ADJUDICATED.** `scripts/perf-throughput.sh` (the DREAM-vs-`erl`
-wall-clock oracle; `just perf-throughput`,
-`docs/process/perf-throughput-2026-06-12.md`) landed and produced the
-first C-BEAM-relative verdict. Headline: DREAM **PASSES** the 1.5x bar
-on bignum arithmetic (factorial 0.69x -- beats C BEAM) but **FAILS
-badly on the two hot paths**: process-spawn (ring ~33-53x slower) and
-list-compute (sieve >100x slower). Outputs are byte-identical on both
-VMs -- pure perf, not divergence. Method note: subtract each VM's
-start-up floor (DREAM ~4ms, erl ~127ms) and adjudicate on *compute* --
-the naive raw-wall-clock version falsely PASSes all three.
+**What remains is mostly substrate, and the perf bar is now
+ADJUDICATED + DEEPENED.** `scripts/perf-throughput.sh` (the
+DREAM-vs-`erl` wall-clock oracle; `just perf-throughput`,
+`docs/process/perf-throughput-2026-06-12.md`) plus
+`scripts/perf-spawn-rss.sh` (peak-RSS-at-N-idle-procs;
+`docs/process/perf-spawn-rss-2026-06-12.md`) now give a C-BEAM-relative
+verdict on BOTH time and memory. Headline: **3 of 4 compute workloads
+FAIL the 1.5x bar** -- ring (spawn+send, ~34-53x), sieve (list-compute,
+~165x), and fib (bignum-free call/recursion, **90x**) -- while only
+factorial PASSes (0.69x), and only because of DREAM's fast bignum path.
+Outputs byte-identical on both VMs (pure perf, not divergence). Method:
+subtract each VM's start-up floor and adjudicate on *compute*.
 
-So the v0.6 perf priorities are now CONFIRMED (no longer soft signals):
-1. **Process-spawn cost (ring ~50x).** Feeds the multi-scheduler /
-   spawn-cost / X-register-file substrate work (this is now a HARD
-   trigger for the X-register-scale CONTINGENT item; re-measure under
-   the multi-scheduler daemon, not single-shot `dream run`, before
-   committing the fix shape).
-2. **Interpreter list-compute (sieve >100x).** The interpreter's
-   list/cons hot path needs profiling + optimization.
+The fib result is the sharpest signal: with the bignum confound
+removed, plain call/recursion is still ~90x slower, so **the
+interpreter dispatch loop itself -- not just the list/cons hot path --
+is the core bottleneck.** sieve (165x) and fib (90x) both implicate the
+dispatch loop; ring (50x) adds spawn cost on top.
+
+So the v0.6 perf priorities are now CONFIRMED + MEASURED:
+1. **Process-spawn cost + per-process memory floor.** ring ~50x on
+   time; the RSS harness measured the footprint the X-register-scale
+   CONTINGENT trigger is about: **DREAM 248 kB/idle-proc vs C BEAM
+   2.4 kB (~103x); the prior 32 kB estimate was ~8x too low.**
+   X-reg-scale is now HARD-triggered. BUT a companion finding redirects
+   it: the register file is only ~32 kB of the 248 kB; the other
+   **~216 kB/proc is PCB / heap-floor overhead in `dreamvm-process`**,
+   so X-reg-scale alone leaves DREAM at ~216 kB vs 2.4 kB -- the
+   per-process allocation floor in `dreamvm-process` is an INDEPENDENT
+   substrate item that must land alongside. (Re-measure spawn *time*
+   under the multi-scheduler daemon, not single-shot `dream run`,
+   before committing the time-side fix shape.)
+2. **Interpreter dispatch loop (fib 90x, sieve 165x).** Reshaped from
+   "list/cons hot path" to the dispatch loop itself -- profile the
+   instruction-dispatch + call path, not just cons handling.
 3. **Substrate (single-stream):** multi-scheduler, GC reduction
    model, bit-level binaries, Chain A `file_server_2` -- these don't
-   parallelize cleanly. Next phase likely drops from 4 agents to a
-   focused single stream; worth a maintainer check-in given the
-   "keep 4 agents" directive no longer maps to available work.
+   parallelize cleanly. The headline substrate work is single-stream;
+   bounded parity/gap-fill + perf-harness chunks still parallelize and
+   are being swept 4-wide as a secondary stream.
 
-Perf-harness follow-ups (in the perf doc, parallel-friendly):
-unblock the `gen_server` workload via a multi-module headless runner
-(`dream run` has no lazy code-server -> cross-module `undef`); add an
-in-VM erl-side timer to replace the `[C-floor]` lower bounds; add a
-`fib` fixture (factorial mixes in bignum, which flatters DREAM).
+Perf-harness follow-ups: `fib` fixture (DONE) and peak-RSS measurement
+(DONE) landed this session. IN PROGRESS: `gen_server` workload via a
+multi-module headless runner (`dream run` has no lazy code-server ->
+cross-module `undef`). Still open: an in-VM erl-side timer to replace
+the `[C-floor]` lower bounds.
 
 Orchestration mechanics (disk-route heavy builds; orchestrator
 reviews since worktree agents can't self-dispatch one; verify each
@@ -113,42 +128,19 @@ in the `feedback_four_agent_disk_routing_orchestration` memory.
 
 ## Last completed
 
-**v0.6 parallel backlog sweep, 2026-06-12 (continuous; ~26 chunks).**
-Dynamic-apply pdict wiring (the shell-arc closer) then a 4-agent
-worktree-parallel sweep of the BEAM-shaped backlog. Real BEAM
-divergences fixed along the way (each crate-tested + reviewed +
-preflight-gated at wave boundaries): match-spec `dmc_list` silent
-wrong-result, match-spec comparator total-order-vs-arithmetic,
-`erts_internal:term_type/1` badarg, RSA-PSS `saltlen=-2`, EC
-`ECPrivateKey` shape, `{time,bogus}` file-info badarg,
-`prim_inet:async_accept` ref-vs-int, ECDSA verify curve/digest
-coupling (pkix leaf). Parity/gap-fill landed: `halt` flush-drain,
-bif-inet closed-socket einval, ssl `filter_cipher_suites` +
-server-side mTLS client-cert verify, port-exit-on-EOF signal, dist
-SPAWN_REQUEST link-arm convergence + name/alias + alias-demonitor ref
-normalization, match-spec guard_tab completion, `NifStartBifIntercept`
-trap threading, `maps:iterator/2` fun-Order, float-scientific dedup
-into `dreamvm-term`, `raise/2` deletion, `os:env/0`, xtask ETS-oracle
-spot-checks, daemon banner / NodeTerminated shell-mode hygiene, inline
-`-args_file` expansion, persistent_term memory estimate. Git log is
-the authoritative list.
-
-**Parallel backlog batch (3 waves, 2026-06-12), all integrated,
-preflight green.** Concurrency cap now **2 agents** (maintainer
-directive after the 6-way experiment). Landed: `code:atomic_load/1`
-OTP-staged error semantics; timer cross-node refs (creation-stamp
-normalization); `DREAM_LOG_FILE`; d1c precedence-test reshape;
-`demonitor [flush]` fired-monitor fix (boot clean of the DOWN
-report); init:stop halt-drain (`q().` prints `ok` + prompt,
-OTP-identical); ETS match-spec `is_record/3` guard + DBIF_ALL
-body-position lift + truth semantics (matchTrue exactness, strict
-and/or, andalso/orelse raw-value passthrough); shell-mode banner
-hygiene (boot OTP-shaped to the byte); `system_info(version)` ->
-emulated ERTS version ("Eshell V17.0.1"); default-tracing-filter fix
-(bare "notice" dropped ALL events); dispatch-trace process-BIF +
-send streams; all 7 pdict BIFs registered (REPL `put` was a VM
-panic, now a typed error pending the *Now* item). Every chunk
-review-gated; findings routed to `backlog.md` per the loop.
+**Perf-adjudication + secondary 4-wide sweep, 2026-06-12.** A second
+4-agent worktree-parallel session running ALONGSIDE the perf work.
+Landed (each crate-tested + orchestrator-reviewed + cherry-picked
+linear): `string:list_to_float/1` (strtod-style `{Float,Rest}` with
+SAVE_E/LOAD_E exponent rollback) + `re:internal_run/4`;
+`ets:select_reverse/1,2,3` + `ets:slot/2` (virtual-slot model;
+ordered_set OTP-faithful, hash-backed contract-faithful with a
+documented HashMap-index divergence); the `fib` perf fixture +
+criterion bench + oracle workload (the 90x dispatch-loop signal); the
+peak-RSS-at-10k-idle-procs harness (`scripts/perf-spawn-rss.sh`,
+248 kB/proc vs C BEAM 2.4 kB -> X-reg-scale trigger confirmed +
+the `dreamvm-process` per-proc-floor companion finding). Git log is
+the authoritative list; perf numbers in the two perf docs.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

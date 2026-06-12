@@ -579,12 +579,24 @@ verification; OTP source map `nif_error` lines -> function names.
   supported; atomic under the table write lock. `EtsRegistry::
   select_replace` + `Table::select_replace`; 12 oracle + 12 oracle tests,
   red-before-green vs OTP 29.0.1.
-- `ets:select_reverse/1,2,3` -- BIF-backed (`ets.erl:1937,1970,2003`);
-  reverse-ordered select traversal. `/2` is the primary variant;
-  `/1,3` are continuation/paginated. Fix: add to `ets_bif_table.rs`.
-- `ets:slot/2` -- BIF-backed (`ets.erl:2053`); returns all objects in
-  a given hash slot by slot number. Used by `mnesia` + `ets:tab2list/1`
-  alternative path. Fix: add to `ets_bif_table.rs`.
+- ~~`ets:select_reverse/1,2,3`~~ -- RESOLVED (2026-06-12). Reuses the
+  existing select/select3/batch_results/select_continue machinery;
+  ordered_set yields descending key order, hash-backed tables return
+  the same result set as `select/2,3,1` per OTP. OTP-cited + live-probed.
+- ~~`ets:slot/2`~~ -- RESOLVED (2026-06-12) as a virtual-slot model:
+  ordered_set slot I = I-th object in ascending key order (OTP-faithful);
+  hash-backed slot I = all objects for the I-th distinct key in HashMap
+  iteration order. EOT at slot==count, badarg beyond; negative/non-int
+  badarg. **Documented divergence (loud, debug-only):** for hash-backed
+  tables DREAM's slot INDEX values differ from C BEAM's internal hash
+  bucket numbers (DREAM uses a HashMap, not OTP's bucket array) -- the
+  same inherent ordering divergence `ets:select/2` already carries.
+  Traversal coverage is complete (slots 0..count-1 reach every object)
+  and the EOT/badarg boundaries match OTP; only the opaque index->object
+  mapping differs. OTP doc says slot/2 is "mostly for debugging" and
+  programs should use first/next, so this is acceptable, but flagged
+  here per beam-compatibility loudness. A program that asserts a SPECIFIC
+  hash slot index will observe a different object than C BEAM.
 - `ets:is_compiled_ms/1` -- BIF-backed (`ets.erl:801`); returns true
   if arg is a compiled match spec. Used by guards in `ets:match_spec_run_r`
   and some user code. Fix: add to `ets_bif_table.rs`; inspect the
@@ -1868,8 +1880,28 @@ says it does. "We might need this someday" is not a trigger.
 - **JIT `BifReturn::Trap` shim correctness** -- correctness; same.
   **IN.**
 - **X-register file scale** (NaN-boxing / tagged pointer rep).
-  Trigger: per-proc memory floor (32KB * 10k = 320MB) appears in
-  perf bar.
+  Trigger: per-proc memory floor in perf bar. **TRIGGERED + MEASURED
+  (2026-06-12).** `scripts/perf-spawn-rss.sh` measured the actual
+  per-idle-process footprint: **DREAM 248 kB/proc vs C BEAM 2.4 kB/proc
+  (~103x)** at 10k idle procs (linear; baseline-subtracted). The prior
+  32 kB estimate was ~8x too low. BUT the measurement also REDIRECTS
+  the work: the register file is only ~32 kB of the 248 kB. See the
+  companion `dreamvm-process` per-proc-floor item below -- X-reg-scale
+  ALONE leaves DREAM at ~216 kB/proc vs 2.4 kB, so the two must land
+  together to move the number. Detail:
+  `docs/process/perf-spawn-rss-2026-06-12.md`.
+- **`dreamvm-process` per-process memory floor (NEW 2026-06-12, IN, not
+  CONTINGENT).** The RSS measurement above isolated ~216 kB/idle-proc
+  of footprint BEYOND the ~32 kB register file -- PCB struct sizing,
+  initial heap floor, and/or scheduler-queue node allocation in
+  `dreamvm-process`. C BEAM's whole idle-proc floor is 2.4 kB. This is
+  the dominant component of DREAM's 103x per-proc memory gap and is an
+  independent substrate item from X-reg-scale (which only addresses the
+  register-file slice). Investigate `dreamvm-process`'s per-process
+  allocation: PCB field sizing, `INITIAL_HEAP_SIZE`, and whether idle
+  procs over-allocate. Pairs with the multi-scheduler + X-reg-scale
+  substrate work. Detail:
+  `docs/process/perf-spawn-rss-2026-06-12.md`.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:
@@ -1901,19 +1933,19 @@ says it does. "We might need this someday" is not a trigger.
 See `docs/process/perf-bar-measurement-2026-06-12.md`. Second
 criterion sweep against `main`. Outcome for the CONTINGENT gates:
 
-- **No CONTINGENT item hard-triggered.** Each gate needs either a
-  C BEAM comparison or a multi-scheduler contention measurement;
-  the criterion suite produces neither.
-- **X-register file scale -- SOFT SIGNAL, prerequisite measurement
-  pending.** The `ring` bench shows spawn-dominated cost:
-  `ring/n1000_k100` (1000 live procs) is ~7x slower per hop than
-  `ring/n100_k1000` at identical 100k total hops (117ms vs 16.7ms).
-  Consistent with the 32KB register-file floor mattering at process
-  scale, but it is a *time* signal inferred from spawn, not the
-  *memory-footprint* the trigger names. **Before X-reg scale triggers,
-  add a peak-RSS-at-10k-idle-processes measurement** (the actual
-  footprint the floor estimate is about). That measurement is the
-  prerequisite, not the trigger.
+- **UPDATE 2026-06-12: two C-BEAM-relative harnesses now exist**
+  (`scripts/perf-throughput.sh` time oracle + `scripts/perf-spawn-rss.sh`
+  memory oracle), so the time + memory gates are now adjudicable.
+  Throughput verdict: 3/4 compute workloads FAIL the 1.5x bar (ring
+  ~34-53x, sieve ~165x, fib 90x; factorial 0.69x PASS, bignum-specific).
+- **X-register file scale -- TRIGGERED (prerequisite measurement DONE).**
+  `scripts/perf-spawn-rss.sh` measured DREAM 248 kB/idle-proc vs C BEAM
+  2.4 kB (~103x at 10k); the 32 kB estimate was ~8x low. The X-reg-scale
+  CONTINGENT item is promoted (see the entry above), AND the measurement
+  surfaced a NEW IN substrate item: ~216 kB of the 248 kB is
+  `dreamvm-process` per-proc floor (PCB/heap), not register file -- the
+  two must land together. The old "add a peak-RSS measurement" prereq is
+  CLOSED.
 - **Blocked-on-harness (cannot trigger or clear yet):** JIT Tier 2,
   CATree ETS, decentralized_counters, lock-free atom-table, HAMT
   large-map -- all need harnesses that still do not exist (C BEAM
@@ -1924,14 +1956,20 @@ criterion sweep against `main`. Outcome for the CONTINGENT gates:
   stays unevidenced (back_match/1000 = 2.8us, far under the 1ms
   trigger).
 
-**Highest-leverage next perf task:** `scripts/perf-throughput.sh`
-(the DREAM-vs-`erl` wall-clock oracle). Until it exists, the bar
-("within 1.5x C BEAM") cannot be adjudicated for *any* workload --
-every Class-2 number to date is DREAM-only.
+**Highest-leverage next perf task (UPDATED 2026-06-12):** the
+throughput oracle + RSS oracle + fib fixture/bench all landed. The
+adjudicated verdict (dispatch loop ~90x on bignum-free call/recursion;
+per-proc memory floor ~103x) makes the **interpreter dispatch loop**
+and the **`dreamvm-process` per-proc allocation floor** the two
+highest-leverage substrate targets. Remaining harness gap: the
+`gen_server` workload (blocked on the multi-module headless runner;
+IN PROGRESS) and an in-VM erl-side timer to replace the `[C-floor]`
+lower bounds.
 
-**Missing benches blocking gates:** ETS criterion bench (blocks
-CATree / decentralized_counters triggers); fibonacci fixture+bench;
-spawn peak-RSS measurement (blocks X-reg scale trigger).
+**Missing benches still blocking gates:** ETS criterion bench (blocks
+CATree / decentralized_counters triggers); multi-scheduler contention
+rig; Phoenix-under-load load rig. (fibonacci fixture+bench and spawn
+peak-RSS measurement -- DONE.)
 
 **Doc drift:** `performance-bar.md` + `perf-bar-baseline-2026-06-06.md`
 say "OTP 28.3"; `mise.toml` pins **29.0.1**. Sync in next grooming.
