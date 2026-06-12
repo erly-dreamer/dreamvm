@@ -510,7 +510,12 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - FHS layout decision (where DREAM installs so `which erl` resolves).
 - asdf / mise / kerl plugin so version-managers work.
 - **`-eval <Expr>`, `-s M F`, `-run M F [A...]`, `-noshell`** as
-  first-class `erl`-compat invocation modes.
+  first-class `erl`-compat invocation modes. Symptom to recognise
+  (flagged independently by two 2026-06-12 investigation agents):
+  `dream erl -- -noshell -eval 'io:format(...), halt().'` "hangs" --
+  the eval is accepted-and-warned, never executed, so the embedded
+  `halt()` never runs and the daemon idles until SIGTERM. Not a new
+  bug; it is this gap wearing a confusing costume.
 - **`.erlang` startup file** (#101) -- the `.boot` script path
   works; the lazy-load path (no `--boot`) is blocked on Chain C:
   stdlib is not preloaded, so dispatching `c:erlangrc/0` there
@@ -547,14 +552,16 @@ Per `docs/stewardship/scope-and-completeness.md`:
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
-- **Dispatch-trace blind spots: process BIFs and sends.** The
-  `dreamvm_interp=trace` surface logs CallExt outcomes for pure
-  BIFs / intercepts / user modules but NOT process-BIF dispatches
-  (zero `group_leader` or `spawn` lines in a full boot trace) and
-  not message sends. During the 2026-06-11 GL diagnosis the absence
-  of `group_leader` lines falsely suggested the calls never ran.
-  Add a `process_bif` trace site on the process-BIF dispatch path
-  and (gated separately, high volume) a send-op trace target.
+- **Dispatch-trace residuals** (the process-BIF + send streams landed
+  2026-06-12; boot now shows 469 process_bif + 74 send events where
+  it showed zero): `trace_send_bif` is sprinkled at six dispatch
+  sites because no shared interp-side wrapper exists around
+  `ctx.process_bif_table.dispatch` (different borrow/arg shapes per
+  site) -- a future dispatch path can forget both traces; a
+  consolidating helper is the follow-up. Minor: `Bif1`/`Bif2`/`GcBif`
+  inline-BIF arms still emit no dispatch events (BIF-table only,
+  lower diagnostic value), and the pid-id extraction idiom is
+  inconsistent (`u64::from(..id())` vs `as u64`).
 - **Crash-report stacktraces are shallow.** The user_drv badarg
   crash report carried `error_info` with only
   `[{gen_statem,terminate,7,[]},{proc_lib,init_p_do_apply,3,[]}]` --
