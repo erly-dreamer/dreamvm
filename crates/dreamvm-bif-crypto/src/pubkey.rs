@@ -352,6 +352,7 @@ pub fn bif_sign_4(
     match algo.as_str() {
         "rsa" => rsa_sign(&digest_type, &data, &key),
         "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
+        "eddsa" => eddsa_sign(&data, &key),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -384,6 +385,7 @@ pub fn bif_verify_5(
     let verified = match algo.as_str() {
         "rsa" => rsa_verify(&digest_type, &data, &signature, &key)?,
         "ecdsa" => ecdsa_verify(&digest_type, &data, &signature, &key)?,
+        "eddsa" => eddsa_verify(&data, &signature, &key)?,
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
     Ok(bool_atom(verified))
@@ -421,7 +423,7 @@ pub fn bif_sign_5(
             require_empty_options(&options)?;
             match algo.as_str() {
                 "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
-                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                _ => eddsa_sign(&data, &key),
             }
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -455,6 +457,10 @@ pub fn bif_verify_6(
         "ecdsa" => {
             require_empty_options(&options)?;
             ecdsa_verify(&digest_type, &data, &signature, &key)?
+        }
+        "eddsa" => {
+            require_empty_options(&options)?;
+            eddsa_verify(&data, &signature, &key)?
         }
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
@@ -1246,6 +1252,134 @@ fn ecdsa_verify(
             };
             Ok(vk.verify_prehash(&prehash, &sig).is_ok())
         }
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EdDSA (Ed25519) sign / verify
+// ---------------------------------------------------------------------------
+
+/// EdDSA sign -- pure Ed25519 only (`crypto:sign(eddsa, none, Msg, [Priv,
+/// ed25519])`). Wired so DREAM-produced signatures cross-verify under OTP (and
+/// vice versa); the verify side is the security-critical deliverable.
+///
+/// The private key is the 32-byte Ed25519 seed (OTP's `crypto:generate_key(eddsa,
+/// ed25519)` returns a 32-byte private key). `Msg` is the whole message; the
+/// `{digest, H}` form is unwrapped to `H` and signed as the message (no prehash),
+/// matching the verify side and OTP. Returns the 64-byte signature binary.
+///
+/// A wrong-length private key raises `error:badarg`; `ed448` raises
+/// `error:notsup`. OTP source: `lib/crypto/c_src/pkey.c` (EVP_PKEY_ED25519
+/// sign path). Backend: `ed25519-dalek` 2.x.
+fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
+    let msg = match get_sign_input(data)? {
+        SignInput::Plaintext(m) | SignInput::Prehashed(m) => m,
+    };
+
+    let items = collect_list(key)?;
+    if items.len() < 2 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let priv_bytes = match &items[0].0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    let curve = match &items[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    match curve.as_str() {
+        "ed25519" => {
+            use ed25519_dalek::{Signer, SigningKey};
+            let seed: [u8; 32] = priv_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let sk = SigningKey::from_bytes(&seed);
+            let sig = sk.sign(&msg);
+            Ok(Term(Repr::Binary(sig.to_bytes().to_vec())))
+        }
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+/// EdDSA verify -- pure Ed25519 only (`crypto:verify(eddsa, none, Msg, Sig,
+/// [PubKey, ed25519])`).
+///
+/// Pure Ed25519 (RFC 8032) signs the *whole message* and hashes it internally
+/// with SHA-512; there is no external prehash and the `DigestType` is ignored
+/// (probed against OTP 29.0.1: `sha256` gives the same result as `none`). The
+/// caller's `DigestType` argument is therefore not consulted here.
+///
+/// `Msg` accepts the OTP `iodata() | {digest, iodata()}` shape via
+/// `get_sign_input`; for Ed25519 **both forms are the same message bytes** --
+/// `{digest, H}` is unwrapped to `H` and verified as the whole message (probed:
+/// `verify(eddsa, none, {digest,H}, Sig, ...)` == `verify(eddsa, none, H, Sig,
+/// ...)`), with no digest-length validation. This is unlike RSA/ECDSA, where
+/// `{digest, H}` is a true prehash.
+///
+/// Key shape: `[PubKey, Curve]` where `PubKey` is the 32-byte public key binary
+/// and `Curve` is `ed25519`.
+///
+/// Error / fail-closed semantics, probed against OTP 29.0.1:
+/// - valid -> `true`; tampered / wrong-key -> `false`.
+/// - malformed *signature* (wrong length / not a valid Ed25519 sig) -> `false`
+///   (a bad signature is a non-verifying input, not a bad argument).
+/// - malformed *public key* (not 32 bytes / not a valid curve point) ->
+///   `error:badarg` ("Couldn't get EDDSA public key", `pkey.c:712`).
+/// - `ed448` (and any non-`ed25519` curve) -> `error:notsup` (no Rust backend
+///   is a workspace dependency; loud, never a silent wrong answer).
+///
+/// OTP source: `lib/crypto/c_src/pkey.c` (EVP_PKEY_ED25519 verify path);
+/// RFC 8032 (Ed25519). Backend: `ed25519-dalek` 2.x.
+fn eddsa_verify(data: &Term, signature: &Term, key: &Term) -> Result<bool, Exception> {
+    // Ed25519 signs the whole message; the `{digest, H}` form is unwrapped to
+    // its inner bytes and treated as the message (no prehash, no length check).
+    let msg = match get_sign_input(data)? {
+        SignInput::Plaintext(m) | SignInput::Prehashed(m) => m,
+    };
+    let sig_bytes = flatten_iodata(signature)?;
+
+    let items = collect_list(key)?;
+    if items.len() < 2 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let pub_bytes = match &items[0].0 {
+        Repr::Binary(b) => b.clone(),
+        // A non-binary public key is a bad argument, like OTP's "Couldn't get
+        // EDDSA public key".
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    let curve = match &items[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    match curve.as_str() {
+        "ed25519" => {
+            use ed25519_dalek::{Signature, VerifyingKey};
+
+            // A wrong-length or off-curve public key is a bad ARGUMENT (OTP
+            // raises badarg: "Couldn't get EDDSA public key"), not a `false`.
+            let key_arr: [u8; 32] = pub_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let vk = VerifyingKey::from_bytes(&key_arr)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+            // A wrong-length or malformed signature is a non-verifying INPUT --
+            // OTP returns `false`, never a spurious `true`. `Signature::from_slice`
+            // rejects anything that is not 64 bytes; fail closed to `false`.
+            let Ok(sig) = Signature::from_slice(&sig_bytes) else {
+                return Ok(false);
+            };
+            Ok(vk.verify_strict(&msg, &sig).is_ok())
+        }
+        // ed448 has no workspace Rust backend; raise notsup (loud), matching
+        // OTP on an OpenSSL build without the curve.
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }

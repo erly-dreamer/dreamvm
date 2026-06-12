@@ -13,7 +13,7 @@
 //! (`tls_record.erl:417`) gates on:
 //!
 //! - `ciphers`     contains `aes_gcm`
-//! - `public_keys` contains `ecdh`, `rsa`, `ecdsa`
+//! - `public_keys` contains `ecdh`, `rsa`, `ecdsa`, `eddsa`
 //! - `hashs`       contains `sha256`
 //! - `curves`      contains `secp256r1`
 //! - `rsa_opts`    contains `rsa_pkcs1_padding`, `rsa_pkcs1_pss_padding`
@@ -43,8 +43,8 @@
 //! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4           |
 //! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
 //! | `macs`         | hmac                                                                       |
-//! | `public_keys`  | ecdh, ecdsa, rsa                                                           |
-//! | `curves`       | secp256r1, secp384r1, x25519                                               |
+//! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
+//! | `curves`       | secp256r1, secp384r1, x25519, ed25519                                      |
 //! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding                                   |
 //! | `kems`         | []                                                                         |
 //!
@@ -200,6 +200,13 @@ fn public_key_atoms() -> Vec<Term> {
     // gate `tls_record:sufficient_crypto_support('tlsv1.3')` at
     // `lib/ssl/src/tls_record.erl:419` so `ssl:versions/0` reports TLS 1.3.
     //
+    // `eddsa`: backed for Ed25519 by `crypto:generate_key(eddsa, ed25519)`
+    // (generate_key.rs), `crypto:sign(eddsa, none, ...)` and
+    // `crypto:verify(eddsa, none, ...)` (pubkey.rs, ed25519-dalek). ed448 is
+    // notsup (no workspace backend) -- the advertised `eddsa` atom is backed for
+    // the common ed25519 case, matching the OTP convention of advertising the
+    // algorithm family.
+    //
     // `dh` is intentionally NOT advertised: it is only checked by the TLS 1.2
     // gate (`sufficient_crypto_support('tlsv1.2')` at tls_record.erl:406,
     // which requires `ecdh OR dh`). DREAM does not support TLS 1.2 via OTP's
@@ -209,24 +216,29 @@ fn public_key_atoms() -> Vec<Term> {
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
+    static D: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
-        Term::atom(cached_atom(&C, "rsa")),
+        Term::atom(cached_atom(&C, "eddsa")),
+        Term::atom(cached_atom(&D, "rsa")),
     ]
 }
 
 fn curve_atoms() -> Vec<Term> {
     // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name).
-    // All three are crate-backed by `crypto:generate_key`/`compute_key`:
-    // secp256r1 + secp384r1 (p256/p384 ECDH), x25519 (x25519-dalek).
+    // secp256r1 + secp384r1 (p256/p384 ECDH) and x25519 (x25519-dalek) are
+    // crate-backed by `crypto:generate_key`/`compute_key`; `ed25519` is backed
+    // by `crypto:generate_key(eddsa, ed25519)` + eddsa sign/verify.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
+    static D: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "secp256r1")),
         Term::atom(cached_atom(&B, "secp384r1")),
         Term::atom(cached_atom(&C, "x25519")),
+        Term::atom(cached_atom(&D, "ed25519")),
     ]
 }
 

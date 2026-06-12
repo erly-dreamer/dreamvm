@@ -56,6 +56,12 @@ p384 = { workspace = true }
 # `getrandom` seeds fresh secret generation.
 # OTP source: lib/crypto/c_src/ec.c (X25519 EVP_PKEY_X25519 path).
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+# Ed25519 signature verification (crypto:verify(eddsa, none, Msg, Sig, [Pub, ed25519])).
+# ed25519-dalek 2.x is the maintained dalek Ed25519 implementation, sharing the
+# curve25519-dalek backend already pulled by x25519-dalek. Pure Ed25519 (RFC 8032):
+# 32-byte public key, 64-byte signature, SHA-512 internal hash over the whole message.
+# OTP source: lib/crypto/c_src/pkey.c (EVP_PKEY_ED25519 verify path).
+ed25519-dalek = { version = "2" }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 # rand is needed for RSA encrypt/decrypt randomized operations.

@@ -1056,12 +1056,16 @@ Lower-priority modules classified but not swept at per-BIF resolution:
   `docs/crates/dreamvm-bif-crypto.md` ("The `crypto:verify/5` ->
   `pkix_path_validation/3` chain"). Residual leaf gaps that still break
   a non-standard chain, each raising loud `notsup` (not a silent wrong
-  answer): (a) DSS / EdDSA (ed25519/ed448) / ML-DSA leaf signature
-  algorithms -- `crypto:verify` supports only `rsa`/`ecdsa`; (b)
+  answer): (a) DSS / ed448 / Ed25519ph / ML-DSA leaf signature
+  algorithms -- `crypto:verify` supports `rsa`/`ecdsa`/Ed25519 (the
+  **Ed25519 EdDSA leaf is resolved**: `crypto:verify(eddsa, none, ...)`
+  via `ed25519-dalek`, KAT-verified against OTP 29.0.1 + RFC 8032 --
+  see "EdDSA (Ed25519) sign/verify" in the crate scope doc); (b)
   RSASSA-PSS certs that demand a distinct MGF1 md (the `rsa` crate ties
   MGF1 to the signing digest -- see "Bounded PSS residual"). Promote
-  per consumer: EdDSA cert chains need an ed25519/ed448 verify backend;
-  ML-DSA needs a PQC backend. Out of immediate v0.6 web-PKI scope.
+  per consumer: ed448 / Ed25519ph cert chains need a maintained ed448 /
+  prehash-Ed25519 verify backend; ML-DSA needs a PQC backend. Out of
+  immediate v0.6 web-PKI scope.
 - **`crypto:verify(ecdsa, ...)` narrow error-parity residuals (pre-existing,
   loud, never silent-wrong).** Probed against OTP 29.0.1: (a) an unknown/bogus
   curve atom -> OTP raises `error:badarg` ("Could not get ECDSA public key"),

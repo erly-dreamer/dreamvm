@@ -167,13 +167,16 @@ implements an algorithm.
   map to the digest length in the pinned OTP-29 OpenSSL build). For `ecdsa`,
   a non-empty option list raises `badarg` (OTP: "Only RSA supports Options").
   Backend: `rsa::pss` 0.9. OTP source: `lib/crypto/src/crypto.erl:sign/5`.
-- **`crypto:verify/5`** -- RSA PKCS1v1.5 and ECDSA verify. Returns `true`/`false`.
+- **`crypto:verify/5`** -- RSA PKCS1v1.5, ECDSA, and EdDSA (Ed25519) verify.
+  Returns `true`/`false`.
   ECDSA public keys: `[Point, Curve]`. `Data` accepts the same `iodata()` /
   `{digest, Binary}` forms as `sign/4`; a `{digest, H}` signature verifies
   against the plaintext message and vice versa (OTP invariant). The ECDSA digest
   is **independent of the curve** -- any of `sha`/`sha224`/`sha256`/`sha384`/
   `sha512` pairs with `secp256r1` or `secp384r1` (verified against OTP 29.0.1).
   See "The `crypto:verify/5` -> `pkix_path_validation/3` chain" below.
+  **EdDSA (Ed25519):** `crypto:verify(eddsa, none, Msg, Sig, [PubKey, ed25519])`.
+  See "EdDSA (Ed25519) sign/verify" below.
 - **`crypto:verify/6`** -- `verify/5` with the RSA `Options` proplist (the
   counterpart of `sign/5`). PSS verification is strict on salt length (it honours
   the `{rsa_pss_saltlen, N}` option rather than auto-detecting). OTP-produced PSS
@@ -195,7 +198,8 @@ pubkey_cert:verify_signature/4          (lib/public_key/src/pubkey_cert.erl)
 
 with, per `format_verify_key/1` and `extract_verify_data/2`:
 
-- `Algorithm` = `rsa` | `ecdsa` (DSS/EdDSA/ML-DSA out of scope -- see deferred).
+- `Algorithm` = `rsa` | `ecdsa` | `eddsa` (Ed25519; DSS/ed448/ML-DSA out of
+  scope -- see deferred).
 - `DigestType` = the certificate signature digest atom from `pkix_sign_types/1`
   (`sha` | `sha256` | `sha384` | `sha512`).
 - `PlainText` = the encoded TBSCertificate **plaintext DER bytes** (the
@@ -236,6 +240,50 @@ integration tests, not by this crate's unit tests. Residual chain gaps (e.g.
 DSS/EdDSA/ML-DSA leaf algorithms, RSASSA-PSS certs with distinct MGF1 md) are
 routed to the backlog.
 
+### EdDSA (Ed25519) sign/verify
+
+`crypto:sign(eddsa, none, Msg, [Priv, ed25519])` and
+`crypto:verify(eddsa, none, Msg, Sig, [Pub, ed25519])` for **pure Ed25519**
+(RFC 8032). Backend: `ed25519-dalek` 2.x (sharing the `curve25519-dalek`
+backend already pulled by `x25519-dalek`). Verify is the security-critical
+deliverable; sign is wired so DREAM-produced signatures cross-verify under OTP.
+
+Pure Ed25519 signs the *whole message* and hashes it internally with SHA-512;
+there is **no external prehash**. Consequences, all probed against OTP 29.0.1:
+
+- `DigestType` is `none` by convention and is **ignored** (probed: `sha256`
+  gives the same result as `none`). DREAM does not gate on the digest atom.
+- `Msg` accepts the `iodata() | {digest, iodata()}` shape, but for Ed25519
+  **both forms are the same message bytes**: `{digest, H}` is unwrapped to `H`
+  and signed/verified as the whole message, with no digest-length validation
+  (probed: `sign(eddsa, none, {digest,H}, ...)` == `sign(eddsa, none, H, ...)`).
+  This is unlike RSA/ECDSA, where `{digest, H}` is a true prehash.
+- Key shape: `[PubKey | Priv, ed25519]`. Public key is the 32-byte binary;
+  private key is the 32-byte seed (what `crypto:generate_key(eddsa, ed25519)`
+  returns). Signature is the 64-byte binary.
+
+**Error semantics (probed, fail-closed):**
+
+- valid -> `true`; tampered / wrong-key -> `false`.
+- malformed *signature* (not 64 bytes / not a valid Ed25519 sig) -> `false`
+  (a bad signature is a non-verifying input, never a spurious `true`). DREAM
+  uses dalek's `verify_strict`, rejecting non-canonical encodings and
+  small-order points (libsodium/OpenSSL-strict).
+- malformed *public key* (not 32 bytes / off-curve) -> `error:badarg`
+  ("Couldn't get EDDSA public key", `pkey.c:712`).
+- `ed448` (and any non-`ed25519` curve) -> `error:notsup` (no Rust ed448
+  backend is a workspace dependency; loud, never a silent wrong answer).
+
+KAT-verified two ways: an OTP-29.0.1-generated keypair/signature and the
+independent RFC 8032 Section 7.1 TEST 2 vector (DREAM's sign reproduces the
+RFC signature byte-for-byte; Ed25519 is deterministic). Tests in
+`tests/eddsa_verify.rs`. OTP source: `lib/crypto/c_src/pkey.c`
+(EVP_PKEY_ED25519 sign/verify), `lib/crypto/src/crypto.erl:sign/4,verify/5`.
+
+**Deferred:** ed448 and Ed25519ph / Ed25519ctx (the prehash/context variants).
+No maintained workspace Rust backend; both raise `notsup` (loud). Promote when
+a consumer requires ed448 or a context-bearing Ed25519 mode.
+
 ### Supports audit
 
 `supports/0` and `supports/1` advertise only backed algorithms:
@@ -243,13 +291,16 @@ routed to the backlog.
   sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, blake2b, blake2s. All backed.
 - `macs`: hmac, cmac, poly1305. All backed.
 - `ciphers`: full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305). All backed.
-- `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) + ecdh
-  (backed by `crypto:generate_key(ecdh, ...)` + `crypto:compute_key(ecdh, ...)`;
-  also satisfies the TLS 1.3 gate `tls_record:sufficient_crypto_support/1`).
+- `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) +
+  eddsa (Ed25519, backed by `crypto:generate_key(eddsa, ed25519)` +
+  `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by
+  `crypto:generate_key(ecdh, ...)` + `crypto:compute_key(ecdh, ...)`; also
+  satisfies the TLS 1.3 gate `tls_record:sufficient_crypto_support/1`).
   `dh` removed: not backed as a DREAM BIF, not required by the TLS 1.3 gate,
   and DREAM has no TLS 1.2 path.
-- `curves`: secp256r1, secp384r1, x25519 -- all backed by
-  `crypto:generate_key`/`compute_key` (p256/p384 ECDH; x25519 via `x25519-dalek`).
+- `curves`: secp256r1, secp384r1, x25519, ed25519 -- all backed by
+  `crypto:generate_key`/`compute_key` (p256/p384 ECDH; x25519 via `x25519-dalek`;
+  ed25519 via `ed25519-dalek` + the eddsa sign/verify BIFs).
 - `rsa_opts`: rsa_pkcs1_padding + rsa_pkcs1_pss_padding -- both backed by
   `crypto:sign/5` + `crypto:verify/6` (PSS with the digest-length default salt
   and explicit `{rsa_pss_saltlen, N}`; cross-verified against OTP 29.0.1).
@@ -257,7 +308,9 @@ routed to the backlog.
 
 **`supports` advertisements are crate-backed.** Every atom `supports/*`
 advertises has a backing `crypto:*` BIF in this crate: `ecdh`/`x25519` by
-`generate_key`/`compute_key`, `rsa_pkcs1_pss_padding` by `sign/5`/`verify/6`.
+`generate_key`/`compute_key`, `eddsa`/`ed25519` by `generate_key(eddsa,
+ed25519)` + `sign/verify(eddsa, none, ...)`, `rsa_pkcs1_pss_padding` by
+`sign/5`/`verify/6`.
 A BEAM caller that uses `supports/1` as a capability gate and then calls
 `crypto:generate_key(ecdh, x25519)` or PSS `sign/5` gets a real result, not a
 `notsup`. The advertised set also satisfies the OTP TLS-1.3 discovery gate
@@ -342,10 +395,12 @@ accepts two independent digests).
   Phoenix / web-PKI path validates correctly. The chain *logic* itself
   (name-constraint / policy-tree processing, end-to-end `pkix_path_validation/3`
   run inside the VM) is OTP `public_key.beam` bytecode -- it belongs to
-  acceptance/integration tests, not this crate. Remaining leaf gaps that would
-  still break a non-standard chain: DSS / EdDSA / ML-DSA leaf algorithms (DREAM's
-  verify supports only `rsa`/`ecdsa`) and RSASSA-PSS certs that demand a distinct
-  MGF1 md (see "Bounded PSS residual"). Both raise loud (`notsup`), not a silent
+  acceptance/integration tests, not this crate. The EdDSA leaf is now resolved
+  for **Ed25519** (`crypto:verify(eddsa, none, ...)`; see "EdDSA (Ed25519)
+  sign/verify"). Remaining leaf gaps that would still break a non-standard
+  chain: DSS / ed448 / Ed25519ph / ML-DSA leaf algorithms (DREAM's verify
+  supports `rsa`/`ecdsa`/Ed25519) and RSASSA-PSS certs that demand a distinct
+  MGF1 md (see "Bounded PSS residual"). All raise loud (`notsup`), not a silent
   wrong answer; routed to the backlog.
 
 ## Definition of done (v0.6 extended surface)
@@ -590,6 +645,10 @@ Layer-6 crate per ADR 0002.
 - `rsa` (workspace dep, `"0.9"`) -- RSA PKCS1v1.5 + OAEP sign/verify/encrypt/decrypt.
 - `p256` (workspace dep, `"0.13"`, `features = ["ecdsa"]`) -- ECDSA P-256 sign/verify.
 - `p384` (workspace dep, `"0.13"`, `features = ["ecdsa"]`) -- ECDSA P-384 sign/verify.
+- `ed25519-dalek` (crate dep, `"2"`) -- Ed25519 sign/verify (`crypto:sign/verify(eddsa,
+  none, ...)`). Shares the `curve25519-dalek` backend already pulled by `x25519-dalek`.
+  RFC 8032 pure Ed25519: 32-byte key, 64-byte signature, internal SHA-512 over the
+  whole message. Verify uses `verify_strict` (rejects non-canonical / small-order).
 - `num-bigint` (workspace dep, `"0.4"`) -- `BigUint` for mod_pow and key parsing.
 - `num-traits` (workspace dep, `"0.2"`) -- `Zero` trait for mod_pow guard.
 - `rand` (workspace dep, `"0.8"`) -- `OsRng` for RSA randomized encrypt/decrypt.
