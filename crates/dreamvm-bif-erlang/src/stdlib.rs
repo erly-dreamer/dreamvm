@@ -8,7 +8,7 @@
 //!
 //! - `erts/emulator/beam/bif.c` -- hd/1, tl/1, length/1, element/2,
 //!   tuple_size/1, delete_element/2, insert_element/3,
-//!   max/2, min/2, and/2, or/2, get/1, put/2, raise/2, node/1.
+//!   max/2, min/2, and/2, or/2, get/1, put/2, node/1.
 //! - `erts/emulator/beam/erl_map.c` -- map_size/1, map_get/2, is_map_key/2.
 //!
 //! ## Process dictionary registrations
@@ -640,33 +640,6 @@ fn bool_val(t: &Term) -> Result<bool, Exception> {
         },
         _ => Err(Exception::badarg_no_interner()),
     }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:raise/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:raise/2` -- internal BEAM raise instruction.
-///
-/// In OTP's BEAM bytecode, the `{bif, raise, Fail, [StacktaceOrClass, Value], Dst}`
-/// instruction raises an exception. The two-argument form takes
-/// `(Class, Reason)` where Class is one of `error`, `exit`, `throw`.
-///
-/// This is the BEAM-internal form; the public API is `erlang:raise/3`.
-///
-/// OTP source: `bif.c` raise implementation.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 2, cost = 1)]
-pub fn bif_raise(class: Term, reason: Term) -> Result<Term, Exception> {
-    let exc = match &class.0 {
-        Repr::Atom(idx) => match idx.atom().as_str() {
-            "error" => Exception::error(reason),
-            "exit" => Exception::exit(reason),
-            "throw" => Exception::throw(reason),
-            _ => Exception::error(reason),
-        },
-        _ => Exception::error(reason),
-    };
-    Err(exc)
 }
 
 /// Validate the structure of a `raise/3` stacktrace argument.
