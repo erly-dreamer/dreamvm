@@ -412,6 +412,19 @@ surface is still future work.
   in source order. Cycle detection via canonical paths; a self-including or
   mutually-including pair is a loud usage error.
 
+  **Command-line `-args_file` expansion (v0.6).** A `-args_file <path>`
+  token appearing directly in the trailing `-- ERL_FLAGS` on the command line
+  is now expanded before the shell decision and before all init_args recording.
+  The file's flags are spliced at the token's position (OTP
+  `erlexec.c::initial_argv_massage` semantics: flags before `-args_file`,
+  then the file's flags, then flags after). Nested `-args_file` inside the
+  referenced file chains via the same recursive reader (with cycle detection).
+  A `-noshell` or any other shell-suppressor inside the file correctly
+  suppresses the interactive shell -- the gap this closes. Relative paths
+  resolve from the process CWD (OTP `erlexec` behaviour). Covered by four
+  unit tests: splice order, noshell suppression, nested chaining, missing-file
+  error.
+
   The `daemon` command delivers the node-runner lifecycle, the B2 consumer
   path, TLS-dist wiring, and the cluster pool. OTP application startup
   (`.boot` execution, supervisor trees, `application:start`) runs via the

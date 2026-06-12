@@ -313,6 +313,17 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
 /// precedence in `init:get_argument(user)` honours), and `mix` is an
 /// `elixir` escript.
 pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
+    // Expand any -args_file tokens before the shell decision: a -noshell (or any
+    // other shell-suppressor) inside a command-line-referenced args file must be
+    // visible to erl_shim_wants_shell. OTP does this in erlexec.c::initial_argv_massage
+    // before any flag interpretation runs.
+    let erl_flags = match expand_args_file_in_erl_flags(erl_flags) {
+        Ok(expanded) => expanded,
+        Err(DaemonError { code, message }) => {
+            eprintln!("error: {message}");
+            return std::process::ExitCode::from(code);
+        }
+    };
     let args = DaemonArgs {
         config: None,
         name: None,
@@ -340,6 +351,62 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
             std::process::ExitCode::from(code)
         }
     }
+}
+
+/// Expand `-args_file <path>` tokens appearing directly in the `erl_flags`
+/// command-line token stream.
+///
+/// OTP's `erlexec.c::initial_argv_massage` splices a command-line `-args_file`
+/// at the token's position before any other processing: the file's flags replace
+/// the `-args_file <path>` pair, preserving the surrounding command-line flags in
+/// source order. Nested `-args_file` directives inside the referenced file chain
+/// via the same recursive reader used for vm.args files (`read_vm_args_recursive`
+/// with cycle detection).
+///
+/// ## Splice semantics (OTP-faithful)
+///
+/// Given `["-name", "n@h", "-args_file", "foo.args", "-mode", "embedded"]` and
+/// `foo.args` containing `-noshell`, the result is
+/// `["-name", "n@h", "-noshell", "-mode", "embedded"]`.
+///
+/// A missing file, a missing path argument, or a detected cycle is a loud
+/// `DaemonError::usage` -- the same class as the existing vm.args reader.
+///
+/// ## Relative paths
+///
+/// Command-line `-args_file` paths are resolved from the process working
+/// directory at invocation time (OTP `erlexec.c` uses `open()` relative to
+/// the inherited CWD). Relative paths inside the referenced file are resolved
+/// relative to that file's own directory (the existing recursive reader's
+/// policy).
+///
+/// Reference: `erts/etc/common/erlexec.c::initial_argv_massage` (the
+/// `strcmp(av[ix], "-args_file") == 0` branch calls `get_file_args`, which
+/// processes flags and follows nested `-args_file` recursively).
+fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, DaemonError> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-args_file" {
+            // Consume the path argument.
+            i += 1;
+            let path_str = tokens.get(i).ok_or_else(|| {
+                DaemonError::usage("-args_file on the command line requires a path argument")
+            })?;
+            i += 1;
+            // Use the existing recursive reader (cycle detection, nested chaining).
+            let parsed = read_vm_args(Path::new(path_str.as_str()))?;
+            // Convert each VmFlag back to tokens: name, then each arg value.
+            for flag in &parsed.flags {
+                out.push(flag.name.clone());
+                out.extend(flag.args.iter().cloned());
+            }
+        } else {
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Decide whether an argv[0]=`erl` shim invocation boots the interactive
@@ -424,7 +491,22 @@ impl DaemonError {
 }
 
 fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
-    // 0. Publish the shell-mode flag before any banner or progress line so
+    // 0. Expand any -args_file tokens in the trailing erl_flags before any flag
+    //    interpretation. OTP's erlexec.c::initial_argv_massage does this before
+    //    the entire flag-scan loop, so a -noshell (or any flag) inside a
+    //    command-line-referenced args file is visible to all downstream consumers
+    //    (projected_vm_args, collect_vm_args_flags, configure_init_args, ...).
+    //    run_as_erl already expands before building DaemonArgs so the re-scan
+    //    here is a no-op for that path.
+    let args = {
+        let expanded = expand_args_file_in_erl_flags(args.erl_flags)?;
+        DaemonArgs {
+            erl_flags: expanded,
+            ..args
+        }
+    };
+
+    // 0b. Publish the shell-mode flag before any banner or progress line so
     //    `daemon_note!`/`daemon_enote!` route correctly from the first print.
     SHELL_MODE.store(args.shell, std::sync::atomic::Ordering::Relaxed);
 
@@ -5255,6 +5337,119 @@ mod tests {
         assert!(
             err.message.contains("-args_file requires"),
             "expected usage error, got: {}",
+            err.message
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // expand_args_file_in_erl_flags: command-line -args_file expansion
+    // -----------------------------------------------------------------------
+
+    /// A command-line `-args_file <path>` token in `erl_flags` must be expanded
+    /// (file flags spliced in at the token's position) before the shell decision
+    /// and before init_args recording.
+    ///
+    /// This is the failing test for the gap surfaced in the 2026-06-11 erl-shim
+    /// review: a `-noshell` inside a file referenced by a command-line
+    /// `-args_file` was invisible to `erl_shim_wants_shell`.
+    ///
+    /// OTP reference: `erlexec.c::initial_argv_massage` -- the command-line
+    /// `-args_file` token is replaced by the file's flags at that position
+    /// before any further processing.
+    #[test]
+    fn erl_flags_args_file_noshell_in_file_suppresses_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_file = dir.path().join("suppress.args");
+        std::fs::write(&args_file, "-noshell\n").unwrap();
+
+        // Before the fix, erl_shim_wants_shell sees only ["-args_file", path]
+        // and returns `true` (no explicit -noshell token visible).
+        // After the fix, the file is expanded first; shell is suppressed.
+        let flags = vec![
+            "-args_file".to_string(),
+            args_file.to_string_lossy().into_owned(),
+        ];
+        let expanded = expand_args_file_in_erl_flags(flags)
+            .unwrap_or_else(|e| panic!("expansion failed: {}", e.message));
+        assert!(
+            !erl_shim_wants_shell(&expanded),
+            "shell must be suppressed when -noshell is inside a command-line -args_file"
+        );
+    }
+
+    /// Splice order: flags before `-args_file`, then the file's flags, then
+    /// flags after. This matches OTP `erlexec.c::initial_argv_massage`.
+    #[test]
+    fn erl_flags_args_file_splice_order_matches_otp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_file = dir.path().join("middle.args");
+        std::fs::write(&args_file, "-setcookie mid\n").unwrap();
+
+        let flags = vec![
+            "-name".to_string(),
+            "before@host".to_string(),
+            "-args_file".to_string(),
+            args_file.to_string_lossy().into_owned(),
+            "-mode".to_string(),
+            "embedded".to_string(),
+        ];
+        let expanded = expand_args_file_in_erl_flags(flags)
+            .unwrap_or_else(|e| panic!("expansion failed: {}", e.message));
+        // Expected: -name before@host | -setcookie mid | -mode embedded
+        assert_eq!(
+            expanded,
+            vec![
+                "-name",
+                "before@host",
+                "-setcookie",
+                "mid",
+                "-mode",
+                "embedded"
+            ],
+            "splice order must place file flags at the -args_file token's position"
+        );
+    }
+
+    /// Nested `-args_file` inside a referenced file chains (reuses the existing
+    /// recursive reader).
+    #[test]
+    fn erl_flags_args_file_nested_chains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inner = dir.path().join("inner.args");
+        let outer = dir.path().join("outer.args");
+        std::fs::write(&inner, "-setcookie inner\n").unwrap();
+        std::fs::write(
+            &outer,
+            format!("-args_file {}\n-mode minimal\n", inner.display()),
+        )
+        .unwrap();
+
+        let flags = vec![
+            "-args_file".to_string(),
+            outer.to_string_lossy().into_owned(),
+        ];
+        let expanded = expand_args_file_in_erl_flags(flags)
+            .unwrap_or_else(|e| panic!("expansion failed: {}", e.message));
+        // Expected: -setcookie inner | -mode minimal
+        assert_eq!(
+            expanded,
+            vec!["-setcookie", "inner", "-mode", "minimal"],
+            "nested -args_file inside a command-line-referenced file must chain"
+        );
+    }
+
+    /// A missing file referenced from the command-line `-args_file` is a loud
+    /// usage error (DaemonError::usage), not a silent skip.
+    #[test]
+    fn erl_flags_args_file_missing_file_is_usage_error() {
+        let flags = vec![
+            "-args_file".to_string(),
+            "/nonexistent/path/to/file.args".to_string(),
+        ];
+        let err = expand_args_file_in_erl_flags(flags).unwrap_err();
+        assert!(
+            err.message.contains("cannot") || err.message.contains("No such"),
+            "expected an IO error, got: {}",
             err.message
         );
     }
