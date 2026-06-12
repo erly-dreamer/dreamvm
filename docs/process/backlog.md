@@ -654,16 +654,10 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Compat-binary tree
 
-- **`erl` remaining gaps** -- `-boot`, `+K`, `+M*` flags; nested
-  `-args_file` chaining (landed for daemon; not exposed on the
-  bare-erl path yet); `.erlang` startup file; `-eval` full
-  dispatch (Chain C second half).
-- **Inline `-args_file <file>` in erl_flags is never expanded** --
-  only `--vm-args` / release-discovered files go through
-  `read_vm_args`; an `-args_file` token on the command line is
-  recorded as an inert init flag, so a `-noshell` inside the file is
-  invisible to both the shell decision and `init:get_argument/1`.
-  Surfaced by the 2026-06-11 erl-shim review.
+- **`erl` remaining gaps** -- `-boot`, `+K`, `+M*` flags;
+  `.erlang` startup file; `-eval` full dispatch (Chain C second half).
+  (Inline `-args_file` expansion + nested chaining + `-eval/-s/-run/-noshell`
+  all LANDED in the 2026-06-12 compat-binary sweep.)
 - **erlexec value-consuming flags vs the shim shell scan** -- the
   shim's `erl_shim_wants_shell` groups values by the "non-flag tokens
   follow their flag" rule, but erlexec knows per-flag arity: real OTP
@@ -695,26 +689,18 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 - **`ct_run`** -- common_test framework runner; separate scoping.
 - FHS layout decision (where DREAM installs so `which erl` resolves).
 - asdf / mise / kerl plugin so version-managers work.
-- **`-eval <Expr>`, `-s M F`, `-run M F [A...]`, `-noshell`** as
-  first-class `erl`-compat invocation modes. Symptom to recognise
-  (flagged independently by two 2026-06-12 investigation agents):
-  `dream erl -- -noshell -eval 'io:format(...), halt().'` "hangs" --
-  the eval is accepted-and-warned, never executed, so the embedded
-  `halt()` never runs and the daemon idles until SIGTERM. Not a new
-  bug; it is this gap wearing a confusing costume.
 - **`.erlang` startup file** (#101) -- the `.boot` script path
   works; the lazy-load path (no `--boot`) is blocked on Chain C:
   stdlib is not preloaded, so dispatching `c:erlangrc/0` there
   would immediately fail with `{error, nofile}` from
   `code:ensure_loaded(c)`. OTP source: `lib/stdlib/src/c.erl::erlangrc/0,1`.
-- **Nested `-args_file` inside `vm.args`** -- OTP supports recursive
-  args-file chaining; DREAM's parser does not (daemon path landed;
-  bare `erl` path remains).
-- **VM flag wiring from `vm.args`**: `+t` (atom table size),
-  `+Bd`/`+Bi`/`+Bc` (break mode), `+zdbbl`, `+W`. Most common
-  flags landed; sweep for remaining accepted-and-ignored.
-- **Reject or warn on unrecognised `+` flags** -- operators currently
-  get zero feedback on `vm.args` typos.
+- **VM flag wiring from `vm.args`**: `+Bd`/`+Bi`/`+Bc` (break mode),
+  `+W`. These are accepted, logged, and explicitly not wired:
+  break mode (Ctrl-C handler shape is fixed at v0.5; wiring requires
+  SIGINT handler installation at daemon startup) and driver warning
+  mode (`+W`; port layer not wired to a warning-level knob yet).
+  (`+t` LANDED: wired pre-boot via `extract_atom_table_size`; `+zdbbl`
+  LANDED; `-args_file` chaining LANDED; unrecognised-`+`-flag warning LANDED.)
 - **`asdf-dream` plugin** for the asdf ecosystem.
 - **`rex` gen_server auto-start** on distributed node boot
   (prerequisite for `erl_call` / `rpc:call` via the legacy `rex`

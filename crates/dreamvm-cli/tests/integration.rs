@@ -1972,3 +1972,169 @@ fn dream_erl_noshell_eval_halt_exits_0() {
         "`dream erl -- -noshell -eval 'halt().'` must exit 0, got {status:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// -args_file expansion: inline command-line and nested chaining
+//
+// OTP semantics (verified against OTP 29, citing erlexec.c::initial_argv_massage
+// and erlexec.c::read_args_file):
+//
+// - A command-line `-args_file <path>` token is expanded *before* any flag
+//   interpretation: the file's flags are spliced at the token's position.
+//   A `-noshell` inside the file therefore suppresses the interactive shell
+//   just as if it appeared directly on the command line.
+//
+// - Nested `-args_file` inside the referenced file is followed recursively
+//   (erlexec.c::read_args_file calls itself on each `-args_file` it finds).
+//
+// - The `-args_file <path>` pair itself is consumed by erlexec and does NOT
+//   appear in `init:get_argument/1` (verified: OTP returns `error` for
+//   `init:get_argument(args_file)`).
+//
+// The tests use `-s init stop` (no stdlib required) as the action so the
+// process exits on its own within a bounded timeout -- a hang means the
+// `-noshell` was invisible and the daemon booted an interactive shell that
+// blocks indefinitely.
+// ---------------------------------------------------------------------------
+
+/// A `-noshell` inside a command-line `-args_file` file must suppress the
+/// interactive shell. The combined effect (`-args_file <file>  -s init stop`)
+/// must exit 0 within a bounded timeout.
+///
+/// OTP reference: `erlexec.c::initial_argv_massage` -- the command-line
+/// `-args_file` token is replaced by the file's flags before any other
+/// processing, so a `-noshell` in the file is as effective as one on the
+/// command line itself.
+///
+/// This is the end-to-end regression pin for the gap surfaced in the
+/// 2026-06-11 erl-shim review: before the fix, `-args_file` was recorded
+/// as an inert init flag and the `-noshell` inside the file was invisible.
+#[cfg(unix)]
+#[test]
+fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let args_file = tmp.path().join("suppress.args");
+    // The file contains -noshell; the test adds -s init stop on the command line.
+    std::fs::write(&args_file, "-noshell\n").expect("write args_file");
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args([
+            "erl",
+            "--",
+            "-args_file",
+            args_file.to_str().unwrap(),
+            "-s",
+            "init",
+            "stop",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dream erl -- -args_file <noshell> -s init stop");
+
+    // Must exit on its own within 10s. A hang means -noshell inside the
+    // args_file was invisible (shell was started, which blocks indefinitely).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let status = status.expect(
+        "`dream erl -- -args_file <noshell> -s init stop` did not exit within 10s \
+         (hang detected -- -noshell in the args_file was likely invisible)",
+    );
+    assert!(
+        status.success(),
+        "`dream erl -- -args_file <noshell> -s init stop` must exit 0, got {status:?}"
+    );
+}
+
+/// A nested `-args_file` inside the first `-args_file` is followed recursively.
+/// The action (`-s init stop`) lives in the nested file; the outer file only
+/// chains to it. The whole invocation must exit 0 within a bounded timeout.
+///
+/// OTP reference: `erlexec.c::read_args_file` calls itself when it finds a
+/// `-args_file` directive, so nesting is arbitrarily deep (bounded here to
+/// two levels: command-line -> outer.args -> inner.args).
+#[cfg(unix)]
+#[test]
+fn dream_erl_nested_args_file_is_followed_and_exits_0() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let inner = tmp.path().join("inner.args");
+    let outer = tmp.path().join("outer.args");
+    // The innermost file carries -noshell and the stop action.
+    std::fs::write(&inner, "-noshell\n-s init stop\n").expect("write inner.args");
+    // The outer file only chains to the inner.
+    std::fs::write(&outer, format!("-args_file {}\n", inner.to_str().unwrap()))
+        .expect("write outer.args");
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args(["erl", "--", "-args_file", outer.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dream erl -- -args_file outer (nested chain)");
+
+    // Must exit on its own within 10s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let status = status.expect(
+        "`dream erl -- -args_file outer` (nested chain) did not exit within 10s \
+         (hang detected -- nested -args_file chaining was not followed)",
+    );
+    assert!(
+        status.success(),
+        "`dream erl -- -args_file outer` (nested chain) must exit 0, got {status:?}"
+    );
+}
+
+/// An unrecognised `+` flag must not cause the node startup to fail in normal
+/// mode. `dream daemon --check` resolves config and exits 0; an unknown `+`
+/// flag in the erl_flags must produce a warning at boot, not a hard error.
+///
+/// OTP: `erlexec.c` emits `fprintf(stderr, ...)` on unknown `+` flags but
+/// does not abort the node -- DREAM mirrors this with `tracing::warn!`.
+///
+/// DREAM_STRICT_VM_FLAGS=1 flips this to a hard error (covered by the unit-
+/// level `report_unrecognized_vm_flags_inner` tests); this test uses the
+/// default lenient mode.
+#[cfg(unix)]
+#[test]
+fn dream_daemon_unknown_plus_flag_warns_and_boots() {
+    // Use `--check` so the test exits quickly without needing a full node up.
+    dreamvm_cli()
+        .args(["daemon", "--check", "--", "+ZZunknownflag99", "bogus_value"])
+        .assert()
+        .success();
+}

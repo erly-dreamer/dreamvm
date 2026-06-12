@@ -1271,6 +1271,18 @@ async fn run_node(
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
 ) -> Result<u8, DaemonError> {
+    // Effective vm.args path: CLI `--vm-args` wins; fall back to the
+    // release-discovered vm.args (when a layout was found). This is the same
+    // precedence rule used in `resolve_config`; computing it once here keeps
+    // all runtime functions (code-path, init-args, vm-flags) in lockstep.
+    //
+    // Must be computed BEFORE `Scheduler::with_node` so pre-boot flags (+t)
+    // can influence the scheduler constructor.
+    let effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+
     // The scheduler is the VM substrate: it owns the ProcessTable the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
     //
@@ -1283,23 +1295,38 @@ async fn run_node(
     // every minted pid as remote relative to the live node atom (or, more
     // commonly under today's shape, as local relative to the sentinel,
     // hiding remote-routing bugs behind a silent same-node default).
+    //
+    // `+t N` (atom table size): parsed pre-boot so the AtomTable constructor
+    // receives the requested cap. OTP's `erl_init.c::process_runtime_flags`
+    // sets `atom_table_size` before `erts_atom_table_init` is called; DREAM
+    // mirrors this by extracting `+t` before `Scheduler::with_node`.
+    //
     // Daemon canonical table: the scheduler takes ownership and wraps it in Arc
     // internally. All subsystems (DreamNode, ProcessTable, etc.) receive a clone
     // of that Arc via `scheduler.arc_atom_table()` -- they share this one table.
+    let atom_table = match extract_atom_table_size(&args, effective_vm_args) {
+        Some(cap) => {
+            // OTP cap range: 1 .. 2^24-1 (AtomTable::new enforces the ceiling).
+            // Enforce a sane lower bound of 256 so a typo like `+t 1` does not
+            // cripple the boot sequence (OTP enforces MIN_ATOM_TABLE_SIZE = 1024).
+            let clamped = cap.clamp(256, (1 << 24) - 1);
+            if clamped != cap {
+                tracing::warn!(
+                    requested = cap,
+                    applied = clamped,
+                    "+t value clamped to the [256, 16777215] range"
+                );
+            }
+            tracing::info!(atom_table_size = clamped, "+t: atom table cap set");
+            dreamvm_atom_table::AtomTable::new(clamped)
+        }
+        None => dreamvm_atom_table::AtomTable::default(),
+    };
     let mut scheduler = Scheduler::with_node(
-        dreamvm_atom_table::AtomTable::default(),
+        atom_table,
         dreamvm::build_bif_table(),
         config.node.as_deref(),
     );
-
-    // Effective vm.args path: CLI `--vm-args` wins; fall back to the
-    // release-discovered vm.args (when a layout was found). This is the same
-    // precedence rule used in `resolve_config`; computing it once here keeps
-    // all runtime functions (code-path, init-args, vm-flags) in lockstep.
-    let effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
 
     // Collect application-environment tuples from parsed config (B2 consumer
     // path): `.app` env first (rung 1), then `sys.config` (rung 2) overriding
@@ -2703,6 +2730,42 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
     vm_flags.async_threads
 }
 
+/// Extract the `+t N` atom-table size from the daemon args before the scheduler
+/// is constructed.
+///
+/// `+t` must be parsed pre-boot so `AtomTable::new(cap)` can receive the
+/// operator-supplied cap. OTP's `erl_init.c::process_runtime_flags` sets
+/// `atom_table_size` before `erts_atom_table_init` is called; DREAM mirrors this
+/// by extracting `+t` before `Scheduler::with_node`.
+///
+/// Returns `None` when `+t` is absent (use `AtomTable::default()`).
+fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u32> {
+    use dreamvm_config::parse_vm_flags;
+    use erly_config::parse_vm_args;
+
+    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
+
+    if let Some(path) = effective_vm_args
+        && let Ok(parsed) = read_vm_args(path)
+    {
+        collected_flags.extend(parsed.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
+            collected_flags.extend(parsed.flags);
+        }
+    }
+
+    let synthetic = erly_config::VmArgs {
+        flags: collected_flags,
+    };
+    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    vm_flags
+        .atom_table_size
+        .map(|n| n.min(u32::MAX as u64) as u32)
+}
+
 /// Parse `+`-prefixed VM-capacity flags from the `--vm-args` file and inline
 /// erl_flags tokens, then apply what the scheduler honours today.
 ///
@@ -2718,7 +2781,7 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
 /// | `+P`       | Yes. Wires into `ProcessTable::set_max_processes`.         |
 /// | `+Q`       | No. Logged; port table cap not yet exposed.                |
 /// | `+S`       | Logged; multi-scheduler is a v0.6 target.                  |
-/// | `+t`       | No. Logged; atom-table cap not yet runtime-settable.       |
+/// | `+t`       | Yes. Wired at scheduler construction via `extract_atom_table_size`. |
 /// | `+A`       | Yes. Wired at runtime construction in `run_inner`.         |
 /// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
@@ -2784,10 +2847,14 @@ fn configure_vm_flags(
         scheduler.port_table_mut().set_max_ports(limit);
         tracing::info!(max_ports = limit, "+Q: port-table limit set");
     }
+    // +t: the atom-table cap is wired at scheduler-construction time in
+    // `run_node` via `extract_atom_table_size` (before `Scheduler::with_node`).
+    // Log here to confirm the value was received; the actual cap was already
+    // applied at boot.
     if let Some(n) = vm_flags.atom_table_size {
-        tracing::info!(
+        tracing::debug!(
             atom_table_size = n,
-            "+t flag accepted; atom-table capacity is not runtime-settable at v0.5"
+            "+t: atom table cap was applied at scheduler construction (extract_atom_table_size)"
         );
     }
     // +A: the tokio worker thread count is wired at runtime-construction time
@@ -2835,9 +2902,9 @@ fn configure_vm_flags(
     // v0.6 backlog: remaining VmFlags fields not yet fully wired:
     //   +Q -> port-table max-capacity constructor arg
     //   +S -> scheduler thread count (pool construction)
-    //   +t -> atom-table cap (AtomTable constructor arg)
     //   +Bd/i/c -> SIGINT handler installation at daemon startup
     //   +W -> port warning mode on PortTable
+    // (NOTE: +t is wired -- applied pre-boot by extract_atom_table_size)
     Ok(())
 }
 
@@ -6783,6 +6850,54 @@ mod tests {
             extract_async_threads(&args, None),
             None,
             "absent +A must yield None"
+        );
+    }
+
+    // -- extract_atom_table_size --
+
+    /// `extract_atom_table_size` returns the `+t N` value from inline erl_flags.
+    ///
+    /// OTP: `erl_init.c::process_runtime_flags` sets `atom_table_size` before
+    /// `erts_atom_table_init` is called -- a pre-boot flag.
+    /// DREAM mirrors this by extracting `+t` before `Scheduler::with_node`.
+    #[test]
+    fn extract_atom_table_size_reads_plus_t_from_erl_flags() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+t".to_string(), "2097152".to_string()];
+        assert_eq!(
+            extract_atom_table_size(&args, None),
+            Some(2_097_152),
+            "+t 2097152 must be extracted from erl_flags"
+        );
+    }
+
+    /// `extract_atom_table_size` returns `None` when `+t` is absent.
+    #[test]
+    fn extract_atom_table_size_absent_returns_none() {
+        let args = bare_daemon_args();
+        assert_eq!(
+            extract_atom_table_size(&args, None),
+            None,
+            "absent +t must yield None"
+        );
+    }
+
+    /// `+t` from a vm.args file is also extracted correctly.
+    ///
+    /// The pre-boot extraction reads the same vm.args path as the rest of the
+    /// vm-flags pipeline, so an operator who puts `+t 4194304` in their
+    /// `vm.args` (the release-ops pattern) gets a correctly-sized atom table.
+    #[test]
+    fn extract_atom_table_size_reads_plus_t_from_vm_args_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vm_args = dir.path().join("vm.args");
+        std::fs::write(&vm_args, "+t 4194304\n").unwrap();
+
+        let args = bare_daemon_args();
+        assert_eq!(
+            extract_atom_table_size(&args, Some(vm_args.as_path())),
+            Some(4_194_304),
+            "+t 4194304 in vm.args must be extracted"
         );
     }
 

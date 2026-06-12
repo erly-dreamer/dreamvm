@@ -375,7 +375,7 @@ surface is still future work.
   | `+P <N>`   | Max processes                | Yes. Wires `ProcessTable::set_max_processes`. |
   | `+Q <N>`   | Max ports                    | Logged; port table cap not yet exposed. |
   | `+S <N>`   | Scheduler count              | Logged; v0.6 multi-scheduler target. |
-  | `+t <N>`   | Atom table size              | Logged; not runtime-settable. |
+  | `+t <N>`   | Atom table size              | Yes. Wired pre-boot via `extract_atom_table_size` + `AtomTable::new(cap)`. |
   | `+e <N>`   | Max ETS tables               | Yes. Wires `EtsRegistry::set_max_tables`. |
   | `+A <N>`   | Async pool size              | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
   | `+zdbbl <N>` | Dist buffer busy limit     | Yes. Wires `set_dist_buf_busy_limit`. |
