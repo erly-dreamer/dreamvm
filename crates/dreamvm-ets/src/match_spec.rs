@@ -191,6 +191,15 @@ pub enum Pattern {
     ///
     /// OTP: `{P1, P2, ...}` in match head.
     Tuple(Vec<Pattern>),
+    /// Cons pattern `[Head | Tail]`: matches a non-empty list, binding the
+    /// head and tail sub-patterns.
+    ///
+    /// ETS match heads are tuples (records), so this form only arises for
+    /// TRACE match specs, whose head is the function ARGUMENT LIST
+    /// (`['$1', '$2', ...]` matched against `[Arg1, Arg2, ...]`). OTP's
+    /// `db_match_compile` walks the head with `dmc_one_term` which handles
+    /// list cells (`erl_db_util.c`, the `is_list` arm).
+    Cons(Box<Pattern>, Box<Pattern>),
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +593,116 @@ pub enum Expr {
     /// (`erl_db_util.c:2715-2728`). Probed: body `[{'orelse',false,5}]` ->
     /// `5` per row.
     OrElse(Vec<Expr>),
+
+    // --- Trace-dialect special forms (DCOMP_TRACE only) ---------------------
+    //
+    // These compile ONLY when the spec is compiled for the trace dialect
+    // (`compile_trace_match_spec`); in the ETS dialect they are a compile
+    // error, mirroring OTP's `cflags & DCOMP_TRACE` gate in `dmc_message` /
+    // `dmc_return_trace` / `dmc_exception_trace` / `dmc_silent`
+    // (`erl_db_util.c:4860-5040`). Each is a body-only form (illegal in a
+    // guard).  Their evaluation records a side effect in [`TraceActions`] and
+    // produces the atom `true` as the expression value, exactly as OTP pushes
+    // `am_true` after the action opcode (`matchSetReturnTrace` etc.,
+    // `erl_db_util.c:2770-2790`).
+    /// `{return_trace}` -- request a `return_from` trace on the traced call's
+    /// return. Sets `MATCH_SET_RETURN_TRACE`; evaluates to `true`.
+    ///
+    /// OTP: `dmc_return_trace` (`erl_db_util.c:4917`) emits `matchSetReturnTrace`
+    /// which `*return_flags |= MATCH_SET_RETURN_TRACE; *esp++ = am_true`
+    /// (`erl_db_util.c:2770`).
+    ReturnTrace,
+    /// `{exception_trace}` -- request both a `return_from` and an
+    /// `exception_from` trace. Sets `MATCH_SET_EXCEPTION_TRACE`; evaluates to
+    /// `true`.
+    ///
+    /// OTP: `dmc_exception_trace` -> `matchSetExceptionTrace`
+    /// (`erl_db_util.c:2774`).
+    ExceptionTrace,
+    /// `{silent, Bool}` -- toggle the per-process `silent` trace flag. The
+    /// operand is evaluated; a `true` enables silent mode (suppress trace
+    /// messages for this process), `false` disables it, any other value is a
+    /// no-op. Evaluates to `true`.
+    ///
+    /// OTP: `dmc_silent` (`erl_db_util.c:5430`) -> `matchSilent`
+    /// (`erl_db_util.c:3004`): pops the operand, sets/clears `F_TRACE_SILENT`
+    /// on the calling process, and leaves `am_true` on the stack.
+    Silent(Box<Expr>),
+
+    /// A body sequence `[E1, E2, ..., EN]` that evaluates every element in
+    /// order and returns the LAST value. DREAM-internal; emitted only for a
+    /// multi-element TRACE body so the side effects of intermediate trace
+    /// forms (`{return_trace}`, `{message,_}`) fire while only `EN`'s value
+    /// becomes the pam_result.
+    ///
+    /// OTP: `compile_guard_expr` emits `matchWaste` for E1..E(N-1) and
+    /// `matchReturn` for EN (`erl_db_util.c:5663`) -- the action opcodes
+    /// inside the wasted elements still execute on the match stack.
+    Seq(Vec<Expr>),
+}
+
+/// Side effects a trace match-spec body requests while it evaluates.
+///
+/// OTP threads these through `db_prog_match`'s `*return_flags` out-parameter
+/// (`erl_db_util.c:1166`) plus the direct `F_TRACE_SILENT` toggle the
+/// `matchSilent` opcode performs on the process. DREAM collects them here and
+/// the trace dispatch site (interpreter) applies them after the match decision.
+///
+/// `message`/`true`/`false`/`[]` are NOT actions: the body's return value *is*
+/// the match-spec result (OTP's `pam_result`), so they are carried by
+/// [`TraceMatchResult::message`], not this struct.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraceActions {
+    /// `{return_trace}` seen -- emit `return_from` on the call's return.
+    pub return_trace: bool,
+    /// `{exception_trace}` seen -- emit `return_from`+`exception_from`.
+    pub exception_trace: bool,
+    /// `{silent, true}` / `{silent, false}` seen, with the resolved boolean.
+    /// `None` when no `silent` action ran (leave the flag unchanged).
+    pub silent: Option<bool>,
+}
+
+/// The outcome of running a trace match-spec against a traced call's argument
+/// list. Mirrors OTP's `erts_match_set_run_trace` contract
+/// (`erl_trace.c:1266`): a `pam_result` term plus a `return_flags` bitmask.
+#[derive(Debug, Clone)]
+pub struct TraceMatchResult {
+    /// The body's return value -- OTP's `pam_result`. `am_true` means "emit the
+    /// trace message unchanged"; `am_false` means "suppress" (no trace
+    /// message); any other term is appended to the trace tuple as the
+    /// `match_spec_result` element (the `{message, X}` path,
+    /// `erl_tracer_nif.c:206`). `None` when no clause head matched the args
+    /// (also "suppress", same as `am_false`).
+    pub message: Option<Term>,
+    /// The trace actions the matching clause requested.
+    pub actions: TraceActions,
+}
+
+impl TraceMatchResult {
+    /// `true` when a trace `call` message should be emitted for this call.
+    ///
+    /// OTP: `pam_result != am_false` (`erl_trace.c:1295`). A head mismatch
+    /// (`message == None`) and an explicit `false` body both suppress.
+    pub fn should_emit(&self) -> bool {
+        match &self.message {
+            None => false,
+            Some(Term(Repr::Atom(a))) => a.atom().as_str() != "false",
+            Some(_) => true,
+        }
+    }
+
+    /// The `match_spec_result` term to append to the trace tuple, if any.
+    ///
+    /// OTP appends `pam_result` only when it is not `am_true`
+    /// (`erl_tracer_nif.c:206`). Returns `None` for the `true` / suppress
+    /// cases (suppress never reaches the append path).
+    pub fn appended_message(&self) -> Option<Term> {
+        match &self.message {
+            Some(Term(Repr::Atom(a))) if a.atom().as_str() == "true" => None,
+            Some(t) if self.should_emit() => Some(t.clone()),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +852,94 @@ impl MatchSpec {
         }
         None
     }
+
+    /// Run this match spec in the TRACE dialect against a traced call's
+    /// argument list.
+    ///
+    /// `args` is the argument list as a proper Erlang list term (`[A1, A2,
+    /// ...]`); the clause head pattern is matched against it, exactly as OTP's
+    /// `erts_match_set_run_trace` matches the spec against the call arguments
+    /// (`erl_trace.c:1266`, args + arity). The body's return value becomes the
+    /// `pam_result`, and the trace special forms (`return_trace`,
+    /// `exception_trace`, `silent`) record their effects in
+    /// [`TraceActions`].
+    ///
+    /// Returns a [`TraceMatchResult`]; `message == None` when no clause head
+    /// matched (suppress, same as `pam_result == am_false`).
+    ///
+    /// OTP source: `erl_db_util.c::db_prog_match` with `DCOMP_TRACE`; the
+    /// same engine that backs ETS `select`, shared exactly as OTP shares
+    /// `db_prog_match` between ETS and tracing.
+    pub fn run_trace(&self, args: &Term, env: &MatchEnv) -> TraceMatchResult {
+        for clause in &self.clauses {
+            let max_var = max_var_in_pattern(&clause.head);
+            let mut bindings: Vec<Option<Term>> = vec![None; (max_var as usize).saturating_add(1)];
+
+            if match_pattern(&clause.head, args, &mut bindings) {
+                let all_guards_pass = clause.guards.iter().all(|g| {
+                    matches!(eval_expr(g, args, &bindings, env),
+                             Some(v) if term_as_bool(&v) == Some(true))
+                });
+                if all_guards_pass {
+                    let mut actions = TraceActions::default();
+                    let message =
+                        eval_trace_body(&clause.result, args, &bindings, env, &mut actions);
+                    return TraceMatchResult {
+                        message: Some(message),
+                        actions,
+                    };
+                }
+            }
+        }
+        TraceMatchResult {
+            message: None,
+            actions: TraceActions::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile dialect (ETS vs TRACE)
+// ---------------------------------------------------------------------------
+//
+// OTP compiles match specs under a "dialect" flag (`DCOMP_TABLE` vs
+// `DCOMP_TRACE`, `erl_db_util.h`): the trace special forms (`message`,
+// `return_trace`, `exception_trace`, `silent`, `caller`, `enable_trace`, ...)
+// are legal ONLY when `cflags & DCOMP_TRACE`, and the ETS-only forms differ in
+// turn. DREAM threads the dialect through a thread-local set for the duration
+// of one (synchronous, single-threaded) compile so the recursive
+// `compile_expr` / `compile_expr_call` helpers do not each need an extra
+// parameter. The flag is saved/restored by [`with_trace_dialect`] so nested or
+// re-entrant compiles stay correct.
+
+thread_local! {
+    /// `true` while compiling a TRACE-dialect match spec.
+    static TRACE_DIALECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the trace dialect active, restoring the previous flag after.
+fn with_trace_dialect<T>(f: impl FnOnce() -> T) -> T {
+    let prev = TRACE_DIALECT.with(|c| c.replace(true));
+    let out = f();
+    TRACE_DIALECT.with(|c| c.set(prev));
+    out
+}
+
+/// Whether the trace dialect is active for the current compile.
+fn trace_dialect() -> bool {
+    TRACE_DIALECT.with(|c| c.get())
+}
+
+/// Compile a TRACE-dialect match specification (`erlang:trace_pattern/3,4`).
+///
+/// Identical to [`compile_match_spec`] except the trace special forms
+/// (`{message, X}`, `{return_trace}`, `{exception_trace}`, `{silent, Bool}`)
+/// are accepted in body position. Run the result with [`MatchSpec::run_trace`].
+///
+/// OTP source: `erl_db_util.c::db_match_compile` with `DCOMP_TRACE`
+/// (`erts_bif_trace_pattern_helper` -> `erts_match_set_compile_trace`).
+pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
+    with_trace_dialect(|| compile_match_spec(spec))
 }
 
 // ---------------------------------------------------------------------------
@@ -823,6 +1030,15 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
         Repr::Tuple(elems) => {
             let pats: Result<Vec<_>, _> = elems.iter().map(compile_pattern).collect();
             Ok(Pattern::Tuple(pats?))
+        }
+        // List cons cell `[Head | Tail]` -- a head/tail pattern. Both sides
+        // are compiled recursively so `'$N'` elements bind. The empty list
+        // `[]` (Repr::Nil) falls through to the literal arm below (matches
+        // exactly the empty list).
+        Repr::Cons(cell) => {
+            let head = compile_pattern(&cell.0)?;
+            let tail = compile_pattern(&cell.1)?;
+            Ok(Pattern::Cons(Box::new(head), Box::new(tail)))
         }
         _ => Ok(Pattern::Literal(t.clone())),
     }
@@ -1324,6 +1540,31 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             | "is_map_key" | "is_boolean" | "not" | "and" | "or" | "xor",
             _,
         ) => Ok(Expr::BoolGuard(Box::new(compile_guard(full_term)?))),
+
+        // --- TRACE-dialect special forms (DCOMP_TRACE only) -----------------
+        //
+        // Legal only when compiling for tracing; in the ETS dialect they fall
+        // through to the catch-all error, mirroring OTP's
+        // "Special form 'X' used in wrong dialect." (`dmc_message`,
+        // `dmc_return_trace`, `dmc_exception_trace`, `dmc_silent`).
+        //
+        // `{message, X}` is NOT a distinct runtime form: OTP's `dmc_message`
+        // (`erl_db_util.c:4860`) compiles to `dmc_expr(X)` + `matchReturn`,
+        // i.e. the body returns X. DREAM compiles `{message, X}` to X's
+        // compiled expression directly -- the body's return value IS the
+        // pam_result (the `match_spec_result` appended to the trace tuple).
+        ("message", 1) if trace_dialect() => compile_expr(&args[0]),
+        // `{return_trace}` / `{exception_trace}` -- zero-arg side-effecting
+        // body forms; evaluate to `true` and set the return-flags.
+        // OTP: `dmc_return_trace` (`erl_db_util.c:4917`) requires exactly the
+        // 1-tuple `{return_trace}` (no args); `dmc_exception_trace` likewise.
+        ("return_trace", 0) if trace_dialect() => Ok(Expr::ReturnTrace),
+        ("exception_trace", 0) if trace_dialect() => Ok(Expr::ExceptionTrace),
+        // `{silent, Bool}` -- toggle F_TRACE_SILENT on the process.
+        // OTP: `dmc_silent` (`erl_db_util.c:5430`) compiles the operand then
+        // emits `matchSilent`.
+        ("silent", 1) if trace_dialect() => Ok(Expr::Silent(Box::new(compile_expr(&args[0])?))),
+
         _ => Err(format!(
             "{:?} is neither a supported function call nor a tuple in expr position \
              (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_fun \
@@ -1358,11 +1599,37 @@ fn compile_body(t: &Term) -> Result<Expr, String> {
             let exprs_raw =
                 term_to_list(t).ok_or("match-spec body must be a proper list of expressions")?;
             if exprs_raw.is_empty() {
+                // TRACE dialect: an empty body `[]` is the canonical
+                // `dbg:tp(M,F,A,[])` form -- the match succeeds and the
+                // pam_result defaults to the atom `true` (emit the trace
+                // message unchanged). OTP: a trace spec with an empty body
+                // compiles to a program that returns `am_true`
+                // (`erl_db_util.c::db_match_compile`, the trace branch
+                // synthesises `[true]`). The ETS dialect has no empty-body
+                // form (`select` requires a result expression), so it stays
+                // an error there.
+                if trace_dialect() {
+                    return Ok(Expr::Literal(crate::table::atom_term("true")));
+                }
                 return Err("match-spec body list is empty".to_string());
             }
-            // We only need the last expression: earlier ones are discarded
-            // (OTP's matchWaste semantics).  The common case is a single-element
-            // list `['$_']`, which this handles correctly with no allocation overhead.
+            // ETS dialect: only the last expression's value is observable and
+            // ETS bodies have no side effects, so earlier elements are
+            // discarded (OTP's matchWaste). The common case is a single-element
+            // list `['$_']`, handled with no allocation overhead.
+            //
+            // TRACE dialect: intermediate elements may be side-effecting trace
+            // forms (`{return_trace}`, `{message,_}`); OTP runs matchWaste on
+            // them but the action opcodes still fire. So compile EVERY element
+            // into an `Expr::Seq` that evaluates all and returns the last
+            // value, preserving the side effects.
+            if trace_dialect() && exprs_raw.len() > 1 {
+                let compiled: Vec<Expr> = exprs_raw
+                    .iter()
+                    .map(compile_expr)
+                    .collect::<Result<_, _>>()?;
+                return Ok(Expr::Seq(compiled));
+            }
             let last = exprs_raw
                 .into_iter()
                 .last()
@@ -1406,6 +1673,12 @@ fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -
                 .zip(elems.iter())
                 .all(|(p, e)| match_pattern(p, e, bindings))
         }
+        Pattern::Cons(head_pat, tail_pat) => {
+            let Repr::Cons(cell) = &term.0 else {
+                return false;
+            };
+            match_pattern(head_pat, &cell.0, bindings) && match_pattern(tail_pat, &cell.1, bindings)
+        }
     }
 }
 
@@ -1414,6 +1687,7 @@ fn max_var_in_pattern(pat: &Pattern) -> u32 {
         Pattern::Wildcard | Pattern::Literal(_) => 0,
         Pattern::Variable(n) => *n,
         Pattern::Tuple(pats) => pats.iter().map(max_var_in_pattern).max().unwrap_or(0),
+        Pattern::Cons(h, t) => max_var_in_pattern(h).max(max_var_in_pattern(t)),
     }
 }
 
@@ -1441,6 +1715,10 @@ fn collect_bound_vars(pat: &Pattern, out: &mut std::collections::HashSet<u32>) {
             for p in pats {
                 collect_bound_vars(p, out);
             }
+        }
+        Pattern::Cons(h, t) => {
+            collect_bound_vars(h, out);
+            collect_bound_vars(t, out);
         }
     }
 }
@@ -1526,6 +1804,16 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         Expr::BoolGuard(g) => check_guard_vars(g, bound),
         Expr::AndAlso(operands) | Expr::OrElse(operands) => {
             for e in operands {
+                check_expr_vars(e, bound)?;
+            }
+            Ok(())
+        }
+        // Trace special forms: `return_trace`/`exception_trace` take no
+        // operand; `{silent, Bool}` checks its operand.
+        Expr::ReturnTrace | Expr::ExceptionTrace => Ok(()),
+        Expr::Silent(a) => check_expr_vars(a, bound),
+        Expr::Seq(exprs) => {
+            for e in exprs {
                 check_expr_vars(e, bound)?;
             }
             Ok(())
@@ -2180,6 +2468,23 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
             }
             eval_expr(last, obj, bindings, env)
         }
+        // Trace special forms in non-trace-body position: produce their value
+        // (`true`) without the side effect. These are only reachable via
+        // `eval_trace_body`, which intercepts them BEFORE delegating here, so
+        // this arm is a defensive value-only fallback (e.g. a `{return_trace}`
+        // nested inside a tuple constructor, which OTP allows and which
+        // contributes only its `true` value).
+        Expr::ReturnTrace | Expr::ExceptionTrace => Some(crate::table::atom_term("true")),
+        Expr::Silent(_) => Some(crate::table::atom_term("true")),
+        // Body sequence: evaluate all, return last (guard-mode: no side
+        // effects collected; trace bodies go through `eval_trace_body`).
+        Expr::Seq(exprs) => {
+            let (last, init) = exprs.split_last()?;
+            for e in init {
+                eval_expr(e, obj, bindings, env)?;
+            }
+            eval_expr(last, obj, bindings, env)
+        }
     }
 }
 
@@ -2242,6 +2547,85 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
         // forms (not/and/or/is_record/... in body position), AndAlso/OrElse, and
         // the infallible forms (Var, Literal, MatchedObject, etc.).
         _ => eval_expr(e, obj, bindings, env).unwrap_or_else(exit_atom),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trace-body evaluation (DCOMP_TRACE; collects TraceActions side effects)
+// ---------------------------------------------------------------------------
+
+/// Evaluate a trace match-spec body expression, returning its value (the
+/// `pam_result`) and recording any trace special-form side effects in
+/// `actions`.
+///
+/// Trace bodies are top-level expressions; the trace special forms
+/// (`return_trace`, `exception_trace`, `silent`) appear here and set their
+/// flags on `actions` while evaluating to the atom `true` (OTP pushes
+/// `am_true` after the action opcode). Every non-trace form delegates to
+/// [`eval_expr_body`] so the matchCatch / 'EXIT'-substitution semantics are
+/// identical to the ETS body path -- one evaluator, two entry points.
+///
+/// OTP source: `db_prog_match` action opcodes `matchSetReturnTrace` /
+/// `matchSetExceptionTrace` / `matchSilent` (`erl_db_util.c:2770-3010`).
+fn eval_trace_body(
+    e: &Expr,
+    args: &Term,
+    bindings: &[Option<Term>],
+    env: &MatchEnv,
+    actions: &mut TraceActions,
+) -> Term {
+    match e {
+        Expr::ReturnTrace => {
+            actions.return_trace = true;
+            crate::table::atom_term("true")
+        }
+        Expr::ExceptionTrace => {
+            // `exception_trace` implies the return_from trace too (OTP sets
+            // MATCH_SET_EXCEPTION_TRACE, and erts_call_trace treats it as a
+            // superset of return tracing).
+            actions.exception_trace = true;
+            crate::table::atom_term("true")
+        }
+        Expr::Silent(operand) => {
+            // Evaluate the operand; `true` enables silent, `false` disables,
+            // any other value leaves the flag unchanged (a no-op), matching
+            // OTP's `matchSilent` (`erl_db_util.c:3004`).
+            if let Some(v) = eval_expr(operand, args, bindings, env)
+                && let Some(b) = term_as_bool(&v)
+            {
+                actions.silent = Some(b);
+            }
+            crate::table::atom_term("true")
+        }
+        // A body LIST of trace exprs: OTP evaluates each, the last is the
+        // pam_result; intermediate trace forms still fire their side effects.
+        // `compile_body` already reduces a body list to its LAST expression,
+        // so a multi-statement body with a leading `{return_trace}` arrives
+        // here pre-reduced. The tuple/cons constructors recurse so a
+        // `{return_trace}` nested in a constructed result still fires.
+        Expr::Tuple(exprs) => {
+            let elems: Vec<Term> = exprs
+                .iter()
+                .map(|ex| eval_trace_body(ex, args, bindings, env, actions))
+                .collect();
+            Term(Repr::Tuple(Box::new(elems)))
+        }
+        Expr::List(head, tail) => {
+            let h = eval_trace_body(head, args, bindings, env, actions);
+            let t = eval_trace_body(tail, args, bindings, env, actions);
+            Term(Repr::Cons(Box::new((h, t))))
+        }
+        // Body sequence: run every element (so intermediate trace forms fire
+        // their actions), return the last value as the pam_result.
+        Expr::Seq(exprs) => {
+            let mut last = crate::table::atom_term("true");
+            for ex in exprs {
+                last = eval_trace_body(ex, args, bindings, env, actions);
+            }
+            last
+        }
+        // Everything else: the ETS body evaluator (one shared engine).
+        _ => eval_expr_body(e, args, bindings, env),
     }
 }
 

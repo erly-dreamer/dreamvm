@@ -59,8 +59,10 @@ fn maybe_emit_call_trace(
     function: &str,
     arity: u32,
     args: &[Term],
-) {
-    use dreamvm_bif_erlang::trace::{call_trace_active, emit_call_event};
+) -> dreamvm_bif_erlang::trace::CallTraceDecision {
+    use dreamvm_bif_erlang::trace::{
+        CallTraceDecision, call_trace_active, emit_call_event_ms_silent,
+    };
     use dreamvm_process::trace_flags::{TRACE_ARITY_ONLY, TRACE_CALLS};
 
     // NOTE: `maybe_increment_call_count` is called by the caller (at the
@@ -69,32 +71,96 @@ fn maybe_emit_call_trace(
 
     let (trace_flags, tracer) = {
         let Some(proc) = table.get(current_pid) else {
-            return;
+            return CallTraceDecision::suppress();
         };
         (proc.flags.trace_flags, proc.flags.tracer.clone())
     };
 
     if trace_flags & TRACE_CALLS == 0 {
-        return;
+        return CallTraceDecision::suppress();
     }
+    // F_TRACE_SILENT mutes all call/return trace messages for this process
+    // (OTP: `erl_trace.c:1289`). A previously-run `{silent, true}` action set
+    // it; while set, no message fires. The match spec still runs so a
+    // `{silent, false}` action can clear it again -- handled below after the
+    // (suppressed) emit, which delivers nothing while silent.
+    let already_silent = trace_flags & dreamvm_process::trace_flags::TRACE_SILENT != 0;
     if !call_trace_active(trace_flags, module, function, arity) {
-        return;
+        return CallTraceDecision::suppress();
     }
     let Some(tracer_pid) = tracer else {
-        return;
+        return CallTraceDecision::suppress();
     };
 
-    let args_term = if trace_flags & TRACE_ARITY_ONLY != 0 {
-        Term(Repr::Int(arity as i64))
-    } else {
+    // The args list the trace message carries. With `arity` flag set OTP sends
+    // the arity integer, but the match-spec still runs against the real
+    // argument LIST (OTP: `erts_call_trace` matches `args`/`arity` regardless
+    // of `F_TRACE_ARITY_ONLY`, then builds the mfa_tuple with arity).
+    let real_args_list = {
         let mut list = Term::nil();
         for arg in args.iter().rev() {
             list = Term(Repr::Cons(Box::new((arg.clone(), list))));
         }
         list
     };
+    let msg_args = if trace_flags & TRACE_ARITY_ONLY != 0 {
+        Term(Repr::Int(arity as i64))
+    } else {
+        real_args_list.clone()
+    };
 
-    emit_call_event(table, current_pid, &tracer_pid, module, function, args_term);
+    // The match-spec evaluator: compile the stored spec for the TRACE dialect
+    // and run it against the call's argument list, reusing the shared
+    // `dreamvm-ets` engine (OTP shares `db_prog_match` between ETS + trace).
+    // The interpreter is the only layer that can see `dreamvm-ets` (L7) AND
+    // the L6 trace registry, so the evaluation closure lives here.
+    let env = dreamvm_ets::MatchEnv::for_caller(Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+        current_pid.clone(),
+    )))));
+    let eval_ms = |ms_term: &Term, args_list: &Term| -> CallTraceDecision {
+        let compiled = match dreamvm_ets::compile_trace_match_spec(ms_term) {
+            Ok(c) => c,
+            // A malformed stored spec should never reach here (trace_pattern/3
+            // validates at store time), but degrade to "emit unchanged" rather
+            // than crash the scheduler thread.
+            Err(_) => return CallTraceDecision::emit(),
+        };
+        let res = compiled.run_trace(args_list, &env);
+        CallTraceDecision {
+            emit: res.should_emit(),
+            message: res.appended_message(),
+            return_trace: res.actions.return_trace || res.actions.exception_trace,
+            exception_trace: res.actions.exception_trace,
+            silent: res.actions.silent,
+        }
+    };
+
+    // `already_silent` forces no message delivery for any session while still
+    // running every match spec (so a `{silent, false}` action can clear it).
+    let decision = emit_call_event_ms_silent(
+        table,
+        current_pid,
+        &tracer_pid,
+        module,
+        function,
+        msg_args,
+        already_silent,
+        &eval_ms,
+    );
+
+    // Apply the `silent` action to the tracee's PCB flags (OTP: `matchSilent`
+    // toggles `F_TRACE_SILENT` on the process, `erl_db_util.c:3004`).
+    if let Some(silent) = decision.silent
+        && let Some(proc) = table.get_mut(current_pid)
+    {
+        if silent {
+            proc.flags.trace_flags |= dreamvm_process::trace_flags::TRACE_SILENT;
+        } else {
+            proc.flags.trace_flags &= !dreamvm_process::trace_flags::TRACE_SILENT;
+        }
+    }
+
+    decision
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1305,40 @@ pub struct ReturnFrame {
     /// is `0`. The sentinel check in `op_return` / `tail_return_step` returns
     /// early before the restore, so the value is never used in those paths.
     pub caller_y_top: usize,
+    /// Return-trace arming for the CALLEE this frame returns from.
+    ///
+    /// `Some(mark)` when a `call`-trace match spec for the callee MFA ran the
+    /// `{return_trace}` or `{exception_trace}` action: on `Return`, the
+    /// interpreter emits `{trace, Pid, return_from, {M,F,Arity}, RetVal}` (and,
+    /// for an exception unwinding through this frame, `{trace, Pid,
+    /// exception_from, {M,F,Arity}, {Class,Value}}`). `None` for ordinary
+    /// (untraced) frames -- zero overhead.
+    ///
+    /// OTP: the `return_trace` / `exception_trace` continuation pointers BEAM
+    /// pushes on the stack, counted by `p->return_trace_frames`
+    /// (`erl_trace.c:1062`, `erts_trace_return`).
+    pub return_trace: Option<ReturnTraceMark>,
+}
+
+/// Records the callee MFA + tracer for a frame that requested a `return_from`
+/// (and optionally `exception_from`) trace via a `{return_trace}` /
+/// `{exception_trace}` match-spec action.
+///
+/// OTP: the per-frame return-trace state threaded through
+/// `erts_trace_return` / `erts_trace_exception` (`erl_trace.c:1062/1131`).
+#[derive(Debug, Clone)]
+pub struct ReturnTraceMark {
+    /// Callee module name (the function being returned FROM).
+    pub module: String,
+    /// Callee function name.
+    pub function: String,
+    /// Callee arity.
+    pub arity: u32,
+    /// The tracer pid to deliver `return_from` / `exception_from` to.
+    pub tracer: erly_symbols::Pid,
+    /// `true` when `{exception_trace}` (not just `{return_trace}`) was set, so
+    /// an exception unwinding through this frame emits `exception_from`.
+    pub exception: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -5120,6 +5220,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+            return_trace: None,
         });
         self.ip = entry_ip;
 
@@ -5310,6 +5411,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
                 return_module: Some(Arc::clone(&target_module)),
                 caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+                return_trace: None,
             });
             let result = loop {
                 match dispatch_loop::<P>(
@@ -5494,6 +5596,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+            return_trace: None,
         });
 
         // Obtain a separate BifTable reference for the recursive dispatch.
@@ -7139,6 +7242,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // tail-call path left (the `call_last K < frame_size` bug). Restoring
                 // `caller_y_top` here gives DREAM the same semantic as OTP's CP unwind.
                 self.process.y_top = frame.caller_y_top;
+
+                // O1: emit `return_from` when this frame was armed by a
+                // `{return_trace}` / `{exception_trace}` match-spec action on
+                // the call. OTP: `erts_trace_return` (`erl_trace.c:1062`) fires
+                // `{trace, Pid, return_from, {M,F,Arity}, RetVal}` BEFORE the
+                // `return_to` event. The return value is X[0].
+                if let Some(mark) = frame.return_trace
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    use dreamvm_bif_erlang::trace::emit_return_from_event;
+                    use dreamvm_process::trace_flags::TRACE_SILENT;
+                    let cur_pid = self.process.pid.inner().clone();
+                    let silent = ctx
+                        .table
+                        .get(&cur_pid)
+                        .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
+                        .unwrap_or(false);
+                    if !silent {
+                        let ret_val = self.process.x_regs[0].clone();
+                        emit_return_from_event(
+                            ctx.table,
+                            &cur_pid,
+                            &mark.tracer,
+                            &mark.module,
+                            &mark.function,
+                            mark.arity,
+                            ret_val,
+                        );
+                    }
+                }
+
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
@@ -7292,6 +7426,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        let target_ip = resolve_label(&self.cur_module, *label)?;
+
+        // O1: local-call trace. A `local` trace pattern (`dbg:tpl`, the most
+        // common form) fires on intra-module calls, which the BEAM compiler
+        // emits as a plain `call/2` (not `call_ext`). Resolve the callee MFA
+        // from the target label, run call_count + the match-spec-gated call
+        // trace, and arm `return_from` on the frame we push below.
+        //
+        // OTP: local-call breakpoints fire from the generic `call` path
+        // (`beam_bp.c::erts_generic_breakpoint`), the same gating
+        // `erts_call_trace` (`erl_trace.c:1173`) applies.
+        let mut return_trace_mark = None;
+        {
+            use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+            let mod_name = self.cur_module.name.atom().as_str().to_string();
+            let callee = self.cur_module.function_at_ip(target_ip);
+            if let Some(fi) = callee {
+                let func_name = fi.name.atom().as_str().to_string();
+                let callee_arity = fi.arity;
+                maybe_increment_call_count(&mod_name, &func_name, callee_arity);
+                if self.process.trace_flags != 0
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    let call_args: Vec<Term> = (0..callee_arity as usize)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    let cur_pid = self.process.pid.inner().clone();
+                    let decision = maybe_emit_call_trace(
+                        ctx.table,
+                        &cur_pid,
+                        &mod_name,
+                        &func_name,
+                        callee_arity,
+                        &call_args,
+                    );
+                    if decision.return_trace {
+                        let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
+                        if let Some(tracer) = tracer {
+                            return_trace_mark = Some(ReturnTraceMark {
+                                module: mod_name,
+                                function: func_name,
+                                arity: callee_arity,
+                                tracer,
+                                exception: decision.exception_trace,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // Always save self.cur_module so that cross-module tail calls inside
         // the callee (CallExtOnly) do not corrupt the module context
         // on return. In a purely same-module world `return_module: None`
@@ -7301,8 +7486,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_ip: self.process.ip + 1,
             return_module: Some(Arc::clone(&self.cur_module)),
             caller_y_top: self.process.y_top,
+            return_trace: return_trace_mark,
         });
-        self.process.ip = resolve_label(&self.cur_module, *label)?;
+        self.process.ip = target_ip;
         let _ = arity;
         Ok(DispatchStep::Continue)
     }
@@ -8767,6 +8953,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_ip: self.process.ip + 1,
                             return_module: Some(Arc::clone(&self.cur_module)),
                             caller_y_top: self.process.y_top,
+                            return_trace: None,
                         });
                     }
                     self.cur_module = target_mod;
@@ -8899,6 +9086,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_ip: self.process.ip + 1,
                         return_module: Some(Arc::clone(&self.cur_module)),
                         caller_y_top: self.process.y_top,
+                        return_trace: None,
                     });
                 }
                 self.cur_module = target_module;
@@ -9294,7 +9482,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && let Some(ctx) = self.proc_ctx.as_deref_mut()
                     {
                         let cur_pid = self.process.pid.inner().clone();
-                        maybe_emit_call_trace(
+                        // BIFs return synchronously (no ReturnFrame is pushed),
+                        // so the `return_trace` action cannot arm a return_from
+                        // here -- the call gating + `{message}` + `silent`
+                        // actions still apply. (return_from for traced BIFs is
+                        // a follow-on; O1 covers Erlang-function returns.)
+                        let _ = maybe_emit_call_trace(
                             ctx.table,
                             &cur_pid,
                             module_name,
@@ -9731,13 +9924,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         dest_arity,
                                                     );
                                                 }
+                                                // Match-spec decision for the
+                                                // call about to be made; arms
+                                                // `return_from` on the pushed
+                                                // frame when `{return_trace}` /
+                                                // `{exception_trace}` fired.
+                                                let mut return_trace_mark = None;
                                                 if self.process.trace_flags != 0 {
                                                     let call_args: Vec<Term> = (0..dest.arity
                                                         as usize)
                                                         .map(|i| self.process.x_regs[i].clone())
                                                         .collect();
                                                     let cur_pid = self.process.pid.inner().clone();
-                                                    maybe_emit_call_trace(
+                                                    let decision = maybe_emit_call_trace(
                                                         ctx.table,
                                                         &cur_pid,
                                                         module_name,
@@ -9745,6 +9944,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         dest_arity,
                                                         &call_args,
                                                     );
+                                                    if decision.return_trace {
+                                                        let tracer = ctx
+                                                            .table
+                                                            .get(&cur_pid)
+                                                            .and_then(|p| p.flags.tracer.clone());
+                                                        if let Some(tracer) = tracer {
+                                                            return_trace_mark =
+                                                                Some(ReturnTraceMark {
+                                                                    module: module_name.to_string(),
+                                                                    function: func_name.to_string(),
+                                                                    arity: dest_arity,
+                                                                    tracer,
+                                                                    exception: decision
+                                                                        .exception_trace,
+                                                                });
+                                                        }
+                                                    }
                                                 }
                                                 // ep-5: last_calls record now lives at the head of
                                                 // op_call_ext (covers BIF + user-module + intercept
@@ -9756,6 +9972,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         &self.cur_module,
                                                     )),
                                                     caller_y_top: self.process.y_top,
+                                                    return_trace: return_trace_mark,
                                                 });
                                                 self.cur_module = Arc::clone(target_mod);
                                                 self.process.ip = entry_ip;
@@ -9848,6 +10065,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 return_ip: self.process.ip + 1,
                                                 return_module: Some(Arc::clone(&self.cur_module)),
                                                 caller_y_top: self.process.y_top,
+                                                return_trace: None,
                                             });
                                             self.cur_module = handler_mod;
                                             self.process.ip = ip;
@@ -9928,6 +10146,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             return_ip: self.process.ip + 1,
                                             return_module: Some(Arc::clone(&self.cur_module)),
                                             caller_y_top: self.process.y_top,
+                                            return_trace: None,
                                         });
                                         self.cur_module = target_mod;
                                         self.process.ip = entry_ip;
@@ -13378,6 +13597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return_ip: self.process.ip + 1,
                                     return_module: Some(Arc::clone(&self.cur_module)),
                                     caller_y_top: self.process.y_top,
+                                    return_trace: None,
                                 });
                                 self.cur_module = Arc::clone(target_mod);
                                 self.process.ip = ip;
@@ -13479,6 +13699,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_ip: self.process.ip + 1,
                 return_module: Some(Arc::clone(&self.cur_module)),
                 caller_y_top: self.process.y_top,
+                return_trace: None,
             });
             let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             self.process.ip = entry_ip;
@@ -13738,6 +13959,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 None
                             },
                             caller_y_top: self.process.y_top,
+                            return_trace: None,
                         });
                         if cross_module {
                             self.cur_module = target_mod_arc;
@@ -19141,6 +19363,7 @@ mod tests {
                 return_ip: 0,
                 return_module: None,
                 caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+                return_trace: None,
             })
             .collect();
 
@@ -19208,6 +19431,7 @@ mod tests {
             return_ip: 0,
             return_module: None,
             caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+            return_trace: None,
         }];
 
         // error(my_reason, [1, 2]) -- the Args list for the top frame.
@@ -19303,6 +19527,7 @@ mod tests {
             return_ip: 0,
             return_module: None,
             caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+            return_trace: None,
         }];
 
         // The error_info map: an empty map #{} is a valid EEP-54 map term.

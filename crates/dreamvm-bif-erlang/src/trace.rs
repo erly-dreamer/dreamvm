@@ -1586,6 +1586,112 @@ pub fn emit_call_event(
     function: &str,
     args_list: Term,
 ) {
+    let _ = emit_call_event_ms(
+        table,
+        tracee,
+        pcb_tracer,
+        module,
+        function,
+        args_list,
+        &|_ms, _args| {
+            // No match-spec evaluator supplied: every active pattern fires
+            // unconditionally with no appended message (the pre-O1 behaviour,
+            // kept for callers that have no access to the ETS evaluator).
+            CallTraceDecision::emit()
+        },
+    );
+}
+
+/// The decision a trace match-spec yields for one traced call: whether to emit
+/// the `call` message, what (if anything) to append as the `match_spec_result`
+/// element, and the return-trace / silent actions.
+///
+/// Mirrors OTP's `erts_match_set_run_trace` outputs (`erl_trace.c:1266`): a
+/// `pam_result` term plus the `return_flags` bitmask. DREAM packages them into
+/// this struct so the L6 trace layer can act on the L7 ETS evaluator's verdict
+/// without depending on `dreamvm-ets` (which sits ABOVE this crate).
+#[derive(Debug, Clone, Default)]
+pub struct CallTraceDecision {
+    /// `true` when the trace `call` message should be emitted (OTP:
+    /// `pam_result != am_false`). `false` suppresses the message for this
+    /// session.
+    pub emit: bool,
+    /// Term to append to the trace tuple as `match_spec_result` (the
+    /// `{message, X}` PAM action). `None` for the plain `true` / no-op case.
+    pub message: Option<Term>,
+    /// `{return_trace}` requested -- the caller should arm a `return_from`
+    /// trace on this call's return frame.
+    pub return_trace: bool,
+    /// `{exception_trace}` requested -- arm `return_from` + `exception_from`.
+    pub exception_trace: bool,
+    /// `{silent, Bool}` requested -- toggle `F_TRACE_SILENT` on the tracee.
+    pub silent: Option<bool>,
+}
+
+impl CallTraceDecision {
+    /// The plain "emit unchanged" decision (no match-spec / `true` result).
+    pub fn emit() -> Self {
+        Self {
+            emit: true,
+            ..Default::default()
+        }
+    }
+
+    /// The "suppress" decision (`pam_result == am_false` or head mismatch).
+    pub fn suppress() -> Self {
+        Self::default()
+    }
+}
+
+/// `emit_call_event` with a match-spec evaluator callback.
+///
+/// `eval_ms(stored_ms_term, args_list) -> CallTraceDecision` is invoked once
+/// per session that has a stored match-spec (`MatchSpecValue::MatchSpec`) for
+/// this MFA. The callback lives in the interpreter (L7), which can reach the
+/// shared `dreamvm-ets` match-spec evaluator; this L6 function owns the
+/// session walk + message construction.
+///
+/// Returns the aggregated [`CallTraceDecision`] across all firing sessions so
+/// the caller can arm `return_from` / toggle `silent` on the process. (A pid
+/// has one PCB; OTP toggles `F_TRACE_SILENT` per-session, but DREAM's tracee
+/// flags are a PCB union, so we surface the OR of the sessions' actions.)
+///
+/// OTP: `erts_call_trace` (`erl_trace.c:1173`) runs the per-session match spec
+/// (`erts_match_set_run_trace`) and gates the `send_to_tracer` call on
+/// `pam_result`.
+pub fn emit_call_event_ms(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    pcb_tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    args_list: Term,
+    eval_ms: &dyn Fn(&Term, &Term) -> CallTraceDecision,
+) -> CallTraceDecision {
+    emit_call_event_ms_silent(
+        table, tracee, pcb_tracer, module, function, args_list, false, eval_ms,
+    )
+}
+
+/// `emit_call_event_ms` with an explicit `force_suppress` gate.
+///
+/// When `force_suppress` is `true` (the process is already in `F_TRACE_SILENT`
+/// mode), NO `call` message is delivered for any session, but each session's
+/// match spec still runs so that a `{silent, false}` action can clear silent
+/// mode for subsequent calls. The aggregated [`CallTraceDecision`] still
+/// carries the actions. OTP: `erl_trace.c:1289` re-reads `F_TRACE_SILENT`
+/// after the PAM run and returns 0 (no message) while it is set.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_call_event_ms_silent(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    pcb_tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    args_list: Term,
+    force_suppress: bool,
+    eval_ms: &dyn Fn(&Term, &Term) -> CallTraceDecision,
+) -> CallTraceDecision {
     // Compute arity from args_list length once; reused per-session.
     let arity = {
         let mut n = 0u32;
@@ -1597,15 +1703,16 @@ pub fn emit_call_event(
         n
     };
 
-    // Collect (session_id, tracer) pairs that should receive the event.
+    // Collect (tracer, decision) pairs for the sessions that should fire.
     //
     // call_count is NOT incremented here -- it is handled unconditionally by
-    // `maybe_increment_call_count` at the call dispatch site (OTP beam_bp.c model).
+    // `maybe_increment_call_count` at the call dispatch site (OTP beam_bp.c
+    // model).
     //
     // OTP: the session walk happens in `erts_call_trace` via the
     // `ErtsTracerRef` chain on the process; DREAM uses the registry's
     // per-session `tracees` map instead.
-    let emit_targets: Vec<ErlPid> = {
+    let emit_targets: Vec<(ErlPid, CallTraceDecision)> = {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
         let mut targets = Vec::new();
@@ -1628,41 +1735,79 @@ pub fn emit_call_event(
                     continue; // Process not registered with this session.
                 };
 
-            // Check whether the MFA is actively traced in this session.
-            if !registry_mfa_trace_active(reg, module, function, arity) {
-                continue;
-            }
+            // Look up the pattern for this MFA in this session (probe order:
+            // exact -> arity-wildcard -> func-wildcard -> catch-all).
+            let decision = match registry_mfa_pattern(reg, module, function, arity) {
+                // No patterns at all on this session: TRACE_CALLS flag alone
+                // means "trace all calls" unconditionally (OTP semantics).
+                None => CallTraceDecision::emit(),
+                // An explicit pattern matched.
+                Some(MatchSpecValue::Disable) => continue,
+                Some(MatchSpecValue::Enable) => CallTraceDecision::emit(),
+                // A real match-spec: evaluate it against the args via the
+                // interpreter-supplied evaluator (the shared ETS engine).
+                Some(MatchSpecValue::MatchSpec(ms_term)) => {
+                    let d = eval_ms(ms_term, &args_list);
+                    if !d.emit {
+                        // pam_result == am_false: suppress this session's
+                        // message, but still surface return_trace/silent --
+                        // OTP returns return_flags even on am_false
+                        // (`erl_trace.c:1273`). Carry the decision forward so
+                        // the aggregate reflects it.
+                        targets.push((session_tracer, d));
+                        continue;
+                    }
+                    d
+                }
+            };
 
-            targets.push(session_tracer);
+            targets.push((session_tracer, decision));
         }
         targets
     };
 
-    // Build the trace message once and deliver to each target tracer.
-    // `args_list` is cloned for each additional target beyond the first.
-    if emit_targets.is_empty() {
-        return;
+    // Aggregate the return-trace / silent actions across sessions for the
+    // caller (the PCB carries one set of flags).
+    let mut aggregate = CallTraceDecision::suppress();
+    for (_, d) in &emit_targets {
+        aggregate.return_trace |= d.return_trace;
+        aggregate.exception_trace |= d.exception_trace;
+        if let Some(s) = d.silent {
+            aggregate.silent = Some(s);
+        }
+        aggregate.emit |= d.emit;
     }
 
-    let mfa_tuple = Term(Repr::Tuple(Box::new(vec![
-        atom_named(module),
-        atom_named(function),
-        args_list,
-    ])));
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("call"),
-        mfa_tuple,
-    ])));
-
-    // Deliver to all session tracers.  Duplicates are possible if two sessions
-    // share the same tracer; OTP has the same behaviour (each session fires
-    // independently -- the tracer receives one message per session).
-    for session_tracer in emit_targets {
+    // Build + deliver the trace message per firing session. A session whose
+    // decision suppressed (emit == false), or a process in silent mode,
+    // contributes only its actions -- no message is delivered.
+    for (session_tracer, decision) in &emit_targets {
+        if !decision.emit || force_suppress {
+            continue;
+        }
+        let mfa_tuple = Term(Repr::Tuple(Box::new(vec![
+            atom_named(module),
+            atom_named(function),
+            args_list.clone(),
+        ])));
+        // Base 4-tuple; append the match_spec_result (the {message,X} term)
+        // as a 5th element when present, matching OTP's default tracer NIF
+        // (`erl_tracer_nif.c:206`: append `match_spec_result` when != am_true).
+        let mut elems = vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("call"),
+            mfa_tuple,
+        ];
+        if let Some(msg) = &decision.message {
+            elems.push(msg.clone());
+        }
+        let msg = Term(Repr::Tuple(Box::new(elems)));
         // Use `deliver_external` so a Waiting tracer process is woken up.
-        table.deliver_external(&session_tracer, msg.clone());
+        table.deliver_external(session_tracer, msg);
     }
+
+    aggregate
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,6 +1843,56 @@ pub fn emit_return_to_event(
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
+
+// ---------------------------------------------------------------------------
+// emit_return_from_event -- called by op_return when a frame was return-traced
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Tracee, return_from, {M, F, Arity}, RetVal}` event.
+///
+/// Fired by the interpreter's `Return` path when the popped frame was armed by
+/// a `{return_trace}` / `{exception_trace}` match-spec action on the original
+/// call. `module`/`function`/`arity` identify the function being returned FROM
+/// (the callee), and `ret_val` is its return value.
+///
+/// OTP: `erts_trace_return` (`erl_trace.c:1062`) builds the 5-tuple
+/// `{trace, Pid, return_from, {M,F,Arity}, RetVal}` (or `trace_ts` with a
+/// timestamp flag -- the timestamp variant is O2).
+pub fn emit_return_from_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    arity: u32,
+    ret_val: Term,
+) {
+    let mfa = Term(Repr::Tuple(Box::new(vec![
+        atom_named(module),
+        atom_named(function),
+        Term(Repr::Int(arity as i64)),
+    ])));
+    let msg = Term(Repr::Tuple(Box::new(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+        atom_named("return_from"),
+        mfa,
+        ret_val,
+    ])));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// NOTE: `exception_from` emission (the 5-tuple `{trace, Pid, exception_from,
+// {M,F,Arity}, {Class,Value}}` from OTP's `erts_trace_exception`,
+// `erl_trace.c:1131`) is the follow-on half of `{exception_trace}`: it fires
+// as an exception unwinds through each return-traced frame, which hooks the
+// catch-search unwind path (a separate, risk-bearing change). O1 lands the
+// `{exception_trace}` compile + arming + the `return_from`-on-normal-return
+// half (exception_trace is a strict superset of return_trace -- a function
+// that returns normally produces `return_from` under both). The on-raise
+// `exception_from` emission is sequenced with the unwind wiring in
+// `docs/design/beam-observability-surface.md` section 9.
 
 // ---------------------------------------------------------------------------
 // emit_send_event -- called by the interpreter's op_send hook
@@ -1937,6 +2132,71 @@ pub fn call_trace_active(
 /// Probe order: exact MFA, arity-wildcard, function-wildcard, catch-all.
 /// Returns `true` when the first matching entry is not `Disable`, or when
 /// the registry has no patterns at all (flag alone is sufficient).
+/// Return the [`MatchSpecValue`] that governs `(module, function, arity)` in
+/// `reg`, using the same probe order as [`registry_mfa_trace_active`]:
+/// exact MFA -> arity-wildcard -> function-wildcard -> catch-all.
+///
+/// `None` means "no pattern covers this MFA". When the registry has NO
+/// patterns at all, `None` is also returned -- the caller treats that as
+/// "trace all calls" (the `TRACE_CALLS` flag alone is sufficient). When the
+/// registry has patterns but none cover this MFA, `None` is likewise returned
+/// and the caller must NOT trace (explicit patterns are whitelists); the
+/// caller distinguishes the two cases via `reg.patterns.is_empty()` upstream
+/// (it has already passed the `tracees` TRACE_CALLS gate).
+///
+/// OTP: the per-function breakpoint lookup in `erts_call_trace` /
+/// `erts_bif_trace_pattern_helper`.
+fn registry_mfa_pattern<'a>(
+    reg: &'a TraceRegistry,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> Option<&'a MatchSpecValue> {
+    if reg.patterns.is_empty() {
+        // No patterns: TRACE_CALLS alone traces everything -> caller emits.
+        return None;
+    }
+    let exact = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    if let Some(msv) = reg.patterns.get(&exact) {
+        return Some(msv);
+    }
+    let wild_arity = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_arity) {
+        return Some(msv);
+    }
+    let wild_func = MfaKey {
+        module: module.to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_func) {
+        return Some(msv);
+    }
+    let wild_all = MfaKey {
+        module: "$all$".to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_all) {
+        return Some(msv);
+    }
+    // Patterns exist but none cover this MFA: caller must NOT trace. Return a
+    // sentinel Disable so the caller's `Some(Disable) => continue` arm fires.
+    Some(&DISABLE_SENTINEL)
+}
+
+/// Shared `Disable` value returned by [`registry_mfa_pattern`] when patterns
+/// exist but none cover the queried MFA (explicit-whitelist semantics).
+static DISABLE_SENTINEL: MatchSpecValue = MatchSpecValue::Disable;
+
 fn registry_mfa_trace_active(
     reg: &TraceRegistry,
     module: &str,

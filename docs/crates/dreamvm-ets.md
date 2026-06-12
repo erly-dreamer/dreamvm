@@ -13,6 +13,19 @@ variants and a `BTreeMap` for `ordered_set`. Each table carries a table-level
 `RwLock`. Also implements the match-spec compiler and evaluator, the
 heir/give_away protocol, and owner-exit signaling.
 
+The match-spec engine is **shared with tracing** (observability O1),
+mirroring OTP's single `db_prog_match` serving both ETS `select` and
+`erlang:trace_pattern/3,4`. `compile_match_spec` / `MatchSpec::run` is the
+ETS (table) dialect; `compile_trace_match_spec` / `MatchSpec::run_trace`
+(returning a `TraceMatchResult` + `TraceActions`) is the trace dialect.
+The trace dialect adds the body special forms (`{message, X}`,
+`{return_trace}`, `{exception_trace}`, `{silent, Bool}`) behind a
+thread-local dialect flag (OTP's `DCOMP_TRACE` gate), and the engine gained
+list (cons) match-head patterns + an empty-body `[]` form (the
+`dbg:tp(M,F,A,[])` default, pam_result = `true`) that ETS heads never
+exercised. The interpreter (L7, sees both ETS and the L6 trace registry)
+drives `run_trace` at the traced call site; see `docs/crates/dreamvm-interp.md`.
+
 ### Design background
 
 OTP's ETS implementation lives in `erts/emulator/beam/erl_db*.c`. Key behavioral

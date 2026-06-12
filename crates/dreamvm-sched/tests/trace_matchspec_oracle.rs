@@ -1,0 +1,396 @@
+//! Differential trace oracle for trace match-spec EVALUATION (observability O1).
+//!
+//! DREAM stores trace match-specs (`erlang:trace_pattern/3`) AND now evaluates
+//! them at the traced call site, reusing the shared `dreamvm-ets` match-spec
+//! engine (mirroring OTP's `db_prog_match`, shared between ETS `select` and
+//! tracing). This oracle drives a REAL traced execution of the
+//! `trace_matchspec.beam` fixture and asserts the exact sequence of trace
+//! messages a tracer receives matches what OTP 29.0.1 produces for the same
+//! match spec.
+//!
+//! ## Why this is a real-`.beam` oracle, not a mock
+//!
+//! The tracee is the committed `trace_matchspec.beam` fixture, compiled from
+//! `crates/dreamvm-test-fixtures/sources/trace_matchspec.erl` against the
+//! `mise.toml`-pinned OTP 29.0.1 (`cargo xtask gen-fixtures` +
+//! `check-fixture-provenance`). The interpreter runs the real bytecode, the
+//! real call-trace dispatch fires the real match-spec evaluator, and we assert
+//! on the actual trace tuples delivered to a tracer process's mailbox. A test
+//! that asserted on the evaluator's `TraceMatchResult` directly would be
+//! testing the engine, not the VM -- the anti-pattern this oracle avoids.
+//!
+//! ## Expected sequences (probed against OTP 29.0.1)
+//!
+//! The workload (`trace_matchspec:run_classify/0`) calls `classify/1` three
+//! times in a deterministic order: `classify(5)`, `classify(0)`,
+//! `classify(-3)`, returning `positive` / `zero` / `negative`. A tracer
+//! collects every `{trace, Pid, ...}` message in order. Pids are pinned
+//! structurally (asserted as "a pid", not an exact number), per the design's
+//! oracle strategy (section 7).
+//!
+//! | scenario        | match spec                              | OTP messages |
+//! | --------------- | --------------------------------------- | ------------ |
+//! | guard_gate      | `[{['$1'],[{'>','$1',0}],[]}]`           | 1: call [5]  |
+//! | return_trace    | `[{'_',[],[{return_trace}]}]`            | 6: call+return_from x3 |
+//! | message         | `[{'_',[],[{message,matched}]}]`         | 3: call,...,matched (5-tuple) |
+//! | message_false   | `[{['$1'],[{'<','$1',0}],[{message,false}]}]` | 0 (false suppresses) |
+//!
+//! OTP source: `erts/emulator/beam/erl_db_util.c` (`db_prog_match`),
+//! `erl_trace.c` (`erts_call_trace` / `erts_trace_return`),
+//! `erts/emulator/nifs/common/erl_tracer_nif.c` (the trace tuple shape: a
+//! `match_spec_result` term is appended when not `am_true`).
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_erlang::trace::{MatchSpecValue, MfaKey};
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+fn atom(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+}
+
+fn int(n: i64) -> Term {
+    Term(Repr::Int(n))
+}
+
+fn tuple(elems: Vec<Term>) -> Term {
+    Term(Repr::Tuple(Box::new(elems)))
+}
+
+fn cons(head: Term, tail: Term) -> Term {
+    Term(Repr::Cons(Box::new((head, tail))))
+}
+
+fn list(items: Vec<Term>) -> Term {
+    let mut l = Term::nil();
+    for it in items.into_iter().rev() {
+        l = cons(it, l);
+    }
+    l
+}
+
+/// Build a scheduler with the `trace_matchspec` fixture loaded; returns
+/// `(sched, module)`.
+fn build_sched() -> (Scheduler, DreamModule) {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("trace_matchspec");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower module");
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    sched.register_module(Arc::new(module.clone()));
+    (sched, module)
+}
+
+/// Install a `trace_pattern({trace_matchspec, classify, 1}, MatchSpec, [local])`
+/// pattern in the scheduler's VM registry (the same registry the interpreter
+/// reads during dispatch).
+fn install_pattern(sched: &Scheduler, ms_term: Term) {
+    let vm = sched.vm_registries();
+    let mut map = vm.trace.write().unwrap();
+    let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
+    reg.patterns.insert(
+        MfaKey {
+            module: "trace_matchspec".to_string(),
+            function: "classify".to_string(),
+            arity: 1,
+        },
+        MatchSpecValue::MatchSpec(ms_term),
+    );
+    // Bump the per-VM "sessions with patterns" fast-path counter so
+    // `call_trace_active` does the pattern lookup instead of trace-all.
+    dreamvm_bif_erlang::trace::session_pattern_count_delta(1);
+}
+
+/// Run `trace_matchspec:run_classify/0` with TRACE_CALLS + the given pattern,
+/// returning the ordered trace messages delivered to the tracer.
+fn run_scenario(ms_term: Term) -> Vec<Term> {
+    let (mut sched, module) = build_sched();
+
+    // A tracer process that simply parks: spawn an entry that immediately
+    // waits forever so it never consumes its mailbox. We then read its mailbox
+    // directly after the run.
+    let tracer_pid = spawn_parked(&mut sched);
+
+    install_pattern(&sched, ms_term);
+
+    let run_fn = sched.atom_table().intern("run_classify").expect("intern");
+    let tracee_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_CALLS + tracer on the tracee before its first slot.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&tracee_pid)
+            .expect("tracee exists");
+        proc.flags.trace_flags |= dreamvm_process::trace_flags::TRACE_CALLS;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // Register the tracee in the default session's tracees map so the session
+    // walk resolves the per-session tracer (mirrors erlang:trace/3).
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0);
+        reg.tracees.insert(
+            tracee_pid.clone(),
+            (
+                dreamvm_process::trace_flags::TRACE_CALLS,
+                tracer_pid.clone(),
+            ),
+        );
+    }
+
+    // Drive until the tracee exits.
+    for _ in 0..50_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == tracee_pid => break,
+            RunResult::Exception(pid, err) if pid == tracee_pid => {
+                panic!("tracee raised: {err:?}");
+            }
+            RunResult::Drained => break,
+            _ => {}
+        }
+    }
+
+    // Read the tracer's mailbox in order (it never consumed).
+    sched
+        .process_table_mut()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .mailbox
+        .peek_all()
+}
+
+/// Spawn a process that parks immediately (waits forever), so its mailbox
+/// accumulates trace messages without being consumed.
+fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
+
+    let at = sched.atom_table();
+    let mod_name = at.intern("parked_tracer").expect("intern");
+    let func_name = at.intern("run").expect("intern");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        // Never remove: jump back to wait. (LoopRec fail -> Label 2 -> Wait.)
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let m = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    sched.register_module(Arc::new(m.clone()));
+    sched.spawn(
+        m,
+        EntryPoint {
+            function: func_name,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Assertion helpers -- pids pinned structurally
+// ---------------------------------------------------------------------------
+
+/// Assert `t` is a pid (structural pin: the exact pid number is not asserted).
+fn assert_is_pid(t: &Term) {
+    assert!(matches!(&t.0, Repr::Pid(_)), "expected a pid, got {t:?}");
+}
+
+fn assert_atom(t: &Term, expected: &str) {
+    match &t.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+        other => panic!("expected atom {expected}, got {other:?}"),
+    }
+}
+
+/// Assert a `{trace, Pid, call, {trace_matchspec, classify, [Arg]}}` tuple,
+/// returning nothing -- just validates the shape + the single integer arg.
+fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
+    let Repr::Tuple(elems) = &t.0 else {
+        panic!("expected trace tuple, got {t:?}");
+    };
+    let want_len = if expected_appended.is_some() { 5 } else { 4 };
+    assert_eq!(elems.len(), want_len, "call tuple arity: {t:?}");
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "call");
+    // mfa_tuple: {trace_matchspec, classify, [Arg]}
+    let Repr::Tuple(mfa) = &elems[3].0 else {
+        panic!("expected mfa tuple, got {:?}", elems[3]);
+    };
+    assert_eq!(mfa.len(), 3);
+    assert_atom(&mfa[0], "trace_matchspec");
+    assert_atom(&mfa[1], "classify");
+    // args list [Arg]
+    let Repr::Cons(cell) = &mfa[2].0 else {
+        panic!("expected args list, got {:?}", mfa[2]);
+    };
+    assert!(
+        matches!(&cell.0.0, Repr::Int(n) if *n == expected_arg),
+        "arg: {:?}",
+        cell.0
+    );
+    assert!(matches!(cell.1.0, Repr::Nil), "args must be single-element");
+    if let Some(app) = expected_appended {
+        assert_atom(&elems[4], app);
+    }
+}
+
+fn assert_return_from(t: &Term, expected_ret: &str) {
+    let Repr::Tuple(elems) = &t.0 else {
+        panic!("expected return_from tuple, got {t:?}");
+    };
+    assert_eq!(elems.len(), 5, "return_from tuple arity: {t:?}");
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "return_from");
+    let Repr::Tuple(mfa) = &elems[3].0 else {
+        panic!("expected mfa tuple");
+    };
+    assert_eq!(mfa.len(), 3);
+    assert_atom(&mfa[0], "trace_matchspec");
+    assert_atom(&mfa[1], "classify");
+    assert!(matches!(&mfa[2].0, Repr::Int(1)), "arity must be 1");
+    assert_atom(&elems[4], expected_ret);
+}
+
+// ---------------------------------------------------------------------------
+// The match spec terms (built to match the OTP-probed scenarios)
+// ---------------------------------------------------------------------------
+
+fn ms_guard_gate() -> Term {
+    // [{['$1'], [{'>','$1',0}], []}]
+    let head = list(vec![atom("$1")]);
+    let guard = list(vec![tuple(vec![atom(">"), atom("$1"), int(0)])]);
+    let body = Term::nil();
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_return_trace() -> Term {
+    // [{'_', [], [{return_trace}]}]
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("return_trace")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_message() -> Term {
+    // [{'_', [], [{message, matched}]}]
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("message"), atom("matched")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_message_false() -> Term {
+    // [{['$1'], [{'<','$1',0}], [{message, false}]}]
+    let head = list(vec![atom("$1")]);
+    let guard = list(vec![tuple(vec![atom("<"), atom("$1"), int(0)])]);
+    let body = list(vec![tuple(vec![atom("message"), atom("false")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+// ---------------------------------------------------------------------------
+// Oracle tests
+// ---------------------------------------------------------------------------
+
+/// A guard match spec gates whether the `call` event fires. OTP 29.0.1: only
+/// `classify(5)` (N > 0) is traced -> exactly one `call` message.
+#[test]
+fn oracle_guard_gates_call_event() {
+    let msgs = run_scenario(ms_guard_gate());
+    assert_eq!(
+        msgs.len(),
+        1,
+        "guard `N > 0` should trace only classify(5); got {msgs:?}"
+    );
+    assert_call(&msgs[0], 5, None);
+}
+
+/// `{return_trace}` emits a `return_from` carrying the return value after each
+/// traced call. OTP 29.0.1: 6 messages, call+return_from interleaved.
+#[test]
+fn oracle_return_trace_emits_return_from() {
+    let msgs = run_scenario(ms_return_trace());
+    assert_eq!(
+        msgs.len(),
+        6,
+        "expected 3 call + 3 return_from; got {msgs:?}"
+    );
+    assert_call(&msgs[0], 5, None);
+    assert_return_from(&msgs[1], "positive");
+    assert_call(&msgs[2], 0, None);
+    assert_return_from(&msgs[3], "zero");
+    assert_call(&msgs[4], -3, None);
+    assert_return_from(&msgs[5], "negative");
+}
+
+/// `{message, X}` appends `X` to the `call` trace tuple (a 5-tuple). OTP
+/// 29.0.1: 3 call messages, each ending in the atom `matched`.
+#[test]
+fn oracle_message_action_appends_match_spec_result() {
+    let msgs = run_scenario(ms_message());
+    assert_eq!(msgs.len(), 3, "expected 3 call messages; got {msgs:?}");
+    assert_call(&msgs[0], 5, Some("matched"));
+    assert_call(&msgs[1], 0, Some("matched"));
+    assert_call(&msgs[2], -3, Some("matched"));
+}
+
+/// `{message, false}` suppresses the `call` event entirely (OTP: pam_result ==
+/// am_false -> no message). The guard `N < 0` matches only `classify(-3)`, but
+/// `{message,false}` suppresses even that. OTP 29.0.1: 0 messages.
+#[test]
+fn oracle_message_false_suppresses_call_event() {
+    let msgs = run_scenario(ms_message_false());
+    assert_eq!(
+        msgs.len(),
+        0,
+        "`{{message,false}}` must suppress all call events; got {msgs:?}"
+    );
+}

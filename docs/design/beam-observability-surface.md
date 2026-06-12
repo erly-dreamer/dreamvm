@@ -32,7 +32,7 @@ backlog entries suggested. Verified against the tree on
 | ----------------------------------------- | ------- |
 | `erlang:trace/3` (legacy + `all`/`new`/`existing`) | LANDED  |
 | `erlang:trace/4` (OTP-27 sessions)        | LANDED  |
-| `erlang:trace_pattern/3,4`                | LANDED (match-spec stored, not evaluated) |
+| `erlang:trace_pattern/3,4`                | LANDED (match-spec stored AND evaluated -- O1) |
 | `erlang:trace_info/2`                     | LANDED  |
 | Trace flags emitting end-to-end: `call`, `return_to`, `send`, `receive`, `procs` (spawn+exit), `gc` (minor+major) | LANDED  |
 | `call_count` accumulator (`:tprof`/`:cprof`) | LANDED  |
@@ -103,10 +103,14 @@ requires them.
 
 ### `trace_pattern/3` and match specs
 
-This is the **largest remaining trace gap.** DREAM parses the match
-spec and stores it, but `MatchSpec(_)` is treated as a plain `Enable`
-(`trace.rs` ~line 944) -- the guard/action body is never evaluated at
-the call site. OTP's trace match specs
+This was the **largest remaining trace gap; closed by O1.** DREAM parsed
+the match spec and stored it, but `MatchSpec(_)` was treated as a plain
+`Enable` -- the guard/action body was never evaluated at the call site.
+O1 wires the stored spec through the shared `dreamvm-ets` evaluator
+(TRACE dialect) at the call site, gating the `call` event on the guard
+result and running the `{message}` / `{return_trace}` / `{exception_trace}`
+/ `{silent}` actions (see section 8 item 1 / section 9 O1). OTP's trace
+match specs
 (`~/github/erlang/otp/erts/emulator/beam/erl_db_util.c`, the
 `db_prog_match` engine shared with ETS) gate whether the trace event
 fires and run actions (`{message, ...}`, `{return_trace}`,
@@ -367,7 +371,11 @@ ADR-0008 regeneration-is-audited rule.
    actions). Reuse the ETS match-spec evaluator; add the trace actions
    (`return_trace`, `exception_trace`, `message`, `caller`, `silent`,
    `enable_trace`/`disable_trace`, `process_dump`). *Largest gap;
-   unblocks correct `:dbg`/`:recon` call tracing.*
+   unblocks correct `:dbg`/`:recon` call tracing.* **LANDED (O1):
+   guards + `{message}` + `{return_trace}` + `{exception_trace}` (normal-
+   return half) + `{silent}` via the shared TRACE-dialect ETS engine.
+   `caller`/`enable_trace`/`disable_trace`/`process_dump` +
+   `exception_from`-on-raise sequenced with O4's layer-7 snapshot.**
 2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
    `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
 3. **Scheduler trace events** (`running`/`exiting` -> `in`/`out`
@@ -432,12 +440,35 @@ ADR-0008 regeneration-is-audited rule.
 Sequenced so each chunk is a cohesive commit (or small series) with a
 real-`.beam`-fixture gate. Dependencies noted.
 
-- **O1 -- Trace match-spec evaluation.** Reuse the `dreamvm-ets`
-  match-spec evaluator for `trace_pattern/3,4`; implement the trace
-  actions (`return_trace`, `exception_trace`, `message`, `caller`,
-  `silent`, `enable_trace`/`disable_trace`, `process_dump`). Gate:
-  `:dbg`/`recon_trace` call-trace fixtures show conditional firing +
-  return values. *Highest priority; unblocks O5's `:dbg` smoke.*
+- **O1 -- Trace match-spec evaluation. LANDED.** The `dreamvm-ets`
+  match-spec engine grew a TRACE dialect (`compile_trace_match_spec` +
+  `MatchSpec::run_trace` -> `TraceMatchResult`), shared with ETS exactly as
+  OTP shares `db_prog_match` (one compiler/evaluator; the trace body forms
+  gate on a thread-local dialect flag, mirroring `DCOMP_TRACE`). The engine
+  gained the two pieces a trace head needs that ETS heads never exercised:
+  list (cons) match-head patterns (`['$1', '$2']` matched against the
+  argument list) and an empty-body `[]` form (the `dbg:tp(M,F,A,[])`
+  default, pam_result = `true`). The interpreter -- the only layer that can
+  see both `dreamvm-ets` (L7) and the L6 trace registry -- compiles + runs
+  the stored spec against the call's argument list at the call site and
+  threads the verdict into `emit_call_event_ms`, which gates the
+  `{trace, Pid, call, {M,F,Args}}` message and appends a `{message, X}`
+  result as a 5th tuple element (matching the default tracer NIF). Actions
+  implemented: `{message, X}` (append; `{message, false}` suppresses),
+  `{return_trace}` (emit `{trace, Pid, return_from, {M,F,Arity}, RetVal}` on
+  the call's `Return`, armed on the pushed `ReturnFrame` for BOTH the local
+  `call` and the `call_ext` paths), `{exception_trace}` (superset of
+  `return_trace` on a normal return), and `{silent, Bool}` (toggles
+  `F_TRACE_SILENT`, which mutes call/return messages). The differential
+  oracle (`dreamvm-sched/tests/trace_matchspec_oracle.rs`) drives a real
+  traced run of the committed `trace_matchspec.beam` fixture and asserts the
+  exact message sequence OTP 29.0.1 produces for the guard-gate /
+  return_trace / message / message-false scenarios (pids pinned
+  structurally). *Follow-on (sequenced, not deferred): the
+  `exception_from`-on-raise half of `{exception_trace}` hooks the catch-
+  search unwind path; the `caller`, `enable_trace`/`disable_trace`, and
+  `process_dump` actions need the O4 layer-7 snapshot (frame/stack reach)
+  and land with it. Unblocks O5's `:dbg` smoke.*
 - **O2 -- Trace event completeness.** Timestamp flags (`trace_ts`
   5-tuple), `running`/`exiting` scheduler events at slot boundaries,
   the remaining `procs` sub-events (link/unlink/register/...),

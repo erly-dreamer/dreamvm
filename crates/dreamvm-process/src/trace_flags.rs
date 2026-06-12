@@ -69,6 +69,12 @@ pub const TRACE_SOL: u32 = 1 << 8;
 /// OTP: `F_TRACE_SOL1 = F_TRACE_FLAG(6)` = 1 << 9.
 pub const TRACE_SOL1: u32 = 1 << 9;
 
+/// Silent tracing: while set, the process emits NO call/return/exception
+/// trace messages. Toggled by the `{silent, Bool}` match-spec action.
+///
+/// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(0)` = 1 << 3 (`erl_process.h`).
+pub const TRACE_SILENT: u32 = 1 << 3;
+
 /// Bitmask of all tracee-settable flags.
 ///
 /// OTP: `TRACEE_FLAGS` from `erl_process.h`.

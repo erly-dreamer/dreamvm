@@ -535,6 +535,10 @@ static MAX_HEAP_SIZE_MONITOR_DOWN_BEAM: &[u8] =
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
+// Observability O1: trace match-spec EVALUATION (guard gating, return_trace,
+// message). Driven by the O1 differential trace oracle.
+static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec.beam");
+
 // ---------------------------------------------------------------------------
 // gen_event verification probe (v0.6 investigation).
 //
@@ -951,6 +955,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tcp_active_with_trap_waiting" => TCP_ACTIVE_WITH_TRAP_WAITING_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
+        "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
@@ -1143,6 +1148,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "telemetry_attach_many_probe",
         "telemetry_handler_fire_probe",
         "trace_events",
+        "trace_matchspec",
         "trim_test",
         "try_catch_test",
         "unlink_ack_protocol",

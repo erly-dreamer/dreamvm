@@ -68,16 +68,39 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 ## v0.6 Chain B -- call event hook
 
 **`maybe_emit_call_trace` free function** -- inserted at the `CallExt` /
-`CallExtOnly` BIF-dispatch site AND at the user-module cross-call path in
-`op_call_ext`. Checks `Process::flags.trace_flags & TRACE_CALLS`; if set,
-calls `dreamvm_bif_erlang::trace::call_trace_active` to test the MFA against
-the `TRACE_REGISTRY`, then calls `emit_call_event` to send
-`{trace, Tracee, call, {M, F, Args}}` to the tracer's mailbox.
+`CallExtOnly` BIF-dispatch site, the user-module cross-call path in
+`op_call_ext`, AND the intra-module `op_call` path (local `call/2`, which a
+`dbg:tpl` `local` pattern fires on -- the BEAM compiler emits intra-module
+calls as `call`, not `call_ext`). Checks `Process::flags.trace_flags &
+TRACE_CALLS`; if set, calls `dreamvm_bif_erlang::trace::call_trace_active` to
+test the MFA against the `TRACE_REGISTRY`, then calls `emit_call_event_ms`,
+returning a `CallTraceDecision`.
 
 Free function shape (not a method on `Dispatcher`) to satisfy Rust's borrow
 checker: the `CallExt` dispatch path borrows `self.proc_ctx` before calling
 the hook, so the hook receives `ctx.table` and `current_pid` as separate
 arguments.
+
+**v0.6 observability O1 -- trace match-spec EVALUATION.** `maybe_emit_call_trace`
+no longer fires unconditionally: it passes an evaluator closure to
+`emit_call_event_ms` that compiles the stored trace match spec via
+`dreamvm_ets::compile_trace_match_spec` and runs it (`MatchSpec::run_trace`)
+against the call's argument list -- the shared ETS engine, exactly as OTP
+shares `db_prog_match`. The interpreter is the sharing point because it is the
+only layer that can see `dreamvm-ets` (L7) AND the L6 trace registry. The
+returned `CallTraceDecision` gates the `call` event, appends a `{message, X}`
+result as a 5th tuple element, toggles `F_TRACE_SILENT`, and -- when
+`{return_trace}` / `{exception_trace}` fired -- arms a `ReturnTraceMark` on the
+`ReturnFrame` the call pushes (`op_call` and the `op_call_ext` user-module
+path). On `Return`, `op_return` reads the mark and emits
+`{trace, Pid, return_from, {M,F,Arity}, RetVal}` (OTP `erts_trace_return`),
+unless the process is in silent mode. Tail calls reuse the frame and so do not
+arm per-iteration return traces -- the same limitation as OTP's
+last-call-optimised return tracing (no CP is pushed). The
+`exception_from`-on-raise half of `{exception_trace}` is the documented
+follow-on (hooks the catch-search unwind path). The differential oracle is
+`dreamvm-sched/tests/trace_matchspec_oracle.rs` (real `trace_matchspec.beam`
+run, OTP-29.0.1-probed sequences).
 
 **Deferred call-event sites (with engineering reasons):**
 
