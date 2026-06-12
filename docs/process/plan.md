@@ -63,20 +63,37 @@ BIF batches, prim_file, the zlib family, EdDSA, mTLS, port-exit,
 jiffy, re/unicode), and daemon/shell UX hygiene -- fixing a long run
 of real BEAM divergences along the way.
 
-**What remains is NOT 4-way-parallel-shaped.** The perf-bar
-measurement (2026-06-12, `docs/process/perf-bar-measurement-2026-06-12.md`)
-found NO CONTINGENT item hard-triggers -- every gate needs a C-BEAM
-comparison or multi-scheduler contention the criterion suite can't
-produce. So the next concrete work is:
-1. **`scripts/perf-throughput.sh` (DREAM-vs-`erl` wall-clock oracle)**
-   -- highest leverage: without it the "within 1.5x C BEAM" bar is
-   unadjudicable. Bounded, parallel-friendly.
-2. **Substrate (single-stream):** multi-scheduler, GC reduction
-   model, bit-level binaries, Chain A `file_server_2`. These don't
-   parallelize cleanly -- reassess whether to keep 4 agents or drop
-   to a focused single stream.
-3. Remaining research threads (Phoenix-under-load, soak, persona
-   loops) -- most need an installed DREAM + Phoenix rig.
+**What remains is NOT 4-way-parallel-shaped, and the perf bar is now
+ADJUDICATED.** `scripts/perf-throughput.sh` (the DREAM-vs-`erl`
+wall-clock oracle; `just perf-throughput`,
+`docs/process/perf-throughput-2026-06-12.md`) landed and produced the
+first C-BEAM-relative verdict. Headline: DREAM **PASSES** the 1.5x bar
+on bignum arithmetic (factorial 0.69x -- beats C BEAM) but **FAILS
+badly on the two hot paths**: process-spawn (ring ~33-53x slower) and
+list-compute (sieve >100x slower). Outputs are byte-identical on both
+VMs -- pure perf, not divergence. Method note: subtract each VM's
+start-up floor (DREAM ~4ms, erl ~127ms) and adjudicate on *compute* --
+the naive raw-wall-clock version falsely PASSes all three.
+
+So the v0.6 perf priorities are now CONFIRMED (no longer soft signals):
+1. **Process-spawn cost (ring ~50x).** Feeds the multi-scheduler /
+   spawn-cost / X-register-file substrate work (this is now a HARD
+   trigger for the X-register-scale CONTINGENT item; re-measure under
+   the multi-scheduler daemon, not single-shot `dream run`, before
+   committing the fix shape).
+2. **Interpreter list-compute (sieve >100x).** The interpreter's
+   list/cons hot path needs profiling + optimization.
+3. **Substrate (single-stream):** multi-scheduler, GC reduction
+   model, bit-level binaries, Chain A `file_server_2` -- these don't
+   parallelize cleanly. Next phase likely drops from 4 agents to a
+   focused single stream; worth a maintainer check-in given the
+   "keep 4 agents" directive no longer maps to available work.
+
+Perf-harness follow-ups (in the perf doc, parallel-friendly):
+unblock the `gen_server` workload via a multi-module headless runner
+(`dream run` has no lazy code-server -> cross-module `undef`); add an
+in-VM erl-side timer to replace the `[C-floor]` lower bounds; add a
+`fib` fixture (factorial mixes in bignum, which flatters DREAM).
 
 Orchestration mechanics (disk-route heavy builds; orchestrator
 reviews since worktree agents can't self-dispatch one; verify each
