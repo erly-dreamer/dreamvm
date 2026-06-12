@@ -71,7 +71,7 @@ fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
 fn send_payload(sig: &CrossSchedSignal) -> i64 {
     match sig {
         CrossSchedSignal::Send { msg, .. } => match msg.view() {
-            ReprView::Int(i) => *i,
+            ReprView::Int(i) => i,
             other => panic!("expected Int payload, got {other:?}"),
         },
         other => panic!("expected Send signal, got {other:?}"),
@@ -138,5 +138,67 @@ fn cross_sched_inbox_no_loss_and_per_sender_fifo() {
         let b_order: Vec<i64> = observed.iter().copied().filter(|&n| n >= 10).collect();
         assert_eq!(a_order, vec![1, 2], "producer A must observe FIFO order");
         assert_eq!(b_order, vec![11, 12], "producer B must observe FIFO order");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario (multi-scheduler R6): the N>1 routing fan-in made load-bearing.
+//
+// At R6 two sibling schedulers concurrently *route* a send to a third
+// scheduler's inbox (`ProcessTable::try_route_cross_sched` -> `Sender::send`)
+// while the owning scheduler drains its inbox inside `run_one`
+// (`drain_scheduler_inbox` -> `Receiver::drain`) on a SEPARATE thread. Harness
+// #1 above modelled the drain on the main thread; this models the drain on its
+// own loom thread, so loom explores the consumer-drain interleaving against the
+// producer pushes -- the exact concurrency the R6 stress test exercises with
+// real threads, here checked exhaustively.
+//
+// Invariant: every routed signal is observed exactly once across the concurrent
+// drain plus the final main-thread sweep (no loss, no duplication), and each
+// producer's stream stays FIFO. Loom proves no interleaving of the concurrent
+// drainer against the two producers can lose, duplicate, or reorder a signal.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r6_concurrent_drain_against_two_routers_loses_nothing() {
+    loom::model(|| {
+        let (tx, rx) = Channel::<CrossSchedSignal>::new();
+        let tx_a = tx.clone();
+        let tx_b = tx.clone();
+
+        // Two sibling schedulers route one signal each onto the owner's inbox.
+        let h_a = loom::thread::spawn(move || tx_a.send(send_sig(100, 1)));
+        let h_b = loom::thread::spawn(move || tx_b.send(send_sig(200, 11)));
+
+        // The owning scheduler drains on its own thread (the run_one drain),
+        // racing the routers. It returns whatever it caught mid-flight.
+        let drainer = {
+            // Move a receiver handle into the drainer by sharing the backing
+            // buffer through a fresh Sender/Receiver is not possible (single
+            // consumer); instead the drainer thread takes `rx` by value and we
+            // collect its catch via the join value.
+            loom::thread::spawn(move || {
+                let caught: Vec<i64> = rx.drain().iter().map(send_payload).collect();
+                (rx, caught)
+            })
+        };
+
+        h_a.join().expect("router A panicked");
+        h_b.join().expect("router B panicked");
+        let (rx, mut observed) = drainer.join().expect("concurrent drainer panicked");
+
+        // Final sweep on the main thread for anything the concurrent drain
+        // missed (a router that pushed after the drainer's drain returned).
+        observed.extend(rx.drain().iter().map(send_payload));
+        assert!(rx.is_empty(), "inbox must be empty after the final sweep");
+
+        let mut sorted = observed.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![1, 11],
+            "every routed signal observed exactly once (no loss, no dup); \
+             observed {observed:?}"
+        );
     });
 }

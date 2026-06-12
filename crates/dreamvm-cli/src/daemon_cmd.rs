@@ -1610,7 +1610,17 @@ async fn run_node(
         } else {
             daemon_enote!("note: no node name configured; running non-distributed");
         }
-        let exit_code = drive_scheduler_until_signal(scheduler, args.shutdown_time).await;
+        // Multi-scheduler R6: the BEAM-scheduler count is `+S` (config
+        // `scheduler_count`), DEFAULTING TO 1. OTP defaults `+S` to the logical-
+        // core count; DREAM defaults to 1 so the deterministic real-`.beam`
+        // fixture suite stays single-scheduler (byte-identical) unless an
+        // operator opts into N>1 with `+S`. At N>1 the non-distributed daemon
+        // spawns N scheduler threads over the shared Arc<Environment>; the
+        // distributed path stays N=1 (the DistInboxRouter N-shard fan-out is the
+        // documented follow-on). See ADR 0014 / multi-scheduler-runtime.md (R6).
+        let scheduler_count = config.scheduler.scheduler_count.unwrap_or(1).max(1) as usize;
+        let exit_code =
+            drive_scheduler_until_signal(scheduler, scheduler_count, args.shutdown_time).await;
         daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
     };
@@ -3436,12 +3446,27 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
 /// thread-boundary friction. The caller no longer needs the scheduler
 /// after the run_node lifecycle ends, so move ownership.
 async fn drive_scheduler_until_signal(
-    mut scheduler: Scheduler,
+    scheduler: Scheduler,
+    scheduler_count: usize,
     shutdown_time_ms: Option<u64>,
 ) -> u8 {
-    use dreamvm_sched::RunResult;
+    use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    // Multi-scheduler R6: build the N-scheduler set over the booted primary's
+    // shared Arc<Environment>. At N=1 (the default) the set holds just the
+    // primary, installs no cross-scheduler outbox, and leaves the runtime count
+    // at 1 -- the drive loop below is byte-identical to the pre-R6 single thread.
+    // At N>1 the set wires the cross-scheduler routing registry and sets the
+    // runtime count to N, and we spawn one OS thread per scheduler: the primary
+    // (index 0, holding the AC + boot fixtures) drives the authoritative
+    // shutdown/halt handshake below; the siblings run a minimal run_one loop and
+    // wind down via the shared halt cell (R5) + the stop flag.
+    let n = scheduler_count.max(1);
+    let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
+    let mut scheduler = set_schedulers.remove(0); // primary = index 0
+    let siblings: Vec<Scheduler> = set_schedulers; // the remaining N-1 (empty at N=1)
 
     // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
     let halt_code = Arc::new(AtomicI32::new(i32::MIN));
@@ -3569,6 +3594,56 @@ async fn drive_scheduler_until_signal(
         })
         .expect("spawn scheduler drive thread");
 
+    // Multi-scheduler R6: spawn one OS thread per SIBLING scheduler (none at
+    // N=1). Each runs a minimal run_one loop, entered into the same tokio
+    // runtime, with a BEAM_INTERP_STACK_SIZE stack -- the generalisation of the
+    // single primary thread above. A sibling drains its cross-scheduler inbox
+    // every slot (inside run_one), so cross-thread sends/signals to processes it
+    // owns are delivered; it parks on `park_for_io` (which now also wakes on the
+    // cross-scheduler inbox notify) when idle. Shutdown: a sibling exits when
+    // `stop` is set OR the shared halt cell (R5) is published (its run_one poll
+    // arms a local HaltDrain and surfaces HaltRequested). The primary thread
+    // remains the authoritative shutdown/halt coordinator (it holds the AC);
+    // siblings are detached like the primary (a wedged sibling must not hang
+    // shutdown -- process exit reaps them).
+    let sibling_handles: Vec<std::thread::JoinHandle<()>> = siblings
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut sib)| {
+            let stop_sib = Arc::clone(&stop);
+            let handle = tokio::runtime::Handle::current();
+            std::thread::Builder::new()
+                .name(format!("dreamvm-scheduler-{}", i + 2))
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    let _guard = handle.enter();
+                    loop {
+                        if stop_sib.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match sib.run_one() {
+                            // Drained: no runnable work. Park briefly waiting for
+                            // a cross-scheduler signal or a stop. The bounded park
+                            // is the wakeup backstop (a missed poke costs one
+                            // interval, never a hang).
+                            RunResult::Drained => {
+                                if stop_sib.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                sib.park_for_io_public(10);
+                            }
+                            // A sibling that observes the shared halt winds down.
+                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .expect("spawn sibling scheduler drive thread")
+        })
+        .collect();
+
     // Wake on either a shutdown signal OR the drive thread finishing on
     // its own. The second arm covers `RunResult::HaltRequested` (the
     // shell's `q().` -> `init:stop/0` path) and `NodeTerminated`: without
@@ -3673,6 +3748,12 @@ async fn drive_scheduler_until_signal(
     // (e.g. a wedged BIF) must not hang shutdown; the process exit
     // reaps the thread cleanly.
     drop(drive_handle);
+    // Detach the sibling drive threads (R6, none at N=1) for the same reason:
+    // `stop` is set, the shared halt cell is published, and a sibling parked in
+    // `park_for_io` wakes within one bounded interval -- but a wedged sibling
+    // must not hang shutdown, so we detach rather than join. Process exit reaps
+    // them.
+    drop(sibling_handles);
 
     // Return the exit code recorded by the drive thread, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);

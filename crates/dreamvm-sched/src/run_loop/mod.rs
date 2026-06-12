@@ -424,16 +424,20 @@ impl Scheduler {
                     // per-scheduler identity.
                     scheduler_count,
                     scheduler_id: self.id.get(),
-                    // `smp_support` derives from the runtime count: false at
-                    // N=1, true once R6 flips the count > 1. NOTE: this is a
-                    // deliberate, documented divergence from OTP, which returns
-                    // `am_true` UNCONDITIONALLY (even at `+S 1`) since SMP became
-                    // mandatory in OTP 21 (`erl_bif_info.c:3249`). DREAM keeps it
-                    // count-derived through R5 to preserve N=1 byte-identical
-                    // behaviour; the OTP-truth flip to always-true lands with the
-                    // R6 cardinality change (alongside `multi_scheduling ->
-                    // enabled`). See docs/crates/dreamvm-sched.md (R5).
-                    smp_support: scheduler_count > 1,
+                    // `smp_support`: OTP-truth, ALWAYS true (multi-scheduler R6).
+                    // OTP returns `am_true` UNCONDITIONALLY -- even at `+S 1` --
+                    // since SMP became mandatory in OTP 21
+                    // (`erl_bif_info.c:3249`, `BIF_RET(am_true)` with no count
+                    // guard). R1-R5 kept it count-derived (`scheduler_count > 1`)
+                    // to preserve N=1 byte-identical behaviour while the runtime
+                    // was still single-threaded; R6 -- the cardinality flip that
+                    // makes the runtime genuinely SMP-capable -- adopts OTP's
+                    // unconditional `true`. No real-`.beam` fixture asserts
+                    // `smp_support`, so the suite is unaffected; `multi_scheduling`
+                    // already returns `enabled` unconditionally (matching OTP's
+                    // not-blocked default), so the two runtime facts now agree
+                    // with OTP at every `+S` value.
+                    smp_support: true,
                     dist_buf_busy_limit: self
                         .env
                         .dist_buf_busy_limit
@@ -1727,15 +1731,29 @@ impl Scheduler {
     /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
     /// no notify) still exits the park and re-checks the pool for liveness.
     pub(crate) fn park_for_io(&mut self, max_wait_ms: u64) {
-        if !self.io.port_table.is_empty()
+        // Multi-scheduler R6: an idle sibling parks here waiting for a
+        // cross-scheduler signal (a send/link/monitor/exit from a process on
+        // another scheduler routed onto this scheduler's inbox). Wake on the
+        // cross-scheduler inbox notify as well as the port-data notify, so a
+        // sibling that routes a signal and pokes this notify wakes us within one
+        // loop trip instead of waiting the full `max_wait_ms`. The bounded
+        // `max_wait_ms` cap remains the correctness backstop: even with no poke,
+        // an idle sibling re-checks its inbox every park interval, so a missed
+        // poke costs at most one interval of latency, never a hang (the design's
+        // conservative-first-cut wakeup; proactive cross-table poking is the
+        // documented latency follow-on).
+        let multi_sched = self.table.has_cross_sched_outbox();
+        if (!self.io.port_table.is_empty() || multi_sched)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let notify = Arc::clone(self.io.port_table.data_notify());
+            let port_notify = Arc::clone(self.io.port_table.data_notify());
+            let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
             handle.block_on(async move {
                 let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
                 tokio::pin!(sleep);
                 tokio::select! {
-                    _ = notify.notified() => {}
+                    _ = port_notify.notified() => {}
+                    _ = inbox_notify.notified() => {}
                     _ = &mut sleep => {}
                 }
             });

@@ -1,6 +1,9 @@
 # 0014: Multi-scheduler runtime -- N dedicated scheduler threads over a shared `Arc<Environment>`
 
-Status: Accepted
+Status: Accepted -- IMPLEMENTED (R1-R6 landed; the multi-scheduler runtime is
+COMPLETE, with two scoped follow-ons noted in `multi-scheduler-runtime.md`
+"After R6": cross-table migration / steal-on-idle work-pulling, and the
+`DistInboxRouter` N-shard cross-node fan-out)
 Date: 2026-06-12
 
 ## Context

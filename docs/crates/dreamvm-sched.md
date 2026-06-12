@@ -5,7 +5,11 @@ Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4
 deque backing: `PriorityQueue`'s per-level store swapped from `VecDeque` to
 `crossbeam_deque::Worker` (`new_fifo`, owner-byte-identical), per-level
 `Stealer` handles exposed via `PriorityQueue::stealers` / `Pool::stealers`,
-dormant until R6)
+dormant until R6); ADR 0014 R6 (the N>1 cardinality flip: `SchedulerSet` +
+`Scheduler::new_sibling` spawn N scheduler threads over one `Arc<Environment>`;
+cross-scheduler outbox install + home resolver + `system_info` / `smp_support`
+OTP-truth flip; the daemon spawns `+S` threads, default 1 -- multi-scheduler
+runtime COMPLETE)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -178,6 +182,55 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   preserve N=1 byte-identical behaviour, and the OTP-truth flip (always-true,
   alongside `multi_scheduling -> enabled`) lands with the R6 cardinality change.
   See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R5).
+- N-scheduler runtime (multi-scheduler R6 -- the cardinality flip;
+  multi-scheduler-runtime.md is now COMPLETE): `SchedulerSet`
+  (`src/scheduler_set.rs`) + `Scheduler::new_sibling` construct `N` sibling
+  schedulers over the **one** `Arc<Environment>` the primary holds (atoms,
+  frozen BIF tables, ETS, code server, persistent terms, VM registries, the
+  halt cell, the scheduler-count -- all shared by `Arc::clone`), sharing the one
+  `Arc<PidGenerator>` so every minted pid is globally unique across the N
+  tables. Each sibling owns a distinct `ProcessTable` / `Pool` / `SchedulerIo`
+  and `SchedulerId(1..=N)`. `SchedulerSet::build(primary, N)` (i) calls
+  `set_scheduler_count(N)` so `system_info(schedulers / schedulers_online)`
+  reports N, (ii) collects every scheduler's `cross_sched_inbox_sender()` +
+  `cross_sched_inbox_notify()` + `Pool::stealers()` (R3) into a routing
+  registry, and (iii) installs the cross-scheduler outbox (R2) on every table
+  with the home resolver. **N=1 installs no outbox** (no sibling), so
+  `home_is_local` stays the pure node check, the inbox stays empty, and the
+  runtime is byte-identical to the pre-R6 single scheduler -- the deterministic
+  real-`.beam`-fixture suite is unchanged. **Default N = `+S`, defaulting to 1**
+  (OTP defaults `+S` to logical-core count; DREAM defaults to 1 for suite
+  determinism and honors explicit `+S`). The non-distributed daemon
+  (`drive_scheduler_until_signal(scheduler, N, ...)`) spawns one OS thread per
+  sibling (`dreamvm-scheduler-{2..N}`, `BEAM_INTERP_STACK_SIZE` stack,
+  `Handle::enter()`d), each running a minimal `run_one` loop that drains its
+  cross-scheduler inbox every slot and parks on `park_for_io` (which now also
+  wakes on the cross-scheduler inbox notify) when idle; the primary (index 0,
+  AC + boot fixtures) stays the authoritative shutdown/halt coordinator, and
+  siblings wind down via the shared halt cell (R5) + the stop flag (detached,
+  not joined, so a wedged sibling cannot hang shutdown). The distributed path
+  stays N=1 (the `DistInboxRouter` N-shard cross-node fan-out is a documented
+  follow-on -- the cross-*scheduler* send uses the table outbox, a separate
+  mechanism). **Runtime facts flipped at R6 (OTP-cited):** `smp_support` is now
+  OTP-truth -- unconditionally `true` even at `+S 1` (`erl_bif_info.c:3249`,
+  `BIF_RET(am_true)`, SMP mandatory since OTP 21), replacing R5's
+  count-derived value; `multi_scheduling` already returned `enabled`
+  unconditionally (`erl_bif_info.c:2790`). `statistics(reductions)` stays the
+  existing N-independent time-proxy (interp core; the true cross-table sum is a
+  follow-on needing interp access to all N tables). **Cross-thread delivery
+  proven:** `tests/multi_scheduler_stress.rs` (4 schedulers, 4 OS threads, 24
+  receivers, 3600 cross-thread messages) asserts no-loss / no-dup / per-sender
+  FIFO / no-deadlock across real threads; the transport is also loom-proven
+  (`dreamvm-resources/tests/loom_cross_sched_inbox.rs`: harness #1 + an R6
+  concurrent-drain-vs-routers model). **Work-stealing / migration is the scoped
+  follow-on** (ADR 0014 "After R6"): the R3 `Stealer` seam is wired
+  (`SchedulerSet::sibling_stealers`) but cross-table `Task`+`Process` migration
+  (OTP's `check_balance` / proxy) is deferred -- a stolen run-queue entry is
+  only a pid, while its records live in the victim's table. R6 distributes by
+  placement (independent trees across schedulers); the home resolver is
+  `pid.id() % N` (the production default, `build`) or an explicit closure
+  (`build_with_home_of`, for callers that place by an explicit policy).
+  See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R6).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

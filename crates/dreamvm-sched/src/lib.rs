@@ -50,6 +50,7 @@ mod pool;
 pub mod queue;
 pub mod routing;
 mod run_loop;
+pub mod scheduler_set;
 mod task;
 
 /// Test-only re-exports of internal helpers that integration tests pin against
@@ -77,6 +78,7 @@ pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue, StealHandles};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, home_scheduler};
+pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 
 /// Recommended stack size for any OS thread that drives `Scheduler::run_one`
@@ -565,6 +567,62 @@ impl Scheduler {
         }
     }
 
+    /// Build a *sibling* scheduler that shares this scheduler's
+    /// `Arc<Environment>` and `Arc<PidGenerator>` but owns a distinct
+    /// `ProcessTable` / `Pool` / `SchedulerIo` and carries the supplied
+    /// [`SchedulerId`] (multi-scheduler R6).
+    ///
+    /// This is the cardinality constructor: the *primary* scheduler is built the
+    /// usual way ([`Scheduler::new`] / [`with_node`]) and preloads the boot
+    /// fixtures + the application controller into a fresh `Environment`; each
+    /// additional scheduler thread is built here, sharing that one `Environment`
+    /// (atoms, frozen BIF tables, ETS, code server, persistent terms, VM
+    /// registries, the halt cell, the scheduler-count) by `Arc::clone`. The
+    /// shared `Arc<PidGenerator>` keeps every minted pid globally unique across
+    /// the N tables, so a pid spawned on any scheduler is distinct from every
+    /// other scheduler's pids (the home-by-pid-id routing below relies on it).
+    ///
+    /// The sibling gets a *fresh* `ControllerSet` placeholder: the AC is a
+    /// singleton owned by the primary, so a sibling's controllers slot is never
+    /// driven (AC traffic -- app start/stop -- runs on the primary's table where
+    /// the AC process lives). The sibling's table shares the export registry so
+    /// `function_exported/3` answers consistently across schedulers.
+    ///
+    /// Used by [`SchedulerSet::build`]; not a hot path (called N-1 times at VM
+    /// construction).
+    pub fn new_sibling(&self, id: SchedulerId) -> Self {
+        let env = Arc::clone(&self.env);
+        let pid_gen = self.table.arc_pid_gen();
+        let atom_table = Arc::clone(&env.atom_table);
+        let mut table = ProcessTable::with_arc_pid_gen(pid_gen, Arc::clone(&atom_table));
+        if let Some(lookup) = self.table.export_lookup() {
+            table.set_export_lookup(Arc::clone(lookup));
+        }
+        // A never-driven placeholder owner pid for the sibling's controllers
+        // slot: the real AC lives on the primary scheduler's table, so this
+        // sibling AC is never invoked. Spawn from the shared generator so the
+        // placeholder pid is globally unique across the N tables.
+        let controller_pid = table.spawn(SpawnOpts::default());
+        Self {
+            pool: Pool::new(),
+            table,
+            env,
+            controllers: Mutex::new(ControllerSet::new(ApplicationController::new(
+                controller_pid,
+            ))),
+            io: SchedulerIo::new(),
+            id,
+        }
+    }
+
+    /// Clone this scheduler's `Arc<Environment>` for sibling construction and
+    /// for wiring (multi-scheduler R6). The shared `Environment` is the single
+    /// point N scheduler threads coordinate through (atoms, code, ETS, the halt
+    /// cell, the runtime scheduler count).
+    pub fn arc_environment(&self) -> Arc<Environment> {
+        Arc::clone(&self.env)
+    }
+
     /// Per-VM lifecycle + trace registries (task #39).
     ///
     /// Exposed so the daemon's seed paths (`seed_default_cookie`,
@@ -1013,6 +1071,57 @@ impl Scheduler {
     /// 0002. At N=1 nothing signals it.
     pub fn cross_sched_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.io.sched_inbox_notify)
+    }
+
+    /// Clone this scheduler's per-priority run-queue steal handles (R3 seam,
+    /// consumed at R6). [`SchedulerSet`] collects these so the steal-on-idle
+    /// probe can reach a sibling's run queue.
+    pub fn pool_stealers(&self) -> crate::queue::StealHandles {
+        self.pool.stealers()
+    }
+
+    /// Install the cross-scheduler outbox on this scheduler's `ProcessTable`
+    /// (multi-scheduler R6). `home` is this scheduler's 0-based index; `senders`
+    /// holds one inbox `Sender` per scheduler; `home_of` resolves a target pid
+    /// to its home index. After install, a send/signal to a sibling-owned pid
+    /// routes onto that sibling's inbox instead of the local table (R2's
+    /// `try_route_cross_sched`). Called once per scheduler by [`SchedulerSet`].
+    pub fn install_cross_sched_outbox(
+        &mut self,
+        home: usize,
+        senders: Vec<
+            dreamvm_resources::cross_sched::Sender<
+                dreamvm_resources::cross_sched::CrossSchedSignal,
+            >,
+        >,
+        home_of: Box<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
+    ) {
+        self.table
+            .install_cross_sched_outbox(home, senders, home_of);
+    }
+
+    /// Whether this scheduler's cross-scheduler inbox is currently empty
+    /// (multi-scheduler R6). Used by the real-thread stress test's settle loop
+    /// to detect quiescence (no signals queued for this scheduler to drain).
+    pub fn cross_sched_inbox_is_empty(&self) -> bool {
+        self.io.sched_inbox_rx.is_empty()
+    }
+
+    /// Park the scheduler for up to `max_wait_ms` ms, waking early on port data
+    /// or a cross-scheduler inbox signal (multi-scheduler R6). Public wrapper
+    /// over the run-loop's idle park so the daemon's sibling drive threads can
+    /// park between `run_one` drains without busy-spinning. See `park_for_io`.
+    pub fn park_for_io_public(&mut self, max_wait_ms: u64) {
+        self.park_for_io(max_wait_ms);
+    }
+
+    /// Read the runtime scheduler count (`+S`) -- the value
+    /// `erlang:system_info(schedulers)` reports. Source of truth for tests that
+    /// assert the R6 flip set the count.
+    pub fn scheduler_count(&self) -> u32 {
+        self.env
+            .scheduler_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Borrow the `AtomTable`.

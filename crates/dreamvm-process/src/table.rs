@@ -1214,6 +1214,15 @@ impl ProcessTable {
         });
     }
 
+    /// Whether a cross-scheduler outbox is installed (multi-scheduler R6 / R2
+    /// test). `true` only at N>1 (or in the R2 routing test). The scheduler uses
+    /// this to decide whether its idle park must also wake on the cross-scheduler
+    /// inbox notify (a sibling may route a signal to it); at N=1 no outbox exists
+    /// and the park stays on the pre-R6 port-only wake.
+    pub fn has_cross_sched_outbox(&self) -> bool {
+        self.cross_sched.is_some()
+    }
+
     /// Route `signal` to its target's home scheduler inbox if the target is
     /// owned by a *sibling* scheduler (multi-scheduler R2).
     ///
