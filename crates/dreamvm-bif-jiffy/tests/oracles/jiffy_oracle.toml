@@ -297,3 +297,37 @@ function = "encode"
 args = ["bigint:9223372036854775808"]
 expected_exception = "error"
 expected_reason = "tuple_atom_bigint:invalid_ejson=9223372036854775808"
+
+# ---------------------------------------------------------------------------
+# Non-ASCII / Unicode coverage (encode + decode).
+#
+# serde_json handles UTF-8 natively: it passes non-ASCII bytes through on
+# encode (no \u-escaping) and resolves \uXXXX escape sequences on decode to
+# their UTF-8 byte representation.  Both behaviors match jiffy's defaults
+# (jiffy passes valid UTF-8 bytes through verbatim without escaping).
+#
+# Probed against OTP 29 json:decode/1 for shape confirmation:
+#   json:decode(<<"\"caf\xc3\xa9\"">>) -> <<"caf\xc3\xa9">> (raw UTF-8 bytes)
+#   json:decode(<<"\"\\u00e9\"">>) -> <<195,169>> (UTF-8 for U+00E9)
+# Probed against OTP 29 json:encode/1 (iolist_to_binary result):
+#   json:encode(<<"caf\xc3\xa9">>) -> <<"\"caf\xc3\xa9\"">> (non-ASCII not escaped)
+# ---------------------------------------------------------------------------
+
+# Encode: UTF-8 binary with non-ASCII bytes -> JSON string (raw UTF-8, not escaped).
+# arg: binary_bytes:99.97.102.195.169  (the bytes for "café")
+# expected: "café" as raw UTF-8 JSON -- 34 99 97 102 195 169 34
+# TOML allows UTF-8 strings; the expected_value below contains the raw bytes.
+[[entries]]
+name = "encode_non_ascii_utf8_binary"
+function = "encode"
+args = ["binary_bytes:99.97.102.195.169"]
+expected_value = "\"café\""
+
+# Decode: JSON \u escape sequence -> UTF-8 Binary.
+# arg: the JSON text "é" (7 ASCII bytes: 34 92 117 48 48 101 57 34)
+# expected: Binary containing UTF-8 bytes for U+00E9: [195, 169]
+[[entries]]
+name = "decode_unicode_escape_u00e9"
+function = "decode"
+args = ["\"\\u00e9\""]
+expected_value = "binary_bytes:195.169"

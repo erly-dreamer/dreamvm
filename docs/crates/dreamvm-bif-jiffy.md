@@ -124,13 +124,21 @@ on; the position value is best-effort and the oracle pins only the shape.
   tests assert the structured reason term (`{invalid_string, _}`,
   `{invalid_object_member_key, _}`, `{invalid_ejson, _}`, `{Pos, invalid_json}`,
   `invalid_argument`) -- not merely that an error was raised -- so a regression back to
-  `badarg` or a wrong reason atom is caught.
+  `badarg` or a wrong reason atom is caught. Non-ASCII / Unicode tests added in the
+  jiffy+OTP-json coverage pass: `decode_non_ascii_utf8_string`,
+  `decode_unicode_escape_sequence`, `decode_emoji_utf8`, `encode_non_ascii_binary_as_string`,
+  `round_trip_non_ascii_binary` -- these pin that serde_json passes UTF-8 bytes through
+  verbatim on encode and resolves `\uXXXX` escapes to UTF-8 on decode, matching jiffy's
+  defaults (probed against OTP 29 `json:decode/1` for shape confirmation).
 - **Differential oracle**: hand-curated entries in `tests/oracles/jiffy_oracle.toml`.
   Coverage: all `encode/1` and `decode/1` mapping rules; number boundaries (`0`, `1.0`
   stays Float, `-0.0`, `1e10`, i64 max/min stay Int, one-past-i64-max -> BigInt, negative
-  integer decode); and the encode/decode error paths, each pinning the exception class
-  (`error`) and -- where deterministic -- the reason term. The oracle harness in
-  `tests/oracle.rs` asserts the class and reason, not merely that an error occurred.
+  integer decode); the encode/decode error paths, each pinning the exception class
+  (`error`) and -- where deterministic -- the reason term; and two non-ASCII entries
+  (`encode_non_ascii_utf8_binary`, `decode_unicode_escape_u00e9`) added in the coverage
+  pass. The oracle harness in `tests/oracle.rs` asserts the class and reason, not merely
+  that an error occurred. The harness now also supports the `binary_bytes:N.M...` notation
+  for decode expected-value entries where the binary contains non-ASCII bytes.
 - **Oracle spot-check**: `gen-jiffy-oracle` xtask in `crates/xtask/src/oracle/jiffy.rs`
   builds jiffy from source (git clone + cc, depth-1 from davisp/jiffy) and spot-checks
   the encode/decode entries that DREAM implements correctly. The xtask also cross-checks
@@ -228,3 +236,24 @@ release but need v0.4 attention.
   `decode("-0.0")` -> `Float(-0.0)`, `decode("1e10")` -> `Float(1.0e10)`,
   i64 max/min stay `Int`, and one-past-i64-max decodes to exact `BigInt`
   (no silent f64 fallback). No parse-path fork was needed.
+
+- **Non-ASCII / Unicode behavior**. CONFIRMED CORRECT in the jiffy+OTP-json
+  coverage pass. serde_json handles UTF-8 natively at the `String` / `Vec<u8>`
+  boundary; DREAM's term marshalling passes bytes through without modification.
+  Probed and pinned: UTF-8 multibyte sequences (2-byte, 4-byte emoji), JSON
+  `\uXXXX` escape resolution to UTF-8 bytes, and the round-trip property.
+  Results match OTP 29 `json:decode/1` shape (the two implementations agree
+  on the UTF-8 Binary output for both raw-UTF-8 and escape-notation inputs).
+
+- **OTP `json` module (OTP 27+) is out of this crate's scope.** The stdlib
+  sweep flagged "json:decode non-ASCII may block on bit-level repr" as a
+  concern for DREAM's binary-pattern-matching substrate. This is NOT a
+  `dreamvm-bif-jiffy` issue: the OTP `json` module is pure Erlang
+  (`stdlib/src/json.erl`) and runs through DREAM's interpreter as a loaded
+  `.beam` file, not as a BIF. Its correctness depends on DREAM's bit-syntax
+  (binary pattern matching) interpreter, not on this crate. Probed OTP 29
+  `json:decode/1` directly: non-ASCII inputs including `"café"`, `"\\u00e9"`,
+  Chinese characters, and emoji all return the correct UTF-8 Binary. If DREAM's
+  bit-syntax interpreter has a gap that blocks `json:decode/1` on non-ASCII,
+  the symptom would show in the `dreamvm-interp` / bin-match tests, not here.
+  This item is routed to the bit-syntax interpreter test coverage backlog.

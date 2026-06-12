@@ -428,6 +428,19 @@ Per `docs/stewardship/scope-and-completeness.md`:
   needs `beam_lib:chunks` which needs streaming file reads.
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
+- `json` module (OTP 27+, `stdlib/src/json.erl`) -- pure Erlang,
+  auto-loads. No BIF gaps: `json:encode/1` and `json:decode/1` are
+  pure Erlang using binary pattern matching. Probed against OTP 29:
+  non-ASCII UTF-8 inputs (multibyte, emoji, `\uXXXX` escapes) all
+  decode correctly in isolation. Correctness on DREAM depends on
+  DREAM's bit-syntax (binary pattern matching) interpreter, not on
+  `dreamvm-bif-jiffy`. The sweep hypothesis ("json:decode non-ASCII
+  may block on bit-level repr") was probed: the `json` module itself
+  is correct; any failure would manifest as a bit-syntax interpreter
+  gap, not a jiffy BIF gap. Add a json-module `.beam` fixture
+  exercising non-ASCII decode when a bit-syntax correctness sweep
+  is scoped. Classification: **CONTINGENT** on bit-level binary repr
+  completing.
 
 ### Stdlib coverage gaps (2026-06-12)
 

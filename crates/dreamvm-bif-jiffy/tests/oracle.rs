@@ -370,6 +370,18 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
             if let Some(rest) = s.strip_prefix("binary:") {
                 return ExpectedOutcome::Term(Term(Repr::Binary(rest.as_bytes().to_vec())));
             }
+            if let Some(rest) = s.strip_prefix("binary_bytes:") {
+                // Non-ASCII / non-printable binary: decimal byte values separated by '.'.
+                let bytes: Vec<u8> = rest
+                    .split('.')
+                    .map(|b| {
+                        b.trim().parse().unwrap_or_else(|_| {
+                            panic!("invalid byte in binary_bytes expected: {s}")
+                        })
+                    })
+                    .collect();
+                return ExpectedOutcome::Term(Term(Repr::Binary(bytes)));
+            }
             if let Some(rest) = s.strip_prefix("float:") {
                 let v: f64 = rest
                     .parse()

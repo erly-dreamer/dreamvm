@@ -647,4 +647,100 @@ mod tests {
             "non-binary decode arg should raise error:invalid_argument"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Non-ASCII / Unicode pinning tests
+    //
+    // The stdlib sweep flagged "json:decode non-ASCII may block on bit-level
+    // repr." The OTP `json` module is pure Erlang (out of this crate's scope);
+    // these tests pin DREAM's jiffy BIF behavior on non-ASCII JSON inputs.
+    //
+    // serde_json handles UTF-8 as a native Rust String and decodes \uXXXX
+    // escapes to their Unicode scalar value, then serialises back to UTF-8.
+    // Both paths work correctly and produce UTF-8 Binary terms -- matching
+    // jiffy's documented behavior (jiffy passes UTF-8 bytes through verbatim
+    // without escaping non-ASCII on encode, and decodes UTF-8 JSON strings to
+    // Erlang binaries containing the raw UTF-8 bytes).
+    //
+    // Probed against OTP 29 json:decode/1 for shape confirmation:
+    //   json:decode(<<"\"café\"">>)  -> <<"café">> (raw UTF-8 bytes 99,97,102,195,169)
+    //   json:decode(<<"\"\\u00e9\"">>) -> <<195,169>> (UTF-8 for U+00E9)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn decode_non_ascii_utf8_string() {
+        // JSON: "café" -- raw UTF-8 bytes for the string in the JSON payload.
+        // Expected: Binary containing the raw UTF-8 bytes [99,97,102,195,169].
+        // Matches jiffy and OTP json:decode/1 behavior.
+        let json_bytes: Vec<u8> = vec![b'"', b'c', b'a', b'f', 0xC3u8, 0xA9u8, b'"']; // "café" as UTF-8
+        let result = bif_decode_inner(Term(Repr::Binary(json_bytes))).unwrap();
+        assert_eq!(
+            expect_binary(result),
+            vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8],
+            "decode of UTF-8 string should return raw UTF-8 bytes"
+        );
+    }
+
+    #[test]
+    fn decode_unicode_escape_sequence() {
+        // JSON: "é" -- serde_json decodes the Unicode escape to char
+        // U+00E9 (e-acute), then serialises to UTF-8 bytes [195, 169].
+        // Matches jiffy behavior: JSON \uXXXX escapes decode to the
+        // corresponding Unicode codepoint, represented as UTF-8 in the
+        // returned binary.
+        let json_bytes = b"\"\\u00e9\"";
+        let result = bif_decode_inner(binary(json_bytes)).unwrap();
+        assert_eq!(
+            expect_binary(result),
+            vec![0xC3u8, 0xA9u8],
+            "\\u00e9 should decode to UTF-8 bytes for U+00E9 (é)"
+        );
+    }
+
+    #[test]
+    fn decode_emoji_utf8() {
+        // JSON: U+1F600 (grinning face) as raw UTF-8 -- 4-byte sequence
+        // 0xF0 0x9F 0x98 0x80. Verifies that 4-byte UTF-8 sequences are
+        // handled correctly (serde_json handles all valid Unicode).
+        let json_bytes: Vec<u8> = vec![b'"', 0xF0, 0x9F, 0x98, 0x80, b'"'];
+        let result = bif_decode_inner(Term(Repr::Binary(json_bytes))).unwrap();
+        assert_eq!(
+            expect_binary(result),
+            vec![0xF0u8, 0x9F, 0x98, 0x80],
+            "4-byte UTF-8 sequence (emoji) should round-trip correctly"
+        );
+    }
+
+    #[test]
+    fn encode_non_ascii_binary_as_string() {
+        // Binary containing UTF-8 bytes for "café" encodes to JSON with those
+        // bytes passed through verbatim (serde_json does not escape non-ASCII).
+        // Expected JSON: "café" (raw UTF-8, not \\u-escaped).
+        // This matches jiffy's default behavior (no force_utf8 option needed
+        // for valid UTF-8 inputs).
+        let cafe_bytes: Vec<u8> = vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8];
+        let result = bif_encode_inner(Term(Repr::Binary(cafe_bytes))).unwrap();
+        let json_out = expect_binary(result);
+        // Expected: "café" as raw UTF-8 JSON bytes (34 = '"')
+        let expected: Vec<u8> = vec![b'"', b'c', b'a', b'f', 0xC3u8, 0xA9u8, b'"'];
+        assert_eq!(
+            json_out, expected,
+            "UTF-8 binary with non-ASCII bytes should encode without \\u-escaping"
+        );
+    }
+
+    #[test]
+    fn round_trip_non_ascii_binary() {
+        // End-to-end: encode a UTF-8 binary with non-ASCII bytes, then decode
+        // the JSON back. The bytes must survive the round-trip exactly.
+        let cafe_bytes: Vec<u8> = vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8];
+        let original = Term(Repr::Binary(cafe_bytes.clone()));
+        let encoded = bif_encode_inner(original).unwrap();
+        let decoded = bif_decode_inner(encoded).unwrap();
+        assert_eq!(
+            expect_binary(decoded),
+            cafe_bytes,
+            "non-ASCII binary must survive encode -> decode round-trip"
+        );
+    }
 }
