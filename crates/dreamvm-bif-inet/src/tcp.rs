@@ -10,8 +10,8 @@
 //! ## Return-value conventions
 //!
 //! All BIFs follow OTP's `{ok, Value} | {error, Reason}` convention.
-//! Successful results return `Term(Repr::Tuple(Box::new([atom_ok, ...])))`.
-//! Failures return `Term(Repr::Tuple(Box::new([atom_error, ReasonAtom])))`.
+//! Successful results return `Term::tuple([atom_ok, ...])`.
+//! Failures return `Term::tuple([atom_error, ReasonAtom])`.
 //! Hard type errors (wrong term shape for a required argument) raise
 //! `Exception::error(badarg)` matching OTP behaviour.
 //!
@@ -145,15 +145,12 @@ fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketStat
 
 /// Build `{ok, Term}`.
 fn ok_tuple(inner: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![Term::atom(atom_ok()), inner])))
+    Term::tuple(vec![Term::atom(atom_ok()), inner])
 }
 
 /// Build `{error, Atom}`.
 fn error_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        Term::atom(atom_error()),
-        reason,
-    ])))
+    Term::tuple(vec![Term::atom(atom_error()), reason])
 }
 
 /// Build `error:badarg` exception.
@@ -800,12 +797,12 @@ pub fn bif_prim_inet_async_accept_2(
         };
 
         // {inet_async, ListenSocket, Ref, Result}
-        let msg = Term(Repr::Tuple(Box::new(vec![
+        let msg = Term::tuple(vec![
             Term::atom(atom_inet_async()),
             listener_term_snap,
             ref_term_snap,
             result_elem,
-        ])));
+        ]);
 
         if let Some(to) = caller_pid {
             dreamvm_resources::inet_async_inbox::push(to, msg);
@@ -1216,7 +1213,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     // peer sends data instead of wedging the scheduler thread.
     trap_io(async move {
         match socket_recv(&inner_arc, length).await {
-            Ok(data) => ok_tuple(Term(Repr::Binary(Box::new(data)))),
+            Ok(data) => ok_tuple(Term::binary(data)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
@@ -1267,7 +1264,7 @@ pub fn bif_recv_3(
             }
         };
         match result {
-            Ok(data) => ok_tuple(Term(Repr::Binary(Box::new(data)))),
+            Ok(data) => ok_tuple(Term::binary(data)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
@@ -2188,9 +2185,10 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         }
     }
 
-    let list = pairs.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
-        Term(Repr::Cons(Box::new((head, tail))))
-    });
+    let list = pairs
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
@@ -2253,7 +2251,7 @@ fn getopts_pair(
         _ => return None,
     };
 
-    Some(Term(Repr::Tuple(Box::new(vec![name.clone(), value]))))
+    Some(Term::tuple(vec![name.clone(), value]))
 }
 
 /// Render an [`ActiveMode`] as the term OTP's `getopts` reports for `active`:
@@ -2428,24 +2426,19 @@ fn sockaddr_to_term(addr: SocketAddr) -> Term {
     let addr_tuple = match addr.ip() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::from(o[0] as i64),
                 Term::from(o[1] as i64),
                 Term::from(o[2] as i64),
                 Term::from(o[3] as i64),
-            ])))
+            ])
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            Term(Repr::Tuple(Box::new(
-                segs.iter().map(|&s| Term::from(s as i64)).collect(),
-            )))
+            Term::tuple(segs.iter().map(|&s| Term::from(s as i64)).collect())
         }
     };
-    Term(Repr::Tuple(Box::new(vec![
-        addr_tuple,
-        Term::from(addr.port() as i64),
-    ])))
+    Term::tuple(vec![addr_tuple, Term::from(addr.port() as i64)])
 }
 
 // ---------------------------------------------------------------------------
@@ -2503,7 +2496,7 @@ mod tests {
     }
 
     fn binary(b: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(b.to_vec())))
+        Term::binary(b.to_vec())
     }
 
     fn nil() -> Term {
@@ -2511,10 +2504,7 @@ mod tests {
     }
 
     fn list(items: Vec<Term>) -> Term {
-        items
-            .into_iter()
-            .rev()
-            .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+        items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
     }
 
     /// Extract the inner `Term` from a `BifReturn::Term`.
@@ -2777,10 +2767,7 @@ mod tests {
         let listener_rref_t = rref_term(&listen_result);
 
         // Typical Phoenix options: [{active, false}, binary].
-        let active_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("false"),
-        ])));
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("false")]);
         let binary_opt = atom_term("binary");
         let opts = list(vec![active_opt, binary_opt]);
 
@@ -2807,10 +2794,7 @@ mod tests {
         let listener_rref_t = rref_term(&listen_result);
 
         // {active, foo} -- foo is not false|true|once|N.
-        let bad = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("foo"),
-        ])));
+        let bad = Term::tuple(vec![atom_term("active"), atom_term("foo")]);
         let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![bad]))
             .expect("a bad active value must NOT raise; it returns {error, einval}");
         match &r.0 {
@@ -2825,7 +2809,7 @@ mod tests {
         }
 
         // Out-of-range count takes the same path.
-        let big = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(40000)])));
+        let big = Term::tuple(vec![atom_term("active"), int(40000)]);
         let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![big]))
             .expect("out-of-range active count returns {error, einval}");
         assert!(
@@ -2901,10 +2885,10 @@ mod tests {
         let _ = bif_close_1_inner(listener_rref_t.clone()).expect("close must not raise");
 
         // setopts on the now-closed listener must return {error, einval}.
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("active"),
             atom_term("true"),
-        ])))]);
+        ])]);
         let r = bif_setopts_2_inner(listener_rref_t, opts).expect("setopts must not raise");
         assert_is_einval(&r, "setopts on closed TCP listener");
     }
@@ -2953,10 +2937,10 @@ mod tests {
         let _ = bif_close_1_inner(client_rref_t.clone()).expect("close must not raise");
 
         // setopts on the now-closed connected socket must return {error, einval}.
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("active"),
             atom_term("true"),
-        ])))]);
+        ])]);
         let r = bif_setopts_2_inner(client_rref_t, opts).expect("setopts must not raise");
         assert_is_einval(&r, "setopts on closed TCP connected socket");
 
@@ -3159,12 +3143,7 @@ mod tests {
             expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
                 as u16;
 
-        let ipv4 = Term(Repr::Tuple(Box::new(vec![
-            int(127),
-            int(0),
-            int(0),
-            int(1),
-        ])));
+        let ipv4 = Term::tuple(vec![int(127), int(0), int(0), int(1)]);
         let result = t_connect_3(ipv4, int(port as i64), nil())
             .expect("connect must not raise on ipv4 tuple host");
         match &result.0 {
@@ -3208,12 +3187,7 @@ mod tests {
     fn connect_rejects_bad_ipv4_tuple_octet() {
         let rt = rt();
         let _g = rt.enter();
-        let bad = Term(Repr::Tuple(Box::new(vec![
-            int(127),
-            int(0),
-            int(0),
-            int(256),
-        ])));
+        let bad = Term::tuple(vec![int(127), int(0), int(0), int(256)]);
         let r = t_connect_3(bad, int(80), nil());
         assert!(r.is_err(), "octet 256 must raise badarg");
     }
@@ -3375,7 +3349,7 @@ mod tests {
     fn pid_term(id: u32) -> Term {
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
         let inner = erly_symbols::Pid::new(node, id, 0, 0);
-        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(inner))))
+        Term::pid(dreamvm_term::Pid::new(inner))
     }
 
     /// Read the recorded controlling pid off a socket resource term.
@@ -3822,10 +3796,7 @@ mod tests {
         );
 
         // Arm active:once. This spawns the reader task on the server read half.
-        let active_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("once"),
-        ])));
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("once")]);
         let so = bif_setopts_2_inner(server.clone(), list(vec![active_opt]))
             .expect("setopts must not raise");
         assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
@@ -3889,10 +3860,7 @@ mod tests {
         let worker = pid_term(4343);
         bif_controlling_process_2_inner(server.clone(), worker.clone())
             .expect("controlling_process");
-        let active_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("true"),
-        ])));
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
         bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts");
 
         // Close the client; the server reader sees EOF -> Closed.
@@ -4344,10 +4312,7 @@ mod tests {
         let _ = bif_close_1_inner(server);
 
         // Set a 1 ms send timeout on the client socket.
-        let timeout_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("send_timeout"),
-            int(1),
-        ])));
+        let timeout_opt = Term::tuple(vec![atom_term("send_timeout"), int(1)]);
         let so = bif_setopts_2_inner(client.clone(), list(vec![timeout_opt]))
             .expect("setopts must not raise for send_timeout");
         assert!(is_ok_atom(&so), "setopts send_timeout must return ok");
@@ -4402,11 +4367,11 @@ mod tests {
         bif_controlling_process_2_inner(server.clone(), worker).expect("controlling_process");
 
         // Arm with N=5.
-        let opt5 = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(5)])));
+        let opt5 = Term::tuple(vec![atom_term("active"), int(5)]);
         bif_setopts_2_inner(server.clone(), list(vec![opt5])).expect("setopts N=5");
 
         // Apply delta -2: effective count should become 3.
-        let opt_neg2 = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(-2)])));
+        let opt_neg2 = Term::tuple(vec![atom_term("active"), int(-2)]);
         let r = bif_setopts_2_inner(server.clone(), list(vec![opt_neg2]))
             .expect("setopts {active,-2} must not raise");
         assert!(is_ok_atom(&r), "setopts active:-2 must return ok");
@@ -4446,11 +4411,11 @@ mod tests {
         bif_controlling_process_2_inner(server.clone(), worker).expect("controlling_process");
 
         // Arm with N=3.
-        let opt3 = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(3)])));
+        let opt3 = Term::tuple(vec![atom_term("active"), int(3)]);
         bif_setopts_2_inner(server.clone(), list(vec![opt3])).expect("setopts N=3");
 
         // Apply delta -10: result would be -7, clamped to 0 -> passive.
-        let opt_neg10 = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(-10)])));
+        let opt_neg10 = Term::tuple(vec![atom_term("active"), int(-10)]);
         let r = bif_setopts_2_inner(server.clone(), list(vec![opt_neg10]))
             .expect("setopts {active,-10} must not raise");
         assert!(is_ok_atom(&r), "setopts active:-10 must return ok");
@@ -4494,7 +4459,7 @@ mod tests {
 
         // Socket starts passive (active_count = 0). Negative delta: 0 + (-1) = -1,
         // clamped to 0 -> stays passive. Must return ok (not einval).
-        let opt_neg1 = Term(Repr::Tuple(Box::new(vec![atom_term("active"), int(-1)])));
+        let opt_neg1 = Term::tuple(vec![atom_term("active"), int(-1)]);
         let r = bif_setopts_2_inner(server.clone(), list(vec![opt_neg1]))
             .expect("{active, -1} on passive socket must not raise");
         assert!(
@@ -4893,10 +4858,7 @@ mod tests {
         let server_rref = rref_term(&accept_result);
 
         // Apply {exit_on_close, false}.
-        let opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("exit_on_close"),
-            atom_term("false"),
-        ])));
+        let opt = Term::tuple(vec![atom_term("exit_on_close"), atom_term("false")]);
         let setopts_result = bif_setopts_2_inner(server_rref.clone(), list(vec![opt]))
             .expect("setopts must not raise");
         assert!(
@@ -4974,10 +4936,7 @@ mod tests {
         let server_rref = rref_term(&accept_result);
 
         // Set exit_on_close = false before reading, so EOF does not close the write half.
-        let opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("exit_on_close"),
-            atom_term("false"),
-        ])));
+        let opt = Term::tuple(vec![atom_term("exit_on_close"), atom_term("false")]);
         let _ = bif_setopts_2_inner(server_rref.clone(), list(vec![opt]))
             .expect("setopts must not raise");
 
@@ -5294,10 +5253,7 @@ mod tests {
         let server_rref = rref_term(&accept_result);
 
         // setopts({active, false}) must return ok.
-        let active_false_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("false"),
-        ])));
+        let active_false_opt = Term::tuple(vec![atom_term("active"), atom_term("false")]);
         let so = bif_setopts_2_inner(server_rref.clone(), list(vec![active_false_opt]))
             .expect("setopts must not raise");
         assert!(is_ok_atom(&so), "setopts({{active, false}}) must return ok");

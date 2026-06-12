@@ -64,7 +64,7 @@ fn nil() -> Term {
 }
 
 fn list_cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 /// Build a proper list from a slice.

@@ -450,10 +450,7 @@ fn blocking_send_traps_and_resumes_ok() {
         s_mod,
         EntryPoint {
             function: s_fun,
-            args: vec![
-                server_sock,
-                Term(Repr::Binary(Box::new(b"hello-from-server".to_vec()))),
-            ],
+            args: vec![server_sock, Term::binary(b"hello-from-server".to_vec())],
         },
         SpawnOpts::default(),
     );
@@ -502,7 +499,7 @@ fn blocking_connect_traps_and_resumes_ok() {
         EntryPoint {
             function: c_fun,
             args: vec![
-                Term(Repr::Binary(Box::new(b"127.0.0.1".to_vec()))),
+                Term::binary(b"127.0.0.1".to_vec()),
                 Term::from(port as i64),
                 Term(Repr::Nil),
             ],

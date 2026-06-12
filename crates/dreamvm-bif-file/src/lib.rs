@@ -134,7 +134,7 @@ pub fn open_prim_file_fd_for_write(
     use dreamvm_term::{Repr, Term};
     // Build modes list: [write]
     let write_atom = Term::atom(erly_symbols::Atom::from_utf8(b"write").expect("static atom"));
-    let modes = Term(Repr::Cons(Box::new((write_atom, Term(Repr::Nil)))));
+    let modes = Term::cons(write_atom, Term(Repr::Nil));
     let result = handles::open(path, &modes)?;
     // handles::open returns {ok, Fd} or {error, Posix}; unwrap the ok tuple.
     match result.0 {

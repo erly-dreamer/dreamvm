@@ -180,7 +180,7 @@ fn int_arg(t: &Term) -> Result<i64, Exception> {
 /// the same canonical id as the same name anywhere else.
 fn atom(name: &str) -> Term {
     let tmp = dreamvm_atom_table::AtomTable::default();
-    Term(Repr::Atom(tmp.intern(name).expect("static atom intern")))
+    Term::atom_indexed(tmp.intern(name).expect("static atom intern"))
 }
 
 // ---------------------------------------------------------------------------
@@ -233,10 +233,7 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
     };
 
     let resource = CountersResource::new(n).into_resource_ref();
-    Ok(Term(Repr::Tuple(Box::new(vec![
-        atom(tag),
-        Term(Repr::Resource(Box::new(resource))),
-    ]))))
+    Ok(Term::tuple(vec![atom(tag), Term::resource(resource)]))
 }
 
 // ---------------------------------------------------------------------------

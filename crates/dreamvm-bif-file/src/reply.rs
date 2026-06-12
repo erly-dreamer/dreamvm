@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
@@ -74,18 +74,12 @@ fn term_posix(p: PosixError) -> Term {
 
 /// `{ok, Binary}` for a successful read.
 pub(crate) fn ok_binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_ok()),
-        Term(Repr::Binary(Box::new(bytes))),
-    ])))
+    Term::tuple(vec![term_atom(atom_ok()), Term::binary(bytes)])
 }
 
 /// `{ok, Charlist}` for a successful path / cwd return.
 pub(crate) fn ok_charlist(bytes: &[u8]) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_ok()),
-        bytes_to_charlist(bytes),
-    ])))
+    Term::tuple(vec![term_atom(atom_ok()), bytes_to_charlist(bytes)])
 }
 
 /// `ok` -- success for verbs returning the bare atom (`set_cwd`).
@@ -96,10 +90,7 @@ pub(crate) fn ok_atom() -> Term {
 /// `{ok, [Charlist, ...]}` for `list_dir`.
 pub(crate) fn ok_charlist_list(names: Vec<Vec<u8>>) -> Term {
     let items: Vec<Term> = names.into_iter().map(|n| bytes_to_charlist(&n)).collect();
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_ok()),
-        proper_list(items),
-    ])))
+    Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
 }
 
 /// `{ok, #file_info{}}` for `read_file_info`.
@@ -108,18 +99,12 @@ pub(crate) fn ok_charlist_list(names: Vec<Vec<u8>>) -> Term {
 /// in the format requested (`FileTime::Posix` or `FileTime::Calendar`); this
 /// function only wraps the record into the `{ok, Tuple}` envelope.
 pub(crate) fn ok_file_info(info: FileInfo) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_ok()),
-        file_info_to_record(info),
-    ])))
+    Term::tuple(vec![term_atom(atom_ok()), file_info_to_record(info)])
 }
 
 /// `{error, Posix}` for a failed verb.
 pub(crate) fn error_posix(err: PosixError) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_error()),
-        term_posix(err),
-    ])))
+    Term::tuple(vec![term_atom(atom_error()), term_posix(err)])
 }
 
 /// `{error, ReasonAtom}` for a named failure reason (e.g. `{error, badarg}`).
@@ -128,10 +113,7 @@ pub(crate) fn error_posix(err: PosixError) -> Term {
 /// example `prim_file:read_file_info/1` with a non-path argument returns
 /// `{error, badarg}` on C BEAM but DREAM's `extract_path` would throw.
 pub(crate) fn error_named_reason(reason: &str) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        term_atom(atom_error()),
-        term_named_atom(reason),
-    ])))
+    Term::tuple(vec![term_atom(atom_error()), term_named_atom(reason)])
 }
 
 /// `error` -- the bare atom `erl_prim_loader:read_file/1` returns on failure.
@@ -157,17 +139,17 @@ fn bytes_to_charlist(bytes: &[u8]) -> Term {
         Ok(s) => s.chars().map(|c| c as i64).collect(),
         Err(_) => bytes.iter().map(|b| *b as i64).collect(),
     };
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for cp in codepoints.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(cp), acc))));
+        acc = Term::cons(Term::from(cp), acc);
     }
     acc
 }
 
 fn proper_list(items: Vec<Term>) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for it in items.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((it, acc))));
+        acc = Term::cons(it, acc);
     }
     acc
 }
@@ -190,7 +172,7 @@ fn proper_list(items: Vec<Term>) -> Term {
 /// `i64::MAX` (ZFS / large-XFS inodes can reach there); [`u64_term`]
 /// promotes to a `Repr::BigInt` on overflow to preserve the BEAM contract.
 fn file_info_to_record(info: FileInfo) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         term_atom(atom_file_info()),
         u64_term(info.size),
         file_type_atom(info.file_type),
@@ -205,7 +187,7 @@ fn file_info_to_record(info: FileInfo) -> Term {
         u64_term(info.inode),
         Term::from(info.uid),
         Term::from(info.gid),
-    ])))
+    ])
 }
 
 /// Build an integer `Term` from a `u64`, promoting to `Repr::BigInt` when
@@ -262,17 +244,17 @@ fn file_time_term(t: FileTime) -> Term {
             minute,
             second,
         } => {
-            let date = Term(Repr::Tuple(Box::new(vec![
+            let date = Term::tuple(vec![
                 Term::from(year as i64),
                 Term::from(month as i64),
                 Term::from(day as i64),
-            ])));
-            let time = Term(Repr::Tuple(Box::new(vec![
+            ]);
+            let time = Term::tuple(vec![
                 Term::from(hour as i64),
                 Term::from(minute as i64),
                 Term::from(second as i64),
-            ])));
-            Term(Repr::Tuple(Box::new(vec![date, time])))
+            ]);
+            Term::tuple(vec![date, time])
         }
     }
 }

@@ -91,54 +91,42 @@ fn map_answer_42() -> Term {
 /// List of integer tuples for `from_list`.
 fn list_two_pairs() -> Term {
     // [{1, 10}, {2, 20}]
-    let pair1 = Term(Repr::Tuple(Box::new(vec![
-        Term::from(1i64),
-        Term::from(10i64),
-    ])));
-    let pair2 = Term(Repr::Tuple(Box::new(vec![
-        Term::from(2i64),
-        Term::from(20i64),
-    ])));
-    let nil = Term(Repr::Nil);
-    let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
-    Term(Repr::Cons(Box::new((pair1, c2))))
+    let pair1 = Term::tuple(vec![Term::from(1i64), Term::from(10i64)]);
+    let pair2 = Term::tuple(vec![Term::from(2i64), Term::from(20i64)]);
+    let nil = Term::nil();
+    let c2 = Term::cons(pair2, nil);
+    Term::cons(pair1, c2)
 }
 
 /// List with duplicate key for `from_list` (last wins).
 fn list_dedup_pairs() -> Term {
     // [{1, 10}, {1, 99}] -- key 1 appears twice; last value 99 wins
-    let pair1 = Term(Repr::Tuple(Box::new(vec![
-        Term::from(1i64),
-        Term::from(10i64),
-    ])));
-    let pair2 = Term(Repr::Tuple(Box::new(vec![
-        Term::from(1i64),
-        Term::from(99i64),
-    ])));
-    let nil = Term(Repr::Nil);
-    let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
-    Term(Repr::Cons(Box::new((pair1, c2))))
+    let pair1 = Term::tuple(vec![Term::from(1i64), Term::from(10i64)]);
+    let pair2 = Term::tuple(vec![Term::from(1i64), Term::from(99i64)]);
+    let nil = Term::nil();
+    let c2 = Term::cons(pair2, nil);
+    Term::cons(pair1, c2)
 }
 
 /// List of three integer keys for `from_keys`.
 fn list_three_keys() -> Term {
-    let nil = Term(Repr::Nil);
-    let c3 = Term(Repr::Cons(Box::new((Term::from(3i64), nil))));
-    let c2 = Term(Repr::Cons(Box::new((Term::from(2i64), c3))));
-    Term(Repr::Cons(Box::new((Term::from(1i64), c2))))
+    let nil = Term::nil();
+    let c3 = Term::cons(Term::from(3i64), nil);
+    let c2 = Term::cons(Term::from(2i64), c3);
+    Term::cons(Term::from(1i64), c2)
 }
 
 /// List of two keys for `without/with`.
 fn list_two_keys_23() -> Term {
-    let nil = Term(Repr::Nil);
-    let c2 = Term(Repr::Cons(Box::new((Term::from(3i64), nil))));
-    Term(Repr::Cons(Box::new((Term::from(2i64), c2))))
+    let nil = Term::nil();
+    let c2 = Term::cons(Term::from(3i64), nil);
+    Term::cons(Term::from(2i64), c2)
 }
 
 fn list_two_keys_12() -> Term {
-    let nil = Term(Repr::Nil);
-    let c2 = Term(Repr::Cons(Box::new((Term::from(2i64), nil))));
-    Term(Repr::Cons(Box::new((Term::from(1i64), c2))))
+    let nil = Term::nil();
+    let c2 = Term::cons(Term::from(2i64), nil);
+    Term::cons(Term::from(1i64), c2)
 }
 
 // ---------------------------------------------------------------------------

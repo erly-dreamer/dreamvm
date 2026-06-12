@@ -466,7 +466,7 @@ pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     let key_list = crate::helpers::vec_to_list(keys);
 
     // Return [KeyList | Map] (improper list).
-    Ok(Term(Repr::Cons(Box::new((key_list, map.clone())))))
+    Ok(Term::cons(key_list, map.clone()))
 }
 
 /// Bottom-up merge sort for maps iterator/2 (identical algorithm to lists version

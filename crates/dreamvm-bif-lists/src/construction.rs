@@ -31,9 +31,9 @@ pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
 
 /// Build a proper list `Term` from a `Vec<Term>` (head-to-tail order).
 pub(crate) fn vec_to_list(elems: Vec<Term>) -> Term {
-    let mut tail = Term(Repr::Nil);
+    let mut tail = Term::nil();
     for elem in elems.into_iter().rev() {
-        tail = Term(Repr::Cons(Box::new((elem, tail))));
+        tail = Term::cons(elem, tail);
     }
     tail
 }
@@ -180,7 +180,7 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
             Repr::Nil => return Ok(acc),
             Repr::Cons(cell) => {
                 let (head, rest) = *cell;
-                acc = Term(Repr::Cons(Box::new((head, acc))));
+                acc = Term::cons(head, acc);
                 cur = rest;
             }
             _ => return Err(Exception::badarg_no_interner()),
@@ -224,17 +224,14 @@ pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
     };
     // Clause 2: reverse([_]) -> [_] (single element, proper tail).
     let (second, tail) = match rest.into_repr() {
-        Repr::Nil => return Ok(Term(Repr::Cons(Box::new((first, Term(Repr::Nil)))))),
+        Repr::Nil => return Ok(Term::cons(first, Term(Repr::Nil))),
         Repr::Cons(cell) => *cell,
         // Single-element improper list `[X | Y]` matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
     };
     // Clauses 3 + 4: 2+ elements. `[A, B]` -> `[B, A]`; `[A, B | L]` ->
     // reverse(L, [B, A]). reverse/2 raises `badarg` on an improper `L`.
-    let acc = Term(Repr::Cons(Box::new((
-        second,
-        Term(Repr::Cons(Box::new((first, Term(Repr::Nil))))),
-    ))));
+    let acc = Term::cons(second, Term::cons(first, Term(Repr::Nil)));
     bif_reverse_2_inner(tail, acc)
 }
 
@@ -254,7 +251,7 @@ pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
     let mut acc = list2;
     for elem in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((elem, acc))));
+        acc = Term::cons(elem, acc);
     }
     Ok(acc)
 }
@@ -831,7 +828,7 @@ pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
     let pairs: Vec<Term> = xs_vec
         .into_iter()
         .zip(ys_vec)
-        .map(|(x, y)| Term(Repr::Tuple(Box::new(vec![x, y]))))
+        .map(|(x, y)| Term::tuple(vec![x, y]))
         .collect();
     Ok(vec_to_list(pairs))
 }
@@ -863,7 +860,7 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     }
     let list_xs = vec_to_list(xs);
     let list_ys = vec_to_list(ys);
-    Ok(Term(Repr::Tuple(Box::new(vec![list_xs, list_ys]))))
+    Ok(Term::tuple(vec![list_xs, list_ys]))
 }
 
 // ---------------------------------------------------------------------------
@@ -886,7 +883,7 @@ pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
         .into_iter()
         .zip(ys_vec)
         .zip(zs_vec)
-        .map(|((x, y), z)| Term(Repr::Tuple(Box::new(vec![x, y, z]))))
+        .map(|((x, y), z)| Term::tuple(vec![x, y, z]))
         .collect();
     Ok(vec_to_list(triples))
 }
@@ -920,5 +917,5 @@ pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {
     let list_xs = vec_to_list(xs);
     let list_ys = vec_to_list(ys);
     let list_zs = vec_to_list(zs);
-    Ok(Term(Repr::Tuple(Box::new(vec![list_xs, list_ys, list_zs]))))
+    Ok(Term::tuple(vec![list_xs, list_ys, list_zs]))
 }

@@ -54,7 +54,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 mod common;
 use common::TlsCertFiles;
@@ -156,7 +156,7 @@ async fn tls_mutual_auth_roundtrip() {
     // The initiator sends a SEND addressed to the acceptor's local pid; the
     // acceptor's `poll_all` routes it into the mailbox via the same
     // `router::route_message` path a plaintext peer uses.
-    let msg = Term(Repr::Int(4242));
+    let msg = Term::int(4242);
     peer.send_term(&target_pid, &msg, None, None, &atom_table, None)
         .await
         .expect("initiator TLS SEND must flush");

@@ -306,24 +306,21 @@ fn atom_closed() -> Atom {
 
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
-    Term(Repr::Tuple(Box::new(vec![
-        Term::atom(atom_error),
-        Term::atom(reason),
-    ])))
+    Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
 }
 
 fn ok_binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term(Repr::Binary(Box::new(bytes))),
-    ])))
+        Term::binary(bytes),
+    ])
 }
 
 fn ok_int(n: i64) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
         Term::from(n),
-    ])))
+    ])
 }
 
 /// Map a `rustix::io::Errno` to a posix `Atom` for use in `{error, Atom}` terms.
@@ -386,16 +383,16 @@ mod tests {
         let tmp = NamedTempFile::new().expect("tempfile");
         // [read, write, binary] -- OTP: `read_write` is not a valid mode list atom
         // (file.erl:1455); use separate `read` + `write` atoms instead.
-        let modes = Term(Repr::Cons(Box::new((
+        let modes = Term::cons(
             Term::atom(Atom::from_utf8(b"read").expect("atom")),
-            Term(Repr::Cons(Box::new((
+            Term::cons(
                 Term::atom(Atom::from_utf8(b"write").expect("atom")),
-                Term(Repr::Cons(Box::new((
+                Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
                     Term(Repr::Nil),
-                )))),
-            )))),
-        ))));
+                ),
+            ),
+        );
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
         // fd_result = {ok, {file_descriptor, prim_file, <Resource>}}
@@ -476,10 +473,10 @@ mod tests {
         let (fd, tmp) = open_temp_fd();
         std::fs::write(tmp.path(), b"abcdefgh").expect("write");
 
-        let loc = Term(Repr::Tuple(Box::new(vec![
+        let loc = Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"bof").expect("atom")),
             Term::from(4i64),
-        ])));
+        ]);
         let result = unwrap_bif(position(&fd, &loc).expect("position ok"));
         let (tag, new_pos) = if let Repr::Tuple(ref elems) = result.0 {
             let tag = term_tag(&elems[0]).to_owned();
@@ -500,10 +497,10 @@ mod tests {
     fn position_negative_bof_is_badarg() {
         // parse_location is sync -- no runtime needed; badarg before I/O.
         let (fd, _tmp) = open_temp_fd();
-        let loc = Term(Repr::Tuple(Box::new(vec![
+        let loc = Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"bof").expect("atom")),
             Term::from(-1i64),
-        ])));
+        ]);
         assert!(
             position(&fd, &loc).is_err(),
             "negative bof offset must be badarg"
@@ -517,10 +514,10 @@ mod tests {
         std::fs::write(tmp.path(), b"hello world").expect("write");
 
         // Seek to offset 5.
-        let loc = Term(Repr::Tuple(Box::new(vec![
+        let loc = Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"bof").expect("atom")),
             Term::from(5i64),
-        ])));
+        ]);
         let _ = unwrap_bif(position(&fd, &loc).expect("position"));
 
         let result = unwrap_bif(truncate(&fd).expect("truncate ok"));

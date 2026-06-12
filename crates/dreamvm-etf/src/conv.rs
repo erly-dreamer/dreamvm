@@ -113,12 +113,12 @@ fn etf_to_dream_with(
 
         EtfTerm::Pid(p) => {
             let dream_pid = DreamPid::new(p.clone());
-            Ok(Term(Repr::Pid(Box::new(dream_pid))))
+            Ok(Term::pid(dream_pid))
         }
 
         EtfTerm::Reference(r) => {
             let dream_ref = DreamRef::new(r.clone());
-            Ok(Term(Repr::Ref(Box::new(dream_ref))))
+            Ok(Term::reference(dream_ref))
         }
 
         EtfTerm::Tuple(elems) => {
@@ -126,7 +126,7 @@ fn etf_to_dream_with(
                 .iter()
                 .map(|e| etf_to_dream_with(e, mk_atom))
                 .collect();
-            Ok(Term(Repr::Tuple(Box::new(converted?))))
+            Ok(Term::tuple(converted?))
         }
 
         EtfTerm::List { elements, tail } => {
@@ -139,12 +139,12 @@ fn etf_to_dream_with(
                 .collect();
             let mut result = tail_term;
             for h in head_terms?.into_iter().rev() {
-                result = Term(Repr::Cons(Box::new((h, result))));
+                result = Term::cons(h, result);
             }
             Ok(result)
         }
 
-        EtfTerm::Binary(bytes) => Ok(Term(Repr::Binary(Box::new(bytes.clone())))),
+        EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
 
         // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
         // stores map pairs in a `Vec<(Term, Term)>`; `Term::map` canonicalises
@@ -209,7 +209,7 @@ fn etf_to_dream_with(
         // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 120/89.
         EtfTerm::Port(p) => {
             let dream_port = DreamPort::new(p.clone());
-            Ok(Term(Repr::Port(Box::new(dream_port))))
+            Ok(Term::port(dream_port))
         }
 
         // EXPORT_EXT (tag 113) -- an external `fun M:F/A` reference. Built as an
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn nonvalue_encoding_returns_error() {
         let at = atom_table();
-        let nv = Term(Repr::NonValue);
+        let nv = Term::NON_VALUE;
         assert!(matches!(
             dream_to_etf(&nv, &at),
             Err(EtfError::UnsupportedTermShape { .. })

@@ -111,13 +111,13 @@ impl ExitReason {
                 let idx = atom_table
                     .intern("normal")
                     .expect("atom table cap exceeded");
-                Term(Repr::Atom(idx))
+                Term::atom_indexed(idx)
             }
             ExitReason::Kill => {
                 let idx = atom_table
                     .intern("killed")
                     .expect("atom table cap exceeded");
-                Term(Repr::Atom(idx))
+                Term::atom_indexed(idx)
             }
             ExitReason::Abnormal(t) => t,
         }
@@ -130,13 +130,13 @@ impl ExitReason {
                 let idx = atom_table
                     .intern("normal")
                     .expect("atom table cap exceeded");
-                Term(Repr::Atom(idx))
+                Term::atom_indexed(idx)
             }
             ExitReason::Kill => {
                 let idx = atom_table
                     .intern("killed")
                     .expect("atom table cap exceeded");
-                Term(Repr::Atom(idx))
+                Term::atom_indexed(idx)
             }
             ExitReason::Abnormal(t) => t.clone(),
         }
@@ -181,11 +181,11 @@ impl MonitorRef {
 /// `s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);`
 fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
     let exit_atom_idx = atom_table.intern("EXIT").expect("atom table cap exceeded");
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term(Repr::Atom(exit_atom_idx)),
-        Term(Repr::Pid(Box::new(from_pid.clone()))),
+        Term::pid(from_pid.clone()),
         reason,
-    ])))
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +463,7 @@ impl SignalDispatch {
             // propagation is `op == EXIT_LINKED`.
             let reason_term = if reason.is_kill() {
                 let idx = atom_table.intern("kill").expect("atom table cap exceeded");
-                Term(Repr::Atom(idx))
+                Term::atom_indexed(idx)
             } else {
                 reason.term_clone(atom_table)
             };
@@ -1320,13 +1320,13 @@ mod tests {
 
         // Inject a 5-tuple with the matching ref but a non-'DOWN' tag atom.
         let down_ref = dreamvm_term::Ref::new(r.clone());
-        let not_down = Term(Repr::Tuple(Box::new(vec![
+        let not_down = Term::tuple(vec![
             Term(Repr::Atom(at.intern("DEFINITELY_NOT_DOWN").unwrap())),
-            Term(Repr::Ref(Box::new(down_ref))),
+            Term::reference(down_ref),
             Term(Repr::Atom(at.intern("process").unwrap())),
-            Term(Repr::Pid(Box::new(target.pid.clone()))),
+            Term::pid(target.pid.clone()),
             Term(Repr::Atom(at.intern("normal").unwrap())),
-        ])));
+        ]);
         observer.push_with_token(not_down, None);
         assert_eq!(observer.mailbox.len(), 1);
 
@@ -1350,13 +1350,13 @@ mod tests {
         // Manually inject a DOWN message into the observer's mailbox
         // (simulating what exit_process would do).
         let down_ref = dreamvm_term::Ref::new(r.clone());
-        let down = Term(Repr::Tuple(Box::new(vec![
+        let down = Term::tuple(vec![
             Term(Repr::Atom(at.intern("DOWN").unwrap())),
-            Term(Repr::Ref(Box::new(down_ref))),
+            Term::reference(down_ref),
             Term(Repr::Atom(at.intern("process").unwrap())),
-            Term(Repr::Pid(Box::new(target.pid.clone()))),
+            Term::pid(target.pid.clone()),
             Term(Repr::Atom(at.intern("normal").unwrap())),
-        ])));
+        ]);
         observer.push_with_token(down, None);
         assert_eq!(observer.mailbox.len(), 1);
 

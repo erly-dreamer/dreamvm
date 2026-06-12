@@ -89,7 +89,7 @@ fn dsl_term(spec: &str) -> Term {
         atom_term(rest)
     } else if let Some(rest) = spec.strip_prefix("cons_atom:") {
         // Single-element proper list [atom].
-        Term(Repr::Cons(Box::new((atom_term(rest), Term(Repr::Nil)))))
+        Term::cons(atom_term(rest), Term(Repr::Nil))
     } else {
         panic!("unknown arg DSL spec: {spec:?}");
     }
@@ -98,7 +98,7 @@ fn dsl_term(spec: &str) -> Term {
 /// Build the `port` argument from its TOML value (integer or `"atom:..."`).
 fn port_term(v: &toml::Value) -> Term {
     match v {
-        toml::Value::Integer(n) => Term(Repr::Int(*n)),
+        toml::Value::Integer(n) => Term::int(*n),
         toml::Value::String(s) => dsl_term(s),
         other => panic!("unsupported port value: {other:?}"),
     }
@@ -113,10 +113,7 @@ fn parse_expected(spec: &str) -> Term {
         .unwrap_or_else(|| panic!("expected term must be a tuple: {spec:?}"));
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     assert_eq!(parts.len(), 2, "expected a 2-tuple: {spec:?}");
-    Term(Repr::Tuple(Box::new(vec![
-        atom_term(parts[0]),
-        atom_term(parts[1]),
-    ])))
+    Term::tuple(vec![atom_term(parts[0]), atom_term(parts[1])])
 }
 
 fn build_args(entry: &SslEntry) -> Vec<Term> {

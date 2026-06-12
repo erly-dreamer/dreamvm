@@ -1043,7 +1043,7 @@ impl Scheduler {
     /// OTP source: `logger_server.erl:init/1` (ETS + primary config creation).
     pub fn init_otp_logger_ets(&mut self) {
         use dreamvm_ets::{TableOptions, TableType};
-        use dreamvm_term::{Repr, Term};
+        use dreamvm_term::Term;
         use erly_symbols::Pid as ErlPid;
 
         // Check if the `logger` named table already exists (read lock).
@@ -1063,7 +1063,7 @@ impl Scheduler {
             .atom_table
             .intern("logger")
             .expect("atom table cap exceeded for 'logger'");
-        let logger_term = Term(Repr::Atom(logger_atom));
+        let logger_term = Term::atom_indexed(logger_atom);
 
         // Owner: synthesise a pid stamped with the live node atom (the table
         // is named + global; the owner just prevents immediate GC and is not
@@ -1100,15 +1100,15 @@ impl Scheduler {
         // `logger_config:get(Tid, primary)`.
         let mk_atom = |s: &str| -> Term {
             let idx = self.env.atom_table.intern(s).expect("static atom");
-            Term(Repr::Atom(idx))
+            Term::atom_indexed(idx)
         };
 
-        let primary_key = Term(Repr::Atom(
+        let primary_key = Term::atom_indexed(
             self.env
                 .atom_table
                 .intern("$primary_config$")
                 .expect("atom cap"),
-        ));
+        );
 
         let primary_config = Term::map_from_pairs(vec![
             (mk_atom("level"), mk_atom("notice")),
@@ -1122,7 +1122,7 @@ impl Scheduler {
             ),
         ]);
 
-        let row = Term(Repr::Tuple(Box::new(vec![primary_key, primary_config])));
+        let row = Term::tuple(vec![primary_key, primary_config]);
 
         // insert is &self (per-table lock only): read lock.
         let tid_term = dreamvm_ets::TableId(tid.0).to_term();
@@ -1164,7 +1164,7 @@ impl Scheduler {
     /// `kernel/src/global.erl::init/1` (lines 826-855).
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::{TableOptions, TableType};
-        use dreamvm_term::{Repr, Term};
+        use dreamvm_term::Term;
         use erly_symbols::Pid as ErlPid;
 
         // No-op if ac_tab already exists (full OTP boot created it).
@@ -1182,7 +1182,7 @@ impl Scheduler {
 
         let mk_atom = |this: &mut Self, s: &str| -> Term {
             let idx = this.env.atom_table.intern(s).expect("atom table cap");
-            Term(Repr::Atom(idx))
+            Term::atom_indexed(idx)
         };
 
         let ac_tab_term = mk_atom(self, "ac_tab");
@@ -1229,12 +1229,8 @@ impl Scheduler {
             .read()
             .expect("ets registry lock poisoned");
         for app_key in [ca_key, pop_key] {
-            let key_tuple = Term(Repr::Tuple(Box::new(vec![
-                env.clone(),
-                kernel.clone(),
-                app_key,
-            ])));
-            let row = Term(Repr::Tuple(Box::new(vec![key_tuple, true_term.clone()])));
+            let key_tuple = Term::tuple(vec![env.clone(), kernel.clone(), app_key]);
+            let row = Term::tuple(vec![key_tuple, true_term.clone()]);
             let _ = ets.insert(&tid_term, &owner, row);
         }
     }
@@ -1537,7 +1533,7 @@ impl Scheduler {
         //    giving operators control via the kernel env).
         let timeout_val: Option<u64> = {
             let key = match self.env.atom_table.intern("shutdown_timeout") {
-                Ok(k) => Term(Repr::Atom(k)),
+                Ok(k) => Term::atom_indexed(k),
                 Err(_) => Term::nil(),
             };
             // Lock ordering: controllers (outermost) then ets_registry.
@@ -1571,7 +1567,7 @@ impl Scheduler {
         //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
         let shutdown_func: Option<(String, String)> = {
             let key = match self.env.atom_table.intern("shutdown_func") {
-                Ok(k) => Term(Repr::Atom(k)),
+                Ok(k) => Term::atom_indexed(k),
                 Err(_) => Term::nil(),
             };
             // Lock ordering: controllers (outermost) then ets_registry.
@@ -1646,10 +1642,10 @@ impl Scheduler {
         };
 
         // Build the `shutdown` atom argument (OTP passes `Reason`).
-        let shutdown_arg = Term(Repr::Atom(match self.env.atom_table.intern("shutdown") {
+        let shutdown_arg = Term::atom_indexed(match self.env.atom_table.intern("shutdown") {
             Ok(a) => a,
             Err(_) => return,
-        }));
+        });
 
         // Spawn Mod:Fun(shutdown).  Uses the same pattern as
         // `run_on_load_for_module`.
@@ -2145,7 +2141,7 @@ mod tests {
         let timer_ref = sched.process_table_mut().timers_mut().start(
             now,
             0,
-            Term(Repr::Pid(Box::new(Pid::new(target_pid.clone())))),
+            Term::pid(Pid::new(target_pid.clone())),
             Term::from(99i64),
             dreamvm_timer::DeliveryKind::Wrapped,
         );
@@ -2907,7 +2903,7 @@ mod tests {
     fn apply_exit_link_exit_pushes_signal_to_live_target() {
         use dreamvm_process::ExitReason;
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2917,7 +2913,7 @@ mod tests {
         let from_dream = DreamPid::new(from);
 
         // kill atom -> ExitReason::Kill to verify the conversion path fires.
-        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
         sched.apply_dist_events(vec![DistEvent::Exit {
             to: DreamPid::new(pid.clone()),
@@ -2946,7 +2942,7 @@ mod tests {
     /// no-op -- no process to deliver to.
     #[test]
     fn apply_exit_dead_target_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2954,7 +2950,7 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let from = make_erl_pid_remote("remote@host");
 
-        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("normal").unwrap()));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
@@ -3217,7 +3213,7 @@ mod tests {
     fn apply_reg_exit_live_name_pushes_direct_exit() {
         use dreamvm_process::ExitReason;
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("exit_target").unwrap();
@@ -3229,9 +3225,7 @@ mod tests {
             .register_name(name_idx, target.clone())
             .unwrap();
         let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term(Repr::Atom(
-            sched.env.atom_table().intern("shutdown").unwrap(),
-        ));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -3267,15 +3261,13 @@ mod tests {
     /// OTP: dist.c:2658-2666 ("No such process registered; drop message").
     #[test]
     fn apply_reg_exit_unregistered_name_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term(Repr::Atom(
-            sched.env.atom_table().intern("shutdown").unwrap(),
-        ));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -3304,7 +3296,7 @@ mod tests {
     #[test]
     fn apply_alias_exit_live_alias_pushes_direct_exit_to_owner() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3316,7 +3308,7 @@ mod tests {
             .alias_table
             .insert(alias_ref.clone(), owner.clone());
         let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -3344,14 +3336,14 @@ mod tests {
     /// is a silent no-op.
     #[test]
     fn apply_alias_exit_absent_alias_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let from = make_erl_pid_remote("remote@host");
         let alias_ref = make_erl_ref_sched(82); // never inserted into alias_table
-        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
+        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -3491,7 +3483,7 @@ mod tests {
     #[test]
     fn apply_monitor_p_exit_live_target_pushes_down_signal() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3499,7 +3491,7 @@ mod tests {
         let watcher_pid = spawn_waiting_pid(&mut sched);
         let watched = make_erl_pid_remote("remote@host");
         let ref_ = make_erl_ref_sched(77);
-        let reason = Term(Repr::Atom(sched.env.atom_table().intern("normal").unwrap()));
+        let reason = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             to: DreamPid::new(watcher_pid.clone()),
@@ -3524,7 +3516,7 @@ mod tests {
     /// is a silent no-op.
     #[test]
     fn apply_monitor_p_exit_dead_target_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3532,7 +3524,7 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let watched = make_erl_pid_remote("remote@host");
         let ref_ = make_erl_ref_sched(88);
-        let reason = Term(Repr::Atom(sched.env.atom_table().intern("noproc").unwrap()));
+        let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
@@ -3873,10 +3865,7 @@ mod tests {
 
         // The host (C3) builds the {Tag, Reply} term; here we stand in with a
         // simple tagged tuple so the assertion does not depend on ref minting.
-        let reply_term = DreamTerm(Repr::Tuple(Box::new(vec![
-            DreamTerm(Repr::Int(7)),
-            DreamTerm(Repr::Int(99)),
-        ])));
+        let reply_term = DreamTerm::tuple(vec![DreamTerm(Repr::Int(7)), DreamTerm(Repr::Int(99))]);
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::Reply {

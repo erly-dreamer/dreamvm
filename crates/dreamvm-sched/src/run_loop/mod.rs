@@ -20,7 +20,7 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
 use dreamvm_resources::{async_bif, socket_delivery};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
@@ -569,8 +569,7 @@ impl Scheduler {
                         atom_undefined_from_table(&self.env.atom_table)
                     };
                     let elapsed_ms = slot_elapsed.as_millis() as u64;
-                    let pid_term =
-                        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(erl_pid.clone()))));
+                    let pid_term = Term::pid(dreamvm_term::Pid::new(erl_pid.clone()));
                     // OTP emits {in, InMfa} for the entry mfa and {out,
                     // undefined} until the long_schedule end-fire (which
                     // DREAM doesn't track separately yet). v7 F4: previously

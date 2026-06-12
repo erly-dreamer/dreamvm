@@ -51,13 +51,10 @@ pub(crate) fn module_info_answer(
     // Build the {Name, Arity}-pair list from an iterator of (Term, Arity).
     // Iterates in reverse so the cons-built list ends in source order.
     let pair_list = |pairs: Vec<(Term, u32)>| -> Term {
-        let mut acc = Term(Repr::Nil);
+        let mut acc = Term::nil();
         for (name, arity) in pairs.into_iter().rev() {
-            let pair = Term(Repr::Tuple(Box::new(vec![
-                name,
-                Term::from(i64::from(arity)),
-            ])));
-            acc = Term(Repr::Cons(Box::new((pair, acc))));
+            let pair = Term::tuple(vec![name, Term::from(i64::from(arity))]);
+            acc = Term::cons(pair, acc);
         }
         acc
     };
@@ -88,20 +85,8 @@ pub(crate) fn module_info_answer(
             "module" => Some(Term::atom(module_atom.clone())),
             "exports" => Some(exports_list()),
             "functions" => Some(functions_list()),
-            "attributes" => Some(
-                module
-                    .metadata
-                    .attributes
-                    .clone()
-                    .unwrap_or_else(|| Term(Repr::Nil)),
-            ),
-            "compile" => Some(
-                module
-                    .metadata
-                    .compile
-                    .clone()
-                    .unwrap_or_else(|| Term(Repr::Nil)),
-            ),
+            "attributes" => Some(module.metadata.attributes.clone().unwrap_or_else(Term::nil)),
+            "compile" => Some(module.metadata.compile.clone().unwrap_or_else(Term::nil)),
             "md5" => Some(Term::binary(module.metadata.md5.to_vec())),
             "native" => Some(atom("false")),
             "nifs" | "deprecated" => Some(Term(Repr::Nil)),
@@ -120,10 +105,10 @@ pub(crate) fn module_info_answer(
             ("native", answer_for("native").unwrap()),
             ("md5", answer_for("md5").unwrap()),
         ];
-        let mut list = Term(Repr::Nil);
+        let mut list = Term::nil();
         for (k, v) in pairs.into_iter().rev() {
-            let pair = Term(Repr::Tuple(Box::new(vec![atom(k), v])));
-            list = Term(Repr::Cons(Box::new((pair, list))));
+            let pair = Term::tuple(vec![atom(k), v]);
+            list = Term::cons(pair, list);
         }
         Ok(list)
     } else {

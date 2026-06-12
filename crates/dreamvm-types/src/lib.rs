@@ -517,24 +517,21 @@ mod tests {
 
     #[test]
     fn classify_tuple_arity() {
-        let t = Term(Repr::Tuple(Box::new(vec![
-            Term::from(1i64),
-            Term::from(2i64),
-        ])));
+        let t = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
         assert_eq!(classify(&t), Type::Tuple { arity: Some(2) });
     }
 
     #[test]
     fn classify_nil_is_list() {
-        let t = Term(Repr::Nil);
+        let t = Term::nil();
         assert_eq!(classify(&t), Type::List);
     }
 
     #[test]
     fn classify_cons_is_list() {
         let head = Term::from(1i64);
-        let tail = Term(Repr::Nil);
-        let t = Term(Repr::Cons(Box::new((head, tail))));
+        let tail = Term::nil();
+        let t = Term::cons(head, tail);
         assert_eq!(classify(&t), Type::List);
     }
 
@@ -546,7 +543,7 @@ mod tests {
 
     #[test]
     fn classify_binary() {
-        let t = Term(Repr::Binary(Box::new(vec![0xDE, 0xAD])));
+        let t = Term::binary(vec![0xDE, 0xAD]);
         assert_eq!(classify(&t), Type::Binary);
     }
 
@@ -705,7 +702,7 @@ mod tests {
     #[test]
     fn satisfies_any_always_true() {
         assert!(satisfies(&Term::from(42i64), &Type::Any));
-        assert!(satisfies(&Term(Repr::Nil), &Type::Any));
+        assert!(satisfies(&Term::nil(), &Type::Any));
     }
 
     #[test]
@@ -755,7 +752,7 @@ mod tests {
 
     #[test]
     fn satisfies_tuple_arity() {
-        let t = Term(Repr::Tuple(Box::new(vec![Term::from(1i64)])));
+        let t = Term::tuple(vec![Term::from(1i64)]);
         assert!(satisfies(&t, &Type::Tuple { arity: Some(1) }));
         assert!(!satisfies(&t, &Type::Tuple { arity: Some(2) }));
         assert!(satisfies(&t, &Type::tuple_any()));
@@ -763,10 +760,10 @@ mod tests {
 
     #[test]
     fn satisfies_list_for_nil_and_cons() {
-        assert!(satisfies(&Term(Repr::Nil), &Type::List));
+        assert!(satisfies(&Term::nil(), &Type::List));
         let head = Term::from(1i64);
-        let tail = Term(Repr::Nil);
-        let cons = Term(Repr::Cons(Box::new((head, tail))));
+        let tail = Term::nil();
+        let cons = Term::cons(head, tail);
         assert!(satisfies(&cons, &Type::List));
         assert!(!satisfies(&Term::from(42i64), &Type::List));
     }
@@ -844,10 +841,7 @@ mod tests {
         let pid_term = Term::from(Pid::new(pid_inner));
 
         // Tuple
-        let tuple_term = Term(Repr::Tuple(Box::new(vec![
-            Term::from(1i64),
-            Term::from(2i64),
-        ])));
+        let tuple_term = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
 
         // Map (small, <= 32 entries -> Repr::Map)
         let map_term = Term::map_from_pairs(vec![(Term::from(1i64), Term::from(2i64))]);
@@ -859,13 +853,13 @@ mod tests {
         let hamt_term = Term::map_from_pairs(large_pairs);
 
         // Nil
-        let nil_term = Term(Repr::Nil);
+        let nil_term = Term::nil();
 
         // Cons
-        let cons_term = Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil)))));
+        let cons_term = Term::cons(Term::from(1i64), Term(Repr::Nil));
 
         // Binary
-        let binary_term = Term(Repr::Binary(Box::new(vec![0xDE, 0xAD])));
+        let binary_term = Term::binary(vec![0xDE, 0xAD]);
 
         // NonValue -> Type::None; satisfies(_, None) is always false,
         // which IS correct: no real term inhabits Type::None.

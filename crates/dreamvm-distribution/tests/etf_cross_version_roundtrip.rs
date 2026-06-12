@@ -122,7 +122,7 @@ fn round_trip(t: &Term, at: &AtomTable) -> (Vec<u8>, Term) {
 #[test]
 fn rt_nil() {
     let at = atom_table();
-    let (_, out) = round_trip(&Term(Repr::Nil), &at);
+    let (_, out) = round_trip(&Term::nil(), &at);
     assert_eq!(out, Term(Repr::Nil));
 }
 
@@ -224,7 +224,7 @@ fn rt_bigint_negative() {
 #[test]
 fn rt_float_zero() {
     let at = atom_table();
-    let t = Term(Repr::Float(0.0));
+    let t = Term::float(0.0);
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -232,7 +232,7 @@ fn rt_float_zero() {
 #[test]
 fn rt_float_negative() {
     let at = atom_table();
-    let t = Term(Repr::Float(-1.5));
+    let t = Term::float(-1.5);
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -240,7 +240,7 @@ fn rt_float_negative() {
 #[test]
 fn rt_float_very_small() {
     let at = atom_table();
-    let t = Term(Repr::Float(f64::MIN_POSITIVE));
+    let t = Term::float(f64::MIN_POSITIVE);
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -249,7 +249,7 @@ fn rt_float_very_small() {
 fn rt_atom_short() {
     let at = atom_table();
     let idx = at.intern("hello").unwrap();
-    let t = Term(Repr::Atom(idx));
+    let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
     let Repr::Atom(ref out_idx) = out.0 else {
         panic!("expected Atom repr, got {:?}", out.0);
@@ -264,7 +264,7 @@ fn rt_atom_unicode() {
     let at = atom_table();
     // "naiv\u{e9}" = "naive" with accent (5 UTF-8 bytes: 4 ASCII + 1 two-byte seq)
     let idx = at.intern("naive\u{e9}").unwrap();
-    let t = Term(Repr::Atom(idx));
+    let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
     let Repr::Atom(ref out_idx) = out.0 else {
         panic!("expected Atom repr, got {:?}", out.0);
@@ -278,7 +278,7 @@ fn rt_atom_unicode() {
 #[test]
 fn rt_empty_tuple() {
     let at = atom_table();
-    let t = Term(Repr::Tuple(Box::default()));
+    let t = Term::tuple(Vec::new());
     let (_, out) = round_trip(&t, &at);
     let Repr::Tuple(ref elems) = out.0 else {
         panic!("expected Tuple repr");
@@ -289,11 +289,8 @@ fn rt_empty_tuple() {
 #[test]
 fn rt_nested_tuple() {
     let at = atom_table();
-    let inner = Term(Repr::Tuple(Box::new(vec![
-        Term::from(1i64),
-        Term::from(2i64),
-    ])));
-    let outer = Term(Repr::Tuple(Box::new(vec![inner, Term::from(3i64)])));
+    let inner = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
+    let outer = Term::tuple(vec![inner, Term::from(3i64)]);
     let (_, out) = round_trip(&outer, &at);
     let Repr::Tuple(ref elems) = out.0 else {
         panic!("expected Tuple repr");
@@ -304,7 +301,7 @@ fn rt_nested_tuple() {
 #[test]
 fn rt_empty_list() {
     let at = atom_table();
-    let t = Term(Repr::Nil);
+    let t = Term::nil();
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, Term(Repr::Nil));
 }
@@ -313,13 +310,13 @@ fn rt_empty_list() {
 fn rt_proper_list() {
     let at = atom_table();
     // Build [1, 2, 3] as a cons chain.
-    let t = Term(Repr::Cons(Box::new((
+    let t = Term::cons(
         Term::from(1i64),
-        Term(Repr::Cons(Box::new((
+        Term::cons(
             Term::from(2i64),
-            Term(Repr::Cons(Box::new((Term::from(3i64), Term(Repr::Nil))))),
-        )))),
-    ))));
+            Term::cons(Term::from(3i64), Term(Repr::Nil)),
+        ),
+    );
     let (_, out) = round_trip(&t, &at);
     // After round-trip the list is reconstructed as nested Cons.
     assert!(matches!(out.0, Repr::Cons(_)));
@@ -329,7 +326,7 @@ fn rt_proper_list() {
 fn rt_improper_list() {
     // [1 | 2] -- improper list with non-Nil tail
     let at = atom_table();
-    let t = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
+    let t = Term::cons(Term::from(1i64), Term::from(2i64));
     let (_, out) = round_trip(&t, &at);
     assert!(matches!(out.0, Repr::Cons(_)));
 }
@@ -337,7 +334,7 @@ fn rt_improper_list() {
 #[test]
 fn rt_empty_binary() {
     let at = atom_table();
-    let t = Term(Repr::Binary(Box::default()));
+    let t = Term::binary(Vec::new());
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -345,7 +342,7 @@ fn rt_empty_binary() {
 #[test]
 fn rt_binary() {
     let at = atom_table();
-    let t = Term(Repr::Binary(Box::new(vec![1, 2, 3, 255, 0])));
+    let t = Term::binary(vec![1, 2, 3, 255, 0]);
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -466,7 +463,7 @@ fn tag_float_zero_is_new_float_ext() {
     // OTP has not emitted FLOAT_EXT(99) since OTP 20; NEW_FLOAT_EXT(70) is canonical.
     // erly-etf encode.rs: `TAG_NEW_FLOAT_EXT` unconditionally.  No drift.
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Float(0.0)), &at).unwrap();
+    let etf = dream_to_etf(&Term::float(0.0), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -478,7 +475,7 @@ fn tag_float_zero_is_new_float_ext() {
 #[test]
 fn tag_float_negative_is_new_float_ext() {
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Float(-1.5)), &at).unwrap();
+    let etf = dream_to_etf(&Term::float(-1.5), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -499,7 +496,7 @@ fn tag_short_atom_is_small_atom_utf8_ext() {
     // Both agree.  No drift.
     let at = atom_table();
     let idx = at.intern("hello").unwrap();
-    let etf = dream_to_etf(&Term(Repr::Atom(idx)), &at).unwrap();
+    let etf = dream_to_etf(&Term::atom_indexed(idx), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -514,7 +511,7 @@ fn tag_atom_255_byte_is_small_atom_utf8_ext() {
     let at = atom_table();
     let name: String = "a".repeat(255);
     let idx = at.intern(&name).unwrap();
-    let etf = dream_to_etf(&Term(Repr::Atom(idx)), &at).unwrap();
+    let etf = dream_to_etf(&Term::atom_indexed(idx), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -643,7 +640,7 @@ fn bytes_nil_is_single_tag_byte() {
     // NIL_EXT is a single byte: the tag only.
     // OTP external.h: `#define NIL_EXT 'j'` (106)
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Nil), &at).unwrap();
+    let etf = dream_to_etf(&Term::nil(), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     // version byte + tag byte = 2 bytes total
     assert_eq!(
@@ -659,7 +656,7 @@ fn bytes_nil_is_single_tag_byte() {
 fn bytes_empty_tuple_is_small_tuple_ext() {
     // SMALL_TUPLE_EXT: version(1) + tag(1) + arity(1) = 3 bytes for empty tuple.
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Tuple(Box::default())), &at).unwrap();
+    let etf = dream_to_etf(&Term::tuple(Vec::new()), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 3);
     assert_eq!(bytes[0], VERSION_BYTE);
@@ -671,7 +668,7 @@ fn bytes_empty_tuple_is_small_tuple_ext() {
 fn bytes_empty_binary() {
     // BINARY_EXT: version(1) + tag(1) + len_u32_be(4) + 0 bytes = 6 total.
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Binary(Box::default())), &at).unwrap();
+    let etf = dream_to_etf(&Term::binary(Vec::new()), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 6);
     assert_eq!(bytes[0], VERSION_BYTE);

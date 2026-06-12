@@ -1529,7 +1529,7 @@ pub fn execute_jit(
     args: &[Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
-    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect();
+    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term::nil()).collect();
     for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
         x_regs[i] = arg.clone();
     }

@@ -1276,7 +1276,7 @@ fn heap_term_survives_register_move_chain() {
     );
 
     // A heap-owning argument: the cons cell [42].
-    let heap_arg = Term(Repr::Cons(Box::new((Term(Repr::Int(42)), Term(Repr::Nil)))));
+    let heap_arg = Term::cons(Term(Repr::Int(42)), Term(Repr::Nil));
     let args = [heap_arg.clone()];
 
     let mut cache = JitCache::new();
@@ -1302,7 +1302,7 @@ fn heap_term_survives_register_move_chain() {
     // the shared allocation: the input must still be intact.
     assert_eq!(
         heap_arg,
-        Term(Repr::Cons(Box::new((Term(Repr::Int(42)), Term(Repr::Nil))))),
+        Term::cons(Term(Repr::Int(42)), Term(Repr::Nil)),
         "the original heap term must be untouched by the JIT run"
     );
 }

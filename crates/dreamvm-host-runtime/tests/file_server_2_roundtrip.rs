@@ -57,12 +57,9 @@ fn atom_term(s: &str) -> DreamTerm {
 /// A charlist `DreamTerm` for a path string (cons of small ints, nil tail) --
 /// the shape `file:read_file/1` passes for the name.
 fn charlist(s: &str) -> DreamTerm {
-    let mut term = DreamTerm(Repr::Nil);
+    let mut term = DreamTerm::nil();
     for &b in s.as_bytes().iter().rev() {
-        term = DreamTerm(Repr::Cons(Box::new((
-            DreamTerm(Repr::Int(i64::from(b))),
-            term,
-        ))));
+        term = DreamTerm::cons(DreamTerm(Repr::Int(i64::from(b))), term);
     }
     term
 }
@@ -138,19 +135,14 @@ fn local_gen_call_to_file_server_2_round_trips() {
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
 
     // {'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}
-    let envelope = DreamTerm(Repr::Tuple(Box::new(vec![
+    let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm(Repr::Tuple(Box::new(vec![
-            DreamTerm(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-                caller_pid.clone(),
-            )))),
-            DreamTerm(Repr::Ref(Box::new(dreamvm_term::Ref::new(mref.clone())))),
-        ]))),
-        DreamTerm(Repr::Tuple(Box::new(vec![
-            atom_term("read_file"),
-            charlist("hello.txt"),
-        ]))),
-    ])));
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        DreamTerm::tuple(vec![atom_term("read_file"), charlist("hello.txt")]),
+    ]);
 
     // Deliver the envelope into the server's mailbox (what gen_server:call does
     // after whereis).

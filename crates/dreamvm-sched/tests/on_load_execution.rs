@@ -181,12 +181,12 @@ run(Mod) -> Mod:answer().
     sched.register_module(Arc::new(driver_module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let on_load_ok_atom = Term(Repr::Atom(
+    let on_load_ok_atom = Term::atom_indexed(
         sched
             .atom_table()
             .intern("on_load_ok")
             .expect("intern on_load_ok"),
-    ));
+    );
     let entry_pid = sched.spawn(
         driver_module,
         EntryPoint {

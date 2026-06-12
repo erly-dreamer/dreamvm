@@ -22,7 +22,7 @@ fn nil() -> Term {
 fn charlist(s: &str) -> Term {
     let mut acc = nil();
     for ch in s.chars().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
 }
@@ -104,7 +104,7 @@ fn getenv_1_accepts_binary_var_name() {
         return;
     };
     let t = BifTable::new();
-    let arg = Term(Repr::Binary(Box::new(b"PATH".to_vec())));
+    let arg = Term::binary(b"PATH".to_vec());
     let got = call_os(&t, "getenv", &[arg]).expect("getenv/1");
     assert_eq!(flatten_charlist(&got).as_deref(), Some(host_path.as_str()));
 }

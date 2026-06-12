@@ -142,7 +142,7 @@ fn stub_module_atom() -> Term {
 
 /// `[N]` as a spawn argument -- the runtime args list for `erlang:apply/3`.
 fn int_list(n: i64) -> Term {
-    Term(Repr::Cons(Box::new((Term::from(n), Term(Repr::Nil)))))
+    Term::cons(Term::from(n), Term(Repr::Nil))
 }
 
 /// Build a scheduler with the BIF stub registered, register the caller

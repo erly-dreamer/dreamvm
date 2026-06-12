@@ -569,40 +569,36 @@ pub fn message_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
     F: FnMut(&str) -> Term,
 {
-    use dreamvm_term::Repr;
     let (data_atom, closed_atom, error_atom) = match delivery.kind {
         SocketKind::Tcp => ("tcp", "tcp_closed", "tcp_error"),
         SocketKind::Ssl => ("ssl", "ssl_closed", "ssl_error"),
         SocketKind::Udp => ("udp", "udp_closed", "udp_error"),
     };
     match &delivery.message {
-        SocketMessage::Data(bytes) => Term(Repr::Tuple(Box::new(vec![
+        SocketMessage::Data(bytes) => Term::tuple(vec![
             atom(data_atom),
             delivery.socket_term.clone(),
-            Term(Repr::Binary(Box::new(bytes.clone()))),
-        ]))),
+            Term::binary(bytes.clone()),
+        ]),
         SocketMessage::Datagram { from, data } => {
             // OTP: `{udp, Socket, IP, Port, Data}`
             // `lib/kernel/src/gen_udp.erl` active-mode message shape.
             let ip_tuple = sockaddr_ip_to_term(from.ip());
-            let port_term = Term(Repr::Int(from.port() as i64));
-            Term(Repr::Tuple(Box::new(vec![
+            let port_term = Term::int(from.port() as i64);
+            Term::tuple(vec![
                 atom(data_atom),
                 delivery.socket_term.clone(),
                 ip_tuple,
                 port_term,
-                Term(Repr::Binary(Box::new(data.clone()))),
-            ])))
+                Term::binary(data.clone()),
+            ])
         }
-        SocketMessage::Closed => Term(Repr::Tuple(Box::new(vec![
-            atom(closed_atom),
-            delivery.socket_term.clone(),
-        ]))),
-        SocketMessage::Error(reason) => Term(Repr::Tuple(Box::new(vec![
+        SocketMessage::Closed => Term::tuple(vec![atom(closed_atom), delivery.socket_term.clone()]),
+        SocketMessage::Error(reason) => Term::tuple(vec![
             atom(error_atom),
             delivery.socket_term.clone(),
             atom(reason),
-        ]))),
+        ]),
     }
 }
 
@@ -614,18 +610,16 @@ fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term(Repr::Int(o[0] as i64)),
                 Term(Repr::Int(o[1] as i64)),
                 Term(Repr::Int(o[2] as i64)),
                 Term(Repr::Int(o[3] as i64)),
-            ])))
+            ])
         }
         std::net::IpAddr::V6(v6) => {
             let segs = v6.segments();
-            Term(Repr::Tuple(Box::new(
-                segs.iter().map(|&s| Term(Repr::Int(s as i64))).collect(),
-            )))
+            Term::tuple(segs.iter().map(|&s| Term::int(s as i64)).collect())
         }
     }
 }
@@ -640,16 +634,12 @@ pub fn passive_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
     F: FnMut(&str) -> Term,
 {
-    use dreamvm_term::Repr;
     let passive_atom = match delivery.kind {
         SocketKind::Tcp => "tcp_passive",
         SocketKind::Ssl => "ssl_passive",
         SocketKind::Udp => "udp_passive",
     };
-    Term(Repr::Tuple(Box::new(vec![
-        atom(passive_atom),
-        delivery.socket_term.clone(),
-    ])))
+    Term::tuple(vec![atom(passive_atom), delivery.socket_term.clone()])
 }
 
 #[cfg(test)]

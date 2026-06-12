@@ -33,16 +33,11 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary_term(s: &str) -> Term {
-    Term(Repr::Binary(Box::new(s.as_bytes().to_vec())))
+    Term::binary(s.as_bytes().to_vec())
 }
 
 fn local_pid_term(id: u32) -> Term {
-    Term(Repr::Pid(Box::new(DreamPid::new(ErlPid::new(
-        erl_atom(HOST_NODE),
-        id,
-        0,
-        1,
-    )))))
+    Term::pid(DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), id, 0, 1)))
 }
 
 fn local_pid(id: u32) -> ErlPid {
@@ -147,10 +142,10 @@ fn join_list_of_pids_adds_all() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let get_members = lookup(&d, "get_members", 2);
-    let pids = Term(Repr::Cons(Box::new((
+    let pids = Term::cons(
         local_pid_term(10),
-        Term(Repr::Cons(Box::new((local_pid_term(11), Term(Repr::Nil))))),
-    ))));
+        Term::cons(local_pid_term(11), Term(Repr::Nil)),
+    );
     d.dispatch(
         join,
         &[atom_term("pg"), atom_term("g"), pids],
@@ -222,12 +217,12 @@ fn join_non_local_pid_is_an_error() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
-    let foreign = Term(Repr::Pid(Box::new(DreamPid::new(ErlPid::new(
+    let foreign = Term::pid(DreamPid::new(ErlPid::new(
         erl_atom("other@127.0.0.1"),
         9,
         0,
         1,
-    )))));
+    )));
     let err = d
         .dispatch(
             join,
@@ -299,7 +294,7 @@ fn join_non_local_pid_reason_matches_otp_nolocal() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
-    let foreign = Term(Repr::Pid(Box::new(DreamPid::new(foreign_pid.clone()))));
+    let foreign = Term::pid(DreamPid::new(foreign_pid.clone()));
     let err = d
         .dispatch(
             join,
@@ -336,14 +331,8 @@ fn join_list_first_bad_in_order_is_the_nolocal_reason() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
-    let foreign = Term(Repr::Pid(Box::new(DreamPid::new(foreign_pid.clone()))));
-    let list = Term(Repr::Cons(Box::new((
-        foreign,
-        Term(Repr::Cons(Box::new((
-            atom_term("an_atom"),
-            Term(Repr::Nil),
-        )))),
-    ))));
+    let foreign = Term::pid(DreamPid::new(foreign_pid.clone()));
+    let list = Term::cons(foreign, Term::cons(atom_term("an_atom"), Term(Repr::Nil)));
     let err = d
         .dispatch(
             join,
@@ -365,13 +354,7 @@ fn join_list_first_bad_in_order_is_the_nolocal_reason() {
         _ => unreachable!(),
     }
     let local = local_pid_term(1);
-    let list2 = Term(Repr::Cons(Box::new((
-        local,
-        Term(Repr::Cons(Box::new((
-            atom_term("an_atom"),
-            Term(Repr::Nil),
-        )))),
-    ))));
+    let list2 = Term::cons(local, Term::cons(atom_term("an_atom"), Term(Repr::Nil)));
     let err2 = d
         .dispatch(
             join,

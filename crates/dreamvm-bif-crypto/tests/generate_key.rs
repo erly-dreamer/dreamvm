@@ -34,7 +34,7 @@ fn int_term(n: i64) -> Term {
 }
 
 fn bin_term(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(b)))
+    Term::binary(b)
 }
 
 fn nil() -> Term {
@@ -42,7 +42,7 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn list2(a: Term, b: Term) -> Term {
@@ -50,7 +50,7 @@ fn list2(a: Term, b: Term) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![a, b])))
+    Term::tuple(vec![a, b])
 }
 
 fn unwrap_result(

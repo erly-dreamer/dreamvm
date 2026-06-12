@@ -60,11 +60,11 @@ fn atom_term(interner: &MockInterner, name: &str) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![a, b])))
+    Term::tuple(vec![a, b])
 }
 
 fn tuple3(a: Term, b: Term, c: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![a, b, c])))
+    Term::tuple(vec![a, b, c])
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +268,7 @@ fn badfun_reason_code_index_is_10() {
 fn badarity_value_is_tuple_badarity_inner() {
     let i = MockInterner::new();
     let fun = Term::from(1i64);
-    let args = Term(Repr::Nil);
+    let args = Term::nil();
     let ex = Exception::badarity(&i, fun.clone(), args.clone());
     assert_eq!(ex.class, Class::Error);
     // Expected: {badarity, {Fun, Args}}

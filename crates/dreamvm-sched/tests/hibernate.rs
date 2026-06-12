@@ -30,9 +30,10 @@ use dreamvm_term::{AtomIndex, Repr, Term};
 
 /// Build a list `Term` from elements (a proper list ending in `[]`).
 fn list_of(elems: Vec<Term>) -> Term {
-    elems.into_iter().rev().fold(Term(Repr::Nil), |acc, t| {
-        Term(Repr::Cons(Box::new((t, acc))))
-    })
+    elems
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |acc, t| Term::cons(t, acc))
 }
 
 /// Build the hibernator module: `hib:start/0` loads `(M, F, Args)` into

@@ -70,16 +70,16 @@ fn cached_atom(slot: &'static OnceLock<Atom>, s: &'static str) -> Atom {
 
 /// A proper Erlang list of Terms, terminated by Nil.
 fn t_list(elements: Vec<Term>) -> Term {
-    let mut tail = Term(Repr::Nil);
+    let mut tail = Term::nil();
     for elem in elements.into_iter().rev() {
-        tail = Term(Repr::Cons(Box::new((elem, tail))));
+        tail = Term::cons(elem, tail);
     }
     tail
 }
 
 /// A 2-tuple `{Key, Value}` term.
 fn t_pair(key: Term, value: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![key, value])))
+    Term::tuple(vec![key, value])
 }
 
 fn hash_atoms() -> Vec<Term> {
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn supports_1_non_atom_raises_badarg() {
-        let bogus = Term(Repr::Int(42));
+        let bogus = Term::int(42);
         let err = bif_supports_1_inner(bogus).expect_err("non-atom raises");
         let _ = err;
     }

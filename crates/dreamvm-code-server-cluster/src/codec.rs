@@ -169,7 +169,7 @@ pub enum MsgDecodeError {
 /// (the participant's directed `prepared` reply -- a REG_SEND to the
 /// coordinator's registered cluster-server name).
 pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Term {
-    let atom = |s: &str| Term(Repr::Atom(atom_table.intern(s).expect("atom table cap")));
+    let atom = |s: &str| Term::atom_indexed(atom_table.intern(s).expect("atom table cap"));
     match msg {
         ClusterReloadMsg::Prepare {
             update_id,
@@ -181,13 +181,13 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
                 Some(name) => atom(name),
                 None => atom(ATOM_UNDEFINED),
             };
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 atom(TAG_PREPARE),
                 update_id_term(*update_id),
                 atom(module),
-                Term(Repr::Binary(Box::new(bytecode.clone()))),
+                Term::binary(bytecode.clone()),
                 migration,
-            ])))
+            ])
         }
         ClusterReloadMsg::Prepared {
             update_id,
@@ -199,24 +199,22 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
                 PrepareResult::Error(reason) => {
                     // `{error, Reason}` -- Reason as an atom for wire simplicity
                     // (the validation diagnostics are short, atom-friendly tags).
-                    Term(Repr::Tuple(Box::new(vec![atom(ATOM_ERROR), atom(reason)])))
+                    Term::tuple(vec![atom(ATOM_ERROR), atom(reason)])
                 }
             };
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 atom(TAG_PREPARED),
                 update_id_term(*update_id),
                 atom(from_node),
                 result_term,
-            ])))
+            ])
         }
-        ClusterReloadMsg::Commit { update_id } => Term(Repr::Tuple(Box::new(vec![
-            atom(TAG_COMMIT),
-            update_id_term(*update_id),
-        ]))),
-        ClusterReloadMsg::Abort { update_id } => Term(Repr::Tuple(Box::new(vec![
-            atom(TAG_ABORT),
-            update_id_term(*update_id),
-        ]))),
+        ClusterReloadMsg::Commit { update_id } => {
+            Term::tuple(vec![atom(TAG_COMMIT), update_id_term(*update_id)])
+        }
+        ClusterReloadMsg::Abort { update_id } => {
+            Term::tuple(vec![atom(TAG_ABORT), update_id_term(*update_id)])
+        }
         ClusterReloadMsg::RollbackPrepare {
             update_id,
             module,
@@ -226,17 +224,16 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
                 Some(name) => atom(name),
                 None => atom(ATOM_UNDEFINED),
             };
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 atom(TAG_ROLLBACK_PREPARE),
                 update_id_term(*update_id),
                 atom(module),
                 migration,
-            ])))
+            ])
         }
-        ClusterReloadMsg::RollbackCommit { update_id } => Term(Repr::Tuple(Box::new(vec![
-            atom(TAG_ROLLBACK_COMMIT),
-            update_id_term(*update_id),
-        ]))),
+        ClusterReloadMsg::RollbackCommit { update_id } => {
+            Term::tuple(vec![atom(TAG_ROLLBACK_COMMIT), update_id_term(*update_id)])
+        }
     }
 }
 
@@ -520,10 +517,10 @@ mod tests {
     #[test]
     fn unrelated_tuple_is_not_a_cluster_message() {
         let table = at();
-        let term = Term(Repr::Tuple(Box::new(vec![
+        let term = Term::tuple(vec![
             Term(Repr::Atom(table.intern("some_other_msg").unwrap())),
             Term(Repr::Int(1)),
-        ])));
+        ]);
         assert_eq!(
             decode_message(&term),
             Err(MsgDecodeError::NotAClusterReloadMessage)
@@ -533,7 +530,7 @@ mod tests {
     #[test]
     fn non_tuple_is_not_a_cluster_message() {
         assert_eq!(
-            decode_message(&Term(Repr::Int(5))),
+            decode_message(&Term::int(5)),
             Err(MsgDecodeError::NotAClusterReloadMessage)
         );
     }
@@ -541,10 +538,10 @@ mod tests {
     #[test]
     fn prepare_wrong_arity_is_malformed() {
         let table = at();
-        let term = Term(Repr::Tuple(Box::new(vec![
+        let term = Term::tuple(vec![
             Term(Repr::Atom(table.intern(TAG_PREPARE).unwrap())),
             Term(Repr::Int(1)),
-        ])));
+        ]);
         assert!(matches!(
             decode_message(&term),
             Err(MsgDecodeError::Malformed { .. })
@@ -559,16 +556,16 @@ mod tests {
         // its own contract, not silently flatten it into a legitimate `unknown`
         // error vote -- a malformed peer frame is protocol skew, not a vote.
         let table = at();
-        let term = Term(Repr::Tuple(Box::new(vec![
+        let term = Term::tuple(vec![
             Term(Repr::Atom(table.intern(TAG_PREPARED).unwrap())),
             Term(Repr::Int(1)),
             Term(Repr::Atom(table.intern("dream@host").unwrap())),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term(Repr::Atom(table.intern(ATOM_ERROR).unwrap())),
                 // A non-atom Reason (an integer): the wrong shape.
                 Term(Repr::Int(42)),
-            ]))),
-        ])));
+            ]),
+        ]);
         assert!(
             matches!(
                 decode_message(&term),

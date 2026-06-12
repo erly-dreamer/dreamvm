@@ -362,14 +362,16 @@ fn build_mfa_term(
     function: &Atom,
     args: &[erly_etf::Term],
 ) -> Result<Term, String> {
-    let module_term =
-        Term(Repr::Atom(atom_table.intern(module.as_str()).expect(
-            "atom table cap exceeded interning boot-script module",
-        )));
-    let function_term =
-        Term(Repr::Atom(atom_table.intern(function.as_str()).expect(
-            "atom table cap exceeded interning boot-script function",
-        )));
+    let module_term = Term::atom_indexed(
+        atom_table
+            .intern(module.as_str())
+            .expect("atom table cap exceeded interning boot-script module"),
+    );
+    let function_term = Term::atom_indexed(
+        atom_table
+            .intern(function.as_str())
+            .expect("atom table cap exceeded interning boot-script function"),
+    );
     let arg_terms: Vec<Term> = args
         .iter()
         .map(|a| etf_to_dream(a, atom_table).map_err(|e| e.to_string()))
@@ -380,15 +382,15 @@ fn build_mfa_term(
 
 /// Construct a tuple term.
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 /// Construct a proper Erlang list term (cons cells terminated by nil) from a
 /// Rust `Vec<Term>`.
 fn proper_list(items: Vec<Term>) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for item in items.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((item, acc))));
+        acc = Term::cons(item, acc);
     }
     acc
 }

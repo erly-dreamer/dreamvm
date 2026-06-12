@@ -182,7 +182,7 @@ impl CipherStateResource {
     fn finalize_term(&self) -> Result<Term, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
-            Some(_) => Ok(Term(Repr::Binary(Box::default()))),
+            Some(_) => Ok(Term::binary(Vec::new())),
             None => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         }
     }
@@ -398,7 +398,7 @@ fn build_cipher_state(
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_init/3`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_init", arity = 3, cost = 10)]
 pub fn bif_crypto_init_3(cipher: Term, key: Term, flag_or_opts: Term) -> Result<Term, Exception> {
-    let iv = Term(Repr::Binary(Box::default()));
+    let iv = Term::binary(Vec::new());
     crypto_init_impl(cipher, key, iv, flag_or_opts)
 }
 
@@ -467,7 +467,7 @@ pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     };
     let cs = downcast_cipher_resource(rr)?;
     let out = cs.update(&data_bytes)?;
-    Ok(Term(Repr::Binary(Box::new(out))))
+    Ok(Term::binary(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -507,7 +507,7 @@ pub fn bif_crypto_one_time_4(
     data: Term,
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
-    let iv = Term(Repr::Binary(Box::default()));
+    let iv = Term::binary(Vec::new());
     one_time_impl(cipher, key, iv, data, flag_or_opts)
 }
 
@@ -548,7 +548,7 @@ fn one_time_impl(
     }
     let mut inner = build_cipher_state(kind, &key_bytes, &iv_bytes, encrypt)?;
     let out = inner.update(&data_bytes)?;
-    Ok(Term(Repr::Binary(Box::new(out))))
+    Ok(Term::binary(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -773,10 +773,7 @@ where
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
         // Truncate tag to requested length (OTP allows shorter tags).
         let tag = full_tag.as_slice()[..tag_len.min(full_tag.len())].to_vec();
-        Ok(Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Binary(Box::new(buf))),
-            Term(Repr::Binary(Box::new(tag))),
-        ]))))
+        Ok(Term::tuple(vec![Term::binary(buf), Term::binary(tag)]))
     } else {
         let tag_bytes = match &tag_or_len.0 {
             Repr::Binary(b) => b.clone(),
@@ -791,7 +788,7 @@ where
         cipher
             .decrypt_in_place_detached(iv.into(), aad, &mut buf, tag_arr.as_slice().into())
             .map_err(|_| decrypt_error())?;
-        Ok(Term(Repr::Binary(Box::new(buf))))
+        Ok(Term::binary(buf))
     }
 }
 
@@ -830,10 +827,7 @@ fn chacha20_poly1305_op(
         let ct_len = ct_with_tag.len().saturating_sub(16);
         let ct = ct_with_tag[..ct_len].to_vec();
         let tag = ct_with_tag[ct_len..].to_vec();
-        Ok(Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Binary(Box::new(ct))),
-            Term(Repr::Binary(Box::new(tag))),
-        ]))))
+        Ok(Term::tuple(vec![Term::binary(ct), Term::binary(tag)]))
     } else {
         let tag_bytes = match &tag_or_len.0 {
             Repr::Binary(b) => b.clone(),
@@ -851,7 +845,7 @@ fn chacha20_poly1305_op(
                 },
             )
             .map_err(|_| decrypt_error())?;
-        Ok(Term(Repr::Binary(Box::new(pt))))
+        Ok(Term::binary(pt))
     }
 }
 

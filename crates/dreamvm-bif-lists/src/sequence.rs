@@ -88,7 +88,7 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> 
     // OTP: seq(Same, Same, 0) -> [Same].
     if i == 0 {
         if f == l {
-            return Ok(Term(Repr::Cons(Box::new((Term::from(f), Term(Repr::Nil))))));
+            return Ok(Term::cons(Term::from(f), Term(Repr::Nil)));
         } else {
             return Err(Exception::badarg_no_interner());
         }

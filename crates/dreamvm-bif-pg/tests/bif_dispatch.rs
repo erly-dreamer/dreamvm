@@ -112,7 +112,7 @@ fn extract_scope_atom_from_atom_term() {
 /// Non-atom term returns `ScopeNotAtom`.
 #[test]
 fn extract_scope_atom_rejects_non_atom() {
-    let t = Term(Repr::Int(42));
+    let t = Term::int(42);
     let err = extract_scope_atom(&t).unwrap_err();
     assert!(
         matches!(err, dreamvm_bif_pg::PgBifError::ScopeNotAtom),
@@ -123,7 +123,7 @@ fn extract_scope_atom_rejects_non_atom() {
 /// Binary term (not an atom) returns `ScopeNotAtom`.
 #[test]
 fn extract_scope_atom_rejects_binary() {
-    let t = Term(Repr::Binary(Box::new(b"pg".to_vec())));
+    let t = Term::binary(b"pg".to_vec());
     let err = extract_scope_atom(&t).unwrap_err();
     assert!(
         matches!(err, dreamvm_bif_pg::PgBifError::ScopeNotAtom),
@@ -146,7 +146,7 @@ fn dream_to_etf_group_atom() {
 /// Integer term converts to ETF Integer.
 #[test]
 fn dream_to_etf_group_integer() {
-    let t = Term(Repr::Int(42));
+    let t = Term::int(42);
     let etf = dream_to_etf_group(&t).expect("convert integer group");
     assert_eq!(etf, EtfTerm::Integer(42));
 }
@@ -154,7 +154,7 @@ fn dream_to_etf_group_integer() {
 /// Binary term converts to ETF Binary.
 #[test]
 fn dream_to_etf_group_binary() {
-    let t = Term(Repr::Binary(Box::new(b"my_topic".to_vec())));
+    let t = Term::binary(b"my_topic".to_vec());
     let etf = dream_to_etf_group(&t).expect("convert binary group");
     assert_eq!(etf, EtfTerm::Binary(b"my_topic".to_vec()));
 }
@@ -162,7 +162,7 @@ fn dream_to_etf_group_binary() {
 /// Nil converts to ETF Nil.
 #[test]
 fn dream_to_etf_group_nil() {
-    let t = Term(Repr::Nil);
+    let t = Term::nil();
     let etf = dream_to_etf_group(&t).expect("convert nil group");
     assert_eq!(etf, EtfTerm::Nil);
 }
@@ -172,11 +172,8 @@ fn dream_to_etf_group_nil() {
 fn dream_to_etf_group_proper_list() {
     // Build [atom_workers, 42].
     let workers = atom_term("workers");
-    let forty_two = Term(Repr::Int(42));
-    let list = Term(Repr::Cons(Box::new((
-        workers,
-        Term(Repr::Cons(Box::new((forty_two, Term(Repr::Nil))))),
-    ))));
+    let forty_two = Term::int(42);
+    let list = Term::cons(workers, Term::cons(forty_two, Term(Repr::Nil)));
     let etf = dream_to_etf_group(&list).expect("convert list group");
     match etf {
         EtfTerm::List { elements, tail } => {
@@ -196,7 +193,7 @@ fn dream_to_etf_group_proper_list() {
 /// no OTP equivalent and must never be serialised, so it remains an error.
 #[test]
 fn dream_to_etf_group_non_value_is_unsupported() {
-    let t = Term(Repr::NonValue);
+    let t = Term::NON_VALUE;
     let err = dream_to_etf_group(&t).unwrap_err();
     assert!(
         matches!(
@@ -569,13 +566,7 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
         .expect("get_local_members/2 must be registered");
 
     let bif_return = dispatch
-        .dispatch(
-            id,
-            &[
-                Term(Repr::Binary(Box::new(b"pg".to_vec()))),
-                atom_term("workers"),
-            ],
-        )
+        .dispatch(id, &[Term::binary(b"pg".to_vec()), atom_term("workers")])
         .expect("non-atom Scope must return [] not raise");
 
     let result = match bif_return {
@@ -629,7 +620,7 @@ fn pg_bif_dispatch_which_groups_non_atom_scope_raises_function_clause() {
 /// Float group name converts to ETF Float (NEW_FLOAT_EXT).
 #[test]
 fn dream_to_etf_group_float_converts() {
-    let t = Term(Repr::Float(1.5));
+    let t = Term::float(1.5);
     let etf = dream_to_etf_group(&t).expect("float group is a valid term()");
     match etf {
         EtfTerm::Float(f) => assert_eq!(f.value(), 1.5),
@@ -640,7 +631,7 @@ fn dream_to_etf_group_float_converts() {
 /// Non-finite Float has no faithful ETF encoding and stays an error.
 #[test]
 fn dream_to_etf_group_non_finite_float_is_unsupported() {
-    let t = Term(Repr::Float(f64::INFINITY));
+    let t = Term::float(f64::INFINITY);
     let err = dream_to_etf_group(&t).unwrap_err();
     assert!(
         matches!(
@@ -673,7 +664,7 @@ fn dream_to_etf_group_bigint_converts() {
 fn dream_to_etf_group_ref_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_ref = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("test ref");
-    let t = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(erl_ref.clone()))));
+    let t = Term::reference(dreamvm_term::Ref::new(erl_ref.clone()));
     let etf = dream_to_etf_group(&t).expect("ref group is a valid term()");
     match etf {
         EtfTerm::Reference(r) => assert_eq!(r, erl_ref),
@@ -686,9 +677,7 @@ fn dream_to_etf_group_ref_converts() {
 fn dream_to_etf_group_port_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_port = erly_symbols::Port::new(node, 7, 1);
-    let t = Term(Repr::Port(Box::new(dreamvm_term::Port::new(
-        erl_port.clone(),
-    ))));
+    let t = Term::port(dreamvm_term::Port::new(erl_port.clone()));
     let etf = dream_to_etf_group(&t).expect("port group is a valid term()");
     match etf {
         EtfTerm::Port(p) => assert_eq!(p, erl_port),
@@ -701,7 +690,7 @@ fn dream_to_etf_group_port_converts() {
 fn dream_to_etf_group_map_converts() {
     // #{workers => 1}
     let key = atom_term("workers");
-    let val = Term(Repr::Int(1));
+    let val = Term::int(1);
     let t = Term::map_from_pairs(vec![(key, val)]);
     let etf = dream_to_etf_group(&t).expect("map group is a valid term()");
     match etf {
@@ -750,9 +739,7 @@ fn etf_to_dream_group_round_trips_map_key() {
 fn etf_to_dream_group_round_trips_port_key() {
     let table = fresh_atom_table();
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
-    let original = Term(Repr::Port(Box::new(dreamvm_term::Port::new(
-        erly_symbols::Port::new(node, 7, 1),
-    ))));
+    let original = Term::port(dreamvm_term::Port::new(erly_symbols::Port::new(node, 7, 1)));
     let etf = dream_to_etf_group(&original).expect("port group encodes");
     let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("port group decodes");
     match decoded.into_repr() {
@@ -784,7 +771,7 @@ fn dream_to_etf_group_fun_is_unsupported() {
         kind: dreamvm_term::FunKind::Local,
         creator: None,
     };
-    let t = Term(Repr::Fun(Box::new(closure)));
+    let t = Term::fun(closure);
     let err = dream_to_etf_group(&t).unwrap_err();
     assert!(
         matches!(

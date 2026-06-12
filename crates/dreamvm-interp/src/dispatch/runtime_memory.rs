@@ -122,16 +122,13 @@ pub(crate) fn dispatch_memory_0(ctx: &mut ProcessBifCtx<'_>) -> Option<Result<Te
         .iter()
         .map(|cat| {
             let bytes = memory_bytes(cat, ctx);
-            Term(Repr::Tuple(Box::new(vec![
-                atom(cat),
-                Term::from(bytes as i64),
-            ])))
+            Term::tuple(vec![atom(cat), Term::from(bytes as i64)])
         })
         .collect();
     // Build proplist in reverse so cons-building preserves order.
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for pair in pairs.drain(..).rev() {
-        list = Term(Repr::Cons(Box::new((pair, list))));
+        list = Term::cons(pair, list);
     }
     Some(Ok(list))
 }
@@ -174,20 +171,20 @@ pub(crate) fn dispatch_memory_1(
                             return Some(Err(Exception::badarg_no_interner()));
                         }
                         let bytes = memory_bytes(&cat, ctx);
-                        pairs.push(Term(Repr::Tuple(Box::new(vec![
+                        pairs.push(Term::tuple(vec![
                             Term::atom(
                                 erly_symbols::Atom::from_utf8(cat.as_bytes()).expect("atom"),
                             ),
                             Term::from(bytes as i64),
-                        ]))));
+                        ]));
                         cur = tail;
                     }
                     _ => return Some(Err(Exception::badarg_no_interner())),
                 }
             }
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for pair in pairs.into_iter().rev() {
-                list = Term(Repr::Cons(Box::new((pair, list))));
+                list = Term::cons(pair, list);
             }
             Some(Ok(list))
         }

@@ -48,7 +48,7 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn list_of(elems: &[Term]) -> Term {
@@ -365,10 +365,7 @@ fn monitor_node_3_improper_list_options_is_badarg() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let opts = Term(Repr::Cons(Box::new((
-        atom_term("allow_passive_connect"),
-        Term::from(0i64),
-    ))));
+    let opts = Term::cons(atom_term("allow_passive_connect"), Term::from(0i64));
     let err = dispatch(
         &bif_table,
         "monitor_node",

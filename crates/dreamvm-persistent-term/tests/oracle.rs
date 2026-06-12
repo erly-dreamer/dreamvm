@@ -112,7 +112,7 @@ fn dispatch_by_tag(
             return Some(r.map(|br| {
                 let l = expect_term(br);
                 match &l.0 {
-                    Repr::Nil | Repr::Cons(_) => Term(Repr::Nil),
+                    Repr::Nil | Repr::Cons(_) => Term::nil(),
                     _ => panic!("not list"),
                 }
             }));
@@ -208,7 +208,7 @@ fn map_memory(t: &Term) -> i64 {
 fn parse_expected(s: &str, entry_name: &str) -> Term {
     let s = s.trim();
     if s == "nil" {
-        return Term(Repr::Nil);
+        return Term::nil();
     }
     if let Ok(n) = s.parse::<i64>() {
         return Term::from(n);
@@ -573,14 +573,14 @@ fn large_nested_term() -> Term {
     use dreamvm_term::Term;
     let atom_a = atom("some_atom");
     // 10-byte binary
-    let bin = Term(Repr::Binary(Box::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10])));
+    let bin = Term::binary(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     // list [1, 2, 3, 4, 5]
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for i in (1i64..=5).rev() {
-        list = Term(Repr::Cons(Box::new((int(i), list))));
+        list = Term::cons(int(i), list);
     }
     // outer tuple {atom, bin, list}
-    Term(Repr::Tuple(Box::new(vec![atom_a, bin, list])))
+    Term::tuple(vec![atom_a, bin, list])
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn info0_memory_is_content_proportional_not_flat() {
     );
 
     // Also check that adding a bigger term increases the memory figure.
-    let big_tuple: Term = Term(Repr::Tuple(Box::new((0i64..50).map(int).collect())));
+    let big_tuple: Term = Term::tuple((0i64..50).map(int).collect());
     call(&t, "put", 2, &[atom("k_big_tuple"), big_tuple]).unwrap();
     let r2 = call(&t, "info", 0, &[]).unwrap();
     let map2 = expect_term(r2);

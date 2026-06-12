@@ -27,7 +27,7 @@ fn nil() -> Term {
 fn charlist(s: &str) -> Term {
     let mut acc = nil();
     for ch in s.chars().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
 }
@@ -95,7 +95,7 @@ fn cmd_1_echo_hello_returns_charlist_with_newline() {
 #[test]
 fn cmd_1_binary_command_arg_is_accepted() {
     let t = BifTable::new();
-    let cmd = Term(Repr::Binary(Box::new(b"echo binary".to_vec())));
+    let cmd = Term::binary(b"echo binary".to_vec());
     let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with binary");
     let s = flatten_charlist(&got).expect("charlist");
     assert_eq!(s, "binary\n");

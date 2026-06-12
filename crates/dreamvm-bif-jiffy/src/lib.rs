@@ -177,13 +177,14 @@ mod tests {
     }
 
     fn binary(bytes: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(bytes.to_vec())))
+        Term::binary(bytes.to_vec())
     }
 
     fn list(elems: Vec<Term>) -> Term {
-        elems.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
-            Term(Repr::Cons(Box::new((head, tail))))
-        })
+        elems
+            .into_iter()
+            .rev()
+            .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail))
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
@@ -233,7 +234,7 @@ mod tests {
 
     /// `{atom_name, detail}` reason term.
     fn reason_tuple(atom_name: &str, detail: Term) -> Term {
-        Term(Repr::Tuple(Box::new(vec![atom(atom_name), detail])))
+        Term::tuple(vec![atom(atom_name), detail])
     }
 
     // -----------------------------------------------------------------------
@@ -581,7 +582,7 @@ mod tests {
     #[test]
     fn encode_improper_list_reason_is_invalid_ejson() {
         // Tail of the improper list is the offending term.
-        let improper = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
+        let improper = Term::cons(Term::from(1i64), Term::from(2i64));
         let reason = error_reason(bif_encode_inner(improper));
         assert_eq!(
             reason,
@@ -592,10 +593,7 @@ mod tests {
 
     #[test]
     fn encode_tuple_reason_is_invalid_ejson() {
-        let tup = Term(Repr::Tuple(Box::new(vec![
-            Term::from(1i64),
-            Term::from(2i64),
-        ])));
+        let tup = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
         let reason = error_reason(bif_encode_inner(tup.clone()));
         assert_eq!(
             reason,
@@ -676,7 +674,7 @@ mod tests {
         // Expected: Binary containing the raw UTF-8 bytes [99,97,102,195,169].
         // Matches jiffy and OTP json:decode/1 behavior.
         let json_bytes: Vec<u8> = vec![b'"', b'c', b'a', b'f', 0xC3u8, 0xA9u8, b'"']; // "café" as UTF-8
-        let result = bif_decode_inner(Term(Repr::Binary(Box::new(json_bytes)))).unwrap();
+        let result = bif_decode_inner(Term::binary(json_bytes)).unwrap();
         assert_eq!(
             expect_binary(result),
             vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8],
@@ -706,7 +704,7 @@ mod tests {
         // 0xF0 0x9F 0x98 0x80. Verifies that 4-byte UTF-8 sequences are
         // handled correctly (serde_json handles all valid Unicode).
         let json_bytes: Vec<u8> = vec![b'"', 0xF0, 0x9F, 0x98, 0x80, b'"'];
-        let result = bif_decode_inner(Term(Repr::Binary(Box::new(json_bytes)))).unwrap();
+        let result = bif_decode_inner(Term::binary(json_bytes)).unwrap();
         assert_eq!(
             expect_binary(result),
             vec![0xF0u8, 0x9F, 0x98, 0x80],
@@ -722,7 +720,7 @@ mod tests {
         // This matches jiffy's default behavior (no force_utf8 option needed
         // for valid UTF-8 inputs).
         let cafe_bytes: Vec<u8> = vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8];
-        let result = bif_encode_inner(Term(Repr::Binary(Box::new(cafe_bytes)))).unwrap();
+        let result = bif_encode_inner(Term::binary(cafe_bytes)).unwrap();
         let json_out = expect_binary(result);
         // Expected: "café" as raw UTF-8 JSON bytes (34 = '"')
         let expected: Vec<u8> = vec![b'"', b'c', b'a', b'f', 0xC3u8, 0xA9u8, b'"'];
@@ -737,7 +735,7 @@ mod tests {
         // End-to-end: encode a UTF-8 binary with non-ASCII bytes, then decode
         // the JSON back. The bytes must survive the round-trip exactly.
         let cafe_bytes: Vec<u8> = vec![b'c', b'a', b'f', 0xC3u8, 0xA9u8];
-        let original = Term(Repr::Binary(Box::new(cafe_bytes.clone())));
+        let original = Term::binary(cafe_bytes.clone());
         let encoded = bif_encode_inner(original).unwrap();
         let decoded = bif_decode_inner(encoded).unwrap();
         assert_eq!(

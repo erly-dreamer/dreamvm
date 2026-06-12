@@ -65,10 +65,7 @@ fn term_to_label(t: &Term) -> i64 {
 
 /// Encode a `serial` value as `{Prev, Curr}` tuple.
 fn serial_tuple(prev: i64, curr: i64) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        Term(Repr::Int(prev)),
-        Term(Repr::Int(curr)),
-    ])))
+    Term::tuple(vec![Term(Repr::Int(prev)), Term(Repr::Int(curr))])
 }
 
 /// `erlang:seq_trace/2(Component, Val)` -- set a seq_trace token component
@@ -248,7 +245,7 @@ fn bif_seq_trace_info_1(
     };
 
     let value: Term = match what_str.as_str() {
-        "label" => Term(Repr::Int(token.label)),
+        "label" => Term::int(token.label),
         "serial" => serial_tuple(token.serial_prev, token.serial_curr),
         "send" => bool_term(token.send),
         "receive" => bool_term(token.recv),
@@ -259,7 +256,7 @@ fn bif_seq_trace_info_1(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    Ok(Term(Repr::Tuple(Box::new(vec![what, value]))))
+    Ok(Term::tuple(vec![what, value]))
 }
 
 /// `erlang:seq_trace_print/1(Term)` -- emit a print event with `Term` to
@@ -446,10 +443,8 @@ mod tests {
         bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(42)), &mut table).unwrap();
 
         // Send a message from sender to receiver.
-        let msg = Term(Repr::Int(99));
-        let to = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-            recvr_pid.clone(),
-        ))));
+        let msg = Term::int(99);
+        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
         table
             .deliver_send(&sender_pid, &to, msg, false)
             .expect("deliver_send");
@@ -488,9 +483,7 @@ mod tests {
         let recvr_pid = table.spawn(SpawnOpts::default());
 
         let sender = Pid::new(sender_pid.clone());
-        let to = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-            recvr_pid.clone(),
-        ))));
+        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
 
         bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(7)), &mut table).unwrap();
 
@@ -532,9 +525,7 @@ mod tests {
         let recvr_pid = table.spawn(SpawnOpts::default());
 
         let sender = Pid::new(sender_pid.clone());
-        let to = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-            recvr_pid.clone(),
-        ))));
+        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
 
         bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(55)), &mut table).unwrap();
         table
@@ -578,8 +569,8 @@ mod tests {
         let c_pid = table.spawn(SpawnOpts::default());
 
         let a = Pid::new(a_pid.clone());
-        let to_b = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(b_pid.clone()))));
-        let to_c = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(c_pid.clone()))));
+        let to_b = Term::pid(dreamvm_term::Pid::new(b_pid.clone()));
+        let to_c = Term::pid(dreamvm_term::Pid::new(c_pid.clone()));
 
         // A sets label=99 and sends to B (A's send: serial 0->1).
         bif_seq_trace_2_inner(&a, atom("label"), Term(Repr::Int(99)), &mut table).unwrap();
@@ -628,9 +619,7 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let to = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-            recvr_pid.clone(),
-        ))));
+        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
         table
             .deliver_send(&sender_pid, &to, Term(Repr::Int(42)), false)
             .unwrap();

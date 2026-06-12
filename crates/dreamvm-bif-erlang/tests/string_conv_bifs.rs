@@ -35,11 +35,11 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(bytes)))
+    Term::binary(bytes)
 }
 
 /// Build a proper list from a slice of Terms.
@@ -376,10 +376,7 @@ fn nif_error_1_raises_error_with_reason() {
 #[test]
 fn nif_error_1_raises_error_with_tuple_reason() {
     // OTP: nif_error({badarg, foo}) raises error:{badarg, foo}
-    let reason = Term(Repr::Tuple(Box::new(vec![
-        atom_term("badarg"),
-        atom_term("foo"),
-    ])));
+    let reason = Term::tuple(vec![atom_term("badarg"), atom_term("foo")]);
     let err = call("nif_error", 1, std::slice::from_ref(&reason)).unwrap_err();
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, reason);
@@ -407,7 +404,7 @@ fn nif_error_2_args_list_becomes_top_frame_args() {
     // When Args is a non-empty list, it surfaces as the top frame's arg list
     // in the caught stacktrace, not as the reason.
     let reason = atom_term("badarg");
-    let args = Term(Repr::Cons(Box::new((atom_term("foo"), nil()))));
+    let args = Term::cons(atom_term("foo"), nil());
     let err = call("nif_error", 2, &[reason.clone(), args.clone()]).unwrap_err();
     assert_eq!(
         err.value, reason,

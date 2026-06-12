@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::helpers::{atom_term, badarg};
 use crate::store::{PersistentTermTable, PutNewOutcome};
@@ -74,10 +74,10 @@ pub fn persistent_term_erase_0_inner(table: &PersistentTermTable) -> Result<Term
 }
 
 pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
-    let mut result = Term(Repr::Nil);
+    let mut result = Term::nil();
     for (k, v) in table.all_pairs() {
-        let pair = Term(Repr::Tuple(Box::new(vec![k, v])));
-        result = Term(Repr::Cons(Box::new((pair, result))));
+        let pair = Term::tuple(vec![k, v]);
+        result = Term::cons(pair, result);
     }
     Ok(result)
 }

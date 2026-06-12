@@ -41,7 +41,7 @@ fn nil() -> Term {
 fn list(elems: Vec<Term>) -> Term {
     let mut acc = nil();
     for e in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((e, acc))));
+        acc = Term::cons(e, acc);
     }
     acc
 }
@@ -246,7 +246,7 @@ fn non_counter_ref_is_badarg() {
     // A bare atom, a wrong-tag tuple, an int -- none are counters refs.
     assert!(call(&t, "get", &[atom_term("not_a_ref"), int(1)]).is_err());
     assert!(call(&t, "get", &[int(5), int(1)]).is_err());
-    let wrong_tag = Term(Repr::Tuple(Box::new(vec![atom_term("bogus"), int(1)])));
+    let wrong_tag = Term::tuple(vec![atom_term("bogus"), int(1)]);
     assert!(call(&t, "get", &[wrong_tag, int(1)]).is_err());
 }
 

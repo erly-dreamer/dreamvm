@@ -125,7 +125,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn binary(b: &[u8]) -> Term {
-    Term(Repr::Binary(Box::new(b.to_vec())))
+    Term::binary(b.to_vec())
 }
 
 fn int(n: i64) -> Term {
@@ -137,10 +137,7 @@ fn nil() -> Term {
 }
 
 fn list(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+    items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
 }
 
 /// Execute a BIF call through `BifTable::dispatch` and resolve the result Term.
@@ -351,22 +348,16 @@ fn spawn_server(server_cfg_name: &str) -> ServerHandle {
 
 fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
     match variant {
-        "verify_none" => list(vec![Term(Repr::Tuple(Box::new(vec![
+        "verify_none" => list(vec![Term::tuple(vec![
             atom_term("verify"),
             atom_term("verify_none"),
-        ])))]),
+        ])]),
 
         "verify_peer_trusted_ca" => {
             let ca = ca_cert_path.expect("ca_cert_path required for verify_peer_trusted_ca");
             list(vec![
-                Term(Repr::Tuple(Box::new(vec![
-                    atom_term("verify"),
-                    atom_term("verify_peer"),
-                ]))),
-                Term(Repr::Tuple(Box::new(vec![
-                    atom_term("cacertfile"),
-                    binary(ca.as_bytes()),
-                ]))),
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+                Term::tuple(vec![atom_term("cacertfile"), binary(ca.as_bytes())]),
             ])
         }
 
@@ -375,53 +366,41 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
             let (wrong_ca_pem, _) = gen_self_signed();
             let wrong_ca_path = write_temp_pem("wrong-ca", &wrong_ca_pem);
             list(vec![
-                Term(Repr::Tuple(Box::new(vec![
-                    atom_term("verify"),
-                    atom_term("verify_peer"),
-                ]))),
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+                Term::tuple(vec![
                     atom_term("cacertfile"),
                     binary(wrong_ca_path.as_bytes()),
-                ]))),
+                ]),
             ])
         }
 
-        "verify_peer_no_ca" => list(vec![Term(Repr::Tuple(Box::new(vec![
+        "verify_peer_no_ca" => list(vec![Term::tuple(vec![
             atom_term("verify"),
             atom_term("verify_peer"),
-        ])))]),
+        ])]),
 
         "verify_none_tls13_only" => list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("versions"),
                 list(vec![atom_term("tlsv1.3")]),
-            ]))),
+            ]),
         ]),
 
         "verify_none_tls12_only" => list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("versions"),
                 list(vec![atom_term("tlsv1.2")]),
-            ]))),
+            ]),
         ]),
 
         "alpn_h2" => list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("alpn_preferred_protocols"),
                 list(vec![binary(b"h2")]),
-            ]))),
+            ]),
         ]),
 
         other => panic!("unknown connect_opts variant: {other:?}"),

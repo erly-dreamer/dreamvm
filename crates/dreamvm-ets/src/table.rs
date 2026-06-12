@@ -754,9 +754,9 @@ impl Table {
                 let el = t.get(idx).ok_or(EtsError::ElementNotFound)?;
                 elems.push(el.clone());
             }
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for el in elems.into_iter().rev() {
-                list = Term(Repr::Cons(Box::new((el, list))));
+                list = Term::cons(el, list);
             }
             return Ok(list);
         }
@@ -1483,7 +1483,7 @@ pub(crate) fn atom_term(s: &'static str) -> Term {
 
 // Helper to construct a Pid Term from an ErlPid.
 pub(crate) fn pid_term(p: ErlPid) -> Term {
-    Term(Repr::Pid(Box::new(Pid::new(p))))
+    Term::pid(Pid::new(p))
 }
 
 /// Return `true` if `t` is the atom `true`.
@@ -1513,10 +1513,7 @@ mod tests {
     }
 
     fn tuple_obj(key: i64, val: i64) -> Term {
-        Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Int(key)),
-            Term(Repr::Int(val)),
-        ])))
+        Term::tuple(vec![Term(Repr::Int(key)), Term(Repr::Int(val))])
     }
 
     fn key(n: i64) -> Term {
@@ -1633,10 +1630,7 @@ mod tests {
     }
 
     fn float_obj(key: f64, val: i64) -> Term {
-        Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Float(key)),
-            Term(Repr::Int(val)),
-        ])))
+        Term::tuple(vec![Term(Repr::Float(key)), Term(Repr::Int(val))])
     }
 
     fn float_key(n: f64) -> Term {
@@ -1856,7 +1850,7 @@ mod tests {
     #[test]
     fn insert_non_tuple_returns_error() {
         let t = make_table(TableType::Set);
-        let non_tuple = Term(Repr::Int(42));
+        let non_tuple = Term::int(42);
         let result = t.insert_one(non_tuple);
         assert_eq!(result, Err(EtsError::NotATuple));
     }

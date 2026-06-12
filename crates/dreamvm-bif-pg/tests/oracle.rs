@@ -73,7 +73,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary_term(s: &str) -> Term {
-    Term(Repr::Binary(Box::new(s.as_bytes().to_vec())))
+    Term::binary(s.as_bytes().to_vec())
 }
 
 fn local_pid(id: u32) -> ErlPid {
@@ -81,7 +81,7 @@ fn local_pid(id: u32) -> ErlPid {
 }
 
 fn local_pid_term(id: u32) -> Term {
-    Term(Repr::Pid(Box::new(DreamPid::new(local_pid(id)))))
+    Term::pid(DreamPid::new(local_pid(id)))
 }
 
 fn caller_pid() -> ErlPid {
@@ -267,10 +267,7 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
         }
         "join_non_local_pid_raises_nolocal" => {
             // A list containing a non-pid takes ensure_local's {nolocal, Bad} path.
-            let bad = Term(Repr::Cons(Box::new((
-                atom_term("notapid"),
-                Term(Repr::Nil),
-            ))));
+            let bad = Term::cons(atom_term("notapid"), Term(Repr::Nil));
             let exc = d
                 .dispatch(join, &[atom_term("pg"), atom_term("g"), bad], &pid)
                 .expect_err("non-local pid must raise");

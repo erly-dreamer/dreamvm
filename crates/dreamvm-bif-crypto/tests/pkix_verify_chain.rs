@@ -48,13 +48,10 @@ fn atom(s: &str) -> Term {
     Term::atom(s.parse::<Atom>().expect("atom"))
 }
 fn bin(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(b)))
+    Term::binary(b)
 }
 fn list2(a: Term, b: Term) -> Term {
-    Term(Repr::Cons(Box::new((
-        a,
-        Term(Repr::Cons(Box::new((b, Term(Repr::Nil))))),
-    ))))
+    Term::cons(a, Term::cons(b, Term(Repr::Nil)))
 }
 
 /// Drive the registered `crypto:verify/5` BIF; return the boolean result, or

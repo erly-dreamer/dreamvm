@@ -1274,6 +1274,205 @@ impl Term {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Constructor-wrapping pre-pass (narrow-Term chunk N1, ADR 0013).
+    //
+    // These constructors and accessors wrap the (still-boxed) `Repr` so that
+    // no crate other than `dreamvm-term` names a `Repr::` variant. The
+    // representation flip (N3) then touches only `term.rs`: it rewrites these
+    // bodies and leaves every call site untouched. See ADR 0013 chunk N1 and
+    // `docs/crates/dreamvm-term.md`.
+    // -----------------------------------------------------------------------
+
+    /// Construct an IEEE 754 double `Term`.
+    ///
+    /// Corresponds to BEAM's `NEW_FLOAT_EXT` (tag 70). Named constructor for
+    /// `Repr::Float`; use instead of `Term(Repr::Float(v))`.
+    #[inline]
+    pub fn float(v: f64) -> Term {
+        Term(Repr::Float(v))
+    }
+
+    /// Construct a list cons cell `Term` from a head and a tail.
+    ///
+    /// Corresponds to BEAM's `LIST_EXT` (tag 108). Proper lists are a chain
+    /// of cons cells terminated by [`Term::nil`]; an improper list terminates
+    /// with a non-nil tail. Named constructor for `Repr::Cons`; use instead of
+    /// `Term(Repr::Cons(Box::new((head, tail))))`.
+    #[inline]
+    pub fn cons(head: Term, tail: Term) -> Term {
+        Term(Repr::Cons(Box::new((head, tail))))
+    }
+
+    /// Construct a tuple `Term` from its elements.
+    ///
+    /// Corresponds to BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`. Named
+    /// constructor for `Repr::Tuple`; use instead of
+    /// `Term(Repr::Tuple(Box::new(elems)))`.
+    #[inline]
+    pub fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(Box::new(elems)))
+    }
+
+    /// Construct a pid `Term` from an in-VM [`Pid`].
+    ///
+    /// Corresponds to BEAM's `NEW_PID_EXT` (tag 88). Named constructor for
+    /// `Repr::Pid`; use instead of `Term(Repr::Pid(Box::new(pid)))`. N3 makes
+    /// dense-node-local pids immediate via the node-index table; this
+    /// constructor is the single site that decision routes through.
+    #[inline]
+    pub fn pid(pid: Pid) -> Term {
+        Term(Repr::Pid(Box::new(pid)))
+    }
+
+    /// Construct a port `Term` from an in-VM [`Port`].
+    ///
+    /// Corresponds to BEAM's `V4_PORT_EXT` (tag 120). Named constructor for
+    /// `Repr::Port`; use instead of `Term(Repr::Port(Box::new(port)))`.
+    #[inline]
+    pub fn port(port: Port) -> Term {
+        Term(Repr::Port(Box::new(port)))
+    }
+
+    /// Construct a reference `Term` from an in-VM [`Ref`].
+    ///
+    /// Corresponds to BEAM's `NEWER_REFERENCE_EXT` (tag 90). Named constructor
+    /// for `Repr::Ref`; use instead of `Term(Repr::Ref(Box::new(r)))`. Refs
+    /// stay boxed in N3 (160-bit id array; OTP boxes refs too).
+    #[inline]
+    pub fn reference(r: Ref) -> Term {
+        Term(Repr::Ref(Box::new(r)))
+    }
+
+    /// Construct an atom `Term` directly from an in-VM [`AtomIndex`].
+    ///
+    /// This is the table-resolved sibling of [`Term::atom`]: it takes an
+    /// already-resolved `AtomIndex` (carrying both the canonical `Atom` and
+    /// the packed table index) rather than packing an untabled atom. Use when
+    /// the index has already been looked up in the atom table. Named
+    /// constructor for `Repr::Atom`; use instead of `Term(Repr::Atom(idx))`.
+    #[inline]
+    pub fn atom_indexed(idx: AtomIndex) -> Term {
+        Term(Repr::Atom(idx))
+    }
+
+    /// Borrow the inner `i64`, if this term is a small integer (`Repr::Int`).
+    ///
+    /// Returns `None` for a bignum, a float, or any non-integer term. A bignum
+    /// in `i64` range cannot exist under the [`Term::bigint`] demote invariant,
+    /// so the `Some` case is exactly the small-integer fast path.
+    #[inline]
+    pub fn as_int(&self) -> Option<i64> {
+        match &self.0 {
+            Repr::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner `f64`, if this term is a float (`Repr::Float`).
+    #[inline]
+    pub fn as_float(&self) -> Option<f64> {
+        match &self.0 {
+            Repr::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`NumBigInt`], if this term is a bignum (`Repr::BigInt`).
+    ///
+    /// Returns `None` for a small integer (which is `Repr::Int`, not
+    /// `Repr::BigInt`) or any non-integer term.
+    #[inline]
+    pub fn as_bigint(&self) -> Option<&NumBigInt> {
+        match &self.0 {
+            Repr::BigInt(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`AtomIndex`], if this term is an atom (`Repr::Atom`).
+    #[inline]
+    pub fn as_atom(&self) -> Option<&AtomIndex> {
+        match &self.0 {
+            Repr::Atom(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this term is the empty list (`Repr::Nil`).
+    ///
+    /// Matches BEAM's `is_nil` / the `[]` literal. Distinct from
+    /// [`is_list`](Self::is_list), which is also `true` for cons cells.
+    #[inline]
+    pub fn is_nil(&self) -> bool {
+        matches!(self.0, Repr::Nil)
+    }
+
+    /// Borrow the head and tail of a cons cell, if this term is one
+    /// (`Repr::Cons`). Returns `None` for nil and every non-cons term.
+    #[inline]
+    pub fn as_cons(&self) -> Option<(&Term, &Term)> {
+        match &self.0 {
+            Repr::Cons(cell) => Some((&cell.0, &cell.1)),
+            _ => None,
+        }
+    }
+
+    /// Borrow the elements of a tuple, if this term is one (`Repr::Tuple`).
+    #[inline]
+    pub fn as_tuple(&self) -> Option<&[Term]> {
+        match &self.0 {
+            Repr::Tuple(elems) => Some(elems),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`Pid`], if this term is a pid (`Repr::Pid`).
+    #[inline]
+    pub fn as_pid(&self) -> Option<&Pid> {
+        match &self.0 {
+            Repr::Pid(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`Port`], if this term is a port (`Repr::Port`).
+    #[inline]
+    pub fn as_port(&self) -> Option<&Port> {
+        match &self.0 {
+            Repr::Port(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`Ref`], if this term is a reference (`Repr::Ref`).
+    #[inline]
+    pub fn as_reference(&self) -> Option<&Ref> {
+        match &self.0 {
+            Repr::Ref(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`ResourceRef`], if this term is a resource
+    /// (`Repr::Resource`).
+    #[inline]
+    pub fn as_resource(&self) -> Option<&ResourceRef> {
+        match &self.0 {
+            Repr::Resource(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner [`FunClosure`], if this term is a fun (`Repr::Fun`).
+    #[inline]
+    pub fn as_fun(&self) -> Option<&FunClosure> {
+        match &self.0 {
+            Repr::Fun(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// BEAM `==` (loose equality, with numeric coercion).
     ///
     /// Returns `true` iff `self` and `other` are equal under BEAM's `==`

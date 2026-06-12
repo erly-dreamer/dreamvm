@@ -187,9 +187,9 @@ step5() ->
 /// Build a charlist term (list of integer codepoints) from a Rust string.
 /// Used to pass the rebar3 path to the Erlang probe.
 fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for ch in s.chars().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
 }

@@ -21,7 +21,7 @@
 //! pattern matches on.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 /// Build a cached atom term by name. The names here are all valid ASCII.
 fn atom(name: &str) -> Term {
@@ -35,10 +35,7 @@ fn atom(name: &str) -> Term {
 /// jiffy: `encoder.c` emits `{error, {invalid_string, Bin}}`; the wrapper
 /// raises `error({invalid_string, Bin})`.
 pub fn invalid_string(bytes: Vec<u8>) -> Exception {
-    let reason = Term(Repr::Tuple(Box::new(vec![
-        atom("invalid_string"),
-        Term(Repr::Binary(Box::new(bytes))),
-    ])));
+    let reason = Term::tuple(vec![atom("invalid_string"), Term::binary(bytes)]);
     Exception::error(reason)
 }
 
@@ -47,10 +44,7 @@ pub fn invalid_string(bytes: Vec<u8>) -> Exception {
 ///
 /// jiffy: `encoder.c` `make_obj_error` with `invalid_object_member_key`.
 pub fn invalid_object_member_key(key: Term) -> Exception {
-    let reason = Term(Repr::Tuple(Box::new(vec![
-        atom("invalid_object_member_key"),
-        key,
-    ])));
+    let reason = Term::tuple(vec![atom("invalid_object_member_key"), key]);
     Exception::error(reason)
 }
 
@@ -59,7 +53,7 @@ pub fn invalid_object_member_key(key: Term) -> Exception {
 ///
 /// jiffy: `encoder.c` `make_obj_error` with the offending term as detail.
 pub fn invalid_ejson(term: Term) -> Exception {
-    let reason = Term(Repr::Tuple(Box::new(vec![atom("invalid_ejson"), term])));
+    let reason = Term::tuple(vec![atom("invalid_ejson"), term]);
     Exception::error(reason)
 }
 
@@ -69,10 +63,7 @@ pub fn invalid_ejson(term: Term) -> Exception {
 /// raises `error({Pos, invalid_json})`. `position` is best-effort (serde_json
 /// column); the reason atom and tuple shape are the stable contract.
 pub fn invalid_json(position: i64) -> Exception {
-    let reason = Term(Repr::Tuple(Box::new(vec![
-        Term::from(position),
-        atom("invalid_json"),
-    ])));
+    let reason = Term::tuple(vec![Term::from(position), atom("invalid_json")]);
     Exception::error(reason)
 }
 

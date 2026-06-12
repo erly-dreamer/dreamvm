@@ -44,7 +44,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(bytes)))
+    Term::binary(bytes)
 }
 
 fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
@@ -192,11 +192,11 @@ fn has_prepared_code_on_load_badarg_on_non_tuple() {
 fn has_prepared_code_on_load_badarg_on_wrong_sentinel() {
     let entry = find_bif("has_prepared_code_on_load", 1);
     // Tuple of length 3 but wrong sentinel atom in slot 0.
-    let handle = Term(Repr::Tuple(Box::new(vec![
+    let handle = Term::tuple(vec![
         atom_term("wrong_sentinel"),
         atom_term("foo"),
         binary(vec![]),
-    ])));
+    ]);
     let result = (entry.func)(&[handle]);
     assert!(
         result.is_err(),
@@ -207,10 +207,7 @@ fn has_prepared_code_on_load_badarg_on_wrong_sentinel() {
 #[test]
 fn has_prepared_code_on_load_badarg_on_wrong_length_tuple() {
     let entry = find_bif("has_prepared_code_on_load", 1);
-    let handle = Term(Repr::Tuple(Box::new(vec![
-        atom_term("$dream_prepared_code"),
-        atom_term("foo"),
-    ])));
+    let handle = Term::tuple(vec![atom_term("$dream_prepared_code"), atom_term("foo")]);
     let result = (entry.func)(&[handle]);
     assert!(
         result.is_err(),

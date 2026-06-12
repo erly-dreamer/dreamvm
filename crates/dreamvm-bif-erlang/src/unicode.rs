@@ -98,7 +98,7 @@ fn validate_codepoint(cp: i64) -> Result<(), Exception> {
 fn codepoints_to_list(codepoints: Vec<i64>) -> Term {
     let mut tail = Term::nil();
     for cp in codepoints.into_iter().rev() {
-        tail = Term(Repr::Cons(Box::new((Term::int(cp), tail))));
+        tail = Term::cons(Term::int(cp), tail);
     }
     tail
 }
@@ -331,9 +331,9 @@ mod tests {
     use super::*;
 
     fn list(cps: &[i64]) -> Term {
-        cps.iter().rev().fold(Term::nil(), |acc, &cp| {
-            Term(Repr::Cons(Box::new((Term::int(cp), acc))))
-        })
+        cps.iter()
+            .rev()
+            .fold(Term::nil(), |acc, &cp| Term::cons(Term::int(cp), acc))
     }
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
@@ -363,20 +363,14 @@ mod tests {
     fn characters_to_list_1_nested_iolist_flattens() {
         // ["A", [<<"B">>, [67]], <<"D">>] -> "ABCD"
         let inner_inner = list(&[67]);
-        let inner = Term(Repr::Cons(Box::new((
+        let inner = Term::cons(
             Term::binary(b"B".to_vec()),
-            Term(Repr::Cons(Box::new((inner_inner, Term::nil())))),
-        ))));
-        let outer = Term(Repr::Cons(Box::new((
+            Term::cons(inner_inner, Term::nil()),
+        );
+        let outer = Term::cons(
             list(&[65]),
-            Term(Repr::Cons(Box::new((
-                inner,
-                Term(Repr::Cons(Box::new((
-                    Term::binary(b"D".to_vec()),
-                    Term::nil(),
-                )))),
-            )))),
-        ))));
+            Term::cons(inner, Term::cons(Term::binary(b"D".to_vec()), Term::nil())),
+        );
         let r = bif_characters_to_list_1_inner(outer).unwrap();
         assert_eq!(r, list(&[65, 66, 67, 68]));
     }
@@ -416,7 +410,7 @@ mod tests {
     /// OTP C source: `erts/emulator/beam/erl_unicode.c:unicode_bin_is_7bit_1`.
     #[test]
     fn bin_is_7bit_true_for_all_low_bytes() {
-        let bin = Term(Repr::Binary(Box::new(vec![1u8, 2, 127])));
+        let bin = Term::binary(vec![1u8, 2, 127]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
@@ -430,7 +424,7 @@ mod tests {
     /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`.
     #[test]
     fn bin_is_7bit_false_for_high_byte() {
-        let bin = Term(Repr::Binary(Box::new(vec![1u8, 2, 128])));
+        let bin = Term::binary(vec![1u8, 2, 128]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
@@ -444,7 +438,7 @@ mod tests {
     /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<>>)` -> `true`.
     #[test]
     fn bin_is_7bit_true_for_empty_binary() {
-        let bin = Term(Repr::Binary(Box::default()));
+        let bin = Term::binary(Vec::new());
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
@@ -472,7 +466,7 @@ mod tests {
     /// `bin_is_7bit/1` returns `false` for byte value 128 (0x80, first high bit set).
     #[test]
     fn bin_is_7bit_false_for_byte_128() {
-        let bin = Term(Repr::Binary(Box::new(vec![128u8])));
+        let bin = Term::binary(vec![128u8]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
@@ -484,7 +478,7 @@ mod tests {
     /// `bin_is_7bit/1` returns `true` for byte value 127 (0x7F, last 7-bit value).
     #[test]
     fn bin_is_7bit_true_for_byte_127() {
-        let bin = Term(Repr::Binary(Box::new(vec![127u8])));
+        let bin = Term::binary(vec![127u8]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),

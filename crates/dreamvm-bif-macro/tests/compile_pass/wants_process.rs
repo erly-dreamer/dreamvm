@@ -78,7 +78,7 @@ struct FakeTable;
 /// Case 1: arity = 0, no Erlang args between caller and table.
 #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
 fn bif_test_self(caller: &Pid, _table: &mut FakeTable) -> Result<Term, Exception> {
-    Ok(Term(Repr::Pid(Box::new(caller.clone()))))
+    Ok(Term::pid(caller.clone()))
 }
 
 /// Case 2: arity = 1, one Erlang arg.
@@ -120,11 +120,11 @@ fn main() {
     let _r = bif_test_self_bif::<TestPolicy, _>(&mut proc, &caller, &mut table, &[]);
 
     // Case 2: echo/1 -- one Term arg.
-    let arg = Term(Repr::Int(99));
+    let arg = Term::int(99);
     let _r = bif_test_echo_bif::<TestPolicy, _>(&mut proc, &caller, &mut table, &[arg]);
 
     // Case 3: spawn/3 -- three Term args.
-    let nil = Term(Repr::Nil);
+    let nil = Term::nil();
     let _r = bif_test_spawn_bif::<TestPolicy, _>(
         &mut proc,
         &caller,

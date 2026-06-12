@@ -99,8 +99,8 @@ fn group_leader_0_returns_set_leader() {
     let leader = spawn_in(&mut pt);
 
     // Set the GL via group_leader/2.
-    let leader_term = Term(Repr::Pid(Box::new(leader.clone())));
-    let caller_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let leader_term = Term::pid(leader.clone());
+    let caller_term = Term::pid(caller.clone());
     dispatch(
         &table,
         "erlang",
@@ -138,8 +138,8 @@ fn group_leader_2_returns_true_on_success() {
     let leader = spawn_in(&mut pt);
     let target = spawn_in(&mut pt);
 
-    let leader_term = Term(Repr::Pid(Box::new(leader.clone())));
-    let target_term = Term(Repr::Pid(Box::new(target.clone())));
+    let leader_term = Term::pid(leader.clone());
+    let target_term = Term::pid(target.clone());
 
     let result = dispatch(
         &table,
@@ -166,7 +166,7 @@ fn group_leader_2_raises_badarg_for_non_pid_leader() {
     let target = spawn_in(&mut pt);
 
     let not_a_pid = Term::from(42_i64);
-    let target_term = Term(Repr::Pid(Box::new(target.clone())));
+    let target_term = Term::pid(target.clone());
 
     let err = dispatch(
         &table,
@@ -193,7 +193,7 @@ fn group_leader_2_raises_badarg_for_non_pid_target() {
     let caller = spawn_in(&mut pt);
     let leader = spawn_in(&mut pt);
 
-    let leader_term = Term(Repr::Pid(Box::new(leader.clone())));
+    let leader_term = Term::pid(leader.clone());
     let not_a_pid = Term::from(42_i64);
 
     let err = dispatch(
@@ -218,8 +218,8 @@ fn group_leader_2_raises_badarg_for_dead_target() {
     let leader = spawn_in(&mut pt);
     let dead_target = dead_pid(); // not in the process table
 
-    let leader_term = Term(Repr::Pid(Box::new(leader.clone())));
-    let dead_term = Term(Repr::Pid(Box::new(dead_target.clone())));
+    let leader_term = Term::pid(leader.clone());
+    let dead_term = Term::pid(dead_target.clone());
 
     let err = dispatch(
         &table,
@@ -277,7 +277,7 @@ fn garbage_collect_1_returns_true_for_live_pid() {
     let caller = spawn_in(&mut pt);
     let target = spawn_in(&mut pt);
 
-    let pid_term = Term(Repr::Pid(Box::new(target.clone())));
+    let pid_term = Term::pid(target.clone());
     let result = dispatch(
         &table,
         "erlang",
@@ -306,7 +306,7 @@ fn garbage_collect_1_returns_false_for_dead_pid() {
     let caller = spawn_in(&mut pt);
     let dead = dead_pid(); // high serial, not in table
 
-    let pid_term = Term(Repr::Pid(Box::new(dead.clone())));
+    let pid_term = Term::pid(dead.clone());
     let result = dispatch(
         &table,
         "erlang",
@@ -395,7 +395,7 @@ fn garbage_collect_1_sets_gc_requested_on_target() {
         "target gc_requested should be false before gc/1"
     );
 
-    let pid_term = Term(Repr::Pid(Box::new(target.clone())));
+    let pid_term = Term::pid(target.clone());
     dispatch(
         &table,
         "erlang",
@@ -432,7 +432,7 @@ fn process_info_initial_call_returns_undefined_when_not_set() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let pid_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let pid_term = Term::pid(caller.clone());
     let key = atom_term("initial_call");
     let result = dispatch(
         &table,
@@ -473,7 +473,7 @@ fn process_info_initial_call_returns_mfa_when_set() {
         proc.initial_call = Some((m.clone(), f.clone(), 3u32));
     }
 
-    let pid_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let pid_term = Term::pid(caller.clone());
     let key = atom_term("initial_call");
     let result = dispatch(
         &table,
@@ -519,7 +519,7 @@ fn process_info_monitored_by_returns_empty_list_when_none() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let pid_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let pid_term = Term::pid(caller.clone());
     let key = atom_term("monitored_by");
     let result = dispatch(
         &table,
@@ -553,7 +553,7 @@ fn process_info_backtrace_returns_tuple_with_binary() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let pid_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let pid_term = Term::pid(caller.clone());
     let key = atom_term("backtrace");
     let result = dispatch(
         &table,
@@ -583,7 +583,7 @@ fn process_info_last_calls_returns_false_stub() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let pid_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let pid_term = Term::pid(caller.clone());
     let key = atom_term("last_calls");
     let result = dispatch(
         &table,
@@ -620,36 +620,36 @@ fn make_ref_term(lo: u32, hi: u32) -> Term {
         .expect("static node atom");
     let erl_ref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
         .expect("Ref::new must succeed for valid inputs");
-    Term(Repr::Ref(Box::new(DreamRef::new(erl_ref))))
+    Term::reference(DreamRef::new(erl_ref))
 }
 
 /// Build the atom `ok`.
 fn atom_ok() -> Term {
     let a = erly_symbols::Atom::from_utf8(b"ok").expect("ok atom");
-    Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
 }
 
 /// Build a `{'DOWN', Ref, process, Pid, normal}` tuple matching the target ref.
 fn down_msg(ref_term: &Term, sender_pid: &Pid) -> Term {
     let tag = {
         let a = erly_symbols::Atom::from_utf8(b"DOWN").expect("DOWN atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
     let kind = {
         let a = erly_symbols::Atom::from_utf8(b"process").expect("process atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
     let reason = {
         let a = erly_symbols::Atom::from_utf8(b"normal").expect("normal atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         tag,
         ref_term.clone(),
         kind,
-        Term(Repr::Pid(Box::new(sender_pid.clone()))),
+        Term::pid(sender_pid.clone()),
         reason,
-    ])))
+    ])
 }
 
 /// flush_monitor_messages with a matching DOWN in the mailbox returns Reply
@@ -676,7 +676,7 @@ fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
     let reply = atom_ok();
     let multi_false = {
         let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
 
     let result = dispatch(
@@ -712,7 +712,7 @@ fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
     let reply = atom_ok();
     let multi_false = {
         let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
 
     let result = dispatch(
@@ -763,7 +763,7 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
     let reply = atom_ok();
     let multi_true = {
         let a = erly_symbols::Atom::from_utf8(b"true").expect("true atom");
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
     };
 
     let result = dispatch(

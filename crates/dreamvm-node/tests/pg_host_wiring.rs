@@ -218,11 +218,11 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
     let get_members = dispatch
         .lookup("pg", "get_members", 2)
         .expect("get_members host BIF");
-    let scope_term = Term(Repr::Atom(AtomIndex::pack(erl_atom(SCOPE), 0, 0)));
-    let group_term = Term(Repr::Atom(AtomIndex::pack(erl_atom("g"), 0, 0)));
+    let scope_term = Term::atom_indexed(AtomIndex::pack(erl_atom(SCOPE), 0, 0));
+    let group_term = Term::atom_indexed(AtomIndex::pack(erl_atom("g"), 0, 0));
 
     let test_caller = ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1);
-    let mut members = Term(Repr::Nil);
+    let mut members = Term::nil();
     for _ in 0..50 {
         members = dispatch
             .dispatch(
@@ -322,11 +322,11 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
 
         // Send a pg `discover` term to the scope name on the peer.
         let from = DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1));
-        let discover = Term(Repr::Tuple(Box::new(vec![
+        let discover = Term::tuple(vec![
             Term(Repr::Atom(AtomIndex::pack(erl_atom("discover"), 0, 0))),
-            Term(Repr::Pid(Box::new(from.clone()))),
+            Term::pid(from.clone()),
             Term(Repr::Int(1)),
-        ])));
+        ]);
         node.send_pg_protocol(peer_node, SCOPE, &discover, &from)
             .await
             .expect("send_pg_protocol flushes a REG_SEND");

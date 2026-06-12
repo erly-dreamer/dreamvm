@@ -220,9 +220,9 @@ mod tests {
     fn extract_error_info_improper_list_returns_none() {
         let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
-        let good_entry = Term(Repr::Tuple(Box::new(vec![ei_atom, map])));
+        let good_entry = Term::tuple(vec![ei_atom, map]);
         // [{error_info, #{}} | not_a_list]  -- improper tail
-        let improper = Term(Repr::Cons(Box::new((good_entry, Term(Repr::Int(99))))));
+        let improper = Term::cons(good_entry, Term(Repr::Int(99)));
         assert_eq!(extract_error_info(&improper), None);
     }
 
@@ -232,9 +232,9 @@ mod tests {
     #[test]
     fn extract_error_info_non_map_value_returns_none() {
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
-        let not_a_map = Term(Repr::Int(42));
-        let entry = Term(Repr::Tuple(Box::new(vec![ei_atom, not_a_map])));
-        let list = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+        let not_a_map = Term::int(42);
+        let entry = Term::tuple(vec![ei_atom, not_a_map]);
+        let list = Term::cons(entry, Term::nil());
         assert_eq!(extract_error_info(&list), None);
     }
 
@@ -245,8 +245,8 @@ mod tests {
     fn extract_error_info_valid_entry_returns_map() {
         let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
-        let entry = Term(Repr::Tuple(Box::new(vec![ei_atom, map.clone()])));
-        let list = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+        let entry = Term::tuple(vec![ei_atom, map.clone()]);
+        let list = Term::cons(entry, Term::nil());
         assert_eq!(extract_error_info(&list), Some(map));
     }
 
@@ -275,8 +275,8 @@ mod tests {
         let args = Term::nil();
         let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
-        let entry = Term(Repr::Tuple(Box::new(vec![ei_atom, map.clone()])));
-        let options = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+        let entry = Term::tuple(vec![ei_atom, map.clone()]);
+        let options = Term::cons(entry, Term::nil());
 
         let exc = bif_error_3_inner(reason, args, options).unwrap_err();
         assert_eq!(

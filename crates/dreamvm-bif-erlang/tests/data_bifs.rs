@@ -37,15 +37,15 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(bytes)))
+    Term::binary(bytes)
 }
 
 /// Build a proper list from a slice of Terms.

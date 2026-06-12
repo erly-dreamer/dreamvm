@@ -46,7 +46,7 @@ fn nil() -> Term {
 fn list(elems: Vec<Term>) -> Term {
     let mut acc = nil();
     for e in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((e, acc))));
+        acc = Term::cons(e, acc);
     }
     acc
 }
@@ -467,10 +467,7 @@ fn unique_integer_rejects_bad_modifiers() {
     // Non-atom element.
     assert!(call(&t, "unique_integer", &[list(vec![int(1)])]).is_err());
     // Improper list.
-    let improper = Term(Repr::Cons(Box::new((
-        atom_term("positive"),
-        atom_term("positive"),
-    ))));
+    let improper = Term::cons(atom_term("positive"), atom_term("positive"));
     assert!(call(&t, "unique_integer", &[improper]).is_err());
     // Not a list at all.
     assert!(call(&t, "unique_integer", &[atom_term("positive")]).is_err());

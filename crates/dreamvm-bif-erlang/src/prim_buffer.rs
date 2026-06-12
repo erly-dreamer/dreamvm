@@ -244,7 +244,7 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
 pub fn bif_prim_buffer_new() -> Result<Term, Exception> {
     let resource = PrimBufferResource::new().into_resource_ref();
-    Ok(Term(Repr::Resource(Box::new(resource))))
+    Ok(Term::resource(resource))
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +285,7 @@ pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Excep
             return Err(badarg());
         }
         let bytes: Vec<u8> = v.drain(..n).collect();
-        Ok(Term(Repr::Binary(Box::new(bytes))))
+        Ok(Term::binary(bytes))
     })
 }
 
@@ -371,7 +371,7 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
         _ => return Err(badarg()),
     };
     with_buf(&buf, |v| match v.iter().position(|&b| b == byte) {
-        Some(idx) => Ok(Term(Repr::Tuple(Box::new(vec![
+        Some(idx) => Ok(Term::tuple(vec![
             {
                 static OK: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
                 let a = OK
@@ -380,7 +380,7 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
                 Term::atom(a)
             },
             Term(Repr::Int(idx as i64)),
-        ])))),
+        ])),
         None => Ok(atom_not_found()),
     })
 }
@@ -410,7 +410,7 @@ pub fn bif_prim_buffer_peek_head(buf: Term) -> Result<Term, Exception> {
             // OTP: enif_ioq_peek_head fails on an empty queue -> badarg.
             return Err(badarg());
         }
-        Ok(Term(Repr::Binary(Box::new(v.clone()))))
+        Ok(Term::binary(v.clone()))
     })
 }
 

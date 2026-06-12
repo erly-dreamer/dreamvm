@@ -111,7 +111,7 @@ fn erlang_atom() -> Term {
 /// `[process_count]` as a spawn argument.
 fn process_count_list() -> Term {
     let key = Term::atom(erly_symbols::Atom::from_utf8(b"process_count").expect("atom"));
-    Term(Repr::Cons(Box::new((key, Term(Repr::Nil)))))
+    Term::cons(key, Term(Repr::Nil))
 }
 
 /// `erlang:module_loaded/1` returns `true` for a registered module and
@@ -2348,7 +2348,7 @@ fn atom(name: &str) -> Term {
 
 /// A single-element list `[T]`.
 fn list1(t: Term) -> Term {
-    Term(Repr::Cons(Box::new((t, Term(Repr::Nil)))))
+    Term::cons(t, Term(Repr::Nil))
 }
 
 /// `Apply` opcode (non-tail): `M:put(...)` and `M:get(...)` both emit
@@ -2506,10 +2506,7 @@ fn pdict_round_trip_via_apply3_intercept() {
              {got, V}.\n",
     );
     // PutArgs = [pin, done] -- runtime so apply/3 does not fold.
-    let put_args = Term(Repr::Cons(Box::new((
-        atom("pin"),
-        Term(Repr::Cons(Box::new((atom("done"), Term(Repr::Nil))))),
-    ))));
+    let put_args = Term::cons(atom("pin"), Term::cons(atom("done"), Term(Repr::Nil)));
     let value = drive_caller_with_args(&dir, "pd_apply3", vec![erlang_atom(), put_args]);
     match &value.0 {
         Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {

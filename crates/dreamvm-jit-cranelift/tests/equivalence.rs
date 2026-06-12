@@ -321,8 +321,8 @@ fn is_integer_equivalence() {
         },
     );
 
-    let int_arg = Term(Repr::Int(42));
-    let float_arg = Term(Repr::Float(4.2));
+    let int_arg = Term::int(42);
+    let float_arg = Term::float(4.2);
     let atom_arg = atom_term(&table, "not_an_int");
 
     let r = assert_jit_matches_interp(&module, func.clone(), 1, &[int_arg], &bif);
@@ -358,7 +358,7 @@ fn is_atom_equivalence() {
     );
 
     let atom_arg = atom_term(&table, "yes_atom");
-    let int_arg = Term(Repr::Int(7));
+    let int_arg = Term::int(7);
 
     let r = assert_jit_matches_interp(&module, func.clone(), 1, &[atom_arg], &bif);
     assert_eq!(r, Term(Repr::Int(1)), "atom must take pass path");

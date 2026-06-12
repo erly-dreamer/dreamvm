@@ -80,7 +80,7 @@ use crate::helpers::as_map;
 pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
     // Map: delegate to map_next(0, Map, iterator).
     if as_map(&arg).is_some() {
-        let zero = Term(Repr::Int(0));
+        let zero = Term::int(0);
         let iterator_atom =
             Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
         return bif_map_next_inner(zero, arg, iterator_atom);
@@ -236,7 +236,7 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result
     // Build the nested-tuple chain in reverse.
     let mut acc = none_atom_owned();
     for (k, v) in ordered_pairs.into_iter().rev() {
-        acc = Term(Repr::Tuple(Box::new(vec![k, v, acc])));
+        acc = Term::tuple(vec![k, v, acc]);
     }
     Ok(acc)
 }
@@ -266,7 +266,7 @@ fn build_iterator_chain(pairs: &[(Term, Term)], start: usize) -> Term {
     let mut acc = none_atom();
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        acc = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone(), acc])));
+        acc = Term::tuple(vec![k.clone(), v.clone(), acc]);
     }
     acc
 }
@@ -279,8 +279,8 @@ fn build_list_prefix(pairs: &[(Term, Term)], start: usize, acc: Term) -> Term {
     let mut result = acc;
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        let tup = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()])));
-        result = Term(Repr::Cons(Box::new((tup, result))));
+        let tup = Term::tuple(vec![k.clone(), v.clone()]);
+        result = Term::cons(tup, result);
     }
     result
 }
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn list_mode_prepends_pairs_onto_accumulator() {
         let m = map_of(vec![(atom("a"), int(1)), (atom("b"), int(2))]);
-        let acc = Term(Repr::Nil);
+        let acc = Term::nil();
         let r = bif_map_next_inner(int(0), m, acc).unwrap();
         // Expect: [{a,1}, {b,2}]
         let Repr::Cons(cell) = &r.0 else {
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn list_mode_preserves_provided_accumulator_tail() {
         let m = map_of(vec![(atom("a"), int(1))]);
-        let acc = Term(Repr::Cons(Box::new((atom("rest"), Term(Repr::Nil)))));
+        let acc = Term::cons(atom("rest"), Term(Repr::Nil));
         let r = bif_map_next_inner(int(0), m, acc).unwrap();
         // Expect: [{a,1}, rest]
         let Repr::Cons(cell) = &r.0 else {
@@ -425,10 +425,7 @@ mod tests {
     fn list_path_well_formed_builds_chain_in_path_order() {
         // [2, 1] visits key 2 then key 1.
         let m = map_of(vec![(int(1), int(10)), (int(2), int(20))]);
-        let path = Term(Repr::Cons(Box::new((
-            int(2),
-            Term(Repr::Cons(Box::new((int(1), Term(Repr::Nil))))),
-        ))));
+        let path = Term::cons(int(2), Term::cons(int(1), Term(Repr::Nil)));
         let r = bif_map_next_inner(path, m, atom("iterator")).unwrap();
         let Repr::Tuple(parts) = &r.0 else {
             panic!("expected 3-tuple, got {:?}", r.0);
@@ -443,7 +440,7 @@ mod tests {
         // (erl_map.c `if (!value) goto ordered_badarg`).
         let m = map_of(vec![(int(1), int(10))]);
         // path [2] -- key 2 is not in the map.
-        let path = Term(Repr::Cons(Box::new((int(2), Term(Repr::Nil)))));
+        let path = Term::cons(int(2), Term(Repr::Nil));
         let r = bif_map_next_inner(path, m, atom("iterator"));
         assert!(r.is_err(), "missing key in path must raise badarg");
     }
@@ -453,7 +450,7 @@ mod tests {
         // OTP: an improper-list path (e.g. [1 | 2]) raises badarg.
         let m = map_of(vec![(int(1), int(10))]);
         // path [1 | 2] -- improper list.
-        let path = Term(Repr::Cons(Box::new((int(1), int(2)))));
+        let path = Term::cons(int(1), int(2));
         let r = bif_map_next_inner(path, m, atom("iterator"));
         assert!(r.is_err(), "improper-list path must raise badarg");
     }

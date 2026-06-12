@@ -25,7 +25,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary(bytes: &[u8]) -> Term {
-    Term(Repr::Binary(Box::new(bytes.to_vec())))
+    Term::binary(bytes.to_vec())
 }
 
 fn nil() -> Term {
@@ -35,7 +35,7 @@ fn nil() -> Term {
 fn list(elems: Vec<Term>) -> Term {
     let mut acc = nil();
     for e in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((e, acc))));
+        acc = Term::cons(e, acc);
     }
     acc
 }
@@ -296,7 +296,7 @@ fn find_byte_index_finds_first_occurrence() {
         call(&t, "find_byte_index", &[buf.clone(), int(b'\n' as i64)]).expect("find_byte_index");
     assert_eq!(
         result,
-        Term(Repr::Tuple(Box::new(vec![atom_term("ok"), int(5)]))),
+        Term::tuple(vec![atom_term("ok"), int(5)]),
         "newline is at index 5 (OTP-pinned)"
     );
 }
@@ -324,7 +324,7 @@ fn find_byte_index_finds_first_of_repeated_byte() {
         .expect("find_byte_index repeated");
     assert_eq!(
         result,
-        Term(Repr::Tuple(Box::new(vec![atom_term("ok"), int(0)]))),
+        Term::tuple(vec![atom_term("ok"), int(0)]),
         "first 'a' is at index 0"
     );
 }

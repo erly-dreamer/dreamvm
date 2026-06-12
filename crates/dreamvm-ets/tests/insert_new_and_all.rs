@@ -21,13 +21,13 @@ fn int(n: i64) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![a, b])))
+    Term::tuple(vec![a, b])
 }
 
 fn list_of(elems: Vec<Term>) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for e in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((e, acc))));
+        acc = Term::cons(e, acc);
     }
     acc
 }

@@ -485,7 +485,7 @@ pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
 
     let hash_state = downcast_hash_resource_ref(&resource_ref)?;
     let digest = hash_state.finalize_cloned()?;
-    Ok(Term(Repr::Binary(Box::new(digest))))
+    Ok(Term::binary(digest))
 }
 
 /// `crypto:hash_final_xof(State, Length) -> Digest`
@@ -514,5 +514,5 @@ pub fn bif_hash_final_xof_2(state: Term, length: Term) -> Result<Term, Exception
 
     let hash_state = downcast_hash_resource_ref(&resource_ref)?;
     let digest = hash_state.finalize_xof_cloned(out_bits)?;
-    Ok(Term(Repr::Binary(Box::new(digest))))
+    Ok(Term::binary(digest))
 }

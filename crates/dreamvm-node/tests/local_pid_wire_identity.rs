@@ -62,7 +62,7 @@ fn local_pid(id: u32) -> DreamPid {
 
 /// A DREAM `Term` wrapping a local pid, for nesting in a payload.
 fn pid_term(pid: &DreamPid) -> Term {
-    Term(Repr::Pid(Box::new(pid.clone())))
+    Term::pid(pid.clone())
 }
 
 /// An interned atom `Term` (interning so the index resolves; `dream_to_etf`
@@ -189,7 +189,7 @@ async fn registered_local_pid_resolves_on_wire() {
     // DREAM sends a REG_SEND to a registered name on the peer; the From is a
     // freshly minted local pid (nonode@nohost / 0).
     let from = local_pid(7);
-    let msg = Term(Repr::Int(4242));
+    let msg = Term::int(4242);
     node.send_reg(&peer_key, "peer_proc", &msg, &from)
         .await
         .expect("DREAM REG_SEND must flush");
@@ -282,12 +282,12 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let tag = atom_term(&atom_table, "tag");
     let key = atom_term(&atom_table, "k"); // a non-pid map key, so the pid is the value
 
-    let payload = Term(Repr::Tuple(Box::new(vec![
+    let payload = Term::tuple(vec![
         presence,
         Term::map_from_pairs(vec![(key, pid_term(&map_pid))]),
-        Term(Repr::Cons(Box::new((pid_term(&list_pid), Term(Repr::Nil))))),
-        Term(Repr::Tuple(Box::new(vec![tag, pid_term(&tuple_pid)]))),
-    ])));
+        Term::cons(pid_term(&list_pid), Term(Repr::Nil)),
+        Term::tuple(vec![tag, pid_term(&tuple_pid)]),
+    ]);
 
     let from = local_pid(20);
     node.send_reg(&peer_key, "peer_proc", &payload, &from)
@@ -399,7 +399,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     let mut peer_conn = acceptor.await.expect("acceptor task must not panic");
 
     let from = local_pid(11);
-    let msg = Term(Repr::Int(99));
+    let msg = Term::int(99);
     node.send_reg("erlyacc_c4c@127.0.0.1", "peer_proc", &msg, &from)
         .await
         .expect("DREAM REG_SEND must flush");

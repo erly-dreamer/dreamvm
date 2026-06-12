@@ -7,8 +7,8 @@
 //! ## Return-value conventions
 //!
 //! All BIFs follow OTP's `{ok, Value} | {error, Reason}` convention.
-//! Successful results return `Term(Repr::Tuple(Box::new([atom_ok, ...])))`.
-//! Failures return `Term(Repr::Tuple(Box::new([atom_error, ReasonAtom])))`.
+//! Successful results return `Term::tuple([atom_ok, ...])`.
+//! Failures return `Term::tuple([atom_error, ReasonAtom])`.
 //! Hard type errors (wrong term shape for a required argument) raise
 //! `Exception::error(badarg)` matching OTP behaviour.
 //!
@@ -146,15 +146,12 @@ fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSoc
 
 /// Build `{ok, Term}`.
 fn ok_tuple(inner: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![Term::atom(atom_ok()), inner])))
+    Term::tuple(vec![Term::atom(atom_ok()), inner])
 }
 
 /// Build `{error, Atom}`.
 fn error_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        Term::atom(atom_error()),
-        reason,
-    ])))
+    Term::tuple(vec![Term::atom(atom_error()), reason])
 }
 
 /// Build `error:badarg` exception.
@@ -179,10 +176,7 @@ fn function_clause() -> Exception {
 /// OTP: `lib/ssl/src/ssl.erl:3291,3321` (`setopts/2`),
 /// `lib/ssl/src/ssl.erl:3241,3260` (`getopts/2`).
 fn options_error(detail: Term) -> Term {
-    error_tuple(Term(Repr::Tuple(Box::new(vec![
-        Term::atom(atom_options()),
-        detail,
-    ]))))
+    error_tuple(Term::tuple(vec![Term::atom(atom_options()), detail]))
 }
 
 /// Map an `std::io::Error` to an OTP-style error atom term.
@@ -548,14 +542,14 @@ fn resolve_client_verifier(
         // OTP: `ssl_config.erl:711`.
         if opts.fail_if_no_peer_cert == Some(true) {
             return Err(options_incompatible(vec![
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![
                     Term::atom(atom_verify()),
                     Term::atom(atom_verify_none()),
-                ]))),
-                Term(Repr::Tuple(Box::new(vec![
+                ]),
+                Term::tuple(vec![
                     Term::atom(atom_fail_if_no_peer_cert()),
                     Term::atom(crate::atoms::atom_true()),
-                ]))),
+                ]),
             ]));
         }
         return Ok(None);
@@ -568,14 +562,14 @@ fn resolve_client_verifier(
         Some(r) => r,
         None => {
             return Err(options_incompatible(vec![
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![
                     Term::atom(atom_verify()),
                     Term::atom(atom_verify_peer()),
-                ]))),
-                Term(Repr::Tuple(Box::new(vec![
+                ]),
+                Term::tuple(vec![
                     Term::atom(atom_cacerts()),
                     Term::atom(crate::atoms::atom_undefined()),
-                ]))),
+                ]),
             ]));
         }
     };
@@ -604,14 +598,12 @@ fn options_incompatible(details: Vec<Term>) -> Term {
     let list = details
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |tail, head| {
-            Term(Repr::Cons(Box::new((head, tail))))
-        });
-    error_tuple(Term(Repr::Tuple(Box::new(vec![
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
+    error_tuple(Term::tuple(vec![
         Term::atom(atom_options()),
         Term::atom(atom_incompatible()),
         list,
-    ]))))
+    ]))
 }
 
 /// Load a `rustls::ServerConfig` from PEM cert + key files.
@@ -965,11 +957,11 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         if !sni_hosts.is_empty() {
             // Both supplied: mutual-exclusion violation.
             // OTP: `lib/ssl/src/ssl.erl:1836`.
-            return Ok(options_error(Term(Repr::Tuple(Box::new(vec![
+            return Ok(options_error(Term::tuple(vec![
                 Term::atom(atom_mutually_exclusive()),
                 Term::atom(atom_sni_fun()),
                 Term::atom(atom_sni_hosts()),
-            ])))));
+            ])));
         }
         // sni_fun alone: per-connection dispatch not yet supported.
         return Ok(options_error(Term::atom(atom_sni_fun())));
@@ -1154,7 +1146,7 @@ pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
         .with_value(|s| s.alpn_protocol())
         .map_err(|_| badarg())?;
     match alpn {
-        Some(bytes) => Ok(ok_tuple(Term(Repr::Binary(Box::new(bytes))))),
+        Some(bytes) => Ok(ok_tuple(Term::binary(bytes))),
         None => Ok(error_tuple(Term::atom(
             erly_symbols::Atom::from_utf8(b"protocol_not_negotiated").expect("static atom"),
         ))),
@@ -1233,10 +1225,7 @@ pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception
                             .as_deref()
                             .map(|c| read_stat_counter(c, a.atom().as_str()))
                             .unwrap_or(0);
-                        entries.push(Term(Repr::Tuple(Box::new(vec![
-                            head.clone(),
-                            Term::int(val as i64),
-                        ]))));
+                        entries.push(Term::tuple(vec![head.clone(), Term::int(val as i64)]));
                     }
                     _ => return Err(badarg()),
                 }
@@ -1248,9 +1237,7 @@ pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception
     let list = entries
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |tail, head| {
-            Term(Repr::Cons(Box::new((head, tail))))
-        });
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
@@ -1311,11 +1298,8 @@ fn build_stats_list_all(counters: Option<&SocketCounters>) -> Term {
     stats.iter().rev().fold(Term(Repr::Nil), |tail, name| {
         let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom");
         let val = counters.map(|c| read_stat_counter(c, name)).unwrap_or(0);
-        let pair = Term(Repr::Tuple(Box::new(vec![
-            Term::atom(atom),
-            Term::int(val as i64),
-        ])));
-        Term(Repr::Cons(Box::new((pair, tail))))
+        let pair = Term::tuple(vec![Term::atom(atom), Term::int(val as i64)]);
+        Term::cons(pair, tail)
     })
 }
 
@@ -1325,24 +1309,19 @@ fn sockname_term(addr: SocketAddr) -> Term {
     let address = match addr.ip() {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::int(i64::from(oct[0])),
                 Term::int(i64::from(oct[1])),
                 Term::int(i64::from(oct[2])),
                 Term::int(i64::from(oct[3])),
-            ])))
+            ])
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
-            Term(Repr::Tuple(Box::new(
-                seg.iter().map(|s| Term::int(i64::from(*s))).collect(),
-            )))
+            Term::tuple(seg.iter().map(|s| Term::int(i64::from(*s))).collect())
         }
     };
-    Term(Repr::Tuple(Box::new(vec![
-        address,
-        Term::int(i64::from(addr.port())),
-    ])))
+    Term::tuple(vec![address, Term::int(i64::from(addr.port()))])
 }
 
 // ---------------------------------------------------------------------------
@@ -1588,7 +1567,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     // K1: trap (the HTTPS request leg).
     trap_io(async move {
         match tls_socket_recv(&inner_arc, length).await {
-            Ok(data) => ok_tuple(Term(Repr::Binary(Box::new(data)))),
+            Ok(data) => ok_tuple(Term::binary(data)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
@@ -1639,7 +1618,7 @@ pub fn bif_recv_3(
             }
         };
         match result {
-            Ok(data) => ok_tuple(Term(Repr::Binary(Box::new(data)))),
+            Ok(data) => ok_tuple(Term::binary(data)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
@@ -1893,7 +1872,7 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
         .map_err(|_| badarg())?;
 
     match cert_opt {
-        Some(der) => Ok(ok_tuple(Term(Repr::Binary(Box::new(der))))),
+        Some(der) => Ok(ok_tuple(Term::binary(der))),
         None => {
             let no_peercert =
                 erly_symbols::Atom::from_utf8(b"no_peercert").expect("valid ASCII atom");
@@ -2024,16 +2003,16 @@ fn bif_connect_inner(
                     | std::io::ErrorKind::NotConnected => atom_closed(),
                     _ => {
                         let msg = format!("{e}");
-                        return Term(Repr::Tuple(Box::new(vec![
+                        return Term::tuple(vec![
                             Term::atom(atom_error()),
-                            Term(Repr::Tuple(Box::new(vec![
+                            Term::tuple(vec![
                                 Term::atom(
                                     erly_symbols::Atom::from_utf8(b"tls_alert")
                                         .expect("static atom"),
                                 ),
-                                Term(Repr::Binary(Box::new(msg.into_bytes()))),
-                            ]))),
-                        ])));
+                                Term::binary(msg.into_bytes()),
+                            ]),
+                        ]);
                     }
                 };
                 return error_tuple(Term::atom(reason));
@@ -2696,9 +2675,10 @@ pub fn bif_connection_information_2(
                 .collect::<Vec<_>>()
         })
         .map_err(|_| badarg())?;
-    let list = pairs.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
-        Term(Repr::Cons(Box::new((head, tail))))
-    });
+    let list = pairs
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
@@ -2724,9 +2704,7 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     keys.iter()
         .filter_map(|k| conn_info_item(k, info))
         .rev()
-        .fold(Term(Repr::Nil), |tail, head| {
-            Term(Repr::Cons(Box::new((head, tail))))
-        })
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail))
 }
 
 /// Build one `{Key, Value}` tuple for the given item name, or `None` if the
@@ -2787,7 +2765,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
             }
         }
         "sni_hostname" => match &info.sni_hostname {
-            Some(sni) => Term(Repr::Binary(Box::new(sni.as_bytes().to_vec()))),
+            Some(sni) => Term::binary(sni.as_bytes().to_vec()),
             None => undef(),
         },
         // TLS 1.3 dropped session IDs (RFC 8446 appendix C.4); TLS 1.2 session
@@ -2795,14 +2773,14 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         // expose them via the public API). Return `<<>>` matching OTP's
         // post-TLS-1.3 behaviour.
         // OTP: `{session_id, SessionId}` from `ssl_gen_statem:connection_info/1`.
-        "session_id" => Term(Repr::Binary(Box::default())),
+        "session_id" => Term::binary(Vec::new()),
         // Peer certificate DER bytes -- the same value returned by
         // `ssl:peercert/1`, included here as a convenience item.
         // OTP does not include `peer_cert` in `connection_information`; this
         // is a DREAM extension for callers that want one-stop connection
         // metadata. The value matches `ssl:peercert/1` exactly.
         "peer_cert" => match &info.peer_cert_der {
-            Some(der) => Term(Repr::Binary(Box::new(der.clone()))),
+            Some(der) => Term::binary(der.clone()),
             None => undef(),
         },
         // `client_random` / `server_random` are in OTP's `security_info/1` set
@@ -2816,10 +2794,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         "client_random" | "server_random" | "master_secret" => undef(),
         _ => return None,
     };
-    Some(Term(Repr::Tuple(Box::new(vec![
-        Term::atom(key_atom),
-        value,
-    ]))))
+    Some(Term::tuple(vec![Term::atom(key_atom), value]))
 }
 
 // ---------------------------------------------------------------------------
@@ -3020,9 +2995,10 @@ pub fn ssl_filter_cipher_suites_2_ho<P: dreamvm_bif_traits::BifProcess + ?Sized>
     }
 
     // Rebuild the Erlang list (head-first order matches input order).
-    Ok(kept.into_iter().rev().fold(Term(Repr::Nil), |tail, s| {
-        Term(Repr::Cons(Box::new((s, tail))))
-    }))
+    Ok(kept
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, s| Term::cons(s, tail)))
 }
 
 /// Filter key -> fun mapping extracted from a `[{Key, Fun}]` proplist.
@@ -3338,7 +3314,7 @@ enum CipherStringForm {
 
 fn cipher_suites_as_maps(version: &str, description: &str) -> Term {
     if description == "anonymous" {
-        return Term(Repr::Nil);
+        return Term::nil();
     }
     let suites: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::ALL_CIPHER_SUITES;
     suites
@@ -3346,14 +3322,12 @@ fn cipher_suites_as_maps(version: &str, description: &str) -> Term {
         .filter(|cs| matches_version_and_desc(cs, version, description))
         .filter_map(|cs| cipher_desc(cs).map(cipher_desc_to_map))
         .rev()
-        .fold(Term(Repr::Nil), |tail, map| {
-            Term(Repr::Cons(Box::new((map, tail))))
-        })
+        .fold(Term(Repr::Nil), |tail, map| Term::cons(map, tail))
 }
 
 fn cipher_suites_as_strings(version: &str, description: &str, form: CipherStringForm) -> Term {
     if description == "anonymous" {
-        return Term(Repr::Nil);
+        return Term::nil();
     }
     let suites: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::ALL_CIPHER_SUITES;
     suites
@@ -3361,18 +3335,12 @@ fn cipher_suites_as_strings(version: &str, description: &str, form: CipherString
         .filter(|cs| matches_version_and_desc(cs, version, description))
         .filter_map(|cs| {
             cipher_desc(cs).map(|d| match form {
-                CipherStringForm::Rfc => {
-                    Term(Repr::Binary(Box::new(d.rfc_name.as_bytes().to_vec())))
-                }
-                CipherStringForm::OpenSsl => {
-                    Term(Repr::Binary(Box::new(d.openssl_name.as_bytes().to_vec())))
-                }
+                CipherStringForm::Rfc => Term::binary(d.rfc_name.as_bytes().to_vec()),
+                CipherStringForm::OpenSsl => Term::binary(d.openssl_name.as_bytes().to_vec()),
             })
         })
         .rev()
-        .fold(Term(Repr::Nil), |tail, s| {
-            Term(Repr::Cons(Box::new((s, tail))))
-        })
+        .fold(Term(Repr::Nil), |tail, s| Term::cons(s, tail))
 }
 
 /// Return `true` if `cs` should be included for the given version + description.
@@ -3772,11 +3740,11 @@ fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Term> {
     {
         return match parse_active_value(&elems[1]) {
             Some(mode) => Ok(Some(mode)),
-            None => Err(options_error(Term(Repr::Tuple(Box::new(vec![
+            None => Err(options_error(Term::tuple(vec![
                 Term::atom(atom_socket_options()),
                 opt.clone(),
                 Term::atom(atom_einval()),
-            ]))))),
+            ]))),
         };
     }
     Ok(None)
@@ -3856,10 +3824,10 @@ fn apply_active_mode(socket_term: &Term, mode: ActiveMode) -> Result<(), Excepti
 
 /// Build `{error, {options, {not_a_proplist, Options}}}`.
 fn not_a_proplist_error(options: Term) -> Term {
-    options_error(Term(Repr::Tuple(Box::new(vec![
+    options_error(Term::tuple(vec![
         Term::atom(atom_not_a_proplist()),
         options,
-    ]))))
+    ]))
 }
 
 /// Validate a single `setopts/2` option entry.
@@ -3871,11 +3839,11 @@ fn validate_opt_entry(opt: &Term) -> Option<Term> {
     match &opt.0 {
         Repr::Atom(_) => None,
         Repr::Tuple(elems) if elems.len() == 2 => None,
-        _ => Some(options_error(Term(Repr::Tuple(Box::new(vec![
+        _ => Some(options_error(Term::tuple(vec![
             Term::atom(atom_socket_options()),
             opt.clone(),
             Term::atom(atom_badarg()),
-        ]))))),
+        ]))),
     }
 }
 
@@ -3926,11 +3894,11 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                 match getopts_pair(&cell.0, active, socket_fd.as_deref()) {
                     Some(pair) => pairs.push(pair),
                     None => {
-                        return Ok(options_error(Term(Repr::Tuple(Box::new(vec![
+                        return Ok(options_error(Term::tuple(vec![
                             Term::atom(atom_socket_options()),
                             names_term,
                             Term::atom(atom_einval()),
-                        ])))));
+                        ])));
                     }
                 }
                 current = &cell.1;
@@ -3939,9 +3907,10 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         }
     }
 
-    let list = pairs.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
-        Term(Repr::Cons(Box::new((head, tail))))
-    });
+    let list = pairs
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
@@ -3972,7 +3941,7 @@ fn getopts_pair(
         _ => return None,
     };
 
-    Some(Term(Repr::Tuple(Box::new(vec![name.clone(), value]))))
+    Some(Term::tuple(vec![name.clone(), value]))
 }
 
 /// Render an [`ActiveMode`] as OTP's `getopts` `active` term: `false` / `true`
@@ -4091,7 +4060,7 @@ mod tests {
     }
 
     fn binary(b: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(b.to_vec())))
+        Term::binary(b.to_vec())
     }
 
     fn nil() -> Term {
@@ -4099,10 +4068,7 @@ mod tests {
     }
 
     fn list(items: Vec<Term>) -> Term {
-        items
-            .into_iter()
-            .rev()
-            .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+        items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
     }
 
     fn is_ok_atom(t: &Term) -> bool {
@@ -4174,14 +4140,8 @@ mod tests {
 
     /// Build an `ssl:listen/2` opts list with certfile + keyfile paths.
     fn listen_opts(cert_path: &str, key_path: &str) -> Term {
-        let certfile_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("certfile"),
-            binary(cert_path.as_bytes()),
-        ])));
-        let keyfile_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("keyfile"),
-            binary(key_path.as_bytes()),
-        ])));
+        let certfile_opt = Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]);
+        let keyfile_opt = Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]);
         list(vec![certfile_opt, keyfile_opt])
     }
 
@@ -4584,10 +4544,7 @@ mod tests {
         ready_rx.recv().expect("client must signal ready");
 
         // setopts: [{active, false}, binary]
-        let active_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("false"),
-        ])));
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("false")]);
         let binary_opt = atom_term("binary");
         let set_opts = list(vec![active_opt, binary_opt]);
         let set_result =
@@ -4625,7 +4582,7 @@ mod tests {
     #[test]
     fn extract_binary_or_list_accepts_binary_tail() {
         // [104 | <<"i">>]  -> "hi"
-        let improper = Term(Repr::Cons(Box::new((int(104), binary(b"i")))));
+        let improper = Term::cons(int(104), binary(b"i"));
         let flat = extract_binary_or_list(&improper).expect("binary-tail iolist must flatten");
         assert_eq!(flat, b"hi");
     }
@@ -4700,13 +4657,10 @@ mod tests {
         let bad_opts = atom_term("not_a_list");
         let result = bif_setopts_2_inner(socket_t.clone(), bad_opts.clone())
             .expect("setopts must not raise");
-        let expected = error_tuple(Term(Repr::Tuple(Box::new(vec![
+        let expected = error_tuple(Term::tuple(vec![
             Term::atom(atom_options()),
-            Term(Repr::Tuple(Box::new(vec![
-                Term::atom(atom_not_a_proplist()),
-                bad_opts,
-            ]))),
-        ]))));
+            Term::tuple(vec![Term::atom(atom_not_a_proplist()), bad_opts]),
+        ]));
         assert_eq!(
             result, expected,
             "non-list setopts must return {{error, {{options, {{not_a_proplist, _}}}}}}"
@@ -4728,18 +4682,18 @@ mod tests {
         let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
-        let bad_entry = Term(Repr::Tuple(Box::new(vec![atom_term("a"), int(1), int(2)])));
+        let bad_entry = Term::tuple(vec![atom_term("a"), int(1), int(2)]);
         let set_opts = list(vec![bad_entry.clone()]);
         let result =
             bif_setopts_2_inner(socket_t.clone(), set_opts).expect("setopts must not raise");
-        let expected = error_tuple(Term(Repr::Tuple(Box::new(vec![
+        let expected = error_tuple(Term::tuple(vec![
             Term::atom(atom_options()),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::atom(atom_socket_options()),
                 bad_entry,
                 Term::atom(atom_badarg()),
-            ]))),
-        ]))));
+            ]),
+        ]));
         assert_eq!(result, expected);
 
         let _ = t_close_1(socket_t);
@@ -4762,21 +4716,18 @@ mod tests {
         let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
-        let bad_active = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("foo"),
-        ])));
+        let bad_active = Term::tuple(vec![atom_term("active"), atom_term("foo")]);
         let set_opts = list(vec![bad_active.clone()]);
         let result = bif_setopts_2_inner(socket_t.clone(), set_opts)
             .expect("a bad active value must NOT raise; it returns a socket_options error");
-        let expected = error_tuple(Term(Repr::Tuple(Box::new(vec![
+        let expected = error_tuple(Term::tuple(vec![
             Term::atom(atom_options()),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::atom(atom_socket_options()),
                 bad_active,
                 Term::atom(atom_einval()),
-            ]))),
-        ]))));
+            ]),
+        ]));
         assert_eq!(
             result, expected,
             "a bad active value must surface an einval socket_options error, not be dropped"
@@ -4845,14 +4796,14 @@ mod tests {
         let names = list(vec![atom_term("active"), atom_term("totally_unknown")]);
         let result =
             bif_getopts_2_inner(socket_t.clone(), names.clone()).expect("getopts must not raise");
-        let expected = error_tuple(Term(Repr::Tuple(Box::new(vec![
+        let expected = error_tuple(Term::tuple(vec![
             Term::atom(atom_options()),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::atom(atom_socket_options()),
                 names,
                 Term::atom(atom_einval()),
-            ]))),
-        ]))));
+            ]),
+        ]));
         assert_eq!(result, expected);
 
         let _ = t_close_1(socket_t);
@@ -5015,7 +4966,7 @@ mod tests {
     fn pid_term(id: u32) -> Term {
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
         let inner = erly_symbols::Pid::new(node, id, 0, 0);
-        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(inner))))
+        Term::pid(dreamvm_term::Pid::new(inner))
     }
 
     /// Read the recorded controlling pid off a TLS socket resource term.
@@ -5208,10 +5159,7 @@ mod tests {
             "controlling_process must return ok: {cp:?}"
         );
 
-        let active_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("active"),
-            atom_term("once"),
-        ])));
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("once")]);
         let so = bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts");
         assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
 
@@ -5413,18 +5361,15 @@ mod tests {
         // Build ssl:connect/3 opts list:
         //   [{verify, verify_none}, {certfile, ClientCertPath}, {keyfile, ClientKeyPath}]
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("certfile"),
                 binary(client_cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            ]),
+            Term::tuple(vec![
                 atom_term("keyfile"),
                 binary(client_key_path.as_bytes()),
-            ]))),
+            ]),
         ]);
 
         let result = term_of(
@@ -5455,18 +5400,15 @@ mod tests {
         let _g = rt.enter();
 
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("certfile"),
                 binary(b"/nonexistent/path/to/cert.pem"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            ]),
+            Term::tuple(vec![
                 atom_term("keyfile"),
                 binary(b"/nonexistent/path/to/key.pem"),
-            ]))),
+            ]),
         ]);
 
         let result = term_of(
@@ -5528,21 +5470,12 @@ mod tests {
 
         // Build opts: [{verify, verify_none}, {cert, CertDer}, {key, {'PrivateKeyInfo', KeyDer}}]
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("cert"),
-                binary(&client_cert_der),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![atom_term("cert"), binary(&client_cert_der)]),
+            Term::tuple(vec![
                 atom_term("key"),
-                Term(Repr::Tuple(Box::new(vec![
-                    atom_term("PrivateKeyInfo"),
-                    binary(&client_key_der),
-                ]))),
-            ]))),
+                Term::tuple(vec![atom_term("PrivateKeyInfo"), binary(&client_key_der)]),
+            ]),
         ]);
 
         let result = term_of(
@@ -5598,18 +5531,15 @@ mod tests {
         let wrong_key_path = write_temp_pem("mtls-wrong-key", &wrong_key_pem);
 
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
                 atom_term("certfile"),
                 binary(wrong_cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+            ]),
+            Term::tuple(vec![
                 atom_term("keyfile"),
                 binary(wrong_key_path.as_bytes()),
-            ]))),
+            ]),
         ]);
 
         // Trigger the connect -- we do not assert on the client result because
@@ -5668,28 +5598,16 @@ mod tests {
         fail_if_no_peer_cert: Option<bool>,
     ) -> Term {
         let mut opts = vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_peer"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("cacertfile"),
-                binary(ca_path.as_bytes()),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+            Term::tuple(vec![atom_term("cacertfile"), binary(ca_path.as_bytes())]),
         ];
         if let Some(fail) = fail_if_no_peer_cert {
-            opts.push(Term(Repr::Tuple(Box::new(vec![
+            opts.push(Term::tuple(vec![
                 atom_term("fail_if_no_peer_cert"),
                 atom_term(if fail { "true" } else { "false" }),
-            ]))));
+            ]));
         }
         list(opts)
     }
@@ -5960,22 +5878,10 @@ mod tests {
         let key_path = write_temp_pem("vn-srv-key", &server_key_pem);
 
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_none"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("fail_if_no_peer_cert"),
-                atom_term("true"),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![atom_term("fail_if_no_peer_cert"), atom_term("true")]),
         ]);
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
         assert_options_incompatible(&result);
@@ -5995,18 +5901,9 @@ mod tests {
         let key_path = write_temp_pem("vpnc-srv-key", &server_key_pem);
 
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("verify"),
-                atom_term("verify_peer"),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
         ]);
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
         assert_options_incompatible(&result);
@@ -6723,10 +6620,7 @@ mod tests {
 
     // Helper: build a `{key_exchange|cipher|mac|prf, FunTag}` filter tuple.
     fn filter_entry(key: &str, fun_tag: &str) -> Term {
-        Term(Repr::Tuple(Box::new(vec![
-            atom_term(key),
-            atom_term(fun_tag),
-        ])))
+        Term::tuple(vec![atom_term(key), atom_term(fun_tag)])
     }
 
     // -----------------------------------------------------------------------
@@ -6826,9 +6720,7 @@ mod tests {
             .into_iter()
             .chain(list_to_vec(&all12))
             .rev()
-            .fold(Term(Repr::Nil), |tail, s| {
-                Term(Repr::Cons(Box::new((s, tail))))
-            });
+            .fold(Term(Repr::Nil), |tail, s| Term::cons(s, tail));
 
         let filters = list(vec![filter_entry("cipher", "aes_256_gcm_only")]);
         let mut proc = StubProcess;
@@ -7174,10 +7066,7 @@ mod tests {
         ready_rx.recv().expect("client ready");
 
         // Set nodelay=true.
-        let nodelay_opt = Term(Repr::Tuple(Box::new(vec![
-            atom_term("nodelay"),
-            atom_term("true"),
-        ])));
+        let nodelay_opt = Term::tuple(vec![atom_term("nodelay"), atom_term("true")]);
         let set_result = bif_setopts_2_inner(server_socket.clone(), list(vec![nodelay_opt]))
             .expect("setopts must not raise");
         assert!(
@@ -7380,23 +7269,20 @@ mod tests {
 
         // Build opts: [{sni_hosts, [{"localhost", [{certfile, ...}, {keyfile, ...}]}]}]
         let host_opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::atom(erly_symbols::Atom::from_utf8(b"certfile").unwrap()),
-                Term(Repr::Binary(Box::new(cert_path.as_bytes().to_vec()))),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
+                Term::binary(cert_path.as_bytes().to_vec()),
+            ]),
+            Term::tuple(vec![
                 Term::atom(erly_symbols::Atom::from_utf8(b"keyfile").unwrap()),
-                Term(Repr::Binary(Box::new(key_path.as_bytes().to_vec()))),
-            ]))),
+                Term::binary(key_path.as_bytes().to_vec()),
+            ]),
         ]);
-        let sni_entry = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Binary(Box::new(b"localhost".to_vec()))),
-            host_opts,
-        ])));
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let sni_entry = Term::tuple(vec![Term::binary(b"localhost".to_vec()), host_opts]);
+        let opts = list(vec![Term::tuple(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"sni_hosts").unwrap()),
             list(vec![sni_entry]),
-        ])))]);
+        ])]);
 
         let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
         assert!(
@@ -7447,18 +7333,9 @@ mod tests {
         // not that the value is actually a callable (matching OTP's treatment
         // of option validation at the API boundary).
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("sni_fun"),
-                atom_term("some_fun"),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
 
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
@@ -7501,28 +7378,13 @@ mod tests {
 
         // Build {sni_hosts, [{"localhost", [{certfile, ...}, {keyfile, ...}]}]}.
         let host_opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
         ]);
-        let sni_entry = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Binary(Box::new(b"localhost".to_vec()))),
-            host_opts,
-        ])));
+        let sni_entry = Term::tuple(vec![Term::binary(b"localhost".to_vec()), host_opts]);
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("sni_hosts"),
-                list(vec![sni_entry]),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("sni_fun"),
-                atom_term("some_fun"),
-            ]))),
+            Term::tuple(vec![atom_term("sni_hosts"), list(vec![sni_entry])]),
+            Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
 
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
@@ -7560,14 +7422,8 @@ mod tests {
     #[test]
     fn parse_sni_fun_present_finds_key() {
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(b"/dev/null"),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("sni_fun"),
-                atom_term("some_fun"),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(b"/dev/null")]),
+            Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
         assert!(
             parse_sni_fun_present(&opts),
@@ -7578,10 +7434,10 @@ mod tests {
     /// `parse_sni_fun_present` returns false when the key is absent.
     #[test]
     fn parse_sni_fun_present_absent_is_false() {
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("certfile"),
             binary(b"/dev/null"),
-        ])))]);
+        ])]);
         assert!(
             !parse_sni_fun_present(&opts),
             "parse_sni_fun_present must return false when sni_fun is absent"
@@ -7612,20 +7468,20 @@ mod tests {
     /// `lib/ssl/src/ssl.erl` line 1550.
     #[test]
     fn parse_listen_stapling_finds_staple_atom() {
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("stapling"),
             atom_term("staple"),
-        ])))]);
+        ])]);
         assert!(parse_listen_stapling(&opts));
     }
 
     /// `parse_listen_stapling` returns false when the key is absent.
     #[test]
     fn parse_listen_stapling_absent_is_false() {
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("certfile"),
             binary(b"/dev/null"),
-        ])))]);
+        ])]);
         assert!(!parse_listen_stapling(&opts));
     }
 
@@ -7645,19 +7501,10 @@ mod tests {
         let key_path = write_temp_pem("key-stapling-listen", &key_pem);
 
         let opts = list(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("certfile"),
-                binary(cert_path.as_bytes()),
-            ]))),
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("keyfile"),
-                binary(key_path.as_bytes()),
-            ]))),
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
             // The OCSP stapling option.
-            Term(Repr::Tuple(Box::new(vec![
-                atom_term("stapling"),
-                atom_term("staple"),
-            ]))),
+            Term::tuple(vec![atom_term("stapling"), atom_term("staple")]),
         ]);
 
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
@@ -7673,10 +7520,10 @@ mod tests {
     /// is present in the proplist.
     #[test]
     fn parse_connect_opts_stapling_staple_sets_flag() {
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("stapling"),
             atom_term("staple"),
-        ])))]);
+        ])]);
         let parsed = parse_connect_opts(&opts);
         assert!(
             parsed.stapling,
@@ -7687,10 +7534,10 @@ mod tests {
     /// `parse_connect_opts` leaves `stapling = false` when the key is absent.
     #[test]
     fn parse_connect_opts_stapling_absent_is_false() {
-        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
+        let opts = list(vec![Term::tuple(vec![
             atom_term("verify"),
             atom_term("verify_none"),
-        ])))]);
+        ])]);
         let parsed = parse_connect_opts(&opts);
         assert!(
             !parsed.stapling,

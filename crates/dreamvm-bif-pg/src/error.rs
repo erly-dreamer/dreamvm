@@ -1,7 +1,7 @@
 //! Error type for `dreamvm-bif-pg`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_pg_tokio::PgClientError;
 
 /// Errors returned by the pg BIF dispatch layer.
@@ -157,7 +157,7 @@ fn nolocal_exception(bad: Term) -> Exception {
         })
         .clone();
     let tag = Term::atom(tag_atom);
-    Exception::error(Term(Repr::Tuple(Box::new(vec![tag, bad]))))
+    Exception::error(Term::tuple(vec![tag, bad]))
 }
 
 /// Build the DREAM-extension `error:{pg_error, <<msg>>}` exception for a
@@ -173,8 +173,8 @@ fn pg_error_exception(msg: &str) -> Exception {
         })
         .clone();
     let tag = Term::atom(tag_atom);
-    let msg = Term(Repr::Binary(Box::new(msg.as_bytes().to_vec())));
-    Exception::error(Term(Repr::Tuple(Box::new(vec![tag, msg]))))
+    let msg = Term::binary(msg.as_bytes().to_vec());
+    Exception::error(Term::tuple(vec![tag, msg]))
 }
 
 fn rpc_exit_reason_is_badarg(reason: &erly_etf::Term) -> bool {

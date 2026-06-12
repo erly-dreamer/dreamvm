@@ -262,7 +262,7 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
         }
     };
 
-    Ok(Term(Repr::Binary(Box::new(digest_bytes))))
+    Ok(Term::binary(digest_bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +330,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
         }
     };
 
-    Ok(Term(Repr::Binary(Box::new(digest_bytes))))
+    Ok(Term::binary(digest_bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,7 +347,7 @@ mod tests {
     }
 
     fn binary_term(b: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(b.to_vec())))
+        Term::binary(b.to_vec())
     }
 
     fn result_bytes(result: Result<Term, Exception>) -> Vec<u8> {

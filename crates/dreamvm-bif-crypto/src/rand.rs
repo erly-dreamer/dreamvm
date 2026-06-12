@@ -88,5 +88,5 @@ pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
         Exception::error(Term::atom(atom))
     })?;
 
-    Ok(Term(Repr::Binary(Box::new(buf))))
+    Ok(Term::binary(buf))
 }

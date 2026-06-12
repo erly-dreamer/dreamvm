@@ -236,7 +236,7 @@ fn build_list(parts: Vec<Term>) -> Term {
     parts
         .into_iter()
         .rev()
-        .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
+        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
 }
 
 // ---------------------------------------------------------------------------
@@ -266,10 +266,10 @@ pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
     let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
     let cp = CompiledPattern::build(&slices).ok_or_else(Exception::badarg_no_interner)?;
     let resource_ref = cp.into_resource_ref();
-    Ok(Term(Repr::Tuple(Box::new(vec![
+    Ok(Term::tuple(vec![
         atom_named(tag),
-        Term(Repr::Resource(Box::new(resource_ref))),
-    ]))))
+        Term::resource(resource_ref),
+    ]))
 }
 
 /// Decompose the compile_pattern argument into a tag and raw byte patterns.
@@ -409,10 +409,7 @@ fn match_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
     match find_matches(&bytes, &arg, false).first() {
-        Some(&(s, l)) => Ok(Term(Repr::Tuple(Box::new(vec![
-            Term::int(s as i64),
-            Term::int(l as i64),
-        ])))),
+        Some(&(s, l)) => Ok(Term::tuple(vec![Term::int(s as i64), Term::int(l as i64)])),
         None => Ok(atom_named("nomatch")),
     }
 }
@@ -445,12 +442,7 @@ fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
     validate_non_empty(&arg)?;
     let items: Vec<Term> = find_matches(&bytes, &arg, true)
         .into_iter()
-        .map(|(s, l)| {
-            Term(Repr::Tuple(Box::new(vec![
-                Term::int(s as i64),
-                Term::int(l as i64),
-            ])))
-        })
+        .map(|(s, l)| Term::tuple(vec![Term::int(s as i64), Term::int(l as i64)]))
         .collect();
     Ok(build_list(items))
 }
@@ -495,7 +487,7 @@ pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
 pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
     match &subject.0 {
         Repr::Binary(b) => Ok(b.iter().rev().fold(Term::nil(), |acc, &byte| {
-            Term(Repr::Cons(Box::new((Term::int(byte as i64), acc))))
+            Term::cons(Term::int(byte as i64), acc)
         })),
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -1053,13 +1045,13 @@ mod tests {
     }
 
     fn global_opt() -> Term {
-        Term(Repr::Cons(Box::new((atom_named("global"), Term::nil()))))
+        Term::cons(atom_named("global"), Term::nil())
     }
 
     fn list_of_bins(bins: &[&[u8]]) -> Term {
-        bins.iter().rev().fold(Term::nil(), |acc, &b| {
-            Term(Repr::Cons(Box::new((bin(b), acc))))
-        })
+        bins.iter()
+            .rev()
+            .fold(Term::nil(), |acc, &b| Term::cons(bin(b), acc))
     }
 
     // -----------------------------------------------------------------------
@@ -1131,10 +1123,7 @@ mod tests {
     fn compiled_single_match_found() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"the rain in Spain"), cp).unwrap();
-        assert_eq!(
-            result,
-            Term(Repr::Tuple(Box::new(vec![Term::int(4), Term::int(4)])))
-        );
+        assert_eq!(result, Term::tuple(vec![Term::int(4), Term::int(4)]));
     }
 
     /// Single-pattern compiled search: not found.
@@ -1163,10 +1152,7 @@ mod tests {
         let pat = list_of_bins(&[b"ab", b"abc"]);
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"xabcy"), cp).unwrap();
-        let expected = build_list(vec![Term(Repr::Tuple(Box::new(vec![
-            Term::int(1),
-            Term::int(2),
-        ])))]);
+        let expected = build_list(vec![Term::tuple(vec![Term::int(1), Term::int(2)])]);
         assert_eq!(result, expected);
     }
 
@@ -1180,9 +1166,9 @@ mod tests {
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"foobarfoo"), cp).unwrap();
         let expected = build_list(vec![
-            Term(Repr::Tuple(Box::new(vec![Term::int(0), Term::int(3)]))),
-            Term(Repr::Tuple(Box::new(vec![Term::int(3), Term::int(3)]))),
-            Term(Repr::Tuple(Box::new(vec![Term::int(6), Term::int(3)]))),
+            Term::tuple(vec![Term::int(0), Term::int(3)]),
+            Term::tuple(vec![Term::int(3), Term::int(3)]),
+            Term::tuple(vec![Term::int(6), Term::int(3)]),
         ]);
         assert_eq!(result, expected);
     }
@@ -1192,10 +1178,7 @@ mod tests {
     fn compiled_pattern_found_in_input() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"ell")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
-        assert_eq!(
-            result,
-            Term(Repr::Tuple(Box::new(vec![Term::int(1), Term::int(3)])))
-        );
+        assert_eq!(result, Term::tuple(vec![Term::int(1), Term::int(3)]));
     }
 
     /// Pattern not present in input.
@@ -1318,7 +1301,7 @@ mod tests {
     /// Non-binary element in list is badarg.
     #[test]
     fn join_2_non_binary_element_is_badarg() {
-        let list = Term(Repr::Cons(Box::new((Term::int(42), Term::nil()))));
+        let list = Term::cons(Term::int(42), Term::nil());
         assert!(bif_binary_join_2_inner(list, bin(b",")).is_err());
     }
 
@@ -1510,7 +1493,7 @@ mod tests {
         let list_term = items
             .into_iter()
             .rev()
-            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
+            .fold(Term::nil(), |acc, t| Term::cons(t, acc));
         let result = bif_binary_list_to_bin_1_inner(list_term).unwrap();
         assert_eq!(result, bin(b"abc"));
     }
@@ -1525,14 +1508,8 @@ mod tests {
     /// Nested iolist: `[<<"a">>, [<<"b">>, <<"c">>]]` -> `<<"abc">>`.
     #[test]
     fn list_to_bin_nested_iolist() {
-        let inner = Term(Repr::Cons(Box::new((
-            bin(b"b"),
-            Term(Repr::Cons(Box::new((bin(b"c"), Term::nil())))),
-        ))));
-        let outer = Term(Repr::Cons(Box::new((
-            bin(b"a"),
-            Term(Repr::Cons(Box::new((inner, Term::nil())))),
-        ))));
+        let inner = Term::cons(bin(b"b"), Term::cons(bin(b"c"), Term::nil()));
+        let outer = Term::cons(bin(b"a"), Term::cons(inner, Term::nil()));
         let result = bif_binary_list_to_bin_1_inner(outer).unwrap();
         assert_eq!(result, bin(b"abc"));
     }
@@ -1610,7 +1587,7 @@ mod tests {
     /// Non-binary element in list is badarg.
     #[test]
     fn longest_common_suffix_non_binary_element_is_badarg() {
-        let l = Term(Repr::Cons(Box::new((Term::int(42), Term::nil()))));
+        let l = Term::cons(Term::int(42), Term::nil());
         assert!(bif_binary_longest_common_suffix_1_inner(l).is_err());
     }
 

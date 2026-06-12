@@ -185,9 +185,7 @@ fn send_trace_event_emitted() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
-    let tracer_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-        tracer_pid.clone(),
-    ))));
+    let tracer_term = Term::pid(dreamvm_term::Pid::new(tracer_pid.clone()));
 
     // Spawn the tracee and set TRACE_SEND before its first slot.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
@@ -275,7 +273,7 @@ fn recv_trace_event_emitted() {
 
     // Plant a message in the receiver's mailbox directly.
     {
-        let msg = Term(Repr::Int(99));
+        let msg = Term::int(99);
         sched.process_table_mut().send(&receiver_pid, msg);
     }
 

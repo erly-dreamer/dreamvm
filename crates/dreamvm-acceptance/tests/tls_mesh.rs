@@ -270,10 +270,10 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             0,
             m1.node.node_creation(),
         ));
-        let msg = Term(Repr::Tuple(Box::new(vec![
+        let msg = Term::tuple(vec![
             Term(Repr::Atom(m1.atoms.intern("ping").unwrap())),
             Term(Repr::Int(42)),
-        ])));
+        ]);
         let sent = m1
             .node
             .broadcast("mesh_rx", &msg, &from)

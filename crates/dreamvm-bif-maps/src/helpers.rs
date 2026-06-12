@@ -283,7 +283,7 @@ fn cached_atom(
 pub fn badmap(m: Term) -> Exception {
     static BADMAP: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let tag = Term::atom(cached_atom("badmap", &BADMAP));
-    let value = Term(Repr::Tuple(Box::new(vec![tag, m])));
+    let value = Term::tuple(vec![tag, m]);
     Exception::error(value)
 }
 
@@ -297,7 +297,7 @@ pub fn badmap(m: Term) -> Exception {
 pub fn badkey(k: Term) -> Exception {
     static BADKEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let tag = Term::atom(cached_atom("badkey", &BADKEY));
-    let value = Term(Repr::Tuple(Box::new(vec![tag, k])));
+    let value = Term::tuple(vec![tag, k]);
     Exception::error(value)
 }
 
@@ -323,9 +323,9 @@ pub fn is_function_of_arity(t: &Term, arity: u32) -> bool {
 ///
 /// `[a, b, c]` becomes `Cons(a, Cons(b, Cons(c, Nil)))`.
 pub fn vec_to_list(items: Vec<Term>) -> Term {
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for item in items.into_iter().rev() {
-        list = Term(Repr::Cons(Box::new((item, list))));
+        list = Term::cons(item, list);
     }
     list
 }
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn map_repr_none_for_non_map() {
         assert!(map_repr(&Term::from(42_i64)).is_none());
-        assert!(map_repr(&Term(Repr::Nil)).is_none());
+        assert!(map_repr(&Term::nil()).is_none());
     }
 
     // --- map_repr: large HamtMap ----------------------------------------------

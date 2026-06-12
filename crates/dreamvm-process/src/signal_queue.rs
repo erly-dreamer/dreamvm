@@ -426,13 +426,13 @@ pub fn down_message(
     let process_idx = atom_table
         .intern("process")
         .expect("atom table cap exceeded");
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term(Repr::Atom(down_idx)),
-        Term(Repr::Ref(Box::new(Ref::new(ref_id.clone())))),
+        Term::reference(Ref::new(ref_id.clone())),
         Term(Repr::Atom(process_idx)),
-        Term(Repr::Pid(Box::new(pid.clone()))),
+        Term::pid(pid.clone()),
         reason,
-    ])))
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +612,7 @@ mod tests {
         let at = AtomTable::default();
         let r = make_ref(42);
         let pid = make_pid();
-        let reason = Term(Repr::Atom(at.intern("normal").expect("intern")));
+        let reason = Term::atom_indexed(at.intern("normal").expect("intern"));
         let msg = down_message(&r, &pid, reason.clone(), &at);
 
         // Expect a 5-tuple {'DOWN', Ref, process, Pid, Reason}.

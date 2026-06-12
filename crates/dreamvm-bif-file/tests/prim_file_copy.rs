@@ -57,11 +57,11 @@ fn int_term(n: i64) -> Term {
 }
 
 fn binary_term(b: &[u8]) -> Term {
-    Term(Repr::Binary(Box::new(b.to_vec())))
+    Term::binary(b.to_vec())
 }
 
 fn list1(a: Term) -> Term {
-    Term(Repr::Cons(Box::new((a, Term(Repr::Nil)))))
+    Term::cons(a, Term(Repr::Nil))
 }
 
 /// Extract the inner `Term` from a `BifReturn`, panicking on `Trap`.

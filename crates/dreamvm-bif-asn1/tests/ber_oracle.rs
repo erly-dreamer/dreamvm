@@ -150,7 +150,7 @@ fn ber_oracle_passes() {
 /// Run a single oracle entry.
 fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
     let input_bytes = hex_to_bytes(&entry.input_hex);
-    let input_term = Term(Repr::Binary(Box::new(input_bytes.clone())));
+    let input_term = Term::binary(input_bytes.clone());
 
     match entry.bif.as_str() {
         "decode_ber_tlv" => {
@@ -468,16 +468,16 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         .as_ref()
                         .map(|h| hex_to_bytes(h))
                         .unwrap_or_default();
-                    Term(Repr::Binary(Box::new(bytes)))
+                    Term::binary(bytes)
                 }
-                Some("empty_constructed") => Term(Repr::Nil),
-                Some("bad_value_int") => Term(Repr::Int(1)),
+                Some("empty_constructed") => Term::nil(),
+                Some("bad_value_int") => Term::int(1),
                 other => panic!(
                     "oracle entry {:?}: unknown encode_value_kind {:?}",
                     entry.name, other
                 ),
             };
-            let tlv = Term(Repr::Tuple(Box::new(vec![Term(Repr::Int(tag)), value])));
+            let tlv = Term::tuple(vec![Term(Repr::Int(tag)), value]);
 
             let bif_ref = table
                 .lookup("asn1rt_nif", "encode_ber_tlv", 1)

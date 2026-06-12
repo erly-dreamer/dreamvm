@@ -22,7 +22,7 @@ fn nil() -> Term {
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn list(elems: Vec<Term>) -> Term {

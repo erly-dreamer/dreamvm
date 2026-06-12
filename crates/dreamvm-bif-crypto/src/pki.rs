@@ -93,16 +93,17 @@ fn atom_false_a() -> &'static Atom {
 
 /// Build a proper Erlang list from a `Vec<Term>`.
 pub(crate) fn t_list(items: Vec<Term>) -> Term {
-    items.into_iter().rev().fold(Term(Repr::Nil), |acc, head| {
-        Term(Repr::Cons(Box::new((head, acc))))
-    })
+    items
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |acc, head| Term::cons(head, acc))
 }
 
 /// BigUint -> Term: `Int` for values <= i64::MAX, `BigInt` otherwise.
 fn biguint_to_int(n: &BigUint) -> Term {
     if n.bits() <= 63 {
         let v: u64 = n.iter_u64_digits().next().unwrap_or(0);
-        Term(Repr::Int(v as i64))
+        Term::int(v as i64)
     } else {
         Term(Repr::BigInt(Box::new(num_bigint::BigInt::from_biguint(
             num_bigint::Sign::Plus,
@@ -116,7 +117,7 @@ fn record(tag: &'static str, fields: Vec<Term>) -> Term {
     let mut v = Vec::with_capacity(1 + fields.len());
     v.push(Term::atom(Atom::from_utf8(tag.as_bytes()).expect("ascii")));
     v.extend(fields);
-    Term(Repr::Tuple(Box::new(v)))
+    Term::tuple(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -180,9 +181,9 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
                 };
 
                 let tag = Term::atom(Atom::from_utf8(tag_str.as_bytes()).expect("ascii tag"));
-                let der = Term(Repr::Binary(Box::new(der_bytes)));
+                let der = Term::binary(der_bytes);
                 let not_enc = Term::atom(atom_not_encrypted().clone());
-                entries.push(Term(Repr::Tuple(Box::new(vec![tag, der, not_enc]))));
+                entries.push(Term::tuple(vec![tag, der, not_enc]));
             }
         }
     }
@@ -371,22 +372,18 @@ fn parse_encrypted_private_key_info(der: &[u8]) -> Result<Term, ()> {
     let params = parse_pbes2_der(der)?;
 
     let tag = Term::atom(Atom::from_utf8(b"PrivateKeyInfo").expect("ascii"));
-    let enc_data = Term(Repr::Binary(Box::new(params.encrypted_data.clone())));
+    let enc_data = Term::binary(params.encrypted_data.clone());
     // Store enough info for pem_entry_decode/2:
     // {<<cipher_name_bytes>>, <<full_encrypted_private_key_info_der>>}
     // We re-store the full DER so that pem_entry_decode/2 can call
     // parse_pbes2_der again without a separate DER copy.  The Der field in
     // position 2 is `encryptedData` (matching OTP), while the full EncPKI DER
     // is embedded in the cipher-info tuple for the decrypt path.
-    let cipher_name_term = Term(Repr::Binary(Box::new(params.cipher_name)));
-    let full_der_term = Term(Repr::Binary(Box::new(der.to_vec())));
-    let cipher_info = Term(Repr::Tuple(Box::new(vec![cipher_name_term, full_der_term])));
+    let cipher_name_term = Term::binary(params.cipher_name);
+    let full_der_term = Term::binary(der.to_vec());
+    let cipher_info = Term::tuple(vec![cipher_name_term, full_der_term]);
 
-    Ok(Term(Repr::Tuple(Box::new(vec![
-        tag,
-        enc_data,
-        cipher_info,
-    ]))))
+    Ok(Term::tuple(vec![tag, enc_data, cipher_info]))
 }
 
 /// Parse the PBES2 parameters and encrypted data from an
@@ -793,14 +790,14 @@ fn decode_spki(der: &[u8]) -> Result<Term, Exception> {
         Some(PublicKey::RSA(_)) => decode_rsa_pub_key(key_data),
         Some(PublicKey::EC(ec_point)) => {
             let point_bytes = ec_point.data().to_vec();
-            let ec_point_term = Term(Repr::Tuple(Box::new(vec![
+            let ec_point_term = Term::tuple(vec![
                 Term::atom(Atom::from_utf8(b"ECPoint").expect("ascii")),
-                Term(Repr::Binary(Box::new(point_bytes))),
-            ])));
+                Term::binary(point_bytes),
+            ]);
             let curve_term = spki_named_curve(&spki);
-            Ok(Term(Repr::Tuple(Box::new(vec![ec_point_term, curve_term]))))
+            Ok(Term::tuple(vec![ec_point_term, curve_term]))
         }
-        _ => Ok(Term(Repr::Binary(Box::new(key_data.to_vec())))),
+        _ => Ok(Term::binary(key_data.to_vec())),
     }
 }
 
@@ -809,10 +806,7 @@ fn spki_named_curve(spki: &SubjectPublicKeyInfo<'_>) -> Term {
         && let Ok(oid) = params.as_oid()
     {
         let oid_t = oid_bytes_to_term(oid.as_bytes());
-        return Term(Repr::Tuple(Box::new(vec![
-            Term::atom(atom_named_curve().clone()),
-            oid_t,
-        ])));
+        return Term::tuple(vec![Term::atom(atom_named_curve().clone()), oid_t]);
     }
     Term::atom(atom_novalue().clone())
 }
@@ -861,16 +855,16 @@ fn decode_ec_priv_key(der: &[u8]) -> Result<Term, Exception> {
             let (inner, adv) = der_ctx(&seq[pos..], 0xa0).map_err(|_| bad())?;
             pos += adv;
             if let Ok(oid_bytes) = der_oid_bytes(inner) {
-                params_term = Term(Repr::Tuple(Box::new(vec![
+                params_term = Term::tuple(vec![
                     Term::atom(atom_named_curve().clone()),
                     oid_bytes_to_term(oid_bytes),
-                ])));
+                ]);
             }
         } else if tag == 0xa1 {
             let (inner, adv) = der_ctx(&seq[pos..], 0xa1).map_err(|_| bad())?;
             pos += adv;
             if let Ok((bits, _)) = der_bit_str(inner) {
-                pub_key_term = Term(Repr::Binary(Box::new(bits.to_vec())));
+                pub_key_term = Term::binary(bits.to_vec());
             }
         } else {
             break;
@@ -883,7 +877,7 @@ fn decode_ec_priv_key(der: &[u8]) -> Result<Term, Exception> {
         "ECPrivateKey",
         vec![
             Term::atom(atom_ec_priv_key_ver1().clone()), // version = ecPrivkeyVer1 atom
-            Term(Repr::Binary(Box::new(priv_key_bytes.to_vec()))),
+            Term::binary(priv_key_bytes.to_vec()),
             params_term,
             pub_key_term,
             Term::atom(atom_novalue().clone()), // attributes = asn1_NOVALUE
@@ -934,10 +928,10 @@ fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
             // the OID (tag 0x06 + length + content).
             let params_der = params_any.to_der().map_err(|_| bad())?;
             if let Ok(oid_content) = der_oid_bytes(&params_der) {
-                let curve_term = Term(Repr::Tuple(Box::new(vec![
+                let curve_term = Term::tuple(vec![
                     Term::atom(atom_named_curve().clone()),
                     oid_bytes_to_term(oid_content),
-                ])));
+                ]);
                 // Patch field index 3 (parameters) in the ECPrivateKey tuple.
                 // Shape: {'ECPrivateKey', version, privkey, parameters, pubkey}
                 //         [0]            [1]       [2]      [3]          [4]
@@ -991,9 +985,7 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
     );
 
     let sig_algorithm = sig_alg(&cert.signature_algorithm.algorithm);
-    let sig = Term(Repr::Binary(Box::new(
-        cert.signature_value.data.as_ref().to_vec(),
-    )));
+    let sig = Term::binary(cert.signature_value.data.as_ref().to_vec());
 
     Ok(record("OTPCertificate", vec![tbs_term, sig_algorithm, sig]))
 }
@@ -1006,7 +998,7 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
 fn oid_bytes_to_term(bytes: &[u8]) -> Term {
     let mut arcs: Vec<u64> = Vec::new();
     if bytes.is_empty() {
-        return Term(Repr::Tuple(Box::default()));
+        return Term::tuple(Vec::new());
     }
     // First byte: arc0 = byte/40, arc1 = byte%40.
     arcs.push((bytes[0] / 40) as u64);
@@ -1027,9 +1019,7 @@ fn oid_bytes_to_term(bytes: &[u8]) -> Term {
         }
         arcs.push(v);
     }
-    Term(Repr::Tuple(Box::new(
-        arcs.iter().map(|&n| Term(Repr::Int(n as i64))).collect(),
-    )))
+    Term::tuple(arcs.iter().map(|&n| Term::int(n as i64)).collect())
 }
 
 fn oid_term(oid: &asn1_rs::Oid<'_>) -> Term {
@@ -1052,8 +1042,8 @@ fn dn(name: &X509Name<'_>) -> Term {
                 .map(|atav| {
                     let oid = oid_term(atav.attr_type()); // attr_type() -> &Oid
                     let val = match atav.attr_value().as_str() {
-                        Ok(s) => Term(Repr::Binary(Box::new(s.as_bytes().to_vec()))),
-                        Err(_) => Term(Repr::Binary(Box::new(atav.attr_value().data.to_vec()))),
+                        Ok(s) => Term::binary(s.as_bytes().to_vec()),
+                        Err(_) => Term::binary(atav.attr_value().data.to_vec()),
                     };
                     record("AttributeTypeAndValue", vec![oid, val])
                 })
@@ -1061,19 +1051,19 @@ fn dn(name: &X509Name<'_>) -> Term {
             t_list(atavs)
         })
         .collect();
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"rdnSequence").expect("ascii")),
         t_list(rdns),
-    ])))
+    ])
 }
 
 fn validity(v: &Validity) -> Term {
     fn time_term(t: &ASN1Time) -> Term {
         let ts = format!("{}", t.timestamp()).into_bytes();
-        Term(Repr::Tuple(Box::new(vec![
+        Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"generalTime").expect("ascii")),
-            Term(Repr::Binary(Box::new(ts))),
-        ])))
+            Term::binary(ts),
+        ])
     }
     record(
         "Validity",
@@ -1083,9 +1073,7 @@ fn validity(v: &Validity) -> Term {
 
 fn spki_term(spki: &SubjectPublicKeyInfo<'_>) -> Term {
     let alg = sig_alg(&spki.algorithm.algorithm);
-    let key = Term(Repr::Binary(Box::new(
-        spki.subject_public_key.data.as_ref().to_vec(),
-    )));
+    let key = Term::binary(spki.subject_public_key.data.as_ref().to_vec());
     record("OTPSubjectPublicKeyInfo", vec![alg, key])
 }
 
@@ -1099,7 +1087,7 @@ fn extensions(exts: &[X509Extension<'_>]) -> Term {
             } else {
                 Term::atom(atom_false_a().clone())
             };
-            let val = Term(Repr::Binary(Box::new(ext.value.to_vec())));
+            let val = Term::binary(ext.value.to_vec());
             record("Extension", vec![oid, crit, val])
         })
         .collect();
@@ -1246,13 +1234,13 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         "SubjectPublicKeyInfo" => decode_spki(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
         "PrivateKeyInfo" => decode_private_key_info(&der),
-        _ => Err(Exception::error(Term(Repr::Tuple(Box::new(vec![
+        _ => Err(Exception::error(Term::tuple(vec![
             Term::atom(atom_badarg().clone()),
-            Term(Repr::Tuple(Box::new(vec![
+            Term::tuple(vec![
                 Term::atom(Atom::from_utf8(b"unknown_type").expect("ascii")),
                 asn1_type.clone(),
-            ]))),
-        ]))))),
+            ]),
+        ]))),
     }
 }
 
@@ -1512,7 +1500,7 @@ mod tests {
 
     #[test]
     fn pem_decode_empty_returns_nil() {
-        let result = bif_pem_decode_1_inner(Term(Repr::Binary(Box::default()))).unwrap();
+        let result = bif_pem_decode_1_inner(Term::binary(Vec::new())).unwrap();
         assert_eq!(result, Term(Repr::Nil));
     }
 
@@ -1525,8 +1513,7 @@ mod tests {
     #[test]
     fn pem_decode_cert_produces_certificate_entry() {
         let pem = test_cert_pem();
-        let result =
-            bif_pem_decode_1_inner(Term(Repr::Binary(Box::new(pem.into_bytes())))).unwrap();
+        let result = bif_pem_decode_1_inner(Term::binary(pem.into_bytes())).unwrap();
         let Repr::Cons(ref cell) = result.0 else {
             panic!("expected list")
         };
@@ -1546,7 +1533,7 @@ mod tests {
         let (pub_der, _) = rsa_key_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"RSAPublicKey").unwrap()),
-            Term(Repr::Binary(Box::new(pub_der))),
+            Term::binary(pub_der),
         )
         .unwrap();
         let Repr::Tuple(ref f) = result.0 else {
@@ -1568,7 +1555,7 @@ mod tests {
         let (_, priv_der) = rsa_key_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"RSAPrivateKey").unwrap()),
-            Term(Repr::Binary(Box::new(priv_der))),
+            Term::binary(priv_der),
         )
         .unwrap();
         let Repr::Tuple(ref f) = result.0 else {
@@ -1591,7 +1578,7 @@ mod tests {
         let der = first_pem_der(pem.as_bytes());
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
-            Term(Repr::Binary(Box::new(der))),
+            Term::binary(der),
         )
         .unwrap();
         let Repr::Tuple(ref f) = result.0 else {
@@ -1605,7 +1592,7 @@ mod tests {
     fn der_decode_unknown_type_errors() {
         bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"NoSuchType").unwrap()),
-            Term(Repr::Binary(Box::new(vec![0x30, 0x00]))),
+            Term::binary(vec![0x30, 0x00]),
         )
         .expect_err("unknown type must error");
     }
@@ -1626,14 +1613,14 @@ mod tests {
 
         let otp_pub = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"RSAPublicKey").unwrap()),
-            Term(Repr::Binary(Box::new(pub_der))),
+            Term::binary(pub_der),
         )
         .unwrap();
 
         let result = bif_pk_verify_4_inner(
-            Term(Repr::Binary(Box::new(msg.to_vec()))),
+            Term::binary(msg.to_vec()),
             Term::atom(Atom::from_utf8(b"sha256").unwrap()),
-            Term(Repr::Binary(Box::new(sig))),
+            Term::binary(sig),
             otp_pub,
         )
         .unwrap();
@@ -1667,7 +1654,7 @@ mod tests {
         let pkcs8_der = rsa_pkcs8_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
-            Term(Repr::Binary(Box::new(pkcs8_der))),
+            Term::binary(pkcs8_der),
         )
         .unwrap();
         // Must decode to the inner RSAPrivateKey:
@@ -1708,7 +1695,7 @@ mod tests {
         let pkcs8_der = ecdsa_p256_pkcs8_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
-            Term(Repr::Binary(Box::new(pkcs8_der))),
+            Term::binary(pkcs8_der),
         )
         .unwrap();
         // {'ECPrivateKey', ecPrivkeyVer1, PrivKey, {namedCurve, OidTuple}, PubKey, asn1_NOVALUE}
@@ -1790,7 +1777,7 @@ mod tests {
 
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"ECPrivateKey").unwrap()),
-            Term(Repr::Binary(Box::new(sec1_der))),
+            Term::binary(sec1_der),
         )
         .unwrap();
         let Repr::Tuple(ref f) = result.0 else {
@@ -1816,11 +1803,11 @@ mod tests {
     #[test]
     fn pem_entry_decode_private_key_info_rsa_round_trips() {
         let pkcs8_der = rsa_pkcs8_der();
-        let entry = Term(Repr::Tuple(Box::new(vec![
+        let entry = Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
-            Term(Repr::Binary(Box::new(pkcs8_der))),
+            Term::binary(pkcs8_der),
             Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
-        ])));
+        ]);
         let result = bif_pem_entry_decode_1_inner(entry).unwrap();
         let Repr::Tuple(ref f) = result.0 else {
             panic!("expected tuple")
@@ -1835,7 +1822,7 @@ mod tests {
     fn der_decode_private_key_info_malformed_is_badarg() {
         bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
-            Term(Repr::Binary(Box::new(vec![0x30, 0x03, 0x02, 0x01, 0x00]))),
+            Term::binary(vec![0x30, 0x03, 0x02, 0x01, 0x00]),
         )
         .expect_err("malformed PKCS#8 must return badarg");
     }
@@ -1934,8 +1921,7 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     #[test]
     fn pem_decode_encrypted_private_key_returns_entry() {
         let pem = encrypted_rsa_aes256_pem();
-        let result =
-            bif_pem_decode_1_inner(Term(Repr::Binary(Box::new(pem.as_bytes().to_vec())))).unwrap();
+        let result = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
         // Must be a non-empty list.
         let Repr::Cons(ref cell) = result.0 else {
             panic!(
@@ -1978,13 +1964,12 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     #[test]
     fn pem_entry_decode_encrypted_rsa_aes256_yields_rsa_private_key() {
         let pem = encrypted_rsa_aes256_pem();
-        let entries =
-            bif_pem_decode_1_inner(Term(Repr::Binary(Box::new(pem.as_bytes().to_vec())))).unwrap();
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
         let Repr::Cons(ref cell) = entries.0 else {
             panic!("pem_decode returned empty list -- pem_decode test should catch this first")
         };
         let (entry, _) = cell.as_ref();
-        let password = Term(Repr::Binary(Box::new(b"secretpassword".to_vec())));
+        let password = Term::binary(b"secretpassword".to_vec());
         let result = bif_pem_entry_decode_2_inner(entry.clone(), password).unwrap();
         // OTP probe: result is RSAPrivateKey 11-tuple, field[1] = 'two-prime'.
         let Repr::Tuple(ref f) = result.0 else {
@@ -2017,13 +2002,12 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     #[test]
     fn pem_entry_decode_encrypted_wrong_password_errors() {
         let pem = encrypted_rsa_aes256_pem();
-        let entries =
-            bif_pem_decode_1_inner(Term(Repr::Binary(Box::new(pem.as_bytes().to_vec())))).unwrap();
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
         let Repr::Cons(ref cell) = entries.0 else {
             return; // pem_decode test catches this case
         };
         let (entry, _) = cell.as_ref();
-        let bad_pw = Term(Repr::Binary(Box::new(b"wrongpassword".to_vec())));
+        let bad_pw = Term::binary(b"wrongpassword".to_vec());
         let result = bif_pem_entry_decode_2_inner(entry.clone(), bad_pw);
         assert!(result.is_err(), "wrong password must return an error");
     }
@@ -2033,8 +2017,7 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     #[test]
     fn pem_entry_decode_1_on_encrypted_entry_errors() {
         let pem = encrypted_rsa_aes256_pem();
-        let entries =
-            bif_pem_decode_1_inner(Term(Repr::Binary(Box::new(pem.as_bytes().to_vec())))).unwrap();
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
         let Repr::Cons(ref cell) = entries.0 else {
             return; // pem_decode test catches this case
         };

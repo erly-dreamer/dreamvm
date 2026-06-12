@@ -113,11 +113,7 @@ pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
     }) {
         let found = elems.remove(pos);
         let rest = vec_to_list(elems);
-        Ok(Term(Repr::Tuple(Box::new(vec![
-            value_atom_term(),
-            found,
-            rest,
-        ]))))
+        Ok(Term::tuple(vec![value_atom_term(), found, rest]))
     } else {
         Ok(false_term())
     }

@@ -25,7 +25,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::hash::flatten_iodata;
 
@@ -53,22 +53,26 @@ pub fn bif_exor_2(a: Term, b: Term) -> Result<Term, Exception> {
         .map(|(x, y)| x ^ y)
         .collect();
 
-    Ok(Term(Repr::Binary(Box::new(result))))
+    Ok(Term::binary(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // N1 (ADR 0013): lib body routes construction through `Term::*`; the
+    // remaining `Repr::` sites here are test-only match patterns (N3
+    // exception). Import scoped to tests so module-top stays Repr-free.
+    use dreamvm_term::Repr;
 
     fn binary(s: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(s.to_vec())))
+        Term::binary(s.to_vec())
     }
 
     /// Build a proper Erlang list term from a slice of element terms.
     fn list(elems: &[Term]) -> Term {
-        let mut acc = Term(Repr::Nil);
+        let mut acc = Term::nil();
         for e in elems.iter().rev() {
-            acc = Term(Repr::Cons(Box::new((e.clone(), acc))));
+            acc = Term::cons(e.clone(), acc);
         }
         acc
     }

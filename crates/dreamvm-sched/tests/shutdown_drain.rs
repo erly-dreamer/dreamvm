@@ -344,10 +344,10 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
     // Seed `kernel` env: `shutdown_func = {my_shutdown_hook, run}`.
     {
         let atoms = sched.arc_atom_table();
-        let key = Term(Repr::Atom(atoms.intern("shutdown_func").expect("intern")));
-        let mod_atom = Term(Repr::Atom(mod_idx));
-        let fun_atom = Term(Repr::Atom(atoms.intern("run").expect("intern")));
-        let val = Term(Repr::Tuple(Box::new(vec![mod_atom, fun_atom])));
+        let key = Term::atom_indexed(atoms.intern("shutdown_func").expect("intern"));
+        let mod_atom = Term::atom_indexed(mod_idx);
+        let fun_atom = Term::atom_indexed(atoms.intern("run").expect("intern"));
+        let val = Term::tuple(vec![mod_atom, fun_atom]);
         let (mut ctrl, ets_lock) = sched.application_env_mut();
         ctrl.ac.set_env(
             "kernel",
@@ -404,9 +404,7 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
     // Seed `kernel` env: `shutdown_timeout = 50`.
     {
         let atoms = sched.arc_atom_table();
-        let key = Term(Repr::Atom(
-            atoms.intern("shutdown_timeout").expect("intern"),
-        ));
+        let key = Term::atom_indexed(atoms.intern("shutdown_timeout").expect("intern"));
         let val = Term::from(50i64);
         let (mut ctrl, ets_lock) = sched.application_env_mut();
         ctrl.ac.set_env(

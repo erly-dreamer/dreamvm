@@ -416,7 +416,7 @@ pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
     let ctx = Md5Context::new();
     let ctx = ctx.update(&bytes);
     let digest = ctx.finalize();
-    Ok(Term(Repr::Binary(Box::new(digest.to_vec()))))
+    Ok(Term::binary(digest.to_vec()))
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +431,7 @@ pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
 pub fn bif_md5_init_0() -> Result<Term, Exception> {
     let ctx = Md5Context::new();
-    Ok(Term(Repr::Binary(Box::new(ctx.to_bytes()))))
+    Ok(Term::binary(ctx.to_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +453,7 @@ pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
     let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
     let data_bytes = flatten_iodata(&data)?;
     let new_ctx = ctx.update(&data_bytes);
-    Ok(Term(Repr::Binary(Box::new(new_ctx.to_bytes()))))
+    Ok(Term::binary(new_ctx.to_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +474,7 @@ pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
     };
     let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
     let digest = ctx.finalize();
-    Ok(Term(Repr::Binary(Box::new(digest.to_vec()))))
+    Ok(Term::binary(digest.to_vec()))
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn md5_abc_matches_rfc1321_testvector() {
         // RFC 1321 test vector: MD5("abc") = 900150983cd24fb0d6963f7d28e17f72
-        let data = Term(Repr::Binary(Box::new(b"abc".to_vec())));
+        let data = Term::binary(b"abc".to_vec());
         let result = bif_md5_1_inner(data).expect("md5(abc)");
         let Repr::Binary(bytes) = result.into_repr() else {
             panic!("expected binary");
@@ -688,10 +688,10 @@ mod tests {
     #[test]
     fn streaming_md5_equals_oneshot() {
         let data = b"hello world";
-        let oneshot = bif_md5_1_inner(Term(Repr::Binary(Box::new(data.to_vec())))).unwrap();
+        let oneshot = bif_md5_1_inner(Term::binary(data.to_vec())).unwrap();
 
         let ctx = bif_md5_init_0_inner().unwrap();
-        let ctx = bif_md5_update_2_inner(ctx, Term(Repr::Binary(Box::new(data.to_vec())))).unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term::binary(data.to_vec())).unwrap();
         let final_digest = bif_md5_final_1_inner(ctx).unwrap();
 
         let Repr::Binary(os) = oneshot.into_repr() else {
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn crc32_abc_known_value() {
         // OTP: erlang:crc32(<<"abc">>) = 891568578
-        let data = Term(Repr::Binary(Box::new(b"abc".to_vec())));
+        let data = Term::binary(b"abc".to_vec());
         let result = bif_crc32_1_inner(data).unwrap();
         match result.into_repr() {
             Repr::Int(n) => assert_eq!(n, 891568578),
@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn adler32_abc_known_value() {
         // OTP: erlang:adler32(<<"abc">>) = 38600999
-        let data = Term(Repr::Binary(Box::new(b"abc".to_vec())));
+        let data = Term::binary(b"abc".to_vec());
         let result = bif_adler32_1_inner(data).unwrap();
         match result.into_repr() {
             Repr::Int(n) => assert_eq!(n, 38600999),
@@ -728,14 +728,11 @@ mod tests {
     #[test]
     fn streaming_md5_multi_update() {
         // Split "hello world" across two updates; should equal oneshot.
-        let oneshot =
-            bif_md5_1_inner(Term(Repr::Binary(Box::new(b"hello world".to_vec())))).unwrap();
+        let oneshot = bif_md5_1_inner(Term::binary(b"hello world".to_vec())).unwrap();
 
         let ctx = bif_md5_init_0_inner().unwrap();
-        let ctx =
-            bif_md5_update_2_inner(ctx, Term(Repr::Binary(Box::new(b"hello ".to_vec())))).unwrap();
-        let ctx =
-            bif_md5_update_2_inner(ctx, Term(Repr::Binary(Box::new(b"world".to_vec())))).unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term::binary(b"hello ".to_vec())).unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term::binary(b"world".to_vec())).unwrap();
         let final_digest = bif_md5_final_1_inner(ctx).unwrap();
 
         let Repr::Binary(os) = oneshot.into_repr() else {

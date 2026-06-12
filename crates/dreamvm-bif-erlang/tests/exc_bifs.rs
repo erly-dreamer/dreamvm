@@ -114,10 +114,7 @@ fn error_2_reason_is_first_arg_atom() {
     // Mirrors exceptions:raise_error_with_args/0 -> erlang:error(my_reason, [1,2]).
     let reason = atom_term("my_reason");
     // [1, 2] as a proper cons chain terminated by nil.
-    let args = Term(Repr::Cons(Box::new((
-        int(1),
-        Term(Repr::Cons(Box::new((int(2), Term(Repr::Nil))))),
-    ))));
+    let args = Term::cons(int(1), Term::cons(int(2), Term(Repr::Nil)));
     let ex = error_2(reason.clone(), args);
     assert_eq!(ex.class, Class::Error);
     assert_eq!(
@@ -226,11 +223,11 @@ fn call_raise_3(class: Term, reason: Term, stacktrace: Term) -> dreamvm_error::E
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 fn nil() -> Term {

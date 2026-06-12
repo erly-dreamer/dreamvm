@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn bare_binary() {
-        let t = Term(Repr::Binary(Box::new(vec![1, 2, 3])));
+        let t = Term::binary(vec![1, 2, 3]);
         assert_eq!(flatten_iolist(&t), Some(vec![1, 2, 3]));
     }
 
@@ -94,7 +94,7 @@ mod tests {
             Term(Repr::Int(1)),
             Term(Repr::Int(1)),
             inner,
-            Term(Repr::Binary(Box::new(vec![1, 1, 1, 1]))),
+            Term::binary(vec![1, 1, 1, 1]),
         ]);
         assert_eq!(flatten_iolist(&t), Some(vec![1, 1, 1, 1, 1, 1, 1, 1]));
     }
@@ -102,10 +102,7 @@ mod tests {
     #[test]
     fn improper_tail_binary_allowed() {
         // [1 | <<2>>] -> [1, 2]
-        let t = Term(Repr::Cons(Box::new((
-            Term(Repr::Int(1)),
-            Term(Repr::Binary(Box::new(vec![2]))),
-        ))));
+        let t = Term::cons(Term(Repr::Int(1)), Term::binary(vec![2]));
         assert_eq!(flatten_iolist(&t), Some(vec![1, 2]));
     }
 
@@ -118,22 +115,19 @@ mod tests {
     #[test]
     fn improper_tail_int_rejected() {
         // [1 | 2] is not flattenable.
-        let t = Term(Repr::Cons(Box::new((
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-        ))));
+        let t = Term::cons(Term(Repr::Int(1)), Term(Repr::Int(2)));
         assert_eq!(flatten_iolist(&t), None);
     }
 
     #[test]
     fn non_iolist_rejected() {
-        assert_eq!(flatten_iolist(&Term(Repr::Int(5))), None);
+        assert_eq!(flatten_iolist(&Term::int(5)), None);
     }
 
     fn list(items: Vec<Term>) -> Term {
-        let mut t = Term(Repr::Nil);
+        let mut t = Term::nil();
         for item in items.into_iter().rev() {
-            t = Term(Repr::Cons(Box::new((item, t))));
+            t = Term::cons(item, t);
         }
         t
     }

@@ -35,15 +35,15 @@ fn float(f: f64) -> Term {
 }
 
 fn list(elems: Vec<Term>) -> Term {
-    let mut tail = Term(Repr::Nil);
+    let mut tail = Term::nil();
     for e in elems.into_iter().rev() {
-        tail = Term(Repr::Cons(Box::new((e, tail))));
+        tail = Term::cons(e, tail);
     }
     tail
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 fn atom(name: &str) -> Term {

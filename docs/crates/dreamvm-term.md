@@ -228,6 +228,68 @@ identity remains in erly.
   eq-equal to `Int(5)`, silently breaking the `Ord` contract and all three
   comparison paths (`=:=`, `==`, ETS guards).
 
+### Constructor / accessor API + the "no naked `Repr` outside term.rs" invariant (narrow-Term chunk N1, ADR 0013)
+
+N1 is the constructor-wrapping pre-pass that isolates the N3 representation
+flip (the tagged 64-bit `Term`) to `term.rs` alone. The whole workspace
+constructs and inspects `Term` through a complete named API; no crate other
+than `dreamvm-term` names a `Repr::` variant for *construction*. When N3
+rewrites these bodies, every call site is already routed and stays untouched.
+
+**Constructors** (each wraps the still-boxed `Repr`; N3 rewrites the bodies):
+
+- `Term::int(i64)`, `Term::float(f64)`, `Term::bigint(NumBigInt)`
+  (demotes to `Int` when in `i64` range), `Term::bigint_or_int(..)` (alias).
+- `Term::atom(Atom)` (untabled, packs `index=0, gen=UNTABLED_GEN`),
+  `Term::atom_indexed(AtomIndex)` (table-resolved index).
+- `Term::nil()`, `Term::cons(head, tail)`, `Term::tuple(Vec<Term>)`.
+- `Term::pid(Pid)`, `Term::port(Port)`, `Term::reference(Ref)`.
+- `Term::binary(Vec<u8>)`, `Term::bitstring(Arc<[u8]>, bit_offset, bit_len)`
+  (demotes byte-aligned views to `Binary`).
+- `Term::map_from_pairs(..)`, `Term::map_from_sorted_unchecked(..)`
+  (the only map constructors; `Repr::Map` / `Repr::HamtMap` have no naked
+  public constructor by design -- the small/large split is an internal
+  invariant).
+- `Term::fun(FunClosure)`, `Term::resource(ResourceRef)`,
+  `Term::match_context(BinaryMatchContext)`.
+- `Term::NON_VALUE` (const sentinel).
+
+**Accessors** (borrow the inner payload; `None` for the wrong shape):
+
+- `as_int() -> Option<i64>`, `as_float() -> Option<f64>`,
+  `as_bigint() -> Option<&NumBigInt>`, `as_atom() -> Option<&AtomIndex>`.
+- `as_cons() -> Option<(&Term, &Term)>`, `as_tuple() -> Option<&[Term]>`.
+- `as_pid() -> Option<&Pid>`, `as_port() -> Option<&Port>`,
+  `as_reference() -> Option<&Ref>`, `as_resource() -> Option<&ResourceRef>`,
+  `as_fun() -> Option<&FunClosure>`.
+- `as_binary() -> Option<&[u8]>`, `as_bit_binary() -> Option<&BitBinary>`,
+  `as_match_context()` / `as_match_context_mut()`.
+- `is_nil()` plus the full `is_*` predicate set above.
+
+**The N1 invariant:** outside `dreamvm-term`, no crate constructs a `Term` by
+naming a `Repr::` variant. The single check is
+
+```
+rg "Repr::" crates/ -g '!crates/dreamvm-term/**'
+```
+
+which, after N1, returns only **documented exceptions** -- term *inspection*
+sites that pattern-match `Repr::` variants directly (`match &t.0 { Repr::Tuple(..)
+=> .. }`, `if let`, `matches!`, `let Repr::.. = ..`). These multi-arm /
+binding matches cannot be expressed by a single accessor without restructuring
+control flow, so they are left as the N3 fix list (N3 keeps `Repr` as the
+internal view the tagged `Term` projects to, and these match sites are rewritten
+against that view at flip time). N1 deliberately does not convert them: a
+mechanical accessor rewrite of a multi-arm match would change control flow and
+risk a semantic regression, violating N1's green-by-construction contract. The
+`BigInt` construction sites are also left naked where a call site builds a
+`Repr::BigInt` it knows is out-of-range, because `Term::bigint()` demotes and
+the two are only identical for genuinely out-of-range values.
+
+For crates whose only remaining `Repr::` use is inside a `#[cfg(test)] mod
+tests` (test-only match patterns), the `Repr` import is scoped into the test
+module so the module-top stays `Repr`-free.
+
 ### Binary match context (v0.5 A1)
 
 - **`pub struct BinaryMatchContext`** (module `match_context`) -- a position

@@ -198,7 +198,7 @@ pub fn maps_next(iter: Term) -> Result<Term, Exception> {
 /// We use `Repr::Cons` with a non-Nil tail (the map term) to form an
 /// improper list, matching OTP's `[Path | Map]` encoding.
 fn make_iterator(path: Term, map: Term) -> Term {
-    Term(Repr::Cons(Box::new((path, map))))
+    Term::cons(path, map)
 }
 
 fn none_atom() -> Term {
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn next_on_already_decoded_triple_returns_it() {
-        let triple = Term(Repr::Tuple(Box::new(vec![int(1), int(2), atom("none")])));
+        let triple = Term::tuple(vec![int(1), int(2), atom("none")]);
         let r = maps_next_inner(triple.clone()).unwrap();
         assert_eq!(r, triple);
     }

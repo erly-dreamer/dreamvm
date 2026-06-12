@@ -54,7 +54,7 @@
 use std::os::unix::io::AsRawFd;
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_file::FileTimeFormat;
 use erly_file_host_core::fs_ops;
 use erly_symbols::Atom;
@@ -233,10 +233,10 @@ fn error_einval() -> Term {
 }
 
 fn error_term(reason: Atom) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"error").expect("static atom")),
         Term::atom(reason),
-    ])))
+    ])
 }
 
 fn errno_to_str(e: rustix::io::Errno) -> &'static str {

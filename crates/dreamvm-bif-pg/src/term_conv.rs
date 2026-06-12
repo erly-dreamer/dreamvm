@@ -267,10 +267,10 @@ fn num_bigint_to_etf(n: &num_bigint::BigInt) -> EtfTerm {
 /// (`lib/kernel/src/pg.erl` lines 357-375).
 pub fn etf_pids_to_dream_list(pids: Vec<ErlPid>) -> Term {
     // Build proper list as a right-folded Cons chain.
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for pid in pids.into_iter().rev() {
-        let head = Term(Repr::Pid(Box::new(DreamPid::new(pid))));
-        acc = Term(Repr::Cons(Box::new((head, acc))));
+        let head = Term::pid(DreamPid::new(pid));
+        acc = Term::cons(head, acc);
     }
     acc
 }
@@ -295,9 +295,9 @@ pub fn etf_groups_to_dream_list(
     for g in groups {
         dream_groups.push(etf_to_dream_group(&g, atom_table)?);
     }
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for g in dream_groups.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((g, acc))));
+        acc = Term::cons(g, acc);
     }
     Ok(acc)
 }
@@ -321,16 +321,16 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
             Ok(Term(Repr::Atom(idx)))
         }
 
-        EtfTerm::Binary(bytes) => Ok(Term(Repr::Binary(Box::new(bytes.clone())))),
+        EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
 
-        EtfTerm::Pid(p) => Ok(Term(Repr::Pid(Box::new(DreamPid::new(p.clone()))))),
+        EtfTerm::Pid(p) => Ok(Term::pid(DreamPid::new(p.clone()))),
 
         EtfTerm::Tuple(elems) => {
             let converted: Result<Vec<Term>, PgBifError> = elems
                 .iter()
                 .map(|e| etf_to_dream_group(e, atom_table))
                 .collect();
-            Ok(Term(Repr::Tuple(Box::new(converted?))))
+            Ok(Term::tuple(converted?))
         }
 
         EtfTerm::List { elements, tail } => {
@@ -341,7 +341,7 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
                 .collect();
             let mut result = tail_term;
             for h in head_terms?.into_iter().rev() {
-                result = Term(Repr::Cons(Box::new((h, result))));
+                result = Term::cons(h, result);
             }
             Ok(result)
         }
@@ -362,14 +362,12 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
             Ok(Term::bigint_or_int(n))
         }
 
-        EtfTerm::Reference(r) => Ok(Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(r.clone()))))),
+        EtfTerm::Reference(r) => Ok(Term::reference(dreamvm_term::Ref::new(r.clone()))),
 
         // V4_PORT_EXT (tag 120) -> Repr::Port. The encode path emits ports for
         // `Repr::Port` group keys, so the decode path must rebuild them or a
         // port group key would be lost from `which_groups/1` / `monitor_scope/1`.
-        EtfTerm::Port(p) => Ok(Term(Repr::Port(Box::new(dreamvm_term::Port::new(
-            p.clone(),
-        ))))),
+        EtfTerm::Port(p) => Ok(Term::port(dreamvm_term::Port::new(p.clone()))),
 
         // MAP_EXT (tag 116) -> a DREAM map. Keys and values decode recursively;
         // `Term::map_from_pairs` re-imposes DREAM's term-sorted key order (the
@@ -534,5 +532,5 @@ pub fn extract_ref(term: &Term) -> Result<ErlRef, PgBifError> {
 /// Wrap an `erly_symbols::Ref` as a DREAM reference `Term` (the result of
 /// `pg:monitor_scope/1` / `pg:monitor/2`).
 pub fn erl_ref_to_dream(ref_: ErlRef) -> Term {
-    Term(Repr::Ref(Box::new(DreamRef::new(ref_))))
+    Term::reference(DreamRef::new(ref_))
 }

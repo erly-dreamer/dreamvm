@@ -56,28 +56,25 @@ use crate::process::is_builtin_by_idx;
 
 /// Build a `{Year, Month, Day}` tuple.
 fn date_tuple(y: i64, m: i64, d: i64) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term(Repr::Int(y)),
         Term(Repr::Int(m)),
         Term(Repr::Int(d)),
-    ])))
+    ])
 }
 
 /// Build a `{Hour, Minute, Second}` tuple.
 fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term(Repr::Int(h)),
         Term(Repr::Int(mi)),
         Term(Repr::Int(s)),
-    ])))
+    ])
 }
 
 /// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
 fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
-    Term(Repr::Tuple(Box::new(vec![
-        date_tuple(y, mo, d),
-        time_tuple(h, mi, s),
-    ])))
+    Term::tuple(vec![date_tuple(y, mo, d), time_tuple(h, mi, s)])
 }
 
 /// Extract the six integer fields from a `{{Y,M,D},{H,Mi,S}}` term, returning
@@ -231,11 +228,11 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
         }
     }
     let (mega, secs, micros) = us_to_triple(us);
-    Ok(Term(Repr::Tuple(Box::new(vec![
+    Ok(Term::tuple(vec![
         Term(Repr::Int(mega)),
         Term(Repr::Int(secs)),
         Term(Repr::Int(micros)),
-    ]))))
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -255,11 +252,11 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
 pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
     let us = os_system_time_us();
     let (mega, secs, micros) = us_to_triple(us);
-    Ok(Term(Repr::Tuple(Box::new(vec![
+    Ok(Term::tuple(vec![
         Term(Repr::Int(mega)),
         Term(Repr::Int(secs)),
         Term(Repr::Int(micros)),
-    ]))))
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -534,11 +531,11 @@ mod tests {
 
     fn atom_term(name: &str) -> Term {
         let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
-        Term(Repr::Atom(
+        Term::atom_indexed(
             dreamvm_atom_table::AtomTable::default()
                 .intern(a.as_str())
                 .expect("intern"),
-        ))
+        )
     }
 
     /// Extract the atom name from a Term, panicking if it is not an atom.
@@ -741,7 +738,7 @@ mod tests {
 
     #[test]
     fn localtime_to_universaltime_1_badarg_on_invalid() {
-        let bad = Term(Repr::Int(42));
+        let bad = Term::int(42);
         assert!(bif_erlang_localtime_to_universaltime_1_inner(bad).is_err());
     }
 

@@ -43,7 +43,7 @@ pub fn encode_term(term: Term) -> Result<Term, Exception> {
     // built ourselves cannot fail except under allocation faults; jiffy treats
     // an encoder fault as `{invalid_ejson, Term}`.
     let json_str = serde_json::to_string(&value).map_err(|_| jiffy_error::invalid_ejson(term))?;
-    Ok(Term(Repr::Binary(Box::new(json_str.into_bytes()))))
+    Ok(Term::binary(json_str.into_bytes()))
 }
 
 // ---------------------------------------------------------------------------

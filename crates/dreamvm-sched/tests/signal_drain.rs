@@ -571,7 +571,7 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
 
     // Inject a SystemTask signal into the target's queue.
     // RequestId = the integer 42 (easy to verify in the reply).
-    let request_id = Term(Repr::Int(42));
+    let request_id = Term::int(42);
     let requester_term_pid = Pid::new(requester_pid.clone());
     sched
         .process_table_mut()

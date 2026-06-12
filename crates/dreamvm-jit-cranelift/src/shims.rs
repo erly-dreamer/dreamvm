@@ -86,7 +86,7 @@ mod shims_impl {
     /// `[Term; X_REG_COUNT]` slab for the duration of the JIT call.
     unsafe fn x_read(frame: *mut JitFrame, idx: usize) -> Term {
         if idx >= X_REG_COUNT {
-            return Term(Repr::Nil);
+            return Term::nil();
         }
         let x_ptr = unsafe { (*frame).x_regs };
         // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term.
@@ -125,7 +125,7 @@ mod shims_impl {
     unsafe fn y_read(frame: *mut JitFrame, idx: usize) -> Term {
         let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
         if idx >= y_len {
-            return Term(Repr::Nil);
+            return Term::nil();
         }
         let slot = y_len - 1 - idx;
         // SAFETY: slot < y_len; y_ptr points to a valid Vec<Term> buffer with

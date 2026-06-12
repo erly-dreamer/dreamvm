@@ -55,7 +55,7 @@ mod stats_last_call {
 /// OTP source: `erts/emulator/beam/bif.c::statistics_1`.
 pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(Box::new(elems)));
+    let tuple = |elems: Vec<Term>| Term::tuple(elems);
     let int = |n: i64| Term::from(n);
 
     // Wall-clock: milliseconds since VM start (monotonic epoch).
@@ -140,7 +140,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
         "run_queue_lengths" | "run_queue_lengths_all" => {
             let n = ctx.table.len() as i64;
-            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            let list = Term::cons(int(n), Term(Repr::Nil));
             Some(list)
         }
         // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
@@ -149,7 +149,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9372.
         "active_tasks" | "active_tasks_all" => {
             let n = ctx.table.len() as i64;
-            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            let list = Term::cons(int(n), Term(Repr::Nil));
             Some(list)
         }
         // `ActiveTasks` total (scalar) -- proxy: process table length.
@@ -190,7 +190,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let total = vm.total_us.load(Ordering::Relaxed) as i64;
             // `{1, ActiveUs, TotalUs}` -- scheduler-id 1, single scheduler.
             let entry = tuple(vec![int(1), int(active), int(total)]);
-            Some(Term(Repr::Cons(Box::new((entry, Term(Repr::Nil))))))
+            Some(Term::cons(entry, Term(Repr::Nil)))
         }
         // `undefined` -- microstate accounting not implemented.
         // OTP returns `undefined` when msacc is disabled (which is the default).

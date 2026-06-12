@@ -54,7 +54,7 @@ fn bigint(n: NumBigInt) -> Term {
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 fn nil() -> Term {
@@ -71,7 +71,7 @@ fn term_to_list_vec(t: &Term) -> Vec<Term> {
 
 /// Build an improper list cons cell `[head | tail]`.
 fn cons(head: Term, tail: Term) -> Term {
-    Term(Repr::Cons(Box::new((head, tail))))
+    Term::cons(head, tail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,7 +1059,7 @@ fn oracle_select_body_value_bifs_unchanged() {
 // ---------------------------------------------------------------------------
 
 fn binary_term(bytes: &[u8]) -> Term {
-    Term(Repr::Binary(Box::new(bytes.to_vec())))
+    Term::binary(bytes.to_vec())
 }
 
 #[test]
@@ -1196,7 +1196,7 @@ fn oracle_select_node_self_and_node_of_pid() {
     let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
     let tid = id.to_term();
     // Store a pid so node/1 has a node container to read.
-    let stored_pid = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(make_pid(7)))));
+    let stored_pid = Term::pid(dreamvm_term::Pid::new(make_pid(7)));
     reg.insert(&tid, &owner, tuple(vec![stored_pid.clone()]))
         .unwrap();
 
@@ -1232,7 +1232,7 @@ fn oracle_select_self_returns_caller_pid() {
     // select the caller is the owner, so {self} == owner's pid term.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(3);
-    let owner_pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(owner.clone()))));
+    let owner_pid_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
     let opts = TableOptions {
         access: AccessMode::Public,
         ..TableOptions::default()
@@ -1242,7 +1242,7 @@ fn oracle_select_self_returns_caller_pid() {
     // Two rows: one holding the owner's pid, one holding a different pid.
     reg.insert(&tid, &owner, tuple(vec![owner_pid_term.clone()]))
         .unwrap();
-    let other_pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(make_pid(99)))));
+    let other_pid_term = Term::pid(dreamvm_term::Pid::new(make_pid(99)));
     reg.insert(&tid, &owner, tuple(vec![other_pid_term]))
         .unwrap();
 
@@ -1791,7 +1791,7 @@ fn oracle_delete_no_such_table_raises_badarg() {
     // OTP: ets:delete(9999999) raises error:badarg.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
-    let bad_tid = Term(Repr::Int(9_999_999));
+    let bad_tid = Term::int(9_999_999);
     let result = reg.delete(&bad_tid, &owner);
     // NoSuchTable maps to error:badarg at the BIF shim layer.
     assert_eq!(result, Err(EtsError::NoSuchTable));
@@ -2853,7 +2853,7 @@ fn select_cmp_row(op: &str, rhs: Term) -> bool {
 fn oracle_guard_comparators_int_vs_equal_float_are_arithmetic() {
     // OTP 29.0.1, row {1}: 1 and 1.0 are arithmetically equal, so the strict
     // comparators are false and the non-strict ones are true.
-    let float_one = Term(Repr::Float(1.0));
+    let float_one = Term::float(1.0);
     assert!(
         !select_cmp_row("<", float_one.clone()),
         "1 < 1.0 must be false (arithmetic order)"

@@ -307,7 +307,7 @@ pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Excepti
     if n < 0 {
         return Err(Exception::badarg_no_interner());
     }
-    Ok(Term(Repr::Tuple(Box::new(vec![initial_value; n as usize]))))
+    Ok(Term::tuple(vec![initial_value; n as usize]))
 }
 
 /// `erlang:make_tuple/3` -- create a tuple of `Arity` elements defaulted to
@@ -359,7 +359,7 @@ pub fn bif_make_tuple3(
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok(Term(Repr::Tuple(Box::new(elems))))
+    Ok(Term::tuple(elems))
 }
 
 // ---------------------------------------------------------------------------
@@ -938,7 +938,7 @@ fn collect_nodes_list(sel: &NodeSelection) -> Result<Term, Exception> {
             // placeholder rather than panic.
             Err(_) => return acc,
         };
-        Term(Repr::Cons(Box::new((atom_term, acc))))
+        Term::cons(atom_term, acc)
     });
     Ok(result)
 }
@@ -1048,7 +1048,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
             info_pairs.push((atom_named("node_type"), atom_named("this")));
         }
         let info_map = Term::map_from_pairs(info_pairs);
-        entries.push(Term(Repr::Tuple(Box::new(vec![local_term, info_map]))));
+        entries.push(Term::tuple(vec![local_term, info_map]));
     }
 
     // Visible peers.
@@ -1069,7 +1069,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
                 info_pairs.push((atom_named("node_type"), atom_named("visible")));
             }
             let info_map = Term::map_from_pairs(info_pairs);
-            entries.push(Term(Repr::Tuple(Box::new(vec![node_term, info_map]))));
+            entries.push(Term::tuple(vec![node_term, info_map]));
         }
     }
 
@@ -1088,14 +1088,15 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
                 info_pairs.push((atom_named("node_type"), atom_named("hidden")));
             }
             let info_map = Term::map_from_pairs(info_pairs);
-            entries.push(Term(Repr::Tuple(Box::new(vec![node_term, info_map]))));
+            entries.push(Term::tuple(vec![node_term, info_map]));
         }
     }
 
     // Build the proper list from the entries vec.
-    let result = entries.into_iter().rev().fold(Term::nil(), |acc, entry| {
-        Term(Repr::Cons(Box::new((entry, acc))))
-    });
+    let result = entries
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, entry| Term::cons(entry, acc));
     Ok(result)
 }
 
@@ -1497,7 +1498,7 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
     let ids = [lo, hi, 0u32];
     let r = erly_symbols::Ref::new(node, 0, &ids)
         .expect("3-element ids array is valid ref (1 <= 3 <= REF_MAX_IDS)");
-    Ok(Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(r)))))
+    Ok(Term::reference(dreamvm_term::Ref::new(r)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2022,17 +2023,17 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     let h = sod / 3_600;
     let mi = (sod % 3_600) / 60;
     let s = sod % 60;
-    let date = Term(Repr::Tuple(Box::new(vec![
+    let date = Term::tuple(vec![
         Term(Repr::Int(y)),
         Term(Repr::Int(m as i64)),
         Term(Repr::Int(d as i64)),
-    ])));
-    let time = Term(Repr::Tuple(Box::new(vec![
+    ]);
+    let time = Term::tuple(vec![
         Term(Repr::Int(h)),
         Term(Repr::Int(mi)),
         Term(Repr::Int(s)),
-    ])));
-    Ok(Term(Repr::Tuple(Box::new(vec![date, time]))))
+    ]);
+    Ok(Term::tuple(vec![date, time]))
 }
 
 // erlang:ref_to_list/1 lives in `process.rs` as a process-BIF so it
@@ -2078,18 +2079,18 @@ pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Excepti
         chrono::LocalResult::None => return Ok(dt), // non-existent; pass through
     };
     let local_dt = utc_dt.with_timezone(&Local);
-    Ok(Term(Repr::Tuple(Box::new(vec![
-        Term(Repr::Tuple(Box::new(vec![
+    Ok(Term::tuple(vec![
+        Term::tuple(vec![
             Term(Repr::Int(local_dt.year() as i64)),
             Term(Repr::Int(local_dt.month() as i64)),
             Term(Repr::Int(local_dt.day() as i64)),
-        ]))),
-        Term(Repr::Tuple(Box::new(vec![
+        ]),
+        Term::tuple(vec![
             Term(Repr::Int(local_dt.hour() as i64)),
             Term(Repr::Int(local_dt.minute() as i64)),
             Term(Repr::Int(local_dt.second() as i64)),
-        ]))),
-    ]))))
+        ]),
+    ]))
 }
 
 /// Convert days-since-1970-01-01 to (year, month, day) on the proleptic
@@ -2325,7 +2326,7 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
 /// knowing if a future path uses `by_name` directly.
 fn atom_term(name: &str) -> Term {
     let tmp = dreamvm_atom_table::AtomTable::default();
-    Term(Repr::Atom(tmp.intern(name).expect("static atom intern")))
+    Term::atom_indexed(tmp.intern(name).expect("static atom intern"))
 }
 
 /// `erlang:fun_info/2` -- introspect a single property of a fun.
@@ -2367,14 +2368,14 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
 
     let val = match key.as_str() {
         "type" => atom_term(if is_local { "local" } else { "external" }),
-        "module" => Term(Repr::Atom(closure.module.clone())),
-        "name" => Term(Repr::Atom(closure.function.clone())),
-        "arity" => Term(Repr::Int(i64::from(closure.arity))),
+        "module" => Term::atom_indexed(closure.module.clone()),
+        "name" => Term::atom_indexed(closure.function.clone()),
+        "arity" => Term::int(i64::from(closure.arity)),
         "env" => {
             // Build a proper list from the env vector (external funs have none).
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for v in closure.env.iter().rev() {
-                list = Term(Repr::Cons(Box::new((v.clone(), list))));
+                list = Term::cons(v.clone(), list);
             }
             list
         }
@@ -2400,7 +2401,7 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
             }
         }
         "pid" => match (is_local, &closure.creator) {
-            (true, Some(pid)) => Term(Repr::Pid(Box::new(pid.clone()))),
+            (true, Some(pid)) => Term::pid(pid.clone()),
             _ => undefined(),
         },
         // `new_uniq` is the 16-byte module MD5 checksum (OTP `ErlFunEntry.uniq`,
@@ -2409,13 +2410,13 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
         // funs constructed without a loaded module the field is `None`; OTP
         // returns `undefined` for external funs, so we do the same.
         "new_uniq" => match (is_local, &closure.new_uniq) {
-            (true, Some(md5)) => Term(Repr::Binary(Box::new(md5.to_vec()))),
+            (true, Some(md5)) => Term::binary(md5.to_vec()),
             _ => undefined(),
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    Ok(Term(Repr::Tuple(Box::new(vec![item, val]))))
+    Ok(Term::tuple(vec![item, val]))
 }
 
 // ---------------------------------------------------------------------------
@@ -2448,7 +2449,7 @@ pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     }
     let mut acc = list2;
     for elem in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((elem, acc))));
+        acc = Term::cons(elem, acc);
     }
     Ok(acc)
 }
@@ -2494,9 +2495,9 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
         }
     }
     // Rebuild a proper list from the remaining elements.
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for elem in left.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((elem, acc))));
+        acc = Term::cons(elem, acc);
     }
     Ok(acc)
 }
@@ -2518,9 +2519,9 @@ pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
     match &tuple.0 {
         Repr::Tuple(elems) => {
             // Build the list tail-first (same order as OTP's backwards CONS loop).
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for elem in elems.iter().rev() {
-                list = Term(Repr::Cons(Box::new((elem.clone(), list))));
+                list = Term::cons(elem.clone(), list);
             }
             Ok(list)
         }
@@ -2547,7 +2548,7 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     loop {
         match cur.into_repr() {
-            Repr::Nil => return Ok(Term(Repr::Tuple(Box::new(elems)))),
+            Repr::Nil => return Ok(Term::tuple(elems)),
             Repr::Cons(cell) => {
                 elems.push(cell.0);
                 cur = cell.1;
@@ -2675,10 +2676,10 @@ pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Build the list tail-first (same order as OTP's backwards CONS loop).
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for cp in name.chars().rev() {
-        let codepoint = Term(Repr::Int(cp as i64));
-        list = Term(Repr::Cons(Box::new((codepoint, list))));
+        let codepoint = Term::int(cp as i64);
+        list = Term::cons(codepoint, list);
     }
     Ok(list)
 }
@@ -2824,10 +2825,10 @@ pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
         Repr::BigInt(n) => n.to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for ch in s.chars().rev() {
-        let codepoint = Term(Repr::Int(ch as i64));
-        list = Term(Repr::Cons(Box::new((codepoint, list))));
+        let codepoint = Term::int(ch as i64);
+        list = Term::cons(codepoint, list);
     }
     Ok(list)
 }
@@ -3545,7 +3546,7 @@ fn parse_integer_string(buf: &str, base: u32) -> Result<Term, Exception> {
 pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
     let mut buf: Vec<u8> = Vec::new();
     collect_iolist(&iolist, &mut buf)?;
-    Ok(Term(Repr::Binary(Box::new(buf))))
+    Ok(Term::binary(buf))
 }
 
 // ---------------------------------------------------------------------------
@@ -3584,8 +3585,8 @@ pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
     if buf.is_empty() {
         return Ok(Term(Repr::Nil));
     }
-    let bin = Term(Repr::Binary(Box::new(buf)));
-    Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
+    let bin = Term::binary(buf);
+    Ok(Term::cons(bin, Term(Repr::Nil)))
 }
 
 // ---------------------------------------------------------------------------
@@ -3636,7 +3637,7 @@ pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
         Repr::Nil | Repr::Cons(_) => {
             let mut buf: Vec<u8> = Vec::new();
             collect_iolist(&list, &mut buf)?;
-            Ok(Term(Repr::Binary(Box::new(buf))))
+            Ok(Term::binary(buf))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -3697,9 +3698,9 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for &b in bytes.iter().rev() {
-        acc = Term(Repr::Cons(Box::new((Term(Repr::Int(b as i64)), acc))));
+        acc = Term::cons(Term(Repr::Int(b as i64)), acc);
     }
     Ok(acc)
 }
@@ -3747,9 +3748,9 @@ pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Ter
 
     // Convert 1-based inclusive range to 0-based slice.
     let slice = &bytes[(start_1based - 1)..stop_1based];
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for &b in slice.iter().rev() {
-        acc = Term(Repr::Cons(Box::new((Term(Repr::Int(b as i64)), acc))));
+        acc = Term::cons(Term(Repr::Int(b as i64)), acc);
     }
     Ok(acc)
 }
@@ -4041,10 +4042,10 @@ pub fn bif_prepare_loading(module: Term, beam_binary: Term) -> Result<Term, Exce
     // and bytecode. A failure here is `{error, badfile}`, not a raise.
     let error_term = |reason: &str| {
         let e = Term::atom(erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("atom"));
-        Term(Repr::Tuple(Box::new(vec![
+        Term::tuple(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
             e,
-        ])))
+        ])
     };
 
     if dreamvm_loader::parse_beam(&bytes).is_err() {
@@ -4056,11 +4057,7 @@ pub fn bif_prepare_loading(module: Term, beam_binary: Term) -> Result<Term, Exce
     // separate type tag.
     let sentinel =
         Term::atom(erly_symbols::Atom::from_utf8(b"$dream_prepared_code").expect("atom"));
-    Ok(Term(Repr::Tuple(Box::new(vec![
-        sentinel,
-        module,
-        beam_binary,
-    ]))))
+    Ok(Term::tuple(vec![sentinel, module, beam_binary]))
 }
 
 // ---------------------------------------------------------------------------
@@ -4155,11 +4152,11 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 /// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for name in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
         let atom =
             erly_symbols::Atom::from_utf8(name.as_bytes()).expect("preloaded atom name is valid");
-        acc = Term(Repr::Cons(Box::new((Term::atom(atom), acc))));
+        acc = Term::cons(Term::atom(atom), acc);
     }
     Ok(acc)
 }
@@ -4197,14 +4194,14 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
 /// blocked on unsafe edition 2024 constraint".
 #[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
 pub fn bif_os_env_0() -> Result<Term, Exception> {
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     // Collect in reverse so the final list preserves iteration order.
     let pairs: Vec<(String, String)> = std::env::vars().collect();
     for (key, val) in pairs.into_iter().rev() {
         let key_cl = string_to_charlist(&key);
         let val_cl = string_to_charlist(&val);
-        let pair = Term(Repr::Tuple(Box::new(vec![key_cl, val_cl])));
-        list = Term(Repr::Cons(Box::new((pair, list))));
+        let pair = Term::tuple(vec![key_cl, val_cl]);
+        list = Term::cons(pair, list);
     }
     Ok(list)
 }
@@ -4259,10 +4256,10 @@ fn term_to_env_name(name: &Term) -> Result<String, Exception> {
 /// codepoint) from a Rust string. The same construction OTP uses for
 /// `os:getenv` results in `os_drv.c`.
 pub(crate) fn string_to_charlist(s: &str) -> Term {
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for ch in s.chars().rev() {
-        let codepoint = Term(Repr::Int(ch as i64));
-        list = Term(Repr::Cons(Box::new((codepoint, list))));
+        let codepoint = Term::int(ch as i64);
+        list = Term::cons(codepoint, list);
     }
     list
 }
@@ -4444,10 +4441,10 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
             Ok(s) => s.chars().collect::<Vec<_>>(),
             Err(_) => bytes.iter().map(|&b| b as char).collect::<Vec<_>>(),
         };
-        let mut list = Term(Repr::Nil);
+        let mut list = Term::nil();
         for ch in s.iter().rev() {
-            let cp = Term(Repr::Int(*ch as i64));
-            list = Term(Repr::Cons(Box::new((cp, list))));
+            let cp = Term::int(*ch as i64);
+            list = Term::cons(cp, list);
         }
         Ok(list)
     }
@@ -4522,7 +4519,7 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
     let name_atom = Term::atom(
         erly_symbols::Atom::from_utf8(name.as_bytes()).expect("os name atom is valid ASCII"),
     );
-    Ok(Term(Repr::Tuple(Box::new(vec![family_atom, name_atom]))))
+    Ok(Term::tuple(vec![family_atom, name_atom]))
 }
 
 // ---------------------------------------------------------------------------
@@ -4547,11 +4544,11 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
 pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
     let us = crate::time_calendar::os_system_time_us();
     let (mega, secs, micros) = crate::time_calendar::us_to_triple(us);
-    Ok(Term(Repr::Tuple(Box::new(vec![
+    Ok(Term::tuple(vec![
         Term(Repr::Int(mega)),
         Term(Repr::Int(secs)),
         Term(Repr::Int(micros)),
-    ]))))
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -4876,7 +4873,7 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
             let split = pos_i as usize;
             let first = Term::binary(bytes[..split].to_vec());
             let second = Term::binary(bytes[split..].to_vec());
-            Ok(Term(Repr::Tuple(Box::new(vec![first, second]))))
+            Ok(Term::tuple(vec![first, second]))
         }
         // Sub-byte bitstring. OTP's `split_binary/2` accepts any bitstring:
         // `Pos` is a *byte* offset, valid when `Pos <= bit_size div 8` (floor),
@@ -4903,7 +4900,7 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
             // Second half: the remaining bits (sub-byte when bit_len is not a
             // multiple of 8 and the split leaves a partial tail).
             let second = Term::bitstring(shared, split_bits, bit_len - split_bits);
-            Ok(Term(Repr::Tuple(Box::new(vec![first, second]))))
+            Ok(Term::tuple(vec![first, second]))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -5085,7 +5082,7 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
                     continue;
                 }
                 let Some(d) = digit_value(cp, base_int) else {
-                    rest = Term(Repr::Cons(Box::new((head, tail))));
+                    rest = Term::cons(head, tail);
                     break;
                 };
                 digits.push(d);
@@ -5135,7 +5132,7 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
         Term::bigint_or_int(big)
     };
 
-    Ok(Term(Repr::Tuple(Box::new(vec![int_term, rest]))))
+    Ok(Term::tuple(vec![int_term, rest]))
 }
 
 fn digit_value(cp: i64, base: u32) -> Option<u32> {
@@ -5198,17 +5195,17 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
     // Non-list argument -> {error, not_a_list}.
     match &list.0 {
         Repr::Nil => {
-            return Ok(Term(Repr::Tuple(Box::new(vec![
+            return Ok(Term::tuple(vec![
                 atom_named("error"),
                 atom_named("no_float"),
-            ]))));
+            ]));
         }
         Repr::Cons(_) => {}
         _ => {
-            return Ok(Term(Repr::Tuple(Box::new(vec![
+            return Ok(Term::tuple(vec![
                 atom_named("error"),
                 atom_named("not_a_list"),
-            ]))));
+            ]));
         }
     }
 
@@ -5354,40 +5351,40 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
     let reached_valid_end = matches!(state, State::Frac | State::End | State::Exp1);
 
     if !reached_valid_end || !frac_ok {
-        return Ok(Term(Repr::Tuple(Box::new(vec![
+        return Ok(Term::tuple(vec![
             atom_named("error"),
             atom_named("no_float"),
-        ]))));
+        ]));
     }
 
     // buf contains only ASCII bytes; from_utf8 cannot fail here.
     let s = match std::str::from_utf8(&buf) {
         Ok(s) => s,
         Err(_) => {
-            return Ok(Term(Repr::Tuple(Box::new(vec![
+            return Ok(Term::tuple(vec![
                 atom_named("error"),
                 atom_named("no_float"),
-            ]))));
+            ]));
         }
     };
     let f: f64 = match s.parse() {
         Ok(v) => v,
         Err(_) => {
-            return Ok(Term(Repr::Tuple(Box::new(vec![
+            return Ok(Term::tuple(vec![
                 atom_named("error"),
                 atom_named("no_float"),
-            ]))));
+            ]));
         }
     };
 
     if !f.is_finite() {
-        return Ok(Term(Repr::Tuple(Box::new(vec![
+        return Ok(Term::tuple(vec![
             atom_named("error"),
             atom_named("no_float"),
-        ]))));
+        ]));
     }
 
-    Ok(Term(Repr::Tuple(Box::new(vec![Term::from(f), rest]))))
+    Ok(Term::tuple(vec![Term::from(f), rest]))
 }
 
 // ---------------------------------------------------------------------------
@@ -5561,9 +5558,10 @@ mod phase4_iter_tests {
         Term::binary(s.as_bytes().to_vec())
     }
     fn list_of_ints(items: &[i64]) -> Term {
-        items.iter().rev().fold(Term::nil(), |acc, &n| {
-            Term(Repr::Cons(Box::new((Term::int(n), acc))))
-        })
+        items
+            .iter()
+            .rev()
+            .fold(Term::nil(), |acc, &n| Term::cons(Term::int(n), acc))
     }
 
     // ---- binary_part/{2,3} ----
@@ -5589,7 +5587,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn binary_part_2_tuple_form() {
-        let pos_len = Term(Repr::Tuple(Box::new(vec![Term::int(0), Term::int(3)])));
+        let pos_len = Term::tuple(vec![Term::int(0), Term::int(3)]);
         let r = bif_binary_part_2_inner(bin("abcdef"), pos_len).unwrap();
         assert_eq!(r, bin("abc"));
     }
@@ -5720,15 +5718,9 @@ mod phase4_iter_tests {
     #[test]
     fn iolist_size_counts_binary_and_nested() {
         // ["hello", [<<" world">>, [<<"!">>]]]  -> 12 bytes
-        let inner = Term(Repr::Cons(Box::new((bin("!"), Term::nil()))));
-        let mid = Term(Repr::Cons(Box::new((
-            bin(" world"),
-            Term(Repr::Cons(Box::new((inner, Term::nil())))),
-        ))));
-        let outer = Term(Repr::Cons(Box::new((
-            bin("hello"),
-            Term(Repr::Cons(Box::new((mid, Term::nil())))),
-        ))));
+        let inner = Term::cons(bin("!"), Term::nil());
+        let mid = Term::cons(bin(" world"), Term::cons(inner, Term::nil()));
+        let outer = Term::cons(bin("hello"), Term::cons(mid, Term::nil()));
         let r = bif_iolist_size_inner(outer).unwrap();
         assert_eq!(r, Term::int(12));
     }
@@ -5764,14 +5756,8 @@ mod phase4_iter_tests {
     fn list_to_binary_accepts_nested_iolist() {
         // [<<"he">>, [<<"ll">>, "o"]]
         let s = list_of_ints(&[b'o' as i64]);
-        let mid = Term(Repr::Cons(Box::new((
-            bin("ll"),
-            Term(Repr::Cons(Box::new((s, Term::nil())))),
-        ))));
-        let outer = Term(Repr::Cons(Box::new((
-            bin("he"),
-            Term(Repr::Cons(Box::new((mid, Term::nil())))),
-        ))));
+        let mid = Term::cons(bin("ll"), Term::cons(s, Term::nil()));
+        let outer = Term::cons(bin("he"), Term::cons(mid, Term::nil()));
         let r = bif_list_to_binary_inner(outer).unwrap();
         assert_eq!(r, bin("hello"));
     }
@@ -5894,7 +5880,7 @@ mod phase4_iter_tests {
             .iter()
             .rev()
             .cloned()
-            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
+            .fold(Term::nil(), |acc, t| Term::cons(t, acc))
     }
     fn map_of(pairs: &[(Term, Term)]) -> Term {
         Term::map_from_pairs(pairs.to_vec())
@@ -6112,10 +6098,7 @@ mod phase4_iter_tests {
     fn nodes_1_list_form_union_of_types() {
         with_pool(vec!["lv_list@h".to_owned()], vec![], || {
             // [visible, this] should return the peer + local node.
-            let type_list = Term(Repr::Cons(Box::new((
-                atom("visible"),
-                Term(Repr::Cons(Box::new((atom("this"), Term::nil())))),
-            ))));
+            let type_list = Term::cons(atom("visible"), Term::cons(atom("this"), Term::nil()));
             let r = bif_nodes_1_inner(type_list).unwrap();
             let names = collect_atom_list(&r);
             assert!(names.contains(&"lv_list@h".to_string()));
@@ -6265,10 +6248,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn float_to_binary_2_decimals_emits_fixed() {
-        let opts = list_of(&[Term(Repr::Tuple(Box::new(vec![
-            atom("decimals"),
-            Term::int(4),
-        ])))]);
+        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(4)])]);
         let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
         assert_eq!(bin_str(&r), "7.1200");
     }
@@ -6276,7 +6256,7 @@ mod phase4_iter_tests {
     #[test]
     fn float_to_binary_2_decimals_compact_trims_zeros() {
         let opts = list_of(&[
-            Term(Repr::Tuple(Box::new(vec![atom("decimals"), Term::int(4)]))),
+            Term::tuple(vec![atom("decimals"), Term::int(4)]),
             atom("compact"),
         ]);
         let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
@@ -6286,7 +6266,7 @@ mod phase4_iter_tests {
     #[test]
     fn float_to_binary_2_compact_keeps_dot_zero_for_integer_valued() {
         let opts = list_of(&[
-            Term(Repr::Tuple(Box::new(vec![atom("decimals"), Term::int(3)]))),
+            Term::tuple(vec![atom("decimals"), Term::int(3)]),
             atom("compact"),
         ]);
         let r = bif_float_to_binary_2_inner(flt(5.0), opts).unwrap();
@@ -6295,20 +6275,14 @@ mod phase4_iter_tests {
 
     #[test]
     fn float_to_binary_2_scientific_3_matches_otp() {
-        let opts = list_of(&[Term(Repr::Tuple(Box::new(vec![
-            atom("scientific"),
-            Term::int(3),
-        ])))]);
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(3)])]);
         let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
         assert_eq!(bin_str(&r), "7.120e+00");
     }
 
     #[test]
     fn float_to_binary_2_negative_scientific() {
-        let opts = list_of(&[Term(Repr::Tuple(Box::new(vec![
-            atom("scientific"),
-            Term::int(2),
-        ])))]);
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(2)])]);
         let r = bif_float_to_binary_2_inner(flt(-1.5e-5), opts).unwrap();
         assert_eq!(bin_str(&r), "-1.50e-05");
     }
@@ -6345,7 +6319,7 @@ mod phase4_iter_tests {
     fn charlist(s: &str) -> Term {
         let mut t = Term::nil();
         for ch in s.chars().rev() {
-            t = Term(Repr::Cons(Box::new((Term::int(ch as i64), t))));
+            t = Term::cons(Term::int(ch as i64), t);
         }
         t
     }
@@ -6887,7 +6861,7 @@ mod phase4_iter_tests {
     // ---- erlang:delete_element/2 ----
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(Box::new(elems)))
+        Term::tuple(elems)
     }
 
     #[test]
@@ -7256,11 +7230,8 @@ mod phase4_iter_tests {
 
     /// Build an options term [{compressed, Level}].
     fn compressed_opts(level: i64) -> Term {
-        let opt = Term(Repr::Tuple(Box::new(vec![
-            atom("compressed"),
-            Term::int(level),
-        ])));
-        Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))))
+        let opt = Term::tuple(vec![atom("compressed"), Term::int(level)]);
+        Term::cons(opt, Term(Repr::Nil))
     }
 
     /// Build a large, highly-redundant binary for which zlib compression
@@ -7490,19 +7461,13 @@ mod phase4_iter_tests {
     fn string_list_to_float_no_float_on_alpha() {
         let input = list_of_ints(&"abc".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![atom("error"), atom("no_float")])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 
     #[test]
     fn string_list_to_float_empty_list_no_float() {
         let r = bif_string_list_to_float_1_inner(Term::nil()).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![atom("error"), atom("no_float")])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 
     #[test]
@@ -7549,20 +7514,14 @@ mod phase4_iter_tests {
     fn string_list_to_float_integer_only_is_no_float() {
         let input = list_of_ints(&"3 is int".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![atom("error"), atom("no_float")])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 
     #[test]
     fn string_list_to_float_leading_dot_is_no_float() {
         let input = list_of_ints(&".5".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![atom("error"), atom("no_float")])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 
     #[test]
@@ -7581,13 +7540,7 @@ mod phase4_iter_tests {
     #[test]
     fn string_list_to_float_non_list_returns_not_a_list() {
         let r = bif_string_list_to_float_1_inner(Term::int(42)).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![
-                atom("error"),
-                atom("not_a_list")
-            ])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("not_a_list")]));
     }
 
     #[test]
@@ -7610,10 +7563,7 @@ mod phase4_iter_tests {
         // OTP: "3.e1" -> {error,no_float}  (frac part must have >= 1 digit)
         let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(
-            r,
-            Term(Repr::Tuple(Box::new(vec![atom("error"), atom("no_float")])))
-        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 }
 

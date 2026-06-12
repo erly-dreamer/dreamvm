@@ -981,7 +981,7 @@ mod tests {
     /// Build an atom term using the VM's own atom table.
     fn atom_term(vm: &Vm, name: &str) -> Term {
         let idx = vm.atom_table.intern(name).expect("atom table cap exceeded");
-        Term(Repr::Atom(idx))
+        Term::atom_indexed(idx)
     }
 
     // -----------------------------------------------------------------------
@@ -1082,7 +1082,7 @@ mod tests {
             .unwrap();
 
         let increment_atom = atom_term(&vm, "increment");
-        let dummy_pid = Term(Repr::Nil); // simplified; From is ignored by the callback.
+        let dummy_pid = Term::nil(); // simplified; From is ignored by the callback.
         let state = Term::from(5i64);
 
         let result = vm
@@ -1121,7 +1121,7 @@ mod tests {
             .unwrap();
 
         let get_count_atom = atom_term(&vm, "get_count");
-        let dummy_pid = Term(Repr::Nil);
+        let dummy_pid = Term::nil();
         let state = Term::from(42i64);
 
         let result = vm
@@ -1239,7 +1239,7 @@ mod tests {
             .unwrap();
 
         let ping = atom_term(&vm, "ping");
-        let dummy_from = Term(Repr::Nil);
+        let dummy_from = Term::nil();
         let alive = atom_term(&vm, "alive");
 
         let result = vm

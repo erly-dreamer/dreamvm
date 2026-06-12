@@ -246,7 +246,7 @@ fn is_atom_cost_is_1() {
 // ---------------------------------------------------------------------------
 
 fn tuple(elems: &[Term]) -> Term {
-    Term(Repr::Tuple(Box::new(elems.to_vec())))
+    Term::tuple(elems.to_vec())
 }
 
 fn call_n(function: &str, arity: u32, args: &[Term]) -> Term {

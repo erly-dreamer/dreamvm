@@ -217,10 +217,8 @@ pub(crate) fn dispatch_code_loading_bif(
                 let repr = match dreamvm_loader::parse_beam(bytes) {
                     Ok(r) => r,
                     Err(_) => {
-                        let entry = Term(Repr::Tuple(Box::new(vec![
-                            Term::atom(mod_atom.clone()),
-                            atom("badfile"),
-                        ])));
+                        let entry =
+                            Term::tuple(vec![Term::atom(mod_atom.clone()), atom("badfile")]);
                         errors.push(entry);
                         continue;
                     }
@@ -231,10 +229,7 @@ pub(crate) fn dispatch_code_loading_bif(
                     Ok(dm) => lowered.push((dm, repr)),
                     Err(e) => {
                         let reason = atom(&e.to_string());
-                        let entry = Term(Repr::Tuple(Box::new(vec![
-                            Term::atom(mod_atom.clone()),
-                            reason,
-                        ])));
+                        let entry = Term::tuple(vec![Term::atom(mod_atom.clone()), reason]);
                         errors.push(entry);
                     }
                 }
@@ -242,14 +237,11 @@ pub(crate) fn dispatch_code_loading_bif(
 
             if !errors.is_empty() {
                 // Build {error, [Error]} and return without committing.
-                let mut err_list = Term(Repr::Nil);
+                let mut err_list = Term::nil();
                 for e in errors.into_iter().rev() {
-                    err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                    err_list = Term::cons(e, err_list);
                 }
-                return Some(Ok(Term(Repr::Tuple(Box::new(vec![
-                    atom("error"),
-                    err_list,
-                ])))));
+                return Some(Ok(Term::tuple(vec![atom("error"), err_list])));
             }
 
             // All modules lowered successfully -- commit to CodeServer.
@@ -356,7 +348,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 let reload = Term::atom(erly_symbols::Atom::from_utf8(b"reload").expect("atom"));
                 let prim_tty =
                     Term::atom(erly_symbols::Atom::from_utf8(b"prim_tty").expect("atom"));
-                Term(Repr::Tuple(Box::new(vec![reload, prim_tty])))
+                Term::tuple(vec![reload, prim_tty])
             } else {
                 // {error, {load, not_supported}} -- callers that hard-match
                 // on `ok` reject this loudly, which is the right BEAM signal
@@ -364,9 +356,9 @@ pub(crate) fn dispatch_code_loading_bif(
                 let not_supported =
                     Term::atom(erly_symbols::Atom::from_utf8(b"not_supported").expect("atom"));
                 let load = Term::atom(erly_symbols::Atom::from_utf8(b"load").expect("atom"));
-                Term(Repr::Tuple(Box::new(vec![load, not_supported])))
+                Term::tuple(vec![load, not_supported])
             };
-            Some(Ok(Term(Repr::Tuple(Box::new(vec![error, inner])))))
+            Some(Ok(Term::tuple(vec![error, inner])))
         }
 
         // erlang:check_old_code(Module) -> boolean()

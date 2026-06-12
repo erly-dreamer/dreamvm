@@ -327,9 +327,9 @@ pub fn bif_erts_debug_map_info_1(map: Term) -> Result<Term, Exception> {
         Repr::HamtMap(hm) => {
             let size = hm.len() as i64;
             let key = atom_str(b"size");
-            let val = Term(Repr::Int(size));
-            let pair = Term(Repr::Tuple(Box::new(vec![key, val])));
-            Ok(Term(Repr::Cons(Box::new((pair, Term(Repr::Nil))))))
+            let val = Term::int(size);
+            let pair = Term::tuple(vec![key, val]);
+            Ok(Term::cons(pair, Term(Repr::Nil)))
         }
         Repr::Map(_) => {
             // OTP raises badarg for flatmaps.
@@ -491,7 +491,7 @@ mod tests {
 
     fn atom(s: &str) -> Term {
         let tmp = AtomTable::default();
-        Term(Repr::Atom(tmp.intern(s).expect("test atom")))
+        Term::atom_indexed(tmp.intern(s).expect("test atom"))
     }
 
     #[test]
@@ -509,10 +509,7 @@ mod tests {
     #[test]
     fn flat_size_tuple_of_two_ints_is_four() {
         // Tuple header (2) + 2 int words = 4
-        let t = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-        ])));
+        let t = Term::tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]);
         let res = bif_erts_debug_flat_size_1_inner(t).unwrap();
         assert!(matches!(res.0, Repr::Int(4)));
     }
@@ -520,23 +517,20 @@ mod tests {
     #[test]
     fn flat_size_proper_list_of_three() {
         // [1,2,3] = cons + 1 + cons + 1 + cons + 1 + nil = 2+1+2+1+2+1+1 = 10
-        let l = Term(Repr::Cons(Box::new((
+        let l = Term::cons(
             Term(Repr::Int(1)),
-            Term(Repr::Cons(Box::new((
+            Term::cons(
                 Term(Repr::Int(2)),
-                Term(Repr::Cons(Box::new((Term(Repr::Int(3)), Term(Repr::Nil))))),
-            )))),
-        ))));
+                Term::cons(Term(Repr::Int(3)), Term(Repr::Nil)),
+            ),
+        );
         let res = bif_erts_debug_flat_size_1_inner(l).unwrap();
         assert!(matches!(res.0, Repr::Int(10)));
     }
 
     #[test]
     fn size_returns_same_as_flat_size() {
-        let t = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Binary(Box::new(b"hello".to_vec()))),
-        ])));
+        let t = Term::tuple(vec![Term(Repr::Int(1)), Term::binary(b"hello".to_vec())]);
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let sized = bif_erts_debug_size_1_inner(t).unwrap();
         assert_eq!(flat, sized);
@@ -566,8 +560,8 @@ mod tests {
 
     #[test]
     fn same_equal_ints_are_same() {
-        let a = Term(Repr::Int(42));
-        let b = Term(Repr::Int(42));
+        let a = Term::int(42);
+        let b = Term::int(42);
         let res = bif_erts_debug_same_2_inner(a, b).unwrap();
         assert!(
             matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"),
@@ -577,10 +571,7 @@ mod tests {
 
     #[test]
     fn size_shared_equals_flat_size() {
-        let t = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-        ])));
+        let t = Term::tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]);
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let shared = bif_erts_debug_size_shared_1_inner(t).unwrap();
         assert_eq!(flat, shared);
@@ -588,7 +579,7 @@ mod tests {
 
     #[test]
     fn copy_shared_returns_term_unchanged() {
-        let t = Term(Repr::Tuple(Box::new(vec![Term(Repr::Int(99))])));
+        let t = Term::tuple(vec![Term(Repr::Int(99))]);
         let flag = atom("false");
         let res = bif_erts_debug_copy_shared_2_inner(t.clone(), flag).unwrap();
         assert_eq!(res, t);

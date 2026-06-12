@@ -130,11 +130,11 @@ fn badarg() -> Exception {
 }
 
 fn err_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![atom_error(), reason])))
+    Term::tuple(vec![atom_error(), reason])
 }
 
 fn ok_tuple(value: Term) -> Term {
-    Term(Repr::Tuple(Box::new(vec![atom_ok(), value])))
+    Term::tuple(vec![atom_ok(), value])
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +303,7 @@ pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
         return Ok(err_tuple(atom_enotsup()));
     };
     let state = ShellState::new(fd_in, fd_out).into_resource_ref();
-    Ok(ok_tuple(Term(Repr::Resource(Box::new(state)))))
+    Ok(ok_tuple(Term::resource(state)))
 }
 
 // ---------------------------------------------------------------------------
@@ -471,10 +471,10 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
     with_state(&tty, |state| match termios::tcgetwinsize(state.fd_out()) {
-        Ok(ws) => Ok(ok_tuple(Term(Repr::Tuple(Box::new(vec![
+        Ok(ws) => Ok(ok_tuple(Term::tuple(vec![
             Term(Repr::Int(ws.ws_col as i64)),
             Term(Repr::Int(ws.ws_row as i64)),
-        ]))))),
+        ]))),
         Err(_) => Ok(err_tuple(atom_enotsup())),
     })
 }
@@ -572,12 +572,12 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let reader_ref = reader_ref.clone();
     handle.spawn(async move {
         if await_readable(std_borrowed_fd(fd_in_raw)).await {
-            let msg = Term(Repr::Tuple(Box::new(vec![
+            let msg = Term::tuple(vec![
                 cached_atom!(SELECT, b"select"),
                 tty,
                 reader_ref,
                 cached_atom!(READY_INPUT, b"ready_input"),
-            ])));
+            ]);
             dreamvm_resources::inet_async_inbox::push(to, msg);
         }
         // Reactor registration failure / shutdown: deliver nothing. The
@@ -727,13 +727,13 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
         Ok(0) => (err_tuple(atom_closed()), false),
         Ok(n) => {
             buf.truncate(n);
-            (ok_tuple(Term(Repr::Binary(Box::new(buf)))), true)
+            (ok_tuple(Term::binary(buf)), true)
         }
         // The C NIF maps both EAGAIN and EINTR to `res = 0`, returns
         // `{ok, <<>>}`, and still re-arms the select; the Erlang
         // reader_loop bounces back into its receive.
         Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-            (ok_tuple(Term(Repr::Binary(Box::default()))), true)
+            (ok_tuple(Term::binary(Vec::new())), true)
         }
         // Linux pty slave returns EIO when the master is closed rather
         // than the regular-file EOF=0 contract. Map to `{error, closed}`
@@ -932,10 +932,10 @@ pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
     if db.is_some() {
         Ok(atom_ok())
     } else {
-        Ok(err_tuple(Term(Repr::Tuple(Box::new(vec![
+        Ok(err_tuple(Term::tuple(vec![
             atom_no_term(),
-            Term(Repr::Binary(Box::new(b"setupterm".to_vec()))),
-        ])))))
+            Term::binary(b"setupterm".to_vec()),
+        ])))
     }
 }
 
@@ -947,8 +947,8 @@ fn tigetnum_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
     // - Absent cap:   -1 (tgetnum's "not present" sentinel).
     // NO tuple wrapping.
     match db.and_then(|d| d.raw(cap)) {
-        Some(terminfo::capability::Value::Number(n)) => Term(Repr::Int(*n as i64)),
-        _ => Term(Repr::Int(-1)),
+        Some(terminfo::capability::Value::Number(n)) => Term::int(*n as i64),
+        _ => Term::int(-1),
     }
 }
 
@@ -1018,9 +1018,7 @@ pub fn bif_prim_tty_tigetflag_nif(name: Term) -> Result<Term, Exception> {
 
 fn tigetstr_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
     match db.and_then(|d| d.raw(cap)) {
-        Some(terminfo::capability::Value::String(bytes)) => {
-            ok_tuple(Term(Repr::Binary(Box::new(bytes.clone()))))
-        }
+        Some(terminfo::capability::Value::String(bytes)) => ok_tuple(Term::binary(bytes.clone())),
         _ => atom_false(),
     }
 }
@@ -1127,7 +1125,7 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
         .expand(&mut out, &params, &mut ctx)
         .map_err(|_| badarg())?;
 
-    Ok(ok_tuple(Term(Repr::Binary(Box::new(out)))))
+    Ok(ok_tuple(Term::binary(out)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,13 +1232,13 @@ mod tests {
     fn wcswidth_mixed_sums() {
         // "Hi中" = 1+1+2 = 4
         let chars = ['H', 'i', '中'];
-        let mut acc = Term(Repr::Nil);
+        let mut acc = Term::nil();
         for c in chars.iter().rev() {
-            acc = Term(Repr::Cons(Box::new((Term(Repr::Int(*c as i64)), acc))));
+            acc = Term::cons(Term(Repr::Int(*c as i64)), acc);
         }
         let r = bif_prim_tty_wcswidth_inner(acc).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
-        assert_eq!(inner, &Term(Repr::Int(4)));
+        assert_eq!(inner, &Term::int(4));
     }
 
     #[test]
@@ -1271,17 +1269,11 @@ mod tests {
     #[test]
     fn cap_name_accepts_nested_charlist_with_nul() {
         // [[99,111], 0] -- exactly prim_tty.erl:1406's [Char,0] shape.
-        let inner = Term(Repr::Cons(Box::new((
+        let inner = Term::cons(
             Term(Repr::Int(99)),
-            Term(Repr::Cons(Box::new((
-                Term(Repr::Int(111)),
-                Term(Repr::Nil),
-            )))),
-        ))));
-        let arg = Term(Repr::Cons(Box::new((
-            inner,
-            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
-        ))));
+            Term::cons(Term(Repr::Int(111)), Term(Repr::Nil)),
+        );
+        let arg = Term::cons(inner, Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)));
         assert_eq!(cap_name_from_iolist(&arg).expect("valid iolist"), "co");
     }
 
@@ -1289,10 +1281,7 @@ mod tests {
     /// flattener must badarg, matching `enif_inspect_iovec`.
     #[test]
     fn flatten_iovec_rejects_int_tail() {
-        let arg = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(Box::new(b"a".to_vec()))),
-            Term(Repr::Int(5)),
-        ))));
+        let arg = Term::cons(Term::binary(b"a".to_vec()), Term(Repr::Int(5)));
         assert!(flatten_iovec(&arg).is_err(), "int tail must badarg");
     }
 
@@ -1346,14 +1335,14 @@ mod tests {
         // xterm-256color cup string: "\E[%i%p1%d;%p2%dH". The %i
         // increments p1 and p2, so [10, 20] becomes 11;21.
         let cup = b"\x1b[%i%p1%d;%p2%dH";
-        let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(Box::new(cup.to_vec()))),
-            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
-        ))));
-        let params = Term(Repr::Cons(Box::new((
+        let cap_with_nul = Term::cons(
+            Term::binary(cup.to_vec()),
+            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+        );
+        let params = Term::cons(
             Term(Repr::Int(10)),
-            Term(Repr::Cons(Box::new((Term(Repr::Int(20)), Term(Repr::Nil))))),
-        ))));
+            Term::cons(Term(Repr::Int(20)), Term(Repr::Nil)),
+        );
         let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, params).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
         let Repr::Binary(bytes) = &inner.0 else {
@@ -1368,10 +1357,10 @@ mod tests {
     #[test]
     fn tputs_zero_params_returns_cap_bytes() {
         let clear = b"\x1b[H\x1b[2J";
-        let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(Box::new(clear.to_vec()))),
-            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
-        ))));
+        let cap_with_nul = Term::cons(
+            Term::binary(clear.to_vec()),
+            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+        );
         let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term(Repr::Nil)).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
         let Repr::Binary(bytes) = &inner.0 else {
@@ -1386,26 +1375,20 @@ mod tests {
     #[test]
     fn tputs_nif_oversized_param_returns_badarg() {
         let cap = b"\x1b[%p1%dH";
-        let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(Box::new(cap.to_vec()))),
-            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
-        ))));
+        let cap_with_nul = Term::cons(
+            Term::binary(cap.to_vec()),
+            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+        );
 
         // i32::MAX + 1 should be rejected
-        let params_too_large = Term(Repr::Cons(Box::new((
-            Term(Repr::Int(i32::MAX as i64 + 1)),
-            Term(Repr::Nil),
-        ))));
+        let params_too_large = Term::cons(Term(Repr::Int(i32::MAX as i64 + 1)), Term(Repr::Nil));
         assert!(
             bif_prim_tty_tputs_nif_inner(cap_with_nul.clone(), params_too_large).is_err(),
             "i64 > i32::MAX must return badarg"
         );
 
         // i32::MIN - 1 should be rejected
-        let params_too_small = Term(Repr::Cons(Box::new((
-            Term(Repr::Int(i32::MIN as i64 - 1)),
-            Term(Repr::Nil),
-        ))));
+        let params_too_small = Term::cons(Term(Repr::Int(i32::MIN as i64 - 1)), Term(Repr::Nil));
         assert!(
             bif_prim_tty_tputs_nif_inner(cap_with_nul, params_too_small).is_err(),
             "i64 < i32::MIN must return badarg"
@@ -1849,7 +1832,7 @@ mod tests {
             .expect("open /dev/null");
         let fd = std::os::fd::IntoRawFd::into_raw_fd(dev_null_fd);
         let state = ShellState::new(fd, fd);
-        let tty = Term(Repr::Resource(Box::new(state.into_resource_ref())));
+        let tty = Term::resource(state.into_resource_ref());
 
         let entries = vec![
             (atom("input"), atom("raw")),

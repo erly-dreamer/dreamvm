@@ -2127,10 +2127,10 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::MatchedObject => Some(obj.clone()),
         Expr::AllVars => {
             // Collect all bound variables as a list [$1, $2, ...].
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             // Iterate bound slots in reverse to build a proper list.
             for t in bindings.iter().rev().flatten() {
-                list = Term(Repr::Cons(Box::new((t.clone(), list))));
+                list = Term::cons(t.clone(), list);
             }
             Some(list)
         }
@@ -2151,7 +2151,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
                 .iter()
                 .map(|ex| eval_expr(ex, obj, bindings, env))
                 .collect::<Option<Vec<_>>>()?;
-            Some(Term(Repr::Tuple(Box::new(elems))))
+            Some(Term::tuple(elems))
         }
         // `[Head | Tail]` -- build a cons cell from the evaluated CAR and CDR.
         // OTP's `dmc_list` emits matchConsA/matchConsB; the result is the same
@@ -2161,7 +2161,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::List(head, tail) => {
             let h = eval_expr(head, obj, bindings, env)?;
             let t = eval_expr(tail, obj, bindings, env)?;
-            Some(Term(Repr::Cons(Box::new((h, t)))))
+            Some(Term::cons(h, t))
         }
         // `{element, N, E}` -- 1-based tuple element.
         // `None` when E is not a tuple or N is out of range.
@@ -2532,7 +2532,7 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
                 .iter()
                 .map(|ex| eval_expr_body(ex, obj, bindings, env))
                 .collect();
-            Term(Repr::Tuple(Box::new(elems)))
+            Term::tuple(elems)
         }
         // Cons cell `[Head | Tail]`: build the cons even when head or tail
         // fails. OTP: matchConsA/matchConsB proceed through both sides with
@@ -2540,7 +2540,7 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
         Expr::List(head, tail) => {
             let h = eval_expr_body(head, obj, bindings, env);
             let t = eval_expr_body(tail, obj, bindings, env);
-            Term(Repr::Cons(Box::new((h, t))))
+            Term::cons(h, t)
         }
         // All other forms: delegate to guard-mode eval_expr and substitute
         // 'EXIT' on failure. This covers BIF calls (Hd, Tl, Add, ...), BoolGuard
@@ -2608,12 +2608,12 @@ fn eval_trace_body(
                 .iter()
                 .map(|ex| eval_trace_body(ex, args, bindings, env, actions))
                 .collect();
-            Term(Repr::Tuple(Box::new(elems)))
+            Term::tuple(elems)
         }
         Expr::List(head, tail) => {
             let h = eval_trace_body(head, args, bindings, env, actions);
             let t = eval_trace_body(tail, args, bindings, env, actions);
-            Term(Repr::Cons(Box::new((h, t))))
+            Term::cons(h, t)
         }
         // Body sequence: run every element (so intermediate trace forms fire
         // their actions), return the last value as the pam_result.
@@ -3000,7 +3000,7 @@ fn binary_part(bin: &Term, pos: &Term, len: &Term) -> Option<Term> {
     if end > bytes.len() {
         return None; // out of bounds -> badarg
     }
-    Some(Term(Repr::Binary(Box::new(bytes[start..end].to_vec()))))
+    Some(Term::binary(bytes[start..end].to_vec()))
 }
 
 /// Extract a non-negative `usize` from an integer term (OTP `term_to_Uint`):
@@ -3227,9 +3227,9 @@ pub fn term_to_list(t: &Term) -> Option<Vec<Term>> {
 
 /// Convert a `Vec<Term>` to a BEAM proper list.
 pub fn vec_to_list(v: Vec<Term>) -> Term {
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for t in v.into_iter().rev() {
-        list = Term(Repr::Cons(Box::new((t, list))));
+        list = Term::cons(t, list);
     }
     list
 }
@@ -3260,7 +3260,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(Box::new(elems)))
+        Term::tuple(elems)
     }
 
     fn nil() -> Term {
@@ -3273,7 +3273,7 @@ mod tests {
 
     // Build an improper list `[head | tail]` (a single cons cell).
     fn cons(head: Term, tail: Term) -> Term {
-        Term(Repr::Cons(Box::new((head, tail))))
+        Term::cons(head, tail)
     }
 
     // Build a match spec term: [{Head, Guards, Body}]
@@ -4191,8 +4191,8 @@ mod tests {
     #[test]
     fn ets_guard_is_binary_agrees_with_term_is_binary_on_all_shapes() {
         let cases: &[(Term, bool)] = &[
-            (Term(Repr::Binary(Box::new(b"hello".to_vec()))), true),
-            (Term(Repr::Binary(Box::default())), true),
+            (Term::binary(b"hello".to_vec()), true),
+            (Term::binary(Vec::new()), true),
             (int(1), false),
             (atom("foo"), false),
             (nil(), false),
@@ -4694,8 +4694,8 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let b5 = Term(Repr::Binary(Box::new(b"hello".to_vec())));
-        let b3 = Term(Repr::Binary(Box::new(b"hi!".to_vec())));
+        let b5 = Term::binary(b"hello".to_vec());
+        let b3 = Term::binary(b"hi!".to_vec());
         assert!(spec.run(&tuple(vec![b5])).is_some());
         assert!(spec.run(&tuple(vec![b3])).is_none());
         assert!(spec.run(&tuple(vec![int(5)])).is_none()); // not a binary
@@ -4710,10 +4710,10 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let b3 = Term(Repr::Binary(Box::new(b"abc".to_vec())));
+        let b3 = Term::binary(b"abc".to_vec());
         assert!(spec.run(&tuple(vec![b3])).is_some());
         assert!(
-            spec.run(&tuple(vec![Term(Repr::Binary(Box::new(b"ab".to_vec())))]))
+            spec.run(&tuple(vec![Term::binary(b"ab".to_vec())]))
                 .is_none()
         );
     }
@@ -4751,7 +4751,7 @@ mod tests {
         );
         // 3-byte binary.
         assert!(
-            spec.run(&tuple(vec![Term(Repr::Binary(Box::new(b"abc".to_vec())))]))
+            spec.run(&tuple(vec![Term::binary(b"abc".to_vec())]))
                 .is_some()
         );
         // wrong sizes.
@@ -5704,15 +5704,15 @@ mod tests {
     // =======================================================================
 
     fn binary(bytes: &[u8]) -> Term {
-        Term(Repr::Binary(Box::new(bytes.to_vec())))
+        Term::binary(bytes.to_vec())
     }
 
     /// A pid Term on the given node atom with the given id.
     fn pid_on(node: &str, id: u32) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().unwrap();
-        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
-            erly_symbols::Pid::new(node_atom, id, 0, 0),
-        ))))
+        Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            node_atom, id, 0, 0,
+        )))
     }
 
     /// Run a single-var spec `[{{'$1'}, Guards, [Body]}]` against `{V}` under a

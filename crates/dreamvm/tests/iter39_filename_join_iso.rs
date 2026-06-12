@@ -21,7 +21,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 struct SchedAtomLowerer<'a>(&'a AtomTable);
 
@@ -81,9 +81,9 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 fn charlist(s: &str) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for ch in s.chars().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
 }
@@ -190,9 +190,9 @@ fn filename_join_isolated_does_not_crash() {
         .take(count)
         .collect()
     };
-    let mut list = Term(Repr::Nil);
+    let mut list = Term::nil();
     for p in paths.iter().rev() {
-        list = Term(Repr::Cons(Box::new((charlist(p), list))));
+        list = Term::cons(charlist(p), list);
     }
     let entry = sched.spawn(
         caller_module,

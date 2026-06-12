@@ -42,9 +42,9 @@ const PINNED_ERTS_VERSION: &str = "17.0.1";
 
 /// Build a charlist (proper list of code points) from a Rust `&str`.
 fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term(Repr::Nil);
+    let mut acc = Term::nil();
     for ch in s.chars().rev() {
-        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
 }
@@ -56,7 +56,7 @@ fn charlist_from_str(s: &str) -> Term {
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1`.
 pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(Box::new(elems)));
+    let tuple = |elems: Vec<Term>| Term::tuple(elems);
 
     match key {
         "otp_release" => Some(charlist_from_str(PINNED_OTP_MAJOR)),
@@ -304,9 +304,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
                 pair("max_heap_size", 0_i64),
             ];
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for p in pairs.into_iter().rev() {
-                list = Term(Repr::Cons(Box::new((p, list))));
+                list = Term::cons(p, list);
             }
             Some(list)
         }
@@ -429,11 +429,11 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // carries the current OS clock reading in nanoseconds, matching what
         // OTP's `os_mtime` / `os_stime` snapshot provides.
         "os_monotonic_time_source" => {
-            let pair = |k: &str, v: Term| Term(Repr::Tuple(Box::new(vec![atom(k), v])));
+            let pair = |k: &str, v: Term| Term::tuple(vec![atom(k), v]);
             let cons_list = |pairs: Vec<Term>| -> Term {
-                let mut acc = Term(Repr::Nil);
+                let mut acc = Term::nil();
                 for p in pairs.into_iter().rev() {
-                    acc = Term(Repr::Cons(Box::new((p, acc))));
+                    acc = Term::cons(p, acc);
                 }
                 acc
             };
@@ -457,11 +457,11 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             ]))
         }
         "os_system_time_source" => {
-            let pair = |k: &str, v: Term| Term(Repr::Tuple(Box::new(vec![atom(k), v])));
+            let pair = |k: &str, v: Term| Term::tuple(vec![atom(k), v]);
             let cons_list = |pairs: Vec<Term>| -> Term {
-                let mut acc = Term(Repr::Nil);
+                let mut acc = Term::nil();
                 for p in pairs.into_iter().rev() {
-                    acc = Term(Repr::Cons(Box::new((p, acc))));
+                    acc = Term::cons(p, acc);
                 }
                 acc
             };
@@ -587,9 +587,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 "binary_alloc",
                 "driver_alloc",
             ];
-            let mut list = Term(Repr::Nil);
+            let mut list = Term::nil();
             for name in names.iter().rev() {
-                list = Term(Repr::Cons(Box::new((atom(name), list))));
+                list = Term::cons(atom(name), list);
             }
             Some(list)
         }

@@ -190,10 +190,10 @@ fn build_and_check_reason(entry: &OracleEntry) -> Exception {
             // so the test stands in an opaque marker for Fun and pins the
             // outer tag plus the inner {_, [1, 2]} shape.
             let fun = Term::from(0i64); // opaque stand-in for the fun term.
-            let args = Term(Repr::Cons(Box::new((
+            let args = Term::cons(
                 Term::from(1i64),
-                Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
-            ))));
+                Term::cons(Term::from(2i64), Term(Repr::Nil)),
+            );
             let ex = Exception::badarity_no_interner(fun, args.clone());
             let inner = assert_tagged_tuple("badarity_args", &ex.value, "badarity");
             match inner {

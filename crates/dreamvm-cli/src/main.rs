@@ -18,7 +18,6 @@
 #![warn(missing_docs)]
 
 use clap::{Parser, Subcommand};
-use dreamvm_term::Repr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -329,7 +328,7 @@ fn parse_term_arg(
     }
     // Nil / empty list.
     if s == "[]" {
-        return Ok(dreamvm::Term(Repr::Nil));
+        return Ok(dreamvm::Term::nil());
     }
     // List: `[elem, ...]`
     if s.starts_with('[') && s.ends_with(']') {
@@ -375,7 +374,7 @@ fn make_atom_term(
     let idx = atom_table
         .intern(name)
         .map_err(|e| format!("atom table cap exceeded for atom {name:?}: {e}"))?;
-    Ok(dreamvm::Term(Repr::Atom(idx)))
+    Ok(dreamvm::Term::atom_indexed(idx))
 }
 
 /// Split a comma-separated element string respecting brackets/braces and
@@ -429,14 +428,14 @@ fn parse_list(
 ) -> Result<dreamvm::Term, String> {
     let inner = inner.trim();
     if inner.is_empty() {
-        return Ok(dreamvm::Term(Repr::Nil));
+        return Ok(dreamvm::Term::nil());
     }
     let elems = split_elements(inner);
     // Build a proper list from back to front.
-    let mut tail = dreamvm::Term(Repr::Nil);
+    let mut tail = dreamvm::Term::nil();
     for elem_str in elems.into_iter().rev() {
         let head = parse_term_arg(&elem_str, atom_table)?;
-        tail = dreamvm::Term(Repr::Cons(Box::new((head, tail))));
+        tail = dreamvm::Term::cons(head, tail);
     }
     Ok(tail)
 }
@@ -448,14 +447,14 @@ fn parse_tuple(
 ) -> Result<dreamvm::Term, String> {
     let inner = inner.trim();
     if inner.is_empty() {
-        return Ok(dreamvm::Term(Repr::Tuple(Box::default())));
+        return Ok(dreamvm::Term::tuple(Vec::new()));
     }
     let elems = split_elements(inner);
     let terms: Result<Vec<_>, _> = elems
         .iter()
         .map(|s| parse_term_arg(s, atom_table))
         .collect();
-    Ok(dreamvm::Term(Repr::Tuple(Box::new(terms?))))
+    Ok(dreamvm::Term::tuple(terms?))
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +906,10 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    // N1 (ADR 0013): lib body routes construction through `Term::*`; the
+    // remaining `Repr::` sites here are test-only match patterns (N3
+    // exception). Import scoped to tests so module-top stays Repr-free.
+    use dreamvm_term::Repr;
 
     // -- argv[0] basename extraction --
 
@@ -1008,32 +1011,26 @@ mod unit_tests {
     #[test]
     fn parse_list_of_integers() {
         let t = parse_one("[1,2,3]").unwrap();
-        let expected = Term(Repr::Cons(Box::new((
+        let expected = Term::cons(
             Term::from(1i64),
-            Term(Repr::Cons(Box::new((
+            Term::cons(
                 Term::from(2i64),
-                Term(Repr::Cons(Box::new((Term::from(3i64), Term(Repr::Nil))))),
-            )))),
-        ))));
+                Term::cons(Term::from(3i64), Term(Repr::Nil)),
+            ),
+        );
         assert_eq!(t, expected);
     }
 
     #[test]
     fn parse_empty_tuple() {
         let t = parse_one("{}").unwrap();
-        assert_eq!(t, Term(Repr::Tuple(Box::default())));
+        assert_eq!(t, Term::tuple(Vec::new()));
     }
 
     #[test]
     fn parse_tuple_with_elements() {
         let t = parse_one("{1,2}").unwrap();
-        assert_eq!(
-            t,
-            Term(Repr::Tuple(Box::new(vec![
-                Term::from(1i64),
-                Term::from(2i64)
-            ])))
-        );
+        assert_eq!(t, Term::tuple(vec![Term::from(1i64), Term::from(2i64)]));
     }
 
     /// Regression: a comma inside a quoted atom is part of the atom name, not
@@ -1047,10 +1044,7 @@ mod unit_tests {
         let table = AtomTable::default();
         let t = parse_term_arg("{'a,b'}", &table).unwrap();
         let expected_atom = table.intern("a,b").unwrap();
-        assert_eq!(
-            t,
-            Term(Repr::Tuple(Box::new(vec![Term(Repr::Atom(expected_atom))])))
-        );
+        assert_eq!(t, Term::tuple(vec![Term(Repr::Atom(expected_atom))]));
     }
 
     /// A quoted atom holding a comma sits correctly alongside other elements:
@@ -1061,13 +1055,10 @@ mod unit_tests {
         let t = parse_term_arg("['a,b', ok]", &table).unwrap();
         let comma_atom = table.intern("a,b").unwrap();
         let ok_atom = table.intern("ok").unwrap();
-        let expected = Term(Repr::Cons(Box::new((
+        let expected = Term::cons(
             Term(Repr::Atom(comma_atom)),
-            Term(Repr::Cons(Box::new((
-                Term(Repr::Atom(ok_atom)),
-                Term(Repr::Nil),
-            )))),
-        ))));
+            Term::cons(Term(Repr::Atom(ok_atom)), Term(Repr::Nil)),
+        );
         assert_eq!(t, expected);
     }
 

@@ -27,7 +27,7 @@ pub(crate) fn put_list<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let h = eval_operand(head, process)?;
     let t = eval_operand(tail, process)?;
-    let cons = Term(Repr::Cons(Box::new((h, t))));
+    let cons = Term::cons(h, t);
     store_register(dst, cons, process)?;
     process.ip += 1;
     Ok(())
@@ -43,7 +43,7 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
     for elem in elements {
         terms.push(eval_operand(elem, process)?);
     }
-    let tuple = Term(Repr::Tuple(Box::new(terms)));
+    let tuple = Term::tuple(terms);
     store_register(dst, tuple, process)?;
     process.ip += 1;
     Ok(())

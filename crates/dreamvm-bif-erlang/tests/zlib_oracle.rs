@@ -87,7 +87,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn binary_term(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(Box::new(bytes)))
+    Term::binary(bytes)
 }
 
 fn unwrap_bif_return(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {

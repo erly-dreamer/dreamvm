@@ -22,7 +22,7 @@ use std::fs::File;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -156,10 +156,7 @@ fn atom_einval() -> Atom {
 
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
-    Term(Repr::Tuple(Box::new(vec![
-        Term::atom(atom_error),
-        Term::atom(reason),
-    ])))
+    Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
 }
 
 /// Map a `rustix::io::Errno` to a posix `Atom`.
@@ -208,16 +205,16 @@ mod tests {
     fn open_temp_fd() -> (Term, NamedTempFile) {
         let tmp = NamedTempFile::new().expect("tempfile");
         // [read, write, binary] -- OTP: `read_write` is not a valid mode list atom.
-        let modes = Term(Repr::Cons(Box::new((
+        let modes = Term::cons(
             Term::atom(Atom::from_utf8(b"read").expect("atom")),
-            Term(Repr::Cons(Box::new((
+            Term::cons(
                 Term::atom(Atom::from_utf8(b"write").expect("atom")),
-                Term(Repr::Cons(Box::new((
+                Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
                     Term(Repr::Nil),
-                )))),
-            )))),
-        ))));
+                ),
+            ),
+        );
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
         let fd_term = if let Repr::Tuple(ref elems) = fd_result.0 {

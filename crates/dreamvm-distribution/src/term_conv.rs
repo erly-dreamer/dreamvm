@@ -140,7 +140,7 @@ mod tests {
     fn nonvalue_encoding_returns_dist_error() {
         let at = atom_table();
         assert!(matches!(
-            dream_to_etf(&Term(Repr::NonValue), &at),
+            dream_to_etf(&Term::NON_VALUE, &at),
             Err(DistError::UnsupportedTermShape { .. })
         ));
     }

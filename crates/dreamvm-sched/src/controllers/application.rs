@@ -221,26 +221,18 @@ impl ControllerError {
     /// Render as the `{error, Reason}` term OTP's `application:start` returns.
     /// Requires an [`AtomTable`] to intern the reason atoms.
     pub fn to_error_term(&self, atoms: &AtomTable) -> Term {
-        let intern = |s: &str| Term(Repr::Atom(atoms.intern(s).expect("atom cap")));
+        let intern = |s: &str| Term::atom_indexed(atoms.intern(s).expect("atom cap"));
         let reason = match self {
-            Self::NotLoaded(app) => Term(Repr::Tuple(Box::new(vec![
-                intern("not_loaded"),
-                intern_app(atoms, app),
-            ]))),
-            Self::AlreadyStarted(app) => Term(Repr::Tuple(Box::new(vec![
-                intern("already_started"),
-                intern_app(atoms, app),
-            ]))),
-            Self::NotStarted(dep) => Term(Repr::Tuple(Box::new(vec![
-                intern("not_started"),
-                intern_app(atoms, dep),
-            ]))),
-            Self::BadStartReturn(ret) => Term(Repr::Tuple(Box::new(vec![
-                intern("bad_return"),
-                ret.clone(),
-            ]))),
+            Self::NotLoaded(app) => Term::tuple(vec![intern("not_loaded"), intern_app(atoms, app)]),
+            Self::AlreadyStarted(app) => {
+                Term::tuple(vec![intern("already_started"), intern_app(atoms, app)])
+            }
+            Self::NotStarted(dep) => {
+                Term::tuple(vec![intern("not_started"), intern_app(atoms, dep)])
+            }
+            Self::BadStartReturn(ret) => Term::tuple(vec![intern("bad_return"), ret.clone()]),
         };
-        Term(Repr::Tuple(Box::new(vec![intern("error"), reason])))
+        Term::tuple(vec![intern("error"), reason])
     }
 }
 
@@ -337,7 +329,7 @@ impl ApplicationController {
         if let Some(id) = self.ac_tab {
             return id;
         }
-        let name = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom cap")));
+        let name = Term::atom_indexed(atoms.intern("ac_tab").expect("atom cap"));
         // OTP creates ac_tab as a public named set so any process can read env
         // (application:get_env runs in arbitrary user processes).
         let opts = TableOptions {
@@ -523,7 +515,7 @@ impl ApplicationController {
             .iter()
             .map(|s| {
                 let env = self.get_all_env(&s.name, ets, atoms);
-                Term(Repr::Tuple(Box::new(vec![intern_app(atoms, &s.name), env])))
+                Term::tuple(vec![intern_app(atoms, &s.name), env])
             })
             .collect();
         list_from_vec(pairs)
@@ -655,10 +647,10 @@ impl ApplicationController {
             match self.get_key(app, "mod", atoms) {
                 Some(mod_term) if mod_term == Term::nil() => {
                     // Library application: {ok, []} -> {error, {module_not_defined, App}}
-                    errors.push(Term(Repr::Tuple(Box::new(vec![
+                    errors.push(Term::tuple(vec![
                         intern_app(atoms, "module_not_defined"),
                         intern_app(atoms, app),
-                    ]))));
+                    ]));
                 }
                 Some(_mod_callback) => {
                     // App has a callback module. The Rust-AC cannot dispatch to
@@ -668,10 +660,10 @@ impl ApplicationController {
                 }
                 None => {
                     // Application not found (shouldn't happen for a running app).
-                    errors.push(Term(Repr::Tuple(Box::new(vec![
+                    errors.push(Term::tuple(vec![
                         intern_app(atoms, "application_not_found"),
                         intern_app(atoms, app),
-                    ]))));
+                    ]));
                 }
             }
         }
@@ -679,10 +671,7 @@ impl ApplicationController {
         if errors.is_empty() {
             ok()
         } else {
-            Term(Repr::Tuple(Box::new(vec![
-                intern_app(atoms, "error"),
-                list_from_vec(errors),
-            ])))
+            Term::tuple(vec![intern_app(atoms, "error"), list_from_vec(errors)])
         }
     }
 
@@ -761,11 +750,11 @@ impl ApplicationController {
                 let keys = self.loaded.get(&s.name);
                 let descr = keys.and_then(|k| k.description.clone()).unwrap_or_default();
                 let vsn = keys.and_then(|k| k.vsn.clone()).unwrap_or_default();
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![
                     intern_app(atoms, &s.name),
                     charlist(&descr),
                     charlist(&vsn),
-                ])))
+                ])
             })
             .collect();
         list_from_vec(entries)
@@ -781,11 +770,11 @@ impl ApplicationController {
             .map(|(name, keys)| {
                 let descr = keys.description.clone().unwrap_or_default();
                 let vsn = keys.vsn.clone().unwrap_or_default();
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![
                     intern_app(atoms, name),
                     charlist(&descr),
                     charlist(&vsn),
-                ])))
+                ])
             })
             .collect();
         list_from_vec(entries)
@@ -837,17 +826,13 @@ impl ApplicationController {
             return Term::nil();
         };
         // Match the {{env, App, '$1'}, '$2'} objects and project to {Key, Val}.
-        let var1 = Term(Repr::Atom(atoms.intern("$1").expect("atom cap")));
-        let var2 = Term(Repr::Atom(atoms.intern("$2").expect("atom cap")));
-        let env_atom = Term(Repr::Atom(atoms.intern("env").expect("atom cap")));
-        let pattern = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Tuple(Box::new(vec![
-                env_atom,
-                intern_app(atoms, app),
-                var1,
-            ]))),
+        let var1 = Term::atom_indexed(atoms.intern("$1").expect("atom cap"));
+        let var2 = Term::atom_indexed(atoms.intern("$2").expect("atom cap"));
+        let env_atom = Term::atom_indexed(atoms.intern("env").expect("atom cap"));
+        let pattern = Term::tuple(vec![
+            Term::tuple(vec![env_atom, intern_app(atoms, app), var1]),
             var2,
-        ])));
+        ]);
         let mut pairs = Vec::new();
         if let Ok(matched) = ets.match_object(&tid.to_term(), &self.controller_pid, &pattern) {
             for obj in iter_list(&matched) {
@@ -857,10 +842,7 @@ impl ApplicationController {
                     && let Repr::Tuple(key_tuple) = &elems[0].0
                     && key_tuple.len() == 3
                 {
-                    pairs.push(Term(Repr::Tuple(Box::new(vec![
-                        key_tuple[2].clone(),
-                        elems[1].clone(),
-                    ]))));
+                    pairs.push(Term::tuple(vec![key_tuple[2].clone(), elems[1].clone()]));
                 }
             }
         }
@@ -900,16 +882,16 @@ impl ApplicationController {
             "mod" => match &keys.callback {
                 // OTP returns {Module, StartArgs} for `mod`, or `[]` (the
                 // #appl_data{mod=[]} default) for a library application.
-                Some(cb) => Some(Term(Repr::Tuple(Box::new(vec![
+                Some(cb) => Some(Term::tuple(vec![
                     Term(Repr::Atom(cb.module.clone())),
                     cb.start_args.clone(),
-                ])))),
+                ])),
                 None => Some(Term::nil()),
             },
             "env" => Some(list_from_vec(
                 keys.env
                     .iter()
-                    .map(|(k, v)| Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()]))))
+                    .map(|(k, v)| Term::tuple(vec![k.clone(), v.clone()]))
                     .collect(),
             )),
             "start_phases" => Some(match &keys.start_phases {
@@ -918,10 +900,7 @@ impl ApplicationController {
                     phases
                         .iter()
                         .map(|(phase, args)| {
-                            Term(Repr::Tuple(Box::new(vec![
-                                intern_app(atoms, phase),
-                                args.clone(),
-                            ])))
+                            Term::tuple(vec![intern_app(atoms, phase), args.clone()])
                         })
                         .collect(),
                 ),
@@ -986,11 +965,11 @@ impl ApplicationController {
 
     /// The `{env, App, Key}` ETS key term.
     fn env_key(&self, app: &str, key: &Term, atoms: &AtomTable) -> Term {
-        Term(Repr::Tuple(Box::new(vec![
+        Term::tuple(vec![
             Term(Repr::Atom(atoms.intern("env").expect("atom cap"))),
             intern_app(atoms, app),
             key.clone(),
-        ])))
+        ])
     }
 
     /// Insert a `{{env, App, Key}, Val}` object into `ac_tab` (overwriting any
@@ -1005,7 +984,7 @@ impl ApplicationController {
     ) {
         let tid = self.ensure_ac_tab(ets, atoms);
         let env_key = self.env_key(app, &key, atoms);
-        let object = Term(Repr::Tuple(Box::new(vec![env_key, val])));
+        let object = Term::tuple(vec![env_key, val]);
         ets.insert(&tid.to_term(), &self.controller_pid, object)
             .expect("ac_tab insert must succeed");
     }
@@ -1018,16 +997,13 @@ impl ApplicationController {
         // was already removed from `loaded` by the caller, so accept the keys
         // explicitly is not possible here. Instead match {{env, App, '_'}, '_'}
         // via match_object and delete each.
-        let env_atom = Term(Repr::Atom(atoms.intern("env").expect("atom cap")));
+        let env_atom = Term::atom_indexed(atoms.intern("env").expect("atom cap"));
         let app_term = intern_app(atoms, app);
         // Pattern: {{env, App, '$1'}, '$2'} -- match_object returns the whole
         // objects; we then delete each by its key.
-        let var1 = Term(Repr::Atom(atoms.intern("$1").expect("atom cap")));
-        let var2 = Term(Repr::Atom(atoms.intern("$2").expect("atom cap")));
-        let pattern = Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Tuple(Box::new(vec![env_atom, app_term, var1]))),
-            var2,
-        ])));
+        let var1 = Term::atom_indexed(atoms.intern("$1").expect("atom cap"));
+        let var2 = Term::atom_indexed(atoms.intern("$2").expect("atom cap"));
+        let pattern = Term::tuple(vec![Term::tuple(vec![env_atom, app_term, var1]), var2]);
         if let Ok(matched) = ets.match_object(&tid.to_term(), &self.controller_pid, &pattern) {
             for obj in iter_list(&matched) {
                 if let Repr::Tuple(elems) = &obj.0
@@ -1101,12 +1077,12 @@ fn config_diff(
             let (_, bval) = before_remaining.remove(pos);
             if &bval != val {
                 // Present in both, value changed.
-                changed.push(Term(Repr::Tuple(Box::new(vec![key.clone(), val.clone()]))));
+                changed.push(Term::tuple(vec![key.clone(), val.clone()]));
             }
             // Else: same value, no diff entry.
         } else {
             // Not in before: new key.
-            new.push(Term(Repr::Tuple(Box::new(vec![key.clone(), val.clone()]))));
+            new.push(Term::tuple(vec![key.clone(), val.clone()]));
         }
     }
     // Whatever is left in before_remaining was not in env_now: removed.
@@ -1159,7 +1135,7 @@ fn intern_app(atoms: &AtomTable, app: &str) -> Term {
 /// from `dreamvm-config`'s `.app` parse of `kernel-VSN/ebin/kernel.app`
 /// from the runtime code path.
 pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -> Term {
-    let atom = |s: &str| Term(Repr::Atom(atoms.intern(s).expect("atom cap")));
+    let atom = |s: &str| Term::atom_indexed(atoms.intern(s).expect("atom cap"));
     let max_term = |m: MaxLimit| match m {
         MaxLimit::Infinity => atom("infinity"),
         MaxLimit::Limit(n) => Term::from(n as i64),
@@ -1167,12 +1143,12 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
     let atom_list = |xs: &[String]| -> Term {
         list_from_vec(xs.iter().map(|s| intern_app(atoms, s)).collect())
     };
-    let pair = |k: &str, v: Term| Term(Repr::Tuple(Box::new(vec![atom(k), v])));
+    let pair = |k: &str, v: Term| Term::tuple(vec![atom(k), v]);
 
     let env_term = list_from_vec(
         keys.env
             .iter()
-            .map(|(k, v)| Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()]))))
+            .map(|(k, v)| Term::tuple(vec![k.clone(), v.clone()]))
             .collect(),
     );
 
@@ -1205,29 +1181,24 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
         let phases_term = list_from_vec(
             phases
                 .iter()
-                .map(|(p, args)| {
-                    Term(Repr::Tuple(Box::new(vec![
-                        intern_app(atoms, p),
-                        args.clone(),
-                    ])))
-                })
+                .map(|(p, args)| Term::tuple(vec![intern_app(atoms, p), args.clone()]))
                 .collect(),
         );
         props.push(pair("start_phases", phases_term));
     }
     if let Some(cb) = &keys.callback {
-        let mod_term = Term(Repr::Tuple(Box::new(vec![
+        let mod_term = Term::tuple(vec![
             Term(Repr::Atom(cb.module.clone())),
             cb.start_args.clone(),
-        ])));
+        ]);
         props.push(pair("mod", mod_term));
     }
 
-    Term(Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         atom("application"),
         intern_app(atoms, name),
         list_from_vec(props),
-    ])))
+    ])
 }
 
 /// Pack an `AppKeys` into the ETF form `systools_make:pack_app/1` emits.
@@ -1263,7 +1234,7 @@ fn charlist(s: &str) -> Term {
 fn list_from_vec(items: Vec<Term>) -> Term {
     let mut acc = Term::nil();
     for item in items.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((item, acc))));
+        acc = Term::cons(item, acc);
     }
     acc
 }
@@ -1592,16 +1563,16 @@ pub fn is_app_running(
 ) -> bool {
     // Both `get_by_name` and `lookup` are &self (per-table lock only): read lock.
     let ets = ets.read().expect("ets registry lock poisoned");
-    let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom cap")));
+    let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom cap"));
     if ets.get_by_name("ac_tab").is_none() {
         return false;
     }
-    let key = Term(Repr::Tuple(Box::new(vec![
+    let key = Term::tuple(vec![
         Term(Repr::Atom(
             atoms.intern("application_master").expect("atom cap"),
         )),
         Term(Repr::Atom(atoms.intern(app).expect("atom cap"))),
-    ])));
+    ]);
     // OTP source: `application_controller.erl:462`:
     //   `ets:lookup_element(ac_tab, {application_master, AppName}, 2, undefined)`.
     // Use plain `lookup` here (returns a list of objects) so we don't have to
@@ -1788,28 +1759,28 @@ mod tests {
             &atoms,
         );
         let tid = ctrl.ac_tab().expect("ac_tab created");
-        let env_key = Term(Repr::Tuple(Box::new(vec![
+        let env_key = Term::tuple(vec![
             intern(&atoms, "env"),
             intern(&atoms, "a"),
             intern(&atoms, "k"),
-        ])));
+        ]);
         let obj = ets
             .lookup(&tid.to_term(), ctrl.controller_pid(), env_key)
             .unwrap();
         // lookup returns a list of matching objects.
         assert_eq!(
             obj,
-            Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(Box::new(vec![
-                    Term(Repr::Tuple(Box::new(vec![
+            Term::cons(
+                Term::tuple(vec![
+                    Term::tuple(vec![
                         intern(&atoms, "env"),
                         intern(&atoms, "a"),
                         intern(&atoms, "k"),
-                    ])),),
+                    ]),
                     intern(&atoms, "v"),
-                ]))),
+                ]),
                 Term::nil(),
-            ))))
+            )
         );
     }
 
@@ -1830,14 +1801,8 @@ mod tests {
         assert_eq!(pairs.len(), 2);
         // Each element is a {Key, Val} tuple. Order is not guaranteed, so
         // check membership.
-        let want_k = Term(Repr::Tuple(Box::new(vec![
-            intern(&atoms, "k"),
-            intern(&atoms, "v"),
-        ])));
-        let want_extra = Term(Repr::Tuple(Box::new(vec![
-            intern(&atoms, "extra"),
-            intern(&atoms, "val"),
-        ])));
+        let want_k = Term::tuple(vec![intern(&atoms, "k"), intern(&atoms, "v")]);
+        let want_extra = Term::tuple(vec![intern(&atoms, "extra"), intern(&atoms, "val")]);
         assert!(pairs.contains(&want_k));
         assert!(pairs.contains(&want_extra));
         // Unloaded app yields [].
@@ -1885,10 +1850,7 @@ mod tests {
         // mod is {Module, StartArgs}.
         assert_eq!(
             ctrl.get_key("a", "mod", &atoms),
-            Some(Term(Repr::Tuple(Box::new(vec![
-                Term(Repr::Atom(modidx)),
-                Term::nil(),
-            ]))))
+            Some(Term::tuple(vec![Term(Repr::Atom(modidx)), Term::nil(),]))
         );
         // Full key surface (Phase 3 audit batch): every key OTP's
         // application_controller:get_key/2 projects from #appl/#appl_data
@@ -1921,10 +1883,10 @@ mod tests {
         );
         assert_eq!(
             ctrl.get_key("a", "start_phases", &atoms),
-            Some(list_from_vec(vec![Term(Repr::Tuple(Box::new(vec![
+            Some(list_from_vec(vec![Term::tuple(vec![
                 intern(&atoms, "init"),
                 Term::nil(),
-            ])))]))
+            ])]))
         );
 
         // Genuinely unsupported key -> None (OTP `undefined`).
@@ -2111,11 +2073,7 @@ mod tests {
         // Descr/Vsn are charlists (OTP string()), not binaries.
         assert_eq!(
             entries[0],
-            Term(Repr::Tuple(Box::new(vec![
-                intern(&atoms, "a"),
-                charlist("test"),
-                charlist("1.0"),
-            ])))
+            Term::tuple(vec![intern(&atoms, "a"), charlist("test"), charlist("1.0"),])
         );
     }
 
@@ -2265,8 +2223,8 @@ mod tests {
     #[test]
     fn pack_app_descriptor_term_env_is_proplist_of_pairs() {
         let atoms = AtomTable::default();
-        let key = Term(Repr::Atom(atoms.intern("logger").unwrap()));
-        let val = Term(Repr::Atom(atoms.intern("undefined").unwrap()));
+        let key = Term::atom_indexed(atoms.intern("logger").unwrap());
+        let val = Term::atom_indexed(atoms.intern("undefined").unwrap());
         let keys = AppKeys {
             env: vec![(key.clone(), val.clone())],
             ..AppKeys::default()
@@ -2321,7 +2279,7 @@ mod tests {
             assert_eq!(atom_str_of(&kv[0]), Some("myapp"));
             // Env list must contain {greeting, hello}.
             let env_pairs = iter_list(&kv[1]);
-            let pair = Term(Repr::Tuple(Box::new(vec![key, val])));
+            let pair = Term::tuple(vec![key, val]);
             assert!(
                 env_pairs.contains(&pair),
                 "snapshot must contain {{greeting,hello}}"
@@ -2446,20 +2404,14 @@ mod tests {
         ctrl.load("myapp", old_keys, &mut ets, &atoms);
 
         // Build a [{application, myapp, [...]}] term with updated env.
-        let a = |s: &str| Term(Repr::Atom(atoms.intern(s).unwrap()));
-        let env_term = Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(Box::new(vec![a("greeting"), a("world")]))),
-            Term::nil(),
-        ))));
-        let app_spec = Term(Repr::Tuple(Box::new(vec![
+        let a = |s: &str| Term::atom_indexed(atoms.intern(s).unwrap());
+        let env_term = Term::cons(Term::tuple(vec![a("greeting"), a("world")]), Term::nil());
+        let app_spec = Term::tuple(vec![
             a("application"),
             a("myapp"),
-            Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(Box::new(vec![a("env"), env_term]))),
-                Term::nil(),
-            )))),
-        ])));
-        let applications = Term(Repr::Cons(Box::new((app_spec, Term::nil()))));
+            Term::cons(Term::tuple(vec![a("env"), env_term]), Term::nil()),
+        ]);
+        let applications = Term::cons(app_spec, Term::nil());
         let result = ctrl.change_application_data(&applications, &Term::nil(), &mut ets, &atoms);
         assert_eq!(result, a("ok"));
 
@@ -2471,7 +2423,7 @@ mod tests {
         // The old env value is gone.
         let all_env = ctrl.get_all_env("myapp", &ets, &atoms);
         let pairs = iter_list(&all_env);
-        let want = Term(Repr::Tuple(Box::new(vec![a("greeting"), a("world")])));
+        let want = Term::tuple(vec![a("greeting"), a("world")]);
         assert!(
             pairs.contains(&want),
             "env must contain {{greeting, world}}"

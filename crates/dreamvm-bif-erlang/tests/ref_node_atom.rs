@@ -87,7 +87,7 @@ fn make_ref_carries_live_node_after_dist_up() {
 /// `TimerWheel::new()` mints timer refs with `nonode@nohost`.
 #[test]
 fn timer_ref_default_node_is_nonode() {
-    let dest = Term(Repr::Int(0)); // placeholder; timer wheel doesn't validate dest type
+    let dest = Term::int(0); // placeholder; timer wheel doesn't validate dest type
     let mut w = TimerWheel::new();
     let r = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
     assert_eq!(
@@ -101,7 +101,7 @@ fn timer_ref_default_node_is_nonode() {
 #[test]
 fn timer_ref_with_node_carries_live_atom() {
     let live = atom("timernode@host");
-    let dest = Term(Repr::Int(0));
+    let dest = Term::int(0);
     let mut w = TimerWheel::with_node(live);
     let r = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
     assert_eq!(
@@ -114,7 +114,7 @@ fn timer_ref_with_node_carries_live_atom() {
 /// `TimerWheel::set_node` updates future refs without touching already-minted ones.
 #[test]
 fn timer_ref_set_node_updates_future_refs() {
-    let dest = Term(Repr::Int(0));
+    let dest = Term::int(0);
     let mut w = TimerWheel::new();
     // Mint one ref with the default nonode@nohost.
     let r_before = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);

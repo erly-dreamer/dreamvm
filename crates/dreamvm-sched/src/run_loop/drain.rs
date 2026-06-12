@@ -1259,23 +1259,23 @@ impl Scheduler {
                     };
 
                     let msg = if ok {
-                        Term(Repr::Tuple(Box::new(vec![
+                        Term::tuple(vec![
                             Term(Repr::Atom(spawn_reply_idx)),
-                            Term(Repr::Ref(Box::new(DreamRef::new(request_id.into_inner())))),
+                            Term::reference(DreamRef::new(request_id.into_inner())),
                             Term(Repr::Atom(ok_idx)),
-                            Term(Repr::Pid(Box::new(DreamPid::new(pid.into_inner())))),
-                        ])))
+                            Term::pid(DreamPid::new(pid.into_inner())),
+                        ])
                     } else {
                         let reason = match self.env.atom_table.intern(&error_reason) {
-                            Ok(idx) => Term(Repr::Atom(idx)),
-                            Err(_) => Term(Repr::Atom(error_idx.clone())),
+                            Ok(idx) => Term::atom_indexed(idx),
+                            Err(_) => Term::atom_indexed(error_idx.clone()),
                         };
-                        Term(Repr::Tuple(Box::new(vec![
+                        Term::tuple(vec![
                             Term(Repr::Atom(spawn_reply_idx)),
-                            Term(Repr::Ref(Box::new(DreamRef::new(request_id.into_inner())))),
+                            Term::reference(DreamRef::new(request_id.into_inner())),
                             Term(Repr::Atom(error_idx)),
                             reason,
-                        ])))
+                        ])
                     };
 
                     if self.table.deliver_external(&key, msg) {
@@ -1388,7 +1388,7 @@ impl Scheduler {
                     self.io.port_table.remove_port(port.id());
                 }
                 other => {
-                    let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(port))));
+                    let port_term = Term::port(dreamvm_term::Port::new(port));
                     let msg_term = self.port_message_term(&port_term, &other);
                     self.deliver_to_mailbox(&owner_pid, msg_term);
                 }
@@ -1431,10 +1431,10 @@ impl Scheduler {
                 continue;
             };
             // Deliver `{notify, SignalAtom}` -- matches OTP's `{notify, type}` shape.
-            let msg = Term(Repr::Tuple(Box::new(vec![
+            let msg = Term::tuple(vec![
                 self.intern_atom("notify"),
                 Term(Repr::Atom(signal_atom_idx)),
-            ])));
+            ]);
             self.deliver_to_mailbox(&server_pid, msg);
         }
     }
@@ -1559,28 +1559,19 @@ impl Scheduler {
     /// - `Closed`     -> `{Port, closed}`
     fn port_message_term(&self, port_term: &Term, msg: &PortMessage) -> Term {
         match msg {
-            PortMessage::Data(bytes) => Term(Repr::Tuple(Box::new(vec![
+            PortMessage::Data(bytes) => Term::tuple(vec![
                 port_term.clone(),
-                Term(Repr::Tuple(Box::new(vec![
-                    self.intern_atom("data"),
-                    Term(Repr::Binary(Box::new(bytes.clone()))),
-                ]))),
-            ]))),
-            PortMessage::Eof => Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![self.intern_atom("data"), Term::binary(bytes.clone())]),
+            ]),
+            PortMessage::Eof => Term::tuple(vec![port_term.clone(), self.intern_atom("eof")]),
+            PortMessage::ExitStatus(code) => Term::tuple(vec![
                 port_term.clone(),
-                self.intern_atom("eof"),
-            ]))),
-            PortMessage::ExitStatus(code) => Term(Repr::Tuple(Box::new(vec![
-                port_term.clone(),
-                Term(Repr::Tuple(Box::new(vec![
+                Term::tuple(vec![
                     self.intern_atom("exit_status"),
                     Term::from(*code as i64),
-                ]))),
-            ]))),
-            PortMessage::Closed => Term(Repr::Tuple(Box::new(vec![
-                port_term.clone(),
-                self.intern_atom("closed"),
-            ]))),
+                ]),
+            ]),
+            PortMessage::Closed => Term::tuple(vec![port_term.clone(), self.intern_atom("closed")]),
             // `Exit` is a port-exit signal, not a mailbox tuple. The drain loop
             // routes it to `deliver_port_exit_signal` before reaching here.
             PortMessage::Exit(_) => {
@@ -1620,13 +1611,9 @@ impl Scheduler {
 
         if trapping {
             let exit_atom = self.intern_atom("EXIT");
-            let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(port.clone()))));
+            let port_term = Term::port(dreamvm_term::Port::new(port.clone()));
             let reason_term = reason.into_term(&self.env.atom_table);
-            let msg = Term(Repr::Tuple(Box::new(vec![
-                exit_atom,
-                port_term,
-                reason_term,
-            ])));
+            let msg = Term::tuple(vec![exit_atom, port_term, reason_term]);
             self.deliver_to_mailbox(owner_pid, msg);
         } else if !reason.is_normal() {
             // Non-trapping owner, abnormal reason: the owner dies with it.
