@@ -835,6 +835,50 @@ fn bif_send(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
+    route_send(caller, to, msg, table)
+}
+
+/// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1).
+///
+/// Consults the pid-home routing predicate before delivering. A `Pid` target
+/// whose home is a *different* local scheduler would be routed through that
+/// scheduler's cross-scheduler inbox as a `CrossSchedSignal::Send` (the R2
+/// transport); a self-owned target falls through to the direct `deliver_send`
+/// fast path. Non-`Pid` targets (registered names, `{Name, Node}`, aliases) are
+/// resolved inside `deliver_send` and are unaffected by R1.
+///
+/// At N=1 every route resolves to "self": `ProcessTable` is per-scheduler and
+/// the VM constructs exactly one scheduler, so every local-node pid is
+/// self-owned and `home_is_local` is true for it. A remote-*node* pid is not a
+/// cross-scheduler case at all -- it routes via the dist queue inside
+/// `deliver_send` -- so it also takes the fall-through. The cross-scheduler arm
+/// is therefore unreachable at N=1; it is the reserved seam R2 wires to the
+/// per-scheduler inbox. The net behaviour at N=1 is byte-identical to the
+/// pre-R1 path.
+fn route_send(
+    caller: &Pid,
+    to: Term,
+    msg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    if let Repr::Pid(p) = &to.0 {
+        let target = p.inner();
+        // Consult the pid-home routing predicate. A *local-node* pid that is not
+        // self-owned would be a cross-scheduler send routed onto the home
+        // scheduler's inbox as a `CrossSchedSignal::Send` (R2). At N=1 there is
+        // one scheduler, so every local-node pid is self-owned and this is
+        // always false; the cross-scheduler arm is the reserved R2 seam. A
+        // remote-*node* pid (`!home_is_local`) is not a cross-scheduler case --
+        // it routes via the dist queue inside `deliver_send` -- so it is
+        // excluded by the local-node guard and takes the fall-through.
+        let is_local_node = target.node() == table.local_node();
+        if is_local_node && !table.home_is_local(target) {
+            unreachable!(
+                "R1: no local-node pid is owned by another scheduler at N=1; \
+                 the cross-scheduler send arm is wired in R2"
+            );
+        }
+    }
     deliver_send(caller, &to, msg.clone(), table)?;
     Ok(msg)
 }

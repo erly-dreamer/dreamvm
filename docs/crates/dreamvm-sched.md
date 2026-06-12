@@ -66,6 +66,22 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   to map `ProcessPriority` flags.
 - `EntryPoint`: carries the function atom index and arguments for the
   initial scheduler-side function call.
+- `routing` (multi-scheduler R1): the pid-home routing surface. The
+  `home_scheduler(&Pid) -> SchedulerId` function resolves a pid to its
+  owning scheduler (returns `SchedulerId::FIRST` at N=1; the home-from-pid
+  encoding + migration override are reserved for R6). The
+  `CrossSchedSignal` enum (the transport envelope for a send/signal to a
+  process owned by another scheduler) + the `Channel<T>` MPSC transport are
+  re-exported from `dreamvm-resources` (their sans-io layer-5 home, the same
+  as `DistEvent`/`DistInbox`); they live there rather than in this crate
+  because `dreamvm-sched` transitively depends on `tokio::net`
+  (`#![cfg(not(loom))]`) and so cannot compile under `--cfg loom`, while the
+  cross-scheduler-inbox loom harness must. `bif_send` consults the routing
+  rule via `ProcessTable::home_is_local` (the layer-6 face of
+  `home_scheduler`): a self-owned target falls through to the existing
+  `deliver_send` fast path; the cross-scheduler arm is the reserved R2 seam.
+  N=1 behaviour is byte-identical. See ADR 0014 /
+  `docs/design/multi-scheduler-runtime.md` (R1).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from
@@ -201,6 +217,20 @@ pub struct EntryPoint {
     pub function: AtomIndex,
     pub args: Vec<Term>,
 }
+
+// --- routing (multi-scheduler R1) ---
+//
+// The cross-scheduler payload + transport are re-exported from
+// dreamvm-resources (their loom-buildable, sans-io home); home_scheduler is
+// the scheduler-layer routing function.
+pub mod routing {
+    // Resolve a pid to its owning scheduler. SchedulerId::FIRST at N=1.
+    pub fn home_scheduler(pid: &Pid) -> SchedulerId;
+    // Re-exported from dreamvm_resources::cross_sched:
+    pub use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal, Receiver, Sender};
+}
+// CrossSchedSignal variants: Send, Link, Unlink, Monitor, Demonitor,
+// MonitorDown, Exit, GroupLeader (each carries a `target: Pid`).
 
 pub enum RunResult {
     Drained,

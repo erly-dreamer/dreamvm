@@ -74,6 +74,19 @@ becomes a priority.
 - `dist_inbox` module (v0.5): the distribution-event inbox plus the
   `DistInboxRouter` that fans node-up / node-down / message events out to the
   schedulers. See below.
+- `cross_sched` module (multi-scheduler R1, v0.6): the cross-scheduler signal
+  payload `CrossSchedSignal` (the transport envelope for a send/signal to a
+  process owned by another scheduler -- `Send`, `Link`, `Unlink`, `Monitor`,
+  `Demonitor`, `MonitorDown`, `Exit`, `GroupLeader`) plus the generic
+  `Channel<T>` MPSC transport (`Sender` / `Receiver`) the per-scheduler inbox
+  (R2) is built on. Same layer-5 sans-io placement as `dist_inbox`: the
+  producers (BIFs at L6, the scheduler at L7, tokio I/O tasks) and the single
+  consumer (the owning scheduler) all reach down here, and the tokio-free home
+  keeps the inbox loom harness buildable (`dreamvm-sched` cannot compile under
+  `--cfg loom` because `tokio::net` is `#![cfg(not(loom))]`). The
+  scheduler-layer routing function (`home_scheduler`) lives in `dreamvm-sched`,
+  which re-exports these types. See ADR 0014 /
+  `docs/design/multi-scheduler-runtime.md` (R1).
 - `inet_async_inbox` module (v0.5): a process-global MPSC buffer for
   `prim_inet:async_accept/2` completions (`{inet_async, ...}` terms), drained
   by the scheduler at slot entry. See below.
@@ -294,6 +307,11 @@ model-checking harness. No other DREAM-crate dependencies.
 - [x] Loom concurrency harness (`tests/loom_socket_delivery.rs`): 2
   model-checked tests over `SocketDeliveryRegistry` concurrent
   register + drain and concurrent id monotonicity.
+- [x] Loom concurrency harness (`tests/loom_cross_sched_inbox.rs`,
+  multi-scheduler R1): 1 model-checked test over
+  `Channel<CrossSchedSignal>` -- two producers + a concurrent consumer
+  drain asserting no-loss / no-dup + per-sender FIFO (the cross-scheduler
+  inbox seam, design loom DoD harness #1).
 - [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget

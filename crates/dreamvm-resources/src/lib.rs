@@ -44,6 +44,7 @@
 //! `docs/crates/dreamvm-resources.md`.
 
 pub mod async_bif;
+pub mod cross_sched;
 pub mod dist_inbox;
 mod erased;
 mod error;
@@ -53,6 +54,7 @@ mod resource;
 mod resource_ref;
 pub mod socket_delivery;
 
+pub use cross_sched::{Channel, CrossSchedSignal, Receiver, Sender};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender,

@@ -494,11 +494,14 @@ seams. The backlog names loom harnesses as a DoD on every multi-
 scheduler chunk (`backlog.md:908`). Concretely, loom models (each a
 `#[cfg(loom)]` test compiled against `loom::sync` / `loom::thread`):
 
-1. **Cross-scheduler MPSC inbox.** Two producer threads (schedulers A,
-   B) push `CrossSchedSignal`s to consumer scheduler C's inbox while C
-   drains. Assert: no lost signal, no double-delivery, and **per-sender
-   FIFO** (A's signals arrive at C in A's send order; same for B). This
-   is the BEAM message-ordering invariant under concurrency.
+1. **Cross-scheduler MPSC inbox.** (LANDED, R1.) Two producer threads
+   (schedulers A, B) push `CrossSchedSignal`s to consumer scheduler C's
+   inbox while C drains. Assert: no lost signal, no double-delivery, and
+   **per-sender FIFO** (A's signals arrive at C in A's send order; same
+   for B). This is the BEAM message-ordering invariant under concurrency.
+   Shipped as `dreamvm-resources/tests/loom_cross_sched_inbox.rs`
+   against `Channel<CrossSchedSignal>` (the transport lives in
+   `dreamvm-resources` so it is loom-buildable; see R1 below).
 2. **Work-stealing deque.** Owner pushes/pops one end while a thief
    steals the other. Assert: every pushed task is dequeued exactly once
    (no loss, no duplication) across all interleavings. (crossbeam-deque
@@ -533,7 +536,7 @@ one cohesive commit reaching a DoD with `just gate` green; **every chunk
 through R5 keeps the system single-scheduler-equivalent (N defaults to 1)
 so the real-`.beam`-fixture suite gates each step**; R6 is the N>1 flip.
 
-### R1: pid -> scheduler routing + the cross-scheduler signal type
+### R1: pid -> scheduler routing + the cross-scheduler signal type -- LANDED
 
 Introduce `SchedulerId`, the `CrossSchedSignal` enum (Send message,
 link/monitor/exit signal, etc.), and the pid-home routing function
@@ -547,6 +550,27 @@ pids (the only case at N=1); suite green; loom harness #1 (inbox) lands
 against a `Channel<CrossSchedSignal>` even though only one scheduler
 exists.
 Commit: `feat(sched): pid-home routing + CrossSchedSignal (multi-sched R1)`.
+
+**Landed shape (R1).** `SchedulerId` already existed (decomposition chunk
+8); R1 builds on it. The routing *function* `home_scheduler(&Pid) ->
+SchedulerId` lives in `dreamvm-sched` (`src/routing.rs`); at N=1 it returns
+`SchedulerId::FIRST` for every pid (the home-from-pid encoding + the
+migration override are reserved for R6, where threads + work-stealing make
+them load-bearing). The `CrossSchedSignal` enum + the `Channel<T>` MPSC
+transport live in `dreamvm-resources` (`src/cross_sched.rs`), the sans-io
+layer-5 home of the analogous `DistEvent`/`DistInbox` cross-thread
+primitives; `dreamvm-sched::routing` re-exports them so callers see one
+routing surface. **Why not `dreamvm-sched` for the transport:** the sched
+crate transitively depends on `tokio::net`, which is `#![cfg(not(loom))]`,
+so the crate cannot compile under `--cfg loom`; placing the transport in
+the tokio-free `dreamvm-resources` keeps loom harness #1 buildable. The
+harness (`tests/loom_cross_sched_inbox.rs` in `dreamvm-resources`) models
+two producers + a concurrent consumer over `Channel<CrossSchedSignal>` and
+asserts no-loss/no-dup + per-sender FIFO. `bif_send`'s routing consultation
+is the layer-6 `ProcessTable::home_is_local` predicate (the L6 face of
+`home_scheduler`): a self-owned pid falls through to the existing
+`deliver_send` fast path; the cross-scheduler arm is the reserved R2 seam
+(unreachable at N=1). Behaviour is byte-identical at N=1.
 
 ### R2: per-scheduler MPSC inbox + slot-boundary drain
 

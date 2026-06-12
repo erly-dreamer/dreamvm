@@ -48,6 +48,7 @@ mod io;
 mod module_registry;
 mod pool;
 pub mod queue;
+pub mod routing;
 mod run_loop;
 mod task;
 
@@ -63,6 +64,7 @@ pub use io::SchedulerIo;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue};
+pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, home_scheduler};
 pub use task::Task;
 
 /// Recommended stack size for any OS thread that drives `Scheduler::run_one`
