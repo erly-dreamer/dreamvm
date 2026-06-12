@@ -125,7 +125,7 @@ state the op needs (detailed in "The two-half split" -- some ops touch
 | `register(name, pid)` / `unregister(name)` | `register_name` (`table.rs:2020`) / `unregister_name` (`table.rs:2069`). |
 | `whereis(name)` | `whereis_name(name_idx)` -> `Some(pid)` for `RegName::Pid` (`table.rs:2086`). |
 | `is_process_alive(pid)` | `ProcessTable::is_alive(pid)` for a local pid (`table.rs:1359`); `true` for a non-local pid (the owning node is authoritative, matching the trait contract + `global:where/1`). |
-| `is_local_pid(pid)` | `pid.node() == table.local_node()` (`table.rs:1037`), with the creation-counter check the trait permits. |
+| `is_local_pid(pid)` | `PidGenerator::is_local(pid)`: node name AND creation (incarnation) must both match this node, per OTP's `(sysname, creation)` identity rule. A same-name pid from a prior incarnation is not local. |
 | **`reply_gen_call(envelope, reply)`** | **The crux -- see below.** Enqueue `{Tag, Reply}` (or `[alias|Mref]`-tagged) into `envelope.from_pid`'s mailbox via `ProcessTable::send`. |
 | `reply_spawn_request(ref, response)` | Maps onto the existing `pending_dist_spawn_req_replies` queue (`table.rs:483`) -- the SPAWN_REPLY dispatch DREAM already does for `erpc`. Inert for `file_server_2`; load-bearing for the erpc host. |
 
@@ -532,16 +532,22 @@ the round-trip is provable before the file host lands.
    name-resolution path), and send in every routing form (local pid,
    local name, unregistered-name-fails, remote pid / remote name / alias).
 
-   **Two gaps surfaced (documented, each pinned by a `*_is_a_known_gap`
-   test that flips when the gap closes):**
+   **Gaps surfaced (documented; one closed, one pinned by a
+   `*_is_a_known_gap` test that flips when the gap closes):**
 
-   - *Creation-blind `is_local_pid`.* DREAM's `PidGenerator` stamps
-     creation `0` on every local pid and carries no node-creation value,
-     so the Tx classifies a same-node-name pid from a *different*
-     incarnation as local where OTP says not-local. Inert at N=1
-     single-incarnation. Fix is a `dreamvm-process` plumbing change
-     (thread the node creation into `PidGenerator` + the Tx comparison);
-     a follow-on chunk, out of the C5 lane.
+   - *Creation-blind `is_local_pid`.* **RESOLVED.** `PidGenerator` now
+     carries the running node's creation (incarnation) -- OTP's
+     `erts_this_node->creation` -- defaulting to `0` for a non-distributed
+     node and adopting the EPMD value via `set_creation()` at `setnode/2`.
+     Every minted pid stamps it, and `PidGenerator::is_local` (which
+     `DreamSubstrateTx::is_local_pid` defers to) checks BOTH node name AND
+     creation, per OTP's `(sysname, creation)` identity rule. A same-name
+     pid from a different incarnation now classifies not-local. The C5
+     conformance battery's `stale_incarnation_classifies_not_local` runs as
+     a real assertion in the identity tier (the `*_is_a_known_gap` test was
+     deleted). The creation-`0` default leaves the distribution ETF
+     encoder's wire-time creation-stamp path
+     (`dreamvm-distribution::local_identity`) unchanged.
    - *Name-target monitor DOWN object + noproc.* `HostOp::Monitor { Name }`
      resolves the name to a pid in `drain_host_ops` and records a
      pid-keyed monitor, so the DOWN that fires carries a pid object, never
@@ -831,9 +837,11 @@ capability they force is the next thing worth building.
   The de-risk spike for the supervisor/gen_server host loops and the
   regression guard for every host below. No new seam capability; pure
   proof. **Gate is GREEN for C7** -- identity / reply / full pid-target
-  signal tiers pass; the two gaps it surfaced (creation-blind
-  `is_local_pid`; name-target monitor DOWN object + noproc) are inert for
-  the Tier 1 pure-`'$gen_call'` hosts and are documented + pinned above.
+  signal tiers pass. Of the two gaps it surfaced, creation-blind
+  `is_local_pid` is now RESOLVED (creation-aware classification, see the
+  C5 gap note above); the remaining gap (name-target monitor DOWN object +
+  noproc) is inert for the Tier 1 pure-`'$gen_call'` hosts and documented +
+  pinned above.
 
 **Tier 1 -- pure `'$gen_call'` hosts (no new seam capability).** These
 are exactly `file_server_2`'s shape: a named `gen_server` that receives

@@ -37,16 +37,10 @@
 //! # Gaps the battery surfaces (documented, not worked around)
 //!
 //! The full gap list lives in `docs/design/node-substrate-over-process-table.md`
-//! (the C5 entry). The battery surfaces two genuine divergences, each pinned by
-//! an explicit "known gap" test so a future fix flips it (the test starts
-//! failing -- the trigger to delete it and re-enable the battery scenario):
+//! (the C5 entry). The battery surfaces one remaining divergence, pinned by an
+//! explicit "known gap" test so a future fix flips it (the test starts failing
+//! -- the trigger to delete it and re-enable the battery scenario):
 //!
-//! - **Creation-blind `is_local_pid`** ([`stale_incarnation_is_a_known_gap`]).
-//!   DREAM's `PidGenerator` stamps creation `0` on every local pid and carries
-//!   no node-creation value, so the Tx classifies a same-node-name pid from a
-//!   *different* incarnation as local. Inert at N=1 single-incarnation; closing
-//!   it is a `dreamvm-process` plumbing change (thread the node creation into
-//!   `PidGenerator` + the Tx comparison). Follow-on chunk.
 //! - **Name-target monitor DOWN object + noproc**
 //!   ([`name_target_down_object_is_a_known_gap`]). `HostOp::Monitor { Name }`
 //!   resolves the name to a pid in the drain, so the DOWN that fires carries a
@@ -83,7 +77,7 @@ use erly_node_substrate_conformance::{
     register_undefined_name_fails, register_whereis_unregister_round_trip,
     remote_pid_classifies_not_local_but_alive, reply_gen_call_returns_ok,
     reply_spawn_request_returns_ok, spawn_local_named_atomically_registers,
-    terminate_local_marks_pid_dead,
+    stale_incarnation_classifies_not_local, terminate_local_marks_pid_dead,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid as ErlPid, Ref as ErlRef};
 
@@ -656,18 +650,19 @@ fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
 /// `drain_host_ops` applies it, and the read-back comes from the authoritative
 /// `ProcessTable`.
 ///
-/// Runs every identity scenario the seam serves today. One scenario --
-/// `stale_incarnation_classifies_not_local` -- is held out and pinned as an
-/// explicit gap in [`stale_incarnation_is_a_known_gap`] below, because DREAM's
-/// `PidGenerator` stamps creation 0 on every local pid and the Tx's
-/// `is_local_pid` compares only the node atom, never the incarnation. Closing
-/// it is a `dreamvm-process` plumbing change (thread the node creation through
-/// `PidGenerator` so the Tx can compare it), flagged for a follow-on chunk.
+/// Runs every identity scenario the seam serves, including
+/// `stale_incarnation_classifies_not_local`: a same-node-name pid from a
+/// different incarnation (creation) must classify NOT local. This was a known
+/// gap (creation-blind `is_local_pid`) closed by threading the node creation
+/// through `PidGenerator` (it stamps the live creation onto minted pids and
+/// `is_local` compares both node and creation -- OTP's `(sysname, creation)`
+/// identity rule, `erl_node_tables.c`).
 #[test]
 fn dream_substrate_passes_identity_tier() {
     let mut subject = DreamConformance::new();
     fresh_spawn_classifies_local_and_alive(&mut subject);
     remote_pid_classifies_not_local_but_alive(&mut subject);
+    stale_incarnation_classifies_not_local(&mut subject);
     register_whereis_unregister_round_trip(&mut subject);
     terminate_local_marks_pid_dead(&mut subject);
     spawn_local_named_atomically_registers(&mut subject);
@@ -675,36 +670,6 @@ fn dream_substrate_passes_identity_tier() {
     register_dead_pid_fails(&mut subject);
     register_pid_with_existing_name_fails(&mut subject);
     register_non_local_pid_fails(&mut subject);
-}
-
-/// GAP (ADR 0015 C5): DREAM classifies a same-node-name pid from a *different*
-/// incarnation (creation) as local, where OTP / erly classify it not-local.
-///
-/// Root cause: `dreamvm_process::PidGenerator` stamps creation `0` on every
-/// local pid (`ErlPid::new(node, id, serial, 0)`) and carries no node-creation
-/// value, so `DreamSubstrateTx::is_local_pid` has nothing but the node atom to
-/// compare. This is inert for the v0.6 N=1 single-incarnation node (every live
-/// pid has creation 0), but it is a real divergence from the `NodeSubstrate`
-/// contract the conformance battery pins.
-///
-/// This test asserts the *current* (divergent) behaviour so the gap is visible
-/// and a future fix -- threading the node creation into `PidGenerator` + the Tx
-/// comparison -- flips this test (it starts failing, the trigger to delete it
-/// and re-enable the battery's `stale_incarnation_classifies_not_local`).
-#[test]
-fn stale_incarnation_is_a_known_gap() {
-    let mut subject = DreamConformance::new();
-    let (probe, _mb) = subject
-        .spawn_local(SpawnOptions::default())
-        .expect("spawn probe");
-    let stale = ErlPid::new(probe.node().clone(), 7, 0, probe.creation().wrapping_add(1));
-    assert!(
-        subject.is_local_pid(&stale),
-        "KNOWN GAP: DREAM classifies a stale-incarnation pid as local \
-         (PidGenerator is creation-blind); OTP would say not-local. \
-         Closing the gap flips this assertion -- see the C5 gap note in \
-         docs/design/node-substrate-over-process-table.md"
-    );
 }
 
 /// The reply tier: `reply_gen_call` (both Mref + Alias paths) and

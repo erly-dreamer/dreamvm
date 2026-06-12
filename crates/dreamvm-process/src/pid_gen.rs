@@ -37,6 +37,18 @@ const PID_ID_MAX: u32 = (1 << 28) - 1;
 /// uptime. After serial overflow (2^32 wraparounds of the 28-bit id space)
 /// the generator silently wraps -- this edge case does not arise in practice
 /// for processes that live shorter than years.
+///
+/// # Node incarnation (creation)
+///
+/// Each minted pid carries the running node's CREATION -- the incarnation
+/// value OTP keeps in `erts_this_node->creation` (`erl_node_tables.c`). A
+/// non-distributed node has creation `0` (matching `nonode@nohost`'s
+/// `am_Noname` / creation `0`); `setnode/2` adopts the EPMD-assigned value.
+/// The creation participates in pid IDENTITY: OTP resolves an incoming pid
+/// against the node table by `(sysname, creation)`, so a pid bearing this
+/// node's name but a DIFFERENT creation is a stale pid from a prior
+/// incarnation and is NOT local. The generator carries the live creation so
+/// [`is_local`](Self::is_local) can make that distinction.
 pub struct PidGenerator {
     /// Current `id` counter (28-bit range, wraps to 0).
     id: AtomicU32,
@@ -44,6 +56,11 @@ pub struct PidGenerator {
     serial: AtomicU32,
     /// The canonical node atom for this generator.
     node: Atom,
+    /// The running node's creation (incarnation). `0` until distribution
+    /// starts; set to the EPMD-assigned value by [`Self::set_creation`] at
+    /// `setnode/2` time. Interior-mutable so the shared `Arc<PidGenerator>`
+    /// can adopt the live creation without re-allocating the generator.
+    creation: AtomicU32,
 }
 
 impl PidGenerator {
@@ -56,6 +73,9 @@ impl PidGenerator {
             id: AtomicU32::new(1),
             serial: AtomicU32::new(0),
             node,
+            // A freshly-booted node is non-distributed: creation `0`, matching
+            // OTP's `erts_this_node->creation == 0` for `nonode@nohost`.
+            creation: AtomicU32::new(0),
         }
     }
 
@@ -75,6 +95,33 @@ impl PidGenerator {
         &self.node
     }
 
+    /// The running node's creation (incarnation) this generator stamps onto
+    /// every PID. `0` for a non-distributed node; the EPMD-assigned value
+    /// after [`Self::set_creation`].
+    pub fn creation(&self) -> u32 {
+        self.creation.load(Ordering::Relaxed)
+    }
+
+    /// Adopt the node's live creation (incarnation), as `setnode/2` does in
+    /// OTP (`erts_set_this_node`, `dist.c:5036`). Called when distribution
+    /// starts and the EPMD-assigned creation becomes known; from that point
+    /// every minted pid carries it, and [`Self::is_local`] rejects pids from a
+    /// prior incarnation. Idempotent and safe to call on the shared `Arc`.
+    pub fn set_creation(&self, creation: u32) {
+        self.creation.store(creation, Ordering::Relaxed);
+    }
+
+    /// Classify a pid as local to THIS node incarnation.
+    ///
+    /// A pid is local iff its node name AND its creation both match this
+    /// generator's -- OTP's identity rule (`is_internal_pid` resolves against
+    /// `erts_this_node`, which is keyed on `(sysname, creation)`,
+    /// `erl_node_tables.c`). A pid bearing this node's name but a DIFFERENT
+    /// creation is a stale pid from a prior incarnation and is NOT local.
+    pub fn is_local(&self, pid: &ErlPid) -> bool {
+        pid.node() == &self.node && pid.creation() == self.creation()
+    }
+
     /// Issue the next unique PID.
     ///
     /// Atomically increments the id counter. When id overflows past
@@ -85,6 +132,12 @@ impl PidGenerator {
     /// to bump the serial. At v0.2 the generator is typically accessed from
     /// a single scheduler thread, so the relaxed path is the common case.
     pub fn next(&self) -> ErlPid {
+        // Every minted pid carries the node's live creation (incarnation) so
+        // it classifies as local to THIS incarnation and not a prior one. A
+        // non-distributed node stamps creation `0`, which the distribution
+        // ETF encoder still recognises as "locally minted, stamp the live
+        // EPMD creation at wire-encode time" (local_identity.rs).
+        let creation = self.creation.load(Ordering::Relaxed);
         // Fetch-increment the id.
         let id = self.id.fetch_add(1, Ordering::Relaxed);
         if id > PID_ID_MAX {
@@ -94,10 +147,10 @@ impl PidGenerator {
                 .id
                 .compare_exchange(id + 1, 1, Ordering::AcqRel, Ordering::Relaxed);
             let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-            ErlPid::new(self.node.clone(), 1, serial + 1, 0)
+            ErlPid::new(self.node.clone(), 1, serial + 1, creation)
         } else {
             let serial = self.serial.load(Ordering::Relaxed);
-            ErlPid::new(self.node.clone(), id, serial, 0)
+            ErlPid::new(self.node.clone(), id, serial, creation)
         }
     }
 }
@@ -126,6 +179,54 @@ mod tests {
             "successive PIDs must have increasing ids"
         );
         assert!(p2.id() < p3.id());
+    }
+
+    #[test]
+    fn minted_pid_carries_zero_creation_on_a_fresh_node() {
+        let pid_gen = PidGenerator::local();
+        assert_eq!(
+            pid_gen.creation(),
+            0,
+            "a non-distributed node has creation 0 (nonode@nohost / am_Noname)"
+        );
+        assert_eq!(
+            pid_gen.next().creation(),
+            0,
+            "minted pids stamp the generator's creation"
+        );
+    }
+
+    #[test]
+    fn set_creation_is_stamped_onto_subsequent_pids() {
+        let pid_gen = PidGenerator::local();
+        pid_gen.set_creation(42);
+        assert_eq!(pid_gen.creation(), 42);
+        assert_eq!(
+            pid_gen.next().creation(),
+            42,
+            "after setnode the generator stamps the EPMD-assigned creation"
+        );
+    }
+
+    #[test]
+    fn is_local_requires_matching_node_and_creation() {
+        let pid_gen = PidGenerator::local();
+        let mine = pid_gen.next();
+        assert!(pid_gen.is_local(&mine), "a freshly-minted pid is local");
+
+        // Same node name, DIFFERENT creation: a stale pid from a prior
+        // incarnation. OTP keys node identity on (sysname, creation), so this
+        // is NOT local.
+        let stale = ErlPid::new(mine.node().clone(), mine.id(), mine.serial(), 1);
+        assert!(
+            !pid_gen.is_local(&stale),
+            "a same-name pid with a different creation is a prior incarnation, not local"
+        );
+
+        // A different node name is likewise not local.
+        let other_node = "other@host".parse::<Atom>().expect("valid atom");
+        let remote = ErlPid::new(other_node, 1, 0, 0);
+        assert!(!pid_gen.is_local(&remote), "a remote-node pid is not local");
     }
 
     #[test]

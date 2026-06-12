@@ -374,7 +374,12 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn is_local_pid(&self, pid: &Pid) -> bool {
-        pid.node() == self.pid_gen.node()
+        // Local iff BOTH the node name AND the creation (incarnation) match
+        // this node's generator. A same-name pid from a different incarnation
+        // is a stale pid, not local -- OTP keys node identity on
+        // `(sysname, creation)` (`erl_node_tables.c`). The generator owns the
+        // live creation; defer the whole identity check to it.
+        self.pid_gen.is_local(pid)
     }
 
     fn reply_gen_call(

@@ -321,13 +321,21 @@ fn local_pid_and_ref_are_unique_and_node_scoped() {
 }
 
 #[test]
-fn is_local_pid_compares_node() {
+fn is_local_pid_compares_node_and_creation() {
     let (sub, _rx) = substrate();
     assert!(sub.is_local_pid(&test_pid(1)), "same-node pid is local");
     let remote = Pid::new(atom("other@host"), 1, 0, 0);
     assert!(
         !sub.is_local_pid(&remote),
         "different-node pid is not local"
+    );
+    // Same node name but a DIFFERENT creation: a stale pid from a prior
+    // incarnation. OTP keys node identity on `(sysname, creation)`, so this is
+    // NOT local even though the node atom matches.
+    let stale = Pid::new(atom(NODE), 1, 0, 1);
+    assert!(
+        !sub.is_local_pid(&stale),
+        "same-node pid with a different creation is a prior incarnation, not local"
     );
 }
 

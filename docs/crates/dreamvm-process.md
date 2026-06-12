@@ -173,6 +173,19 @@ Exit signal semantics cited from OTP source:
   ADR-0014-safe: it is not the mutable runtime state ADR 0014 forbids
   sharing. `with_arc_pid_gen` is the `Arc` constructor; `with_pid_gen` still
   takes a `PidGenerator` by value (wrapping it internally).
+  - **Node creation (incarnation).** The generator carries the running
+    node's creation -- OTP's `erts_this_node->creation`
+    (`erl_node_tables.c`). `0` for a non-distributed node (matching
+    `nonode@nohost` / `am_Noname`); `set_creation()` adopts the
+    EPMD-assigned value at `setnode/2` time (interior-mutable, safe on the
+    shared `Arc`). Every minted pid stamps it. `is_local(pid)` classifies a
+    pid as local iff its node name AND creation both match -- a same-name
+    pid from a different incarnation is a stale pid and is NOT local, per
+    OTP's `(sysname, creation)` identity rule. `DreamSubstrateTx::is_local_pid`
+    defers to this (closes C5 gap 1: creation-aware classification). The
+    creation-`0` default keeps the distribution ETF encoder's "locally
+    minted, stamp the live EPMD creation at wire time" path
+    (`dreamvm-distribution::local_identity`) unchanged.
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.
