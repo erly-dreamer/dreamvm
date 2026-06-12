@@ -234,6 +234,62 @@ the C4 chunk):
   `file_server` (a deliberate, sequenced swap that retires the interp intercept +
   the OTP `file_server` boot child together -- not a C4 deliverable). C4 proves
   the file foundation is OTP-faithful on the path real code takes today.
+
+#### C7 -- `code_server` query host + supervisor: LANDED
+
+`SupervisedCodeHost` (`src/code_host.rs`) is the C7 wiring: the second
+in-process host on the `NodeSubstrate` seam, proving the seam is generic at
+zero new-seam cost (ADR 0015 roadmap Tier 1). It mirrors `SupervisedFileHost`
+exactly -- a `RustProcess` supervisor whose `ProcessTable` pid `code_server`
+binds to, a tokio drive task owning the erly `erly_code_host_core::CodeHost` +
+a `DreamSubstrateTx`, and the same two-step `new()` / `start()` mint-then-
+Register construction. Inbound `'$gen_call'` / `{code_call, ...}` terms land
+in the supervisor's mailbox, `handle_message` forwards them to the drive task,
+the host dispatches against its read-only snapshot table, and replies cross
+back over the `HostOp` channel: `HostOp::Send` (`{code_server, Reply}`, the
+`code_call` path) or `HostOp::Reply` (gen_call).
+
+**What it serves -- the read-only query protocol.** The erly `CodeHost` is the
+*query* half of OTP's `code_server`: `get_object_code/{Module}` and the
+bare-atom `all_loaded`, over both the internal `{code_call, CallerPid, Req}`
+protocol (the exact `code_server:call/1` path, `code_server.erl:160-170`) and a
+`gen_server:call` envelope. `is_loaded` is deliberately no-reply over both
+(OTP serves it as a direct ETS lookup, bypassing the gen_server -- the
+`code_server.erl:373-375` catch-all). This closes the gap that DREAM had no
+`code_server` process to answer peer / `rpc:call` code queries.
+
+**The dynamic-load front door stays scheduler-side (ADR 0010 reconciled).**
+`code:load_binary/3` / `code:ensure_loaded/1` / `code:delete/1` / `purge` are
+NOT served by this host, by design. erly's `CodeHost` core is read-only and
+explicitly defers dynamic loading (`erly-code-host-core.md`), and the actual
+DREAM loading machinery (parse -> `dreamvm_ir::lower` -> dispatch-table
+`register_module` -> on_load run-loop chain, plus soft/hard purge) is
+irreducibly scheduler-thread work needing `&mut Scheduler` (ADR 0014). DREAM
+already has the complete dynamic-load front door: the scheduler-owned
+`Arc<Mutex<dreamvm_code_server::CodeServer>>` reached BIF-side
+(`Scheduler::ensure_module_loaded`, the `code:*` BIFs, the boot path). So the
+front-door split is: **the `CodeServer` is the authoritative backend; this host
+is the gen_server/`code_call` query facade**, reading a `ModuleEntry` snapshot
+projected out of that registry. No second code-loading path. Moving the dynamic
+surface onto the host is gated on the erly dynamic-op extension + the C10
+`SubstrateQuery` scheduler-callback hatch (so the drive task can lower +
+register under `&mut`); both flagged in `code_host.rs`, neither faked.
+
+**`soft_purge` / `check_process_code` -> O4d.** The erly host exposes no purge
+op, so C7 wires no purge path and neither regresses nor relies on
+`CodeServer::soft_purge`'s known-non-conservative `spawn_intent` proxy. The
+live-frame-correct scan lands in O4d (the introspection substrate); when the
+dynamic surface eventually moves onto the host, the purge path wires the O4d
+call.
+
+**Real-`.beam` proof.** `tests/code_server_roundtrip.rs` compiles a module with
+the `mise`-pinned `erlc` (29.0.1), serves its bytes through the host over the
+`{code_call, ...}` protocol, then parses + lowers + registers + RUNS the served
+bytes (`c7_target:answer/0 -> 42`) -- proving the host returns runnable
+bytecode, not an opaque blob. A second leg drives `all_loaded` through
+`reply_gen_call`. Like C3 the round-trip test takes `dreamvm-sched` (+ loader /
+ir) as dev-deps only; production never edges host-runtime -> sched.
+
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it
@@ -255,6 +311,16 @@ the C4 chunk):
 - `erly-pg-host-tokio` (workspace) -- the host scope server being adapted, plus
   the erly types its API speaks: `erly-node-tokio` (`Node`, `AsyncMailbox`,
   `MailboxEvent`), `erly-etf` (`Term`), `erly-symbols` (`Pid` / `Ref` / `Atom`).
+- `erly-file-host-core` (workspace, ADR 0015 C3) -- the substrate-generic
+  `file_server_2` host DREAM drives directly (BYO substrate; NOT the
+  `-blocking` / `-tokio` bridges).
+- `erly-code-host-core` (workspace, ADR 0015 C7) -- the substrate-generic
+  read-only `code_server` query host (`get_object_code` / `all_loaded` /
+  `is_loaded`), same BYO rationale as the file host.
+- `dreamvm-node-substrate` / `dreamvm-etf` / `dreamvm-process` (ADR 0015 C3/C7)
+  -- the `DreamSubstrateTx` + `HostOp` the drive tasks push, the etf <-> DREAM
+  term conversion at the mailbox boundary, and the `PidGenerator` the substrate
+  mints from.
 - `tokio` (workspace) -- runtime handle (`block_on` for query replies, `spawn`
   for the host task) + channels for the async<->sync bridge.
 - `thiserror` (workspace) -- the `HostRuntimeError` enum.

@@ -49,12 +49,14 @@
 
 #![forbid(unsafe_code)]
 
+mod code_host;
 mod command;
 mod error;
 mod file_host;
 mod handle;
 mod task;
 
+pub use code_host::{CodeHostInbound, SupervisedCodeHost};
 pub use command::{HostCommand, HostEvent, PgOutbound};
 pub use error::HostRuntimeError;
 pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost};

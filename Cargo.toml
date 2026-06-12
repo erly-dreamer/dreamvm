@@ -109,6 +109,9 @@ erly-file = { path = "../erly/crates/erly-file" }
 # v0.5 Phase 1: erly-file-host-core's std::fs handler set + std::io::Error ->
 # PosixError mapping (consumed via the pub `fs_ops` / `posix` modules).
 erly-file-host-core = { path = "../erly/crates/erly-file-host-core" }
+# ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
+# drives over the NodeSubstrate seam (get_object_code / all_loaded / is_loaded).
+erly-code-host-core = { path = "../erly/crates/erly-code-host-core" }
 # Phase 1 tempdir support for dreamvm-bif-file dev-deps.
 tempfile = "3"
 erly-beam-format = { path = "../erly/crates/erly-beam-format" }

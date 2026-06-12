@@ -1,7 +1,9 @@
 # NodeSubstrate over ProcessTable -- the Chain-A keystone seam
 
-Status: Design accepted (ADR 0015). C1-C6 LANDED (C5 conformance hook
-green; two name-target / incarnation gaps documented below). C7+ next.
+Status: Design accepted (ADR 0015). C1-C7 LANDED (C5 conformance hook
+green; two name-target / incarnation gaps documented below; C7 is the
+read-only code_server query host -- the dynamic-load front door stays
+scheduler-side per ADR 0010, see the C7 entry). C8+ next.
 Date: 2026-06-12
 
 ## What this is
@@ -826,18 +828,73 @@ delivers into the caller's mailbox). The marginal cost of each is its
 erly host crate + a drive task in `dreamvm-host-runtime` + a name
 registration -- no `HostOp` change, no trait change.
 
-- **C7 -- code host (`erly-code-host-core`).** Highest value. DREAM
-  already loads on-disk `.beam` lazily via the runtime code path (ADR
-  0010), so basic loading is not the gap. The code host unblocks the
-  *OTP `code_server` protocol*: `code:load_binary/3` (in-memory module
-  injection -- `meck`, `cover`, hot-loaded escripts),
-  `code:delete/1` + `code:purge/1` + `code:soft_purge/1` (the Phoenix
-  rolling-reload headline -- live-frame-aware purge), `code:ensure_loaded`
-  and the `erl_prim_loader` boot path. It calls `is_local_pid` + `send`
-  (to reply `{code_server, Reply}`) + `reply_gen_call`
-  (`erly-code-host-core/src/host.rs:232,238`); all three are built.
-  Seam needs: **none new.** Unblocks backlog "Code loading" + the
-  `soft_purge`/`check_process_code` live-frame item.
+- **C7 -- code host (`erly-code-host-core`). LANDED**
+  (`dreamvm-host-runtime/src/code_host.rs`,
+  `SupervisedCodeHost`). The supervisor + drive-task topology mirrors
+  `SupervisedFileHost` exactly: a `RustProcess` whose pid `code_server`
+  binds to, a tokio drive task owning the erly `CodeHost` + a
+  `DreamSubstrateTx`, replies via `HostOp::Send`
+  (`{code_server, Reply}` for the `{code_call, ...}` protocol) and
+  `HostOp::Reply` (gen_call). It calls `is_local_pid` + `send` +
+  `reply_gen_call` -- all built. Seam needs: **none new.**
+
+  **What it serves vs the original scope note.** The erly `CodeHost` is
+  the **read-only** *query* half of OTP's `code_server`:
+  `get_object_code/{Module}` -> `{Module, Binary, Filename}` | `error`,
+  the bare-atom `all_loaded` -> `[{Module, Filename}]`, over BOTH the
+  internal `{code_call, CallerPid, Req}` protocol (the exact
+  `code_server:call/1` path, `code_server.erl:160-170`) and a
+  `gen_server:call` `'$gen_call'` envelope. `is_loaded` is deliberately
+  no-reply over both protocols (OTP serves it as a direct ETS lookup,
+  `code.erl:755` -> `code_server.erl:75-79`; the gen/code-call paths hit
+  the `:373-375` catch-all). This is the `rpc:call` / peer code-query
+  protocol DREAM previously had **no `code_server` process to answer** --
+  the gap C7 closes.
+
+  **The dynamic-load front door stays scheduler-side (ADR 0010
+  reconciled).** The original C7 note above optimistically listed
+  `code:load_binary/3` / `code:delete/1` / `code:purge/1` /
+  `code:soft_purge/1` / `code:ensure_loaded` as host work. They are NOT,
+  and cannot be, served by this host as built, for two compounding
+  reasons: (1) erly's `CodeHost` core is read-only and explicitly defers
+  dynamic loading (`erly-code-host-core.md`, "Deferred: dynamic loading /
+  unloading; trigger: a consumer needing hot-load via a custom
+  protocol") -- adding dynamic ops is an erly-pool change; (2) the actual
+  DREAM loading machinery (parse -> `dreamvm_ir::lower` -> dispatch-table
+  `register_module` -> the on_load run-loop chain, plus
+  soft/hard purge) is irreducibly scheduler-thread work needing
+  `&mut Scheduler` (ADR 0014: the `ProcessTable` and run loop are owned
+  by-value, never off a tokio task). DREAM **already** has a complete
+  dynamic-load front door: the scheduler-owned
+  `Arc<Mutex<dreamvm_code_server::CodeServer>>`, reached BIF-side
+  (`Scheduler::ensure_module_loaded`, the `code:*` BIFs, the boot path).
+  The right design, taken: **the `CodeServer` is the authoritative
+  backend; this host is the gen_server/`code_call` *query* facade**,
+  reading from a `ModuleEntry` snapshot projected out of that registry.
+  No second code-loading path is introduced; `load_binary`/`delete`/
+  `ensure_loaded` keep their existing correct BIF-side path. Moving the
+  *dynamic* surface onto the host (so meck/cover/escript hot-load could
+  drive it through `gen_server:call`) is gated on (a) the erly dynamic-op
+  extension and (b) the **C10 `SubstrateQuery` scheduler-callback escape
+  hatch** (so the drive task can ask the scheduler to lower + register
+  under `&mut` and get the result back -- the push-only `HostOp` channel
+  cannot). Both are flagged, neither faked.
+
+  **`soft_purge` / `check_process_code` -> O4d.** The erly `CodeHost`
+  exposes no purge op, so C7 wires no purge path and neither regresses
+  nor relies on `CodeServer::soft_purge`'s known-non-conservative
+  `spawn_intent` proxy (`registry.rs` module doc). The live-frame-correct
+  scan that purge depends on is **O4d** (the introspection substrate);
+  when the dynamic surface eventually moves onto the host per the C10
+  hatch, the purge path wires the O4d call. Until then, purge stays on
+  the BIF-side `CodeServer` path with today's proxy.
+
+  Real-`.beam` proof: `code_server_roundtrip.rs` compiles a module with
+  the pinned `erlc`, serves its bytes through the host over the
+  `{code_call, ...}` protocol, then parses + lowers + registers + RUNS
+  the served bytes (`c7_target:answer/0 -> 42`), proving the host returns
+  runnable bytecode; a second leg drives `all_loaded` through
+  `reply_gen_call`.
 
 - **C8 -- io host (`erly-io-host-core`).** Second. The `user` /
   `standard_io` server: `'$gen_call'`-shaped `io_request`s
@@ -921,7 +978,7 @@ hook guards it.
 | --- | --- | --- | --- |
 | C5 (done) | conformance hook | none | C4 (done) |
 | C6 (done) | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
-| C7 | code | none | C5 |
+| C7 (done) | code (read-only query host) | none | C5 |
 | C8 | io | `HostOp::Send { from }` (Decision 2a) | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
 | C10 | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) | C5 |

@@ -34,6 +34,10 @@ erly-node-substrate = { workspace = true }
 # ADR 0015 C3: the substrate-generic file_server_2 host DREAM drives directly
 # (NOT erly-file-host-tokio/-blocking; DREAM is the BYO-substrate runtime).
 erly-file-host-core = { workspace = true }
+# ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
+# drives directly (get_object_code / all_loaded / is_loaded), same BYO rationale
+# as the file host -- DREAM consumes erly-code-host-core, not the bridge crates.
+erly-code-host-core = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.
@@ -58,6 +62,12 @@ dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Reading the round-trip reply out of the caller's mailbox (RecvResult).
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+# ADR 0015 C7 round-trip test: parse + lower the .beam bytes the code host
+# served and run the loaded module, proving the served bytes are runnable
+# bytecode (the "real .beam" leg). Dev-only; the 8->6 edges are downward and
+# exempt from check-layers per ADR 0001.
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-ir = { path = "../dreamvm-ir" }
 
 [lints]
 workspace = true

@@ -1581,12 +1581,15 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-distribution",
  "dreamvm-etf",
+ "dreamvm-ir",
+ "dreamvm-loader",
  "dreamvm-mailbox",
  "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-rust-process",
  "dreamvm-sched",
  "dreamvm-term",
+ "erly-code-host-core",
  "erly-etf",
  "erly-file-host-core",
  "erly-node-substrate",
@@ -2079,6 +2082,16 @@ name = "erly-boot-script"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
  "erly-symbols",
  "thiserror",
 ]
