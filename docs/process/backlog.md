@@ -1521,29 +1521,28 @@ direction already settled.
   `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM
   compile error. Unverified -- probe first, same family as the
   is_record landing.
-- **Match-spec list construction compiles as Literal.** OTP's
-  `dmc_expr` routes lists through `dmc_list` (`erl_db_util.c:5610`,
-  fn at :4269), compiling each element; DREAM's `compile_expr`
-  treats a list as `Literal`. Consequence: body `[['$1','$2']]`
-  returns the literal atoms `'$1','$2'` instead of bound values --
-  a SILENT wrong-result divergence on pure-BEAM input; list elements
-  containing OTP-illegal forms also compile silently where OTP
-  raises badarg. Surfaced by the 2026-06-12 truth-semantics review;
-  probe-first chunk, same family.
-- **Match-spec body do_catch probe vectors** (for the queued
-  body-'EXIT' chunk): body `{'and',true,5}` / `{'or',true,5}` /
-  `{'xor',true,5}` -> `['EXIT' x4]`; body `{'not','$2'}` over
-  `true/false/5/[1,2]` rows -> `[false,true,'EXIT','EXIT']`
-  (probed 2026-06-12).
-- **Match-spec body error model: OTP substitutes `'EXIT'` per
-  failing instruction, DREAM excludes the row.** OTP body eval runs
-  under `do_catch` (`erl_db_util.c` matchCatch at :5677, FAIL_TERM =
-  `am_EXIT` at :2241): `[{is_record,'$1',42,3}]` body yields
-  `['EXIT','EXIT','EXIT']`, `{{a,{hd,'$1'}}}` yields `{a,'EXIT'}`
-  (probed on 29.0.1). Pre-existing (`[{hd,'$1'}]` bodies diverge
-  today, predates the DBIF_ALL lift); fix = thread a do_catch
-  equivalent through `eval_expr`/`eval_guard`. Documented loudly
-  in-test; deserves its own chunk.
+- ~~**Match-spec list construction compiles as Literal.**~~ RESOLVED
+  (dmc_list chunk; the compile path landed earlier and the
+  dmc_list x do_catch interaction was pinned 2026-06-12). A list in
+  expression/body position now compiles each element via the
+  `Expr::List` path (mirroring OTP `dmc_list`), so `[['$1','$2']]`
+  returns the BOUND values, all-literal `[a,b,c]` still produces the
+  literal list, and a failing element yields `'EXIT'` per the body
+  do_catch model. Live-OTP-confirmed: `[[{hd,'$1'},foo]]` over
+  `{not_a_list}` -> `[['EXIT',foo]]`. Tests in `match_spec.rs`.
+- ~~**Match-spec body do_catch probe vectors / body error model: OTP
+  substitutes `'EXIT'` per failing instruction.**~~ RESOLVED
+  (do_catch chunk, 2026-06-12). `eval_expr_body` implements OTP's
+  `matchCatch` (`erl_db_util.c:5677`, FAIL_TERM `am_EXIT` :2241):
+  body eval now substitutes `'EXIT'` per failing instruction and keeps
+  the row (recursing into tuples/lists for element-level substitution),
+  while GUARDS still drop the row on failure. Live-OTP-confirmed
+  matrix: `[{is_record,'$1',42,3}]` -> `['EXIT' x3]`; `{{a,{hd,'$1'}}}`
+  -> `{a,'EXIT'}`; `{'and'|'or'|'xor',true,5}` -> `['EXIT' x4]`;
+  `{'not','$2'}` over `true/false/5/[1,2]` -> `[false,true,'EXIT','EXIT']`;
+  `binary_part` OOB -> `['EXIT']`. 311 lib + 144 oracle tests.
+  Residual: `ets:match_spec_run/2` (registry path, no caller pid) still
+  guard-fails `self/0`/`node/0` -- see the guard_tab entry below.
 - **Match-spec remaining `guard_tab[]` entries**: DONE (guard-set
   completion chunk, 2026-06-12). `is_integer/3`, `is_bitstring/1`,
   `map_get/2`, `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`,

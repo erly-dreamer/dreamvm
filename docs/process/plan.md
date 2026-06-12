@@ -104,11 +104,13 @@ So the v0.6 perf priorities are now CONFIRMED + MEASURED:
    bounded parity/gap-fill + perf-harness chunks still parallelize and
    are being swept 4-wide as a secondary stream.
 
-Perf-harness follow-ups: `fib` fixture (DONE) and peak-RSS measurement
-(DONE) landed this session. IN PROGRESS: `gen_server` workload via a
-multi-module headless runner (`dream run` has no lazy code-server ->
-cross-module `undef`). Still open: an in-VM erl-side timer to replace
-the `[C-floor]` lower bounds.
+Perf-harness follow-ups: `fib` fixture, peak-RSS measurement, AND the
+`gen_server` workload (via lazy code-server on the `dream run` headless
+path -- `Vm::configure_code_path`) all landed this session. The perf
+oracle now covers 5 workloads; gen_server is 66x FAIL [C-floor],
+consistent with ring/fib -- the dispatch loop is the shared bottleneck
+across every non-bignum workload. Still open: an in-VM erl-side timer
+to replace the `[C-floor]` lower bounds.
 
 Orchestration mechanics (disk-route heavy builds; orchestrator
 reviews since worktree agents can't self-dispatch one; verify each
