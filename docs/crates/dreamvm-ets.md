@@ -240,7 +240,7 @@ is deferred.
   `is_integer/3` (range form), `is_bitstring/1`, `map_get/2`,
   `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`, and the
   `self/0` special form (needs process context).
-  **Known semantic divergence** (probed on OTP 29.0.1, queued in
+  **Known semantic divergences** (probed on OTP 29.0.1, queued in
   `backlog.md`): OTP body evaluation runs under `do_catch` and
   substitutes `'EXIT'` per failing instruction while keeping the row
   (DREAM excludes the row). The `matchTrue` truthiness divergence and

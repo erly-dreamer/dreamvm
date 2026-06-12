@@ -1708,13 +1708,19 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
             Some(crate::table::atom_term(if b { "true" } else { "false" }))
         }
 
-        // Short-circuit special forms. Non-last operands must be exactly
-        // `true` (continue) or `false`/`true` (short-circuit); anything else
-        // FAILs (matchAndAlso/matchOrElse, erl_db_util.c:2715-2742). The
-        // LAST operand's value flows through unchecked (dmc_andalso emits a
+        // Short-circuit special forms. Non-last operands must be exact
+        // booleans: for `andalso`, `false` short-circuits to `false` and
+        // `true` continues; for `orelse`, `true` short-circuits to `true`
+        // and `false` continues; anything else FAILs
+        // (matchAndAlso/matchOrElse, erl_db_util.c:2715-2742). The LAST
+        // operand's value flows through unchecked (dmc_andalso emits a
         // plain matchJump for it) -- probed on OTP 29.0.1: body
-        // [{'andalso',true,5}] -> 5, [{'orelse',false,5}] -> 5. The
-        // compiler guarantees 1+ operands, so split_last() cannot fail.
+        // [{'andalso',true,5}] -> 5, [{'orelse',false,5}] -> 5.
+        //
+        // The compiler guarantees 1+ operands; `split_last()?` is a
+        // guard-fail safety net for callers that build a `MatchSpec`
+        // directly without going through `compile_match_spec` (same
+        // pattern as the `Expr::Var` arm above).
         Expr::AndAlso(operands) => {
             let (last, init) = operands.split_last()?;
             for e in init {
@@ -4283,6 +4289,11 @@ mod tests {
         assert_eq!(run_kv_guard(vec![atom("true")], int(7)), Some(int(7)));
         assert_eq!(run_kv_guard(vec![int(5)], int(7)), None);
 
+        // A bare {const, V} guard element is legal too (probed:
+        // [{const,true}] selects all rows).
+        let const_true = tuple(vec![atom("const"), atom("true")]);
+        assert_eq!(run_kv_guard(vec![const_true], int(7)), Some(int(7)));
+
         // A bare variable guard element: passes only the row whose value is
         // exactly 'true'.
         assert_eq!(
@@ -4367,8 +4378,10 @@ mod tests {
 
     #[test]
     fn guard_and_or_are_variadic() {
-        // dmc_and/dmc_or accept 1+ operands (tuple arity >= 2); zero operands
-        // is a compile error ("Special form 'and' called without arguments").
+        // dmc_and/dmc_or/dmc_andalso/dmc_orelse accept 1+ operands (tuple
+        // arity >= 2); zero operands is a compile error ("Special form 'and'
+        // called without arguments", the `a < 2` checks). Probed on OTP
+        // 29.0.1: {'and'}, {'andalso'}, and {'orelse'} guards all badarg.
         let and3 = tuple(vec![atom("and"), atom("true"), atom("true"), atom("true")]);
         assert_eq!(run_kv_guard(vec![and3], int(7)), Some(int(7)));
 
@@ -4379,7 +4392,7 @@ mod tests {
         assert_eq!(run_kv_guard(vec![or3], int(7)), Some(int(7)));
 
         let head = tuple(vec![atom("$1"), atom("$2")]);
-        for op in ["and", "or"] {
+        for op in ["and", "or", "andalso", "orelse"] {
             let spec_term = build_spec(
                 head.clone(),
                 vec![tuple(vec![atom(op)])],
