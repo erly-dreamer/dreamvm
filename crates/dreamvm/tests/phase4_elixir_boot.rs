@@ -213,7 +213,7 @@ fn phase4_application_ensure_all_started_elixir() {
     // Chain A #36 item 4: running checks via `ac_tab` lookup of
     // `{application_master, AppName}` (OTP `application_controller.erl:462`).
     let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.controller_pid().clone();
+    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
         is_app_running(ets, &atoms, &caller_pid, "elixir"),
         "phase4 probe: apply returned normally but elixir is NOT running \

@@ -182,7 +182,7 @@ fn phase3_application_ensure_all_started_kernel() {
     // (OTP `application_controller.erl:462`), matching how the real AC tracks
     // running apps.
     let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.controller_pid().clone();
+    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
         is_app_running(ets, &atoms, &caller_pid, "kernel"),
         "phase3 probe: apply returned normally but kernel is NOT running \

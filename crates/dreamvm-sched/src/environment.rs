@@ -1,8 +1,24 @@
 //! Per-VM `Environment` -- the shared state that all schedulers in a VM
 //! instance will eventually reference via `Arc<Environment>`.
 //!
-//! Chunk 2 of the multi-scheduler readiness series converts the three boot-time
-//! scalar fields to interior-mutable types:
+//! ## Global lock ordering
+//!
+//! To prevent deadlock, locks must always be acquired in this fixed order:
+//!
+//!   `Scheduler::controllers` (outermost) → `Environment::ets_registry` →
+//!   `Environment::code_server` → `Environment::code_path` →
+//!   `Environment::modules` (innermost)
+//!
+//! Any acquisition that inverts this order is a deadlock. The `controllers`
+//! mutex lives on `Scheduler`, not `Environment`, but it is the outermost
+//! lock in the global chain; never acquire it while holding any
+//! `Environment` lock. See `Scheduler::controllers` field doc and
+//! `docs/design/scheduler-environment-decomposition.md` Chunk 6.
+//!
+//! ## Chunk history
+//!
+//! Chunk 2 converts the three boot-time scalar fields to interior-mutable
+//! types:
 //!
 //! - `boot_mode`: `AtomicBootMode` (an `AtomicU8` newtype); load/store use
 //!   `Ordering::Relaxed` because these scalars are independent config values
@@ -16,7 +32,7 @@
 //!   to avoid adding a new dependency (the design doc, Open Question 1,
 //!   defaults to `RwLock<Arc<T>>` unless a benchmark shows it matters).
 //!
-//! See `docs/design/scheduler-environment-decomposition.md` Chunk 2 for the
+//! See `docs/design/scheduler-environment-decomposition.md` for the
 //! full rationale and migration sequence.
 
 use std::sync::{

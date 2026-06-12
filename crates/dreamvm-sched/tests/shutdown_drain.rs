@@ -149,8 +149,8 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
 
     // Register the process as the master of a permanent application.
     {
-        let (ctrl, _ets) = sched.application_env_mut();
-        ctrl.record_started(
+        let (mut ctrl, _ets) = sched.application_env_mut();
+        ctrl.ac.record_started(
             "testapp",
             StartType::Permanent,
             master_pid.clone(),
@@ -348,8 +348,8 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
         let mod_atom = Term(Repr::Atom(mod_idx));
         let fun_atom = Term(Repr::Atom(atoms.intern("run").expect("intern")));
         let val = Term(Repr::Tuple(vec![mod_atom, fun_atom]));
-        let (ctrl, ets_lock) = sched.application_env_mut();
-        ctrl.set_env(
+        let (mut ctrl, ets_lock) = sched.application_env_mut();
+        ctrl.ac.set_env(
             "kernel",
             key,
             val,
@@ -408,8 +408,8 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
             atoms.intern("shutdown_timeout").expect("intern"),
         ));
         let val = Term::from(50i64);
-        let (ctrl, ets_lock) = sched.application_env_mut();
-        ctrl.set_env(
+        let (mut ctrl, ets_lock) = sched.application_env_mut();
+        ctrl.ac.set_env(
             "kernel",
             key,
             val,

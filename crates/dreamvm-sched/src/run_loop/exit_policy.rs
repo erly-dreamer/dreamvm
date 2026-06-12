@@ -98,10 +98,13 @@ impl Scheduler {
             dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
-        let (app_name, down) = self
-            .controllers
-            .ac
-            .master_exited(exited_pid, reason_atom.as_deref())?;
+        // Lock controllers (outermost lock), call master_exited, then drop the
+        // guard before calling deliver_node_teardown which also locks controllers.
+        // Lock ordering: controllers (outermost) -> no inner locks held here.
+        let (app_name, down) = {
+            let mut ctrl = self.controllers.lock().expect("controllers lock poisoned");
+            ctrl.ac.master_exited(exited_pid, reason_atom.as_deref())?
+        };
         if !down {
             return None;
         }
@@ -141,11 +144,18 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
-        let masters = self.controllers.ac.drain_running_masters();
+        // Lock controllers, extract the masters list and the controller pid,
+        // then drop the guard before any further self access.
+        // Lock ordering: controllers (outermost) -> no inner locks held here.
+        let (masters, controller) = {
+            let mut ctrl = self.controllers.lock().expect("controllers lock poisoned");
+            let masters = ctrl.ac.drain_running_masters();
+            let controller = ctrl.ac.controller_pid().clone();
+            (masters, controller)
+        };
         if masters.is_empty() {
             return;
         }
-        let controller = self.controllers.ac.controller_pid().clone();
         let from = dreamvm_term::Pid::new(controller);
         let shutdown = Term(dreamvm_term::Repr::Atom(
             self.env

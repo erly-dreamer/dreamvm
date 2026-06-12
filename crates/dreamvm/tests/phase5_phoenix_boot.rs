@@ -177,7 +177,7 @@ fn phase5_application_ensure_all_started_phoenix() {
 
     // Chain A #36 item 4: running check via `ac_tab` lookup.
     let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.controller_pid().clone();
+    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
         is_app_running(ets, &atoms, &caller_pid, "dream_acceptance"),
         "phase5 probe: apply returned normally but dream_acceptance is NOT \

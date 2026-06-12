@@ -427,12 +427,14 @@ fn session_cookie_round_trip_returns_200() {
     let _guard = runtime.enter();
 
     let atoms_for_check = sched.arc_atom_table();
-    let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.controller_pid().clone();
-    assert!(
-        is_app_running(ets, &atoms_for_check, &caller_pid, "dream_acceptance"),
-        "dream_acceptance not running after boot"
-    );
+    {
+        let (ctrl, ets) = sched.application_env_mut();
+        let caller_pid = ctrl.ac.controller_pid().clone();
+        assert!(
+            is_app_running(ets, &atoms_for_check, &caller_pid, "dream_acceptance"),
+            "dream_acceptance not running after boot"
+        );
+    } // ctrl guard (and MutexGuard) dropped here before sched is moved into the closure
 
     assert!(
         tcp_connectable(https_port, Duration::from_secs(5)),

@@ -535,20 +535,32 @@ lock; in-flight-snapshot invariant tested and green; all `dreamvm-sched` and
 
 Commit: `refactor(sched): module-registry snapshot discipline (decomposition chunk 5)`.
 
-### Chunk 6: `ControllerSet` behind a mutex + lock ordering
+### Chunk 6: `ControllerSet` behind a mutex + lock ordering -- LANDED
 
-`controllers: Arc<Mutex<ControllerSet>>`. AC-call slots and the boot
-seeders lock it. Establish + document the global lock order
-(`controllers -> ets_registry -> code_server -> code_path -> modules`).
-Reshape `application_env_mut` (`lib.rs:857`) to acquire both locks in
-order. AC traffic is cold, so contention is a non-issue; this chunk is
-about *correctness* (deadlock-freedom via ordering), not throughput.
+`controllers: Mutex<ControllerSet>` on `Scheduler` (the `Arc<>` outer
+wrap comes in Chunk 8 with the `Arc<Environment>` flip). AC-call slots
+and the boot seeders lock it. The global lock order
+(`controllers -> ets_registry -> code_server -> code_path -> modules`)
+is now enforced by the type: `controllers` is the outermost lock and
+must never be acquired while holding any `Environment` lock.
 
-DoD: `ControllerSet` is mutex-wrapped; lock ordering documented on
-`Environment`; boot seeders + AC BIFs updated; boot/acceptance suite
-green.
+`application_env_mut` (`lib.rs`) now takes `&self` and returns
+`(MutexGuard<ControllerSet>, &RwLock<EtsRegistry>)`. Callers access
+the `ApplicationController` via `guard.ac`. The guard drop and
+`ets_registry` write-lock acquisition always follow the documented
+order. `exit_policy.rs::apply_app_master_exit_policy` drops the
+`controllers` lock before calling `deliver_node_teardown` to avoid
+re-entrant acquisition; `deliver_node_teardown` locks, extracts both
+`masters` and `controller_pid`, drops the lock, then iterates.
 
-Commit: `refactor(sched): mutex-wrap ControllerSet with lock ordering`.
+The global lock ordering rule is documented on both the
+`Scheduler::controllers` field and the `environment.rs` module doc.
+
+DoD met: `ControllerSet` is mutex-wrapped; `application_env_mut`
+takes `&self`; lock ordering documented; all in-lib.rs + sched tests
++ dreamvm crate integration tests updated; boot/acceptance suite green.
+
+Commit: `refactor(sched): ControllerSet behind &self lock + global lock ordering (decomposition chunk 6)`.
 
 ### Chunk 7: `ProcessBifCtx` holds `Arc`s, not borrows (the H1 reshape)
 

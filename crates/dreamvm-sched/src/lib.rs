@@ -107,7 +107,7 @@ pub use task::Task;
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
-use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -347,8 +347,19 @@ pub struct Scheduler {
     /// controller-shaped state that belongs to OTP services rather than the
     /// run loop.
     ///
+    /// Wrapped in `Mutex<ControllerSet>` for `Arc<Environment>`-readiness
+    /// (decomposition chunk 6). AC traffic is cold (boot + app start/stop),
+    /// so a coarse lock is correct and contention is not a concern.
+    ///
+    /// Lock ordering: `controllers` is the OUTERMOST lock. Never acquire it
+    /// while holding `ets_registry`, `code_server`, `code_path`, or `modules`.
+    /// The global order is:
+    ///   controllers -> ets_registry -> code_server -> code_path -> modules
+    ///
+    /// See `docs/design/scheduler-environment-decomposition.md` Chunk 6.
+    ///
     /// See `docs/design/sched-decomposition.md` Phase 4.
-    controllers: ControllerSet,
+    controllers: Mutex<ControllerSet>,
     /// Per-scheduler I/O glue (Phase 5 of the god-object decomposition).
     ///
     /// Bundles `port_table`, the dist inbox channel pair, the idle-wake
@@ -470,7 +481,9 @@ impl Scheduler {
         // still happens on demand for pre-AC Rust-side env seeding; the
         // boot-script-time-ordering of those seeds vs the AC kernelProcess
         // directive is the substrate follow-on tracked in plan.md.
-        let controllers = ControllerSet::new(ApplicationController::new(controller_pid));
+        let controllers = Mutex::new(ControllerSet::new(ApplicationController::new(
+            controller_pid,
+        )));
 
         // Bundle the 17 VM-environment fields into an `Environment` value.
         // The `dispatch_table` Arc<HashMap> and `export_registry` Arc are passed
@@ -680,7 +693,13 @@ impl Scheduler {
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         pids.sort_by_key(|p| p.id());
-        let ac_placeholder = self.controllers.ac.controller_pid().clone();
+        let ac_placeholder = self
+            .controllers
+            .lock()
+            .expect("controllers lock poisoned")
+            .ac
+            .controller_pid()
+            .clone();
         for pid in pids {
             let status_str = self
                 .table
@@ -866,19 +885,33 @@ impl Scheduler {
         Arc::clone(&self.env.atom_table)
     }
 
-    /// Mutable borrow of the `ApplicationController` and its backing
-    /// `EtsRegistry` together, for the boot-time config seeders.
+    /// Lock the `ControllerSet` and return a guard together with a reference
+    /// to the ETS registry lock, for boot-time config seeders and AC-state
+    /// inspection.
     ///
-    /// The `dreamvm-cli daemon` boot path (the L9 consumer B2 was waiting on)
-    /// drives B2's `seed_sys_config` / `seed_app_env` into the scheduler's
-    /// *own* `ac_tab` before applications start, so a later
-    /// `application:get_env` -- routed through B1's interception against this
-    /// same controller -- observes the seeded value. The controller and the
-    /// registry are returned together because the seeders take both (`ac_tab`
-    /// lives in the registry; the controller gates the `set_env` writes), and a
-    /// single split borrow avoids two overlapping `&mut self` calls.
-    pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &RwLock<EtsRegistry>) {
-        (&mut self.controllers.ac, &self.env.ets_registry)
+    /// The `dreamvm-cli daemon` boot path drives `seed_sys_config` /
+    /// `seed_app_env` into the scheduler's own `ac_tab` before applications
+    /// start, so a later `application:get_env` -- routed through the
+    /// interception against this same controller -- observes the seeded value.
+    ///
+    /// The guard and the registry reference are returned together because
+    /// seeders that write application env take both (the controller holds
+    /// `set_env`/`get_env` logic; `ac_tab` lives in the ETS registry).
+    ///
+    /// **Lock ordering**: the caller holds the `controllers` mutex (the guard)
+    /// and may subsequently acquire the `ets_registry` write lock while the
+    /// guard is live. This is the correct order (`controllers ->
+    /// ets_registry`). The caller MUST NOT acquire any other inner lock
+    /// (`code_server`, `code_path`, `modules`) while holding the controllers
+    /// guard. See `Scheduler::controllers` field doc for the global ordering.
+    ///
+    /// The returned guard is `MutexGuard<ControllerSet>`; access the
+    /// `ApplicationController` via `guard.ac`.
+    pub fn application_env_mut(&self) -> (MutexGuard<'_, ControllerSet>, &RwLock<EtsRegistry>) {
+        (
+            self.controllers.lock().expect("controllers lock poisoned"),
+            &self.env.ets_registry,
+        )
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary
@@ -1390,14 +1423,16 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let ctrl = &self.controllers.ac;
+            // Lock ordering: controllers (outermost) then ets_registry.
+            let ctrl = self.controllers.lock().expect("controllers lock poisoned");
             // get_env takes &EtsRegistry: acquire read lock for the lookup.
             let ets_guard = self
                 .env
                 .ets_registry
                 .read()
                 .expect("ets registry lock poisoned");
-            ctrl.get_env("kernel", &key, &ets_guard, &self.env.atom_table)
+            ctrl.ac
+                .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Int(n) if n > 0 => Some(n as u64),
                     _ => None,
@@ -1422,14 +1457,16 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let ctrl = &self.controllers.ac;
+            // Lock ordering: controllers (outermost) then ets_registry.
+            let ctrl = self.controllers.lock().expect("controllers lock poisoned");
             // get_env takes &EtsRegistry: acquire read lock for the lookup.
             let ets_guard = self
                 .env
                 .ets_registry
                 .read()
                 .expect("ets registry lock poisoned");
-            ctrl.get_env("kernel", &key, &ets_guard, &self.env.atom_table)
+            ctrl.ac
+                .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Tuple(ref elems) if elems.len() == 2 => {
                         let m = match &elems[0].0 {
@@ -1743,9 +1780,10 @@ mod tests {
         );
         // Register the spawned process as the master of a permanent app.
         {
-            let (ctrl, _ets) = sched.application_env_mut();
+            let (mut ctrl, _ets) = sched.application_env_mut();
             // top_sup pid is irrelevant for the master-exit verdict.
-            ctrl.record_started("myapp", StartType::Permanent, entry.clone(), entry.clone());
+            ctrl.ac
+                .record_started("myapp", StartType::Permanent, entry.clone(), entry.clone());
         }
         // Drive: the master returns normally; the permanent policy takes the
         // node down.
@@ -1791,8 +1829,9 @@ mod tests {
             SpawnOpts::default(),
         );
         {
-            let (ctrl, _ets) = sched.application_env_mut();
-            ctrl.record_started("tmp", StartType::Temporary, entry.clone(), entry.clone());
+            let (mut ctrl, _ets) = sched.application_env_mut();
+            ctrl.ac
+                .record_started("tmp", StartType::Temporary, entry.clone(), entry.clone());
         }
         let result = sched.run_one();
         assert!(
@@ -1837,14 +1876,14 @@ mod tests {
             SpawnOpts::default(),
         );
         {
-            let (ctrl, _ets) = sched.application_env_mut();
-            ctrl.record_started(
+            let (mut ctrl, _ets) = sched.application_env_mut();
+            ctrl.ac.record_started(
                 "other",
                 StartType::Temporary,
                 other_master.clone(),
                 other_master.clone(),
             );
-            ctrl.record_started(
+            ctrl.ac.record_started(
                 "perm",
                 StartType::Permanent,
                 perm_master.clone(),
@@ -1881,7 +1920,7 @@ mod tests {
         // master_exited removed the permanent one).
         let (ctrl, _ets) = sched.application_env_mut();
         assert!(
-            !ctrl.is_running("other") && !ctrl.is_running("perm"),
+            !ctrl.ac.is_running("other") && !ctrl.ac.is_running("perm"),
             "node teardown must deregister every running application"
         );
     }
