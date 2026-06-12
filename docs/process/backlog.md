@@ -979,14 +979,6 @@ direction already settled.
   re-check the REPL wedge the pdict triage saw (evaluator death
   mid-apply hung the shell; `timeout` needs `-k` to kill it -- the
   signal drain handler eats plain SIGTERM).
-- **Match-spec body-position guard BIFs missing crate-wide.** OTP's
-  `DBIF_ALL` flag makes every `guard_tab[]` BIF body-legal --
-  `[{is_record,'$1',foo,3}]` in body position returns booleans
-  (probed: `[false,false,true]` on OTP 29). DREAM's
-  `compile_expr_call` supports none of the type tests in body
-  position; pre-existing divergence for the whole class. Surfaced by
-  the 2026-06-12 is_record guard landing (the guard-position arm is
-  now done).
 - **Match-spec `IsFunctionArity` requires a literal N at compile
   time.** OTP compiles guard-BIF args as general expressions, so
   `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM
@@ -1001,18 +993,6 @@ direction already settled.
   today, predates the DBIF_ALL lift); fix = thread a do_catch
   equivalent through `eval_expr`/`eval_guard`. Documented loudly
   in-test; deserves its own chunk.
-- **Match-spec `and`/`or` strictness + guard-compiled operands.**
-  OTP's matchAnd/matchOr evaluate ALL operands and fail on
-  non-boolean (`erl_db_util.c:2679-2714`); DREAM short-circuits
-  (probed divergence: guard `{'or',{is_tuple,'$1'},{hd,'$1'}}` ->
-  OTP `[]`, DREAM all rows). Also `not/and/or` operands compile as
-  guards, so OTP-legal `{'not','$1'}` / `{'and',true,5}` are
-  compile-time badarg in DREAM.
-- **Match-spec `Guard::Truthy` is wrong.** OTP's matchTrue requires
-  exactly `true` (`erl_db_util.c:2675-2678`); DREAM treats any
-  non-false/non-nil as true (probed: guard `[{'+',1,1}]` -> OTP `[]`,
-  DREAM all rows). The `is_truthy` comment's OTP citation is
-  paraphrase, not source. Small, sharp fix.
 - **Match-spec remaining `guard_tab[]` entries**: `is_integer/3`
   (range form), `is_bitstring/1`, `map_get/2`, `node/0`, `node/1`,
   `min/2`, `max/2`, `binary_part/2,3`, `self/0` (process context).

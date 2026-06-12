@@ -55,12 +55,28 @@
 //!   The ONLY is_record form in `guard_tab[]`; `{'is_record', Expr, Tag}` is
 //!   a compile-time badarg even though `erlang:is_record/2` exists as a call.
 //!   OTP: `erl_db_util.c` line 671; `erl_bif_op.c::is_record_3` line 325.
-//! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
-//! - `{'andalso', Guard, Guard}` -- short-circuit AND; guard-fails (not raises)
-//!   on `false` from left branch. OTP: `dmc_andalso` in `erl_db_util.c`.
-//! - `{'orelse', Guard, Guard}` -- short-circuit OR; guard-passes on `true`
-//!   from left branch. OTP: `dmc_orelse` in `erl_db_util.c`.
-//! - `{'xor', Guard, Guard}` -- exclusive OR. OTP: `guard_tab[]` entry.
+//! - `{'not', Expr}` -- strict boolean negation (`not_1` in `guard_tab[]`).
+//! - `{'and', Expr...}`, `{'or', Expr...}` -- variadic (1+ operands), NO
+//!   short-circuit: ALL operands are evaluated and any non-boolean FAILs the
+//!   guard, even after the result is decided. OTP: `matchAnd`/`matchOr`
+//!   (`erl_db_util.c:2679-2714`).
+//! - `{'andalso', Expr...}` / `{'andthen', ...}` -- variadic short-circuit
+//!   AND: `false` short-circuits, non-boolean non-last operands FAIL, the
+//!   LAST operand's value flows through unchecked. OTP: `dmc_andalso` /
+//!   `matchAndAlso`.
+//! - `{'orelse', Expr...}` -- variadic short-circuit OR, mirror of
+//!   `andalso`. OTP: `dmc_orelse` / `matchOrElse`.
+//! - `{'xor', Expr, Expr}` -- exclusive OR; strict booleans, exactly 2
+//!   operands. OTP: `guard_tab[]` `xor_2`.
+//!
+//! ## Guard elements are expressions (matchTrue)
+//!
+//! A guard-list element is ANY expression -- `true`, `'$1'`, and
+//! `{'+',1,1}` all compile. The row passes only when the element evaluates
+//! to exactly the atom `true`: OTP compiles each element with `dmc_expr`
+//! and appends `matchTrue` (`compile_guard_expr`, `erl_db_util.c:5690`),
+//! which FAILs on anything that is not `am_true` (lines 2675-2678). There
+//! is no truthiness coercion: `[{'+',1,1}]` selects nothing.
 //!
 //! ## Guard/result expressions (values that may fail)
 //!
@@ -257,36 +273,37 @@ pub enum Guard {
     ///
     /// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
     IsBoolean(Expr),
-    /// `{'not', G}`.
-    Not(Box<Guard>),
-    /// `{'and', G1, G2}`.
-    And(Box<Guard>, Box<Guard>),
-    /// `{'or', G1, G2}`.
-    Or(Box<Guard>, Box<Guard>),
-    /// `{'andalso', G1, G2}` -- short-circuit AND.
+    /// `{'not', E}` -- strict boolean negation.
     ///
-    /// Unlike `and`, `andalso` short-circuits: if G1 is false, G2 is not
-    /// evaluated. OTP: `dmc_andalso` in `erl_db_util.c`.
-    AndAlso(Box<Guard>, Box<Guard>),
-    /// `{'orelse', G1, G2}` -- short-circuit OR.
+    /// The operand is an EXPRESSION (any value-producing form, e.g. a bare
+    /// `'$1'`), not a nested guard: OTP routes `not` through `guard_tab[]`
+    /// to the `not_1` BIF (`erl_db_util.c` line 946), which requires an
+    /// exact boolean and raises `badarg` (guard-fail) otherwise. Probed on
+    /// OTP 29.0.1: guard `[{'not','$2'}]` selects only the row whose value
+    /// is the atom `false`.
+    Not(Box<Expr>),
+    /// `{'and', E...}` -- strict AND over 1+ expression operands.
     ///
-    /// Unlike `or`, `orelse` short-circuits: if G1 is true, G2 is not
-    /// evaluated. OTP: `dmc_orelse` in `erl_db_util.c`.
-    OrElse(Box<Guard>, Box<Guard>),
-    /// `{'xor', G1, G2}` -- exclusive OR.
+    /// OTP's `matchAnd` (`erl_db_util.c:2697-2714`) pops ALL operand values
+    /// and FAILs the guard on any non-boolean -- even when a `false` operand
+    /// would already decide the result (probed: guard `[{'and',false,5}]`
+    /// selects nothing). `dmc_and` (line 4701) accepts 1+ operands and
+    /// compiles each with `dmc_expr`; zero operands is a compile error.
+    And(Vec<Expr>),
+    /// `{'or', E...}` -- strict OR over 1+ expression operands.
     ///
-    /// OTP: `guard_tab[]` `am_xor` / `xor_2`.
-    Xor(Box<Guard>, Box<Guard>),
-    /// A value-producing expression used in guard position.
+    /// Same evaluate-all / fail-on-non-boolean model as `And`: `matchOr`
+    /// (`erl_db_util.c:2679-2696`), `dmc_or` (line 4730). Probed: guard
+    /// `[{'or',{is_tuple,'$1'},{hd,'$1'}}]` over a tuple row selects
+    /// nothing -- `hd` of a non-list FAILs the guard even though
+    /// `is_tuple` was already true.
+    Or(Vec<Expr>),
+    /// `{'xor', E1, E2}` -- exclusive OR; strict booleans, exactly 2 args.
     ///
-    /// OTP emits `matchTrue` after every guard expression; DREAM mirrors this
-    /// by wrapping arithmetic/BIF calls in `Truthy` so `eval_guard` can treat
-    /// any non-`false`/non-`nil` result as `true`. If `eval_expr` returns
-    /// `None` (guard-fail / badarg), `eval_guard` propagates `None`.
-    ///
-    /// OTP source: `compile_guard_expr` pushes `matchTrue` after each guard
-    /// expression (`erl_db_util.c` line 5690: `DMC_PUSH(*text, matchTrue)`).
-    Truthy(Expr),
+    /// OTP: `guard_tab[]` `am_xor` / `xor_2` (`erl_db_util.c` line 952), a
+    /// plain arity-2 BIF -- non-boolean operands are `badarg` (guard-fail),
+    /// any other arity is a compile error.
+    Xor(Box<Expr>, Box<Expr>),
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +443,27 @@ pub enum Expr {
     /// uses; the boolean is reified as the atom `true`/`false`. A guard-fail
     /// (`None`) propagates as expression failure.
     BoolGuard(Box<Guard>),
+
+    /// `{'andalso', E...}` -- short-circuit AND over 1+ operands.
+    ///
+    /// An EXPRESSION (not a boolean guard) because the LAST operand's value
+    /// flows through unchecked: OTP's `dmc_andalso` (`erl_db_util.c:4760`)
+    /// emits `matchAndAlso` for every operand but the last and a plain
+    /// `matchJump` for the last, so its raw value is the result. Probed on
+    /// OTP 29.0.1: body `[{'andalso',true,5}]` -> `5` per row. Non-last
+    /// operands must be exactly `true`/`false` (`matchAndAlso`,
+    /// `erl_db_util.c:2729-2742`): `false` short-circuits to `false`
+    /// without evaluating the rest, a non-boolean FAILs. `andthen` is the
+    /// OTP synonym (`dmc_fun`, line 5482).
+    AndAlso(Vec<Expr>),
+    /// `{'orelse', E...}` -- short-circuit OR over 1+ operands.
+    ///
+    /// Mirror of `AndAlso`: `true` short-circuits to `true`, `false`
+    /// continues, non-boolean FAILs; the last operand's value flows through
+    /// unchecked. OTP: `dmc_orelse` (`erl_db_util.c:4809`) + `matchOrElse`
+    /// (`erl_db_util.c:2715-2728`). Probed: body `[{'orelse',false,5}]` ->
+    /// `5` per row.
+    OrElse(Vec<Expr>),
 }
 
 // ---------------------------------------------------------------------------
@@ -439,8 +477,10 @@ pub enum Expr {
 pub struct MatchSpecClause {
     /// Compiled match-head pattern.
     pub head: Pattern,
-    /// Compiled guard conjunction.
-    pub guards: Vec<Guard>,
+    /// Compiled guard conjunction. Each element is an EXPRESSION; the row
+    /// passes only when every element evaluates to exactly the atom `true`
+    /// (OTP `matchTrue` semantics -- see [`MatchSpec::run`]).
+    pub guards: Vec<Expr>,
     /// Compiled result expression.
     pub result: Expr,
 }
@@ -474,11 +514,21 @@ impl MatchSpec {
             let mut bindings: Vec<Option<Term>> = vec![None; (max_var as usize).saturating_add(1)];
 
             if match_pattern(&clause.head, obj, &mut bindings) {
-                // Check guards.
-                let all_guards_pass = clause
-                    .guards
-                    .iter()
-                    .all(|g| eval_guard(g, obj, &bindings).unwrap_or(false));
+                // Check guards. Each guard element is an expression followed
+                // by OTP's matchTrue, which requires EXACTLY the atom `true`
+                // (erl_db_util.c:2675-2678):
+                //
+                //   case matchTrue:
+                //       if (*--esp != am_true)
+                //           FAIL();
+                //       break;
+                //
+                // so `[{'+',1,1}]` (evaluating to 2) fails the clause, as
+                // does any guard-fail (None). Probed live on OTP 29.0.1.
+                let all_guards_pass = clause.guards.iter().all(|g| {
+                    matches!(eval_expr(g, obj, &bindings),
+                             Some(v) if term_as_bool(&v) == Some(true))
+                });
                 if all_guards_pass {
                     // eval_expr returns Option<Term>; a None result body is
                     // treated as a guard-fail (the row is excluded). This
@@ -531,9 +581,14 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         let guard_list =
             term_to_list(&elems[1]).ok_or_else(|| format!("clause {i}: guards must be a list"))?;
         let mut guards = Vec::with_capacity(guard_list.len());
+        // Each guard element is an EXPRESSION (a bare `true`, `'$1'`, or
+        // `{const, V}` is legal); evaluation applies matchTrue (see
+        // `MatchSpec::run`). OTP: `compile_guard_expr` (erl_db_util.c:5663)
+        // runs `dmc_expr` on every guard-list element and pushes `matchTrue`
+        // after each (line 5690).
         for g in guard_list {
-            let guard = compile_guard(&g).map_err(|e| format!("clause {i} guard: {e}"))?;
-            check_guard_vars(&guard, &bound).map_err(|e| format!("clause {i} guard: {e}"))?;
+            let guard = compile_expr(&g).map_err(|e| format!("clause {i} guard: {e}"))?;
+            check_expr_vars(&guard, &bound).map_err(|e| format!("clause {i} guard: {e}"))?;
             guards.push(guard);
         }
         // OTP: match-spec body is `[Expr]` -- a list of expressions; the value
@@ -757,79 +812,48 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsBoolean(compile_expr(&elems[1])?))
         }
+        // Logical operators take EXPRESSION operands (a bare `'$1'` or a
+        // literal `5` compiles fine); boolean-ness is checked at eval time.
+        // OTP: dmc_and/dmc_or (erl_db_util.c:4701/4730) run dmc_expr on every
+        // operand; not/xor are guard_tab[] BIFs (not_1/xor_2, lines 946-957)
+        // whose args go through the generic dmc_fun expression path.
         "not" => {
             check_arity(elems, 2, &op)?;
-            Ok(Guard::Not(Box::new(compile_guard(&elems[1])?)))
+            Ok(Guard::Not(Box::new(compile_expr(&elems[1])?)))
         }
-        "and" => {
-            check_arity(elems, 3, &op)?;
-            Ok(Guard::And(
-                Box::new(compile_guard(&elems[1])?),
-                Box::new(compile_guard(&elems[2])?),
-            ))
+        // Variadic: 1+ operands. Zero operands is a compile error (OTP:
+        // "Special form 'and' called without arguments", dmc_and/dmc_or
+        // `a < 2` check; probed badarg on 29.0.1).
+        "and" | "or" => {
+            if elems.len() < 2 {
+                return Err(format!("special form '{op}' called without arguments"));
+            }
+            let operands: Vec<Expr> = elems[1..]
+                .iter()
+                .map(compile_expr)
+                .collect::<Result<_, _>>()?;
+            if op == "and" {
+                Ok(Guard::And(operands))
+            } else {
+                Ok(Guard::Or(operands))
+            }
         }
-        "or" => {
-            check_arity(elems, 3, &op)?;
-            Ok(Guard::Or(
-                Box::new(compile_guard(&elems[1])?),
-                Box::new(compile_guard(&elems[2])?),
-            ))
-        }
-        // Short-circuit forms. OTP: dmc_andalso / dmc_orelse in erl_db_util.c.
-        "andalso" | "andthen" => {
-            check_arity(elems, 3, &op)?;
-            Ok(Guard::AndAlso(
-                Box::new(compile_guard(&elems[1])?),
-                Box::new(compile_guard(&elems[2])?),
-            ))
-        }
-        "orelse" => {
-            check_arity(elems, 3, &op)?;
-            Ok(Guard::OrElse(
-                Box::new(compile_guard(&elems[1])?),
-                Box::new(compile_guard(&elems[2])?),
-            ))
-        }
-        // xor: OTP guard_tab[] am_xor / xor_2.
+        // xor: OTP guard_tab[] am_xor / xor_2 -- a plain arity-2 BIF, so
+        // exactly two operands (probed: {'xor',true,false,false} is badarg).
         "xor" => {
             check_arity(elems, 3, &op)?;
             Ok(Guard::Xor(
-                Box::new(compile_guard(&elems[1])?),
-                Box::new(compile_guard(&elems[2])?),
+                Box::new(compile_expr(&elems[1])?),
+                Box::new(compile_expr(&elems[2])?),
             ))
         }
-        // Arithmetic and BIF guard calls: delegate to compile_expr, which
-        // handles the full operator set. This covers:
-        //   +, -, *, /, div, rem, band, bor, bxor, bnot, bsl, bsr,
-        //   abs, float, round, trunc, ceil, floor, hd, tl, length,
-        //   size, tuple_size, byte_size, bit_size, map_size, element.
-        //
-        // In guard position, OTP evaluates the expression and runs
-        // matchTrue to coerce the result to a boolean. DREAM mirrors this
-        // with Guard::Truthy, which wraps the expression and treats any
-        // non-false, non-nil term as true.
-        //
-        // OTP source: compile_guard_expr -> dmc_expr -> dmc_fun -> guard_tab[]
-        // lookup. The matchTrue opcode is emitted after each guard expression
-        // (erl_db_util.c::compile_guard_expr, line 5690).
-        "+" | "-" | "*" | "/" | "div" | "rem" | "band" | "bor" | "bxor" | "bnot" | "bsl"
-        | "bsr" | "abs" | "float" | "round" | "trunc" | "ceil" | "floor" | "hd" | "tl"
-        | "length" | "size" | "tuple_size" | "byte_size" | "bit_size" | "map_size" | "element" => {
-            // These are value-producing expressions in guard position. Compile
-            // via compile_expr, then wrap in Guard::Truthy so eval_guard can
-            // treat them as boolean predicates.
-            let expr = compile_expr(t)?;
-            Ok(Guard::Truthy(expr))
-        }
         other => Err(format!(
-            "unsupported guard operator '{other}'; OTP erl_db_util.c guard_tab[] \
-             lists the full legal set. Supported: ==, /=, =:=, =/=, <, >, =<, >=, \
-             is_integer, is_atom, is_float, is_list, is_tuple, is_binary, is_pid, \
-             is_number, is_reference, is_port, is_function, is_record, is_map, is_boolean, \
-             not, and, or, andalso, orelse, xor, \
-             +, -, *, /, div, rem, band, bor, bxor, bnot, bsl, bsr, \
-             abs, float, round, trunc, ceil, floor, hd, tl, length, size, \
-             tuple_size, byte_size, bit_size, map_size, element."
+            "unsupported boolean guard form '{other}'; OTP erl_db_util.c \
+             guard_tab[] lists the full legal set. Supported here: ==, /=, \
+             =:=, =/=, <, >, =<, >=, is_integer, is_atom, is_float, is_list, \
+             is_tuple, is_binary, is_pid, is_number, is_reference, is_port, \
+             is_function, is_record, is_map, is_map_key, is_boolean, \
+             not, and, or, xor."
         )),
     }
 }
@@ -1011,17 +1035,36 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             let n = *n as usize;
             Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
         }
+        // --- short-circuit special forms: andalso / orelse ---
+        //
+        // Expr variants (not BoolGuard) because the LAST operand's value
+        // flows through unchecked (probed on OTP 29.0.1: body
+        // [{'andalso',true,5}] -> 5 per row). Variadic with 1+ operands;
+        // zero operands is a compile error ("Special form 'andalso' called
+        // without arguments", dmc_andalso/dmc_orelse `a < 2` check).
+        // `andthen` is the OTP synonym for `andalso` (dmc_fun, line 5482).
+        ("andalso" | "andthen" | "orelse", n) => {
+            if n < 1 {
+                return Err(format!("special form '{op}' called without arguments"));
+            }
+            let operands: Vec<Expr> = args.iter().map(compile_expr).collect::<Result<_, _>>()?;
+            if op == "orelse" {
+                Ok(Expr::OrElse(operands))
+            } else {
+                Ok(Expr::AndAlso(operands))
+            }
+        }
         // --- boolean guard forms, body-legal per OTP's DBIF_ALL ---
         //
         // Every guard_tab[] BIF carries DBIF_ALL (erl_db_util.c lines
         // 572-975), so the type tests, comparisons, and logical operators
         // are legal in body/operand position and return booleans
         // (`[{is_record,'$1',foo,3}]` as a select body yields
-        // [false,false,true] on OTP 29.0.1). The and/or/andalso/orelse
-        // special forms compile context-free in dmc_fun (line 5460), so
-        // they are body-legal too. Delegate to compile_guard -- one home
-        // for arity rules and operand compilation -- and wrap in
-        // Expr::BoolGuard so eval_expr reuses the SAME eval_guard arms.
+        // [false,false,true] on OTP 29.0.1). The and/or special forms
+        // compile context-free in dmc_fun (line 5460), so they are
+        // body-legal too. Delegate to compile_guard -- one home for arity
+        // rules and operand compilation -- and wrap in Expr::BoolGuard so
+        // eval_expr reuses the SAME eval_guard arms.
         //
         // Matching on the op name alone (any arity) keeps compile_guard the
         // single authority on per-op arity errors.
@@ -1029,7 +1072,7 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             "==" | "/=" | "=:=" | "=/=" | "<" | ">" | "=<" | ">=" | "is_integer" | "is_atom"
             | "is_float" | "is_list" | "is_tuple" | "is_binary" | "is_pid" | "is_number"
             | "is_reference" | "is_port" | "is_function" | "is_record" | "is_map" | "is_map_key"
-            | "is_boolean" | "not" | "and" | "or" | "andalso" | "andthen" | "orelse" | "xor",
+            | "is_boolean" | "not" | "and" | "or" | "xor",
             _,
         ) => Ok(Expr::BoolGuard(Box::new(compile_guard(full_term)?))),
         _ => Err(format!(
@@ -1216,6 +1259,12 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         | Expr::BitSize(a)
         | Expr::MapSize(a) => check_expr_vars(a, bound),
         Expr::BoolGuard(g) => check_guard_vars(g, bound),
+        Expr::AndAlso(operands) | Expr::OrElse(operands) => {
+            for e in operands {
+                check_expr_vars(e, bound)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1252,16 +1301,17 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
         | Guard::IsFunction(e)
         | Guard::IsFunctionArity(e, _)
         | Guard::IsMap(e)
-        | Guard::IsBoolean(e)
-        | Guard::Truthy(e) => check_expr_vars(e, bound),
-        Guard::Not(g) => check_guard_vars(g, bound),
-        Guard::And(a, b)
-        | Guard::Or(a, b)
-        | Guard::AndAlso(a, b)
-        | Guard::OrElse(a, b)
-        | Guard::Xor(a, b) => {
-            check_guard_vars(a, bound)?;
-            check_guard_vars(b, bound)
+        | Guard::IsBoolean(e) => check_expr_vars(e, bound),
+        Guard::Not(e) => check_expr_vars(e, bound),
+        Guard::And(operands) | Guard::Or(operands) => {
+            for e in operands {
+                check_expr_vars(e, bound)?;
+            }
+            Ok(())
+        }
+        Guard::Xor(a, b) => {
+            check_expr_vars(a, bound)?;
+            check_expr_vars(b, bound)
         }
     }
 }
@@ -1378,57 +1428,44 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
             let v = eval_expr(e, obj, bindings)?;
             Some(is_boolean_term(&v))
         }
-        Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
-        Guard::And(a, b) => {
-            let av = eval_guard(a, obj, bindings)?;
-            if !av {
-                Some(false)
-            } else {
-                eval_guard(b, obj, bindings)
-            }
-        }
-        Guard::Or(a, b) => {
-            let av = eval_guard(a, obj, bindings)?;
-            if av {
-                Some(true)
-            } else {
-                eval_guard(b, obj, bindings)
-            }
-        }
-        // Short-circuit forms. OTP: dmc_andalso / dmc_orelse in erl_db_util.c.
-        // In OTP semantics, andalso/orelse do NOT propagate exceptions from the
-        // right branch when the left branch short-circuits. DREAM mirrors this:
-        // if the left branch is false (andalso) or true (orelse), we return
-        // immediately without evaluating the right branch, regardless of whether
-        // the right branch would fail.
-        Guard::AndAlso(a, b) => {
-            let av = eval_guard(a, obj, bindings)?;
-            if !av {
-                Some(false)
-            } else {
-                eval_guard(b, obj, bindings)
-            }
-        }
-        Guard::OrElse(a, b) => {
-            let av = eval_guard(a, obj, bindings)?;
-            if av {
-                Some(true)
-            } else {
-                eval_guard(b, obj, bindings)
-            }
-        }
-        // xor: OTP guard_tab[] am_xor / xor_2. Both branches are evaluated.
-        Guard::Xor(a, b) => {
-            let av = eval_guard(a, obj, bindings)?;
-            let bv = eval_guard(b, obj, bindings)?;
-            Some(av ^ bv)
-        }
-        // Arithmetic/BIF expression in guard position: evaluate, then apply
-        // OTP's matchTrue semantics: any term that is not `false` or `nil` is
-        // considered truthy. OTP: matchTrue opcode in db_prog_match.
-        Guard::Truthy(e) => {
+        // `not`: the strict-boolean BIF not_1 (guard_tab[], erl_db_util.c
+        // line 946) -- a non-boolean operand is badarg -> guard-fail.
+        Guard::Not(e) => {
             let v = eval_expr(e, obj, bindings)?;
-            Some(is_truthy(&v))
+            term_as_bool(&v).map(|b| !b)
+        }
+        // `and`/`or`: NO short-circuit. OTP evaluates every operand's code
+        // before matchAnd/matchOr fold the values, and the fold FAILs on any
+        // non-boolean even after the result is decided (a `false` operand
+        // does not save a later `5`; probed: guard [{'and',false,5}] and
+        // [{'or',true,5}] both select nothing). OTP erl_db_util.c:2679-2714.
+        //
+        // OTP compiles operands last-to-first (dmc_and/dmc_or iterate
+        // `i = a; i > 1; --i`), so its eval order is reversed; match-spec
+        // expressions are pure, so DREAM's left-to-right order is
+        // unobservable.
+        Guard::And(operands) => {
+            let mut acc = true;
+            for e in operands {
+                let v = eval_expr(e, obj, bindings)?;
+                acc &= term_as_bool(&v)?;
+            }
+            Some(acc)
+        }
+        Guard::Or(operands) => {
+            let mut acc = false;
+            for e in operands {
+                let v = eval_expr(e, obj, bindings)?;
+                acc |= term_as_bool(&v)?;
+            }
+            Some(acc)
+        }
+        // xor: OTP guard_tab[] am_xor / xor_2. Both operands evaluated;
+        // non-boolean is badarg -> guard-fail.
+        Guard::Xor(a, b) => {
+            let av = term_as_bool(&eval_expr(a, obj, bindings)?)?;
+            let bv = term_as_bool(&eval_expr(b, obj, bindings)?)?;
+            Some(av ^ bv)
         }
     }
 }
@@ -1669,6 +1706,34 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         Expr::BoolGuard(g) => {
             let b = eval_guard(g, obj, bindings)?;
             Some(crate::table::atom_term(if b { "true" } else { "false" }))
+        }
+
+        // Short-circuit special forms. Non-last operands must be exactly
+        // `true` (continue) or `false`/`true` (short-circuit); anything else
+        // FAILs (matchAndAlso/matchOrElse, erl_db_util.c:2715-2742). The
+        // LAST operand's value flows through unchecked (dmc_andalso emits a
+        // plain matchJump for it) -- probed on OTP 29.0.1: body
+        // [{'andalso',true,5}] -> 5, [{'orelse',false,5}] -> 5. The
+        // compiler guarantees 1+ operands, so split_last() cannot fail.
+        Expr::AndAlso(operands) => {
+            let (last, init) = operands.split_last()?;
+            for e in init {
+                let v = eval_expr(e, obj, bindings)?;
+                if !term_as_bool(&v)? {
+                    return Some(crate::table::atom_term("false"));
+                }
+            }
+            eval_expr(last, obj, bindings)
+        }
+        Expr::OrElse(operands) => {
+            let (last, init) = operands.split_last()?;
+            for e in init {
+                let v = eval_expr(e, obj, bindings)?;
+                if term_as_bool(&v)? {
+                    return Some(crate::table::atom_term("true"));
+                }
+            }
+            eval_expr(last, obj, bindings)
         }
     }
 }
@@ -2116,20 +2181,36 @@ fn bif_floor(a: Term) -> Option<Term> {
 }
 
 // ---------------------------------------------------------------------------
-// Boolean helpers (matchTrue semantics)
+// Boolean helpers
 // ---------------------------------------------------------------------------
 
-/// OTP `matchTrue` semantics: a term is truthy iff it is NOT the atom
-/// `false` and NOT `nil`.
+/// Read a term as an exact Erlang boolean: `Some(true)` for the atom `true`,
+/// `Some(false)` for the atom `false`, `None` for everything else.
 ///
-/// OTP source: `db_prog_match` -- `matchTrue` pops a value and fails the
-/// guard if `v == am_false`. DREAM matches this exactly.
+/// `None` is the guard-fail path: every match-spec site that consumes a
+/// boolean (matchTrue, matchAnd/matchOr, matchAndAlso/matchOrElse, not_1,
+/// xor_2) FAILs on a non-boolean rather than coercing. The authoritative
+/// shape is matchTrue (`erl_db_util.c:2675-2678`):
+///
+/// ```c
+/// case matchTrue:
+///     if (*--esp != am_true)
+///         FAIL();
+///     break;
+/// ```
+///
+/// Probed on OTP 29.0.1: guard `[{'+',1,1}]` (evaluating to 2) selects
+/// nothing -- there is no truthiness coercion anywhere in match-spec
+/// evaluation.
 #[inline]
-fn is_truthy(t: &Term) -> bool {
+fn term_as_bool(t: &Term) -> Option<bool> {
     match &t.0 {
-        Repr::Atom(a) => a.atom().as_str() != "false",
-        Repr::Nil => false,
-        _ => true,
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -4130,5 +4211,283 @@ mod tests {
             compile_match_spec(&spec_term).is_err(),
             "unbound $99 inside a body-position boolean form must fail at compile time"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // matchTrue truth semantics + strict and/or/not/xor + andalso/orelse
+    // passthrough.
+    //
+    // All expected values probed live on OTP 29.0.1 (escript; ordered_set
+    // rows {k1,true}, {k2,false}, {k3,5}, {k4,[1,2]}):
+    //
+    //   guard [{'+',1,1}]             -> []                (matchTrue: not 'true')
+    //   guard [true]                  -> all rows
+    //   guard [5]                     -> []
+    //   guard ['$2']                  -> [true]            (only the true row)
+    //   guard [{hd,{const,[true]}}]   -> all rows
+    //   guard [{'not','$2'}]          -> [false]           (only the false row)
+    //   guard [{'and',true,5}]        -> []                (compile OK, eval FAIL)
+    //   guard [{'and',false,5}]       -> []                (FAIL overrides false)
+    //   guard [{'or',true,5}]         -> []                (FAIL overrides true)
+    //   guard [{'or',{is_tuple,'$1'},{hd,'$1'}}] -> []     (no short-circuit)
+    //   guard [{'and','$2',true}]     -> [true]
+    //   guard [{'and',true,true,true}] / [{'and',true}]   -> all rows (variadic)
+    //   guard [{'and'}]               -> badarg            (zero operands)
+    //   guard [{'andalso',false,{hd,'$2'}}] -> []          (short-circuit, no FAIL)
+    //   guard [{'orelse',true,{hd,'$2'}}]   -> all rows    (short-circuit)
+    //   guard [{'andalso',5,true}]    -> []                (non-last must be bool)
+    //   guard [{'andalso',true,5}]    -> []                (passthrough 5 != 'true')
+    //   body  [{'andalso',true,5}]    -> [5,5,5,5]         (last-operand passthrough)
+    //   body  [{'orelse',false,5}]    -> [5,5,5,5]
+    //   body  [{'andalso',false,5}]   -> [false x4]
+    //   body  [{'orelse',true,5}]     -> [true x4]
+    //   body  [{'andalso',true,true,42}] -> [42 x4]        (variadic passthrough)
+    //   body  [{'orelse',false}]      -> [false x4]        (single operand)
+    //   guard [{'xor','$2',true}]     -> [false]           (strict-boolean BIF)
+    //   guard [{'xor',true,false,false}] -> badarg         (xor is arity-2 only)
+    //
+    // OTP sources: matchTrue (erl_db_util.c:2675-2678) requires exactly
+    // am_true; matchAnd/matchOr (2679-2714) pop ALL operands and FAIL on any
+    // non-boolean; matchAndAlso/matchOrElse (2715-2742) short-circuit on
+    // exact booleans and let the last operand's value flow through;
+    // dmc_and/dmc_or/dmc_andalso/dmc_orelse (4701-4860) accept 1+ operands
+    // and compile every operand with dmc_expr (expressions, not guards);
+    // not/xor are the strict-boolean BIFs not_1/xor_2 in guard_tab[]
+    // (lines 946-957).
+    // -----------------------------------------------------------------------
+
+    /// Helper: spec `[{{'$1','$2'}, Guards, ['$2']}]` run against `{k, V}`.
+    fn run_kv_guard(guards: Vec<Term>, value: Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, guards, list(vec![atom("$2")]));
+        let spec = compile_match_spec(&spec_term).expect("guard must compile");
+        spec.run(&tuple(vec![atom("k"), value]))
+    }
+
+    /// Helper: spec `[{{'$1','$2'}, [], [BodyExpr]}]` run against `{k, V}`.
+    fn run_kv_body(body_expr: Term, value: Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, vec![], list(vec![body_expr]));
+        let spec = compile_match_spec(&spec_term).expect("body must compile");
+        spec.run(&tuple(vec![atom("k"), value]))
+    }
+
+    #[test]
+    fn guard_element_requires_exactly_true_not_truthiness() {
+        // matchTrue: a bare value-producing guard expression passes only when
+        // it evaluates to exactly the atom 'true'. {'+',1,1} -> 2 -> FAIL.
+        let arith = tuple(vec![atom("+"), int(1), int(1)]);
+        assert_eq!(run_kv_guard(vec![arith], int(1)), None);
+
+        // A bare literal guard element is legal; 'true' passes, 5 fails.
+        assert_eq!(run_kv_guard(vec![atom("true")], int(7)), Some(int(7)));
+        assert_eq!(run_kv_guard(vec![int(5)], int(7)), None);
+
+        // A bare variable guard element: passes only the row whose value is
+        // exactly 'true'.
+        assert_eq!(
+            run_kv_guard(vec![atom("$2")], atom("true")),
+            Some(atom("true"))
+        );
+        assert_eq!(run_kv_guard(vec![atom("$2")], atom("false")), None);
+        assert_eq!(run_kv_guard(vec![atom("$2")], int(5)), None);
+
+        // A value expression that evaluates to exactly 'true' passes:
+        // {hd, {const, [true]}} -> 'true'.
+        let hd_true = tuple(vec![
+            atom("hd"),
+            tuple(vec![atom("const"), list(vec![atom("true")])]),
+        ]);
+        assert_eq!(run_kv_guard(vec![hd_true], int(7)), Some(int(7)));
+    }
+
+    #[test]
+    fn guard_not_operand_is_an_expression_strict_boolean() {
+        // {'not', '$2'}: OTP compiles the operand as an expression and not_1
+        // requires an exact boolean at eval time. Probed: selects only the
+        // row whose value is 'false'.
+        let not_var = tuple(vec![atom("not"), atom("$2")]);
+        assert_eq!(
+            run_kv_guard(vec![not_var.clone()], atom("false")),
+            Some(atom("false"))
+        );
+        assert_eq!(run_kv_guard(vec![not_var.clone()], atom("true")), None);
+        assert_eq!(run_kv_guard(vec![not_var], int(5)), None);
+    }
+
+    #[test]
+    fn guard_and_or_compile_permissive_eval_strict() {
+        // {'and', true, 5} / {'or', true, 5}: compile-time legal (operands
+        // are expressions), eval-time FAIL on the non-boolean operand even
+        // though the other operand alone would decide the result.
+        let and_true_5 = tuple(vec![atom("and"), atom("true"), int(5)]);
+        assert_eq!(run_kv_guard(vec![and_true_5], int(7)), None);
+
+        let and_false_5 = tuple(vec![atom("and"), atom("false"), int(5)]);
+        assert_eq!(run_kv_guard(vec![and_false_5], int(7)), None);
+
+        let or_true_5 = tuple(vec![atom("or"), atom("true"), int(5)]);
+        assert_eq!(run_kv_guard(vec![or_true_5], int(7)), None);
+
+        // Boolean-valued variable operand works: {'and', '$2', true}.
+        let and_var = tuple(vec![atom("and"), atom("$2"), atom("true")]);
+        assert_eq!(
+            run_kv_guard(vec![and_var.clone()], atom("true")),
+            Some(atom("true"))
+        );
+        assert_eq!(run_kv_guard(vec![and_var.clone()], atom("false")), None);
+        assert_eq!(run_kv_guard(vec![and_var], int(5)), None);
+    }
+
+    #[test]
+    fn guard_or_evaluates_all_operands_no_short_circuit() {
+        // The headline probe: {'or', {is_tuple,'$1'}, {hd,'$1'}} over a tuple
+        // row. is_tuple is true, but OTP still evaluates hd('$1'), which
+        // FAILs on a non-list -- the whole guard fails. Contrast orelse below.
+        let or_guard = tuple(vec![
+            atom("or"),
+            tuple(vec![atom("is_tuple"), atom("$1")]),
+            tuple(vec![atom("hd"), atom("$1")]),
+        ]);
+        let spec_term = build_spec(atom("$1"), vec![or_guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&tuple(vec![atom("a"), int(1)])), None);
+
+        // orelse DOES short-circuit: the same shape selects the row.
+        let orelse_guard = tuple(vec![
+            atom("orelse"),
+            tuple(vec![atom("is_tuple"), atom("$1")]),
+            tuple(vec![atom("hd"), atom("$1")]),
+        ]);
+        let spec_term = build_spec(atom("$1"), vec![orelse_guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("a"), int(1)]);
+        assert_eq!(spec.run(&obj), Some(obj));
+    }
+
+    #[test]
+    fn guard_and_or_are_variadic() {
+        // dmc_and/dmc_or accept 1+ operands (tuple arity >= 2); zero operands
+        // is a compile error ("Special form 'and' called without arguments").
+        let and3 = tuple(vec![atom("and"), atom("true"), atom("true"), atom("true")]);
+        assert_eq!(run_kv_guard(vec![and3], int(7)), Some(int(7)));
+
+        let and1 = tuple(vec![atom("and"), atom("true")]);
+        assert_eq!(run_kv_guard(vec![and1], int(7)), Some(int(7)));
+
+        let or3 = tuple(vec![atom("or"), atom("false"), atom("false"), atom("true")]);
+        assert_eq!(run_kv_guard(vec![or3], int(7)), Some(int(7)));
+
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        for op in ["and", "or"] {
+            let spec_term = build_spec(
+                head.clone(),
+                vec![tuple(vec![atom(op)])],
+                list(vec![atom("$2")]),
+            );
+            assert!(
+                compile_match_spec(&spec_term).is_err(),
+                "zero-operand '{op}' must be a compile error"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_andalso_orelse_nonlast_strict_last_passes_through() {
+        // Non-last operands must be exactly boolean; a non-boolean FAILs.
+        let andalso_5_first = tuple(vec![atom("andalso"), int(5), atom("true")]);
+        assert_eq!(run_kv_guard(vec![andalso_5_first], int(7)), None);
+
+        // The LAST operand's value flows through unchecked; matchTrue then
+        // requires exactly 'true', so {'andalso', true, 5} compiles but never
+        // matches.
+        let andalso_5_last = tuple(vec![atom("andalso"), atom("true"), int(5)]);
+        assert_eq!(run_kv_guard(vec![andalso_5_last], int(7)), None);
+
+        // Short-circuit really skips the rest: a failing hd behind a false
+        // first operand does not FAIL the clause (it simply yields false).
+        let andalso_sc = tuple(vec![
+            atom("andalso"),
+            atom("false"),
+            tuple(vec![atom("hd"), atom("$2")]),
+        ]);
+        assert_eq!(run_kv_guard(vec![andalso_sc], int(5)), None);
+
+        let orelse_sc = tuple(vec![
+            atom("orelse"),
+            atom("true"),
+            tuple(vec![atom("hd"), atom("$2")]),
+        ]);
+        assert_eq!(run_kv_guard(vec![orelse_sc], int(5)), Some(int(5)));
+    }
+
+    #[test]
+    fn body_andalso_orelse_pass_last_operand_value_through() {
+        // Probed: body {'andalso',true,5} -> 5 per row; {'orelse',false,5}
+        // -> 5; the short-circuit value is the deciding boolean.
+        let andalso = tuple(vec![atom("andalso"), atom("true"), int(5)]);
+        assert_eq!(run_kv_body(andalso, int(0)), Some(int(5)));
+
+        let orelse = tuple(vec![atom("orelse"), atom("false"), int(5)]);
+        assert_eq!(run_kv_body(orelse, int(0)), Some(int(5)));
+
+        let andalso_sc = tuple(vec![atom("andalso"), atom("false"), int(5)]);
+        assert_eq!(run_kv_body(andalso_sc, int(0)), Some(atom("false")));
+
+        let orelse_sc = tuple(vec![atom("orelse"), atom("true"), int(5)]);
+        assert_eq!(run_kv_body(orelse_sc, int(0)), Some(atom("true")));
+
+        // Variadic: every non-last operand checked, last passes through.
+        let andalso3 = tuple(vec![atom("andalso"), atom("true"), atom("true"), int(42)]);
+        assert_eq!(run_kv_body(andalso3, int(0)), Some(int(42)));
+
+        // Single operand: its value IS the result.
+        let orelse1 = tuple(vec![atom("orelse"), atom("false")]);
+        assert_eq!(run_kv_body(orelse1, int(0)), Some(atom("false")));
+    }
+
+    #[test]
+    fn guard_xor_operands_are_expressions_strict_boolean() {
+        // xor_2 is a strict-boolean BIF: {'xor','$2',true} selects only the
+        // row whose value is 'false' (false xor true = true); a non-boolean
+        // operand FAILs; arity other than 2 is a compile error (no xor/3 in
+        // guard_tab[]).
+        let xor_var = tuple(vec![atom("xor"), atom("$2"), atom("true")]);
+        assert_eq!(
+            run_kv_guard(vec![xor_var.clone()], atom("false")),
+            Some(atom("false"))
+        );
+        assert_eq!(run_kv_guard(vec![xor_var.clone()], atom("true")), None);
+        assert_eq!(run_kv_guard(vec![xor_var], int(5)), None);
+
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let xor3 = tuple(vec![
+            atom("xor"),
+            atom("true"),
+            atom("false"),
+            atom("false"),
+        ]);
+        let spec_term = build_spec(head, vec![xor3], list(vec![atom("$2")]));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "xor with three operands must be a compile error"
+        );
+    }
+
+    /// Body-position non-boolean inside strict and/or currently EXCLUDES the
+    /// row; OTP yields 'EXIT' per failing instruction (do_catch model,
+    /// queued as its own chunk -- same divergence class as
+    /// `body_runtime_failure_currently_excludes_row_otp_returns_exit`).
+    /// OTP 29.0.1 probe: body [{'and',true,5}] -> ['EXIT' x4].
+    #[test]
+    fn body_strict_and_failure_currently_excludes_row_otp_returns_exit() {
+        let and_body = tuple(vec![atom("and"), atom("true"), int(5)]);
+        // OTP would return Some('EXIT') here.
+        assert_eq!(run_kv_body(and_body, int(0)), None);
+
+        // The all-boolean case agrees with OTP: body {'and',true,false} ->
+        // false per row.
+        let and_ok = tuple(vec![atom("and"), atom("true"), atom("false")]);
+        assert_eq!(run_kv_body(and_ok, int(0)), Some(atom("false")));
     }
 }

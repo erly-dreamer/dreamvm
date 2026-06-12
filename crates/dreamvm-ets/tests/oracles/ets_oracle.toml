@@ -485,6 +485,127 @@ ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
 expected_value = "[bar,baz,foo]"
 
 # ---------------------------------------------------------------------------
+# Match-spec truth semantics: matchTrue exactness, strict and/or, expression
+# operands, andalso/orelse short-circuit + last-operand passthrough.
+#
+# OTP sources: matchTrue requires exactly am_true (erl_db_util.c:2675-2678);
+# matchAnd/matchOr pop ALL operands and FAIL on any non-boolean (2679-2714);
+# matchAndAlso/matchOrElse short-circuit on exact booleans and let the last
+# operand's value flow through (2715-2742); dmc_and/dmc_or/dmc_andalso/
+# dmc_orelse accept 1+ operands and compile every operand with dmc_expr
+# (4701-4860); not/xor are the strict-boolean BIFs not_1/xor_2 in
+# guard_tab[] (lines 946-957); compile_guard_expr compiles each guard-list
+# element as an expression and appends matchTrue (5663-5690).
+#
+# All values below probed live on OTP 29.0.1 via escript (ordered_set rows
+# {k1,true}, {k2,false}, {k3,5}, {k4,[1,2]}; key order k1 < k2 < k3 < k4;
+# guard probes select '$2', i.e. the value column).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_guard_element_requires_exactly_true"
+bif = "select_guard_truth_semantics"
+description = "a guard element must evaluate to exactly 'true' (matchTrue); no truthiness coercion"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'+', 1, 1}], ['$2']}]),
+[true, false, 5, [1, 2]] = ets:select(T, [{{'$1', '$2'}, [true], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [5], ['$2']}]),
+[true] = ets:select(T, [{{'$1', '$2'}, ['$2'], ['$2']}]),
+[true, false, 5, [1, 2]] =
+    ets:select(T, [{{'$1', '$2'}, [{hd, {const, [true]}}], ['$2']}]).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "select_guard_not_operand_is_expression_strict_boolean"
+bif = "select_guard_truth_semantics"
+description = "{'not','$2'} compiles (operand is an expression); not_1 requires an exact boolean at eval"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[false] = ets:select(T, [{{'$1', '$2'}, [{'not', '$2'}], ['$2']}]).
+"""
+expected_value = "[false]"
+
+[[entries]]
+name = "select_guard_and_or_evaluate_all_operands"
+bif = "select_guard_truth_semantics"
+description = "and/or evaluate ALL operands and FAIL the guard on any non-boolean -- no short-circuit"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'and', true, 5}], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'and', false, 5}], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'or', true, 5}], ['$2']}]),
+[] = ets:select(T, [{'$1', [{'or', {is_tuple, '$1'}, {hd, '$1'}}], ['$1']}]),
+[true] = ets:select(T, [{{'$1', '$2'}, [{'and', '$2', true}], ['$2']}]).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "select_guard_and_or_are_variadic"
+bif = "select_guard_truth_semantics"
+description = "and/or accept 1+ operands; zero operands raises badarg at compile"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[true, false, 5, [1, 2]] =
+    ets:select(T, [{{'$1', '$2'}, [{'and', true, true, true}], ['$2']}]),
+[true, false, 5, [1, 2]] = ets:select(T, [{{'$1', '$2'}, [{'and', true}], ['$2']}]),
+[true, false, 5, [1, 2]] =
+    ets:select(T, [{{'$1', '$2'}, [{'or', false, false, true}], ['$2']}]),
+{'EXIT', {badarg, _}} = (catch ets:select(T, [{{'$1', '$2'}, [{'and'}], ['$2']}])).
+"""
+expected_value = "[true, false, 5, [1, 2]]"
+
+[[entries]]
+name = "select_guard_andalso_orelse_short_circuit_strict_nonlast"
+bif = "select_guard_truth_semantics"
+description = "andalso/orelse short-circuit on exact booleans; a non-boolean non-last operand FAILs; contrast with strict or"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', false, {hd, '$2'}}], ['$2']}]),
+[true, false, 5, [1, 2]] =
+    ets:select(T, [{{'$1', '$2'}, [{'orelse', true, {hd, '$2'}}], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', 5, true}], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', true, 5}], ['$2']}]),
+[] = ets:select(T, [{{'$1', '$2'}, [{'andthen', true, 5}], ['$2']}]).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "select_body_andalso_orelse_last_operand_passthrough"
+bif = "select_guard_truth_semantics"
+description = "in body position the last andalso/orelse operand's raw value is the result; variadic; single operand legal"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[5, 5, 5, 5] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', true, 5}]}]),
+[5, 5, 5, 5] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', false, 5}]}]),
+[false, false, false, false] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', false, 5}]}]),
+[true, true, true, true] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', true, 5}]}]),
+[42, 42, 42, 42] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', true, true, 42}]}]),
+[false, false, false, false] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', false}]}]).
+"""
+expected_value = "[5, 5, 5, 5]"
+
+[[entries]]
+name = "select_guard_xor_strict_boolean_arity_2"
+bif = "select_guard_truth_semantics"
+description = "xor takes exactly 2 expression operands; non-boolean is guard-fail; xor/3 is compile badarg"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
+[false] = ets:select(T, [{{'$1', '$2'}, [{'xor', '$2', true}], ['$2']}]),
+{'EXIT', {badarg, _}} =
+    (catch ets:select(T, [{{'$1', '$2'}, [{'xor', true, false, false}], ['$2']}])).
+"""
+expected_value = "[false]"
+
+# ---------------------------------------------------------------------------
 # ets:select/3 + ets:select/1 -- batched match-spec query with continuation
 #
 # Phoenix.Tracker.State.foldl/3 folds over ets:select(table, ms, batch_size)

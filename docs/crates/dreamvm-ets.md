@@ -137,8 +137,16 @@ is deferred.
   though `erlang:is_record/2` exists as a call; evaluation delegates to
   `dreamvm_bif_erlang::bif_is_record_3`, the single home of the
   tuple-record predicate), `is_map`,
-  `is_map_key`, `is_boolean`, `not`, `and`, `or`, `andalso` (short-circuit),
-  `orelse` (short-circuit), `xor`. Arithmetic guard expressions: `+`, `-`,
+  `is_map_key`, `is_boolean`, `not` (strict boolean, operand is an
+  expression), `and`/`or` (variadic 1+, NO short-circuit: ALL operands
+  evaluated, any non-boolean fails the guard -- `matchAnd`/`matchOr`,
+  `erl_db_util.c:2679-2714`), `andalso`/`orelse` (variadic short-circuit;
+  non-last operands must be exactly boolean, the LAST operand's value
+  passes through raw -- `matchAndAlso`/`matchOrElse`, lines 2715-2742),
+  `xor` (strict boolean, exactly 2 operands). Guard-list elements are
+  EXPRESSIONS evaluated under `matchTrue` (lines 2675-2678): the row
+  passes only on exactly the atom `true` (no truthiness coercion;
+  `[{'+',1,1}]` selects nothing). Arithmetic guard expressions: `+`, `-`,
   `*`, `/`, `div`, `rem`, unary `+/-`, `band`, `bor`, `bxor`, `bnot`,
   `bsl`, `bsr`. BIF guard calls: `abs`, `float`, `round`, `trunc`, `ceil`,
   `floor`, `hd`, `tl`, `length`, `size`, `tuple_size`, `byte_size`,
@@ -163,7 +171,8 @@ is deferred.
   `not`/`and`/`or`/`andalso` (and its OTP synonym `andthen`,
   `erl_db_util.c` line 5482)/`orelse`/`xor`, `is_record/3`, `is_map_key`)
   are legal in BODY/operand position too and evaluate to `true`/`false`
-  terms, mirroring OTP's `DBIF_ALL`: every `guard_tab[]` entry carries
+  terms (except `andalso`/`orelse`, whose last operand's raw value is
+  the result), mirroring OTP's `DBIF_ALL`: every `guard_tab[]` entry carries
   `DBIF_ALL` (`erl_db_util.c` lines 572-975; only the trace-control-word
   pseudo-BIFs at lines 958-975 are `DBIF_TRACE_*`-restricted) and
   `dmc_fun`'s context check (lines 5544-5552) admits the
@@ -231,14 +240,12 @@ is deferred.
   `is_integer/3` (range form), `is_bitstring/1`, `map_get/2`,
   `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`, and the
   `self/0` special form (needs process context).
-  **Known semantic divergences** (probed on OTP 29.0.1, queued in
+  **Known semantic divergence** (probed on OTP 29.0.1, queued in
   `backlog.md`): OTP body evaluation runs under `do_catch` and
   substitutes `'EXIT'` per failing instruction while keeping the row
-  (DREAM excludes the row); OTP's `and`/`or` evaluate ALL operands and
-  fail on non-boolean (DREAM short-circuits, and compiles `not/and/or`
-  operands as guards so OTP-legal `{'not','$1'}` is a compile-time
-  badarg); OTP's `matchTrue` requires exactly `true` where DREAM's
-  `Guard::Truthy` accepts any non-false/non-nil value.
+  (DREAM excludes the row). The `matchTrue` truthiness divergence and
+  the `and`/`or` short-circuit + guard-compiled-operand divergences
+  are RESOLVED (truth-semantics chunk, probed live on 29.0.1).
 - **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
   for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
@@ -379,6 +386,21 @@ is deferred.
       flags (`erl_db_util.c` lines 572-975) + `dmc_fun` context check
       (lines 5544-5552). Verified live against OTP 29.0.1 via escript
       probe; 4 oracle entries + 8 unit tests.
+- [x] Match-spec truth semantics match OTP exactly (truth-semantics
+      chunk): guard elements are expressions evaluated under `matchTrue`
+      (exactly the atom `true` passes; no truthiness coercion --
+      `erl_db_util.c:2675-2678`); `and`/`or` are variadic, evaluate ALL
+      operands, and fail the guard on any non-boolean (`matchAnd`/
+      `matchOr`, lines 2679-2714); `andalso`/`orelse` are variadic
+      short-circuit forms whose non-last operands must be exactly
+      boolean and whose last operand's value passes through raw
+      (`matchAndAlso`/`matchOrElse`, lines 2715-2742; body
+      `[{'andalso',true,5}]` -> `5` per row); `not`/`xor` are the
+      strict-boolean BIFs `not_1`/`xor_2` with expression operands, so
+      OTP-legal forms like `{'not','$1'}` and `{'and',true,5}` compile
+      and resolve at eval time. Verified live against OTP 29.0.1 via
+      escript probe; 7 oracle entries (every script run verbatim) + 9
+      unit tests.
 
 ## Performance budget
 
@@ -391,13 +413,15 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 88 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 95 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
   expr position + v0.6 BIF surface chunk + 3 `is_record/3` guard entries
   verified live via escript probe + 4 body-position `DBIF_ALL` lift
-  entries, every `otp_verification` script run verbatim on OTP 29.0.1). The artifact is parsed and pinned to
+  entries + 7 truth-semantics entries (matchTrue exactness, strict
+  variadic `and`/`or`, `andalso`/`orelse` passthrough, strict `not`/`xor`),
+  every `otp_verification` script run verbatim on OTP 29.0.1). The artifact is parsed and pinned to
   OTP 29.0.1 by the `ets_oracle_artifact_matches` test; the B5 correctness
   vectors are also live-verified by `gen-ets-oracle` spot-checks 10-12.
   Coverage: every shipped regular BIF operation has at least one oracle entry;

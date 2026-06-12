@@ -864,6 +864,341 @@ fn oracle_select_body_value_bifs_unchanged() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Match-spec truth semantics: matchTrue exactness, strict and/or, expression
+// operands, andalso/orelse short-circuit + last-operand passthrough.
+//
+// OTP sources: matchTrue requires exactly am_true (erl_db_util.c:2675-2678);
+// matchAnd/matchOr pop ALL operands and FAIL on any non-boolean (2679-2714);
+// matchAndAlso/matchOrElse short-circuit on exact booleans and let the last
+// operand's value flow through (2715-2742); dmc_and/dmc_or/dmc_andalso/
+// dmc_orelse accept 1+ operands and compile every operand with dmc_expr
+// (4701-4860); not/xor are the strict-boolean BIFs not_1/xor_2 (lines
+// 946-957). All expected values probed live on OTP 29.0.1.
+// ---------------------------------------------------------------------------
+
+/// Shared fixture for the truth-semantics oracle tests: a public ordered_set
+/// holding {k1,true}, {k2,false}, {k3,5}, {k4,[1,2]} (key order k1 < k2 <
+/// k3 < k4, so the value column reads [true, false, 5, [1,2]]).
+fn truth_semantics_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, owner, tuple(vec![atom_term("k1"), atom_term("true")]))
+        .unwrap();
+    reg.insert(
+        &tid,
+        owner,
+        tuple(vec![atom_term("k2"), atom_term("false")]),
+    )
+    .unwrap();
+    reg.insert(&tid, owner, tuple(vec![atom_term("k3"), int(5)]))
+        .unwrap();
+    reg.insert(
+        &tid,
+        owner,
+        tuple(vec![atom_term("k4"), list(vec![int(1), int(2)])]),
+    )
+    .unwrap();
+    tid
+}
+
+/// Run `ets:select(T, [{{'$1','$2'}, Guards, ['$2']}])` and return the rows.
+fn select_values_with_guards(
+    reg: &EtsRegistry,
+    tid: &Term,
+    owner: &ErlPid,
+    guards: Vec<Term>,
+) -> Vec<Term> {
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let clause = tuple(vec![head, list(guards), list(vec![atom_term("$2")])]);
+    let result = reg.select(tid, owner, &list(vec![clause])).unwrap();
+    term_to_list_vec(&result)
+}
+
+/// The value column in key order: [true, false, 5, [1,2]].
+fn all_truth_values() -> Vec<Term> {
+    vec![
+        atom_term("true"),
+        atom_term("false"),
+        int(5),
+        list(vec![int(1), int(2)]),
+    ]
+}
+
+#[test]
+fn oracle_select_guard_element_requires_exactly_true() {
+    // OTP 29.0.1 (escript probe):
+    //   [] = guard [{'+',1,1}]            -- 2 is not 'true': matchTrue FAILs
+    //   [true,false,5,[1,2]] = guard [true]
+    //   [] = guard [5]
+    //   [true] = guard ['$2']             -- only the row whose value is 'true'
+    //   [true,false,5,[1,2]] = guard [{hd,{const,[true]}}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    let arith = tuple(vec![atom_term("+"), int(1), int(1)]);
+    assert!(
+        select_values_with_guards(&reg, &tid, &owner, vec![arith]).is_empty(),
+        "a guard evaluating to 2 must select nothing (matchTrue is exact)"
+    );
+
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![atom_term("true")]),
+        all_truth_values()
+    );
+    assert!(select_values_with_guards(&reg, &tid, &owner, vec![int(5)]).is_empty());
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![atom_term("$2")]),
+        vec![atom_term("true")]
+    );
+
+    let hd_true = tuple(vec![
+        atom_term("hd"),
+        tuple(vec![atom_term("const"), list(vec![atom_term("true")])]),
+    ]);
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![hd_true]),
+        all_truth_values()
+    );
+}
+
+#[test]
+fn oracle_select_guard_not_operand_is_expression_strict_boolean() {
+    // OTP 29.0.1: [false] = guard [{'not','$2'}] -- compiles (the operand is
+    // an expression), and not_1 selects only the row whose value is 'false'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    let not_var = tuple(vec![atom_term("not"), atom_term("$2")]);
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![not_var]),
+        vec![atom_term("false")]
+    );
+}
+
+#[test]
+fn oracle_select_guard_and_or_evaluate_all_operands() {
+    // OTP 29.0.1: and/or evaluate ALL operands; ANY non-boolean FAILs the
+    // guard even when another operand already decided the result:
+    //   [] = guard [{'and',true,5}]
+    //   [] = guard [{'and',false,5}]
+    //   [] = guard [{'or',true,5}]
+    //   [] = select with guard [{'or',{is_tuple,'$1'},{hd,'$1'}}]  (head '$1')
+    //   [true] = guard [{'and','$2',true}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    for guard in [
+        tuple(vec![atom_term("and"), atom_term("true"), int(5)]),
+        tuple(vec![atom_term("and"), atom_term("false"), int(5)]),
+        tuple(vec![atom_term("or"), atom_term("true"), int(5)]),
+    ] {
+        assert!(
+            select_values_with_guards(&reg, &tid, &owner, vec![guard.clone()]).is_empty(),
+            "guard {guard:?} must FAIL on the non-boolean operand"
+        );
+    }
+
+    // The headline divergence probe: is_tuple('$1') is true on every row,
+    // but hd('$1') of a non-list FAILs the whole guard -- no short-circuit.
+    let or_hd = tuple(vec![
+        atom_term("or"),
+        tuple(vec![atom_term("is_tuple"), atom_term("$1")]),
+        tuple(vec![atom_term("hd"), atom_term("$1")]),
+    ]);
+    let clause = tuple(vec![
+        atom_term("$1"),
+        list(vec![or_hd]),
+        list(vec![atom_term("$1")]),
+    ]);
+    let result = reg.select(&tid, &owner, &list(vec![clause])).unwrap();
+    assert_eq!(result, nil(), "strict 'or' must not short-circuit past hd");
+
+    let and_var = tuple(vec![atom_term("and"), atom_term("$2"), atom_term("true")]);
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![and_var]),
+        vec![atom_term("true")]
+    );
+}
+
+#[test]
+fn oracle_select_guard_and_or_are_variadic() {
+    // OTP 29.0.1: dmc_and/dmc_or accept 1+ operands; zero operands is badarg:
+    //   all rows = guard [{'and',true,true,true}] / [{'and',true}] /
+    //              [{'or',false,false,true}]
+    //   {'EXIT',{badarg,_}} = guard [{'and'}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    for guard in [
+        tuple(vec![
+            atom_term("and"),
+            atom_term("true"),
+            atom_term("true"),
+            atom_term("true"),
+        ]),
+        tuple(vec![atom_term("and"), atom_term("true")]),
+        tuple(vec![
+            atom_term("or"),
+            atom_term("false"),
+            atom_term("false"),
+            atom_term("true"),
+        ]),
+    ] {
+        assert_eq!(
+            select_values_with_guards(&reg, &tid, &owner, vec![guard.clone()]),
+            all_truth_values(),
+            "variadic guard {guard:?} must select all rows"
+        );
+    }
+
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let clause = tuple(vec![
+        head,
+        list(vec![tuple(vec![atom_term("and")])]),
+        list(vec![atom_term("$2")]),
+    ]);
+    assert!(
+        reg.select(&tid, &owner, &list(vec![clause])).is_err(),
+        "zero-operand 'and' must be badarg at compile"
+    );
+}
+
+#[test]
+fn oracle_select_guard_andalso_orelse_short_circuit_strict_nonlast() {
+    // OTP 29.0.1: andalso/orelse DO short-circuit (contrast strict and/or);
+    // non-last operands must be exactly boolean; the last operand's value
+    // flows through and matchTrue requires exactly 'true':
+    //   [] = guard [{'andalso',false,{hd,'$2'}}]    (short-circuit, no FAIL)
+    //   all rows = guard [{'orelse',true,{hd,'$2'}}]
+    //   [] = guard [{'andalso',5,true}]             (non-last must be bool)
+    //   [] = guard [{'andalso',true,5}]             (passthrough 5 != 'true')
+    //   [] = guard [{'andthen',true,5}]             (andalso synonym)
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    let hd_var = tuple(vec![atom_term("hd"), atom_term("$2")]);
+    let andalso_sc = tuple(vec![
+        atom_term("andalso"),
+        atom_term("false"),
+        hd_var.clone(),
+    ]);
+    assert!(select_values_with_guards(&reg, &tid, &owner, vec![andalso_sc]).is_empty());
+
+    let orelse_sc = tuple(vec![atom_term("orelse"), atom_term("true"), hd_var]);
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![orelse_sc]),
+        all_truth_values(),
+        "orelse must short-circuit past the failing hd"
+    );
+
+    for guard in [
+        tuple(vec![atom_term("andalso"), int(5), atom_term("true")]),
+        tuple(vec![atom_term("andalso"), atom_term("true"), int(5)]),
+        tuple(vec![atom_term("andthen"), atom_term("true"), int(5)]),
+    ] {
+        assert!(
+            select_values_with_guards(&reg, &tid, &owner, vec![guard.clone()]).is_empty(),
+            "guard {guard:?} must select nothing"
+        );
+    }
+}
+
+#[test]
+fn oracle_select_body_andalso_orelse_last_operand_passthrough() {
+    // OTP 29.0.1 (body position, 4 rows):
+    //   [5,5,5,5]     = [{'andalso',true,5}]   -- last operand value through
+    //   [5,5,5,5]     = [{'orelse',false,5}]
+    //   [false x4]    = [{'andalso',false,5}]  -- short-circuit value
+    //   [true x4]     = [{'orelse',true,5}]
+    //   [42,42,42,42] = [{'andalso',true,true,42}]  -- variadic
+    //   [false x4]    = [{'orelse',false}]     -- single operand
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let four = |t: Term| vec![t.clone(), t.clone(), t.clone(), t];
+
+    let cases = [
+        (
+            tuple(vec![atom_term("andalso"), atom_term("true"), int(5)]),
+            four(int(5)),
+        ),
+        (
+            tuple(vec![atom_term("orelse"), atom_term("false"), int(5)]),
+            four(int(5)),
+        ),
+        (
+            tuple(vec![atom_term("andalso"), atom_term("false"), int(5)]),
+            four(atom_term("false")),
+        ),
+        (
+            tuple(vec![atom_term("orelse"), atom_term("true"), int(5)]),
+            four(atom_term("true")),
+        ),
+        (
+            tuple(vec![
+                atom_term("andalso"),
+                atom_term("true"),
+                atom_term("true"),
+                int(42),
+            ]),
+            four(int(42)),
+        ),
+        (
+            tuple(vec![atom_term("orelse"), atom_term("false")]),
+            four(atom_term("false")),
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(
+            select_body(&reg, &tid, &owner, head.clone(), vec![], body.clone()),
+            expected,
+            "body {body:?} must pass the deciding value through"
+        );
+    }
+}
+
+#[test]
+fn oracle_select_guard_xor_strict_boolean_arity_2() {
+    // OTP 29.0.1: xor_2 is a plain arity-2 BIF -- a non-boolean operand is
+    // guard-fail, three operands is compile badarg:
+    //   [false] = guard [{'xor','$2',true}]
+    //   {'EXIT',{badarg,_}} = guard [{'xor',true,false,false}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = truth_semantics_table(&mut reg, &owner);
+
+    let xor_var = tuple(vec![atom_term("xor"), atom_term("$2"), atom_term("true")]);
+    assert_eq!(
+        select_values_with_guards(&reg, &tid, &owner, vec![xor_var]),
+        vec![atom_term("false")]
+    );
+
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let xor3 = tuple(vec![
+        atom_term("xor"),
+        atom_term("true"),
+        atom_term("false"),
+        atom_term("false"),
+    ]);
+    let clause = tuple(vec![head, list(vec![xor3]), list(vec![atom_term("$2")])]);
+    assert!(
+        reg.select(&tid, &owner, &list(vec![clause])).is_err(),
+        "xor/3 must be badarg at compile"
+    );
+}
+
 #[test]
 fn oracle_match_returns_bindings() {
     // OTP: [[mval]] = ets:match(T, {mkey, '$1'}).
