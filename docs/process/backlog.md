@@ -44,21 +44,37 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Substrate / scheduler readiness
 
+> **Governing direction: `docs/design/multi-scheduler-runtime.md` +
+> ADR 0014 (accepted).** The N-thread runtime is DECIDED: N dedicated
+> OS threads (option a), one scheduler/thread over a shared
+> `Arc<Environment>`, tokio separate for trap futures; Chase-Lev
+> work-stealing (`crossbeam-deque`); per-scheduler MPSC inbox for
+> cross-scheduler send; loom on every seam. Roadmap chunks R1-R6 land
+> AFTER decomposition chunk 8. The entries below are scoped by that
+> design; each notes where it is governed.
+
 - **Multi-scheduler / threaded pool execution.** ThroughputPolicy
   + threaded scheduler pool. BEAM has had this since R12 (2007).
   Single-scheduler will lose any perf comparison on multi-core
-  hardware. Headline v0.6 substrate item. See
+  hardware. Headline v0.6 substrate item. DECIDED -- see ADR 0014 /
+  `multi-scheduler-runtime.md` (the R1-R6 roadmap); scope doc
   `docs/crates/dreamvm-sched.md`.
-- **Mid-run preemption.** Today a CPU-bound process holds a
-  scheduler slot to completion. BEAM yields at function boundaries
-  via `fcalls` accounting; DREAM's JIT Tier 1 does not generate
-  yield-safe suspension points. Without preemption, fairness
-  divergence is observable.
+- **Mid-run preemption.** The *interpreter* already preempts at
+  function boundaries (`LatencyPolicy::should_yield(fcalls <= 0)` ->
+  `InterpError::Yielded`); the gap is **JIT Tier 1**, which does not
+  generate yield-safe suspension points. Per ADR 0014 this does NOT
+  block multi-scheduler (the interpreter carries the headline
+  workloads); it slots into the same `Yielded` machinery when the JIT
+  becomes a headline execution path.
 - **`fcalls` carry-forward.** DREAM resets `fcalls` every slot
   instead of carrying forward to the watermark BEAM uses. K3
-  cluster.
+  cluster. Per ADR 0014 this is an **N-independent** fairness fix
+  (wrong at N=1 too) -- runtime chunk R4, revertable on its own.
 - **Idle scheduler work-stealing.** Currently `thread::sleep`; v0.6
   needs parkable worker pool with work-stealing across schedulers.
+  DECIDED: Chase-Lev (`crossbeam-deque`), steal-on-idle primary +
+  `wakeup_other` poke; runtime chunks R3 (deque) + R6 (wire stealing).
+  See ADR 0014.
 - **Split `Scheduler` from VM environment -- finish the decomposition.**
   The structural split (`Scheduler`/`Environment`/`ControllerSet`)
   exists; the in-progress work is making `Environment` shareable as
@@ -71,16 +87,25 @@ Per `docs/stewardship/scope-and-completeness.md`:
   flip + `SchedulerId`, still single-scheduler). The actual N-thread
   multi-scheduler runtime is the dependent program AFTER chunk 8.
 - **Per-VM isolation: `async_bif::CURRENT_PID` multi-scheduler
-  safety.** The CURRENT_PID thread-local breaks if two schedulers
-  share a thread (the per-VM `AsyncBifVmState` already carries
-  owning-pid attribution). Verify or remove under the
-  multi-scheduler substrate chunk; isolation Phases 1/1.5/2 are
-  otherwise complete.
-- **`PortTable` Send+Sync** for multi-scheduler safety.
-- **Signal queue MPSC** instead of single-threaded `VecDeque` for
-  multi-scheduler delivery.
+  safety.** ALREADY RESOLVED in code: the per-VM `Arc<AsyncBifVmState>`
+  installed into a slot-scoped thread-local at slot entry is
+  per-thread-correct under N schedulers (each thread installs its own
+  slot's arc). Per ADR 0014 the runtime adds only a loom test (DoD
+  harness #5), no code change.
+- **`PortTable` Send (not Sync)** for multi-scheduler safety. Per ADR
+  0014: `PortTable` moves with its `Scheduler` into its thread (needs
+  `Send`); no two schedulers share one (does NOT need `Sync`). Ports
+  pin their owner to its scheduler until port-migration lands (H6).
+- **Cross-scheduler signal inbox (the "signal queue MPSC").** Per ADR
+  0014 this is satisfied by a per-scheduler **MPSC inbox** (transport),
+  drained at slot boundaries into the local per-process `SignalQueue`
+  under the owning scheduler's `&mut` -- the per-process `VecDeque`
+  stays single-consumer (not made concurrent). Runtime chunks R1
+  (`CrossSchedSignal` + routing) + R2 (inbox + drain).
 - **`DistInboxRouter` pid-affinity sharding** instead of single
-  shard (`shards[0]`).
+  shard (`shards[0]`). Per ADR 0014 this is the SAME mechanism as
+  cross-scheduler send: the router shards by the target pid's home
+  scheduler (`NodeDown` fans to all). Lands with R2/R6.
 - **Closure-spawn child not scheduled.** After landing
   `erlang:spawn/1`, `unlink_ack_protocol_passes` still fails --
   parent's `receive {b_exiting, B}` times the scheduler-drain test
@@ -921,9 +946,12 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
-- **`loom` concurrency harnesses** for (a) the MPSC signal queue
-  replacement, (b) `DistInboxRouter` sharding, (c) `PortTable`
-  Send+Sync -- the `SocketDeliveryRegistry` harness is the
+- **`loom` concurrency harnesses.** The full list and per-chunk
+  mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
+  ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
+  no-loss), work-stealing deque integration, `DistInboxRouter`
+  sharding, `PortTable` notify race, `AsyncBifVmState` isolation,
+  migration-FIFO flush. The `SocketDeliveryRegistry` harness is the
   template. DoD on every multi-scheduler substrate chunk.
 - **Property differential oracle xtask** -- given a proper property
   module, run against pinned OTP + DREAM, compare outcomes. Extends
