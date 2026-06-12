@@ -4098,6 +4098,51 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// os:env/0  (the NIF primitive; os:getenv/0 is a pure-Erlang wrapper over it)
+// ---------------------------------------------------------------------------
+
+/// `os:env/0` -- return all process environment variables as a proper list of
+/// `{KeyCharlist, ValueCharlist}` 2-tuples.
+///
+/// This is the NIF primitive that `os:getenv/0` (pure Erlang in `os.erl`)
+/// calls:
+///
+/// ```erlang
+/// getenv() ->
+///     [lists:flatten([Key, $=, Value]) || {Key, Value} <- os:env()].
+/// ```
+///
+/// OTP source: `lib/kernel/src/os.erl:123` (`env() -> erlang:nif_error(undef)`);
+/// the NIF is in `erts/emulator/beam/erl_bif_os.c` (`os_env_0`).
+///
+/// Return shape: `[{nonempty_string(), string()}]` where each element is a
+/// 2-tuple of charlists (key and value respectively).  Values that contain
+/// `=` characters are kept intact in the value charlist -- the `=` splitting
+/// in the `"KEY=VALUE"` form is done by the pure-Erlang `getenv/0` wrapper,
+/// not here.
+///
+/// Note: `os:putenv/2` and `os:unsetenv/1` (env-mutation BIFs) require
+/// `std::env::set_var` / `std::env::remove_var`, which are `unsafe fn` in
+/// Rust edition 2024.  This crate has `#![forbid(unsafe_code)]` (workspace
+/// lint).  Those two BIFs are therefore deferred until a design decision is
+/// made about the right approach (feature gate, edition shim, or equivalent
+/// safe abstraction).  See backlog entry "os:putenv/2 + os:unsetenv/1 --
+/// blocked on unsafe edition 2024 constraint".
+#[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
+pub fn bif_os_env_0() -> Result<Term, Exception> {
+    let mut list = Term(Repr::Nil);
+    // Collect in reverse so the final list preserves iteration order.
+    let pairs: Vec<(String, String)> = std::env::vars().collect();
+    for (key, val) in pairs.into_iter().rev() {
+        let key_cl = string_to_charlist(&key);
+        let val_cl = string_to_charlist(&val);
+        let pair = Term(Repr::Tuple(vec![key_cl, val_cl]));
+        list = Term(Repr::Cons(Box::new((pair, list))));
+    }
+    Ok(list)
+}
+
+// ---------------------------------------------------------------------------
 // os:getenv/{1,2}
 // ---------------------------------------------------------------------------
 

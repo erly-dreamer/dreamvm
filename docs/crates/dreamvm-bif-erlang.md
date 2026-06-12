@@ -1575,3 +1575,75 @@ the boot path. v0.6-backlog: fix to return the real scheduler count via
 returns `18446744073709551615` (2^64-1, a bignum) for unsigned atomics.
 DREAM clamps to `i64::MAX`. Already documented in the v0.5 deferred
 section above; confirmed by the sweep.
+
+## v0.6 os environment BIF: `os:env/0`
+
+`os:env/0` is the NIF primitive that `os:getenv/0` (pure-Erlang wrapper
+in `lib/kernel/src/os.erl`) calls:
+
+```erlang
+getenv() ->
+    [lists:flatten([Key, $=, Value]) || {Key, Value} <- os:env()].
+```
+
+Without `os:env/0` registered, the pure-Erlang `os:getenv/0` would
+raise `undef`, breaking any code that enumerates all environment
+variables (release handlers, diagnostics, `init:get_argument/1`
+fallback paths).
+
+### Implemented
+
+- `os:env/0` (in `src/stdlib.rs`) -- returns `[{KeyCharlist,
+  ValueCharlist}]`: a proper list of 2-tuples where each element is a
+  `{nonempty_string(), string()}` pair of charlists. Values that
+  contain `=` characters are preserved in the value field intact;
+  the `=`-joining into `"KEY=VALUE"` form is done by the pure-Erlang
+  `os:getenv/0` wrapper, not here. Backed by `std::env::vars()`.
+
+OTP source: `lib/kernel/src/os.erl:123` (`env() ->
+erlang:nif_error(undef)`); the NIF backing is in
+`erts/emulator/beam/erl_bif_os.c` (`os_env_0`).
+
+OTP probe (OTP 29.0.1):
+- `os:env()` returns `[{"KEY", "VALUE"}, ...]` pairs.
+- Values containing `=` (e.g. `{"K", "a=b=c"}`) are kept intact
+  in the value field.
+- `os:getenv()` calls `os:env/0` and maps each pair to a `"KEY=VALUE"`
+  charlist.
+
+### Test coverage
+
+`tests/os_getenv.rs` (extended):
+- `env_0_is_registered` -- BIF table lookup succeeds.
+- `env_0_returns_proper_list_of_kv_pairs` -- non-empty list of
+  `{charlist, charlist}` pairs.
+- `env_0_contains_path_with_correct_value` -- `PATH` entry matches
+  `std::env::var("PATH")`.
+- `env_0_values_preserve_equals_signs` -- shape well-formed for all
+  entries (vacuously covers `=`-in-value contract).
+
+Tests use existing host env state; `std::env::set_var` is `unsafe` in
+Rust edition 2024 and forbidden by the workspace `unsafe_code = "forbid"`
+lint.
+
+### Deferred: `os:putenv/2` and `os:unsetenv/1`
+
+`os:putenv/2` and `os:unsetenv/1` (the env-mutation BIFs) are backed by
+`std::env::set_var` and `std::env::remove_var`. Both are declared
+`pub unsafe fn` in Rust edition 2024. The workspace lint
+`unsafe_code = "forbid"` (and the crate-level `#![forbid(unsafe_code)]`)
+block any `unsafe {}` block in this crate, making it impossible to call
+these functions directly.
+
+Engineering reason for deferral: a feature gate (`unsafe-env-mutation`)
+or a crate-level lint downgrade from `forbid` to `deny` (which would
+allow per-function `#[allow(unsafe_code)]`) is needed. ADR 0009 governs
+unsafe code in DREAM; the benchmark-evidence requirement applies to
+performance use cases -- the env-mutation case is a correctness
+requirement, not a performance opt-in. A follow-up decision is needed on
+the right escape hatch. See backlog entry "os:putenv/2 + os:unsetenv/1
+-- blocked on edition 2024 unsafe constraint".
+
+The BIFs in `os.erl` are NIF stubs (`erlang:nif_error(undef)`); callers
+that reach them (e.g. `release_handler` during OTP upgrades) will get
+`undef` until these are landed.

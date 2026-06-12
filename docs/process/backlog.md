@@ -429,17 +429,19 @@ verification; OTP source map `nif_error` lines -> function names.
   sub-binary tracking lands.
 
 `os` module:
-- `os:env/0` -- BIF-backed (`os.erl:123`, `erlang:nif_error(undef)`);
-  DREAM has `os:getenv/1,2` but not `os:env/0`. `os:getenv/0`
-  (pure Erlang) calls `os:env/0` and will undef. Fix: add to
-  `crates/dreamvm-bif-erlang/src/stdlib.rs`; return the process's
-  environment via `std::env::vars()`.
-- `os:putenv/2` -- BIF-backed (`os.erl:210`); sets an env var.
-  Used by `release_handler` during OTP upgrades. Fix: add to
-  stdlib.rs os section via `std::env::set_var`.
-- `os:unsetenv/1` -- BIF-backed (`os.erl:297`); removes an env var.
-  Complement to `putenv/2`; same consumer path. Fix: add to
-  stdlib.rs os section via `std::env::remove_var`.
+- `os:env/0` -- RESOLVED. Landed in v0.6 stdlib sweep. Returns
+  `[{KeyCharlist, ValueCharlist}]` via `std::env::vars()`. `os:getenv/0`
+  (pure-Erlang wrapper that calls `os:env/0`) now works correctly.
+  Detail in `docs/crates/dreamvm-bif-erlang.md` "v0.6 os environment
+  BIF: `os:env/0`" section.
+- `os:putenv/2` + `os:unsetenv/1` -- DEFERRED. `std::env::set_var` and
+  `std::env::remove_var` are `pub unsafe fn` in Rust edition 2024.
+  The workspace lint `unsafe_code = "forbid"` (and
+  `#![forbid(unsafe_code)]` in `dreamvm-bif-erlang`) block any
+  `unsafe {}` block in the crate. A feature gate or lint-downgrade
+  decision is needed before these can land. Callers (`release_handler`
+  during OTP upgrades) will get `undef` until then. See scope doc
+  deferred section for the engineering reason and ADR 0009 context.
 
 `ets` module:
 - `ets:delete_all_objects/1` -- pure-Erlang wrapper calls
