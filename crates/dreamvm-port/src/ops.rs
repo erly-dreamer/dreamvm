@@ -684,11 +684,16 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
 /// Metadata returned by [`port_connect`] describing the ownership transfer.
 ///
-/// `(port_id, old_owner, new_owner)` -- the caller (BIF dispatch layer) uses
-/// this to deliver `{Port, connected}` to the old owner.
+/// `(port_id, old_owner, new_owner)` -- returned for callers that need to
+/// know the old and new owners after a BIF `port_connect/2` call.
+///
+/// Note: the BIF path (`erlang:port_connect/2`) does NOT send `{Port, connected}`
+/// to the old owner.  Only the bang-op path (`Port ! {self(), {connect, Pid}}`)
+/// sends that acknowledgement.  See OTP `erts/emulator/beam/io.c`
+/// `set_port_connected` lines 2339-2407 for the distinction.
 pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
 
-/// Transfer port ownership to a new process.
+/// Transfer port ownership to a new process (the `erlang:port_connect/2` BIF).
 ///
 /// Returns `(true_atom, Some(PortConnectInfo))` on success.
 /// Raises `error:badarg` if the port is unknown or if
@@ -696,12 +701,13 @@ pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
 ///
 /// OTP: `erlang:port_connect(Port, Pid)` --
 /// `erts/preloaded/src/erlang.erl` line 12069;
-/// `erts/emulator/beam/erl_port.c` `erts_port_connect`.
+/// `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_connect_2`;
+/// `erts/emulator/beam/io.c` `set_port_connected` non-bang-op path lines 2358-2407.
 ///
-/// Note: OTP sends `{Port, connected}` to the *old* owner as acknowledgement.
-/// DREAM defers that delivery to the BIF dispatch layer (which has the
-/// scheduler context needed to deliver a mailbox message); this function
-/// updates the owner in the table.
+/// Note: the BIF path does NOT send `{Port, connected}` to the old owner.
+/// Only the bang-op form (`Port ! {self(), {connect, NewOwner}}`) sends
+/// that acknowledgement (OTP `set_port_connected` line 2349).  This function
+/// only updates the owner in the table; no message delivery needed here.
 pub fn port_connect(
     port_term: Term,
     new_owner_term: Term,
@@ -728,6 +734,255 @@ pub fn port_connect(
         Term::atom(true_atom),
         Some((erl_port, old_owner, new_owner)),
     ))
+}
+
+/// Build `{Port, connected}`.
+///
+/// OTP: `erts/emulator/beam/io.c` `set_port_connected` bang-op path, line 2349:
+/// `deliver_result(prt, prt->common.id, from, am_connected)`.
+/// `deliver_result` builds `TUPLE2(hp, sender, res)` i.e. `{PortId, connected}`
+/// and queues it into the OLD owner's mailbox.
+pub fn port_connected_message(port_id: &ErlPort) -> Term {
+    let port_term = Term::from(Port::new(port_id.clone()));
+    let connected = atom_term("connected");
+    Term(Repr::Tuple(vec![port_term, connected]))
+}
+
+// ---------------------------------------------------------------------------
+// Bang-op dispatch (Port ! Msg)
+// ---------------------------------------------------------------------------
+
+/// Result of dispatching a port-directed bang-op message.
+///
+/// OTP: `erts_port_command` in `erts/emulator/beam/io.c` line 3971 dispatches
+/// `Port ! Msg` into one of three branches based on message shape:
+/// - `{Pid, {connect, NewOwner}}` -> `erts_port_connect(bang_op=true)`.
+/// - `{Pid, {command, Data}}` -> `erts_port_output`.
+/// - `{Pid, close}` -> `erts_port_exit`.
+/// - anything else -> `bad_port_signal` (badsig exit to owner).
+#[derive(Debug)]
+pub enum BangOpResult {
+    /// `{Pid, {connect, NewOwner}}` succeeded.
+    ///
+    /// The old owner (`old_owner`) must receive `{Port, connected}`.
+    /// The port has already been reparented to `new_owner` in the table.
+    ///
+    /// OTP: `io.c` line 2348-2349 (bang-op path of `set_port_connected`):
+    /// ```text
+    /// ERTS_PORT_SET_CONNECTED(prt, connect);
+    /// deliver_result(prt, prt->common.id, from, am_connected);
+    /// ```
+    Connected {
+        /// The port that was reparented (for building `{Port, connected}`).
+        port: ErlPort,
+        /// The old owner -- receives `{Port, connected}`.
+        old_owner: ErlPid,
+    },
+
+    /// `{Pid, {command, Data}}` -- data written to port stdin (or dropped if
+    /// sender is not the owner -- badsig per OTP, silently dropped here).
+    CommandWritten,
+
+    /// `{Pid, close}` -- port close initiated.
+    ///
+    /// `(port, owner)` carry the closed port identity and owner for `{Port, closed}`.
+    PortClosed {
+        /// Port that was closed.
+        port: ErlPort,
+        /// Owner that should receive `{Port, closed}`.
+        owner: ErlPid,
+    },
+
+    /// Badsig: malformed message or sender is not the port owner.
+    ///
+    /// OTP: `badsig_received` / `bad_port_signal` sends an exit signal to the
+    /// PORT's connected (owner) process. DREAM drops silently for now (badsig
+    /// exit-signal delivery to a named pid requires process-exit wiring that
+    /// lives outside this crate's layer).
+    Badsig,
+
+    /// Port not found in the table (dead port).  Silent per OTP semantics.
+    Dropped,
+}
+
+/// Dispatch a bang-op message sent to a port.
+///
+/// Called from the interpreter's `op_send` when the target is a `Repr::Port`.
+/// Mirrors OTP's `erts_port_command` (`erts/emulator/beam/io.c` line 3971):
+///
+/// ```text
+/// if is_tuple_arity(command, 2):
+///   cntd = tp[1]  // must be internal_pid
+///   if tp[2] == am_close:
+///     erts_port_exit(bang_op=true)
+///   else if is_tuple_arity(tp[2], 2):
+///     if tp[2][1] == am_command:
+///       erts_port_output(bang_op=true)
+///     else if tp[2][1] == am_connect:
+///       erts_port_connect(bang_op=true)
+/// else: bad_port_signal (badsig)
+/// ```
+///
+/// `port_id` is the numeric port ID extracted from `Repr::Port(p).inner().id()`.
+/// `from_pid` is the sending process (must equal the port's owner for bang-op).
+/// `msg` is the full message term (the right-hand side of `Port ! Msg`).
+///
+/// Returns a [`BangOpResult`] describing what happened.  The caller
+/// (interpreter) is responsible for:
+/// - On `Connected`: delivering `{Port, connected}` to `old_owner`.
+/// - On `PortClosed`: delivering `{Port, closed}` to `owner`.
+/// - On `Badsig` / `Dropped`: no-op.
+///
+/// OTP: `erts_port_command` -- `erts/emulator/beam/io.c` line 3971.
+pub fn dispatch_bang_op(
+    port_id: u64,
+    from_pid: &ErlPid,
+    msg: Term,
+    table: &mut PortTable,
+    handle: &tokio::runtime::Handle,
+) -> BangOpResult {
+    // Port must exist.
+    if table.get(port_id).is_none() {
+        return BangOpResult::Dropped;
+    }
+
+    // OTP `erts_port_command` line 3987: message must be a 2-tuple.
+    let Repr::Tuple(mut outer) = msg.into_repr() else {
+        return BangOpResult::Badsig;
+    };
+    if outer.len() != 2 {
+        return BangOpResult::Badsig;
+    }
+
+    // Destructure the two elements from the outer tuple.
+    // Use pop + reverse so we can move out without index issues.
+    let inner_term = outer.pop().expect("len==2 checked above"); // tp[2]
+    let cntd_term = outer.pop().expect("len==2 checked above"); // tp[1]
+
+    // tp[1]: the first element must be an internal pid.
+    //
+    // OTP `erts_port_command` (io.c line 3988): `cntd = tp[1]` -- this is
+    // the pid that is compared against the port's current owner (`from` in
+    // `set_port_connected`).  In well-formed BEAM code a process always writes
+    // `Port ! {self(), ...}` so `cntd_pid == from_pid`, but the ownership check
+    // is against the message field, not the scheduler-level sender.
+    let cntd_pid = match cntd_term.into_repr() {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return BangOpResult::Badsig,
+    };
+    let _ = from_pid; // ownership checked via cntd_pid below, per OTP.
+
+    // Dispatch on the inner (second) element of the outer tuple.
+    // OTP `erts_port_command` (io.c line 3992-4004):
+    //   if tp[2] == am_close -> erts_port_exit
+    //   else if is_tuple_arity(tp[2], 2):
+    //     if tp[2][1] == am_command -> erts_port_output
+    //     if tp[2][1] == am_connect -> erts_port_connect
+    //   else -> bad_port_signal (badsig)
+    match inner_term.into_repr() {
+        // `{Pid, close}` -- close the port.
+        // OTP: `io.c` line 3992: `if (tp[2] == am_close)`.
+        Repr::Atom(a) if a.atom().as_str() == "close" => {
+            // OTP: bang-op close validates cntd == owner (io.c line 2180):
+            // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
+            let owner = {
+                let Some(port) = table.get(port_id) else {
+                    return BangOpResult::Dropped;
+                };
+                port.owner_pid.clone()
+            };
+            if owner != cntd_pid {
+                return BangOpResult::Badsig;
+            }
+            match table.close_port(port_id, handle) {
+                Some((port, owner)) => BangOpResult::PortClosed { port, owner },
+                None => BangOpResult::Dropped,
+            }
+        }
+
+        // `{Pid, {Tag, Payload}}` -- connect or command.
+        // OTP: `io.c` line 3995: `else if (is_tuple_arity(tp[2], 2))`.
+        Repr::Tuple(mut inner) if inner.len() == 2 => {
+            // Destructure inner 2-tuple.
+            let payload_term = inner.pop().expect("len==2 checked above");
+            let tag_term = inner.pop().expect("len==2 checked above");
+
+            let tag_str = match tag_term.into_repr() {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return BangOpResult::Badsig,
+            };
+
+            match tag_str.as_str() {
+                // `{Pid, {connect, NewOwner}}` -- reparent the port.
+                // OTP: `io.c` line 4000-4002: `if (tp[1] == am_connect)`.
+                "connect" => {
+                    let new_owner = match payload_term.into_repr() {
+                        Repr::Pid(p) => p.inner().clone(),
+                        _ => return BangOpResult::Badsig,
+                    };
+
+                    // OTP `set_port_connected` bang-op path (io.c line 2340):
+                    // `ERTS_PORT_GET_CONNECTED(prt) != from` -- `from` is cntd_pid.
+                    let old_owner = {
+                        let Some(port) = table.get(port_id) else {
+                            return BangOpResult::Dropped;
+                        };
+                        if port.owner_pid != cntd_pid {
+                            // cntd_pid is not the current owner: badsig.
+                            return BangOpResult::Badsig;
+                        }
+                        port.owner_pid.clone()
+                    };
+
+                    // Retrieve ErlPort id before mutating the table.
+                    let erl_port = {
+                        let port = table.get(port_id).expect("port checked above");
+                        port.id.clone()
+                    };
+
+                    // OTP line 2348: reparent.
+                    if !table.connect_port(port_id, new_owner) {
+                        return BangOpResult::Dropped;
+                    }
+
+                    // OTP line 2349: deliver_result -> {Port, connected} to old owner.
+                    BangOpResult::Connected {
+                        port: erl_port,
+                        old_owner,
+                    }
+                }
+
+                // `{Pid, {command, Data}}` -- write data to port stdin.
+                // OTP: `io.c` line 3997-3999: `if (tp[1] == am_command)`.
+                "command" => {
+                    // OTP validates cntd == ERTS_PORT_GET_CONNECTED(prt) for
+                    // bang-op command.
+                    // call_driver_output line 1368:
+                    // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
+                    {
+                        let Some(port) = table.get(port_id) else {
+                            return BangOpResult::Dropped;
+                        };
+                        if port.owner_pid != cntd_pid {
+                            return BangOpResult::Badsig;
+                        }
+                    }
+                    match flatten_iodata(payload_term) {
+                        Ok(bytes) => match table.write(port_id, &bytes) {
+                            Ok(_) => BangOpResult::CommandWritten,
+                            Err(_) => BangOpResult::Badsig,
+                        },
+                        Err(_) => BangOpResult::Badsig,
+                    }
+                }
+
+                _ => BangOpResult::Badsig,
+            }
+        }
+
+        // Anything else -> badsig.
+        _ => BangOpResult::Badsig,
+    }
 }
 
 /// Extract the `erly_symbols::Pid` from a `Repr::Pid` term.
@@ -1885,5 +2140,185 @@ mod tests {
                 unreachable!("port BIFs are not HO BIFs")
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // port_connected_message shape
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn port_connected_message_has_correct_shape() {
+        // OTP: `erts/emulator/beam/io.c` `set_port_connected` bang-op path
+        // line 2349: `deliver_result(prt, prt->common.id, from, am_connected)`.
+        // `deliver_result` line 3333: `tuple = TUPLE2(hp, sender, res)`
+        // -> {PortId, connected} delivered to the old owner.
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
+        let erl_port = ErlPort::new(node, 1, 0);
+        let msg = port_connected_message(&erl_port);
+        let Repr::Tuple(elems) = msg.into_repr() else {
+            panic!("must be a 2-tuple");
+        };
+        assert_eq!(elems.len(), 2, "{{Port, connected}} must be a 2-tuple");
+        assert!(
+            matches!(&elems[0].0, Repr::Port(_)),
+            "first element must be a Port"
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "connected"),
+            "second element must be the atom 'connected'"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // dispatch_bang_op: connect path
+    // ------------------------------------------------------------------
+
+    fn make_pid_for_test(n: u32) -> ErlPid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        erly_symbols::Pid::new(node, n, 0, 0)
+    }
+
+    fn make_pid_term(pid: &ErlPid) -> Term {
+        Term(Repr::Pid(dreamvm_term::Pid::new(pid.clone())))
+    }
+
+    /// Build the bang-op connect message: `{OldOwner, {connect, NewOwner}}`.
+    fn connect_msg(old_owner: &ErlPid, new_owner: &ErlPid) -> Term {
+        let inner = Term(Repr::Tuple(vec![
+            atom_term("connect"),
+            make_pid_term(new_owner),
+        ]));
+        Term(Repr::Tuple(vec![make_pid_term(old_owner), inner]))
+    }
+
+    #[test]
+    fn dispatch_bang_op_connect_reparents_and_returns_connected() {
+        // The key OTP parity test: when the current port owner sends
+        // `Port ! {self(), {connect, NewOwner}}`, the port is reparented to
+        // NewOwner AND the function returns BangOpResult::Connected with
+        // old_owner set to the ORIGINAL owner.
+        //
+        // OTP: `erts/emulator/beam/io.c` `set_port_connected` bang-op path
+        // lines 2340-2349:
+        //   ERTS_PORT_SET_CONNECTED(prt, connect);  // reparent
+        //   deliver_result(prt, prt->common.id, from, am_connected);  // ack
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+
+        let old_owner = test_owner(); // pid(1) -- the initial owner from make_cat_port
+        let new_owner = make_pid_for_test(42);
+
+        let msg = connect_msg(&old_owner, &new_owner);
+        let result = dispatch_bang_op(port_id, &old_owner, msg, &mut table, &handle);
+
+        // Must be Connected with the OLD owner pid.
+        match result {
+            BangOpResult::Connected {
+                port,
+                old_owner: returned_old,
+            } => {
+                assert_eq!(
+                    returned_old, old_owner,
+                    "old_owner must be the ORIGINAL owner, not the new one"
+                );
+                assert_eq!(port.id(), port_id, "port identity must match");
+            }
+            other => panic!("expected BangOpResult::Connected, got {other:?}"),
+        }
+
+        // The port must now be owned by new_owner.
+        let port_entry = table
+            .get(port_id)
+            .expect("port must still exist after connect");
+        assert_eq!(
+            port_entry.owner_pid, new_owner,
+            "port must be reparented to new_owner after bang-op connect"
+        );
+    }
+
+    #[test]
+    fn dispatch_bang_op_connect_non_owner_returns_badsig() {
+        // If the pid in the message does not match the port's current owner,
+        // OTP returns badsig (io.c line 2340-2342: `if ... send_badsig(prt)`).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+
+        let not_owner = make_pid_for_test(99); // pid(99) != test_owner() pid(1)
+        let new_owner = make_pid_for_test(42);
+
+        let msg = connect_msg(&not_owner, &new_owner);
+        let result = dispatch_bang_op(port_id, &not_owner, msg, &mut table, &handle);
+
+        assert!(
+            matches!(result, BangOpResult::Badsig),
+            "connect from non-owner must return Badsig; got {result:?}"
+        );
+
+        // Port must still be owned by the original owner (no reparenting on badsig).
+        let port_entry = table.get(port_id).expect("port must still exist");
+        assert_eq!(
+            port_entry.owner_pid,
+            test_owner(),
+            "port owner must not change on badsig"
+        );
+    }
+
+    #[test]
+    fn dispatch_bang_op_connect_dead_port_returns_dropped() {
+        // Sending a connect message to a dead (closed) port returns Dropped.
+        // OTP: `set_port_connected` line 2336: `state & ERTS_PORT_SFLGS_INVALID_LOOKUP`.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+
+        // Close the port first.
+        table.close_port(port_id, &handle);
+        assert!(table.get(port_id).is_none(), "port must be closed");
+
+        let owner = test_owner();
+        let new_owner = make_pid_for_test(42);
+        let msg = connect_msg(&owner, &new_owner);
+        let result = dispatch_bang_op(port_id, &owner, msg, &mut table, &handle);
+
+        assert!(
+            matches!(result, BangOpResult::Dropped),
+            "connect to dead port must return Dropped; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_bang_op_malformed_message_returns_badsig() {
+        // A message that is not a 2-tuple with a pid as first element returns Badsig.
+        // OTP: `erts_port_command` line 3987: if not 2-tuple -> bad_port_signal.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+
+        let owner = test_owner();
+        // Malformed: not a tuple at all.
+        let bad_msg = atom_term("not_a_tuple");
+        let result = dispatch_bang_op(port_id, &owner, bad_msg, &mut table, &handle);
+        assert!(
+            matches!(result, BangOpResult::Badsig),
+            "malformed message must return Badsig"
+        );
     }
 }

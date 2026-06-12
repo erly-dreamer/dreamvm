@@ -31,6 +31,7 @@ mod port_id;
 mod table;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
 pub use port::{PacketMode, Port, PortConfig, PortMessage};
 pub use port_id::PortIdGenerator;
 pub use table::PortTable;

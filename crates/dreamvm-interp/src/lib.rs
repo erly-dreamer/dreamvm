@@ -7952,10 +7952,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         port_table,
                     ) {
                         Ok((result_term, _connect_info)) => {
-                            // _connect_info is (erl_port, old_owner, new_owner) used to
-                            // deliver {Port, connected} to old_owner. OTP delivers this
-                            // message to the old owner; v0.6-IN to deliver here.
-                            // For now: return true and leave message delivery as a gap.
+                            // OTP: `erlang:port_connect/2` (non-bang-op path) does NOT
+                            // send `{Port, connected}` to the old owner. Only the
+                            // bang-op (`Port ! {self(), {connect, NewOwner}}`) does.
+                            // OTP source: `io.c` `set_port_connected` lines 2358-2407:
+                            // the non-bang-op branch calls ERTS_PORT_SET_CONNECTED but
+                            // has NO `deliver_result` call. The bang-op path
+                            // (handled via `op_send` + `dispatch_bang_op`) is where
+                            // `{Port, connected}` is emitted (io.c line 2349).
                             Ok(dreamvm_error::BifReturn::Term(result_term))
                         }
                         Err(exc) => Err(exc),
@@ -11731,6 +11735,64 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
+            // Port-targeted send: `Port ! Msg` dispatches via OTP's
+            // `erts_port_command` semantics rather than the process mailbox.
+            // OTP: `bif.c:2541-2593` `do_send` `is_internal_port(to)` branch.
+            if let Repr::Port(p) = &to_term.0 {
+                let port_id = p.inner().id();
+                let caller_pid = self.process.pid.inner().clone();
+                if let Some(port_table) = ctx.port_table.as_mut() {
+                    let handle = tokio::runtime::Handle::current();
+                    let result = dreamvm_port::dispatch_bang_op(
+                        port_id,
+                        &caller_pid,
+                        msg_term.clone(),
+                        port_table,
+                        &handle,
+                    );
+                    use dreamvm_port::BangOpResult;
+                    match result {
+                        BangOpResult::Connected { port, old_owner } => {
+                            // OTP: `set_port_connected` bang-op path, io.c line 2349:
+                            // `deliver_result(prt, prt->common.id, from, am_connected)`
+                            // -> `{Port, connected}` to the old owner.
+                            let ack = dreamvm_port::port_connected_message(&port);
+                            let old_owner_term =
+                                Term(Repr::Pid(dreamvm_term::Pid::new(old_owner.clone())));
+                            // deliver_send with the old owner as target.
+                            if let Ok(Some(target)) =
+                                ctx.table
+                                    .deliver_send(&caller_pid, &old_owner_term, ack, false)
+                            {
+                                ctx.wakeups.push(target);
+                            }
+                        }
+                        BangOpResult::PortClosed { port, owner } => {
+                            // OTP: `{Port, closed}` delivered to owner on bang-op close.
+                            let closed_msg = dreamvm_port::ops::port_closed_message(&port);
+                            let owner_term = Term(Repr::Pid(dreamvm_term::Pid::new(owner.clone())));
+                            if let Ok(Some(target)) =
+                                ctx.table
+                                    .deliver_send(&caller_pid, &owner_term, closed_msg, false)
+                            {
+                                ctx.wakeups.push(target);
+                            }
+                        }
+                        // CommandWritten: port stdin write succeeded; no message to deliver.
+                        // Badsig / Dropped: OTP semantics for bad message to port are a
+                        // badsig exit signal to the port owner; DREAM drops silently for
+                        // now (badsig delivery requires full exit-signal wiring).
+                        BangOpResult::CommandWritten
+                        | BangOpResult::Badsig
+                        | BangOpResult::Dropped => {}
+                    }
+                }
+                // Return msg per BEAM `!` semantics.
+                self.process.x_regs[0] = msg_term;
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+
             // OTP's `Dest ! Msg` and `erlang:send/2` share `do_send`
             // (bif.c). For a bare atom target with no registered process
             // or port, `do_send` returns `SEND_BADARG` (bif.c:2526) --
