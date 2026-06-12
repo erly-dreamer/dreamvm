@@ -65,6 +65,19 @@ lint:
 test:
     cargo test --workspace
 
+# DREAM-vs-C-BEAM wall-clock perf oracle (manual; NOT in preflight/CI).
+#
+# Runs identical Erlang workloads (ring, sieve, factorial) on both DREAM's
+# `dream run` headless path and the mise-pinned `erl` (OTP 29.0.1), subtracts
+# each VM's start-up floor, and prints the startup-subtracted COMPUTE ratio so
+# the v0.6 "within 1.5x C BEAM" perf bar can be adjudicated. Builds the release
+# `dreamvm-cli` first. Like the criterion benches, this is a measurement tool,
+# not a gate -- it spawns an external OTP toolchain and takes tens of seconds.
+# Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAM_BIN, FIXTURES.
+# See scripts/perf-throughput.sh header + docs/process/perf-throughput-2026-06-12.md.
+perf-throughput:
+    bash scripts/perf-throughput.sh
+
 # Provision the acceptance-app build tree (ADR 0010).
 #
 # Installs the mise-pinned OTP + Elixir, then builds the committed Phoenix-app
