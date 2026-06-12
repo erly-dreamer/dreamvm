@@ -454,13 +454,28 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     //     discipline) routes the layer to a file instead of stdout. The `init`
     //     call is idempotent -- if a global subscriber was already installed
     //     (e.g. in tests), it is a no-op.
+    //
+    //     Shell-mode default: `warning` (not the config level).  In shell mode
+    //     the daemon's operator-facing info lines (`daemon_note!` /
+    //     `daemon_enote!`) are routed through `tracing::info!`; using `notice`
+    //     (-> `info`) as the default would still surface them on stdout and
+    //     pollute the REPL tty.  Raising the default to `warning` suppresses
+    //     them transparently -- OTP's `erl` prints none of those lines.  The
+    //     operator recovers the info stream with `DREAM_LOG=info` (which
+    //     `build_filter` checks before the default directive, so this override
+    //     has no effect when the env var is set).
     {
         let format = if config.logging.format.eq_ignore_ascii_case("json") {
             dreamvm_logging::Format::Json
         } else {
             dreamvm_logging::Format::Text
         };
-        dreamvm_logging::init(format, &config.logging.level);
+        let default_directive = if args.shell {
+            "warn"
+        } else {
+            &config.logging.level
+        };
+        dreamvm_logging::init(format, default_directive);
     }
 
     // 2c. Install the panic hook: capture a crashdump on a Rust-level panic
