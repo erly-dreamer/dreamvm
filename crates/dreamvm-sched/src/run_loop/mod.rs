@@ -297,13 +297,12 @@ impl Scheduler {
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
         let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
-            // Snapshot the init_args for this slot. The read lock is held for
-            // the duration of the block (the same scope as `proc_ctx`) so that
-            // the `&InitArgs` borrow in `ProcessBifCtx` stays valid. On a
-            // single-scheduler build the lock is always uncontended; on a
-            // future multi-scheduler build the lock is held only for the slot,
-            // which is the finest granularity possible given the borrow in ctx.
-            let init_args_guard = self.env.init_args.read().unwrap();
+            // Snapshot the init_args for this slot (Chunk 7 per-op-locking
+            // discipline). The read lock is held only for the Arc::clone, then
+            // dropped immediately. The slot's ProcessBifCtx holds the Arc
+            // snapshot for the rest of the slot without holding any Environment
+            // lock -- the last slot-long Environment borrow is now gone.
+            let init_args_arc = Arc::clone(&*self.env.init_args.read().unwrap());
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.env.bifs.process_bif_table,
@@ -327,7 +326,7 @@ impl Scheduler {
                 code_server: Some(&self.env.code_server),
                 code_path: Some(&self.env.code_path),
                 loaded_modules: Vec::new(),
-                init_args: Some(&*init_args_guard),
+                init_args: Some(init_args_arc),
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
                 // port_info/1,2 reach the scheduler's PortTable.

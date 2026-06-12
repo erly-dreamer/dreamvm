@@ -285,15 +285,18 @@ pub struct Environment {
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
     /// it parses the `--vm-args` file and any inline `-flag value` tokens.
     ///
-    /// Wrapped in `RwLock` for `Arc<Environment>` readiness (Chunk 2 of
-    /// `docs/design/scheduler-environment-decomposition.md`). Written once
-    /// at boot before BEAM code runs; read once per slot at `ProcessBifCtx`
-    /// build time. A plain `RwLock` (no `ArcSwap`) is sufficient because
-    /// the read lock is held only for the duration of the `Arc::clone` /
-    /// reference snapshot at slot entry (see Open Question 1 in the design
-    /// doc: default to the dependency-free option unless benchmarks show
-    /// otherwise).
-    pub init_args: RwLock<dreamvm_interp::InitArgs>,
+    /// Wrapped in `RwLock<Arc<InitArgs>>` for `Arc<Environment>` readiness
+    /// (Chunk 2 + Chunk 7 of `docs/design/scheduler-environment-decomposition.md`).
+    /// Written once at boot before BEAM code runs. At slot entry the scheduler
+    /// takes a **brief** read lock, clones the `Arc<InitArgs>`, and drops the
+    /// lock -- the slot's `ProcessBifCtx` holds the `Arc` snapshot for the rest
+    /// of the slot without holding any lock (Chunk 7 per-op discipline: no
+    /// slot-long Environment borrow).
+    ///
+    /// `RwLock<Arc<T>>` (not `ArcSwap`) per design doc Open Question 1:
+    /// dependency-free unless a slot-entry microbenchmark shows the read lock
+    /// matters.
+    pub init_args: RwLock<Arc<dreamvm_interp::InitArgs>>,
 
     /// Code-loading mode (`-mode interactive | embedded`), from `VmConfig::boot.boot_mode`.
     ///
@@ -359,7 +362,7 @@ impl Environment {
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
-            init_args: RwLock::new(dreamvm_interp::InitArgs::new()),
+            init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
         }

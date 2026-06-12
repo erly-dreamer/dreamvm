@@ -406,7 +406,15 @@ pub struct ProcessBifCtx<'a> {
     /// `root -> [<otp_root>]` when derivable from the code path,
     /// `nouser -> []`). With `Some(args)` the dispatcher additionally
     /// honours every flag the operator passed on the command line.
-    pub init_args: Option<&'a InitArgs>,
+    ///
+    /// Chunk 7 of `docs/design/scheduler-environment-decomposition.md`:
+    /// holds `Arc<InitArgs>` rather than `&'a InitArgs`. The slot-build
+    /// site clones the Arc from `Environment::init_args` under a brief
+    /// read lock, then drops the lock. This is the field that required the
+    /// slot-long `RwLockReadGuard<InitArgs>` before Chunk 7 -- that guard
+    /// is now gone. Callers that need `Option<&InitArgs>` use
+    /// `ctx.init_args.as_deref()`.
+    pub init_args: Option<Arc<InitArgs>>,
     /// Modules loaded *during* the current slot via the `code:ensure_loaded`
     /// / `code:load_file` intercepts. Drained by the scheduler at slot end
     /// into `Scheduler::module_table` so the next process's `ctx` snapshot
@@ -1877,12 +1885,12 @@ fn dispatch_init<P: SchedulingPolicy>(
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
         ("get_argument", 1) => {
-            init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args).map(Ok)
+            init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args.as_deref()).map(Ok)
         }
         // init:get_arguments() -> [{Flag, [Value, ...]}]
         ("get_arguments", 0) => Some(Ok(init_get_arguments_answer(
             root.as_deref(),
-            ctx.init_args,
+            ctx.init_args.as_deref(),
         ))),
         // init:get_plain_arguments() -> [string()]
         //
@@ -1911,6 +1919,7 @@ fn dispatch_init<P: SchedulingPolicy>(
         ("get_plain_arguments", 0) => {
             let plain = ctx
                 .init_args
+                .as_deref()
                 .map(|a| a.plain_arguments.as_slice())
                 .unwrap_or(&[]);
             // Build [[char()]] -- a list of charlists.
@@ -7375,7 +7384,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "net_kernel" {
             return None;
         }
-        let init_args = self.proc_ctx.as_ref().and_then(|ctx| ctx.init_args);
+        let init_args = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.init_args.as_deref());
         let result = dispatch_net_kernel(func_name, arity, init_args)?;
         trace_dispatch(
             if is_tail { "CallExtOnly" } else { "CallExt" },
@@ -16829,7 +16841,7 @@ mod tests {
         let mut halt: Option<i32> = None;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.init_args = Some(&init_args);
+        ctx.init_args = Some(Arc::new(init_args));
         ctx.halt_request = Some(&mut halt);
 
         let result = dispatch_init(&mut process, &mut ctx, func_name, arity);
@@ -17078,7 +17090,7 @@ mod tests {
         let mut halt: Option<i32> = None;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.init_args = Some(init_args);
+        ctx.init_args = Some(Arc::new(init_args.clone()));
         ctx.halt_request = Some(&mut halt);
 
         dispatch_init(&mut process, &mut ctx, func_name, arity)
@@ -24310,7 +24322,7 @@ mod tests {
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(&code_server);
         ctx.code_path = Some(&code_path);
-        ctx.init_args = Some(&init_args);
+        ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(
             &mut process,
@@ -24406,7 +24418,7 @@ mod tests {
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(&code_server);
         ctx.code_path = Some(&code_path);
-        ctx.init_args = Some(&init_args);
+        ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(
             &mut process,
@@ -24469,7 +24481,7 @@ mod tests {
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(&code_server);
         ctx.code_path = Some(&code_path);
-        ctx.init_args = Some(&init_args);
+        ctx.init_args = Some(Arc::new(init_args));
 
         let result = dispatch_code_bif(
             &mut process,

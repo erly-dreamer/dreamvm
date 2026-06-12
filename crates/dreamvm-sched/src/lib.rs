@@ -576,7 +576,7 @@ impl Scheduler {
     /// Takes `&self` (interior mutability via `RwLock`) so this setter is
     /// callable on a future `Arc<Environment>` without `&mut` (Chunk 2).
     pub fn set_init_args(&self, init_args: dreamvm_interp::InitArgs) {
-        *self.env.init_args.write().unwrap() = init_args;
+        *self.env.init_args.write().unwrap() = std::sync::Arc::new(init_args);
     }
 
     /// Read back the current init args table.
@@ -584,8 +584,14 @@ impl Scheduler {
     /// Exposed for CLI tests that verify `configure_init_args` seeds the
     /// expected flags (e.g. that `-progname` is always present after boot).
     ///
-    /// Returns a read guard; callers dereference through it as `&InitArgs`.
-    pub fn init_args(&self) -> std::sync::RwLockReadGuard<'_, dreamvm_interp::InitArgs> {
+    /// Returns a read guard wrapping `Arc<InitArgs>`; callers dereference
+    /// through it as `&InitArgs` via double deref coercion (guard -> Arc ->
+    /// InitArgs). The `Arc` layer is the Chunk 7 per-op-locking shape: callers
+    /// that need a snapshot for a slot should `Arc::clone` from the guard and
+    /// drop the guard immediately.
+    pub fn init_args(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, std::sync::Arc<dreamvm_interp::InitArgs>> {
         self.env.init_args.read().unwrap()
     }
 

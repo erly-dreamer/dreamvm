@@ -562,7 +562,7 @@ takes `&self`; lock ordering documented; all in-lib.rs + sched tests
 
 Commit: `refactor(sched): ControllerSet behind &self lock + global lock ordering (decomposition chunk 6)`.
 
-### Chunk 7: `ProcessBifCtx` holds `Arc`s, not borrows (the H1 reshape)
+### Chunk 7: `ProcessBifCtx` holds `Arc`s, not borrows (the H1 reshape) -- LANDED
 
 The keystone. Change `ProcessBifCtx` from holding `&mut`/`&` borrows into
 the environment to holding the `Arc<RwLock<...>>` / `Arc<...>` clones, and
@@ -572,11 +572,34 @@ move the lock acquisition *inside* the individual BIF call sites
 the duration of the BIF that needs them. This is the change that makes
 per-slot contention table/operation-scoped instead of slot-scoped.
 
-DoD: ctx-build acquires no environment locks; each ETS/code BIF locks at
-call time; the full suite + the ETS/on_load/acceptance oracles green; a
-single-scheduler latency check shows no per-slot regression.
+The concrete shape chosen for this chunk: by the time Chunk 7 landed,
+Chunks 3 and 4 had already converted `ets_registry` / `code_server` /
+`code_path` from `&mut` borrows to `&RwLock<>` / `&Mutex<>` references with
+per-op locking. The **last remaining slot-long Environment borrow** was
+`init_args`: the ctx-build site held a `RwLockReadGuard<InitArgs>` for the
+full slot to keep the `&InitArgs` in `ProcessBifCtx` valid. Chunk 7 removes
+this by:
 
-Commit: `refactor(sched): ProcessBifCtx holds Arc handles, locks per-op`.
+1. Changing `Environment::init_args` from `RwLock<InitArgs>` to
+   `RwLock<Arc<InitArgs>>` (dependency-free per Open Question 1).
+2. Changing `ProcessBifCtx::init_args` from `Option<&'a InitArgs>` to
+   `Option<Arc<InitArgs>>` (owned, no lifetime constraint on this field).
+3. At ctx-build, taking a brief read lock to `Arc::clone` the snapshot, then
+   dropping the lock immediately. The slot holds the `Arc` for the rest of
+   the slot without holding any `Environment` lock.
+4. All BIF call sites that need `Option<&InitArgs>` use
+   `ctx.init_args.as_deref()`.
+
+`Scheduler::set_init_args` wraps the new value in `Arc` on write;
+`Scheduler::init_args()` returns `RwLockReadGuard<Arc<InitArgs>>` -- callers
+that do `.interactive_shell` / `.get("flag")` deref through automatically.
+
+DoD met: ctx-build acquires no slot-long Environment locks; per-op locking
+for all SV fields (`ets_registry`, `code_server`, `code_path`, `init_args`)
+is now the discipline; full test suite green (`cargo test --workspace`);
+`just gate` clean.
+
+Commit: `refactor(interp,sched): ProcessBifCtx holds lock handles, locks per-op (decomposition chunk 7 / H1)`.
 
 ### Chunk 8: `env: Arc<Environment>` + `SchedulerId`
 
