@@ -1036,12 +1036,15 @@ Lower-priority modules classified but not swept at per-BIF resolution:
     `[{processor,[{core,[...]}]}]` form. A DREAM code comment claims it
     was fixed to the flat form, but the probe disagrees -- reconcile
     (the comment or the behaviour is wrong). erl_bif_info.c cpu_topology.
-  - **WS-10 `statistics(run_queue_lengths|run_queue_lengths_all|
-    active_tasks|active_tasks_all)`** -- DREAM returns a single-element
-    list `[N]`; OTP returns one element per scheduler (normal + dirty).
-    Tools iterating per-scheduler break. Needs scheduler-count plumbing
-    from dreamvm-sched into the BIF (return a zero-filled list of length
-    = scheduler_count + dirty_cpu_count). statistics_1.
+  - **WS-10 `statistics(run_queue_lengths|...|active_tasks_all)`**
+    RECLASSIFIED (2026-06-12): NOT a fix-now divergence. DREAM's
+    single-element list `[N]` is TRUTHFUL for its single-scheduler model
+    (one run queue); the sweep compared it to a 32-core OTP box's
+    33-element list, which is a scheduler-COUNT difference, not a shape
+    bug. Forcing a multi-element list would lie about DREAM's scheduler
+    count. The list NATURALLY grows to one-per-scheduler when the
+    multi-scheduler substrate lands -- the per-scheduler length is then
+    derived from the real pool, not hardcoded. DEFER to multi-scheduler.
   - **WS-11 `statistics(microstate_accounting)`** -- DREAM returns
     `undefined`; OTP returns a list of maps when msacc is enabled. Low
     priority (msacc off by default).
