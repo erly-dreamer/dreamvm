@@ -158,17 +158,20 @@ Per `docs/stewardship/scope-and-completeness.md`:
   matching OTP `dist.c:3003`. OTP citations: `erl_process.c:13061-13110`
   (DIST_PROC link + dist insert + `ERTS_DIST_SPAWN_FLAG_LINK` reply),
   `dist.h:185`.
-  - **Follow-up (deferred, low priority): node-level integration test
-    for the full chain.** Each link is unit-tested in isolation
-    (process-table spawn+link, router `spawn_links` surface,
-    `dist_link_table` reverse-exit emission, daemon `dist_links`
-    insert) but no single `dreamvm-node` integration test drives
-    loopback peer spawn_link -> kill child -> assert inbound
-    `DOP_EXIT`. The chain is correct by construction; this would be
-    the regression guard. (Was originally scoped as "2-node
-    differential verification"; the loopback acceptor harness is the
-    feasible single-process stand-in -- a true 2-node daemon
-    differential test against C BEAM is the heavier, still-open form.)
+  - **Follow-up: node-level integration test for the full chain. DONE.**
+    `dreamvm-acceptance/tests/dist_spawn_link_monitor.rs`
+    (`spawn_request_link_into_dream_then_child_exit_delivers_exit`)
+    drives the full chain over a real wire: a genuine erly initiator
+    sends a real `DOP_SPAWN_REQUEST [link]` into a live `DreamNode`,
+    DREAM drains it through its actual `poll_all` -> `DistInbox` path
+    and replies via the daemon sequence (`apply_dist_spawn_request` ->
+    `send_spawn_reply`), killing the child then delivers a reverse
+    `DOP_EXIT` the erly peer reads off the wire. The erly peer is the
+    differential oracle (it speaks the same wire C BEAM speaks).
+    Red-before-green confirmed: a negative mutation (sending
+    `[monitor]` where `[link]` is expected) fails the reply-flag
+    assertion. Self-skips green when `epmd` is absent (default-run
+    gate).
   - **Follow-up (deferred, degenerate race): `erts_link_dist_insert`
     failure window.** OTP (`erl_process.c:13066`) sends
     `link_exit_noconnection` if the dist-link insert fails because the
@@ -212,14 +215,29 @@ Per `docs/stewardship/scope-and-completeness.md`:
     `tests/daemon_spawn_reply_monitor.rs` (real loopback peer; red-before-green
     confirmed -- the flag-bit and the `dist_monitors` insert each fail
     their assertion independently when reverted).
-  - **Follow-up (deferred): true 2-node daemon differential.** The
-    node-level loopback verification (above) now guards the daemon
-    `send_spawn_reply` path. What remains deferred is a full
-    two-DREAM-daemon (or DREAM-vs-OTP) differential: boot two daemons,
-    have one issue `spawn_request(Node, M, F, A, [monitor])` end to end
-    through `erts_internal:dist_spawn_request/4`, kill the child, assert
-    the requester receives the `{'DOWN', ...}`. Same shape as the link
-    arm's deferred follow-up; the chain is correct by construction.
+  - **Follow-up: peer-initiates-into-DREAM differential. DONE.**
+    `dreamvm-acceptance/tests/dist_spawn_link_monitor.rs`
+    (`spawn_request_monitor_into_dream_then_child_exit_delivers_down`)
+    boots a live `DreamNode` + a real erly initiator, has the peer send
+    a real `DOP_SPAWN_REQUEST [monitor]` over the wire, drains it through
+    DREAM's real inbound path + `send_spawn_reply` (reply bit 1 asserted
+    on the wire), kills the child, and asserts the peer observes the
+    reverse `DOP_MONITOR_P_EXIT` keyed on the spawn ref -- the wire-level
+    shape of the `{'DOWN', Ref, process, Child, Reason}` a real requester
+    resolves. The erly peer is the differential oracle.
+  - **Residual (deferred): DREAM-as-initiator + true two-DREAM-daemon.**
+    What remains is the *other direction*: DREAM driving
+    `spawn_request(Node, M, F, A, [monitor])` as the initiator end to end
+    through `erts_internal:dist_spawn_request/4` from inside a running
+    daemon (not just the `route_events`/daemon-flush unit paths), and a
+    full two-DREAM-daemon pair. The erly `DistConnection` exposes no
+    public surface to *accept* an inbound `DOP_SPAWN_REQUEST` and run a
+    child + reverse-signal state machine, so the peer-initiates direction
+    above is the feasible single-erly-peer differential; the
+    DREAM-initiates direction is a candidate when the acceptance suite
+    gains a second live DREAM daemon with a control-plane to drive
+    `spawn_request` from inside (pairs with the alias/monitor + timer-ref
+    two-node residuals below).
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)

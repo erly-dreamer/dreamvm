@@ -73,6 +73,14 @@ rustls-pemfile = { workspace = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 erly-etf = { workspace = true }
+# Real-erly-peer differential oracle for the distributed-spawn end-to-end test
+# (`dist_spawn_link_monitor.rs`): a genuine erly initiator dials DREAM, sends a
+# real DOP_SPAWN_REQUEST with [link]/[monitor], and reads the reverse DOP_EXIT /
+# DOP_MONITOR_P_EXIT off the wire -- the erl-peer side IS the oracle (ADR 0008).
+# Same test-only dev-dep stance as the runtime crates above.
+erly-erldist-tokio = { workspace = true }
+erly-erldist = { workspace = true }
+dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 
 [lints]
 workspace = true

@@ -63,6 +63,16 @@ In:
   `tests/partition_heal.rs`, NOT cfg-gated): in-process `DreamNode` meshes over
   real TLS-dist + private EPMD, asserting nodeup/nodedown delivery, pg-scope
   convergence, `monitor/2` remote DOWN delivery, and partition/heal.
+- **Distributed-spawn `[link]` / `[monitor]` differential**
+  (`tests/dist_spawn_link_monitor.rs`, NOT cfg-gated): a live `DreamNode` + a
+  real erly initiator peer. The peer sends a real `DOP_SPAWN_REQUEST` with
+  `[link]` (then `[monitor]`); DREAM drains it through its actual `poll_all` ->
+  `DistInbox` inbound path and replies via the daemon sequence
+  (`apply_dist_spawn_request` -> `send_spawn_reply`), then kills the child. The
+  peer reads the reply flag bit and the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`
+  off the wire. The erly peer is the differential oracle. This is the
+  peer-initiates-into-DREAM direction; the DREAM-as-initiator direction and a
+  true two-DREAM-daemon pair stay deferred (see `backlog.md`).
 
 ## Out of scope
 
@@ -136,7 +146,8 @@ daemons lazy-load the real provisioned ebins). Two gating regimes:
   on-dispatch stage, never the per-push gate.
 - **Default `cargo test` (NOT cfg-gated)** -- `tests/tls_mesh.rs`,
   `tests/dynamic_member.rs`, `tests/multi_peer_remote_monitor.rs`,
-  `tests/partition_heal.rs`. These run under the default workspace test sweep.
+  `tests/partition_heal.rs`, `tests/dist_spawn_link_monitor.rs`. These run under
+  the default workspace test sweep.
   They do NOT spawn the release binary, but they DO start a private `epmd` on an
   ephemeral port and bring up in-process `DreamNode`s over real TLS-dist
   sockets. They self-skip green (printing why) when `epmd` or the mise OTP
@@ -320,6 +331,11 @@ provisioning recipe (`just acceptance-fixtures`) carried through to green.
   `tests/partition_heal.rs` -- in-process `DreamNode` scenarios (NOT cfg-gated;
   self-skip without epmd): dynamic join/leave + pg convergence, remote-monitor
   DOWN delivery, partition/heal.
+- `tests/dist_spawn_link_monitor.rs` -- distributed-spawn `[link]` / `[monitor]`
+  differential (NOT cfg-gated; self-skips without epmd): a live `DreamNode` +
+  a real erly initiator peer driving a real `DOP_SPAWN_REQUEST` over the wire,
+  asserting the reply flag bit and the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`
+  on child exit. The erly peer is the differential oracle.
 - `tests/harness/` -- orchestration support: `mod.rs` (private-EPMD guard on an
   ephemeral port, daemon spawn/teardown guards, the `Cluster`, `dream.toml` +
   `sys.config` writers threading the seed list + `--epmd-address`, toolchain
