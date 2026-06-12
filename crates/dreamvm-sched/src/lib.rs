@@ -2630,6 +2630,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "my_service".to_string(),
             msg: Term(Repr::Int(77)),
+            trace_token: None,
         }]);
 
         let proc = sched.process_table().get(&pid).unwrap();
@@ -2651,6 +2652,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "nobody_registered_this".to_string(),
             msg: Term(Repr::Int(0)),
+            trace_token: None,
         }]);
 
         // No process table entry, no wakeup -- just a silent drop.

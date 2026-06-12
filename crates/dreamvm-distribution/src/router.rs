@@ -559,18 +559,30 @@ pub fn collect_dist_events(
         // is not currently registered.
         // -------------------------------------------------------------------
         DistMessage::RegSend {
-            to_name, message, ..
+            to_name,
+            message,
+            trace_token,
+            ..
         } => {
             // Early-exit: unknown name -> cannot resolve -> skip ETF decode.
             if atom_table.by_name(to_name.as_str()).is_none() {
                 return Ok(false);
             }
             trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
+            // Decode the trace token when the wire opcode was `DOP_REG_SEND_TT`
+            // (op 16, `trace_token` is `Some`).  Mirrors the `DOP_SEND_TT` path.
+            //
+            // OTP reference: `dist.c case DOP_REG_SEND_TT` (op 16):
+            // `token = tuple[5]`, then passed to `erts_queue_dist_message`.
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             match etf_to_dream(message, atom_table) {
                 Ok(dream_msg) => {
                     inbox.push(DistEvent::RegSend {
                         to_name: to_name.as_str().to_owned(),
                         msg: dream_msg,
+                        trace_token: token_term,
                     });
                     Ok(true)
                 }
@@ -1033,11 +1045,17 @@ pub fn collect_dist_events(
                     if atom_table.by_name(name.as_str()).is_none() {
                         return Ok(false);
                     }
+                    // Forward the token when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02)
+                    // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
+                    let token_term = altact_trace_token
+                        .as_ref()
+                        .and_then(|t| etf_to_dream(t, atom_table).ok());
                     match etf_to_dream_checked(payload, atom_table)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::RegSend {
                                 to_name: name.as_str().to_owned(),
                                 msg: dream_msg,
+                                trace_token: token_term,
                             });
                             Ok(true)
                         }
@@ -1231,7 +1249,11 @@ pub fn apply_events_to_table(
                 }
             }
 
-            DistEvent::RegSend { to_name, msg } => {
+            DistEvent::RegSend {
+                to_name,
+                msg,
+                trace_token,
+            } => {
                 // Resolve the registered name. `by_name` is a pure lookup (no
                 // interning side effect); a name the local node has never seen
                 // cannot name a live process, so drop silently.
@@ -1242,7 +1264,13 @@ pub fn apply_events_to_table(
                     continue;
                 };
                 // `target` is `erly_symbols::Pid` (from `RegName::Pid`).
-                if table.deliver_external(&target, msg) {
+                //
+                // `trace_token` is the raw 5-tuple from `DOP_REG_SEND_TT`;
+                // `deliver_external_with_token` decodes it via
+                // `SeqTraceToken::try_from_dist_term` and attaches it to the
+                // message envelope.  `None` (non-TT opcode) falls back to the
+                // tokenless path, matching OTP `dist.c case DOP_REG_SEND`.
+                if table.deliver_external_with_token(&target, msg, trace_token) {
                     outcome.delivered += 1;
                 }
             }
@@ -2211,7 +2239,10 @@ pub fn route_message(
         // fragment is freed, no error to the sender).
         // -----------------------------------------------------------------------
         DistMessage::RegSend {
-            to_name, message, ..
+            to_name,
+            message,
+            trace_token,
+            ..
         } => {
             trace_pg_payload(&message, "REG_SEND", to_name.as_str(), 0);
             let Some(name_idx) = atom_table.by_name(to_name.as_str()) else {
@@ -2225,9 +2256,16 @@ pub fn route_message(
                 // Name not registered (or bound to a port) -> silent drop per OTP.
                 return RouteOutcome::Dropped;
             };
+            // Decode the trace token from ETF when `DOP_REG_SEND_TT` (op 16).
+            // `route_message` is the legacy direct-apply path (still used as a
+            // fallback for some message types); it shares the same token install
+            // contract as `apply_events_to_table` above.
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    if table.deliver_external(&target, dream_msg) {
+                    if table.deliver_external_with_token(&target, dream_msg, token_term) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         RouteOutcome::Dropped
@@ -4172,6 +4210,7 @@ mod tests {
         let event = DistEvent::RegSend {
             to_name: "unbound_name".to_string(),
             msg: dreamvm_term::Term(dreamvm_term::Repr::Int(11)),
+            trace_token: None,
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);

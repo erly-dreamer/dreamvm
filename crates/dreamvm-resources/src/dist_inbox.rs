@@ -194,13 +194,23 @@ pub enum DistEvent {
         reason: Term,
     },
     /// A message sent to a *registered name* on the local node from a remote
-    /// peer (`DOP_REG_SEND`).
+    /// peer (`DOP_REG_SEND` op 6 / `DOP_REG_SEND_TT` op 16).
     ///
     /// Carries the registered name as a raw string so the scheduler can look
     /// it up in its `AtomTable` + `ProcessTable` without requiring a
     /// pre-interned `AtomIndex`. The scheduler resolves the name, finds the
     /// local pid, and delivers the message -- matching OTP's
     /// `erts_whereis_process` path in `dist.c case DOP_REG_SEND`.
+    ///
+    /// `trace_token` is `Some` when the sender used `DOP_REG_SEND_TT` (op 16,
+    /// the token-carrying variant). The apply path attaches it to the message
+    /// envelope via `deliver_external_with_token` -- matching OTP's
+    /// `erts_queue_dist_message(..., token, ...)` call in
+    /// `dist.c case DOP_REG_SEND_TT`: `token = tuple[5]`.
+    ///
+    /// Carried as a raw DREAM `Term` (a 5-tuple `{Flags, Label, Serial,
+    /// Sender, LastCnt}`) for the same layer-separation reason as
+    /// [`DistEvent::Send::trace_token`].
     ///
     /// A name that does not resolve to a live process is silently dropped per
     /// OTP (the same policy as the existing `route_message::RegSend` arm).
@@ -209,6 +219,13 @@ pub enum DistEvent {
         to_name: String,
         /// The message term, already converted from ETF.
         msg: Term,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        ///
+        /// `Some` when the wire opcode was `DOP_REG_SEND_TT` (op 16); `None`
+        /// for plain `DOP_REG_SEND` (op 6). OTP reference: `dist.c` case
+        /// `DOP_REG_SEND_TT`: `token = tuple[5]`, then passed to
+        /// `erts_queue_dist_message`.
+        trace_token: Option<Term>,
     },
     /// A previously-down (or new) remote node became reachable.
     NodeUp {

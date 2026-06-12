@@ -784,7 +784,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(scope_name, from, msg, local_id.as_ref(), &atom_table)
+            .send_reg(scope_name, from, msg, local_id.as_ref(), &atom_table, None)
             .await
             .map_err(Into::into)
     }
@@ -2029,7 +2029,7 @@ impl DreamNode {
         let mut sent = 0usize;
         for peer in self.pool.values_mut() {
             peer.conn
-                .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table)
+                .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table, None)
                 .await?;
             sent += 1;
         }
@@ -2065,7 +2065,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table)
+            .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table, None)
             .await
             .map_err(Into::into)
     }

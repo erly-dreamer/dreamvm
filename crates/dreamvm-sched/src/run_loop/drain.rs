@@ -274,7 +274,11 @@ impl Scheduler {
                         .deliver_external_with_token(to.inner(), msg, trace_token);
                 }
 
-                DistEvent::RegSend { to_name, msg } => {
+                DistEvent::RegSend {
+                    to_name,
+                    msg,
+                    trace_token,
+                } => {
                     // Resolve name via the scheduler's own atom table. `by_name`
                     // is a pure lookup (no intern side effect).
                     let Some(name_idx) = self.env.atom_table.by_name(&to_name) else {
@@ -286,7 +290,14 @@ impl Scheduler {
                         continue;
                     };
                     // `target` from `RegName::Pid` is `erly_symbols::Pid`.
-                    self.table.deliver_external(&target, msg);
+                    //
+                    // `trace_token` is the raw 5-tuple from `DOP_REG_SEND_TT`;
+                    // `deliver_external_with_token` decodes it and attaches it
+                    // to the message envelope, matching OTP's token-install path
+                    // for `DOP_REG_SEND_TT`.  `None` falls back to the tokenless
+                    // path for plain `DOP_REG_SEND` (op 6).
+                    self.table
+                        .deliver_external_with_token(&target, msg, trace_token);
                 }
 
                 DistEvent::Exit {

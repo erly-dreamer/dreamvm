@@ -1014,17 +1014,28 @@ impl PeerConnection {
         Ok(())
     }
 
-    /// Send a DREAM `Term` to a *registered name* on the peer (`DOP_REG_SEND`).
+    /// Send a DREAM `Term` to a *registered name* on the peer.
     ///
     /// The named-destination counterpart of [`PeerConnection::send_term`]: the
     /// message is addressed to the process registered as `to_name` on the peer
     /// node, not to a concrete pid. The node coordinator's `broadcast` fan-out
     /// (the D2 cross-node hot-reload seam) routes through this per peer.
     ///
+    /// When `trace_token` is `Some`, the sender has an active seq_trace token;
+    /// the token is serialized as a 5-tuple `{Flags, Label, Serial, SenderPid,
+    /// LastCnt}` via `SeqTraceToken::to_dist_term` and the wire opcode is
+    /// `DOP_REG_SEND_TT` (op 16).  Without a token, the plain `DOP_REG_SEND`
+    /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
+    /// based on whether `trace_token` is `Some`.
+    ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c` `DOP_REG_SEND` (`erts_dsig_send_reg_msg`):
-    /// `{DOP_REG_SEND, From, Cookie, ToName}` control tuple + the ETF payload.
+    /// `erts/emulator/beam/dist.c` `erts_dsig_send_reg_msg`:
+    /// - `{DOP_REG_SEND, From, Cookie, ToName}` control tuple + payload (op 6)
+    /// - `{DOP_REG_SEND_TT, From, Cookie, ToName, TraceToken}` + payload (op 16)
+    ///
+    /// Token 5-tuple layout: `{Flags, Label, Serial, Sender, LastCnt}` per
+    /// `erl_process.h:1443-1447`.
     ///
     /// `local_id` resolves locally-minted pids/ports/refs (and the `from` sender)
     /// to the registered node + creation -- the G1 PubSub/Presence path, where the
@@ -1036,6 +1047,7 @@ impl PeerConnection {
         msg: &Term,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
+        trace_token: Option<&dreamvm_process::SeqTraceToken>,
     ) -> Result<(), DistError> {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_reg", to_name, 0);
@@ -1045,12 +1057,27 @@ impl PeerConnection {
             })
         })?;
 
+        // Serialize the trace token as a DREAM Term 5-tuple, then convert to ETF.
+        // The sender pid for the token Sender field is the `from` pid (the BEAM
+        // process that sent the message).  Only `DOP_REG_SEND_TT` (op 16) uses
+        // this; the erly encoder picks the correct opcode automatically.
+        //
+        // OTP: `dist.c:1669-1673` (`erts_dsig_send_reg_msg`): when `send_token`,
+        // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
+        let etf_token: Option<erly_etf::Term> = if let Some(token) = trace_token {
+            let sender_pid = from.clone();
+            let token_term = token.to_dist_term(&sender_pid);
+            dream_to_etf(&token_term, atom_table).ok()
+        } else {
+            None
+        };
+
         self.conn
             .send(DistMessage::RegSend {
                 from: resolve_local_pid(from.inner().clone(), local_id),
                 to_name: name_atom,
                 message: etf_msg,
-                trace_token: None,
+                trace_token: etf_token,
             })
             .await?;
         Ok(())
