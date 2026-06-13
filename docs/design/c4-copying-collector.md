@@ -9,11 +9,20 @@ with the flip OFF)**, and **S3a' (the slot-stable-arena prerequisite -- the
 young `Region` is now `Box<Region>` so its address survives a `ProcessTable`
 rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b (the atomic
 cons-ownership flip + boxed-trace reclamation) remains DEFERRED, but the section-8.1
-blocker is now CLEARED**, and **S3b C1 (the `Region` layer move) is now LANDED
-while S3b C2 (the atomic flip) was BLOCKED on a fifth coupled component the
-section-9 spec omitted (boxed-interior cons scanning) -- now RESOLVED by the
-C1.5 design (the boxed-interior scan-and-rewrite pass + the HamtMap off-heap
-decision), see sections 9.8 (the blocker) and 9.9 (the resolution)**:
+blocker is now CLEARED**, and **S3b C1 (the `Region` layer move) and S3b C1.5
+(the boxed-interior scan-and-rewrite pass + the SE-9 visited-set + the HamtMap
+kernel-side no-op/tripwire) are now LANDED** -- C2 was BLOCKED on a fifth coupled
+component the section-9 spec omitted (boxed-interior cons scanning), RESOLVED and
+built by C1.5 (sections 9.8 the blocker, 9.9 the resolution + landing). C1.5
+landed components 1-3 + 5 (the boxed-interior trace for `Tuple`/`SortedMap`/`Fun`
++ the SE-9 shared-box dedup) and the HamtMap *kernel-side* no-op; the HamtMap
+**off-heap promotion** (the construction-path change at `map_from_*`/`maps:put`)
+is split out to **C1.6** because it is not a kernel-gated step (pre-flip there is
+no arena, so no separable off-heap form exists to build in isolation -- it rides
+with or just ahead of C2; section 9.9.5). With C1.5 in, **C2 is "swap the cons
+primitives + rewrite the heap model + wire the already-built, Miri-green
+boxed-aware `evacuate_word` + boxed reclamation + the C1.6 HamtMap off-heap
+promotion," with no undesigned component remaining.**
 option B landed and is verified -- a rehash-survival
 test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
 installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
@@ -1740,7 +1749,9 @@ sharing conflict named), and this section. The criterion delta was **not
 measured**: there is no sound flip to bench, and benching the unsound boxed-skip
 path would be fabrication (the same discipline section 8.1 states).
 
-**Re-sequenced plan for the next attempt.** Before C2:
+**Re-sequenced plan for the next attempt.** Before C2 (this sketch is
+SUPERSEDED by section 9.9, which decided and built it -- C1.5 has since LANDED
+per section 9.9.5; the `HamtMap` off-heap *promotion* split out to C1.6):
 - **C1.5 (design + build the boxed-interior trace).** Spec the
   scan-and-rewrite-in-place pass (the new `arena_kernel` mutable-interior
   primitive, the nested-boxed recursion, every Term-bearing variant), and
@@ -2118,34 +2129,77 @@ four-component framing, which omitted the boxed-interior trace):
 
 - **C1 -- the `Region` layer move (LANDED).** Safe, inert precursor. SE-1
   resolved.
-- **C1.5 -- the boxed-interior trace + the HamtMap off-heap decision (NEXT, this
-  section).** A SAFE + INERT precursor commit, behind `unsafe-arena`, default
-  OFF, NOT wired to the live GC:
-  1. `arena_kernel::visit_boxed_interior_slots` (the mutable-interior primitive)
-     + `SortedMap::entries_mut`.
-  2. `collector::evacuate_word`'s `TAG_BOXED` arm (recurse into the box) + the
-     SE-9 scan-local visited-set in `cheney_collect`.
-  3. The HamtMap off-heap-interior promotion's arena-kernel side (the
-     `copy_into`-to-`Box`-RAII step the C2 flip's `map_from_*` / `maps:put` will
-     call; at C1.5 it is built + unit-tested but, like the rest of the kernel,
-     not yet on the live path).
-  4. The Miri suite (9.9.3) + the `entries_mut` sort-invariant assertion.
+- **C1.5 -- the boxed-interior trace + the HamtMap kernel-side no-op (LANDED;
+  the HamtMap off-heap *promotion* split out to C1.6).** A SAFE + INERT
+  precursor commit, behind `unsafe-arena`, default OFF, NOT wired to the live
+  GC. What landed:
+  1. `arena_kernel::visit_boxed_interior_slots` (the mutable-interior primitive
+     -- recovers `&mut Boxed` via the existing `boxed_mut`, visits `Tuple`
+     elements, `Map(SortedMap)` keys+values, and `Fun` env slots as `&mut Term`,
+     matching the `slot_word`/`rewrite_slot` contract) + the new `pub(crate)`
+     `SortedMap::entries_mut` (gated to `unsafe-arena`). The HamtMap arm is a
+     NO-OP (never calls `visit`, so it never rewrites a structurally-shared
+     `imbl` node) + a debug-assert tripwire (section 9.9.6). A new
+     `ConsWord::Boxed(u64)` variant lets the collector dispatch on the classified
+     word without re-deriving a raw primary tag.
+  2. `collector::evacuate_word`'s `TAG_BOXED` arm recurses into the box (the box
+     is NOT moved -- only its interior cons relocate; the word is returned
+     unchanged) + the SE-9 scan-local visited-set in `cheney_collect`. The boxed
+     walk is **iterative** (an explicit `pending_boxes` work-stack +
+     `drain_pending_boxes`), not recursive -- a deep `{{{...}}}` nesting must not
+     overflow the Rust stack (the section-9.9.1 contingency, made the default;
+     proven by a 10k-deep test).
+  3. The Miri suite (9.9.3): `list_in_tuple_survives_and_is_rewritten`,
+     `list_in_sorted_map_value`, `nested_boxed_recursion`, `fun_env_list_survives`,
+     `shared_boxed_head_evacuated_once` (SE-9), `hamt_map_interior_is_off_heap_and_untouched`,
+     `deep_nesting_does_not_overflow`, plus the kernel-level primitive tests in
+     `arena_kernel`. All Miri-green (no UAF / double-evacuate / aliasing /
+     provenance violation), leak-free (the isolated tests reclaim their RAII boxes
+     -- the C2-owned boxed reclamation is not in scope here).
   *Oracle: Miri green on the extended kernel; `just gate` + `cargo test
-  --workspace` green with `unsafe-arena` OFF (byte-identical live VM).*
+  --workspace` green with `unsafe-arena` OFF (byte-identical live VM). MET.*
+- **C1.6 -- the HamtMap off-heap *promotion* (DEFERRED out of C1.5; rides with
+  or just ahead of C2).** Teach every HamtMap construction path to route
+  keys/values through the off-heap `Box`-RAII cons copy so HamtMap interiors are
+  never arena-resident (section 9.9.2's decision, construction-path side). This
+  was split out of C1.5 because it is **not a kernel-gated step**: pre-flip there
+  is no arena, so no separable "off-heap form" exists to build and unit-test in
+  isolation, and the off-heap copy primitive it would call is itself part of C2's
+  `copy_into` rewrite (9.4). It is the "wider repr change than the kernel side"
+  the C1.5 brief named as the trigger to defer rather than half-implement. The
+  precise remaining work:
+  1. Route `Term::map_from_pairs` / `map_from_sorted_unchecked` /
+     `map_from_sorted_map` / `hamt_map` (`term.rs:801`/`:831`/`:850`/`:870`) to
+     `copy_into` each key/value into the `Box`-RAII cons form before collecting
+     into the `imbl::HashMap` (only on the > 32-entry HamtMap branch; the
+     `SortedMap` branch keeps in-place rewrite, 9.9.2).
+  2. Route `maps:put` / `maps:remove` (and any other `dreamvm-bif-maps` site that
+     inserts a new key/value into an existing HamtMap) through the same off-heap
+     copy.
+  3. Upgrade the C1.5 HamtMap tripwire (`word_is_arena_cons` in `arena_kernel`,
+     currently a flip-OFF `false`) to a real arena-range check once C2 makes the
+     arena live, so a construction path that forgets the off-heap copy fails loud
+     in debug.
+  4. The section-9.9.2 differential fixtures: every map BIF observes
+     value-identical results whether the interior is arena or `Box`-RAII cons
+     (9.9.0 guarantees it; the fixtures prove it). Plus the SE-5-extended-to-maps
+     fixture (9.9.6: send a map-with-list-value, GC the sender hard, assert the
+     receiver's copy is intact).
 - **C2 -- the atomic flip (components 2, 3, 4 from section 9.1, now WITH the
   C1.5 boxed-interior trace already built and on the kernel).** The flip wires
   the cons primitive swap (9.3), the heap-model rewrite (9.4), the
   boxed-payload reclamation (9.5), AND routes `evacuate_word` (now boxed-aware
   from C1.5) into the live `gc_minor`/`gc_major`. The HamtMap construction sites
-  switch to the off-heap promotion (the C1.5-built arena-kernel side goes live).
+  switch to the off-heap promotion (the C1.6 work goes live).
   Gated by the full ADR-0008 differential + Miri + the ADR-0009 >=20% sieve/ring
   criterion. *Oracle: the C2 gating bar, section 9.6.*
 
 So C1.5 shrinks C2 by lifting the entire boxed-interior trace out of the atomic
 commit and proving it in isolation first -- the same de-risking move C1 made for
-the layer seam. The atomic C2 surface is back to "swap the cons primitives +
-rewrite the heap model + wire the (already-built, already-Miri-green) boxed
-trace + boxed reclamation," with no undesigned component remaining.
+the layer seam. The atomic C2 surface is "swap the cons primitives + rewrite the
+heap model + wire the (already-built, already-Miri-green) boxed trace + boxed
+reclamation + the C1.6 HamtMap off-heap promotion," with no undesigned component
+remaining.
 
 #### 9.9.6 Further sharp edges surfaced
 

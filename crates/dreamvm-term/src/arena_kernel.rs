@@ -55,7 +55,7 @@
 //! -p dreamvm-gc` (and this module's own tests) validate no provenance violation,
 //! no UAF, no double-evacuate.
 
-use crate::tagged::{ConsCell, TAG_CONS, TAG_MASK};
+use crate::tagged::{Boxed, ConsCell, TAG_BOXED, TAG_CONS, TAG_MASK};
 use crate::term::Term;
 
 /// `0b111` -- the GC's internal "this cell has been moved" forwarding mark, one
@@ -67,16 +67,23 @@ use crate::term::Term;
 pub const TAG_MOVED: u64 = 0b111;
 
 /// A classified view of a `Term`'s raw word, for the collector's evacuate-and-
-/// rewrite step. Only the cons case carries a relocatable pointer; everything
-/// else (immediates, boxed payloads) is left untouched by the cons trace (boxed
-/// payloads are *scanned* for interior cons by the collector, but are not
-/// themselves moved -- design section 4.4).
+/// rewrite step. Only the cons case carries a relocatable pointer. A boxed word
+/// is NOT relocated (the box stays RAII-owned -- design section 4.4) but IS
+/// recursed into for its interior cons cells via
+/// [`visit_boxed_interior_slots`]; the collector dispatches on this so it never
+/// re-derives a raw primary tag (the tag constants live here, in the crate that
+/// owns the cons representation). Immediates are left untouched.
 #[derive(Debug, Clone, Copy)]
 pub enum ConsWord {
     /// A `0b001` cons pointer into some heap -- the only relocatable shape.
     Cons(ConsPtr),
-    /// Any non-cons word (immediate, nil, non_value, or a `0b000` boxed
-    /// pointer). The collector does not relocate these.
+    /// A `0b000` boxed payload pointer. The box is not moved, but its interior
+    /// `Term` slots (tuple elements, map keys/values, fun env) are scanned for
+    /// arena-resident cons via [`visit_boxed_interior_slots`] (design section
+    /// 9.9.1). The word carries through so the caller can pass it back to the
+    /// interior walk.
+    Boxed(u64),
+    /// An immediate (small int, nil, non_value). Inert to the trace.
     Other,
 }
 
@@ -86,14 +93,17 @@ pub enum ConsWord {
 /// from cells / slots; the word<->Term boundary stays inside this crate.
 #[inline]
 pub fn classify_word(w: u64) -> ConsWord {
-    if w & TAG_MASK == TAG_CONS {
+    match w & TAG_MASK {
         // SAFETY: the word is `0b001`-tagged, so masking off the tag and
         // recovering via exposed provenance yields the live cons pointer
         // (identical to `tagged::cons_ptr`). The pointer's *use* is contracted
         // on `ConsPtr`'s methods, not here.
-        ConsWord::Cons(ConsPtr::from_cons_word(w))
-    } else {
-        ConsWord::Other
+        TAG_CONS => ConsWord::Cons(ConsPtr::from_cons_word(w)),
+        // A `0b000` boxed pointer: not relocated, but recursed into for interior
+        // cons. (`TAG_BOXED` is `0b000`; nil / non_value are `0b110`, ints
+        // `0b010`, so the only `0b000`-tagged words are live boxed pointers.)
+        TAG_BOXED => ConsWord::Boxed(w),
+        _ => ConsWord::Other,
     }
 }
 
@@ -147,6 +157,126 @@ pub fn rewrite_slot(slot: &mut Term, new_word: u64) {
     unsafe {
         dst.write(Term::from_raw_word(new_word));
     }
+}
+
+/// Visit every interior `Term` slot of the boxed payload that the `0b000` word
+/// `w` addresses, calling `visit` on each as a `&mut Term`. The collector's
+/// `visit` reads the slot's word, evacuates any cons into to-space, and rewrites
+/// the slot -- exactly the root/scan-slot contract `cheney_collect` runs via
+/// [`slot_word`] / [`rewrite_slot`]. The BOX itself is never moved (it stays
+/// RAII-owned, design section 4.4); only its interior cons cells relocate, and
+/// their slots are rewritten in place inside the still-owned box.
+///
+/// The Term-bearing `Boxed` variants are exactly `Tuple` (elements), `Map`
+/// (a [`crate::SortedMap`]'s keys + values), and `Fun` (the captured `env`
+/// vector). `HamtMap` is a NO-OP under the C1.5 off-heap decision (design
+/// section 9.9.2): its keys/values are the non-arena `Box`-RAII cons form, never
+/// arena-resident, so there is nothing to evacuate -- a `debug_assert` tripwire
+/// guards against an arena cons leaking into a shared map (section 9.9.6). The
+/// other ten variants (`BigInt`/`Float`/`Atom`/`Ref`/`Port`/`Resource`/`Pid`/
+/// `Binary`/`BitBinary`/`MatchContext`) carry no interior `Term` and are inert.
+///
+/// # Safety
+///
+/// `w` MUST be a live `0b000` boxed word UNIQUELY owned by the collector during
+/// the stop-the-world scan: no other `&mut`/`&` to the same `Boxed` may exist.
+/// The `&mut Boxed` recovered here (via [`crate::tagged::boxed_mut`]) does not
+/// alias because the GC holds the only handle to this process's heap this slot
+/// (`ProcessHeap` is `Send + !Sync`). The `visit` callback may itself recurse
+/// into nested boxed words through `evacuate_word`; termination is inherited
+/// from the cons forwarding mark (a cons cell is forwarded-once, so a cycle
+/// through a box copies each cell exactly once -- design section 9.9.1).
+#[inline]
+pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term)) {
+    debug_assert_eq!(
+        w & TAG_MASK,
+        TAG_BOXED,
+        "visit_boxed_interior_slots on a non-boxed word"
+    );
+    // SAFETY: by the contract `w` is a live boxed word uniquely owned by the
+    // collector this scan, so `boxed_mut` yields a valid, unique `&mut Boxed`.
+    let boxed: &mut Boxed = unsafe { crate::tagged::boxed_mut(w) };
+    match boxed {
+        // A tuple's elements are interior `Term` slots; each may hold an arena
+        // cons whose cell the collector evacuates + whose slot it rewrites.
+        Boxed::Tuple(elems) => {
+            for e in elems.iter_mut() {
+                visit(e);
+            }
+        }
+        // A small (sorted-Vec) map's keys AND values are interior slots. The
+        // rewrite is value-preserving (design section 9.9.0: `Term: Ord` is
+        // value-based and never reads a cell address), so the strictly-ascending
+        // key invariant is PRESERVED -- no re-sort needed. `entries_mut` is the
+        // `pub(crate)` accessor scoped to exactly this caller (section 9.9.6).
+        Boxed::Map(sm) => {
+            for (k, v) in sm.entries_mut() {
+                visit(k);
+                visit(v);
+            }
+        }
+        // A closure's captured free-variable vector holds interior slots.
+        Boxed::Fun(c) => {
+            for e in c.env.iter_mut() {
+                visit(e);
+            }
+        }
+        // HamtMap interiors are off-heap `Box`-RAII (design section 9.9.2), never
+        // arena-resident, so there is NOTHING to evacuate: the arm is a no-op and
+        // -- decisively -- it NEVER calls `visit`, so it never rewrites an
+        // interior word of a structurally-shared HAMT node (which would alias
+        // every clone of the map, in this process and in others / ETS /
+        // persistent_term -- a UAF the in-place trace cannot fix, section 9.9.2).
+        // The tripwire below guards against the off-heap promotion being
+        // incomplete once C2 makes the arena live: every interior word must be
+        // off-arena. At C1.5 (flip OFF) no word is arena-resident, so it is
+        // vacuously satisfied; the load-bearing version lands with C2's
+        // construction-path off-heap promotion (the deferred C1.6 work).
+        Boxed::HamtMap(map) =>
+        {
+            #[cfg(debug_assertions)]
+            for (k, v) in map.iter() {
+                debug_assert!(
+                    !word_is_arena_cons(slot_word(k)) && !word_is_arena_cons(slot_word(v)),
+                    "C1.5 invariant: a HamtMap interior must be off-heap Box-RAII cons, \
+                     never arena-resident (design section 9.9.6); an arena cons leaked \
+                     into a shared map and would be invisible to the in-place trace"
+                );
+            }
+        }
+        // No interior `Term`: inert to the trace.
+        Boxed::BigInt(_)
+        | Boxed::Float(_)
+        | Boxed::Atom(_)
+        | Boxed::Ref(_)
+        | Boxed::Port(_)
+        | Boxed::Resource(_)
+        | Boxed::Pid(_)
+        | Boxed::Binary(_)
+        | Boxed::BitBinary(_)
+        | Boxed::MatchContext(_) => {}
+    }
+}
+
+/// Debug-only tripwire predicate for [`visit_boxed_interior_slots`]'s HamtMap
+/// arm: is `w` a cons word that addresses a live arena [`Region`] (as opposed to
+/// the off-heap pool / `Box`-RAII form a HamtMap interior must use)?
+///
+/// At C1.5 the flip is OFF: there is no installed arena, so no cons word is
+/// arena-resident and this is always `false` -- the HamtMap tripwire is
+/// vacuously satisfied. When C2 installs a per-process `Region` and the off-heap
+/// promotion routes HamtMap interiors through the `Box`-RAII form, this gains a
+/// real arena-range check so a construction path that forgets the off-heap copy
+/// (leaking an arena cons into a shared map) fails loud in debug (design section
+/// 9.9.6). It is a non-cons word's identity (`false`) for everything that is not
+/// a cons pointer.
+#[cfg(debug_assertions)]
+fn word_is_arena_cons(w: u64) -> bool {
+    // C1.5: the arena is never live (the flip is OFF), so a cons word is always
+    // pool/`Box`-allocated, never arena-resident. The arena-range check is added
+    // when C2 makes the arena live; until then the honest answer is `false`.
+    let _ = w;
+    false
 }
 
 /// A provenance-carrying handle to a 16-byte [`ConsCell`], the unit the copying
@@ -638,11 +768,13 @@ pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReprView;
 
     #[test]
-    fn classify_distinguishes_cons_from_other() {
+    fn classify_distinguishes_cons_boxed_and_immediate() {
         let list = Term::cons(Term::int(1), Term::nil());
         assert!(matches!(classify_word(slot_word(&list)), ConsWord::Cons(_)));
+        // Immediates classify as Other (inert to the trace).
         assert!(matches!(
             classify_word(slot_word(&Term::int(7))),
             ConsWord::Other
@@ -651,9 +783,11 @@ mod tests {
             classify_word(slot_word(&Term::nil())),
             ConsWord::Other
         ));
+        // A boxed payload (tuple) classifies as Boxed (C1.5): the box is not
+        // relocated, but the trace recurses into its interior cons.
         assert!(matches!(
             classify_word(slot_word(&Term::tuple(vec![Term::int(1)]))),
-            ConsWord::Other
+            ConsWord::Boxed(_)
         ));
     }
 
@@ -778,5 +912,149 @@ mod tests {
         let arena: *mut () = (&raw mut *region) as *mut ();
         assert!(region_is_empty_via_ptr(arena));
         region.bulk_reclaim();
+    }
+
+    // -- visit_boxed_interior_slots (C1.5: the boxed-interior trace primitive) --
+    //
+    // These exercise the primitive directly (no Cheney scan): does it hand the
+    // collector each interior `Term` slot as a `&mut Term`, and does a rewrite
+    // through that slot stick? The full evacuate-and-rewrite integration is in
+    // `dreamvm-gc::collector` (which owns `Region` + the scan); here we prove the
+    // seam.
+
+    /// A boxed word for the test: a `0b000`-tagged pointer to `boxed`. The caller
+    /// keeps the owning `Term` alive for the borrow.
+    fn boxed_word_of(t: &Term) -> u64 {
+        slot_word(t)
+    }
+
+    #[test]
+    fn visits_every_tuple_element_slot() {
+        // {1, 2, 3}: three interior immediate slots; the visitor sees all three.
+        let t = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
+        let w = boxed_word_of(&t);
+        let mut seen: Vec<i64> = Vec::new();
+        // SAFETY: `w` is a live boxed word uniquely borrowed via `&t` for the
+        // call; no other handle exists.
+        unsafe {
+            visit_boxed_interior_slots(w, &mut |slot| {
+                seen.push(slot.as_int().expect("immediate int element"));
+            });
+        }
+        assert_eq!(seen, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn rewrites_a_tuple_interior_slot_in_place() {
+        // The collector's contract: read the slot's word, compute a new word,
+        // `rewrite_slot`. Here we just overwrite each element with its successor
+        // and confirm the box now holds the rewritten values (the box itself is
+        // never moved -- its word is the same before and after).
+        let t = Term::tuple(vec![Term::int(10), Term::int(20)]);
+        let w_before = boxed_word_of(&t);
+        // SAFETY: `w_before` is a live boxed word; `&mut t` is the unique owner.
+        unsafe {
+            visit_boxed_interior_slots(w_before, &mut |slot| {
+                let v = slot.as_int().expect("int");
+                rewrite_slot(slot, slot_word(&Term::int(v + 1)));
+            });
+        }
+        let w_after = boxed_word_of(&t);
+        assert_eq!(w_before, w_after, "the box's address (word) is unchanged");
+        let elems = t.as_tuple().expect("tuple");
+        assert_eq!(elems[0].as_int(), Some(11));
+        assert_eq!(elems[1].as_int(), Some(21));
+    }
+
+    #[test]
+    fn visits_sorted_map_keys_and_values() {
+        // #{1 => 10, 2 => 20}: a small (SortedMap) map. The visitor sees keys
+        // AND values, in key-then-value order per entry.
+        let m = Term::map_from_pairs(vec![
+            (Term::int(1), Term::int(10)),
+            (Term::int(2), Term::int(20)),
+        ]);
+        let w = boxed_word_of(&m);
+        let mut seen: Vec<i64> = Vec::new();
+        // SAFETY: live boxed word, unique borrow via `&m`.
+        unsafe {
+            visit_boxed_interior_slots(w, &mut |slot| {
+                seen.push(slot.as_int().expect("int key/value"));
+            });
+        }
+        assert_eq!(seen, vec![1, 10, 2, 20]);
+    }
+
+    #[test]
+    fn visits_fun_env_slots() {
+        // A FunClosure whose captured env is [7, 8]; the visitor sees both.
+        let closure = crate::FunClosure {
+            module: crate::AtomIndex::pack("m".parse().expect("atom"), 0, 0),
+            function: crate::AtomIndex::pack("f".parse().expect("atom"), 0, 0),
+            arity: 0,
+            fun_label: 0,
+            env: vec![Term::int(7), Term::int(8)],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: crate::FunKind::Local,
+            creator: None,
+        };
+        let f = Term::fun(closure);
+        let w = boxed_word_of(&f);
+        let mut seen: Vec<i64> = Vec::new();
+        // SAFETY: live boxed word, unique borrow via `&f`.
+        unsafe {
+            visit_boxed_interior_slots(w, &mut |slot| {
+                seen.push(slot.as_int().expect("int env var"));
+            });
+        }
+        assert_eq!(seen, vec![7, 8]);
+    }
+
+    #[test]
+    fn hamt_map_arm_never_calls_visit() {
+        // A HamtMap (> 32 entries forces the HAMT representation). The off-heap
+        // decision (design section 9.9.2) means its interiors are never
+        // arena-resident, so the arm is a NO-OP -- decisively, it never calls
+        // `visit` (which would rewrite a structurally-shared node, aliasing every
+        // clone). We assert zero visits.
+        let pairs: Vec<(Term, Term)> = (0..40i64)
+            .map(|n| (Term::int(n), Term::int(n * 10)))
+            .collect();
+        let m = Term::map_from_pairs(pairs);
+        // Confirm it really is a HamtMap (the > 32 promotion fired).
+        assert!(
+            matches!(m.view(), ReprView::HamtMap(_)),
+            "a 40-entry map promotes to the HAMT representation"
+        );
+        let w = boxed_word_of(&m);
+        let mut visit_count = 0usize;
+        // SAFETY: live boxed word, unique borrow via `&m`.
+        unsafe {
+            visit_boxed_interior_slots(w, &mut |_slot| {
+                visit_count += 1;
+            });
+        }
+        assert_eq!(
+            visit_count, 0,
+            "the HamtMap arm must never call visit (off-heap interiors, section 9.9.2)"
+        );
+        // The map is value-identical (untouched) and a clone still shares.
+        let cloned = m.clone();
+        assert_eq!(m, cloned);
+    }
+
+    #[test]
+    fn non_term_bearing_boxed_visits_nothing() {
+        // A binary carries no interior `Term`; the visitor is never called.
+        let b = Term::binary(vec![1, 2, 3]);
+        let w = boxed_word_of(&b);
+        let mut visit_count = 0usize;
+        // SAFETY: live boxed word, unique borrow via `&b`.
+        unsafe {
+            visit_boxed_interior_slots(w, &mut |_slot| visit_count += 1);
+        }
+        assert_eq!(visit_count, 0);
     }
 }

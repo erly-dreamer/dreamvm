@@ -98,7 +98,7 @@ pub(crate) const TAG_MASK: u64 = 0b111;
 const PTR_MASK: u64 = !TAG_MASK;
 
 /// `0b000` -- a pointer to a heap [`Boxed`] payload.
-const TAG_BOXED: u64 = 0b000;
+pub(crate) const TAG_BOXED: u64 = 0b000;
 /// `0b001` -- a pointer to a heap [`ConsCell`].
 pub(crate) const TAG_CONS: u64 = 0b001;
 /// `0b010` -- a small integer; bits `[63:3]` are a sign-extended `i61`.

@@ -90,9 +90,9 @@ three v0.6 gates are still materially open, and these two items lead:
    OFF; ADR-0014-preserving (the PCB stays by value, one field gains a heap
    box); the default build is byte-identical.
 
-   **S3b C1 (the `Region` layer move) is LANDED; S3b C1.5 (the
-   boxed-interior trace + the HamtMap decision) is now DESIGNED; S3b C2
-   (the atomic flip) is the next build.** C1 moved `Region` (+
+   **S3b C1 (the `Region` layer move) and S3b C1.5 (the boxed-interior
+   trace) are LANDED; S3b C2 (the atomic flip) is the next build.** C1 moved
+   `Region` (+
    `region_is_empty_via_ptr`, + the new `region_bump`) down into
    `dreamvm-term::arena_kernel` (layer 4), leaving the Cheney scan
    (`evacuate`/`cheney_collect`) in `dreamvm-gc::collector` importing the
@@ -108,36 +108,66 @@ three v0.6 gates are still materially open, and these two items lead:
    so under the flip those interior cons would be bulk-reclaimed while the
    still-RAII box dangles -- a use-after-free.
 
-   **C1.5 RESOLVES it (`docs/design/c4-copying-collector.md` section 9.9),
-   and the fix lands as its own SAFE + INERT precursor, NOT inside the
-   atomic C2.** The boxed-interior scan-and-rewrite pass adds an
+   **C1.5 LANDED it (`docs/design/c4-copying-collector.md` section 9.9), as
+   its own SAFE + INERT precursor, NOT inside the atomic C2.** The
+   boxed-interior scan-and-rewrite pass adds an
    `arena_kernel::visit_boxed_interior_slots` mutable-interior primitive
    (hands the collector each interior `Term` slot as `&mut`; recovers
-   `&mut Boxed` via the existing `boxed_mut`), extends `evacuate_word`'s
-   `TAG_BOXED` arm to recurse into the box (the box is NOT moved -- it stays
-   RAII-owned; only its interior cons relocate), and adds a scan-local
+   `&mut Boxed` via the existing `boxed_mut`; visits `Tuple` elements,
+   `SortedMap` keys+values via the new `pub(crate) entries_mut`, and `Fun`
+   env), extends `evacuate_word`'s `TAG_BOXED` arm to recurse into the box
+   (the box is NOT moved -- it stays RAII-owned; only its interior cons
+   relocate; the word is returned unchanged), and adds a scan-local
    visited-set so a shared box is walked once (SE-9; the analogue of OTP's
-   `IS_MOVED_BOXED` short-circuit for a box DREAM does not move). Termination
-   rides the existing cons forwarding mark (every interior cons is
-   forwarded-once). **The HamtMap showstopper is DECIDED = option (a):
-   HamtMap keys/values take the non-arena `Box`-RAII cons form (off-heap),
-   mirroring the ETS/persistent_term treatment (section 3.3), so HamtMap
-   interiors are never arena-resident and never need the unsound in-place
-   rewrite of a structurally-shared `imbl` node.** The linchpin: cons
-   relocation is *value-preserving* (`Term: Hash`/`Ord` are value-based,
-   not address-based), so an off-heap key hashes/orders identically and the
-   differential bar is structurally satisfiable. The perf economics make it
-   free: the headline levers (sieve/ring/fib, ADR-0009 >=20%) are
-   list/cons-heavy, not map-heavy -- no hot path builds maps, so off-heaping
-   map interiors costs the perf target nothing (it is today's pre-flip
-   behaviour, a non-regression) while preserving the entire cons-arena win.
-   `SortedMap` (the small, non-shared `Vec`-backed map) keeps in-place
-   rewrite -- only the *shared* HamtMap is off-heaped, the minimal principled
-   cut. C1.5 is buildable + Miri-provable ahead of the flip (like S2/C1);
+   `IS_MOVED_BOXED` short-circuit for a box DREAM does not move). The boxed
+   walk is iterative (an explicit work-stack), not recursive -- a
+   pathologically deep `{{{...}}}` nesting must not overflow the Rust stack
+   (the section-9.9.1 contingency, made the default; a 10k-deep test proves
+   it). Termination rides the existing cons forwarding mark (every interior
+   cons is forwarded-once). Miri-green (no UAF / double-evacuate / aliasing /
+   provenance violation) on the boxed trace, SE-9 shared-box, nested
+   recursion, deep nesting, and the HamtMap no-op; `cargo test --workspace`
+   green with the feature OFF, the default build byte-identical.
+
+   **The HamtMap showstopper is DECIDED = option (a):** HamtMap keys/values
+   take the non-arena `Box`-RAII cons form (off-heap), mirroring the
+   ETS/persistent_term treatment (section 3.3), so HamtMap interiors are never
+   arena-resident and never need the unsound in-place rewrite of a
+   structurally-shared `imbl` node. The linchpin: cons relocation is
+   *value-preserving* (`Term: Hash`/`Ord` are value-based, not address-based
+   -- verified in `term.rs`), so an off-heap key hashes/orders identically and
+   the differential bar is structurally satisfiable. C1.5 landed the
+   **kernel side** of this decision: `visit_boxed_interior_slots`'s HamtMap
+   arm is a NO-OP (it never calls `visit`, so it never rewrites a shared
+   node) plus a debug-assert tripwire (section 9.9.6). **The off-heap
+   *promotion* (teaching the HamtMap construction sites -- `map_from_*` /
+   `maps:put` -- to route keys/values through the off-heap copy) is deferred
+   to C1.6**: it is a construction-path change, not a kernel-gated step, and
+   the off-heap copy primitive it calls is itself part of the C2 flip's
+   `copy_into` rewrite (pre-flip there is no arena, so no separable off-heap
+   form exists to build in isolation -- the exact "wider repr change than the
+   kernel side" the C1.5 brief named as the trigger to split it out). The
+   perf economics make the deferral free: the headline levers
+   (sieve/ring/fib, ADR-0009 >=20%) are list/cons-heavy, not map-heavy -- no
+   hot path builds maps. `SortedMap` (the small, non-shared `Vec`-backed map)
+   keeps in-place rewrite -- only the *shared* HamtMap is off-heaped, the
+   minimal principled cut.
+
+   **C1.6 (the HamtMap off-heap promotion):** route every HamtMap
+   construction path (`Term::map_from_pairs` / `map_from_sorted_unchecked` /
+   `map_from_sorted_map` / `hamt_map` in `term.rs`, plus `maps:put` /
+   `maps:remove` in `dreamvm-bif-maps`) to `copy_into` each key/value into
+   the `Box`-RAII cons form before inserting into the `imbl::HashMap`;
+   verify every map BIF observes value-identical results (the section-9.9.2
+   differential fixtures) and the C1.5 HamtMap tripwire upgrades to a real
+   arena-range check once the arena is live. Rides with or just ahead of C2
+   (it is only meaningful once cons can be arena-resident).
+
    C2 then wires the cons primitive swap + heap-model rewrite + boxed
-   reclamation + the already-built boxed-aware `evacuate_word`, atomically,
-   against the ADR-0008 differential + Miri + the ADR-0009 sieve/ring
-   criterion. Full spec + SE-9 + the C1.5/C2 landing order in section 9.9.
+   reclamation + the already-built, Miri-green boxed-aware `evacuate_word`
+   (C1.5), atomically, against the ADR-0008 differential + Miri + the
+   ADR-0009 sieve/ring criterion. Full spec + SE-9 + the C1.5/C1.6/C2
+   landing order in section 9.9.
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*

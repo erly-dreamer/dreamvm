@@ -176,6 +176,30 @@ impl SortedMap {
     pub fn iter(&self) -> std::slice::Iter<'_, (Term, Term)> {
         self.0.iter()
     }
+
+    /// Mutably borrow the underlying sorted pairs for the C4 copying collector's
+    /// boxed-interior trace (C1.5): the GC evacuates each interior key/value cons
+    /// cell into to-space and rewrites the slot in place.
+    ///
+    /// # Why this does NOT break the sort invariant
+    ///
+    /// A copying GC relocates a cons cell to a new address but does not change
+    /// the *logical term* it represents; `Term: Ord` projects through `view()`
+    /// and walks the spine by value, never reading a cell address (design
+    /// section 9.9.0). So a key rewrite performed by the collector is
+    /// value-preserving -- it cannot reorder keys, and the strictly-ascending
+    /// invariant `from_sorted_unchecked` asserts is preserved. The boxed-interior
+    /// trace is the ONLY intended caller; a general public mutable accessor would
+    /// invite a non-value-preserving edit, so this is scoped `pub(crate)` (design
+    /// section 9.9.6).
+    ///
+    /// Gated to `unsafe-arena` (its only caller is `arena_kernel`, which compiles
+    /// only under that feature) so it is not dead code in the default build.
+    #[cfg(feature = "unsafe-arena")]
+    #[inline]
+    pub(crate) fn entries_mut(&mut self) -> &mut [(Term, Term)] {
+        &mut self.0
+    }
 }
 
 impl std::ops::Deref for SortedMap {

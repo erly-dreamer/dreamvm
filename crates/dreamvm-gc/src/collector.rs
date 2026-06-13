@@ -61,9 +61,11 @@
 //! exactly what the live collector must do for a list whose elements are ints or
 //! boxed terms.
 
+use std::collections::HashSet;
+
 use dreamvm_term::Term;
 use dreamvm_term::arena_kernel::{
-    ConsPtr, ConsWord, Region, classify_word, rewrite_slot, slot_word,
+    ConsPtr, ConsWord, Region, classify_word, rewrite_slot, slot_word, visit_boxed_interior_slots,
 };
 
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
@@ -98,51 +100,121 @@ pub fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
     }
 }
 
+/// The scan's mutable bookkeeping, threaded through evacuation so the boxed
+/// walk is iterative (an explicit work-stack), not recursive (design section
+/// 9.9.1's contingency made the default): a pathologically deep boxed nesting
+/// (`{{{...}}}`) must not overflow the Rust stack.
+struct Scan {
+    /// SE-9 (section 9.9.4): boxed-payload addresses already walked this cycle,
+    /// so a shared box reached twice does not re-evacuate its (now to-space)
+    /// interior cons. Cons cells use the forwarding mark instead; this is only
+    /// for the boxes the collector does NOT move.
+    visited: HashSet<usize>,
+    /// Boxes discovered but whose interiors have not yet been walked. Drained by
+    /// [`drain_pending_boxes`]; this is the explicit stack that replaces the
+    /// recursion through nested boxes.
+    pending_boxes: Vec<u64>,
+}
+
 /// Evacuate the cons pointer in `word` (if it is one) into `to_space`, returning
-/// the rewritten word (the re-tagged to-space cons word, or `word` unchanged for
-/// a non-cons word). The unit shared by root evacuation and the Cheney scan's
-/// head/tail fixup.
-fn evacuate_word(word: u64, to_space: &mut Region) -> u64 {
+/// the rewritten word. Three cases (design section 9.9.1):
+///
+/// - **Cons:** relocate the cell, return the re-tagged to-space word.
+/// - **Boxed:** the box is NOT moved (it stays RAII-owned, design section 4.4),
+///   but its interior `Term` slots must be walked. Rather than recurse (which a
+///   deep `{{{...}}}` would stack-overflow), enqueue the box on
+///   `scan.pending_boxes` for the iterative driver to walk. SE-9: a box already
+///   in `visited` is skipped (its interior is already walked / enqueued). The
+///   word is returned UNCHANGED (the box's address never moves).
+/// - **Other (immediate):** returned unchanged.
+///
+/// The unit shared by root evacuation, the Cheney cursor's head/tail fixup, and
+/// the boxed-interior walk.
+fn evacuate_word(word: u64, to_space: &mut Region, scan: &mut Scan) -> u64 {
     match classify_word(word) {
         ConsWord::Cons(from) => {
             let to = evacuate(from, to_space);
             to.retag_word()
         }
+        ConsWord::Boxed(boxed_word) => {
+            // The box's address (the pointer bits) keys the SE-9 visited-set;
+            // first sight enqueues it for the iterative interior walk. O(distinct
+            // boxed payloads), paid only for compound terms, never on the cons
+            // hot path (sieve/ring elements are immediate ints: zero boxes).
+            let box_addr = (boxed_word & !0b111) as usize;
+            if scan.visited.insert(box_addr) {
+                scan.pending_boxes.push(boxed_word);
+            }
+            // The box itself is not moved -- its word is unchanged.
+            word
+        }
         ConsWord::Other => word,
+    }
+}
+
+/// Drain the pending-box work-stack: for each enqueued box, walk its interior
+/// `Term` slots, evacuating each interior cons and rewriting the slot in place
+/// inside the still-RAII box. A nested box found during the walk is enqueued
+/// (not recursed), so depth is bounded by the work-stack, not the call stack
+/// (design section 9.9.1 -- the explicit-stack contingency). The interior cons
+/// cells land in `to_space` and are picked up by the main Cheney cursor's
+/// transitive scan.
+fn drain_pending_boxes(to_space: &mut Region, scan: &mut Scan) {
+    while let Some(boxed_word) = scan.pending_boxes.pop() {
+        // SAFETY: stop-the-world scan; the collector holds the only handle to
+        // this boxed payload this slot (`ProcessHeap` is `Send + !Sync`). The
+        // `visit` closure evacuates each interior cons and rewrites the slot;
+        // nested boxes are enqueued, not recursed.
+        unsafe {
+            visit_boxed_interior_slots(boxed_word, &mut |slot| {
+                let nw = evacuate_word(slot_word(slot), to_space, scan);
+                rewrite_slot(slot, nw);
+            });
+        }
     }
 }
 
 /// Run a full Cheney scan: evacuate every root into `to_space`, rewriting each
 /// root slot in place, then scan to-space to evacuate the transitive cons
-/// closure. After it returns, every live cons cell reachable from `roots` lives
-/// in `to_space` and every root (and every interior head/tail) points into
-/// to-space; the caller [`bulk_reclaim`](Region::bulk_reclaim)s from-space.
+/// closure (and walk every reached boxed payload's interior). After it returns,
+/// every live cons cell reachable from `roots` lives in `to_space` and every
+/// root (and every interior head/tail, and every boxed-interior slot) points
+/// into to-space; the caller [`bulk_reclaim`](Region::bulk_reclaim)s from-space.
 ///
 /// `roots` are `&mut Term` slots (the [`Rootset`](crate::Rootset) shape): the
-/// collector rewrites each with the relocated to-space word. A root that is not
-/// a cons pointer (immediate, boxed) is left untouched.
+/// collector rewrites each with the relocated to-space word. A root that is an
+/// immediate is left untouched; a boxed root is not moved but its interior is
+/// walked.
 pub fn cheney_collect<'a>(roots: impl IntoIterator<Item = &'a mut Term>, to_space: &mut Region) {
-    // (1) Evacuate roots, rewriting each slot in place.
+    let mut scan = Scan {
+        visited: HashSet::new(),
+        pending_boxes: Vec::new(),
+    };
+
+    // (1) Evacuate roots, rewriting each slot in place, then walk any boxes the
+    // roots enqueued.
     for slot in roots {
-        let new_word = evacuate_word(slot_word(slot), to_space);
+        let new_word = evacuate_word(slot_word(slot), to_space, &mut scan);
         rewrite_slot(slot, new_word);
     }
+    drain_pending_boxes(to_space, &mut scan);
 
     // (2) Scan to-space. The bump cursor (`to_space.len()`) is the `alloc`
     // cursor; it GROWS as the scan evacuates interior cells, so we re-read it
-    // each iteration -- the classic Cheney loop that terminates when `scan`
-    // catches `alloc`.
-    let mut scan = 0usize;
-    while scan < to_space.len() {
+    // each iteration -- the classic Cheney loop that terminates when `scan_idx`
+    // catches `alloc`. A head/tail that is a box enqueues it; we drain the
+    // pending boxes after each cell so their interior cons join the scan.
+    let mut scan_idx = 0usize;
+    while scan_idx < to_space.len() {
         let cell = to_space
-            .cell_at(scan)
+            .cell_at(scan_idx)
             .expect("scan < alloc, so the cell is within the bump extent");
         // SAFETY: `cell` is a live to-space cell (within [0, alloc)); reading its
         // head/tail words does not move out.
         let (head_word, tail_word) = unsafe { (cell.head_word(), cell.tail_word()) };
 
-        let new_head = evacuate_word(head_word, to_space);
-        let new_tail = evacuate_word(tail_word, to_space);
+        let new_head = evacuate_word(head_word, to_space, &mut scan);
+        let new_tail = evacuate_word(tail_word, to_space, &mut scan);
 
         // Re-fetch the cell pointer: `evacuate_word` may have bumped `to_space`
         // (growing its slab `Vec`), but slab backing allocations never move (each
@@ -150,7 +222,7 @@ pub fn cheney_collect<'a>(roots: impl IntoIterator<Item = &'a mut Term>, to_spac
         // borrow discipline clean rather than holding `cell` across the &mut
         // borrow of `to_space`.
         let cell = to_space
-            .cell_at(scan)
+            .cell_at(scan_idx)
             .expect("the cell at `scan` is still within the bump extent");
         // SAFETY: `cell` is the same live to-space cell; rewrite its head/tail
         // words in place with the relocated pointers (raw-word writes, no Drop).
@@ -158,7 +230,10 @@ pub fn cheney_collect<'a>(roots: impl IntoIterator<Item = &'a mut Term>, to_spac
             cell.set_head_word(new_head);
             cell.set_tail_word(new_tail);
         }
-        scan += 1;
+        // Walk any boxes the head/tail enqueued (their interior cons land in
+        // to-space and are picked up as the cursor advances).
+        drain_pending_boxes(to_space, &mut scan);
+        scan_idx += 1;
     }
 }
 
@@ -423,6 +498,343 @@ mod tests {
         assert_eq!(int_root.as_int(), Some(42));
         assert!(nil_root.is_nil());
         assert_eq!(to.len(), 0, "no cons cells, nothing copied");
+        to.bulk_reclaim();
+    }
+
+    // -- C1.5: the boxed-interior trace (list reachable only through a box) --
+    //
+    // A boxed payload (tuple / small map / fun) holds `Term`s whose cons cells
+    // are arena-resident and reachable ONLY through the box. The trace must
+    // recurse into the box, evacuate each interior cons, and rewrite the slot in
+    // place inside the still-RAII-owned box (design section 9.9.1). The box
+    // itself is NOT moved.
+    //
+    // Fixture pattern: build the list in a from-space `Region` (so its cells are
+    // arena-resident and under test control), wrap the list word as a `Term` via
+    // `from_word`, and place it inside a `Box`-RAII boxed payload built with the
+    // public `Term` constructors. Root the BOX; after the scan the box's interior
+    // slot points into to-space. At cleanup, [`detach_box_interior`] nulls every
+    // interior slot so the box (a real `Box<Boxed>`) can be dropped without
+    // freeing the to-space cells the `Region` now owns -- the box's RAII storage
+    // is reclaimed (no leak, matching the S2 baseline's Miri-clean posture) and
+    // the regions free the cells via `bulk_reclaim`.
+
+    /// Build a proper list in `from` and return it as a `Term` aliasing the
+    /// from-space cells (the owning box must be detached via
+    /// [`detach_box_interior`] before the regions are reclaimed).
+    fn from_list_term(vals: &[i64], from: &mut Region) -> Term {
+        root_of(build_from_list(vals, from))
+    }
+
+    /// Reclaim every `Box`-RAII boxed payload the test built, leak-free, then the
+    /// caller `bulk_reclaim`s the regions. After the scan, boxes are reachable
+    /// two ways: directly from `roots`, and through to-space cons-cell heads
+    /// (boxes the trace walked into but does not own -- the C2 boxed-reclamation
+    /// concern, out of C1.5 scope, so the isolated test reclaims them itself).
+    /// This collects every distinct box address from the roots and from every
+    /// `to`-region cell's head/tail, nulls each box's interior slots (so its Drop
+    /// touches no region-owned cons), and drops the box. Iterative work-stack,
+    /// mirroring the collector's own boxed walk so a deeply-nested fixture does
+    /// not overflow. Test-only: it makes the boxed fixtures leak-free under plain
+    /// Miri, matching the S2 baseline's posture.
+    fn reclaim_test_boxes(roots: &[&Term], to: &Region) {
+        let mut pending: Vec<u64> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut push_if_box = |w: u64, pending: &mut Vec<u64>| {
+            if w & 0b111 == 0 {
+                pending.push(w);
+            }
+        };
+        for r in roots {
+            push_if_box(slot_word(r), &mut pending);
+        }
+        for i in 0..to.len() {
+            let cell = to.cell_at(i).expect("cell within extent");
+            // SAFETY: live to-space cell; read-only word copies.
+            let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
+            push_if_box(h, &mut pending);
+            push_if_box(t, &mut pending);
+        }
+        while let Some(w) = pending.pop() {
+            let addr = (w & !0b111) as usize;
+            if !seen.insert(addr) {
+                continue;
+            }
+            // SAFETY: `w` is a live boxed word the test owns; null its interior
+            // slots (no Drop runs on the old word, which addresses a region cell
+            // the region owns), enqueueing any nested box first.
+            unsafe {
+                visit_boxed_interior_slots(w, &mut |slot| {
+                    let sw = slot_word(slot);
+                    push_if_box(sw, &mut pending);
+                    rewrite_slot(slot, slot_word(&Term::nil()));
+                });
+                // Now the box holds only immediates -- reconstitute + drop it,
+                // freeing the `Box<Boxed>` RAII storage with no dangling interior.
+                drop(from_word(w));
+            }
+        }
+    }
+
+    #[test]
+    fn list_in_tuple_survives_and_is_rewritten() {
+        // {ok, [1,2,3]} -- the list cells in from-space, the tuple Box-owned.
+        let mut from = Region::new();
+        let mut to = Region::new();
+        let list = from_list_term(&[1, 2, 3], &mut from);
+        let mut tuple = Term::tuple(vec![Term::int(0), list]);
+        let word_before = slot_word(&tuple);
+
+        cheney_collect([&mut tuple], &mut to);
+
+        // The box's address (word) is unchanged -- the tuple was not moved.
+        assert_eq!(slot_word(&tuple), word_before, "the tuple box is not moved");
+        // The list relocated: 3 cells now in to-space.
+        assert_eq!(to.len(), 3, "the interior list's 3 cells evacuated");
+        // The interior list is intact and value-identical.
+        let elems = tuple.as_tuple().expect("tuple");
+        assert_eq!(elems[0].as_int(), Some(0));
+        assert_eq!(collect_ints(slot_word(&elems[1])), vec![1, 2, 3]);
+
+        reclaim_test_boxes(&[&tuple], &to);
+        std::mem::forget(tuple); // its interior is detached; the box is dropped
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn list_in_sorted_map_value() {
+        // #{1 => [7,8]} -- a small (SortedMap) map whose value is an arena list.
+        let mut from = Region::new();
+        let mut to = Region::new();
+        let val = from_list_term(&[7, 8], &mut from);
+        let mut map = Term::map_from_pairs(vec![(Term::int(1), val)]);
+
+        cheney_collect([&mut map], &mut to);
+
+        assert_eq!(to.len(), 2, "the map value's 2 list cells evacuated");
+        // The value is intact and the sort order (one key) is trivially preserved.
+        let view = map.view();
+        let ReprView::Map(sm) = view else {
+            panic!("small map projects as Map");
+        };
+        let entries = sm.as_slice();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_int(), Some(1));
+        assert_eq!(collect_ints(slot_word(&entries[0].1)), vec![7, 8]);
+
+        reclaim_test_boxes(&[&map], &to);
+        std::mem::forget(map);
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn nested_boxed_recursion() {
+        // {ok, [{a, [1,2]}, {b, [3,4]}]} -- tuple -> list -> cell-head tuple ->
+        // list. Every interior list must relocate and the whole term stay
+        // value-identical. We build the inner structure entirely in from-space
+        // cells where it is a list, and use Box-RAII tuples for the boxed nodes.
+        let mut from = Region::new();
+        let mut to = Region::new();
+
+        // Inner lists [1,2] and [3,4] in from-space.
+        let l12 = from_list_term(&[1, 2], &mut from);
+        let l34 = from_list_term(&[3, 4], &mut from);
+        // {a, [1,2]} and {b, [3,4]} (atoms stood in by ints for simplicity).
+        let pair0 = Term::tuple(vec![Term::int(100), l12]);
+        let pair1 = Term::tuple(vec![Term::int(200), l34]);
+        // The outer list [pair0, pair1] in from-space: its cells' heads are the
+        // boxed tuples.
+        let nil = into_word(Term::nil());
+        let c1 = from.bump(slot_word(&pair1), nil);
+        let c0 = from.bump(slot_word(&pair0), c1.retag_word());
+        // The tuples' words now alias from-space-referenced boxes owned by pair0
+        // / pair1; forget those `Term`s so the cons cells own the box words and
+        // we do not double-account. (The Box<Boxed> stays alive via the words in
+        // the cons cells.)
+        std::mem::forget(pair0);
+        std::mem::forget(pair1);
+        let outer_list = root_of(c0.retag_word());
+        let mut tuple = Term::tuple(vec![Term::int(0), outer_list]);
+
+        cheney_collect([&mut tuple], &mut to);
+
+        // Cells evacuated: outer list (2) + [1,2] (2) + [3,4] (2) = 6.
+        assert_eq!(to.len(), 6, "outer list + both inner lists evacuated");
+        // Walk and verify value-identity.
+        let elems = tuple.as_tuple().expect("tuple");
+        assert_eq!(elems[0].as_int(), Some(0));
+        let outer = &elems[1];
+        let (h0, t0) = outer.as_cons().expect("outer cons");
+        let p0 = h0.as_tuple().expect("pair0 tuple");
+        assert_eq!(p0[0].as_int(), Some(100));
+        assert_eq!(collect_ints(slot_word(&p0[1])), vec![1, 2]);
+        let (h1, _t1) = t0.as_cons().expect("second outer cons");
+        let p1 = h1.as_tuple().expect("pair1 tuple");
+        assert_eq!(p1[0].as_int(), Some(200));
+        assert_eq!(collect_ints(slot_word(&p1[1])), vec![3, 4]);
+
+        reclaim_test_boxes(&[&tuple], &to);
+        std::mem::forget(tuple);
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn shared_boxed_head_evacuated_once() {
+        // SE-9 (design section 9.9.4): two lists share ONE tuple head. The
+        // tuple's interior cons cells must be copied exactly once (not once per
+        // sharer) and the second walk of the shared box must not re-evacuate its
+        // already-rewritten to-space interior cons.
+        let mut from = Region::new();
+        let mut to = Region::new();
+
+        // The shared inner list [5,6] and the shared tuple {shared, [5,6]}.
+        let inner = from_list_term(&[5, 6], &mut from);
+        let shared_tuple = Term::tuple(vec![Term::int(42), inner]);
+        let shared_word = slot_word(&shared_tuple);
+
+        // Two from-space lists A=[shared_tuple | nil], B=[shared_tuple | nil],
+        // both with the SAME tuple word as head.
+        let nil = into_word(Term::nil());
+        let a = from.bump(shared_word, nil);
+        let b = from.bump(shared_word, nil);
+        // The box is now referenced by two cons heads; forget the owning `Term`
+        // so it is not double-freed (the box stays alive via the words).
+        std::mem::forget(shared_tuple);
+        let mut root_a = root_of(a.retag_word());
+        let mut root_b = root_of(b.retag_word());
+
+        cheney_collect([&mut root_a, &mut root_b], &mut to);
+
+        // Cells in to-space: A's cell + B's cell + the shared [5,6] = 4 (NOT 5).
+        // The shared tuple's interior list is copied ONCE despite two arrivals.
+        assert_eq!(
+            to.len(),
+            4,
+            "shared box's interior list copied once (SE-9), not per sharer"
+        );
+
+        // Both lists' heads are the SAME tuple box word (the box was not moved).
+        let term_a = root_of(slot_word(&root_a));
+        let term_b = root_of(slot_word(&root_b));
+        let (ha, _) = term_a.as_cons().unwrap();
+        let (hb, _) = term_b.as_cons().unwrap();
+        assert_eq!(
+            slot_word(ha),
+            slot_word(hb),
+            "both lists share the identical (unmoved) tuple box"
+        );
+        // The shared tuple's interior list is intact and value-identical.
+        assert_eq!(
+            collect_ints(slot_word(&ha.as_tuple().unwrap()[1])),
+            vec![5, 6]
+        );
+        std::mem::forget(term_a);
+        std::mem::forget(term_b);
+
+        // The shared tuple box is owned via both to-space cons heads; reclaim it
+        // once (the sweep dedups by address).
+        reclaim_test_boxes(&[&root_a, &root_b], &to);
+        std::mem::forget(root_a);
+        std::mem::forget(root_b);
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn fun_env_list_survives() {
+        // A FunClosure whose captured env holds an arena list.
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind};
+        let mut from = Region::new();
+        let mut to = Region::new();
+        let env_list = from_list_term(&[9, 9, 9], &mut from);
+        let closure = FunClosure {
+            module: AtomIndex::pack("m".parse().expect("atom"), 0, 0),
+            function: AtomIndex::pack("f".parse().expect("atom"), 0, 0),
+            arity: 0,
+            fun_label: 0,
+            env: vec![Term::int(1), env_list],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        };
+        let mut f = Term::fun(closure);
+
+        cheney_collect([&mut f], &mut to);
+
+        assert_eq!(to.len(), 3, "the env list's 3 cells evacuated");
+        // The env list is intact (read via the ReprView::Fun projection).
+        let view = f.view();
+        let ReprView::Fun(c) = view else {
+            panic!("fun projects as Fun");
+        };
+        assert_eq!(c.env[0].as_int(), Some(1));
+        assert_eq!(collect_ints(slot_word(&c.env[1])), vec![9, 9, 9]);
+
+        reclaim_test_boxes(&[&f], &to);
+        std::mem::forget(f);
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn hamt_map_interior_is_off_heap_and_untouched() {
+        // The HamtMap off-heap decision (design section 9.9.2): a > 32-entry map
+        // has off-heap (pool/Box) interiors, never arena-resident, so the trace
+        // never evacuates anything for it and never rewrites a shared node. Here
+        // the map's values are immediate ints (the off-heap promotion is C2 work;
+        // at C1.5 nothing is arena-resident anyway), so we assert the GC leaves
+        // the map value-identical and a clone still shares unchanged.
+        let mut to = Region::new();
+        let pairs: Vec<(Term, Term)> = (0..40i64)
+            .map(|n| (Term::int(n), Term::int(n * 10)))
+            .collect();
+        let mut map = Term::map_from_pairs(pairs);
+        assert!(
+            matches!(map.view(), ReprView::HamtMap(_)),
+            "a 40-entry map is a HamtMap"
+        );
+        let before = map.clone();
+
+        cheney_collect([&mut map], &mut to);
+
+        assert_eq!(to.len(), 0, "a HamtMap has no arena interior to evacuate");
+        assert_eq!(map, before, "the HamtMap is value-identical post-GC");
+        // A clone still shares (no aliasing rewrite occurred).
+        let cloned = map.clone();
+        assert_eq!(map, cloned);
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        // The boxed-recursion axis (counterpart to the deep-SPINE test): a term
+        // nested ~10k boxed-deep must not overflow the Rust stack. Build
+        // {{{...{leaf_list}...}}} as nested single-element tuples whose innermost
+        // element is an arena list. (10k is the section-9.9.3 figure; the
+        // recursion descends structural nesting depth, not spine length.)
+        const DEPTH: usize = 10_000;
+        let mut from = Region::new();
+        let mut to = Region::new();
+        let leaf = from_list_term(&[1, 2], &mut from);
+        let mut nested = Term::tuple(vec![leaf]);
+        for _ in 0..DEPTH {
+            nested = Term::tuple(vec![nested]);
+        }
+
+        cheney_collect([&mut nested], &mut to);
+
+        // The single leaf list (2 cells) evacuated; no overflow.
+        assert_eq!(to.len(), 2, "the deeply-nested leaf list evacuated");
+        // Reclaim the 10k-deep box chain iteratively (the sweep's work-stack does
+        // not overflow either).
+        reclaim_test_boxes(&[&nested], &to);
+        std::mem::forget(nested);
+        from.bulk_reclaim();
         to.bulk_reclaim();
     }
 }
