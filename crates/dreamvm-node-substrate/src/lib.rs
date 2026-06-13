@@ -482,6 +482,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
+        requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
         let response = match response {
@@ -490,6 +491,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         };
         self.push(HostOp::SpawnReply {
             request_ref: request_ref.clone(),
+            requester: requester.clone(),
             response,
         })
     }

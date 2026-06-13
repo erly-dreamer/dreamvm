@@ -43,7 +43,10 @@ Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
   `crates/dreamvm/src/lib.rs`). A future Rust-native supervised service would
   link erly's `erly-supervisor-host-core` / `erly-genserver-core` onto
   `DreamSubstrateTx` with no new seam capability, consumer-gated. C9 (erpc)
-  remains, gated on the erly `reply_spawn_request(requester)` merge.
+  LANDED -- the C-series closer: `HostOp::SpawnReply` widened with `requester`,
+  `reply_spawn_request` is the 3-arg form (erly `reply_spawn_request(requester)`
+  merge), the C2 drain routes to the real requester (sentinel deleted), and
+  `dreamvm-host-runtime::SupervisedErpcHost` drives erly's `ErpcHost`.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate

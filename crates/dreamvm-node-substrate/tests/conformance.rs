@@ -562,10 +562,11 @@ impl NodeSubstrate for DreamConformance {
     fn reply_spawn_request(
         &mut self,
         request_ref: &ErlRef,
+        requester: &ErlPid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
         self.tx
-            .reply_spawn_request(request_ref, response)
+            .reply_spawn_request(request_ref, requester, response)
             .map_err(SubjectError::Tx)?;
         self.pump();
         Ok(())

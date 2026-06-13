@@ -51,6 +51,7 @@
 
 mod code_host;
 mod command;
+mod erpc_host;
 mod error;
 mod file_host;
 mod global_host;
@@ -61,6 +62,11 @@ mod task;
 
 pub use code_host::{CodeHostInbound, SupervisedCodeHost};
 pub use command::{HostCommand, HostEvent, PgOutbound};
+// ADR 0015 C9: the erpc spawn-request host. `ErpcCall` is the decoded
+// `erpc:execute_call/4` the consumer's async handler receives; `ErpcHostHandle`
+// is the producer the scheduler dist drain (follow-on) forwards inbound erpc
+// spawn requests onto.
+pub use erpc_host::{ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost};
 pub use error::HostRuntimeError;
 pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost};
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost};

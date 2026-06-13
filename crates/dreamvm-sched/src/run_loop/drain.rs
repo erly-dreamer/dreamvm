@@ -895,25 +895,24 @@ impl Scheduler {
             // Reply to an inbound SPAWN_REQUEST (erpc): route onto the existing
             // `pending_dist_spawn_req_replies` queue the daemon flushes as a
             // DOP_SPAWN_REPLY wire frame. Inert for file_server_2; load-bearing
-            // only for the erpc host, which is sequenced after v0.6.
+            // for the erpc host (ADR 0015 C9).
             //
-            // INCOMPLETE-by-design seam: the dist SPAWN_REPLY frame needs the
-            // requester pid (`to`) and a faithful `peer_node`, but the
-            // `NodeSubstrate::reply_spawn_request(request_ref, response)` trait
-            // carries only the correlation ref -- the requester identity lives
-            // in the host's per-request context, not the ref. No v0.6 host
-            // produces this op, so the requester is derived from the ref's node
-            // (a node-local sentinel pid stands in for `to`). The erpc-host
-            // chunk that activates this path threads the requester pid through
-            // (widening `HostOp::SpawnReply`); until then this arm only keeps
-            // the wire enum total. Marked loud so the erpc chunk completes it
-            // rather than shipping the sentinel.
+            // The requester pid is threaded through
+            // `NodeSubstrate::reply_spawn_request(request_ref, requester, ...)`
+            // (erly ADR 0035): it is the OTP `{DOP_SPAWN_REPLY, Ref, To, ...}`
+            // `To`, not recoverable from `request_ref` alone. `peer_node` is the
+            // requester's node and `to` is the requester pid -- exactly what the
+            // BEAM-native dist SPAWN_REQUEST path builds (`DistEvent::SpawnRequest`
+            // below uses `to: from_inner` / `peer_node = from.node()`), and what
+            // `DreamNode::send_spawn_reply` + the daemon flush
+            // (`flush_pending_dist_spawn_req_replies`) expect.
             HostOp::SpawnReply {
                 request_ref,
+                requester,
                 response,
             } => {
-                let peer_node = request_ref.node().as_str().to_owned();
-                let to = ErlPid::new(request_ref.node().clone(), 0, 0, 0);
+                let peer_node = requester.node().as_str().to_owned();
+                let to = requester;
                 let reply = match response {
                     SpawnReplyResponse::Accepted { pid } => PendingDistSpawnReply {
                         peer_node,

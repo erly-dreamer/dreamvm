@@ -188,6 +188,14 @@ pub enum HostOp {
     SpawnReply {
         /// The request ref the reply correlates to.
         request_ref: Ref,
+        /// The pid that issued the `spawn_request` -- OTP's
+        /// `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` `To`. The reply must route
+        /// back to this pid's node, and it names the requester whose
+        /// `receive {spawn_reply, Ref, ...}` is parked. It is not recoverable
+        /// from `request_ref` alone, so the host threads it through
+        /// `NodeSubstrate::reply_spawn_request(request_ref, requester, response)`
+        /// (ADR 0015 Decision 2b, erly ADR 0035).
+        requester: Pid,
         /// The accept/refuse response.
         response: SpawnReplyResponse,
     },

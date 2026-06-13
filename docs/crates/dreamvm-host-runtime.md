@@ -426,6 +426,53 @@ host's `monitor_nodes` subscribers). C11 specifics:
 `dreamvm-sched` + `dreamvm-resources` (the `DistEvent` producer input), as
 C3/C7/C8/C10.
 
+#### C9 -- `erpc` spawn-request host + the SPAWN_REPLY requester widening: LANDED
+
+`SupervisedErpcHost` (`src/erpc_host.rs`) is the C9 wiring: erly's
+`erly_erpc_host_tokio::ErpcHost` (the substrate-generic `erpc:execute_call/4`
+handler) moved onto the substrate, the host that forces Decision 2b's
+real-requester SPAWN_REPLY. It is the cluster-path host -- it closes the C-series.
+C9 specifics:
+
+- **The inbound is a typed `SpawnRequest` channel, not the mailbox.** An erpc
+  spawn request is a dist-protocol *event* (`DOP_SPAWN_REQUEST`), not a `!`
+  message, so the supervisor `RustProcess` carries no registered name and no
+  mailbox protocol; inbound requests arrive on a typed `ErpcHostHandle.forward`
+  channel and the drive task feeds them to `ErpcHost::handle_event`
+  (`SubstrateEvent::SpawnRequest`). The drive task drains completed results
+  (`ErpcHost::drain_results` -> `exit(work_pid, {Ref, return|error, ...})`) on
+  each inbound event and on a short tick. The push-only host passes
+  `query_tx: None`.
+
+- **The seam delta -- `HostOp::SpawnReply { requester }` (Decision 2b).** OTP's
+  `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` `To` is the requester pid, not
+  recoverable from the correlation `Ref`. erly's widened
+  `NodeSubstrate::reply_spawn_request(request_ref, requester, response)` (erly
+  ADR 0035) threads it; `DreamSubstrateTx` forwards it into the widened
+  `HostOp::SpawnReply { requester }`; the C2 drain
+  (`dreamvm-sched/src/run_loop/drain.rs`) fills `PendingDistSpawnReply.to` with
+  that real requester (and `peer_node` from its node), mirroring the BEAM-native
+  `DistEvent::SpawnRequest` builder. This deletes the C2-reserved
+  INCOMPLETE-by-design sentinel (`Pid::new(ref.node(), 0, 0, 0)`), which would
+  have routed the reply to a non-existent pid and hung the requester's
+  `receive {spawn_reply, Ref, ...}` -- the exact failure the seam exists to kill.
+
+- **The scheduler-side erpc-MFA forward is the follow-on.** Routing an inbound
+  `DistEvent::SpawnRequest` whose MFA is `erpc:execute_call/4` onto
+  `ErpcHostHandle.forward` (instead of `apply_dist_spawn_request`) at the daemon
+  dist drain is the producer wiring, sequenced with daemon host-boot registration
+  (the same "no daemon wiring yet" status as the C7/C8/C10/C11 hosts, all of
+  which land host + roundtrip test first). The host + the seam it drives land
+  here, proven end-to-end against a real `Scheduler`.
+
+**Real round-trip proof.** `tests/erpc_spawn_reply_roundtrip.rs` forwards a real
+inbound `erpc:execute_call/4` `SpawnRequest` from a PEER-node requester through a
+REAL `SupervisedErpcHost` drive task + REAL `Scheduler`, then asserts the queued
+`PendingDistSpawnReply.to` is the real requester pid (and `peer_node` its node)
+-- NOT the node-local sentinel -- the resolve-not-hang Decision 2b guard. The
+monitor-down result unwrap (`{Ref, return, V}` exit) is BEAM-native dist
+machinery proven by `dreamvm-node/tests/daemon_spawn_reply_monitor.rs`.
+
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it
@@ -453,6 +500,11 @@ C3/C7/C8/C10.
 - `erly-code-host-core` (workspace, ADR 0015 C7) -- the substrate-generic
   read-only `code_server` query host (`get_object_code` / `all_loaded` /
   `is_loaded`), same BYO rationale as the file host.
+- `erly-erpc-host-tokio` (workspace, ADR 0015 C9) -- the substrate-generic
+  `erpc:execute_call/4` spawn-request handler `SupervisedErpcHost` drives. Its
+  substrate-neutral `handle_event` / `drain_results` API runs against
+  `DreamSubstrateTx`; the `erly-node-tokio` it pulls is for the (unused) concrete
+  `handle_node_events` bridge only.
 - `dreamvm-node-substrate` / `dreamvm-etf` / `dreamvm-process` (ADR 0015 C3/C7)
   -- the `DreamSubstrateTx` + `HostOp` the drive tasks push, the etf <-> DREAM
   term conversion at the mailbox boundary, and the `PidGenerator` the substrate

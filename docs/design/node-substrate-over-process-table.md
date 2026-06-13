@@ -7,16 +7,17 @@ group_leader io device, which lands Decision 2a's `HostOp::Send { from }`
 widening and the prim_tty device-front-door reconciliation, see the C8 entry;
 **C10 is the global name-registry host, which lands the `SubstrateQuery`
 authoritative-read hatch and RESOLVES the C5 GAP 2 name-target monitor DOWN
-object + noproc**, see the C10 entry). C9 (erpc) needs the paired erly
-`reply_spawn_request` trait change (Decision 2b); C11 (net_kernel) remains.
+object + noproc**, see the C10 entry). **C9 (erpc) LANDED -- the C-series closer:
+it lands Decision 2b's paired erly `reply_spawn_request(requester)` trait change
++ the `HostOp::SpawnReply { requester }` widening, see the C9 entry. C11
+(net_kernel) LANDED, see the C11 entry.**
 **C12 (supervisor + gen_server) LANDED as a convergence-VALIDATION chunk, not a
 host-wiring chunk** -- the scope determination (C12 entry below) is that
 `supervisor`/`gen_server` are pure-Erlang OTP *behaviours* that already run as
 loaded `.beam` on DREAM's interpreter, so the seam is for the SERVICE hosts, not
 these user-facing behaviours; the convergence payoff is the real-`.beam` proof
 that DREAM runs them faithfully (`c12_sup_gen_server_driver`, green vs OTP
-29.0.1). With C12 done, the C-series is closed except C9 (erpc, gated on the
-erly `reply_spawn_request` merge) and C11 (net_kernel).
+29.0.1). With C9 (erpc) + C11 (net_kernel) + C12 done, the C-series is CLOSED.
 Date: 2026-06-12
 
 ## What this is
@@ -136,7 +137,7 @@ state the op needs (detailed in "The two-half split" -- some ops touch
 | `is_process_alive(pid)` | `ProcessTable::is_alive(pid)` for a local pid (`table.rs:1359`); `true` for a non-local pid (the owning node is authoritative, matching the trait contract + `global:where/1`). |
 | `is_local_pid(pid)` | `PidGenerator::is_local(pid)`: node name AND creation (incarnation) must both match this node, per OTP's `(sysname, creation)` identity rule. A same-name pid from a prior incarnation is not local. |
 | **`reply_gen_call(envelope, reply)`** | **The crux -- see below.** Enqueue `{Tag, Reply}` (or `[alias|Mref]`-tagged) into `envelope.from_pid`'s mailbox via `ProcessTable::send`. |
-| `reply_spawn_request(ref, response)` | Maps onto the existing `pending_dist_spawn_req_replies` queue (`table.rs:483`) -- the SPAWN_REPLY dispatch DREAM already does for `erpc`. Inert for `file_server_2`; load-bearing for the erpc host. |
+| `reply_spawn_request(ref, requester, response)` | Maps onto the existing `pending_dist_spawn_req_replies` queue (`table.rs:483`) -- the SPAWN_REPLY dispatch DREAM already does for `erpc`. The `requester` (Decision 2b, erly ADR 0035) fills `PendingDistSpawnReply.to` with the real OTP `DOP_SPAWN_REPLY` `To`. Inert for `file_server_2`; load-bearing for the erpc host (C9). |
 
 Term-type bridge: the trait speaks `erly_etf::Term`; `ProcessTable`
 speaks `dreamvm_term::Term`. The conversion already exists --
@@ -1002,8 +1003,13 @@ need the seam widenings from Decision 2 and live cross-node delivery, so
 they come after Tier 1 has proven the generic path and the conformance
 hook guards it.
 
-- **C9 -- erpc host (`erly-erpc-host-blocking`) + the SpawnReply
-  widening.** Forces Decision 2's trait change. It handles
+- **C9 -- erpc host (`erly-erpc-host-tokio`) + the SpawnReply
+  widening. LANDED** (`dreamvm-host-runtime/src/erpc_host.rs`,
+  `SupervisedErpcHost`; the widened `HostOp::SpawnReply { requester }` +
+  3-arg `reply_spawn_request` + the real-requester C2 drain arm). The C-series
+  closer; the tokio host variant fits the tokio drive-task topology of every
+  sibling host (its substrate-neutral `handle_event` / `drain_results` runs
+  against `DreamSubstrateTx`). Forces Decision 2's trait change. It handles
   `SubstrateEvent::SpawnRequest`, allocates a work-result pid via
   `local_pid` (Decision 1's shared generator matters here), runs the
   call, and replies via `reply_spawn_request` (-> `HostOp::SpawnReply`,

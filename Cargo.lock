@@ -1601,6 +1601,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "erly-code-host-core",
+ "erly-erpc-host-tokio",
  "erly-etf",
  "erly-file-host-core",
  "erly-global-host-core",
@@ -2235,6 +2236,19 @@ dependencies = [
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-erpc-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-symbols",
+ "futures-util",
  "thiserror",
  "tokio",
 ]

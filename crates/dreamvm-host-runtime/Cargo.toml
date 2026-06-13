@@ -45,6 +45,10 @@ erly-io-host-core = { workspace = true }
 # ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
 # directly over the seam, the first host that needs the authoritative-read hatch.
 erly-global-host-core = { workspace = true }
+# ADR 0015 C9: the substrate-generic erpc:execute_call/4 spawn-request host DREAM
+# drives directly. The tokio variant's substrate-neutral handle_event /
+# drain_results API runs against DreamSubstrateTx (no erly-node-tokio bridge).
+erly-erpc-host-tokio = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.
