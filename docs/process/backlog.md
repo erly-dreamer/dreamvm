@@ -538,7 +538,10 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   subcommand (over `erly-rpc-tokio`).
 - **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
   `run_erl`/`to_erl` (both CONTINGENT), CB-9 `dialyzer`/`typer` (own
-  sub-design, large), CB-10 `ct_run` (own sub-design), CB-11 asdf/mise
+  sub-design `docs/design/dialyzer-typer-compat.md`: launcher reuses the
+  CB-1 `-run` seam; chunks DT-1 launcher -> DT-2 debug_info->Core ->
+  DT-3 MVP differential vs prebuilt PLT -> DT-4 PLT-build -> DT-5 typer;
+  DT-6 full-PLT perf deferred), CB-10 `ct_run` (own sub-design), CB-11 asdf/mise
   plugin. `gleam` is external (DREAM provides the targets; smoke after
   CB-0/CB-1/CB-2).
 
