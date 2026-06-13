@@ -965,9 +965,27 @@ fn bif_send_3(
     let _ = caller;
     // Parse options list: [noconnect] and/or [nosuspend] are valid.
     // Unknown options raise badarg per OTP semantics.
-    let mut _noconnect = false;
-    let mut _nosuspend = false;
-    let mut cur = &opts;
+    let (_noconnect, _nosuspend) = parse_send_opts(&opts)?;
+
+    // Perform the send via the shared resolver (mirrors bif_send/2 logic,
+    // including remote-pid + {Name, Node} dist routing).
+    deliver_send(caller, &to, msg, table)?;
+
+    // At v0.3 (single node, no distribution), always return ok.
+    Ok(cached_atom!("ok"))
+}
+
+/// Parse the `erlang:send/3` options list into `(noconnect, nosuspend)`.
+///
+/// `[noconnect]` and/or `[nosuspend]` are the only valid options; any other
+/// element (or an improper list) raises `badarg` per OTP `send_3`
+/// (`bif.c:2687`). Exposed so the interpreter's port-routing intercept can
+/// validate `send(Port, Msg, Opts)` options before dispatching to the port,
+/// keeping a single source of truth for the parse.
+pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
+    let mut noconnect = false;
+    let mut nosuspend = false;
+    let mut cur = opts;
     loop {
         match cur.view() {
             ReprView::Nil => break,
@@ -979,31 +997,24 @@ fn bif_send_3(
                         // we synthesise the comparison atoms directly without an
                         // intermediary AtomTable -- saving the per-init throwaway-
                         // table allocation the old shape paid.
-                        let name = {
-                            static NOCONNECT: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-                            static NOSUSPEND: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-                            let nc = NOCONNECT.get_or_init(|| {
-                                let atom = erly_symbols::Atom::from_utf8(b"noconnect")
-                                    .expect("noconnect is a valid atom");
-                                dreamvm_term::AtomIndex::pack(atom, 0, 0)
-                            });
-                            let ns = NOSUSPEND.get_or_init(|| {
-                                let atom = erly_symbols::Atom::from_utf8(b"nosuspend")
-                                    .expect("nosuspend is a valid atom");
-                                dreamvm_term::AtomIndex::pack(atom, 0, 0)
-                            });
-                            if a == nc {
-                                "noconnect"
-                            } else if a == ns {
-                                "nosuspend"
-                            } else {
-                                return Err(Exception::badarg_no_interner());
-                            }
-                        };
-                        if name == "noconnect" {
-                            _noconnect = true;
+                        static NOCONNECT: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+                        static NOSUSPEND: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+                        let nc = NOCONNECT.get_or_init(|| {
+                            let atom = erly_symbols::Atom::from_utf8(b"noconnect")
+                                .expect("noconnect is a valid atom");
+                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
+                        });
+                        let ns = NOSUSPEND.get_or_init(|| {
+                            let atom = erly_symbols::Atom::from_utf8(b"nosuspend")
+                                .expect("nosuspend is a valid atom");
+                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
+                        });
+                        if a == nc {
+                            noconnect = true;
+                        } else if a == ns {
+                            nosuspend = true;
                         } else {
-                            _nosuspend = true;
+                            return Err(Exception::badarg_no_interner());
                         }
                     }
                     _ => return Err(Exception::badarg_no_interner()),
@@ -1013,13 +1024,7 @@ fn bif_send_3(
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-
-    // Perform the send via the shared resolver (mirrors bif_send/2 logic,
-    // including remote-pid + {Name, Node} dist routing).
-    deliver_send(caller, &to, msg, table)?;
-
-    // At v0.3 (single node, no distribution), always return ok.
-    Ok(cached_atom!("ok"))
+    Ok((noconnect, nosuspend))
 }
 
 // ---------------------------------------------------------------------------

@@ -608,9 +608,17 @@ lives in `docs/design/02-roadmap.md` and the bench crate, not here.
 
 The dispatch loop itself is synchronous: it has no `async fn` and never awaits.
 The crate does depend on `tokio` directly, but only for the port-BIF intercept
-(`try_intercept_port`), which calls `tokio::runtime::Handle::current()` to
-spawn executable port opens and reap port closes -- the interpreter always runs
-on a scheduler thread that is a tokio worker, so the handle is valid there.
+(`try_intercept_port`, plus `try_intercept_send` for `erlang:send/2,3` to a
+port), which calls `tokio::runtime::Handle::current()` to spawn executable port
+opens and reap port closes -- the interpreter always runs on a scheduler thread
+that is a tokio worker, so the handle is valid there. The `!` opcode (`op_send`)
+and the `erlang:send/2,3` BIF (`try_intercept_send`) share one port-bang helper,
+`dispatch_port_bang_op`, so a port target behaves identically through either
+surface (both back onto OTP's `do_send`); a malformed bang-op surfaces a
+`badsig` exit to the port owner via `ProcessTable::deliver_port_badsig`.
+`try_intercept_send` returns `None` for every non-port target so pid / ref /
+registered-name / `{Name, Node}` sends fall through to the generic
+`erlang:send` BIF unchanged.
 Genuinely async BIFs (blocking I/O, `pg` queries) do not block the dispatch
 loop: they return `BifReturn::Trap(future)` and the scheduler drives the future
 off the dispatch thread, resuming the parked process via `InterpError::Trapped`

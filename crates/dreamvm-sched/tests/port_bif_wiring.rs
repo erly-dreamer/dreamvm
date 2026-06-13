@@ -258,3 +258,130 @@ fn port_info_1_returns_proplist_for_open_port() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erlang:send(Port, {self(), {command, Data}})` reaches the port (does NOT
+/// raise `badarg`) -- the BIF send path is wired for ports, identical to the
+/// `Port ! {self(), {command, Data}}` operator.
+///
+/// Differential reference (OTP 29.0.1, verified in an `erl -noshell` session):
+/// `erlang:send(P, {self(), {command, <<"hi\n">>}})` returns the message and
+/// `/bin/cat` echoes `{P, {data, "hi\n"}}` back -- byte-identical to `P ! ...`.
+/// Before this fix, DREAM's `erlang:send/2` BIF had no `port_table` and routed
+/// a port target into `deliver_send`'s `BadTarget` -> `badarg`. This test
+/// drives the *valid* command via the BIF form and asserts `run/0` completes
+/// returning the sent message (send/2 semantics) rather than raising.
+#[test]
+fn send_2_to_port_command_reaches_port_like_bang() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("send2-port-cmd");
+    compile(
+        &erlc,
+        &dir,
+        "send2_port_cmd_test",
+        "-module(send2_port_cmd_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             Msg = {self(), {command, <<\"hi\\n\">>}},\n\
+             Ret = erlang:send(P, Msg),\n\
+             %% send/2 returns the message; reaching here at all proves the\n\
+             %% port branch ran (the pre-fix path raised badarg before return).\n\
+             true = is_port(P),\n\
+             Ret =:= Msg.\n",
+    );
+
+    let value = drive_with_tokio(&dir, "send2_port_cmd_test");
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "true",
+            "erlang:send(Port, {{self(), {{command, _}}}}) must reach the port \
+             and return the message (no badarg); got {value:?}"
+        ),
+        _ => panic!("expected 'true' atom, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed `erlang:send(Port, Msg)` surfaces a `badsig` exit signal to the
+/// port's owner -- `{'EXIT', Port, badsig}` for a trapping owner.
+///
+/// Differential reference (OTP 29.0.1, verified in an `erl -noshell` session):
+/// ```erlang
+/// process_flag(trap_exit, true),
+/// P = open_port({spawn_executable, "/bin/cat"}, []),
+/// erlang:send(P, not_a_valid_port_message),
+/// receive {'EXIT', Port, Reason} -> {is_port(Port), Reason} end
+/// %% => {true, badsig}
+/// ```
+/// Identical to `P ! not_a_valid_port_message` (both share OTP's `do_send`).
+/// Before this fix DREAM silently dropped `BangOpResult::Badsig`; now the owner
+/// observes the `{'EXIT', Port, badsig}` OTP delivers. `run/0` returns the
+/// 2-tuple `{IsPort, Reason}` so the test asserts both the port `From` and the
+/// `badsig` reason.
+#[test]
+fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("send2-port-badsig");
+    compile(
+        &erlc,
+        &dir,
+        "send2_port_badsig_test",
+        "-module(send2_port_badsig_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             process_flag(trap_exit, true),\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             erlang:send(P, not_a_valid_port_message),\n\
+             receive\n\
+                 {'EXIT', Port, Reason} -> {is_port(Port), Reason}\n\
+             after 2000 -> timeout\n\
+             end.\n",
+    );
+
+    let value = drive_with_tokio(&dir, "send2_port_badsig_test");
+    match value.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            match t[0].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "true",
+                    "the EXIT `From` must be a port (is_port(Port) =:= true)"
+                ),
+                other => panic!("expected is_port boolean, got {other:?}"),
+            }
+            match t[1].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "badsig",
+                    "malformed erlang:send/2 to a port must surface reason `badsig` \
+                     (OTP 29.0.1 reference)"
+                ),
+                other => panic!("expected `badsig` atom, got {other:?}"),
+            }
+        }
+        ReprView::Atom(a) if a.atom().as_str() == "timeout" => {
+            panic!("no `{{'EXIT', Port, badsig}}` arrived -- badsig was dropped, not surfaced")
+        }
+        _ => panic!("expected {{IsPort, Reason}} 2-tuple, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

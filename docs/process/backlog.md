@@ -557,17 +557,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   gated on Chain A; the `$ROOT/releases/RELEASES` reader/writer
   exists.
 
-## Port
-
-- **Port bang-op residuals.**
-  - **`erlang:send/2` BIF not wired for port targets** -- only the `!`
-    opcode (`op_send`) path delivers to ports; `erlang:send(Port, Msg)`
-    via the BIF still hits `deliver_send`'s `BadTarget` -> `badarg`.
-    Needs a port branch in send/2 (reuse `dispatch_bang_op`).
-  - **`BangOpResult::Badsig` silently dropped** -- OTP sends a badsig
-    exit signal to the port owner on a malformed control message; DREAM
-    drops it. Wire the badsig exit-signal delivery.
-
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
 - pg interpreter wiring: `Signal::Down` -> caller-pid sentinel

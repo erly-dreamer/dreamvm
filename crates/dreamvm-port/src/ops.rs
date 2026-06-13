@@ -883,11 +883,23 @@ pub enum BangOpResult {
 
     /// Badsig: malformed message or sender is not the port owner.
     ///
-    /// OTP: `badsig_received` / `bad_port_signal` sends an exit signal to the
-    /// PORT's connected (owner) process. DREAM drops silently for now (badsig
-    /// exit-signal delivery to a named pid requires process-exit wiring that
-    /// lives outside this crate's layer).
-    Badsig,
+    /// OTP: `badsig_received` / `bad_port_signal` sends a `badsig` exit signal
+    /// to the PORT's connected (owner) process when the port is alive and the
+    /// signal arrived via a bang-op (`Port ! Msg` *and* `erlang:send/2,3` share
+    /// `do_send`, so both surface here). The exit's `From` is the port id and
+    /// the reason is the atom `badsig`. The caller delivers the exit:
+    /// `{Port, owner}` carry the identities needed to build `{'EXIT', Port,
+    /// badsig}` for a trapping owner / a `badsig` kill for a non-trapping one.
+    ///
+    /// OTP: `io.c::send_badsig` --
+    /// `erts_proc_sig_send_exit(&prt->common, prt->common.id, connected,
+    /// am_badsig, ...)`.
+    Badsig {
+        /// The port that received the malformed signal (the EXIT `From`).
+        port: ErlPort,
+        /// The connected (owner) process that receives the `badsig` exit.
+        owner: ErlPid,
+    },
 
     /// Port not found in the table (dead port).  Silent per OTP semantics.
     Dropped,
@@ -919,7 +931,9 @@ pub enum BangOpResult {
 /// (interpreter) is responsible for:
 /// - On `Connected`: delivering `{Port, connected}` to `old_owner`.
 /// - On `PortClosed`: delivering `{Port, closed}` to `owner`.
-/// - On `Badsig` / `Dropped`: no-op.
+/// - On `Badsig`: delivering a `badsig` exit signal to `owner` (`{'EXIT',
+///   Port, badsig}` for a trapping owner; a `badsig` kill otherwise).
+/// - On `Dropped`: no-op.
 ///
 /// OTP: `erts_port_command` -- `erts/emulator/beam/io.c` line 3971.
 pub fn dispatch_bang_op(
@@ -929,17 +943,26 @@ pub fn dispatch_bang_op(
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
 ) -> BangOpResult {
-    // Port must exist.
-    if table.get(port_id).is_none() {
-        return BangOpResult::Dropped;
-    }
+    // Port must exist. Snapshot its identity + current owner up front: a
+    // `badsig` exit targets the port's *connected* (owner) process and names
+    // the port as `From`. The owner only changes on a successful `connect`
+    // (which returns `Connected`, never `Badsig`), so this snapshot is the
+    // correct badsig target for every malformed-shape / non-owner case below.
+    let (badsig_port, badsig_owner) = match table.get(port_id) {
+        Some(port) => (port.id.clone(), port.owner_pid.clone()),
+        None => return BangOpResult::Dropped,
+    };
+    let badsig = || BangOpResult::Badsig {
+        port: badsig_port.clone(),
+        owner: badsig_owner.clone(),
+    };
 
     // OTP `erts_port_command` line 3987: message must be a 2-tuple.
     let ReprOwned::Tuple(mut outer) = msg.into_repr_owned() else {
-        return BangOpResult::Badsig;
+        return badsig();
     };
     if outer.len() != 2 {
-        return BangOpResult::Badsig;
+        return badsig();
     }
 
     // Destructure the two elements from the outer tuple.
@@ -956,7 +979,7 @@ pub fn dispatch_bang_op(
     // is against the message field, not the scheduler-level sender.
     let cntd_pid = match cntd_term.into_repr_owned() {
         ReprOwned::Pid(p) => p.inner().clone(),
-        _ => return BangOpResult::Badsig,
+        _ => return badsig(),
     };
     let _ = from_pid; // ownership checked via cntd_pid below, per OTP.
 
@@ -980,7 +1003,7 @@ pub fn dispatch_bang_op(
                 port.owner_pid.clone()
             };
             if owner != cntd_pid {
-                return BangOpResult::Badsig;
+                return badsig();
             }
             match table.close_port(port_id, handle) {
                 Some((port, owner)) => BangOpResult::PortClosed { port, owner },
@@ -997,7 +1020,7 @@ pub fn dispatch_bang_op(
 
             let tag_str = match tag_term.into_repr_owned() {
                 ReprOwned::Atom(a) => a.atom().as_str().to_string(),
-                _ => return BangOpResult::Badsig,
+                _ => return badsig(),
             };
 
             match tag_str.as_str() {
@@ -1006,7 +1029,7 @@ pub fn dispatch_bang_op(
                 "connect" => {
                     let new_owner = match payload_term.into_repr_owned() {
                         ReprOwned::Pid(p) => p.inner().clone(),
-                        _ => return BangOpResult::Badsig,
+                        _ => return badsig(),
                     };
 
                     // OTP `set_port_connected` bang-op path (io.c line 2340):
@@ -1017,7 +1040,7 @@ pub fn dispatch_bang_op(
                         };
                         if port.owner_pid != cntd_pid {
                             // cntd_pid is not the current owner: badsig.
-                            return BangOpResult::Badsig;
+                            return badsig();
                         }
                         port.owner_pid.clone()
                     };
@@ -1052,24 +1075,24 @@ pub fn dispatch_bang_op(
                             return BangOpResult::Dropped;
                         };
                         if port.owner_pid != cntd_pid {
-                            return BangOpResult::Badsig;
+                            return badsig();
                         }
                     }
                     match flatten_iodata(payload_term) {
                         Ok(bytes) => match table.write(port_id, &bytes) {
                             Ok(_) => BangOpResult::CommandWritten,
-                            Err(_) => BangOpResult::Badsig,
+                            Err(_) => badsig(),
                         },
-                        Err(_) => BangOpResult::Badsig,
+                        Err(_) => badsig(),
                     }
                 }
 
-                _ => BangOpResult::Badsig,
+                _ => badsig(),
             }
         }
 
         // Anything else -> badsig.
-        _ => BangOpResult::Badsig,
+        _ => badsig(),
     }
 }
 
@@ -2368,7 +2391,7 @@ mod tests {
         let result = dispatch_bang_op(port_id, &not_owner, msg, &mut table, &handle);
 
         assert!(
-            matches!(result, BangOpResult::Badsig),
+            matches!(result, BangOpResult::Badsig { .. }),
             "connect from non-owner must return Badsig; got {result:?}"
         );
 
@@ -2425,7 +2448,7 @@ mod tests {
         let bad_msg = atom_term("not_a_tuple");
         let result = dispatch_bang_op(port_id, &owner, bad_msg, &mut table, &handle);
         assert!(
-            matches!(result, BangOpResult::Badsig),
+            matches!(result, BangOpResult::Badsig { .. }),
             "malformed message must return Badsig"
         );
     }

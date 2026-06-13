@@ -93,6 +93,16 @@ command.
   existing exit-signal trap/consume semantics; the terminated port is removed
   via `PortTable::remove_port`. `exit_status` still fires first and does not
   replace the signal; the `eof` option still suppresses it.
+- **`BangOpResult::Badsig` surfaced as a `badsig` exit (v0.6-IN closed)**: a
+  malformed / non-owner bang-op message (`Port ! Msg` *and* `erlang:send(Port,
+  Msg)` -- both share OTP's `do_send`) now delivers a `badsig` exit signal to
+  the port's owner instead of being silently dropped. `Badsig` carries the
+  `{port, owner}` identities; the interp routes it through
+  `ProcessTable::deliver_port_badsig`, which mirrors `deliver_port_exit_signal`:
+  `{'EXIT', Port, badsig}` to a trapping owner, a `badsig` kill otherwise. OTP
+  authority: `io.c::send_badsig` (`erts_proc_sig_send_exit(&prt->common,
+  prt->common.id, connected, am_badsig, ...)`); verified against OTP 29.0.1
+  (`{exit_from_port_is_port, true, badsig}` for both `!` and `erlang:send/2`).
 - `PortTable::close_ports_for_owner`: owner-EOL hook (wired in scheduler).
 - `{packet, N}` framing: `PacketMode` enum in `PortConfig`; applied at read
   time in the stdout-reader task. Raw, N1, N2, N4, Line modes.

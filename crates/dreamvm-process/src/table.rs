@@ -2057,6 +2057,62 @@ impl ProcessTable {
         }
     }
 
+    /// Deliver a `badsig` exit signal from a port to its connected (owner)
+    /// process.
+    ///
+    /// Fired when a bang-op port message (`Port ! Msg` *or* `erlang:send(Port,
+    /// Msg)` -- both share OTP's `do_send`) is malformed or sent by a non-owner.
+    /// OTP `io.c::send_badsig` calls `erts_proc_sig_send_exit(&prt->common,
+    /// prt->common.id, connected, am_badsig, ...)`: the exit's `From` is the
+    /// port id and the reason is the atom `badsig`.
+    ///
+    /// A `trap_exit` owner receives `{'EXIT', Port, badsig}` in its mailbox
+    /// (the `From` is the *port* term, mirroring `Scheduler::
+    /// deliver_port_exit_signal`'s natural-EOF path); a non-trapping owner is
+    /// killed with reason `badsig`. The decision is made here against the
+    /// owner's current `trap_exit` flag -- the malformed signal is not deferred
+    /// onto the signal queue because, unlike `exit/2`, the owner is the only
+    /// possible target and the bad signal is consumed at delivery time in OTP
+    /// (`badsig_received` runs inside `bad_port_signal`'s immediate driver call).
+    ///
+    /// A `Waiting` owner that traps is flipped to `Runnable` and pushed onto
+    /// `pending_wakeups` so it re-runs its `receive` and observes the `'EXIT'`.
+    pub fn deliver_port_badsig(&mut self, port: &ErlPort, owner: &ErlPid) {
+        let trapping = self
+            .processes
+            .get(owner)
+            .map(|p| p.flags.trap_exit)
+            .unwrap_or(false);
+
+        if trapping {
+            let exit_atom = {
+                let a = erly_symbols::Atom::from_utf8(b"EXIT").expect("EXIT is a valid atom");
+                Term::atom_indexed(AtomIndex::pack(a, 0, 0))
+            };
+            let badsig_atom = {
+                let a = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig is a valid atom");
+                Term::atom_indexed(AtomIndex::pack(a, 0, 0))
+            };
+            let port_term = Term::port(dreamvm_term::Port::new(port.clone()));
+            let msg = Term::tuple(vec![exit_atom, port_term, badsig_atom]);
+            if let Some(owner_proc) = self.processes.get_mut(owner) {
+                owner_proc.push_with_token(msg, None);
+                if owner_proc.status == ProcessStatus::Waiting {
+                    owner_proc.status = ProcessStatus::Runnable;
+                    self.pending_wakeups.push(owner.clone());
+                }
+            }
+        } else {
+            // Non-trapping owner: dies with reason `badsig`. `exit_process`
+            // drives the full link/monitor teardown and flips status to
+            // Exiting, exactly as OTP's `send_badsig` -> exit propagation does.
+            let badsig_atom = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig atom");
+            let reason =
+                ExitReason::Abnormal(Term::atom_indexed(AtomIndex::pack(badsig_atom, 0, 0)));
+            self.exit_process(owner, reason);
+        }
+    }
+
     /// Place a monitor from `observer_pid` onto `target_pid`.
     ///
     /// Returns `None` if either PID is not in the table.
