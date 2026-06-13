@@ -584,6 +584,21 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   liveness, behind `dreamvm-gc/unsafe-arena` per ADR 0009 (criterion
   >=20% evidence). Not part of this ADR; this ADR is its enabling
   representation. *Oracle: GC reduction-count + sieve fixtures.*
+  **Splits into two slices.** Slice 1 (the slab pool,
+  `docs/design/c4-cons-arena.md`) landed: it eliminated the per-cons
+  malloc/free (sieve 2.21x, default-on) while preserving RAII cons
+  ownership. Slice 2 (the copying collector,
+  `docs/design/c4-copying-collector.md`) is the GC-spine half: a
+  Cheney-scan reachability trace owning the per-process young cons heap,
+  flipping cons ownership from RAII (`Term::Drop` frees) to GC-owned
+  (`Term::Drop` no-op, `Term::Clone` a word copy, the collector reclaims
+  dead from-space in bulk). The slab pool becomes its allocation
+  substrate; boxed payloads stay non-moving RAII (the hybrid in that
+  design's section 4.4). The pointer-relocation discipline (the
+  forwarding mark reuses the reserved `0b111` primary tag in the
+  from-space `head` word; re-tagged to-space pointers synthesized via
+  `expose_provenance`, never bit-copied across a relocation) extends
+  this ADR's `tagged.rs` provenance kernel.
 
 The ordering banks the safe wins (N0-N2) first, isolates the unsafe flip
 to one file (N1), enters the unsafe with measured evidence (N0), and

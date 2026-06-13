@@ -216,6 +216,21 @@ the v0.6 performance bar requires it, the criterion-evidence gate
 applies to each:
 
 1. **`dreamvm-gc/unsafe-arena`** -- raw-pointer arena copy phase.
+   **Now specified** (design pending measurement). The full C4
+   cons-cell copying collector -- the Cheney-scan reachability trace
+   replacing `ProcessHeap`'s structural-`=:=` liveness, owning the
+   per-process young cons heap, consuming the landed slab pool as its
+   allocation substrate -- is designed in
+   `docs/design/c4-copying-collector.md`. It lands behind this feature
+   per this ADR; its measurement gate (section 5) is the sieve/ring
+   delta over the slab-pool baseline, entered with the measured
+   residual the design's S2 isolated-kernel benchmark produces (the
+   ADR-0013-section-4 "enter the unsafe with measured evidence"
+   discipline). It is *additionally* an ADR-0008 differential change
+   (the GC's correctness model becomes a reachability trace), so its
+   gate is the full differential pass on top of this ADR's >=20%
+   criterion bar. The collector is the GC-spine perf lever the slab
+   pool's malloc-elimination win could not reach.
 2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
    instruction-pointer walking.
 3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-

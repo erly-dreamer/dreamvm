@@ -1,0 +1,767 @@
+# C4 cons-cell copying collector -- the GC-spine perf lever
+
+Status: DESIGN (implementor-ready). The enabling representation (N3 step 4,
+ADR 0013) and the allocation substrate (the C4 slab pool, default-on) are both
+LANDED; this doc specifies the collection half -- the whole-VM ownership flip
+from RAII-owned cons cells to a GC-owned young heap with a real reachability
+trace. It is the deferred follow-on `docs/design/c4-cons-arena.md` section 7
+names ("the genuine copying-GC milestone ... its own ADR amendment").
+Date: 2026-06-13
+Governs: ADR 0013's C4 follow-on; amends ADR 0009 (the gc-arena perf gate) and
+ADR 0008 (the GC's correctness model becomes a reachability trace, a
+differential-gated change). Read `c4-cons-arena.md` first; this extends it.
+Audience: the implementor who builds the copying collector. Read end-to-end
+before touching `dreamvm-gc`, `dreamvm-term`, or the message-copy path.
+
+---
+
+## 0. Where we are, and the one residual this attacks
+
+Three levers were named in ADR 0013; two are banked:
+
+- **Memory + dispatch (N3, LANDED).** `Term` is a tagged `u64`
+  (`crates/dreamvm-term/src/tagged.rs`): immediate small int (`0b010`), nil /
+  non_value (`0b110`), cons is a `0b001`-tagged `*mut ConsCell`, everything
+  else is a `0b000`-tagged `*mut Boxed`. `size_of::<Term>() == 8`.
+- **Cons allocation (C4 slab pool, LANDED + DEFAULT ON).** `cons_alloc` /
+  `cons_take` hand cells out of a thread-local slab pool with an intrusive
+  free-list (`crates/dreamvm-term/src/cons_pool.rs`) instead of a per-cons
+  `Box`. Sieve N=2000 went **2.21x** (516 ms -> 233 ms) by eliminating the
+  per-cons `malloc`/`free` round-trip. The slab storage is `Arc`-owned and
+  live-cell-counted so a cell outlives its allocating thread soundly
+  (`c4-cons-arena.md` section 9).
+
+What the slab pool did **not** attack is the residual the profiles isolate:
+the **GC spine traversal**. Sieve is still ~510x vs C BEAM, ring ~85x. The
+cost is now structural, in `dreamvm-gc`:
+
+> `ProcessHeap` (`crates/dreamvm-gc/src/heap.rs`) is a `Vec<Term>` that, on
+> every minor GC, builds a `HashSet<&Term>` over the roots (structural `=:=`
+> hashing -- which **walks every cons spine** to hash a list), then tests each
+> young term with `live.contains(&term)` (another full structural `=:=` per
+> candidate). Liveness is **O(spine length) per term**, not O(1). The roots
+> themselves are produced by **deep-cloning** the live `x_regs` + `y_stack`
+> into a fresh `Vec<Term>` (`crates/dreamvm-sched/src/run_loop/mod.rs:1061`),
+> which deep-clones every live list spine on every collection.
+
+This is exactly what OTP's copying collector does *not* do. OTP's minor GC is a
+**Cheney scan**: it copies live cells from the young heap (from-space) to a
+to-space by following pointers from a small rootset, forwarding each pointer as
+it goes; liveness is "did the trace reach this cell," an O(live) graph walk with
+O(1) per-cell work, and a dead cell is never visited at all -- its memory is
+reclaimed in bulk when from-space is discarded. There is no structural
+equality, no per-term hash, no spine deep-clone.
+
+This document is the design for that: replace DREAM's structural-`=:=` liveness
+and RAII cons ownership with a real reachability-tracing copying collector that
+owns the young cons heap.
+
+### The scope boundary (read this before estimating)
+
+This collector owns **cons cells** -- the `0b001`-tagged pointers, the slab
+pool's substrate. It does **not** move boxed payloads (`0b000`: tuples, maps,
+binaries, bignums, funs, refs, pids, ports). Those keep their current
+RAII-`Box` ownership and their `Clone`/`Drop`. The justification is in section
+4.4; the short version is that cons cells are the measured spine cost (sieve,
+ring, every list-heavy workload) and the only variant the slab pool already
+made arena-resident, while boxed payloads are individually `Box`-owned, do not
+form deep spines on the hot path, and dragging them into a moving heap is a
+much larger blast radius for a much smaller win. Boxed payloads are traced as
+intermediate nodes (the collector follows a tuple's elements to find cons cells
+inside) but are not themselves relocated. This is a deliberate hybrid:
+**moving young heap for cons, non-moving RAII for boxed**, mirroring how OTP
+treats off-heap binaries (ProcBin) as non-moving while the heap proper moves.
+
+---
+
+## 1. The ownership flip (RAII -> GC-owned)
+
+### 1.1 Today: `Term` owns its cons subtree
+
+A `Term` whose word is `0b001`-tagged owns the `ConsCell` it points at. The
+ownership contract lives entirely in `dreamvm-term`:
+
+- `Term::cons(head, tail)` calls `cons_alloc` -> `cons_pool::alloc_cell`,
+  handing out a slab slot and writing head/tail into it. The resulting `Term`
+  **owns** that cell.
+- `Term::Drop` -> `tagged::drop_word` walks the spine iteratively, calling
+  `cons_take` -> `cons_pool::free_cell` on each cell, returning each 16-byte
+  slot to the free-list. **Drop frees.**
+- `Term::Clone` -> `tagged::clone_word` rebuilds the spine: a fresh
+  `cons_alloc` per cell, deep-cloning each head. **Clone allocates a fresh,
+  independent spine.**
+
+Every copy of a list is a physically distinct spine; every drop frees its own
+spine; there is no sharing, no forwarding, no reachability question. The slab
+pool changed *where* the 16 bytes come from but preserved this contract
+byte-for-byte (`c4-cons-arena.md` section 3.1).
+
+### 1.2 After: the young heap owns cons memory; Drop is a no-op for cons
+
+The copying collector inverts this. Cons cells are allocated into a
+**per-process young cons heap** owned by `ProcessHeap`. The collector frees
+them in bulk at GC time by discarding dead from-space regions. Consequently:
+
+- **`Term`'s cons `Drop` becomes a no-op.** A cons `Term` going out of scope on
+  the interpreter stack must NOT free its cell -- the cell is owned by the
+  young heap and may still be reachable from another root (the whole point of a
+  tracing GC is that liveness is a global property, not a local one). `drop_word`
+  for a `0b001` word does nothing; the cell is reclaimed by the next collection
+  if unreachable, retained if reachable.
+- **`Term`'s cons `Clone` becomes a word copy** (a true `Copy`-like duplicate of
+  the tagged pointer), NOT a spine rebuild. Two `Term` values pointing at the
+  same cons cell is now the normal, intended state -- it is how the interpreter
+  moves a list from one register to another without allocating. The cell is
+  shared; the GC's trace decides its lifetime. (This is the single largest
+  hot-path win after the slab pool: `clone_word`'s iterative collect-heads-
+  then-fold spine rebuild -- a full allocation pass per list copy -- collapses
+  to a register move. It is the `list/GC doc rank 1-3` lever ADR 0013 names.)
+- **`Term::cons` allocates into the current process's young heap**, not a
+  thread-local pool keyed only by thread. (Section 5 handles the "no
+  `&ProcessHeap` in scope at `Term::cons`" problem the slab pool dodged with a
+  thread-local; the collector cannot dodge it, because allocation must bump the
+  *process's* heap so the collector knows from-space's bounds.)
+
+### 1.3 Who owns the arena: `ProcessHeap` becomes the owner
+
+The young cons heap is a field of `ProcessHeap` (layer 6, `dreamvm-gc`). It is
+the from-space/to-space pair of slab-backed regions. `ProcessHeap` already is
+the per-process, `Send + !Sync`, scheduler-thread-exclusive structure
+(`heap.rs` doc: "owned and accessed exclusively by the process's scheduler
+thread"); it is the correct owner. The boxed-payload `Vec<Term>` generational
+bookkeeping that `ProcessHeap` holds today is **retained for boxed terms**
+(section 4.4) and **replaced for cons** by the young/old cons-heap regions.
+
+### 1.4 The migration: RAII and GC-owned cannot both be live
+
+This is a flag-day flip for the cons variant, and it cannot be feature-gated as
+a runtime swap the way the slab pool was. The reason is the same one ADR 0013
+section 4 gives for why the narrow `Term` could not be a dual-maintained
+feature gate: `Drop`-frees and GC-frees are **mutually exclusive ownership
+disciplines for the same memory**. If cons `Drop` is a no-op (GC owns) but some
+code path still expects `Drop` to free (RAII), you leak; if cons `Drop` frees
+(RAII) but the GC also reclaims from-space (GC owns), you double-free. There is
+no word-level `cfg` that makes both contracts hold at once for the same running
+VM. So the flip is atomic *within the cons-ownership axis* -- but section 8
+shows how to stage the surrounding work so the atomic flip touches the smallest
+possible surface and lands green.
+
+The safe-`Box` opt-out (`safe-cons-box`) and the pool path both keep RAII; the
+collector is a **third** cons strategy. The honest posture (section 4.5): the
+collector becomes the canonical cons path, RAII-`Box` and the slab pool remain
+as the `safe-cons-box` *non-collecting* opt-out for the audited-unsafe-off
+build, and the collector is the default once its differential + Miri gates are
+green. We do **not** dual-maintain three; the slab pool *is* the collector's
+allocation substrate (section 6), so "pool" and "collector" share all the
+allocation machinery and differ only in the free discipline (free-list recycle
+vs. bulk from-space discard).
+
+---
+
+## 2. The reachability trace (replacing structural `=:=` liveness)
+
+### 2.1 The rootset
+
+OTP's `setup_rootset` (`erl_gc.c:2585`) is the authority. It collects, as
+pointer+length spans:
+
+- the process stack (`p->stop` .. `STACK_START`),
+- the process dictionary (`ERTS_PD_START` .. `ERTS_PD_SIZE`),
+- the argument/X registers (`objv`, `nobj`),
+- `seq_trace_token`, `group_leader`, `parent`, `fvalue` (exit reason),
+  `ftrace` (stacktrace), the receive-marker block,
+- any NIF/BIF saved arguments,
+- the on-heap message queue (when not off-heap-msgq).
+
+DREAM's equivalent rootset, by source location (from the boundary map):
+
+| OTP root | DREAM root | location |
+|----------|-----------|----------|
+| X registers (`objv`) | `interp.x_regs: Vec<Term>` | `dreamvm-interp/src/lib.rs:1431` |
+| process stack (`p->stop`) | `interp.y_stack: Vec<Term>` + `call_stack` frames | `lib.rs:1438`, `:1453` |
+| process dictionary | `interp.pdict: Vec<(Term, Term)>` | `lib.rs:1567` |
+| on-heap message queue | `mailbox.queue: VecDeque<Term>` | `dreamvm-mailbox/src/lib.rs` |
+| `seq_trace_token`, `fvalue`, `ftrace`, `group_leader`, `parent` | the per-process fields holding those terms | `dreamvm-interp` / `dreamvm-process` |
+
+The current root-gathering at `run_loop/mod.rs:1061` already enumerates
+`x_regs[..x_root_extent]` and `y_stack[..y_gc_extent]`; it must be **extended**
+to the full set above (pdict, mailbox, the seq_trace/exit/stacktrace/GL/parent
+fields) -- the current set is incomplete because structural `=:=` liveness
+masked the gap (a term reachable only from the mailbox happened to also be
+register-equal to a root often enough that the omission did not surface; a
+tracing collector makes the omission a use-after-free, so the rootset MUST be
+complete and is now a correctness invariant, not an optimization). This
+completeness is itself differential-gated (section 7).
+
+The critical change in *kind*: roots are no longer **cloned by value** into a
+`Vec<Term>` (the deep-spine-clone cost). They are passed as **`&mut` slots**
+(or a list of `*mut Term` slot addresses) so the collector can **rewrite the
+tagged cons pointer in place** after it relocates the cell -- the forwarding
+step. A root is a *mutable location holding a `Term` word*, exactly as OTP's
+`Roots{ v: Eterm*, sz }` is a pointer into the live register/stack array, not a
+copy of it.
+
+### 2.2 The Cheney scan (minor GC)
+
+Mirrors `do_minor` / `minor_collection` (`erl_gc.c:1367`, `:1608`) with the
+from/to-space split:
+
+1. **Spaces.** The young cons heap is the **from-space**. Allocate a fresh
+   **to-space** (a new slab region from the pool substrate, section 6). A
+   scan cursor and an alloc cursor both start at to-space base (the classic
+   two-cursor Cheney invariant: `[base, scan)` is fully processed, `[scan,
+   alloc)` is copied-but-unscanned, `[alloc, end)` is free).
+
+2. **Evacuate roots.** For each root slot (the `&mut Term` locations from 2.1),
+   if the word is a `0b001` cons pointer into **from-space**, `evacuate` it
+   (step 4) and **rewrite the slot** with the new to-space pointer. If it is a
+   `0b000` boxed pointer, recurse into the payload's contained `Term`s looking
+   for cons pointers (section 4.4 -- boxed payloads are scanned, not moved, so
+   their *internal* cons `Term`s are evacuated and rewritten in place inside the
+   still-RAII-owned box). Immediates (small/nil/atom-in-box, etc.) are skipped.
+
+3. **Scan to-space.** While `scan < alloc`: read the cell at `scan` (now a live
+   to-space `ConsCell`); for its `head` and `tail` words, apply the same
+   evacuate-and-rewrite as a root slot; advance `scan` by one cell. This is the
+   Cheney loop -- it discovers the transitive closure of cons cells reachable
+   from roots, copying each exactly once.
+
+4. **`evacuate(from_ptr) -> to_ptr`** (the `MOVE_CONS` analogue,
+   `erl_gc.c` `MOVE_CONS`):
+   - If `from_ptr`'s cell carries a **forwarding mark** (already copied this
+     cycle), return the stored forwarding pointer (this is how sharing and
+     cycles are handled -- a cell reached twice is copied once). See 2.3 for
+     how the mark is stored without a header word.
+   - Else: bump-allocate a cell in to-space at `alloc`, `ptr::copy` the 16
+     bytes (head+tail words) from `from_ptr` to it, advance `alloc`, write the
+     forwarding mark + pointer into the *from-space* cell, and return the
+     to-space pointer.
+
+5. **Promotion (generational).** A cell that survives is copied to the young
+   to-space on a minor GC; OTP promotes to the old generation after surviving
+   (the high-water-mark / `OLD_HEAP` test). DREAM's generational split is
+   preserved: minor GC copies young-from-space survivors into the **old cons
+   region** (promotion) the same way `do_minor` copies into `OLD_HEAP` when the
+   cell is below the high-water mark, or into the new young heap otherwise. The
+   old region is collected only on major GC (section 2.4). The existing
+   `ProcessHeap` generational policy (`minor_gc_count`, `max_minor_gcs`,
+   `young_limit` / `old_limit`, the OTP `heap_sizes[]` growth table) is
+   **retained verbatim** -- it already mirrors `erl_gc.c:265-291` and the
+   `process_info(heap_size)` observability depends on it. Only the *mechanism*
+   under it changes (Cheney copy vs. `Vec` structural filter); the *sizes and
+   triggers* stay byte-identical so `process_info` stays in lockstep with C
+   BEAM.
+
+6. **Reclaim from-space.** After the scan completes, every still-live cell is in
+   to-space (or promoted to old); from-space holds only dead cells (never
+   visited) and the forwarding shadows of live ones. **Discard from-space
+   wholesale** -- return its slabs to the pool substrate's free pool (section
+   6). No per-cell free, no free-list threading: the dead cells' memory is
+   reclaimed in one bulk operation. This is the GC-spine win: dead cells cost
+   *zero* per-cell work.
+
+7. **Drop hook for dead boxed payloads.** Dead cons cells own nothing that
+   needs a hook (their head/tail are just words; a head that was a `0b000`
+   boxed resource is reached-or-not by the trace -- if unreached, the box must
+   be dropped to fire its `ResourceDropHook`). Section 4.4 details the boxed
+   reclamation: the collector must still visit the *boxed* generational `Vec`
+   and run the existing structural-or-mark liveness for boxed terms so
+   resources, sockets, and ports get their close hook. The cons trace and the
+   boxed reclamation run in the same GC pass; the cons trace's set of reached
+   boxed pointers is the boxed liveness oracle (replacing the `=:=` HashSet for
+   boxed too, eventually -- but boxed liveness can stay structural in the first
+   collector cut without correctness risk, section 8).
+
+### 2.3 Pointer fixup: how the `0b001` tag survives a copy, and the forwarding mark
+
+This is the subtlest correctness point and the one the brief flags. Two
+distinct relocations happen:
+
+**(a) Rewriting a slot's tagged pointer after the cell moves.** When `evacuate`
+returns a to-space `*mut ConsCell`, the root/scan slot must be rewritten with a
+*re-tagged* word: `(to_ptr.expose_provenance() as u64) | TAG_CONS`. This is the
+**identical idiom** `cons_alloc` already uses (`tagged.rs:295-298`):
+`expose_provenance()` at the new allocation, OR in `TAG_CONS`. The provenance
+of the *new* (to-space) cell is freshly exposed at copy time, so the later
+deref of the rewritten slot via `cons_ptr` -> `with_exposed_provenance_mut`
+(`tagged.rs:259`) is sound -- exactly as it is for a freshly `cons_alloc`'d
+cell today. **The tag survives because we never copy the *word*; we copy the
+*cell* and synthesize a fresh tagged word from the new pointer.** A naive
+`memcpy` of the tagged `u64` itself would carry from-space provenance into a
+to-space-addressed word and be a Miri-flagged provenance violation; the design
+forbids it -- pointers are always re-derived from the live to-space pointer,
+never bit-copied across the relocation.
+
+**(b) Storing the forwarding mark in the from-space cell.** OTP marks a moved
+cell by overwriting its first word with a tagged "moved" pointer
+(`IS_MOVED_CONS` / `ptr_val` of the CAR becomes the forwarding address with a
+distinguishing tag). DREAM has no spare header word in a 16-byte `ConsCell`
+(both words are `Term`s), so the forwarding mark reuses the **`head` word**:
+after copying, write the from-space cell's `head` to a sentinel-tagged
+forwarding word and its `tail` to the to-space address. The sentinel uses one
+of the **reserved primary tags** (`0b011`/`0b100`/`0b101`/`0b111`, currently
+unused per `tagged.rs:26`) -- reserve `0b111` as `TAG_MOVED` for the GC's
+internal use. `evacuate` checks `head_word & TAG_MASK == TAG_MOVED` first; if
+set, the forwarding pointer is recovered from the `tail` word
+(`with_exposed_provenance_mut`). This exactly mirrors OTP's "the CAR holds the
+moved marker, follow it" (`IS_MOVED_CONS`, `erl_gc.c`), adapted to DREAM's
+tag space. `TAG_MOVED` is **never observable** outside a GC pass -- it lives
+only in from-space between a cell's evacuation and from-space's bulk discard,
+and `classify` panics on it (`tagged.rs:211`) so any leak into interpreter-
+visible state fails loud (resilience.md: a corrupted discriminant is a DREAM
+bug, panic-worthy).
+
+The from-space cell's original head/tail `Term`s: the `head` is overwritten by
+the mark, the `tail` by the forwarding pointer. Their *payloads* are NOT
+dropped here -- a cons cell's head/tail are bare `Term` words; if the head was
+a `0b000` boxed term, that box is owned via the boxed generational `Vec`
+(section 4.4), not via the cons cell, so overwriting the word does not leak it.
+(This is why the hybrid split matters: if cons cells owned their boxed heads via
+`Drop`, overwriting the head word during forwarding would leak the box. Because
+boxed ownership is separate, the cons trace can scribble forwarding marks freely.)
+
+### 2.4 Major GC
+
+Mirrors `major_collection` (`erl_gc.c:1824`): both young and old cons regions
+become from-space, a single fresh to-space is allocated, the same root-evacuate
++ Cheney-scan runs over the union, survivors land in a compacted old region,
+both from-spaces are discarded. The existing `gc_major_inner` shrink/grow
+policy (`heap.rs:429`, the `adjust_after_fullsweep` port at `erl_gc.c:2031`) is
+retained for sizing; the mechanism is the Cheney scan instead of the `Vec`
+filter.
+
+---
+
+## 3. The cross-boundary ownership decisions
+
+Cons memory is now per-process and GC-owned. Every place a `Term` crosses a
+process/heap boundary must **copy cons cells into the target's arena** rather
+than share a pointer into another process's (collectable, relocatable) young
+heap. The boundary map established that DREAM **already copies** at every one of
+these boundaries today (the RAII `Clone` deep-copies the spine). The collector
+*keeps that copy* but changes its target: the copy must land in the
+**destination heap's arena**, not in an anonymous thread-local pool.
+
+### 3.1 Message send -- the copying send (OTP's `copy_struct`)
+
+`bif_send` -> `route_send` -> `deliver_send` -> `push_with_token`
+(`dreamvm-bif-erlang/src/process.rs:833`, `dreamvm-process/src/table.rs:1024`,
+`:1792`) already `msg.clone()`s into the receiver's mailbox. Under the
+collector this clone must become a **copy-into-receiver-arena**: the cons
+spine of the message is allocated in the **receiver's** young cons heap, not
+the sender's. This is precisely OTP's `copy_struct` (the size-then-copy that
+`erts_send_message` runs): a message is flattened into the receiver's heap so
+the sender can GC its own heap independently.
+
+Mechanism: a `Term::copy_into(&mut dest_heap) -> Term` that deep-copies cons
+cells into `dest_heap`'s young arena (boxed payloads clone as they do today --
+they are not arena-resident). The mailbox stores the receiver-arena-resident
+`Term`. **Mailbox messages are roots** (section 2.1) so the receiver's GC keeps
+them alive until received. The current `VecDeque<Term>` mailbox storage is
+unchanged in shape; only the arena the contained cons cells live in changes.
+
+Cross-scheduler send (`try_route_cross_sched`, `table.rs:1307`) is the case the
+slab pool's cross-thread free path foreshadowed: the message is `clone()`d into
+a `CrossSchedSignal` and shipped to the sibling scheduler. Under the collector,
+the cons cells in that in-flight signal are **not yet in any process's arena** --
+they are a transient owned copy. The cleanest model (and the one that avoids a
+cross-arena pointer entirely): the cross-sched signal carries the message in a
+**heap-independent owned form** -- either an ETF-encoded byte buffer (OTP does
+exactly this for true inter-node sends) or a transient `Box`-RAII cons copy
+(the `safe-cons-box` representation, which is heap-independent by construction).
+The receiver scheduler then `copy_into`s it to the target process's arena on
+delivery. Recommendation: **transient `Box`-RAII copy for intra-node
+cross-scheduler, ETF for inter-node** -- the `Box` copy reuses the existing
+heap-free cons representation and sidesteps an encode/decode round-trip for the
+common intra-node case.
+
+### 3.2 ETF (term_to_binary / binary_to_term)
+
+`term_to_binary` takes `&Term` and **reads** it (`dreamvm-etf/src/codec.rs:613`,
+read-only borrow). Reading a cons spine from the arena is unchanged -- the
+encoder walks `cons_ref` borrows; it never frees or relocates. The only
+constraint: **a GC must not run mid-encode** and relocate cells out from under
+the encoder. Since GC is per-process, synchronous, and runs only at slot
+boundaries (`run_loop/mod.rs`), and `term_to_binary` runs to completion inside a
+BIF without yielding, this holds by construction -- but it becomes a documented
+invariant: **no cons-relocating GC point inside a borrow-walk of the arena.**
+`binary_to_term` (`codec.rs:655`) allocates fresh terms; under the collector
+those allocations land in the **current process's young arena** (the process
+running the BIF), via the normal `Term::cons` path -- no change needed beyond
+the arena-aware allocation seam (section 5).
+
+### 3.3 ETS, persistent_term, process dictionary
+
+ETS stores `Term` by value and clones in/out (`dreamvm-ets/src/table.rs:569`,
+`:628`); persistent_term likewise (`store.rs:202`/`:237`); pdict is a
+`Vec<(Term, Term)>` (`lib.rs:1567`). These split two ways:
+
+- **ETS and persistent_term are off-heap** w.r.t. the process's collectable
+  arena -- they outlive any single process's GC and are not per-process. A cons
+  cell stored in ETS must **not** point into a process's young arena (the GC
+  would relocate or reclaim it out from under the table). They store the
+  **heap-independent `Box`-RAII cons representation** (the `safe-cons-box`
+  form): `ets:insert` `copy_into`s the term into a table-owned, GC-independent
+  allocation; `ets:lookup` `copy_into`s it back into the looking-up process's
+  arena. This mirrors OTP exactly: ETS tables have their own allocator
+  (`erts_db_alloc`), terms are `copy_struct`'d in on insert and out on lookup,
+  and the table is never scanned by a process GC. The `Box`-RAII representation
+  is the natural "table-owned, not arena-resident" form -- it already exists as
+  the `safe-cons-box` path, so the table storage reuses it.
+- **pdict is on-heap in OTP** (it is in `setup_rootset`, `erl_gc.c:2603`), so
+  pdict is a **root**, not off-heap: its cons cells live in the process's arena
+  and are traced. The current `Vec<(Term, Term)>` shape is kept; the contained
+  `Term`s' cons cells are arena-resident and the pdict slots join the rootset
+  (section 2.1).
+
+So: **ETS + persistent_term = table-owned `Box`-RAII (copy in/out); pdict =
+arena-resident root.** This matches OTP's on-heap-pdict / off-heap-ETS split
+precisely.
+
+### 3.4 Binaries and large terms
+
+Boxed binaries (`Boxed::Binary(Vec<u8>)`) and `BitBinary` (Arc-backed) are
+**not** cons cells; they keep RAII-`Box` ownership (section 4.4) and are not
+relocated. OTP's ProcBin (large ref-counted binaries) are similarly off-heap
+and non-moving; DREAM's Arc-backed `BitBinary` / `Resource` are the analogue
+and need no copying-collector change -- the collector traces *through* a binary-
+holding tuple to find cons cells but leaves the binary box where it is.
+
+---
+
+## 4. The unsafe + provenance discipline (ADR 0009 + ADR 0013 section 4)
+
+### 4.1 Where the unsafe lives
+
+The collector's unsafe is the **to-space allocation + the cell copy + the
+forwarding-mark read/write + the pointer re-derivation**. Per ADR 0013 section
+4's established posture, it lives in the smallest possible audited kernel. The
+slab pool already owns the slab allocation + provenance machinery
+(`cons_pool.rs`); the collector extends it with:
+
+- a `Region` (from-space / to-space) over the pool's slabs,
+- `evacuate(from: *mut ConsCell, to_region: &mut Region) -> *mut ConsCell`,
+- the forwarding mark read/write (`TAG_MOVED` in the from-space `head` word),
+- `bulk_reclaim(region)` returning slabs to the pool's free pool.
+
+Each is one `unsafe fn` with a `# Safety` contract, behind a safe `dreamvm-gc`
+facade, exactly as `cons_pool.rs`'s `alloc_cell` / `free_cell` are. The
+`dreamvm-gc` crate adopts the same `#![deny(unsafe_code)]` + single
+`#[allow(unsafe_code)]` collector module posture ADR 0013 section 4 establishes
+for `dreamvm-term` (the ADR-0009 amendment note already sanctions this for the
+gc-arena axis).
+
+### 4.2 Provenance
+
+The non-negotiable rules (ADR 0013 section 4, `tagged.rs` module docs):
+
+- **Never bit-copy a tagged cons `u64` across a relocation.** Copy the 16-byte
+  *cell* with `ptr::copy_nonoverlapping`, then synthesize the to-space word
+  from `to_ptr.expose_provenance() | TAG_CONS`. The from-space word's
+  provenance is from-space's; it must not address a to-space cell.
+- **To-space allocation exposes provenance once** (the slab the pool hands the
+  to-space region, exposed at slab creation, exactly as `SlabStore::new` does
+  today).
+- **Recovery is `with_exposed_provenance_mut`** at every deref (cons_ptr's
+  existing idiom).
+- The forwarding pointer stored in the from-space `tail` word is itself an
+  exposed to-space address, recovered the same way.
+
+The slab pool already runs under default permissive-provenance Miri and emits
+the known int-to-ptr advisory the N3 kernel emits (`c4-cons-arena.md` section
+6, "Miri / provenance posture"); the collector inherits exactly that posture --
+no *new* provenance hazard, because every pointer round-trip uses the same
+expose/recover pair the pool and `tagged.rs` already use.
+
+### 4.3 The gates (ADR 0009 + ADR 0008)
+
+- **Miri** (`cargo +nightly miri test -p dreamvm-gc` and the cross-crate
+  collector integration test): no UAF (the from-space discard must not race a
+  live to-space pointer), no double-evacuate (the forwarding mark prevents it),
+  no aliasing violation in the two-cursor scan, and -- the load-bearing new
+  test -- **a cyclic / shared-substructure list copies each cell exactly once**
+  (the forwarding-mark dedup, the property the structural `=:=` model never had
+  to get right because it never moved anything). The slab pool's
+  `allocating_thread_dies_first_then_freed_elsewhere` regression
+  (`cons_pool.rs`) is the template for the cross-thread teardown case under the
+  collector.
+- **Differential (ADR 0008).** The collector must be **GC-observably identical**
+  to the structural model: `=:=` / `==` / `Hash` / `~p` / `~w` / ETF on every
+  term before and after a collection must be byte-identical, every committed
+  `.beam` fixture must produce identical result terms, and
+  `process_info(heap_size / total_heap_size / garbage_collection)` must stay in
+  lockstep (the retained `heap_sizes[]` policy guarantees this). The
+  GC-reduction-count and the sieve/ring fixtures are the gating workloads. A
+  divergence here is a silent BEAM-compat break -- the exact failure class ADR
+  0008 exists to catch.
+- **The frozen golden oracle** (`tagged.rs`'s `tests/golden_vectors.rs` model):
+  capture the pre-collector term projections; the collector must replay them
+  byte-equal. Add a **post-GC** golden: build a list, force a collection,
+  assert the post-GC term is `=:=` and `~p`-identical to pre-GC.
+
+### 4.4 Why boxed payloads stay non-moving (the hybrid justification)
+
+A pure OTP collector moves *everything* (tuples, the boxed objects, are
+`MOVE_BOXED`'d into to-space). DREAM keeps boxed payloads RAII-`Box`-owned and
+non-moving because:
+
+- **The measured cost is cons, not boxed.** Sieve/ring/list-heavy workloads
+  spend their GC residual on cons spine traversal (ADR 0013's profiles); a
+  tuple or map is a single `Box`, not a deep spine, and its `Clone`/`Drop` is
+  already O(1) in box count.
+- **The slab pool already made cons arena-resident; boxed is still `Box`.**
+  Dragging boxed into a moving heap means re-homing every `Boxed` variant's
+  owned `Vec`/`Arc` into an arena -- a vastly larger blast radius
+  (`Boxed::Tuple(Vec<Term>)`, `HamtMap`, etc. are not fixed-size and do not fit
+  a slab) for a smaller win.
+- **Boxed liveness can stay structural without correctness risk** in the first
+  cut: the cons trace produces the set of *reached* boxed pointers as a
+  by-product (every `0b000` word the scan walks through); that set is the boxed
+  liveness oracle, replacing the `=:=` HashSet for boxed with a reachability
+  set -- but even keeping the structural `=:=` for boxed in cut 1 is sound
+  (boxed terms are deep-equal-distinct, so `=:=` liveness over-approximates
+  correctly; it is slower, not wrong). Section 8 sequences the boxed-trace
+  switch after the cons collector proves out.
+- **OTP precedent:** OTP itself keeps ProcBin / off-heap binaries non-moving.
+  DREAM's hybrid is the same idea applied one variant wider: cons moves, the
+  rest is off-heap-style RAII.
+
+This is a deliberate simplicity call (stewardship/simplicity.md "readability
+wins ties; abstraction earns its place"): a hybrid cons-moving / boxed-RAII
+collector is dramatically simpler than a full moving heap, attacks the entire
+measured residual, and leaves a clean seam to move boxed later if a
+boxed-bound workload ever appears (none on the v0.6 horizon).
+
+### 4.5 The feature posture
+
+Per ADR 0009 the collector lands behind `dreamvm-gc/unsafe-arena` (the feature
+ADR 0009 section "First applicants" already reserved for "raw-pointer arena
+copy phase"). The `safe-cons-box` opt-out in `dreamvm-term` remains the
+non-collecting safe path (RAII `Box`, no arena, no unsafe cons). The CI matrix
+(ADR 0009 section 7) gains the collector leg: default (pool, RAII-free-list),
+`--features unsafe-arena` (collector), `--features safe-cons-box` (safe Box).
+The measurement gate (section 9) decides whether the collector becomes default.
+
+---
+
+## 5. The allocation seam: getting `&mut ProcessHeap` to `Term::cons`
+
+The slab pool dodged the "no `&ProcessHeap` in scope at `Term::cons`" problem
+with a thread-local pool (`c4-cons-arena.md` section 1.2). The collector
+**cannot** dodge it the same way, because allocation must bump the *running
+process's* young arena so the collector knows from-space's exact bounds and so a
+cell allocated by process A is never in process B's from-space.
+
+But the thread-local seam is *also the answer*, with one addition: a
+**thread-local "current process arena" pointer**, set by the scheduler when it
+swaps a process onto the slot (the same `current_pid` thread-local the
+substrate already uses -- resilience.md "a single `current_pid` ... bakes in a
+single-scheduler invariant" -- extended to a `current_arena`). `Term::cons` ->
+`cons_pool::alloc_cell` already routes through a thread-local; the collector's
+version routes through the thread-local *current arena* instead of an
+anonymous per-thread pool. A process runs on one scheduler thread at a time
+(`ProcessHeap` is `Send + !Sync`), so the current-arena thread-local is set on
+context-in and cleared on context-out, and every `Term::cons` during that
+process's slot lands in that process's arena. **No `Term::cons` signature
+changes** -- the seam is the thread-local swap, exactly the property the slab
+pool relied on, now carrying a process-arena handle instead of a bare pool.
+
+The multi-scheduler bias (resilience.md): the current-arena thread-local is
+per-scheduler-thread and set at context-switch, which is the multi-scheduler-
+correct shape from the first cut (each scheduler thread has its own current
+arena; no global mutable arena state).
+
+One sharp edge: a `Term::cons` called **outside** a process slot (BIF setup,
+loader literals, test harness) has no current arena. Those allocations fall back
+to the heap-independent `Box`-RAII representation (`safe-cons-box` form) -- the
+same form ETS/cross-sched use. A literal cons list compiled into a module is
+GC-independent (it is never collected; OTP keeps literals in a separate
+non-moving literal area, `erts_garbage_collect_literals`), so the `Box`-RAII
+fallback for literals is the correct OTP-faithful behaviour, not a hack.
+
+---
+
+## 6. Interaction with the slab pool: the pool becomes the young-gen substrate
+
+The slab pool is not replaced -- it is **promoted to the collector's allocation
+substrate**. Today the pool recycles freed cells via an intrusive free-list
+(per-cell free on `Term::Drop`). Under the collector:
+
+- **Allocation** still bump-allocates from a slab (the pool's `alloc` bump
+  path, `cons_pool.rs:309`) -- the to-space alloc cursor *is* a pool bump
+  cursor over the to-space region's slabs.
+- **The free-list and per-cell `free_cell` go away for arena cells.** Cons
+  cells are no longer freed individually; they are reclaimed by **bulk
+  from-space discard** -- the whole from-space region's slabs are returned to
+  the pool's slab free pool in one operation. This is strictly *less*
+  bookkeeping than the free-list (no per-cell free, no intrusive `FreeLink`,
+  no live-count-on-free), so the hot path gets *faster*, not slower.
+- **The `Arc`-owned, live-cell-counted slab lifetime** (`c4-cons-arena.md`
+  section 9) is **retained and simplified**: a region's slabs are co-owned by
+  the process's `ProcessHeap` (the arena) and freed when the region is
+  discarded. The cross-thread teardown hazard the pool solved still applies
+  (a process's arena torn down on a different thread than allocated it -- e.g.
+  the `dets_probe` `ProcessTable` teardown), and the `Arc`-owned slab model is
+  exactly the fix; the collector inherits it unchanged. The difference: the
+  collector discards regions at GC time *and* at process death, vs. the pool's
+  per-cell free.
+
+So the relationship is: **pool = how slabs are allocated and recycled;
+collector = when and how cells within slabs are reclaimed.** The pool's
+malloc-elimination win (2.21x) is *kept* -- the collector still gets cells from
+slabs, not `malloc` -- and the collector *adds* the GC-spine win on top by
+making dead-cell reclamation O(1)-bulk instead of O(spine) structural.
+
+---
+
+## 7. The differential and the behavioural-identity bar (ADR 0008)
+
+The collector changes the GC's *correctness model* (reachability trace vs.
+structural `=:=`), so it is an ADR-0008-differential-gated change. The bar:
+
+- **Term semantics byte-identical across a collection.** For every term shape
+  (proper/improper lists, nested lists, shared substructure, cyclic-via-pdict
+  references, lists-in-tuples-in-maps), `=:=` / `==` / `compare/2` ordering /
+  `Hash` / `~p` / `~w` / ETF encode must be identical before and after a forced
+  GC. The forwarding-mark dedup is the property that makes shared substructure
+  survive correctly -- a list `[X | X]` where both cells reach the same tail
+  must copy that tail **once**, or the post-GC term diverges (two distinct
+  copies where there was one shared tail; observable via `term_to_binary`
+  sharing in OTP's `t2b` with the sharing flag, and via identity in tracing).
+- **Rootset completeness is differential-gated.** A term reachable only from
+  the mailbox, pdict, seq_trace_token, or the exit-reason field must survive a
+  GC. The test: stash a uniquely-shaped term in each root location, force a
+  GC with empty registers, assert the term is intact. (This is the gap section
+  2.1 flags -- structural `=:=` masked incomplete rootsets; the trace makes
+  incompleteness a UAF, so each root location gets an explicit survival test.)
+- **`process_info` lockstep.** `heap_size`, `total_heap_size`,
+  `garbage_collection` (`minor_gcs`, `fullsweep_after`) must match C BEAM. The
+  retained `heap_sizes[]` policy and `minor_gc_count` bookkeeping
+  (`heap.rs`) guarantee this; the collector must not perturb the *sizes*, only
+  the *mechanism*.
+- **Reduction accounting.** GC costs reductions in OTP; the collector's
+  reduction charge must track the trace cost (live cells copied) the way OTP
+  charges by words moved, so a GC-heavy workload's reduction count stays
+  comparable (the differential oracle's reduction-count fixtures).
+
+The discipline (CLAUDE.md): do not work around a failing oracle by changing the
+oracle. A post-GC divergence is a collector bug.
+
+---
+
+## 8. Sequencing: incremental, not atomic-everywhere
+
+The cons-ownership flip (section 1.4) is atomic *for the cons variant*, but the
+surrounding work stages so the flip touches the smallest surface and every
+intermediate state is green and shippable.
+
+- **S0 -- Rootset completion (SAFE, lands first, independently valuable).**
+  Extend `run_loop/mod.rs:1061` root gathering to the full OTP rootset
+  (pdict, mailbox, seq_trace_token, fvalue, ftrace, group_leader, parent). This
+  is correct *under the current structural model too* (it just adds roots that
+  happen to already survive via `=:=` coincidence), so it lands green against
+  the existing GC with no behavioural change, and it is the prerequisite the
+  trace needs. *Oracle: each-root-location survival fixtures (section 7) pass
+  on the current GC.* Individually revertable.
+
+- **S1 -- The copy-into-arena seam (SAFE, on top of RAII).** Add
+  `Term::copy_into(&mut dest)` and the `current_arena` thread-local
+  (section 5), *while cons is still RAII-`Box`/pool-owned*. Route the message
+  send / ETS / cross-sched copies through it. With RAII still in force,
+  `copy_into` is just a `clone` that targets a specified pool -- behaviourally
+  identical to today's `clone`, so it lands green. This pre-wires every
+  cross-boundary copy site for the flip. *Oracle: green by construction
+  (copy_into == clone under RAII).*
+
+- **S2 -- The Region + Cheney kernel (UNSAFE, behind `unsafe-arena`, NOT yet
+  wired).** Build `Region`, `evacuate`, the forwarding mark, the two-cursor
+  scan, `bulk_reclaim` in the `dreamvm-gc` collector module, unit + Miri tested
+  in isolation against hand-built cons graphs (proper, improper, shared, cyclic).
+  Not yet called by the live GC. *Oracle: Miri + the copy-once / forwarding
+  property tests.*
+
+- **S3 -- The flip (UNSAFE, the atomic cons-ownership inversion).** In one
+  commit: cons `Drop` -> no-op, cons `Clone` -> word copy, `Term::cons` ->
+  current-arena alloc (with the `Box`-RAII fallback for no-arena contexts),
+  `ProcessHeap::gc_minor`/`gc_major` -> the Cheney scan over the cons regions
+  (boxed liveness stays structural `=:=` this cut, section 4.4). This is the
+  irreducible flag-day for the cons variant; S0-S2 shrank it to "swap the three
+  cons primitives + the GC entry points." *Oracle: the full ADR-0008
+  differential pass -- the gating bar for the whole collector.*
+
+- **S4 -- Boxed liveness via the trace (perf, optional).** Replace the boxed
+  `=:=` HashSet with the reach-set the cons trace already produces. Pure perf;
+  behaviourally identical. *Oracle: differential + criterion.*
+
+- **S5 -- Cross-sched / ETS representation hardening.** Confirm the transient
+  `Box`-RAII (intra-node) and ETF (inter-node) cross-boundary forms under load
+  (pg-mesh, the acceptance cluster). *Oracle: `just acceptance`.*
+
+### Rollback story
+
+S3 is the only non-trivially-revertable step. Its rollback is a single revert
+that restores cons `Drop`/`Clone`/`cons` to the pool path and `gc_minor`/
+`gc_major` to the structural filter -- the pool path is *retained* as the
+`safe-cons-box`-adjacent non-collecting default, so reverting S3 lands back on
+the shipped, green, 2.21x slab-pool VM with zero residual risk. S0/S1/S2 are
+independently green and need no revert. The collector defaults OFF
+(`unsafe-arena` opt-in) until its differential + Miri + measurement gates are
+all green and CI runs all three matrix legs (ADR 0009 section 7), at which
+point the default-flip is a separate, reversible decision (the same discipline
+the slab pool's default-flip followed).
+
+---
+
+## 9. The benchmark target and expected delta
+
+The named v0.6 perf-bar workloads the GC-spine residual dominates:
+
+- **sieve N=2000.** Post-slab-pool: ~510x vs C BEAM (down from ~1043x). The
+  residual is GC spine traversal: structural `=:=` liveness (O(spine) per term)
+  + deep-clone root snapshotting + per-cell free. The Cheney collector makes
+  liveness O(live cons) with O(1) per-cell work, eliminates the deep-clone
+  snapshot (roots are `&mut` slots, not value copies), and eliminates per-cell
+  free (bulk from-space discard). **Expected: sieve into the low-hundreds-x or
+  below** -- the structural model's per-term spine walk is the dominant
+  remaining sieve cost, and removing it is the largest single GC move left. A
+  conservative target is **>=2x on sieve over the slab-pool baseline** (the
+  ADR-0009 gate is >=20%; the GC-spine residual is far larger than 20% of
+  sieve's current time, so clearing the gate is expected with headroom). The
+  honest unknown: how much of sieve's ~510x is GC-spine vs. dispatch -- S2's
+  isolated benchmark + S3's measured delta resolve it before the flip ships,
+  the ADR-0013-section-4 "enter the unsafe with measured evidence" discipline.
+- **ring.** ~85x. Ring is message-passing-bound; the copying send (section 3.1)
+  copies each message's (small) cons content into the receiver arena. Expected:
+  modest GC improvement (less per-message GC pressure as dead message cells
+  bulk-reclaim), but ring's residual is more dispatch/scheduling than GC-spine,
+  so a smaller delta than sieve -- bench it, do not assume.
+- **factorial (0.68x, DREAM wins).** Bignum-bound, no cons spine. Must **not
+  regress** -- the collector touches only cons; factorial's bignums are boxed
+  and non-moving. Guard with the existing factorial fixture + criterion (the
+  ADR-0013 N4 bignum-guard discipline applies).
+
+The measurement is captured the slab-pool way (`c4-cons-arena.md` sections 4,
+6): `scripts/perf-throughput.sh` (or focused sieve/ring timing), release build,
+same host, baseline (slab pool) vs. collector, 15 interleaved reps median wall,
+output `diff`-clean between paths. The evidence is banked in the commit body and
+this section before any default-flip.
+
+---
+
+## 10. Open questions resolved here, deferred elsewhere
+
+- **Move boxed payloads too?** Deferred (section 4.4). No boxed-bound workload
+  on the v0.6 horizon; the hybrid attacks the whole measured residual; a clean
+  seam (the reach-set) is left for a future boxed-moving chunk with its own ADR
+  if a forcing function appears.
+- **Generational vs. single-space for cons?** Generational, retained
+  (section 2.2). The OTP `heap_sizes[]` policy and `process_info` observability
+  depend on the young/old split; the Cheney scan respects it (minor copies
+  young-from-space to old; major collects both).
+- **One global GC ADR or fold into 0009/0013?** This doc is the design; the
+  load-bearing ADR change is an **amendment to ADR 0009** (the `unsafe-arena`
+  applicant graduates from "candidate" to "specified, gated, measurement-
+  pending") and a **note in ADR 0013** (its named C4 follow-on's collection
+  half is specified here). The GC's correctness-model change is ADR-0008-
+  governed (the differential bar, section 7). No new top-level ADR is needed --
+  the decisions compose from 0008/0009/0013, which is the simpler shape.
