@@ -19,7 +19,11 @@ correctness contradiction -- it is the remaining scope: the flip is an
 indivisible heap-model rewrite (findings 1-3 below), and its `cons_alloc`-bumps-
 the-`Region` step hits a fresh layering seam (`cons_alloc` is layer-4
 `dreamvm-term`, which cannot name the layer-6 `dreamvm-gc::Region`). See section
-8.1's "Remaining scope" addendum. The collector stays gated (default OFF,
+8.1's "Remaining scope" addendum. **The executable plan for the flip is now
+written: section 9 ("S3b implementation spec") turns the four coupled components
+into an ordered, OTP-cited plan (C1 the `Region` layer move as a safe precursor,
+then C2 the atomic cons-swap + heap-model rewrite + boxed reclamation), with the
+full test/gate plan and the sharp edges.** The collector stays gated (default OFF,
 S2-isolated); no unsound flip has landed -- S3a/S3a' are behaviour-identical (the
 per-process `Region` is allocated but unused; the RAII cons path is unchanged).
 The enabling representation (N3 step 4, ADR 0013)
@@ -577,7 +581,7 @@ copy phase"). The `safe-cons-box` opt-out in `dreamvm-term` remains the
 non-collecting safe path (RAII `Box`, no arena, no unsafe cons). The CI matrix
 (ADR 0009 section 7) gains the collector leg: default (pool, RAII-free-list),
 `--features unsafe-arena` (collector), `--features safe-cons-box` (safe Box).
-The measurement gate (section 9) decides whether the collector becomes default.
+The measurement gate (section 10) decides whether the collector becomes default.
 
 ---
 
@@ -1082,6 +1086,15 @@ gate is owed by the chunk that lands the flip; S3a' is a pure plumbing/stability
 change with no allocation-path effect to measure (the `Box` is inert until the
 flip; the default build is byte-identical, so there is nothing to compare).
 
+**The executable plan for the four coupled components is now written: see
+section 9 ("S3b implementation spec").** It specifies the ordering (C1 the
+`Region` layer move as a safe + inert precursor, then C2 the atomic cons-primitive
+swap + heap-model rewrite + boxed reclamation), each component's exact edits and
+signatures against the post-S3a' code, the test/gate plan (the list-heavy
+differential fixtures, the Miri cases including dead-cell boxed reclamation, the
+ADR-0009 sieve/ring criterion), and the sharp edges (SE-1..SE-8, the two known
+plus six the OTP source surfaced).
+
 ### Rollback story
 
 S3 is the only non-trivially-revertable step. Its rollback is a single revert
@@ -1097,7 +1110,534 @@ the slab pool's default-flip followed).
 
 ---
 
-## 9. The benchmark target and expected delta
+## 9. S3b implementation spec (the four-component atomic flip)
+
+This section turns the four coupled components the section-8.1 "Remaining scope"
+addendum named into an executable, ordered plan. It is written to be implemented
+verbatim against the code as it stands after S3a' (the `Box<Region>` arena seam
+landed, the blocker cleared). Read sections 1-8 first; this does not re-derive
+them. Every GC-semantics claim cites OTP source (file:function:line against the
+`mise.toml`-pinned OTP tree at `~/github/erlang/otp/erts/emulator/beam/`).
+
+### 9.0 The starting state (what exists, verified against the tree)
+
+- `dreamvm-term::tagged` (layer 4): `cons_alloc` has two `cfg` arms
+  (`tagged.rs:283` `safe-cons-box` -> `Box`; `tagged.rs:293` default -> the slab
+  `cons_pool`). `cons_take` mirrors it (`tagged.rs:364`/`:381`). `drop_word`
+  (`tagged.rs:403`) walks the cons spine iteratively, `cons_take`-ing each cell
+  and `drop(head)`-ing each element; this is **the only path that reaches a
+  list's boxed heads to drop them** (finding 2). `clone_word` (`tagged.rs:436`)
+  rebuilds the spine cell-by-cell via `cons_alloc`. `Boxed` (`tagged.rs:135`)
+  has 14 variants; the only ones carrying an external reclamation obligation are
+  `Resource(ResourceRef)` (an `Arc`-backed NIF/socket/fd handle with a
+  `force_close` destructor) and the `Arc`-backed `BitBinary`; the rest
+  (`Tuple(Vec<Term>)`, `Map`, `HamtMap`, `Binary(Vec<u8>)`, `BigInt`, `Float`,
+  `Atom`, `Ref`, `Fun`, `Port`, `Pid`, `MatchContext`) own only plain Rust
+  allocations reclaimed by an ordinary `Box`/`Vec` drop.
+- `dreamvm-term::arena_kernel` (layer 4, behind `unsafe-arena`): the raw-cons
+  facade -- `ConsPtr`, `Slab` (region-private bump, no free-list), `classify_word`
+  / `slot_word` / `into_word` / `from_word` / `rewrite_slot`, `TAG_MOVED = 0b111`.
+  `Slab::with_capacity`/`bump`/`cell_at`/`Drop` are the primitives `Region` is
+  built on. Note `Slab` already lives at layer 4 -- the `Region` move (component
+  1) has no new type to relocate, only the `Vec<Slab>` wrapper.
+- `dreamvm-term::arena` (layer 4): the `current_arena` thread-local, now a
+  type-erased `Cell<*mut ()>` with `set_current_arena`/`clear_current_arena`/
+  `current_arena_ptr` and the `copy_into` save/restore guard. `cons_alloc` does
+  NOT consult it yet (the flip-OFF inert state).
+- `dreamvm-gc::collector` (layer 6, behind `unsafe-arena`): `Region`
+  (`Vec<Slab>` + `slab_cells`), `bump`/`cell_at`/`len`/`is_empty`/`bulk_reclaim`,
+  `evacuate(from: ConsPtr, &mut Region) -> ConsPtr`, `evacuate_word`,
+  `cheney_collect(roots: impl IntoIterator<Item=&mut Term>, &mut Region)`, and
+  `region_is_empty_via_ptr(*mut ()) -> bool`. Fully Miri-gated, NOT wired.
+- `dreamvm-gc::heap` (layer 6): `ProcessHeap` owns `young: Vec<Term>` / `old:
+  Vec<Term>` (the snapshot-`=:=` filter) and, behind `unsafe-arena`,
+  `young_region: Box<Region>` with `young_region_ptr`/`install_arena`. The
+  `gc_minor_refs`/`gc_major_refs` core (`heap.rs:476`/`:581`) is the structural
+  filter: drain the `Vec`, keep terms `=:=` a root via a `HashSet<&Term>`, fire
+  `hook.on_term_dropped` for the rest. `heap_sizes[]` / `next_heap_size` /
+  `grow` / `adjust_after_fullsweep` sizing are retained verbatim.
+- `dreamvm-gc::rootset`: `Rootset<'a>` holds `Vec<&'a mut Term>` with `iter()`
+  (shared, for the `=:=` pass) and `slots_mut()` (the `&mut` rewrite seam the
+  Cheney scan needs). Already complete (S0): x_regs, y_stack, pdict k+v,
+  `caught_stacktrace`, mailbox.
+- `dreamvm-sched::run_loop` (layer 7): context-IN calls `proc.heap.install_arena()`
+  (`mod.rs:522`), context-OUT calls `dreamvm_gc::exit_arena()` (`mod.rs:680`).
+  The GC point (`mod.rs:1287-1324`) builds the `Rootset`, pushes a `slot.clone()`
+  snapshot per root into `proc_heap` (`mod.rs:1306` -- the deep-clone the flip
+  deletes), then runs `gc_minor_roots`.
+
+### 9.1 Ordering: one atomic flip commit, on top of one safe precursor commit
+
+The flip cannot be a single tidy commit; nor can it be four independently-green
+commits. The correct shape is **one SAFE + INERT precursor (C1) that lands
+green, then one atomic UNSAFE flip (C2+C3+C4 together) gated by the full ADR-0008
+differential**. The reasoning, component by component:
+
+- **Component 1 (the `Region` layer move) is the ONLY piece that can land as a
+  safe, behaviour-identical precursor.** It is a pure refactor: move `Region`
+  from `dreamvm-gc::collector` down to `dreamvm-term::arena_kernel`, leaving the
+  Cheney scan (`evacuate`/`cheney_collect`) in `dreamvm-gc` operating on the
+  relocated type. With the flip still OFF nothing calls the moved code on the hot
+  path, so it is byte-identical to the live VM. **Land it first, alone (commit
+  C1).** It de-risks the flip by resolving the layering seam ahead of time and
+  shrinks the atomic commit.
+- **Components 2, 3, 4 are mutually load-bearing and MUST land in one commit
+  (C2).** The instant cons `Drop` becomes a no-op (component 2), three things
+  break unless fixed in the same commit: (a) hot-path cons cells are owned by no
+  `Region` unless `cons_alloc` bumps the arena (component 2's alloc half), (b)
+  the `gc_minor`/`gc_major` snapshot filter can no longer reclaim them because
+  it filters `Vec<Term>` snapshots, not a `Region` (component 3), and (c) boxed
+  heads of dead lists are never dropped because only `drop_word`'s spine walk
+  reached them (component 4). Any subset is an unsound VM that fails its gate.
+  This is the irreducible flag-day section 1.4 describes, now four-wide.
+
+So: **C1 = the `Region` layer move (SAFE, INERT, green alone). C2 = the cons
+primitive swap + the heap-model rewrite + the boxed-reclamation pass, atomically,
+gated by the differential + Miri + the ADR-0009 >=20% sieve/ring criterion.**
+C1's rollback is a trivial revert; C2's rollback restores the four primitives and
+the structural filter (section 8 "Rollback story"). The collector stays default
+OFF (`unsafe-arena` opt-in) until all three gates are green.
+
+### 9.2 Component 1 -- the `Region` layer move (commit C1, SAFE + INERT)
+
+**Goal.** Make `cons_alloc` (layer 4) able to name and bump the per-process arena
+without `dreamvm-term` depending on `dreamvm-gc` (layer 6). The layer rule
+(`docs/design/01-architecture.md`: "A crate at layer N may depend on workspace
+crates at layer <= N. Same-layer DAGs are allowed; no upward dependencies",
+enforced by `cargo xtask check-layers`, ADR 0001) forbids `dreamvm-term` ->
+`dreamvm-gc`. `Region` is only a `Vec<Slab>` + a `usize`, and `Slab`/`ConsPtr`
+already live in `dreamvm-term::arena_kernel`, so `Region` has no layer-6
+dependency and can move down with no rule violation.
+
+**What moves into `dreamvm-term::arena_kernel`:**
+
+- The `Region` struct (`slabs: Vec<Slab>`, `slab_cells: usize`) and its inherent
+  methods: `new`, `with_slab_cells`, `len`, `is_empty`, `bump`, `cell_at`,
+  `bulk_reclaim`, `Default`. These are pure operations over `Slab` (layer 4); no
+  layer-6 symbol appears. `REGION_SLAB_CELLS = 4096` moves with it.
+- New public surface so `tagged::cons_alloc` can call the bump:
+  `arena_kernel::region_bump(arena: *mut (), head_word: u64, tail_word: u64) ->
+  ConsPtr` -- recovers `&mut Region` from the type-erased `current_arena`
+  pointer and bumps it. This is the deref the layering forced to be opaque in
+  `dreamvm-term`; now it lives in the crate that owns `Region`, so the cast is a
+  contracted `unsafe` inside the audited `arena_kernel` module, not a leak. Its
+  `# Safety` contract: `arena` is a live `*mut Region` minted by
+  `ProcessHeap::young_region_ptr`, the `Box<Region>` pointee is move-stable
+  (S3a'), and the running scheduler thread holds the only `&mut` to it
+  (`ProcessHeap` is `Send + !Sync`), so the `&mut Region` taken here does not
+  alias.
+
+**What STAYS in `dreamvm-gc::collector`:** the Cheney scan -- `evacuate`,
+`evacuate_word`, `cheney_collect` -- now importing `Region` from
+`dreamvm_term::arena_kernel` instead of defining it. `region_is_empty_via_ptr`
+either moves to `arena_kernel` (it is now expressible there) or stays in
+`dreamvm-gc` re-exported; prefer **moving it to `arena_kernel::region_is_empty_via_ptr`**
+so the S3a' rehash-survival test's deref side and the `cons_alloc` bump side
+share one home. The `ProcessHeap::young_region: Box<Region>` field's type path
+changes from `crate::collector::Region` to `dreamvm_term::arena_kernel::Region`;
+`young_region_ptr`/`install_arena` are otherwise unchanged.
+
+**The new layer-4/layer-6 seam.** After C1: `dreamvm-term` owns the arena *data
+structure* and the *allocation* into it (`Region`, `Slab`, `region_bump`);
+`dreamvm-gc` owns the *collection over* it (the Cheney scan, the rootset
+orchestration, the heap policy). This mirrors section 6's "pool = how slabs are
+allocated; collector = when cells are reclaimed" split, now expressed as a layer
+boundary. Both crates keep the `#![deny(unsafe_code)]` + single
+`#[allow(unsafe_code)]` module posture (ADR 0013 section 4 / ADR 0009).
+
+**Verification (C1):** `cargo xtask check-layers` GREEN (the move must not
+introduce a `dreamvm-term -> dreamvm-gc` edge -- this is the load-bearing check
+for C1). The S2 collector tests move with `Region`'s consumers and stay Miri-
+green (`cargo +nightly miri test -p dreamvm-gc --features unsafe-arena collector`
+plus any tests that move to `dreamvm-term`). `just gate` + `cargo test
+--workspace` green with the feature OFF (byte-identical live VM). The S3a'
+rehash-survival test (`dreamvm-process::boxed_young_region_survives_table_rehash`)
+stays green through the field-type path change.
+
+### 9.3 Component 2 -- the cons primitive swap (part of commit C2, UNSAFE)
+
+Three edits in `dreamvm-term::tagged`, all behind a new `cfg` arm so the default
+(pool) and `safe-cons-box` builds are untouched. Introduce the arena path as the
+third `cons_alloc`/`cons_take`/`drop`/`clone` strategy, selected when
+`unsafe-arena` is on AND a real arena is installed.
+
+1. **`cons_alloc` -> consult `current_arena`, bump the `Region`** (replacing the
+   thread-local pool bump for the in-slot hot path). New body (the
+   `not(safe-cons-box)` + `unsafe-arena` arm):
+
+   ```text
+   let arena = arena::current_arena_ptr();
+   if arena.is_null() || arena == copy_into_sentinel() {
+       // No process arena in scope (BIF setup, loader literals, the test
+       // harness, or an RAII copy_into scope): fall back to the slab POOL,
+       // exactly as today. Literals MUST take this path -- OTP keeps literals
+       // in a separate non-moving area (erts_garbage_collect_literals,
+       // erl_gc.c:1105) so they are never collected; the pool/Box form is the
+       // GC-independent literal area's DREAM analogue (section 5).
+       let ptr = cons_pool::alloc_cell(head, tail);
+       (ptr.expose_provenance() as u64) | TAG_CONS
+   } else {
+       // In a process slot: bump the running process's young Region. The words
+       // are moved IN (into_raw_forget) so neither head nor tail double-frees.
+       let cp = arena_kernel::region_bump(arena, head.into_raw_forget(),
+                                          tail.into_raw_forget());
+       cp.retag_word()
+   }
+   ```
+
+   The `copy_into_sentinel` check is load-bearing: an S1 `copy_into` scope with
+   no scheduler arena installs the non-null sentinel (`arena.rs:113`), which must
+   NOT be dereferenced as a `Region`. A `copy_into` *nested in a slot* sees the
+   real installed `Region` (the guard saves/restores it), so a cross-boundary
+   copy inside a slot correctly targets the running process's arena -- but a
+   bare `copy_into` outside any slot falls through to the pool. (Note: this
+   reveals the `copy_into` body itself, `arena.rs:223`, must change for C2 --
+   under the flip it can no longer be a plain `self.clone()`, because `clone` is
+   now a word copy that shares cells rather than copying into the destination
+   arena. See component 3's `copy_into` note.)
+
+2. **`drop_word` cons arm -> no-op for arena cells.** A `0b001` word whose cell
+   lives in a `Region` must NOT be freed by `Drop` (the `Region` owns it; the
+   Cheney scan reclaims it). But a `0b001` word from the POOL/`Box` fallback
+   (literals, out-of-slot allocations) must STILL free as today, or those leak.
+   The cons cell carries no "which allocator owns me" bit, so the discriminator
+   is **provenance/range, not a tag**. Two viable disciplines:
+
+   - **(preferred) Make the no-op total for cons under the flip, and reclaim the
+     fallback `Box`/pool cells another way.** Under the flip, the pool fallback
+     is used only for literals (never collected, never dropped -- they live for
+     the VM's life) and transient out-of-slot allocations in the test harness.
+     If the fallback path uses the `safe-cons-box` `Box` form (heap-independent,
+     RAII), then a cons `Drop` no-op leaks ONLY those `Box` cells. For literals
+     that is correct (they are immortal, like OTP's literal area). For test-
+     harness transients it is a bounded, test-only leak. **Decision: under
+     `unsafe-arena` the out-of-slot fallback allocates the `safe-cons-box` `Box`
+     form and cons `Drop` is a total no-op; literals are immortal by design and
+     the test-harness leak is bounded and acceptable (documented).** This avoids
+     a per-cell range check on the hot `Drop` path (which would reintroduce the
+     per-cell cost the flip exists to delete).
+   - (rejected) A per-cell "is this address in any live `Region`?" range test in
+     `drop_word`: O(regions) per drop on the hottest path in the VM, exactly the
+     per-cell cost the bulk-reclaim model removes. Rejected on perf grounds.
+
+3. **`clone_word` cons arm -> word copy.** Under the flip a cons `Clone` is the
+   verbatim tagged word (`_ => w` already does this for immediates; the cons arm
+   collapses to the same). Two `Term`s pointing at one cell is the intended
+   shared state; the GC trace decides lifetime. **This is the single largest
+   hot-path win** (the spine-rebuild allocation pass collapses to a register
+   move). NB: this is why `copy_into` can no longer be `self.clone()` (it would
+   share, not copy into the destination); see component 3.
+
+`cons_take` is retained for the `safe-cons-box`/pool fallback paths only; the
+arena path never calls it (cells are bulk-reclaimed, never individually taken).
+
+### 9.4 Component 3 -- the heap-model rewrite (part of commit C2, UNSAFE)
+
+Replace `ProcessHeap`'s snapshot-`Vec<Term>`-`=:=` filter with a real
+from-space/to-space `Region` owner running the Cheney scan. This is the
+ground-up rewrite finding 3 names, not a routing change.
+
+**The from-space/to-space model.** `ProcessHeap` owns the young `Region` (the
+`Box<Region>` field, S3a'). Under the flip:
+
+- The installed `young_region` is **from-space**: `cons_alloc` bumps it all slot.
+- `gc_minor` allocates a **fresh to-space** `Region`, runs `cheney_collect` over
+  the rootset into it, then `bulk_reclaim`s from-space and installs to-space as
+  the new young region (and re-installs its pointer via `set_current_arena` --
+  the arena pointer changes when the region is swapped, so context state must be
+  refreshed; see sharp edge SE-3). This is `do_minor` (`erl_gc.c:1608`):
+  allocate `n_heap`, sweep live cells in, discard the old young heap.
+- **Generational promotion.** OTP promotes a surviving young cell to `OLD_HEAP`
+  when it is below the high-water mark (`ErtsInArea(ptr, mature, mature_size)`,
+  `erl_gc.c:1662`; `mature_size = high_water - mature`, `erl_gc.c:1371`), else it
+  stays in the new young heap (`ErtsInYoungGen`, `erl_gc.h:97`). DREAM's young
+  `Region` has no intra-region high-water sub-division yet, so the first cut
+  promotes ALL minor-GC survivors to an **old `Region`** (a second per-process
+  `Box<Region>` field, `old_region`), matching the conservative "survived one
+  minor GC -> old" rule. `evacuate`'s `to_space` argument is the old region for
+  survivors. This keeps the young region small and the minor-GC cost O(young
+  live), which is the perf intent.
+- `gc_major` (`major_collection`, `erl_gc.c:1824`; `full_sweep_heaps`,
+  `erl_gc.c:1932`): both young and old `Region`s become from-space, a single
+  fresh to-space (new old region) is allocated, `cheney_collect` runs over the
+  union, both from-spaces are `bulk_reclaim`ed. `adjust_after_fullsweep`
+  (`erl_gc.c:2030`) sizing is the retained `old_limit` shrink/grow logic
+  (`heap.rs:631-654`).
+
+**The rootset is already the right shape.** `cheney_collect` takes `impl
+IntoIterator<Item = &mut Term>`; `Rootset::slots_mut()` yields `&mut &'a mut
+Term`, so the call is `cheney_collect(roots.slots_mut().map(|s| &mut **s),
+&mut to_space)`. The roots are rewritten in place by the scan -- which is why the
+`run_loop` `slot.clone()` snapshot push (`mod.rs:1306`) is **deleted**: there is
+no `Vec<Term>` young gen to populate; the arena IS the young gen, and the roots
+are rewritten directly. This deletes the deep-spine clone that was the S0-named
+immediate cost.
+
+**`heap_sizes[]` / `process_info` lockstep is preserved.** `young_limit` /
+`old_limit` / `minor_gc_count` / `max_minor_gcs` and the `next_heap_size` /
+`grow` / `adjust_after_fullsweep` logic are RETAINED VERBATIM. The collection
+*mechanism* changes (Cheney copy over a `Region` vs `Vec` filter); the *sizes
+and triggers* do not, so `process_info(heap_size / total_heap_size /
+garbage_collection)` stays byte-identical to C BEAM (the differential bar,
+section 7). `young_full()` now tests the young `Region`'s cell count against
+`young_limit` instead of `young.len()`.
+
+**`copy_into` becomes a real arena copy.** Under the flip, `Term::copy_into(dest)`
+(`arena.rs:223`) must deep-copy the cons spine into `dest`'s `Region` rather than
+`self.clone()` (which now shares). The body: enter the destination arena scope
+(install `dest`'s `Region` pointer), then walk `self`'s spine and `cons_alloc`
+each cell -- which, with the destination arena installed, bumps `dest`. This is
+OTP's `copy_struct` (the size-then-copy `erts_send_message` runs into the
+receiver's heap). The three S1 call sites (message send, ETS insert, ETS lookup)
+are unchanged -- they already route through `copy_into`; only its body changes.
+ETS/persistent_term store the `safe-cons-box` `Box` form (table-owned,
+GC-independent, section 3.3); cross-scheduler transients likewise (section 3.1).
+
+### 9.5 Component 4 -- boxed-payload reclamation (part of commit C2, UNSAFE)
+
+This is the component the no-op cons `Drop` makes a correctness requirement
+(finding 2), and the OTP source materially sharpens the design here.
+
+**The problem.** Today `drop_word`'s cons spine walk (`tagged.rs:421-422`) is the
+only path that drops a dead list's boxed heads. For a list `[<<bin>>, make_ref(),
+Resource]` going dead, the walk `drop(head)`s each element -- firing the
+`Resource`'s `force_close` (when last Arc holder) and the `BitBinary`'s Arc
+decrement. With cons `Drop` a no-op, nothing reaches those heads at list death;
+the GC must do it.
+
+**The OTP model (this is the key authority the brief flagged).** OTP does NOT
+move ref-counted off-heap objects (ProcBin binaries, magic refs, external
+pids/ports/refs); they are threaded on a per-process **MSO (move-set-off-heap)
+linked list**, `ErlOffHeap` with a `first` pointer
+(`erl_message.h:89-92`, `struct erl_off_heap_header` linked via `->next`,
+`erl_message.h:73-92`). After the copy phase, `sweep_off_heap` (`erl_gc.c:2965`)
+walks that list: for each off-heap object, it tests `IS_MOVED_BOXED(ptr->thing_word)`
+(`erl_gc.h:36`); if the object was reached by the trace (moved), it follows the
+forward and **increments the refcount of the survivor** (`erl_gc.c:3001-3043`);
+if it was NOT reached (dead), it calls `erts_bin_release()` (`erl_gc.c:3061`) /
+`erts_deref_node_entry()` (`erl_gc.c:3074`) to **run the destructor / decrement
+the refcount**. The dead off-heap object's reclamation is driven by *absence from
+the reach-set*, not by a per-cell `Drop`. This is exactly the model DREAM needs:
+the cons trace produces the reach-set; boxed payloads not in it get their hook.
+
+**DREAM's boxed reclamation, OTP-faithful.** DREAM's `Boxed` payloads are
+RAII-`Box`-owned (not arena-resident, section 4.4), so they are not "moved" -- but
+they ARE individually owned by exactly one `Term` word somewhere. The reclamation
+obligation is narrower than OTP's full MSO walk because only two variants carry
+an external destructor (`Resource`'s `force_close`, `BitBinary`'s Arc), and the
+existing `ForceCloseResourceDropHook` (`hook.rs:144`) already gates `Resource`
+close on `strong_count() == 1`. So:
+
+- **The reach-set is the cons trace's by-product.** Extend `cheney_collect` (or a
+  sibling pass it drives) to record, as it scans, every `0b000` boxed word it
+  walks through (the `ConsWord::Other` case in `evacuate_word` that is a boxed
+  pointer -- distinguish boxed from immediate by `w & TAG_MASK == TAG_BOXED`).
+  These are the *reached* (live) boxed payloads.
+- **The dead-boxed candidates are the boxed heads of from-space cells the trace
+  did NOT visit, PLUS the boxed words in any old-region cells that died on a
+  major GC.** Because a from-space `Region` is bulk-reclaimed without per-cell
+  `Drop` (the `Slab::Drop` frees raw bytes, `arena_kernel.rs:430`), a dead
+  cell's boxed head's `Box` would leak its payload's destructor unless the GC
+  fires it. **Where the hook fires:** after the Cheney scan completes and before
+  `from_space.bulk_reclaim()`, walk every from-space cell that was NOT forwarded
+  (`!ConsPtr::is_forwarded`), and for each whose head/tail is a boxed word not in
+  the reach-set, run the reclamation: reconstitute the `Term` (`from_word`) and
+  invoke `hook.on_term_dropped(&term)` then drop it (the `Box` payload's own
+  `Drop` runs -- Arc decrement, and `force_close` via the hook's last-holder
+  gate). This is the from-space-discard analogue of `sweep_off_heap`'s dead
+  branch (`erl_gc.c:3057-3078`).
+
+**The decisive simplification (recommended for the first cut).** A full
+"reach-set membership test per boxed word" is the OTP MSO walk's complexity.
+DREAM can lean on the fact that boxed payloads are still individually `Box`-owned
+with working `Drop`/`Clone`: instead of a reach-set diff, **let each from-space
+cell that the trace did NOT forward own its boxed heads, and drop those cells as
+`Term`s (not raw bytes) on from-space discard.** Concretely: `bulk_reclaim` gains
+a variant `reclaim_dead(hook)` that, before freeing each slab, iterates its cells;
+a forwarded cell (`is_forwarded`) is skipped (its head/tail were moved to
+to-space, which now owns them -- so the from-space copy must NOT drop them, the
+forwarding mark already overwrote the head with `TAG_MOVED` and the tail with the
+fwd address, both immediates); an un-forwarded (dead) cell's head/tail words are
+reconstituted as `Term`s via `from_word` and dropped (firing the hook for
+`Resource`). This keeps the boxed-ownership model identical to today (cons cells
+"own" their boxed heads via the value in the word) and routes the destructor
+through the existing per-term `Drop` + `ResourceDropHook` -- no reach-set diff,
+no MSO list. **The forwarding mark is what makes this sound:** a live cell's head
+word is `TAG_MOVED` (immediate, no-op drop) by the time `reclaim_dead` runs, so a
+moved boxed head is never double-dropped; only genuinely-dead cells' boxed heads
+reach `Drop`. This is the cleanest mapping of `sweep_off_heap`'s reached/not-reached
+split onto DREAM's RAII-boxed hybrid, and it is O(from-space cells), which is
+acceptable because dead-cell boxed heads are rare on the list-heavy hot path
+(sieve/ring elements are immediate ints -- the walk hits only `TAG_MOVED` and
+immediate words, near-zero cost).
+
+**Boxed liveness stays structural for the boxed generational state (S4 defers
+the reach-set switch).** The `ProcessHeap` no longer holds a boxed `Vec<Term>`
+snapshot under the flip (the young gen is the `Region`); boxed payloads live in
+the register/stack/pdict/mailbox roots and in cons heads. The flip's boxed
+reclamation is exactly the `reclaim_dead` pass above; replacing it with a true
+reach-set membership oracle (the S4 perf optimization) is behaviourally identical
+and deferred (section 8, S4).
+
+### 9.6 Test and gate plan (the C2 gating bar)
+
+The flip is ADR-0008-differential-gated AND ADR-0009-criterion-gated. All three
+legs must be green before C2 lands, and CI runs all three matrix legs (default
+pool, `--features unsafe-arena`, `--features safe-cons-box`) per ADR 0009
+section 7.
+
+**ADR-0008 differential fixtures (the correctness bar).** The committed
+`.beam` fixtures that exercise list-heavy GC (sources at
+`crates/dreamvm-test-fixtures/sources/`):
+
+- `sieve.erl` -- the headline list-allocating workload; the primary GC-spine
+  differential AND the criterion target. Result term and `process_info` must be
+  byte-identical pre/post flip.
+- `gc_stress.erl` -- the GC-trigger-dense fixture; forces many minor collections
+  with surviving + dead lists. The copy-once / dead-cell-bulk-reclaim behaviour
+  must produce identical results.
+- `gc_stats_probe.erl` + `system_monitor_long_gc.erl` -- `process_info(heap_size
+  / total_heap_size / garbage_collection)` and the `long_gc` system-monitor
+  lockstep (the retained `heap_sizes[]` policy guarantees the sizes; the trace
+  must not perturb them).
+- `ring.erl` -- message-passing GC pressure (the `copy_into`-into-receiver-arena
+  path); secondary criterion target.
+- `factorial.erl` / `fib.erl` -- the no-cons / bignum guard: must NOT regress
+  (the collector touches only cons; bignums are boxed, non-moving).
+
+Plus the **post-GC golden** (section 4.3, on top of `tests/golden_vectors.rs` /
+`tests/golden/term_golden.txt`): build a list, force a collection, assert the
+post-GC term is `=:=` / `==` / `compare/2` / `Hash` / `~p` / `~w` / ETF-encode
+identical to pre-GC. And the **rootset-completeness survival fixtures** (section
+7): stash a uniquely-shaped term in each root location (pdict, mailbox,
+`caught_stacktrace`) with empty registers, force a GC, assert intact -- now a UAF
+if a root is missed, not a masked `=:=` coincidence.
+
+**Miri cases** (`cargo +nightly miri test -p dreamvm-gc --features unsafe-arena`
+plus the cross-crate flip integration test). The S2 kernel cases already exist in
+`collector.rs` tests and must stay green post-move: `proper_list_copies_intact`,
+`improper_list_copies_intact`, `shared_sub_spine_copies_once` (copy-once),
+`cyclic_spine_terminates_and_copies_once` (cyclic), `deep_spine_does_not_overflow_and_copies_all`
+(50k, iterative, no stack overflow), `multi_slab_region_rolls_over` (multi-slab),
+`dead_cells_are_not_copied`. **New for C2:**
+
+- **dead-cell boxed reclamation:** a dead cons cell whose head is a `Resource`
+  term (genuine `Arc`-backed `ErasedResource`, no mock per `hook.rs` test
+  pattern) -- after GC + from-space `reclaim_dead`, assert `force_close` fired
+  exactly once (the `strong_count() == 1` gate) and the Arc was released. The
+  live-cell counterpart: a `Resource` head reachable from a root must NOT be
+  closed (it was forwarded; its from-space head is `TAG_MOVED`).
+- **shared boxed head, one live / one dead:** two lists share a boxed head; one
+  list is rooted, one is not. The boxed head must NOT be closed (the live list
+  keeps it; `strong_count() > 1` at the dead list's reclaim).
+- **no-double-drop across forwarding:** a live cell's boxed head, after
+  forwarding, has a `TAG_MOVED` head word -- `reclaim_dead` must skip it (no
+  drop), and to-space owns the boxed payload. Miri catches a double-free here.
+- **arena-cons round-trip under Miri:** `cons_alloc` into an installed `Region`,
+  then a GC, then read back -- no provenance violation, no UAF (the `region_bump`
+  deref of the type-erased pointer is the new unsafe surface).
+
+**ADR-0009 criterion (the perf bar that justifies the unsafe).** Per ADR 0009 the
+`unsafe-arena` applicant must show **>=20% on a realistic workload**. Targets via
+`scripts/perf-throughput.sh` (release, same host, 15 interleaved reps median
+wall, baseline = slab-pool VM vs collector, output `diff`-clean):
+
+- **sieve N=2000** -- the gating criterion. Expected well past >=20% (the
+  GC-spine residual is far larger than 20% of sieve's current time, section 10);
+  a conservative internal target is >=2x. This is the number that justifies C2.
+- **ring** -- expected a modest GC improvement (less per-message GC pressure);
+  bench, do not assume (ring is more dispatch-bound).
+- **factorial / fib** -- must not regress (the bignum/no-cons guard).
+
+The criterion delta is **measured at C2** (there is nothing to measure before the
+flip exists; benching the unbuilt arena bump path would be fabrication -- the
+discipline section 8.1 and the "Remaining scope" addendum both state).
+
+### 9.7 Sharp edges (the two known, plus those the OTP source surfaces)
+
+**SE-1 (known) -- the layering seam.** `cons_alloc` (layer 4) cannot name
+`Region` (layer 6). Resolved by component 1 (the `Region` layer move). The
+verification is `cargo xtask check-layers` GREEN after C1.
+
+**SE-2 (known) -- the slot-stable arena pointer.** A mid-slot `spawn` rehashes
+the `ProcessTable` `HashMap` and relocates the running `Process`. Resolved by
+S3a' (`Box<Region>`: the boxed pointee is move-stable). The flip's `cons_alloc`
+derefs `young_region_ptr`'s heap address, which survives the rehash. The
+verification is `dreamvm-process::boxed_young_region_survives_table_rehash`.
+
+**SE-3 (NEW, from the heap-model rewrite) -- the arena pointer changes when the
+region is swapped.** `gc_minor` allocates a fresh to-space `Region` and installs
+it as the new young region. But the `current_arena` thread-local still points at
+the OLD (now-bulk-reclaimed) from-space. **After every collection, the GC MUST
+re-install the new young region's pointer** via `set_current_arena(new_region_ptr)`
+before the next `cons_alloc` runs. A GC that runs mid-slot (it does -- the GC
+point is at a slot boundary in `run_loop`, but a future intra-slot GC trigger
+would expose this) and forgets to refresh the thread-local is a UAF on the next
+cons. Mitigation: the GC entry points (`gc_minor`/`gc_major` on `ProcessHeap`)
+re-install `current_arena` as their last act, and a Miri test allocates, GCs,
+then allocates again asserting the second alloc lands in the new region.
+
+**SE-4 (NEW, from OTP `sweep_off_heap`) -- the reached/not-reached test must
+run AFTER the full scan, never during.** `sweep_off_heap` (`erl_gc.c:2965`) runs
+strictly after the copy phase completes, because an object reached late in the
+scan must count as live. DREAM's `reclaim_dead` boxed pass has the same ordering
+constraint: it must run only after `cheney_collect` returns (the full transitive
+closure is forwarded), never interleaved with the scan -- else a boxed head
+reached late would be wrongly reclaimed. The forwarding-mark check
+(`is_forwarded`) is only valid post-scan. Document and enforce by call order
+(`cheney_collect` then `reclaim_dead` then `bulk_reclaim`).
+
+**SE-5 (NEW) -- `copy_into` under the flip can no longer be `clone()`.** Because
+component 2 makes `clone` a word copy (sharing), the S1 `copy_into = self.clone()`
+body would SHARE cells across the process boundary instead of copying into the
+destination arena -- a cross-process pointer into a collectable heap, the exact
+hazard section 3 forbids. `copy_into`'s body MUST become a real spine deep-copy
+into the destination arena (component 3). This is easy to miss because S1 left
+`copy_into` green as a `clone` alias; the flip silently breaks its contract
+unless the body is rewritten. A differential test: send a list to another
+process, GC the SENDER to exhaustion, assert the receiver's copy is intact (it
+must be independent, not a dangling share).
+
+**SE-6 (NEW, from OTP literals) -- literal cons lists must take the pool/`Box`
+fallback, never the arena.** A module's compiled-in literal list (e.g. a constant
+`[1,2,3]` folded by `erlc`) is allocated once at load time, outside any process
+slot, and lives for the VM's life. OTP keeps literals in a separate non-moving
+literal area (`erts_garbage_collect_literals`, `erl_gc.c:1105`; the literal area
+is GC'd separately and never part of a young collection). DREAM's analogue is the
+no-arena fallback: a literal `cons_alloc` runs with `current_arena` null (no slot
+active at load), so it takes the `safe-cons-box` `Box` form and is never
+collected -- correct by construction. The sharp edge: if a literal were ever
+allocated *while a slot's arena is installed* (e.g. a literal built lazily inside
+a BIF), it would land in the process's young region and be collected/relocated --
+wrong (literals must be immortal and shareable across processes). Mitigation:
+literal construction must occur outside a slot, OR a literal-marking path must
+force the fallback. Verify with a fixture that returns a module-literal list,
+GCs the process hard, and asserts the literal survives and is unrelocated.
+
+**SE-7 (NEW) -- the `young_full()` trigger now counts `Region` cells, and the
+root-snapshot push is deleted.** The old `young_full()` tested `young.len()`
+(the `Vec<Term>` snapshot); under the flip there is no snapshot -- `cons_alloc`
+bumps the `Region` directly all slot. So `young_full()` must test the young
+`Region`'s cell count, and the `run_loop` `slot.clone()` push loop
+(`mod.rs:1305-1307`) is DELETED (it was populating the snapshot the flip
+removes). Missing this deletion leaves a dead double-allocation (cells in both
+the snapshot Vec and the Region) and a wrong GC trigger. The `process_info`
+lockstep differential (`gc_stats_probe`) catches a divergent trigger.
+
+**SE-8 (NEW, generational) -- minor-GC survivors go to the OLD region, and the
+to-space for a minor GC is the old region, not a fresh young.** A naive Cheney
+implementation copies young-from-space survivors into a fresh young to-space; but
+DREAM's generational model (retained, section 2.2) promotes minor survivors to
+old (the conservative "survived one minor GC" rule, mirroring
+`ErtsInArea`/high-water promotion, `erl_gc.c:1662`). So `gc_minor`'s
+`cheney_collect` to-space is the OLD region; the young region is emptied (bulk
+reclaim) and starts fresh. A major GC's to-space is a fresh old region (both old
++ young from-spaces collapse into it). Getting this backwards (survivors stay
+young) breaks the `minor_gcs` / promotion `process_info` lockstep.
+
+---
+
+## 10. The benchmark target and expected delta
 
 The named v0.6 perf-bar workloads the GC-spine residual dominates:
 
@@ -1133,7 +1673,7 @@ this section before any default-flip.
 
 ---
 
-## 10. Open questions resolved here, deferred elsewhere
+## 11. Open questions resolved here, deferred elsewhere
 
 - **Move boxed payloads too?** Deferred (section 4.4). No boxed-bound workload
   on the v0.6 horizon; the hybrid attacks the whole measured residual; a clean
