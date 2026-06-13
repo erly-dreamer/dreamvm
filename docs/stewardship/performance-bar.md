@@ -272,9 +272,16 @@ It drives the same `.beam` modules through both `dreamvm-cli`
 and `erl -noshell` against the pinned OTP, with one wall-clock
 oracle per workload class.
 
-Cold-start measurement lives at `scripts/perf-cold-start.sh`;
-the v0.5 baseline (~1030ms for the Phoenix app on the release
-binary) is the starting point.
+Cold-start measurement: the in-process criterion rig
+`crates/dreamvm/benches/cold_start.rs` (`cargo bench -p dreamvm
+--bench cold_start`) times the Class-4 boot-to-ready latency,
+splitting the bare scheduler-init floor from the full OTP kernel
+boot to a ready node (kernel_sup + code_server + file_server_2 up,
+no app started); read `kernel_boot_to_ready` against the
+`<100ms` daemon-no-app bar. The end-to-end release-binary
+cold-start script (`scripts/perf-cold-start.sh`) and its v0.5
+baseline (~1030ms for the Phoenix app, full OTP + Phoenix boot)
+remain the starting point for the Phoenix-app figure.
 
 Both scripts run in the release-readiness walk; on a regression
 they block the readiness gate.

@@ -1401,17 +1401,21 @@ The exact C-BEAM-relative compute/memory harnesses
 (`scripts/perf-throughput.sh`, `scripts/perf-spawn-rss.sh`) exist; the
 authoritative post-flip verdict and per-workload levers live in
 `docs/process/substrate-progress-post-n3.md` and the v0.6 readiness
-audit. The ETS-contention and multi-scheduler-contention criterion rigs
-have landed (`crates/dreamvm-ets/benches/ets_ops.rs`,
-`crates/dreamvm/benches/sched_contention.rs` -- see the bench header for
-how to run + which trigger each informs; pointer also in
-`docs/process/performance-bar.md`). The remaining perf-rig work that
-still gates CONTINGENT triggers:
+audit. The ETS-contention, multi-scheduler-contention, and cold-start
+criterion rigs have landed (`crates/dreamvm-ets/benches/ets_ops.rs`,
+`crates/dreamvm/benches/sched_contention.rs`,
+`crates/dreamvm/benches/cold_start.rs` -- see the bench header for how to
+run + which trigger/bar each informs; pointer also in
+`docs/stewardship/performance-bar.md`). The cold-start rig measures the
+Class-4 boot-to-ready latency (bare scheduler-init floor vs full OTP
+kernel boot to ready: kernel_sup + code_server + file_server_2 up);
+run it with `cargo bench -p dreamvm --bench cold_start`. The remaining
+perf-rig work that still gates CONTINGENT triggers:
 
 - **Phoenix-under-load load rig** -- blocks the HAMT large-map trigger
   and the Class-1 (LiveView under load) bar.
-- **Distribution-throughput + cold-start rigs** -- the Class-3 / Class-4
-  bar classes have no harness yet.
+- **Distribution-throughput rig** -- the Class-3 bar class has no
+  harness yet (needs a 2-node harness).
 
 ---
 
