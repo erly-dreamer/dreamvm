@@ -822,20 +822,26 @@ across other clusters. This section names them as a coherent set.
 
 ## Release handler dependencies
 
-- **AC proper boot (Chain A) is a hard prerequisite.**
+- **AC proper boot (Chain A) is a hard prerequisite. LANDED (P0).**
   `release_handler` calls `application_controller:get_master/1`,
   `application:which_applications/0`,
   `application_controller:prep_config_change/0` + `config_change/1`
-  + `change_application_data/2` on every install.
+  + `change_application_data/2` on every install. The
+  `get_supervised_procs/0` walk -- the load-bearing AC-proper-boot gate
+  -- is proven green by
+  `crates/dreamvm/tests/get_supervised_procs_probe.rs` (enumerates
+  `file_server_2` + the kernel child set after a real kernel_sup boot).
 - **Add `file:rename/2` + `file:make_link/2` to the release-handler
   smoke list explicitly** (both implemented under Chain F).
-- **`application_master:get_child/1` live on DREAM's AC.**
+- **`application_master:get_child/1` live on DREAM's AC. LANDED.**
   `release_handler_1:get_supervised_procs` calls
   `application_controller:get_master(App)` then
   `application_master:get_child(MasterPid)`. If the AC placeholder
   doesn't start real masters, `get_supervised_procs` returns `[]`
   and all `{suspend/resume/code_change}` instructions silently
-  no-op.
+  no-op. Proven non-empty (and containing `file_server_2`) by
+  `get_supervised_procs_probe` -- the real master + `get_child/1` +
+  the supervision-tree walk all run on DREAM.
 - **`erl_prim_loader:read_file/1`** on DREAM's code path. Used by
   `release_handler_1:load_object_code`. Auto-loaded
   `erl_prim_loader.beam` calls down into `prim_file` (already

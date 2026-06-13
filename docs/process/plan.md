@@ -52,13 +52,14 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**The two keystones of v0.6: build the C4 copying collector, and boot
-`file_server_2` through the kernel supervisor (Chain-A AC boot).** The
-substrate arcs (narrow `Term`, multi-scheduler runtime, the
-NodeSubstrate seam, the observability surface) substantially landed; the
-v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`) is the
-authoritative inventory of what is done vs what remains. Two of the
-three v0.6 gates are still materially open, and these two items lead:
+**The v0.6 keystones: build the C4 copying collector (still open), and
+boot `file_server_2` through the kernel supervisor (Chain-A AC boot --
+NOW LANDED, item 2).** The substrate arcs (narrow `Term`, multi-scheduler
+runtime, the NodeSubstrate seam, the observability surface) substantially
+landed; the v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`)
+is the authoritative inventory of what is done vs what remains. The C4
+collector leads; the Chain-A gate is recorded as landed below for the
+R-series sequencing:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
    The cons-cell slab pool (allocation half) is in. The *collection*
@@ -168,14 +169,18 @@ three v0.6 gates are still materially open, and these two items lead:
    (C1.5), atomically, against the ADR-0008 differential + Miri + the
    ADR-0009 sieve/ring criterion. Full spec + SE-9 + the C1.5/C1.6/C2
    landing order in section 9.9.
-2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
-   NodeSubstrate host seam is built and the file *surface* is closed;
-   the remaining structural gate is booting `file_server_2` *through*
-   the kernel supervisor. It un-ignores `net_adm:host_file` / `xmerl` /
-   `dets` / the `peer` end-to-end test / `Config.Provider` / `RELEASES`
-   and unblocks the largest slice of the application/OTP IN-backlog.
+2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
+   `file_server_2` boots through OTP's own `kernel_sup` and the
+   supervision tree is OTP-shaped: the release-handler P0 gate
+   (`release_handler_1:get_supervised_procs/0`) walks the tree end to end
+   on DREAM and enumerates `file_server_2` + the full kernel child set
+   (`crates/dreamvm/tests/get_supervised_procs_probe.rs`; the
+   highest-risk silent-no-op trap is discharged). The downstream R-series
+   is unblocked on P0; P1 (`erl_prim_loader:read_file/1` smoke) + P2
+   (full `.boot` coverage + `beam_lib:chunks`) remain. Detail +
+   sequencing: `docs/design/release-handling-and-dist-applications.md` §4.
 
-These two unblock the most downstream work; the rest of the v0.6 close
+The C4 collector is the remaining open keystone; the rest of the v0.6 close
 (perf-bar levers, the IN BIF/OTP surface drain, the perf rigs, the
 push) is queued in `backlog.md` and sequenced in the readiness audit's
 "to declare v0.6 done" checklist.
@@ -252,10 +257,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   works via the `BifReturn::ApplyFunCall` substrate; multi-item
   needs the iteration state to survive a trap+resume. Required for
   `telemetry:*` intercept removal.
-- **Chain A file_server_2 phase.** The Rust-AC intercept is retired
-  and real OTP AC boots. The next hard gate is `file_server_2`
-  booting via the kernel supervisor. Unblocks io_server Pid-device,
-  dets, net_adm:host_file, xmerl, and several more.
 - **Multi-scheduler residuals.** Cross-table process migration
   mid-flight is NOT wired (the `Stealer` seam is in place; the
   migration-FIFO-flush loom harness is owed), and the per-seam loom

@@ -171,7 +171,9 @@ tree (`maybe_supervisor_which_children`). **If DREAM's AC does not start
 real masters, this returns `[]` and every `suspend` / `code_change`
 instruction silently no-ops** -- the upgrade "succeeds" but no process is
 actually migrated. This is the single most important DREAM-side
-correctness gate (see §4 prerequisites).
+correctness gate (see §4 prerequisites). **It is now proven green:**
+`get_supervised_procs_probe` runs this exact function on DREAM and gets a
+populated set including `file_server_2` (the §4 P0 entry).
 
 The `sync_nodes/2` barrier (`release_handler_1.erl:457`) is the cluster
 coordination primitive; its full semantics and the
@@ -306,7 +308,8 @@ hooks `release_handler_1:eval/2` and `dist_ac` bottom out in:
   *properly* through the kernel supervisor so `get_master/1` and
   `application_master:get_child/1` return real masters (the
   `get_supervised_procs/0` gate, §1.4). This is the Chain-A
-  prerequisite, not new release code.
+  prerequisite, not new release code. **LANDED:** the §4 P0 entry's
+  `get_supervised_procs_probe` proves the gate green.
 
 DREAM also keeps its **additive** native fast path,
 `dreamvm-code-server-cluster` (strict 2PC with prepare-votes), which is
@@ -415,12 +418,21 @@ hand-authored term literals.
 ### Prerequisites (hard, must land first)
 
 - **P0 -- AC proper boot through the kernel supervisor (Chain A
-  remainder).** `release_handler`'s `get_supervised_procs/0` depends on
-  `application_controller:get_master/1` + `application_master:get_child/1`
-  returning real masters. Without it, every `suspend`/`code_change`
-  silently no-ops. This is the existing Chain-A `file_server_2`
-  boot work (backlog "Application / OTP"); release handling is **blocked
-  on it**.
+  remainder). LANDED.** `release_handler`'s `get_supervised_procs/0`
+  depends on `application_controller:get_master/1` +
+  `application_master:get_child/1` returning real masters. Without it,
+  every `suspend`/`code_change` silently no-ops. This is now
+  **empirically proven green**:
+  `crates/dreamvm/tests/get_supervised_procs_probe.rs` boots the real OTP
+  kernel through `kernel_sup`, runs OTP's own
+  `release_handler_1:get_supervised_procs/0` (autoloaded from the
+  pinned-OTP `sasl` ebin) on DREAM's interpreter, and asserts the walk
+  enumerates `file_server_2` plus the full kernel child set. The whole P0
+  chain runs end to end -- `application:which_applications/0` ->
+  `get_master/1` (a real master pid, not the silent-`[]` failure mode the
+  §5.1 risk names) -> `application_master:get_child/1` ->
+  `supervisor:which_children`. The highest-risk silent-no-op trap is
+  discharged; the R-series is unblocked on P0.
 - **P1 -- `erl_prim_loader:read_file/1` smoke on DREAM's code path.**
   The `load_object_code` instruction's foundation. Auto-loaded
   `erl_prim_loader.beam` -> `prim_file` (present read side). A smoke
@@ -503,13 +515,17 @@ hand-authored term literals.
 
 ## 5. Biggest open risks
 
-1. **The silent-no-op `get_supervised_procs/0` trap (highest).** If AC
-   proper boot (P0) is incomplete, `suspend`/`code_change` instructions
-   no-op and an upgrade reports success while migrating nothing. This is
-   exactly the "stub returns wrong value silently" anti-pattern the
-   stewardship docs flag. R2/R3 must assert *observable process
+1. **The silent-no-op `get_supervised_procs/0` trap (highest).
+   DISCHARGED for P0.** If AC proper boot (P0) is incomplete,
+   `suspend`/`code_change` instructions no-op and an upgrade reports
+   success while migrating nothing. This is exactly the "stub returns
+   wrong value silently" anti-pattern the stewardship docs flag. P0 is
+   now proven (the §4 P0 entry: `get_supervised_procs/0` enumerates
+   `file_server_2` + the kernel child set on DREAM). The residual risk
+   moves downstream: R2/R3 must still assert *observable process
    migration* (the upgraded gen_server's new-code behaviour), not just
-   "install_release returned ok".
+   "install_release returned ok" -- but the empty-set trap at the root of
+   the walk is closed.
 2. **`sys` system-message shape drift.** `release_handler_1` pattern-matches
    `sys:get_status` output exactly. A one-element-off list or a
    `running`/`suspended` atom mismatch fails the relup mid-flight, past
