@@ -309,11 +309,16 @@ Per `docs/stewardship/scope-and-completeness.md`:
   DREAM; would undef on any call.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
-- `os_mon` application (`cpu_sup`, `memsup`, `disksup`).
-  `:telemetry_poller`'s default `vm_measurements()` calls
-  `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without
-  `:os_mon`, Prometheus VM metrics are missing/crash. Dependency:
-  `open_port({spawn_executable, ...})` + `erlang:memory`.
+- `os_mon` application (`cpu_sup`, `memsup`, `disksup`). The real
+  consumers are `phoenix_live_dashboard` (OS Data page) + Prometheus/PromEx
+  VM exporters: `memsup:get_system_memory_data/0`, `cpu_sup:avg1..15/0` +
+  `util/0,1` + `nprocs/0`, `disksup:get_disk_data/0`. OTP spawns C port
+  programs / `sh`+`df`; DREAM has no C-NIF ABI and ships no port
+  executables. DECIDED: native-Rust `/proc`+`statvfs` backend behind an
+  MFA-level intercept (the `code:*`/`prim_file:*`/password-NIF pattern),
+  new crate `dreamvm-bif-os-mon` (layer 6). Full design + OTP source
+  citations + ordered chunk sequence (O-1..O-6) in
+  `docs/design/os-mon.md`.
 - `ets:tab2file/2` write side -- **ERLY-OWNED disk_log halt-log writer**
   (`:cover`, dialyzer PLT, operator warm-cache scripts). `file2tab/1` now
   reads the OTP-faithful `disk_log` halt-log format via `erly-ets-snapshot`
