@@ -498,8 +498,12 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`release_handler` / `relup` / `appup` / rolling upgrade.**
-  ERLY-OWNED scaffolding (`erly-release`).
-- **Distributed applications** (failover / takeover).
+  ERLY-OWNED scaffolding (`erly-release`). Architecture + ordered chunk
+  sequence (P0-P2 prereqs, E1 erly-prep, R1-R7) decided in
+  `docs/design/release-handling-and-dist-applications.md`.
+- **Distributed applications** (failover / takeover). Architecture +
+  sequence in `docs/design/release-handling-and-dist-applications.md`
+  (R5/R6); rides the already-landed global / net_kernel / erpc seams.
 - **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
