@@ -177,6 +177,16 @@ the `ResourceInner` destructor for the leftover allocation.
 - `hibernate`: collapses the heap to the minimal root footprint
   (matching `erlang:hibernate/3` semantics).
 - `GcStats`: per-collection diagnostic counters + elapsed time.
+- `node_accounting`: node-wide GC aggregate (`record_gc` / `gc_totals`)
+  feeding `erlang:statistics(garbage_collection) -> {NumGcs,
+  WordsReclaimed, 0}`. `dreamvm-sched` calls `record_gc(&stats)` at the
+  GC trigger site; `dreamvm-interp` reads `gc_totals()` in the
+  `statistics/1` handler. "Words reclaimed" == reclaimed `Term` cells
+  (`GcStats::total_dropped`), one machine word each under DREAM's
+  NaN-boxed packing -- a faithful unit, not an approximation; boxed
+  payloads (large binaries/maps) behind a `Term` are not separately
+  word-walked (DREAM has no flat word-addressed heap), so the count is a
+  lower bound on byte-level reclamation for those. See the module docs.
 
 ## Out of scope
 

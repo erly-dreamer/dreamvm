@@ -43,14 +43,16 @@ backlog entries suggested. Verified against the tree on
 | `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
 | `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
 | `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
-| `erlang:system_profile/2`                 | STUB (config stored, no emission) |
+| `erlang:system_profile/2`                 | LANDED (`runnable_procs` + `scheduler` emission at the slot schedule-in/out boundaries; `{profile, Pid, Activity, MFA\|0, Ts}` TUPLE5 + `{profile, scheduler, Id, Activity, Count, Ts}` TUPLE6, NOW/mono/strict-mono Ts -- O-obs). `exclusive` / `runnable_ports` OUT (no port scheduler) |
 | `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
 | `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
 | `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | LANDED (system-seq-tracer registry + event builder; local AND cross-node) |
 | `process_info/1,2` (~40 keys real)        | LANDED  |
 | `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
 | `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
-| `statistics(garbage_collection|io|microstate_accounting)` | STUB |
+| `statistics(garbage_collection)` -> `{NumGcs, WordsReclaimed, 0}` | LANDED (node-wide aggregate in `dreamvm-gc::node_accounting`, recorded at the scheduler GC trigger; words == reclaimed `Term` cells, 1 word each under NaN-boxed packing -- O-obs) |
+| `statistics(io)` -> `{{input, In}, {output, Out}}` | LANDED (node-wide port byte counters in `dreamvm-port::io_accounting`, recorded at the port write/drain chokepoints; exact for port-driver traffic, `inet`/`file` BIFs bypass the port layer -- O-obs) |
+| `statistics(microstate_accounting)` | STUB (returns `undefined`, OTP's disabled-default; msacc thread-state machinery not built) |
 | Trace timestamp flags (`timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp` -> `{trace_ts, ...}` 5-tuple) | LANDED (O2) |
 | `procs` event completeness (`register`/`unregister`/`link`/`unlink`/`getting_(un)linked`) | LANDED (O2) |
 | `TRACE_SCHED` (`running`) `in`/`out` events | LANDED (O2) |

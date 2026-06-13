@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T00:28:33Z"
-git_commit   = "2890fee094b76f1eb260e0caa1713d5391b0f4fd"
+generated_at = "2026-06-13T01:01:52Z"
+git_commit   = "f288a4783c1a1fd2617572af182362cf4e10c66b"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -116,6 +116,7 @@ select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78
 seq_trace_events = "66e064dcb9efc1609908c041544fd1e34bf56e2fb8d9a0e53aff2090719a8a78"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 spawn_idle = "9e942229809922dd18493247d63a8ded0c0ce595d71c6127dde0a4071b225cf2"
+statistics_profile_probe = "bc609d08d559c23424f4fa4c6c9746ea488a336db7c2caf71421366b44708d55"
 system_monitor_large_heap = "3c7a6e8c32d86d74db553e88945a51a68c332f48f67389228f06c33145af6796"
 system_monitor_long_gc = "6342d52ada25fb2a5c16d68f8a7b77a6e9d347c8043d2dde8209d22e68097580"
 system_monitor_long_message_queue = "def9289d03a0abf9af19c3c1baf252c658d5fa2eeca68f69625b744fa1e9587b"

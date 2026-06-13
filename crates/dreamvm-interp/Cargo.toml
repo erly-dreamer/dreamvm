@@ -29,6 +29,10 @@ dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets" }
+# Node-wide GC aggregate for `erlang:statistics(garbage_collection)` ->
+# `{NumGcs, WordsReclaimed, 0}`. Downward edge (L7 -> L6); the recorder lives
+# in dreamvm-sched at the GC trigger site, the reader (`gc_totals`) here.
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 # Port BIF dispatch (same layer 7; same-layer DAG edge is permitted per the
 # erly-equivalent rule). `ProcessBifCtx::port_table` mirrors the

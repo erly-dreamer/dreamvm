@@ -111,6 +111,16 @@ command.
   Charlist}, ...)` now works when the path is an Erlang charlist (list of
   unicode codepoints). OTP's `os:find_executable/1` returns charlists, so
   this is load-bearing for peer and any OTP code that builds exec paths.
+- **Node-wide I/O byte accounting (`io_accounting`)**: feeds
+  `erlang:statistics(io) -> {{input, BytesIn}, {output, BytesOut}}`.
+  `record_output` is called at the `PortTable::write` chokepoint (bytes leaving
+  the VM via `port_command/2`); `record_input` at the `drain_port_messages`
+  chokepoint per delivered `PortMessage::Data` (bytes entering the VM).
+  `dreamvm-interp` reads `io_accounting::totals()` in the `statistics/1`
+  handler. Exact for port-driver traffic; DREAM's `inet`/`file` BIFs bypass the
+  port layer, so their bytes are out of this counter's scope (matching that
+  OTP's `bytes_in/out` cover the port driver layer). Pinned by the
+  `statistics_profile_oracle` differential.
 
 ## Out of scope
 

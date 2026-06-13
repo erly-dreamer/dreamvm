@@ -1630,6 +1630,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
+ "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-persistent-term",

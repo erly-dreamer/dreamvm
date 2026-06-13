@@ -172,6 +172,12 @@ impl PortTable {
             .ports
             .get_mut(&port_id)
             .ok_or_else(Exception::badarg_no_interner)?;
+        // Node-wide `statistics(io)` output accounting: bytes leaving the VM
+        // toward an external program. Counted at the chokepoint regardless of
+        // the sync/trap path `Port::write` takes, before the (possibly broken)
+        // pipe write resolves -- OTP counts the command bytes when accepted by
+        // the port command queue, not on the OS write completion.
+        crate::io_accounting::record_output(data.len());
         port.write(data)
     }
 
@@ -267,6 +273,13 @@ impl PortTable {
         for port in self.ports.values_mut() {
             let msgs = port.drain_messages();
             for msg in msgs {
+                // Node-wide `statistics(io)` input accounting: bytes entering
+                // the VM from an external program, counted once at the single
+                // delivery chokepoint (each `Data` frame is delivered to the
+                // owner exactly once from here).
+                if let PortMessage::Data(bytes) = &msg {
+                    crate::io_accounting::record_input(bytes.len());
+                }
                 out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
         }

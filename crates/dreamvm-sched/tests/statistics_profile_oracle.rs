@@ -1,0 +1,266 @@
+//! Differential oracle: `erlang:statistics(garbage_collection | io)` +
+//! `erlang:system_profile/2` message shapes (v0.6 observability).
+//!
+//! # Purpose
+//!
+//! Pins the OTP 29.0.1 observable SHAPES the observability surface must
+//! reproduce, driven through the full VM stack (`Harness::run_scheduled`):
+//!
+//! - `statistics(garbage_collection)` -> `{NumGcs, WordsReclaimed, 0}` -- a
+//!   3-tuple whose third element is always 0, with node-wide monotone counters.
+//! - `statistics(io)` -> `{{input, In}, {output, Out}}` -- the nested-tuple
+//!   shape with `input` / `output` tag atoms and non-negative byte counts.
+//! - `system_profile(Self, [runnable_procs])` -> `{profile, Pid, Activity,
+//!   Where, Ts}` -- a 5-tuple led by `profile` with an `active`/`inactive`
+//!   activity atom, delivered to the registered profiler process.
+//!
+//! # OTP authority
+//!
+//!   `erts/emulator/beam/erl_bif_info.c::statistics_1`
+//!     (`am_garbage_collection`: `{NumGcs, WordsReclaimed, 0}`; `am_io`:
+//!     `{{input, BytesIn}, {output, BytesOut}}`).
+//!   `erts/emulator/beam/erl_trace.c::profile_runnable_proc`
+//!     (`{profile, Pid, Status, Where, Ts}`, TUPLE5).
+//!
+//! OTP 29.0.1 captured reference (informational, in
+//! `oracles/statistics_profile_oracle.toml`):
+//!   statistics(garbage_collection) -> {352,430476,0} then {375,830898,0}
+//!   statistics(io)                 -> {{input,50},{output,11}}
+//!   system_profile sample          -> {profile,<0.84.0>,active,{erlang,apply,2},
+//!                                       {1781,312433,643368}}
+//!
+//! # ADR 0008
+//!
+//! Real `.beam` fixture (`statistics_profile_probe`) compiled against the
+//! mise-pinned OTP; the test asserts DREAM's output matches the OTP shapes
+//! entry-by-entry. Exact counter values are NOT asserted (node-wide,
+//! timing-dependent; DREAM's port-I/O word/byte scope differs from OTP's
+//! allocator walk -- documented in the dreamvm-gc / dreamvm-port accounting
+//! modules). Shapes and invariants are exact.
+
+use dreamvm_term::{ReprView, Term};
+use dreamvm_test_harness::Harness;
+
+/// Run a zero-arity function of the `statistics_profile_probe` fixture through
+/// the scheduler and return its result term.
+fn run_probe(func: &str) -> Term {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("statistics_profile_probe")
+        .expect("statistics_profile_probe fixture must load cleanly");
+    harness
+        .run_scheduled("statistics_profile_probe", func, &[])
+        .expect_ok()
+}
+
+/// Extract a non-negative integer from a term, panicking with `label` otherwise.
+fn expect_non_neg_int(term: &Term, label: &str) -> i64 {
+    match term.view() {
+        ReprView::Int(n) => {
+            assert!(n >= 0, "{label} must be non-negative, got {n}");
+            n
+        }
+        other => panic!("{label} must be an integer, got: {other:?}"),
+    }
+}
+
+fn atom_str(term: &Term) -> Option<String> {
+    match term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics(garbage_collection) -> {NumGcs, WordsReclaimed, 0}
+// ---------------------------------------------------------------------------
+
+/// The shape is a 3-tuple and the third element is always 0 (OTP hard-codes
+/// it). Asserted for both the before and after snapshots.
+#[test]
+fn statistics_garbage_collection_is_3_tuple_with_zero_third() {
+    let result = run_probe("gc_shape");
+    let (before, after) = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+        other => panic!("gc_shape/0 must return {{Before, After}}, got: {other:?}"),
+    };
+
+    for (label, snap) in [("before", &before), ("after", &after)] {
+        match snap.view() {
+            ReprView::Tuple(e) if e.len() == 3 => {
+                expect_non_neg_int(&e[0], &format!("gc {label} NumGcs"));
+                expect_non_neg_int(&e[1], &format!("gc {label} WordsReclaimed"));
+                let third = expect_non_neg_int(&e[2], &format!("gc {label} third element"));
+                assert_eq!(
+                    third, 0,
+                    "statistics(garbage_collection) third element must be 0 \
+                     (OTP erl_bif_info.c hard-codes it); {label} snapshot"
+                );
+            }
+            other => panic!(
+                "statistics(garbage_collection) must be a 3-tuple \
+                 {{NumGcs, WordsReclaimed, 0}}; {label} snapshot got: {other:?}"
+            ),
+        }
+    }
+}
+
+/// The node-wide counters are monotone: after heap pressure + an explicit
+/// `garbage_collect/0`, both NumGcs and WordsReclaimed are >= the before snap.
+#[test]
+fn statistics_garbage_collection_counters_are_monotone() {
+    let result = run_probe("gc_shape");
+    let (before, after) = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+        other => panic!("gc_shape/0 must return {{Before, After}}, got: {other:?}"),
+    };
+    let triple = |t: &Term| -> (i64, i64) {
+        match t.view() {
+            ReprView::Tuple(e) if e.len() == 3 => (
+                expect_non_neg_int(&e[0], "NumGcs"),
+                expect_non_neg_int(&e[1], "WordsReclaimed"),
+            ),
+            other => panic!("expected gc 3-tuple, got {other:?}"),
+        }
+    };
+    let (gcs_before, words_before) = triple(&before);
+    let (gcs_after, words_after) = triple(&after);
+    assert!(
+        gcs_after >= gcs_before,
+        "NumGcs must be monotone: after ({gcs_after}) >= before ({gcs_before})"
+    );
+    assert!(
+        words_after >= words_before,
+        "WordsReclaimed must be monotone: after ({words_after}) >= before ({words_before})"
+    );
+    // The probe forces an explicit garbage_collect/0 between the two reads, so
+    // at least one collection must have happened node-wide.
+    assert!(
+        gcs_after > gcs_before,
+        "an explicit garbage_collect/0 + heap pressure must advance NumGcs: \
+         after ({gcs_after}) > before ({gcs_before})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics(io) -> {{input, In}, {output, Out}}
+// ---------------------------------------------------------------------------
+
+/// The shape is `{{input, In}, {output, Out}}` with the tag atoms and
+/// non-negative integer byte counts.
+#[test]
+fn statistics_io_has_input_output_nested_tuple_shape() {
+    let result = run_probe("io_shape");
+    match result.view() {
+        ReprView::Tuple(outer) if outer.len() == 2 => {
+            // {input, In}
+            match outer[0].view() {
+                ReprView::Tuple(inp) if inp.len() == 2 => {
+                    assert_eq!(
+                        atom_str(&inp[0]).as_deref(),
+                        Some("input"),
+                        "first nested tuple must be tagged `input`"
+                    );
+                    expect_non_neg_int(&inp[1], "io input bytes");
+                }
+                other => panic!("statistics(io) first element must be {{input, N}}, got {other:?}"),
+            }
+            // {output, Out}
+            match outer[1].view() {
+                ReprView::Tuple(out) if out.len() == 2 => {
+                    assert_eq!(
+                        atom_str(&out[0]).as_deref(),
+                        Some("output"),
+                        "second nested tuple must be tagged `output`"
+                    );
+                    expect_non_neg_int(&out[1], "io output bytes");
+                }
+                other => {
+                    panic!("statistics(io) second element must be {{output, N}}, got {other:?}")
+                }
+            }
+        }
+        other => {
+            panic!("statistics(io) must be {{{{input, In}}, {{output, Out}}}}, got: {other:?}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// system_profile(Self, [runnable_procs]) -> {profile, Pid, Activity, Where, Ts}
+// ---------------------------------------------------------------------------
+
+/// The profiler receives at least one `{profile, Pid, Activity, Where, Ts}`
+/// 5-tuple, led by the `profile` atom, with an `active`/`inactive` activity.
+#[test]
+fn system_profile_runnable_procs_emits_profile_5_tuple() {
+    let result = run_probe("profile_shape");
+    let (count, sample) = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (
+            expect_non_neg_int(&elems[0], "profile count"),
+            elems[1].clone(),
+        ),
+        other => panic!("profile_shape/0 must return {{Count, Sample}}, got: {other:?}"),
+    };
+
+    assert!(
+        count >= 1,
+        "system_profile([runnable_procs]) must emit at least one profile message \
+         for a worker that runs >= 1 scheduler slot; got count={count}"
+    );
+
+    match sample.view() {
+        ReprView::Tuple(e) if e.len() == 5 => {
+            assert_eq!(
+                atom_str(&e[0]).as_deref(),
+                Some("profile"),
+                "profile message must be led by the `profile` atom"
+            );
+            // e[1] is the Pid of the profiled process.
+            assert!(
+                matches!(e[1].view(), ReprView::Pid(_)),
+                "profile message element 2 must be a Pid, got: {:?}",
+                e[1]
+            );
+            // e[2] is the activity atom.
+            let activity = atom_str(&e[2]);
+            assert!(
+                matches!(activity.as_deref(), Some("active") | Some("inactive")),
+                "profile activity must be `active` or `inactive`, got: {activity:?}"
+            );
+            // e[3] is {M,F,A} or 0.
+            match e[3].view() {
+                ReprView::Tuple(mfa) if mfa.len() == 3 => {
+                    assert!(
+                        matches!(mfa[0].view(), ReprView::Atom(_)),
+                        "MFA module must be an atom"
+                    );
+                    assert!(
+                        matches!(mfa[1].view(), ReprView::Atom(_)),
+                        "MFA function must be an atom"
+                    );
+                    expect_non_neg_int(&mfa[2], "MFA arity");
+                }
+                ReprView::Int(0) => { /* OTP's no-current-MFA fallback */ }
+                other => panic!(
+                    "profile `where` must be {{M,F,A}} or 0 (OTP am_undefined -> 0), got: {other:?}"
+                ),
+            }
+            // e[4] is the timestamp; default NOW form is a {Mega, Sec, Micro} triple.
+            match e[4].view() {
+                ReprView::Tuple(ts) if ts.len() == 3 => {
+                    for (i, c) in ts.iter().enumerate() {
+                        expect_non_neg_int(c, &format!("profile NOW timestamp element {i}"));
+                    }
+                }
+                other => panic!(
+                    "profile timestamp (default NOW form) must be a {{Mega, Sec, Micro}} triple, \
+                     got: {other:?}"
+                ),
+            }
+        }
+        other => panic!(
+            "profile sample must be a 5-tuple {{profile, Pid, Activity, Where, Ts}}, got: {other:?}"
+        ),
+    }
+}

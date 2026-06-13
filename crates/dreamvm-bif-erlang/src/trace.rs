@@ -1238,6 +1238,22 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     Ok(prev)
 }
 
+/// Read the currently-registered system profiler target, if any.
+///
+/// Returns `(ProfilerPid, Options)` where `Options` is the raw options list
+/// passed to `system_profile/2` (e.g. `[runnable_procs, scheduler, timestamp]`).
+/// The profile *emitter* (`crate::system_profile`) resolves the requested
+/// activities and timestamp type from the option list and builds the
+/// `{profile, ...}` messages. Kept here so the `SYSTEM_PROFILE` store stays a
+/// single source of truth.
+pub fn system_profile_target() -> Option<(ErlPid, Term)> {
+    profile_store()
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|(pid, opts)| (pid.clone(), opts.clone()))
+}
+
 // ---------------------------------------------------------------------------
 // system_monitor/0,1,2 -- store config, no-op effect + parsed snapshot
 // ---------------------------------------------------------------------------

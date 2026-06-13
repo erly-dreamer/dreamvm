@@ -41,8 +41,10 @@
 
 mod heap;
 mod hook;
+mod node_accounting;
 mod stats;
 
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
+pub use node_accounting::{record_gc, totals as gc_totals};
 pub use stats::GcStats;

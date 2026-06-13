@@ -1,0 +1,74 @@
+# Differential oracle for erlang:statistics(garbage_collection | io) and
+# erlang:system_profile/2 message shapes (v0.6 observability).
+#
+# Curated input set manually verified against OTP 29.0.1 (the mise.toml pin).
+# The fixture is statistics_profile_probe.beam (sources/statistics_profile_probe.erl).
+#
+# IMPORTANT: Do not hand-edit oracle values to make a failing test pass. If
+# DREAM diverges from the SHAPES pinned here, fix DREAM. If OTP behaviour
+# changed (version bump), review the diff explicitly. See ADR 0008.
+#
+# ---------------------------------------------------------------------------
+# OTP authority (source citations)
+#
+#   statistics(garbage_collection) -> {NumGcs, WordsReclaimed, 0}
+#     erts/emulator/beam/erl_bif_info.c::statistics_1 (am_garbage_collection
+#     arm). The third element is hard-coded 0 (historically "calls", unused).
+#
+#   statistics(io) -> {{input, BytesIn}, {output, BytesOut}}
+#     erts/emulator/beam/erl_bif_info.c::statistics_1 (am_io arm) sums the
+#     global bytes_in / bytes_out aggregates.
+#
+#   system_profile(Pid, [runnable_procs]) emits, per runnable transition:
+#     {profile, Pid, Activity, {M,F,A} | 0, Ts}      (TUPLE5)
+#     erts/emulator/beam/erl_trace.c::profile_runnable_proc. Activity is
+#     `active` (scheduled in) or `inactive` (scheduled out). Ts defaults to the
+#     NOW triple {MegaSecs, Secs, MicroSecs} (erts_system_profile_ts_type
+#     default ERTS_TRACE_FLG_NOW_TIMESTAMP, erl_process.c:450).
+#
+#   system_profile(Pid, [scheduler]) emits:
+#     {profile, scheduler, SchedulerId, Activity, ActiveCount, Ts}  (TUPLE6)
+#     erts/emulator/beam/erl_trace.c::profile_scheduler.
+#
+# ---------------------------------------------------------------------------
+# OTP 29.0.1 captured reference (probe at /tmp, this session)
+#
+#   statistics(garbage_collection) -> {352,430476,0} then {375,830898,0}
+#     after a lists:seq(1,200000) + garbage_collect(). Third element 0 in both;
+#     NumGcs and WordsReclaimed both strictly grew.
+#   statistics(io)                 -> {{input,50},{output,11}}
+#   system_profile sample          -> {profile,<0.84.0>,active,{erlang,apply,2},
+#                                       {1781,312433,643368}}
+#     (20 profile messages collected over a 50ms busy worker window.)
+#
+# ---------------------------------------------------------------------------
+# ORACLE CONTRACT (asserted by statistics_profile_oracle.rs)
+#
+# These are SHAPE + INVARIANT assertions, not exact-value (the counters are
+# node-wide and timing-dependent; DREAM's port-I/O scope differs from OTP's
+# allocator-walk word count -- see dreamvm-gc::node_accounting +
+# dreamvm-port::io_accounting module docs).
+
+[garbage_collection]
+# statistics(garbage_collection) -> {NumGcs, WordsReclaimed, 0}
+arity = 3
+third_element_always_zero = true
+# After heap pressure + garbage_collect, the node-wide counters are monotone.
+num_gcs_monotone = true
+words_reclaimed_monotone = true
+
+[io]
+# statistics(io) -> {{input, In}, {output, Out}}
+input_tag = "input"
+output_tag = "output"
+# Both byte counts are non-negative integers.
+counts_non_negative = true
+
+[system_profile.runnable_procs]
+# {profile, Pid, Activity, Where, Ts}
+tuple_arity = 5
+head_atom = "profile"
+# Activity is one of these atoms.
+activities = ["active", "inactive"]
+# DREAM emits at least one profile message for a worker that runs >= 1 slot.
+emits_at_least_one = true

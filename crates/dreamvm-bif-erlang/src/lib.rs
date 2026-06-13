@@ -66,6 +66,7 @@ mod rand_mod;
 mod re;
 pub mod seq_trace;
 pub(crate) mod stdlib;
+pub mod system_profile;
 mod term_to_binary;
 pub(crate) mod time_calendar;
 pub mod trace;

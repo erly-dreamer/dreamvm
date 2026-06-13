@@ -380,6 +380,40 @@ impl Scheduler {
             );
         }
 
+        // system_profile(runnable_procs / scheduler) schedule-IN hook.
+        //
+        // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process is
+        // scheduled in (`profile_runnable_proc(p, am_active)`,
+        // `erl_process.c:6992`/`7104`) and `{profile, scheduler, Id, active,
+        // ActiveCount, Ts}` when the scheduler picks up work
+        // (`profile_scheduler(_, am_active)`, `erl_process.c:8102`). DREAM is
+        // single-scheduler: the slot boundary IS the schedule-in point, and the
+        // active scheduler count is 1 while a slot runs. Computed here while
+        // `task` is still borrowed; the `where` MFA is an owned Term so the emit
+        // (which borrows `self.table`, disjoint from `self.pool`) is valid. The
+        // `runnable_procs` check is gated on a registered profiler so the hot
+        // path is free.
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active() {
+            let module = task
+                .interp
+                .dispatch_module
+                .as_deref()
+                .unwrap_or(&*task.module);
+            let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
+            dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                &mut self.table,
+                &erl_pid,
+                "active",
+                where_term,
+            );
+        }
+        dreamvm_bif_erlang::system_profile::emit_scheduler(
+            &mut self.table,
+            self.id.get(),
+            "active",
+            1,
+        );
+
         // Drive the process for one slot via the dispatcher.
         // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
         // process table. The block scope ensures `proc_ctx` (and thus the
@@ -586,6 +620,42 @@ impl Scheduler {
                 );
             }
         }
+
+        // system_profile(runnable_procs / scheduler) schedule-OUT hook.
+        //
+        // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
+        // {M,F,A}|0, Ts}` when the process is scheduled out
+        // (`profile_runnable_proc(p, am_inactive)`, `erl_process.c:6817`/`7294`)
+        // and `{profile, scheduler, Id, inactive, 0, Ts}` when the scheduler
+        // releases the slot (`profile_scheduler(_, am_inactive)`,
+        // `erl_process.c:7863`). The MFA is the function the process is suspended
+        // at this slot end. The PCB is still live here (exit_process runs later
+        // in the result match), so reading the IP is valid even for a process
+        // that finished its work this slot.
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active() {
+            let where_term = if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                let module = task
+                    .interp
+                    .dispatch_module
+                    .as_deref()
+                    .unwrap_or(&*task.module);
+                mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
+            } else {
+                atom_undefined_from_table(&self.env.atom_table)
+            };
+            dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                &mut self.table,
+                &erl_pid,
+                "inactive",
+                where_term,
+            );
+        }
+        dreamvm_bif_erlang::system_profile::emit_scheduler(
+            &mut self.table,
+            self.id.get(),
+            "inactive",
+            0,
+        );
 
         // Scheduler wall-time accumulation (task #120).
         //
@@ -1048,7 +1118,12 @@ impl Scheduler {
                 let should_gc = proc.heap.young_full() || explicit_gc;
                 if should_gc {
                     let hook = ForceCloseResourceDropHook;
-                    proc.heap.gc_minor(&roots, Some(&hook));
+                    let stats = proc.heap.gc_minor(&roots, Some(&hook));
+                    // Fold this pass into the node-wide aggregate read by
+                    // `erlang:statistics(garbage_collection)` -> `{NumGcs,
+                    // WordsReclaimed, 0}`. `gc_minor` may escalate to a major
+                    // sweep internally; either way it is one observable pass.
+                    dreamvm_gc::record_gc(&stats);
                     did_gc_cell.set(true);
                 }
                 gc_elapsed = gc_start.elapsed();

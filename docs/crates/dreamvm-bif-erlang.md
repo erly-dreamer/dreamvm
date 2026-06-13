@@ -1042,8 +1042,16 @@ Keys implemented:
   nanoseconds; not a real reduction count -- satisfies callers that assert
   non-negative + monotonic).
 - `context_switches` -> `{N, 0}` (process table length proxy).
-- `garbage_collection` -> `{0, 0, 0}` (GC aggregate not yet collected).
-- `io` -> `{{input, 0}, {output, 0}}` (no byte counters yet).
+- `garbage_collection` -> `{NumGcs, WordsReclaimed, 0}` from the node-wide
+  aggregate in `dreamvm-gc::node_accounting` (recorded at the scheduler GC
+  trigger site). "Words" == reclaimed `Term` cells (1 machine word each under
+  DREAM's NaN-boxed packing -- a faithful unit, see the module docs); the third
+  element is always 0 per OTP `erl_bif_info.c`.
+- `io` -> `{{input, BytesIn}, {output, BytesOut}}` from the node-wide port byte
+  counters in `dreamvm-port::io_accounting` (recorded at the port write +
+  drain chokepoints). Exact for port-driver traffic; DREAM's `inet`/`file` BIFs
+  bypass the port layer and are out of this counter's scope (documented in the
+  module).
 - `run_queue` -> process table length.
 - `run_queue_lengths` / `run_queue_lengths_all` -> `[N]` (single-scheduler).
 - `active_tasks` / `active_tasks_all` / `total_active_tasks` /
@@ -1433,8 +1441,20 @@ mailbox, returns Ref.
 `{trace, Tracee, call, {M, F, Args}}` to the tracer. The `TRACE_ARITY_ONLY`
 flag substitutes `Arity` for `[Args]` in the tuple.
 
-**`system_profile/0,2`.** Store and read config in `SYSTEM_PROFILE` global.
-No events emitted yet (deferred).
+**`system_profile/0,2`.** Store and read config in `SYSTEM_PROFILE` global
+(`src/trace.rs`); `system_profile_target()` exposes the registered
+`(ProfilerPid, Options)` for the emitter. The emitter lives in
+`src/system_profile.rs` and is driven by `dreamvm-sched` at the slot
+schedule-in / schedule-out boundaries: `emit_runnable_proc` fires
+`{profile, Pid, active|inactive, {M,F,A}|0, Ts}` (TUPLE5,
+`erl_trace.c::profile_runnable_proc`) when `runnable_procs` is requested, and
+`emit_scheduler` fires `{profile, scheduler, Id, active|inactive, Count, Ts}`
+(TUPLE6, `profile_scheduler`) when `scheduler` is requested. `Ts` defaults to
+the NOW triple `{Mega, Sec, Micro}`; `monotonic_timestamp` /
+`strict_monotonic_timestamp` options select the alternate forms (shared
+`crate::trace::timestamp_term`). `exclusive` and `runnable_ports` are OUT --
+DREAM has no port scheduler. Pinned by the `statistics_profile_oracle`
+differential (`dreamvm-sched/tests`).
 
 **`system_monitor/0,1,2`.** Store and read config in `SYSTEM_MONITOR` global.
 `erts_internal:system_monitor/1` (called by `erlang:system_monitor/0`) now

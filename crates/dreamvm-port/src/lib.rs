@@ -25,6 +25,7 @@
 #![warn(missing_docs)]
 
 mod dispatch;
+pub mod io_accounting;
 pub mod ops;
 mod port;
 mod port_id;

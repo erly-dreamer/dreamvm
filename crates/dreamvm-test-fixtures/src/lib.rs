@@ -99,6 +99,10 @@ static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.bea
 // so the oracle test can assert correctness + accounting monotonicity.
 static GC_STATS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gc_stats_probe.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
+// v0.6 observability: statistics(garbage_collection | io) + system_profile/2
+// shape probe for the differential oracle (statistics_profile_oracle.rs).
+static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/statistics_profile_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
@@ -956,6 +960,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
+        // v0.6 observability: statistics(gc|io) + system_profile shape probe.
+        "statistics_profile_probe" => STATISTICS_PROFILE_PROBE_BEAM,
         // v0.6 system_monitor production hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
@@ -1211,6 +1217,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "select_arity_test",
         "seq_trace_events",
         "sieve",
+        "statistics_profile_probe",
         "system_monitor_large_heap",
         "system_monitor_long_gc",
         "system_monitor_long_message_queue",

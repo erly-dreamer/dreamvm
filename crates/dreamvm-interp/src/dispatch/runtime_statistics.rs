@@ -113,23 +113,38 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let n = ctx.table.len() as i64;
             Some(tuple(vec![int(n), int(0)]))
         }
-        // `{NumGcs, WordsReclaimed, 0}` -- GC aggregate not yet tracked.
-        // Returns zeros with a one-time debug log.
+        // `{NumGcs, WordsReclaimed, 0}` -- node-wide GC aggregate.
+        //
+        // OTP: `erl_bif_info.c::statistics_1` (`am_garbage_collection` arm)
+        // reads the global `garbage_collection.{no,reclaimed}` counters and
+        // hard-codes the third element to 0 (historically "calls", now unused).
+        //
+        // DREAM's `dreamvm_gc::gc_totals()` returns `(num_gcs, words_reclaimed)`
+        // accumulated at the scheduler's GC trigger site. "Words" == reclaimed
+        // `Term` cells, each one machine word under DREAM's NaN-boxed packing
+        // (see `dreamvm-gc::node_accounting` module docs for the faithful-unit
+        // mapping and the boxed-payload nuance).
         "garbage_collection" => {
-            tracing::debug!(
-                "erlang:statistics(garbage_collection): GC aggregate not tracked; \
-                 returning {{0,0,0}}. Wire dreamvm-gc aggregate counters when needed."
-            );
-            Some(tuple(vec![int(0), int(0), int(0)]))
+            let (num_gcs, words_reclaimed) = dreamvm_gc::gc_totals();
+            Some(tuple(vec![
+                int(num_gcs as i64),
+                int(words_reclaimed as i64),
+                int(0),
+            ]))
         }
-        // `{{input, Bytes}, {output, Bytes}}` -- I/O byte counters absent at v0.6.
+        // `{{input, TotalBytesIn}, {output, TotalBytesOut}}` -- node-wide port
+        // I/O byte counters.
+        //
+        // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
+        // `bytes_in` / `bytes_out` aggregates. DREAM's
+        // `dreamvm_port::io_accounting::totals()` accumulates bytes at the port
+        // write (output) and drain (input) chokepoints. Exact for port-driver
+        // traffic; DREAM's `inet`/`file` BIFs bypass the port layer and are out
+        // of scope for this counter (see io_accounting module docs).
         "io" => {
-            tracing::debug!(
-                "erlang:statistics(io): I/O byte counters absent; returning zeros. \
-                 Add when an io_server tracks byte throughput."
-            );
-            let input = tuple(vec![atom("input"), int(0)]);
-            let output = tuple(vec![atom("output"), int(0)]);
+            let (bytes_in, bytes_out) = dreamvm_port::io_accounting::totals();
+            let input = tuple(vec![atom("input"), int(bytes_in as i64)]);
+            let output = tuple(vec![atom("output"), int(bytes_out as i64)]);
             Some(tuple(vec![input, output]))
         }
         // `RunQueueLength` -- proxy: process table length.
