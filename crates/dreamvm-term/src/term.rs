@@ -487,6 +487,27 @@ impl Term {
         Term(tagged::boxed_alloc(b))
     }
 
+    /// The number of `Term` references that share this term's boxed heap cell --
+    /// the count of outer holders.
+    ///
+    /// Under the default / `safe-cons-box` build (`Box`-RAII) this is always `1`
+    /// (every boxed payload has exactly one owner; `Clone` deep-copies). Under the
+    /// C4 copying-collector flip (`unsafe-arena`, `Arc<Boxed>` -- design section
+    /// 9.11) a `Clone` SHARES the box (an `Arc` bump), so N `Term`s can name one
+    /// cell, and this returns the outer `Arc` strong count. For a non-boxed term
+    /// (immediate / cons) it is `1`.
+    ///
+    /// The resource-close hook (`dreamvm-gc`) gates on this so a `Resource`'s
+    /// destructor fires only when the LAST `Term` reference to its box is
+    /// collected, never per shared dead cell (SE-12).
+    #[inline]
+    pub fn boxed_strong_count(&self) -> usize {
+        // `boxed_strong_count` is a safe facade: it reads the count without
+        // consuming the reference (it `forget`s its transient handle), and
+        // returns `1` for non-boxed words. See `tagged::boxed_strong_count`.
+        tagged::boxed_strong_count(self.0)
+    }
+
     /// Consume this term, projecting it as an owned [`ReprOwned`].
     ///
     /// Retained name for the call sites that destructure a term by value.

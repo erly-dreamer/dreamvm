@@ -266,6 +266,33 @@ unsafe fn cons_ptr(w: u64) -> *mut ConsCell {
 /// exposure, so the later `with_exposed_provenance_mut` recovery in
 /// [`boxed_ptr`] is sound. The tag is OR-ed into the known-zero low 3 bits of
 /// the 8-aligned address -- no pointer-to-int `as` cast, no provenance loss.
+///
+/// Two lifetime disciplines, selected by the ADR-0009 `unsafe-arena` flip:
+///
+/// - **Default / `safe-cons-box` (flip OFF):** `Box`-RAII -- one owner, freed by
+///   the single `Term::Drop` that consumes it (`boxed_take` -> `Box::from_raw`).
+/// - **`unsafe-arena` (flip ON, C4 design section 9.11 option a):** `Arc<Boxed>`
+///   -- the payload is reference-counted. Cons cells move, word-copy-share
+///   (`clone_word`'s `TAG_CONS` arm is a word copy), and are reclaimed in bulk by
+///   the Cheney scan, so a boxed payload reachable from a cons head can be
+///   referenced by more than one cell / register with no single well-defined
+///   `Box`-RAII owner. Refcounting removes the "freed while still referenced"
+///   premise (9.11.1): the payload frees only at strong-count zero. This is OTP's
+///   `sweep_off_heap` refc-the-off-heap-objects model (`erl_gc.c:3001-3074`)
+///   applied uniformly to DREAM's boxed set. A fresh `boxed_alloc` always starts
+///   at strong_count == 1; sharing happens only via `clone_word`'s `TAG_BOXED`
+///   arm (an `Arc` increment), NEVER across a process boundary (`deep_copy_word`
+///   makes a fresh box -- SE-10).
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
+    let addr = std::sync::Arc::into_raw(std::sync::Arc::new(b)).expose_provenance();
+    (addr as u64) | TAG_BOXED
+}
+
+/// `Box`-RAII variant of [`boxed_alloc`] (flip OFF -- the default + `safe-cons-box`).
+/// See the `unsafe-arena` variant for the refcounted form.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
 #[inline]
 pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
     let addr = Box::into_raw(Box::new(b)).expose_provenance();
@@ -386,15 +413,170 @@ pub(crate) unsafe fn cons_mut<'a>(w: u64) -> &'a mut ConsCell {
     unsafe { &mut *cons_ptr(w) }
 }
 
-/// Take ownership of a boxed payload, freeing the allocation.
+/// Consume one reference to a boxed payload and yield the owned [`Boxed`] value,
+/// releasing this reference's claim on the allocation.
 ///
 /// # Safety
-/// `w` is a live `0b000` boxed word, consumed EXACTLY ONCE, never used after.
+/// `w` is a live `0b000` boxed word; THIS reference is consumed EXACTLY ONCE and
+/// `w` is never used by this owner again.
+///
+/// Two disciplines (the ADR-0009 `unsafe-arena` flip):
+///
+/// - **Default / `safe-cons-box`:** the word is the sole `Box`-RAII owner;
+///   `Box::from_raw` reclaims the exact allocation `boxed_alloc` produced and
+///   moves the payload out.
+/// - **`unsafe-arena` (C4 9.11):** the word is one `Arc<Boxed>` reference.
+///   `Arc::from_raw` reclaims THIS reference. If it was the last
+///   (`Arc::into_inner` succeeds) the payload moves out and the allocation frees.
+///   If shared (refcount was > 1) we cannot move out -- `clone_boxed` the still-
+///   shared payload (deep clone; `Arc`/value semantics identical to the RAII
+///   path's `Box::from_raw` move, by `into_owned`'s value-projection contract)
+///   and let the recovered `Arc` drop, decrementing for the siblings. Either way
+///   the allocation frees only at strong-count zero (9.11.1), so a word-copy-
+///   shared sibling cell / register / surviving cons head cannot dangle.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
+    // SAFETY: by the fn contract `w` is a live boxed word and THIS reference is
+    // consumed once; `Arc::from_raw` reclaims exactly the reference `boxed_alloc`
+    // / `clone_word` (an `Arc` increment) handed out, restoring the `Arc`'s
+    // ownership of this strong count.
+    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+    match std::sync::Arc::into_inner(arc) {
+        // Sole owner: move the payload out, the `Arc` allocation frees.
+        Some(payload) => payload,
+        // Shared: deep-clone the still-live payload; the `into_inner`-consumed
+        // `Arc` already decremented this reference, so the siblings keep theirs.
+        None => {
+            // SAFETY: `w` is still a live boxed word (other `Arc` refs hold it
+            // alive); the borrow ends before this fn returns.
+            let payload = unsafe { boxed_ref(w) };
+            clone_boxed(payload)
+        }
+    }
+}
+
+/// `Box`-RAII variant of [`boxed_take`] (flip OFF). The word is the sole owner.
+///
+/// # Safety
+/// As the `unsafe-arena` variant; the word is the sole `Box`-RAII owner.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
 #[inline]
 pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
     // SAFETY: by the fn contract `w` is a live boxed word consumed once;
     // `Box::from_raw` reclaims the exact allocation `boxed_alloc` produced.
     unsafe { *Box::from_raw(boxed_ptr(w)) }
+}
+
+/// Release ONE reference to a boxed payload (the `Drop` boxed arm). Flip OFF:
+/// the word is the sole `Box`-RAII owner -- free it and run the payload's `Drop`.
+/// Flip ON (C4 9.11): decrement the `Arc`; the payload (and its inner
+/// `Resource`/`BitBinary` `Arc`, SE-12) frees only at strong-count zero, so a
+/// word-copy-shared sibling cell / register / surviving cons head stays valid.
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word; THIS reference is released EXACTLY ONCE and
+/// not used by this owner again.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+unsafe fn boxed_drop(w: u64) {
+    // SAFETY: by the fn contract `w` is a live boxed word; `Arc::from_raw`
+    // reclaims exactly the strong reference this word represents. Dropping the
+    // recovered `Arc` decrements it and -- at zero -- frees the `Boxed` (running
+    // its own `Drop`, which decrements any inner `Arc`, SE-12).
+    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+    drop(arc);
+}
+
+/// `Box`-RAII variant of [`boxed_drop`] (flip OFF). The word is the sole owner.
+///
+/// # Safety
+/// As the `unsafe-arena` variant; the word is the sole `Box`-RAII owner.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+#[inline]
+unsafe fn boxed_drop(w: u64) {
+    // SAFETY: by the fn contract `w` is a live, solely-owned boxed word;
+    // `boxed_take` -> `Box::from_raw` frees it exactly once. The taken payload's
+    // own `Drop` then runs (inner `Arc` decrements for `Resource`/`BitBinary`).
+    let payload = unsafe { boxed_take(w) };
+    drop(payload);
+}
+
+/// Produce another owned reference to the boxed payload `w` names (the `Clone`
+/// boxed arm). Flip OFF: a fresh, INDEPENDENT deep-copied `Box` (the pre-N3
+/// per-variant `Clone`). Flip ON (C4 9.11): the SAME `Arc` word with its strong
+/// count incremented -- two `Term`s sharing one intra-process boxed payload, the
+/// new normal under word-copy cons `Clone`. NEVER crosses a process boundary
+/// (that path is `deep_copy_word`, which always makes a fresh box -- SE-10).
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word; the returned word is a new owned reference
+/// the caller must eventually release via `boxed_drop` / `Term::Drop`.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+unsafe fn boxed_clone_word(w: u64) -> u64 {
+    // SAFETY: by the fn contract `w` is a live boxed word. `increment_strong_count`
+    // bumps the `Arc`'s count for the same allocation without materialising an
+    // owned `Arc` (so no transient `Arc` to drop); the returned word names the
+    // SAME payload and is byte-identical to `w` -- intra-process sharing.
+    unsafe {
+        std::sync::Arc::increment_strong_count(boxed_ptr(w) as *const Boxed);
+    }
+    w
+}
+
+/// `Box`-RAII variant of [`boxed_clone_word`] (flip OFF): a fresh deep copy.
+///
+/// # Safety
+/// `w` is a live `0b000` boxed word borrowed (not consumed) for the clone.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+#[inline]
+unsafe fn boxed_clone_word(w: u64) -> u64 {
+    // SAFETY: by the fn contract `w` is a live boxed word; `boxed_ref`'s borrow
+    // ends before `boxed_alloc` returns the fresh, independent box.
+    let payload = unsafe { boxed_ref(w) };
+    boxed_alloc(clone_boxed(payload))
+}
+
+/// How many `Term` references share the boxed payload `w` names -- the number of
+/// outer holders of this heap cell.
+///
+/// - **Flip OFF (`Box`-RAII):** always `1`. A `Box`-owned payload has exactly one
+///   `Term` owner; a `Clone` deep-copies, so two `Term`s never share one box.
+/// - **Flip ON (`Arc<Boxed>`, C4 9.11):** the outer `Arc` strong count. Under
+///   word-copy cons `Clone` (SE-5) and `clone_word`'s `TAG_BOXED` arm, N `Term`s
+///   can share ONE `Arc<Boxed>` cell (intra-process). This is the count the
+///   resource-close hook gates on (`hook.rs`): a `Resource`'s destructor must
+///   fire only when the LAST `Term` reference to its box drops, NOT per dead
+///   cell -- otherwise a shared box reclaimed via one sibling closes the resource
+///   out from under the surviving sibling (SE-12 / the hook's last-reference
+///   contract). For a non-boxed word the count is `1` (an immediate / cons is not
+///   a refcounted boxed payload).
+///
+/// SAFE facade (the unsafe deref is discharged internally, same posture as
+/// [`clone_word`] / [`drop_word`]): `w` is a valid `Term` word the caller owns.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn boxed_strong_count(w: u64) -> usize {
+    if w & TAG_MASK != TAG_BOXED {
+        return 1;
+    }
+    // SAFETY: `w` is a live boxed word the caller owns. Reconstruct the `Arc` to
+    // read its strong count WITHOUT consuming this reference: `Arc::strong_count`
+    // borrows, then `forget` releases the reconstructed handle so the strong
+    // count is unchanged on return.
+    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+    let count = std::sync::Arc::strong_count(&arc);
+    std::mem::forget(arc);
+    count
+}
+
+/// `Box`-RAII variant of [`boxed_strong_count`] (flip OFF): always `1` (a
+/// `Box`-owned payload has exactly one `Term` owner). SAFE: no deref.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+#[inline]
+pub(crate) fn boxed_strong_count(_w: u64) -> usize {
+    1
 }
 
 /// Take ownership of a cons cell, freeing the allocation, yielding (head, tail).
@@ -470,10 +652,11 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 pub(crate) fn drop_word(w: u64) {
     match w & TAG_MASK {
         TAG_BOXED => {
-            // SAFETY: a `0b000` word here is a live boxed allocation reached
-            // exactly once via the owning Term's Drop; `boxed_take` frees it.
-            let payload = unsafe { boxed_take(w) };
-            drop(payload); // the payload's own Drop runs (Arc decrements, etc.)
+            // SAFETY: a `0b000` word here is a live boxed allocation; THIS owning
+            // `Term`'s `Drop` releases exactly one reference. `boxed_drop` frees
+            // the payload (flip OFF: the sole `Box`; flip ON: at strong-count
+            // zero, decrementing the `Arc` otherwise -- 9.11).
+            unsafe { boxed_drop(w) };
         }
         // C4 copying-collector flip (C2 component 2, design section 9.3.2): cons
         // `Drop` is a TOTAL no-op. A cons cell going out of scope on the
@@ -514,12 +697,11 @@ pub(crate) fn drop_word(w: u64) {
 /// collect-heads-then-fold clone) so a long list does not blow the stack.
 pub(crate) fn clone_word(w: u64) -> u64 {
     match w & TAG_MASK {
-        TAG_BOXED => {
-            // SAFETY: `w` is a live boxed word borrowed (not consumed) for the
-            // duration of the clone; `boxed_ref`'s borrow ends before return.
-            let payload = unsafe { boxed_ref(w) };
-            boxed_alloc(clone_boxed(payload))
-        }
+        // SAFETY: `w` is a live boxed word; `boxed_clone_word` produces another
+        // owned reference to the SAME payload word (flip OFF: a fresh deep-copied
+        // `Box`; flip ON: the same `Arc` word with its strong count bumped --
+        // intra-process sharing, SE-10/9.11.2 #1).
+        TAG_BOXED => unsafe { boxed_clone_word(w) },
         // C4 copying-collector flip (C2 component 2, design section 9.3.3): cons
         // `Clone` is the verbatim tagged word -- two `Term`s pointing at one cons
         // cell is the intended shared state; the GC trace decides lifetime. This

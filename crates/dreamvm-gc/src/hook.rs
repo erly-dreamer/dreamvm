@@ -154,15 +154,26 @@ impl ResourceDropHook for ForceCloseResourceDropHook {
     /// normally when the GC drops the `Term` value.
     fn on_term_dropped(&self, term: &Term) {
         if let ReprView::Resource(resource_ref) = term.view() {
-            // Last-reference gate: only the final holder runs the destructor.
-            // `strong_count() == 1` means the only remaining `Arc` is the one
-            // held by this term -- which the GC drops immediately after this
-            // hook returns. If another process's term copy or the inet/ssl
-            // resource-table `Resource<T>` clone is still alive, count is > 1 and
-            // we leave the resource open; the genuine last drop closes it.
-            // (A trapping driver task holds only the inner-half `Arc`, a
-            // separate refcount, so it does not figure into this count.)
-            if resource_ref.strong_count() == 1 {
+            // Last-reference gate: only the final holder runs the destructor. TWO
+            // refcount layers must both be at their floor (C4 `Arc<Boxed>` flip,
+            // SE-12):
+            //
+            // - The OUTER `Arc<Boxed>` count (`term.boxed_strong_count()`): under
+            //   the flip a `Term::clone` SHARES the box (an `Arc` bump), so N
+            //   `Term`s can name ONE `Boxed::Resource` cell holding ONE
+            //   `ResourceRef`. If a shared dead cell is reclaimed while a sibling
+            //   cell still names the box, closing now would tear the resource out
+            //   from under the sibling. `boxed_strong_count() == 1` means this is
+            //   the last `Term` reference to the box -- the box frees right after
+            //   the GC drops this `Term`. (Flip OFF this is always `1`; the gate
+            //   reduces to the inner count, preserving the pre-flip behaviour.)
+            // - The INNER `ResourceRef` count (`resource_ref.strong_count()`):
+            //   another process's term copy (a `deep_copy`, which clones the inner
+            //   `Arc`) or the inet/ssl resource-table `Resource<T>` clone keeps the
+            //   inner count > 1; the genuine last drop closes it. (A trapping
+            //   driver task holds only the inner-half `Arc`, a separate refcount,
+            //   so it does not figure into this count.)
+            if term.boxed_strong_count() == 1 && resource_ref.strong_count() == 1 {
                 resource_ref.close();
             }
         }

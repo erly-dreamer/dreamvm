@@ -198,14 +198,41 @@ R-series sequencing:
    gets cheaper -- `Arc` bump vs deep copy). Miri-validated by a focused
    prototype: the `Arc`-shared-sibling + interior-rewrite + free-at-zero shape is
    UB-clean, while the negative control (today's `Box`-no-refcount) is the
-   measured dangling-pointer UAF. **Remaining build: C3 (the `Arc` refcount swap
-   behind `unsafe-arena`, flip-OFF byte-identical) gated by the full ADR-0008
-   differential GREEN on all ~20 binaries + the criterion re-confirm
-   (sieve still ~25x, ring flat, fib no regression) + the C3 Miri obligations
-   (shared-box-survives-sibling-drop, last-ref-fires-hook-once,
-   interior-rewrite-on-refcount>1, no-cross-boundary-Arc-share); then C4 flips
-   default-ON.** Full record in `docs/design/c4-copying-collector.md`
-   sections 9.10.1 + 9.11.
+   measured dangling-pointer UAF.
+
+   **C3 (the `Arc<Boxed>` refcount swap) is now BUILT + MEASURED behind
+   `unsafe-arena` (default OFF, byte-identical default build); it closes 6 of the
+   residual 7, but the flip STAYS default-OFF on ONE distinct, pre-existing
+   minor-GC relocation bug (`docs/design/c4-copying-collector.md` section
+   9.11.7).** The swap is the boxed arms of `boxed_alloc`/`clone_word`/`drop_word`/
+   `boxed_take` only (`Arc::into_raw` / `increment_strong_count` share /
+   `decrement` free-at-zero / `into_inner`-or-`clone_boxed` take); the
+   immediate-int + cons hot-path arms are byte-identical, and `deep_copy_word`
+   (the cross-boundary `copy_into`) STAYS a deep copy so no `Arc` crosses a
+   process boundary (SE-10). The resource-close hook needed a two-layer gate
+   (SE-12 as built): under the flip a `Term::clone` shares the OUTER `Arc<Boxed>`
+   without cloning the inner `ResourceRef`, so the hook gates on
+   `term.boxed_strong_count() == 1` (outer, the new safe facade) AND
+   `resource_ref.strong_count() == 1` (inner) -- `1`/inner-only under flip-OFF,
+   preserving pre-flip behaviour. **The four C3 Miri obligations + the existing
+   collector/arena suites are UB-clean.** The full ADR-0008 differential under the
+   flip is **53 of 54 GREEN** -- inets x2, phase4_elixir_boot, tprof, and the
+   dream_erl REPL pair now PASS (the SIGSEGV/wild-tag UAF class is GONE). The
+   criterion re-confirms the lever is intact: **sieve N=2000 235ms->12ms (~25x
+   compute-subtracted), ring 1M-hops flat (169->169), fib(35) ~11% faster
+   (3211->2851, no regression).** The one failure --
+   `compile_forms_probe::compile_file` (the full OTP `compile:file/2` inside
+   DREAM) -- is a DISTINCT bug: a VALUE divergence in `erl_features:keywords`
+   ("unknown feature") during a Cheney **minor** collection. Root-caused
+   precisely: it FAILS on the pre-C3 base under the flip (not introduced by C3,
+   the same binary 9.10.1 flagged as a deterministic divergence), PASSES with the
+   arena GC disabled (it is a relocation bug, not an alloc-path or non-GC
+   difference), and STILL fails with major GC disabled (isolated to the MINOR
+   path -- the in-place old-region scan for old->young pointers / the box-interior
+   walk during a minor collection). **Next: C5 -- the minor-GC
+   intergenerational/box-interior relocation bug; when it closes the differential
+   to 54/54, C4 (the default flip) ships unchanged from the design.** Full record
+   in `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

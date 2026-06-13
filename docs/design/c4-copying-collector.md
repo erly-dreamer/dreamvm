@@ -14,10 +14,18 @@ promotion), and C2 (the atomic cons flip + heap-model rewrite + boxed
 reclamation + the cross-boundary detaches) are all BUILT behind `unsafe-arena`
 (default OFF). The rootset audit + the term-escape long tail are CLOSED (9.10.1).
 The final blocker -- the boxed-from-cons lifetime hole (9.10.1's residual ~7
-binaries) -- is now RESOLVED by DESIGN (section 9.11): refcount the boxed
-payloads (`Arc<Boxed>`, option a). The remaining build is C3 (the `Arc` refcount
-swap) then C4 (the default flip), gated by the full ADR-0008 differential + Miri +
-the ADR-0009 criterion re-confirm.**
+binaries) -- was RESOLVED by DESIGN (section 9.11) and **C3 (the `Arc<Boxed>`
+refcount swap) is now BUILT + MEASURED (section 9.11.7).** C3 closes 6 of the
+residual 7 (the SIGSEGV / wild-tag UAF class is GONE, Miri-proven), the criterion
+re-confirms (sieve ~25x preserved, ring flat, fib ~11% faster), and 53 of 54
+`dreamvm` integration binaries are GREEN under the flip. **The flip STAYS
+default-OFF: ONE binary (`compile_forms_probe::compile_file`) fails on a DISTINCT,
+PRE-EXISTING minor-GC relocation bug** (a value divergence in
+`erl_features:keywords` during a Cheney minor collection; NOT a boxed-lifetime UAF,
+NOT introduced by C3 -- it fails on the pre-C3 base under the flip, passes with the
+arena GC disabled, and is isolated to the MINOR path). C4 (the default flip) is
+unchanged from this design and ships when C5 (the minor-GC intergenerational /
+box-interior relocation bug, section 9.11.7) closes the last binary to 54/54.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -2677,16 +2685,129 @@ the contract on `boxed_mut`; the interior-rewrite-on-refcount>1 Miri case
 stop-the-world scan would make a stray mutable deref fail loud.
 
 **SE-12 (NEW) -- `Resource` / `BitBinary` already carry an inner `Arc`; the outer
-`Arc<Boxed>` composes.** `ResourceRef` wraps `Arc<dyn ErasedResource>` and
-`BitBinary` wraps `Arc<[u8]>` (`resource.rs` / `bit_binary.rs`). The new outer
-`Arc<Boxed>` adds a second refcount LAYER: the outer `Arc` controls the `Boxed`
-enum cell, the inner `Arc` controls the resource/binary payload. `force_close`
-fires when the inner `Arc` hits one holder (the existing `strong_count() == 1`
-gate, unchanged); the outer `Arc` reaching zero drops the `Boxed::Resource`, which
-drops the inner `ResourceRef`, which decrements the inner `Arc`. The two layers
-compose without change -- the outer `Arc` is just the new owner of the enum cell
-the inner `Arc` lives inside. Verify with the "last-reference fires the hook
-exactly once" Miri case.
+`Arc<Boxed>` composes, and the resource-close hook MUST gate on BOTH layers.**
+`ResourceRef` wraps `Arc<dyn ErasedResource>` and `BitBinary` wraps `Arc<[u8]>`
+(`resource.rs` / `bit_binary.rs`). The new outer `Arc<Boxed>` adds a second
+refcount LAYER: the outer `Arc` controls the `Boxed` enum cell, the inner `Arc`
+controls the resource/binary payload. The outer `Arc` reaching zero drops the
+`Boxed::Resource`, which drops the inner `ResourceRef`, which decrements the inner
+`Arc`.
+
+**As BUILT (C3), the hook's last-reference gate is NOT "unchanged" -- it required a
+two-layer fix, and this is the load-bearing correction to this section's original
+sketch.** The pre-flip hook (`ForceCloseResourceDropHook`, `dreamvm-gc::hook`) gated
+`force_close` on the INNER `ResourceRef::strong_count() == 1`, which under the
+pre-flip `Box`-RAII model equalled "this is the last `Term` holder" (because a
+`Term::clone` of a `Resource` DEEP-copied the box and CLONED the inner
+`ResourceRef`, bumping the inner count). Under the flip a `Term::clone` SHARES the
+outer box (an `Arc<Boxed>` bump) and does NOT clone the inner `ResourceRef`, so N
+`Term`s can name ONE `Boxed::Resource` holding ONE `ResourceRef` -- the inner count
+stays 1 even with many `Term` holders. Gating on the inner count alone would then
+close a resource the moment ANY shared dead cell is reclaimed, tearing it out from
+under a surviving sibling. The fix: the hook gates on `term.boxed_strong_count() ==
+1` (the OUTER `Arc<Boxed>` count -- the genuine "last `Term` reference to this box";
+`1` under flip-OFF, preserving the pre-flip behaviour exactly) AND
+`resource_ref.strong_count() == 1` (the inner count -- another process's `deep_copy`
+or the inet/ssl table clone keeps it `> 1`). `boxed_strong_count` is a new safe
+`Term` facade (`tagged::boxed_strong_count`: the outer `Arc` count under the flip,
+constant `1` under `Box`-RAII). Verified by the four C3 Miri obligations AND by the
+pre-existing `hook.rs` tests, which fail under the flip with the inner-only gate and
+pass with the two-layer gate.
+
+##### 9.11.7 C3 -- BUILT + MEASURED; closes 6 of the residual 7; the flip STAYS default-OFF on a distinct, pre-existing minor-GC relocation bug
+
+A focused C3 pass (2026-06-13) built the `Arc<Boxed>` refcount swap behind
+`unsafe-arena` (default OFF, byte-identical default build) and drove the full gate
+set. **The Arc swap is sound and lands the refcounted lifetime exactly as 9.11
+specified; it closes 6 of the residual 7 binaries. The flip stays default-OFF
+because ONE binary (`compile_forms_probe::compile_file`) fails on a DISTINCT,
+PRE-EXISTING minor-GC relocation bug the Arc swap does not touch** -- not a
+boxed-lifetime UAF. Per the discipline ("a precise 'N of M closed, here is the
+remaining with its root cause' beats forcing an unsound default"), C4 (default-ON)
+does NOT ship yet.
+
+**What landed (`dreamvm-term::tagged`, all `cfg`-gated to `unsafe-arena`; flip-OFF
+`Box`-RAII byte-identical).**
+
+- `boxed_alloc` -> `Arc::into_raw(Arc::new(b))` (strong_count 1 at birth).
+- `clone_word`'s `TAG_BOXED` arm -> `boxed_clone_word` = `Arc::increment_strong_count`
+  sharing the SAME word (intra-process; NOT `boxed_alloc(clone_boxed(..))`). The
+  immediate-int + cons arms are UNTOUCHED (the hot path is byte-identical).
+- `drop_word`'s `TAG_BOXED` arm -> `boxed_drop` = `Arc::from_raw` + drop (free at
+  strong-count zero, decrement otherwise).
+- `boxed_take` (the `into_owned` / `drop_word` consuming seam) -> `Arc::from_raw`
+  then `Arc::into_inner`: move the payload out if last, else `clone_boxed` the still-
+  shared payload (value-identical to the RAII `Box::from_raw` move by `into_owned`'s
+  projection contract) and let the recovered `Arc` decrement for the siblings.
+- `deep_copy_word` / `deep_copy_boxed` (the cross-boundary `copy_into` path) STAY
+  DEEP copies -- an `Arc` NEVER crosses a process / ETS / persistent_term boundary
+  (SE-10, the soundness linchpin + the differential-byte-identity guarantee).
+- `boxed_ref` / `boxed_mut` UNCHANGED: the interior rewrite recovers a raw `&mut
+  Boxed` via `with_exposed_provenance_mut`, NOT `Arc::get_mut` (SE-11, sound under
+  the stop-the-world single-handle GC contract).
+- The resource-close hook two-layer gate (SE-12 above) + the new `boxed_strong_count`
+  facade.
+
+**The four C3 Miri obligations + the pre-existing collector/arena suites are
+UB-clean** (`cargo +nightly miri test -p dreamvm-gc -p dreamvm-term --features
+unsafe-arena`, `-Zmiri-ignore-leaks` for the documented SE-6 `Box`-fallback leak):
+shared-box-survives-sibling-drop, last-ref-fires-hook-once,
+interior-rewrite-on-refcount>1, no-cross-boundary-Arc-share, plus the
+copy-once / cyclic / deep-spine / dead-cell cases, all green post-swap; only the
+known int-to-ptr expose/recover advisory (4.2), no UB.
+
+**The full ADR-0008 differential under the flip: 53 of 54 `dreamvm` integration
+binaries GREEN (`cargo test -p dreamvm --features unsafe-arena --no-fail-fast`).**
+The Arc swap closed 6 of the 9.10.1 residual 7 -- inets_probe, inets_with_active_check,
+phase4_elixir_boot, tprof_probe, and the dream_erl REPL pair all PASS (the SIGSEGV /
+wild-tag-`classify`-panic UAF class 9.11.1 named is GONE, exactly as designed: the
+boxed payload behind a word-copy-shared cons head now frees only at strong-count
+zero). The 12 already-green stayed green; the flip-OFF default suite + `just gate`
+stay byte-identical.
+
+**The one remaining failure is a DISTINCT, PRE-EXISTING bug, root-caused precisely.**
+`compile_forms_probe::compile_file` runs the FULL OTP `compile:file/2` inside DREAM;
+under the flip it returns the bare atom `error`. With `[return]` the reason is
+`{crash, parse_module, invalid_feature}` from `erl_features:keywords` (cause
+`"unknown feature"`), through `lists:foldl/3` over the compiler's feature/keyword
+set -- a VALUE divergence (a relocated term compares wrong), not a crash. Three facts
+pin it:
+
+1. **It is NOT introduced by C3.** It fails identically on the pre-C3 base under the
+   flip (`git stash` + re-run: same `1 passed, 1 failed`). It is the SAME binary
+   9.10.1 flagged as a *deterministic behavioural divergence* (distinct from the 4
+   SIGSEGV binaries), which the Arc swap was never scoped to fix.
+2. **It is a GC-relocation bug.** With the arena GC disabled entirely
+   (`should_gc = false`), the test PASSES -- so the divergence is introduced by a
+   Cheney collection, not by the `cons_alloc` arena path or any non-GC flip
+   difference.
+3. **It is in the MINOR-GC path specifically.** With major GC disabled (minor only),
+   it STILL fails -- so the bug is in `gc_minor_arena` / the generational
+   `cheney_collect_regions` (the in-place old-region scan for old->young pointers via
+   `pending_old_cons`, or the box-interior walk during a minor collection), NOT in
+   `gc_major_arena`. This is a heavy-compiler-workload term shape the kernel /
+   integration-boot differential did not previously exercise to a collection.
+
+This is a fresh, focused chunk (C5: the minor-GC intergenerational/box-interior
+relocation bug) with its own diagnosis, NOT another rootset/escape pass and NOT a
+boxed-lifetime issue. The Arc swap is the banked progress: the boxed-lifetime UAF
+class is closed and Miri-proven, 53/54 green, the perf lever re-confirmed.
+
+**The criterion re-confirm (the 9.11.4 prediction HOLDS -- the ~25x is preserved).**
+Release `dreamvm-cli` OFF vs ON, median of 11 interleaved reps, raw wall (ms):
+
+| workload | OFF | ON | delta |
+|----------|-----|-----|-------|
+| **sieve N=2000** | 235 | 12 | **~19.6x raw / ~25x compute-subtracted** (3ms floor) -- far past ADR-0009 >=20% |
+| ring N=1000 K=1000 (1M hops) | 169 | 169 | flat (dispatch-bound, exactly as 9.6 / section 10 predicted) |
+| fib(35) (fixnum, no cons) | 3211 | 2851 | **~11% FASTER** -- no regression (boxed `Arc`-bump clone beats the deep copy) |
+
+The `Arc` swap is provably off the cons hot path (9.11.4): the immediate-int cons
+alloc/clone/drop arms are byte-identical, so the sieve win is intact, ring stays
+dispatch-bound, and fib improves slightly. **The unsafe is justified by measured
+evidence (ADR-0009); it simply cannot ship default-ON until C5 closes the last
+binary.** When C5 lands and the differential is 54/54, C4 (the default flip) ships
+unchanged from this design -- the Arc model is the standing foundation.
 
 ---
 

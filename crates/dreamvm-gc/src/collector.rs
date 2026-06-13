@@ -1027,4 +1027,354 @@ mod tests {
         from.bulk_reclaim();
         to.bulk_reclaim();
     }
+
+    // -- C3: the `Arc<Boxed>` refcount obligations (design section 9.11.5) -------
+    //
+    // These exercise the boxed-from-cons lifetime hole the `Arc` swap closes
+    // (9.11.1): a boxed payload referenced by a cons head that is word-copy-shared
+    // (cons `Clone` is a word copy under the flip) or duplicated by the Cheney
+    // 16-byte cell copy must NOT be freed while any reference survives. They are
+    // the Miri gating bar for C3 -- run under `cargo +nightly miri test -p
+    // dreamvm-gc --features unsafe-arena`. They assert the SHARED-OWNERSHIP
+    // lifetime, which only exists under the flip, so they are `unsafe-arena`-gated.
+    //
+    // Under the flip, `Term::resource(...)` / `Term::tuple(...)` allocate an
+    // `Arc<Boxed>` (strong_count 1); a `Term::clone()` bumps the SAME `Arc`. We
+    // place the cloned word into a from-space cons head via `into_raw_forget` (the
+    // cell now OWNS that strong reference, exactly as the live `cons_alloc` does)
+    // so `reclaim_dead` drops it through `from_word` -> `Term::Drop` -> the `Arc`
+    // decrement. The negative-control (flip OFF) is the existing `Box`-RAII model;
+    // these obligations are about the refcounted lifetime, so they are flip-gated.
+
+    /// A minimal `ErasedResource` whose destructor observation lives in a SHARED
+    /// `Arc<AtomicUsize>` close-counter, NOT in the resource itself -- so a test
+    /// can observe close/free events WITHOUT holding an inner-`ResourceRef` `Arc`
+    /// (which would inflate `strong_count()` and block the hook's inner gate).
+    /// Mirrors `hook.rs::CountingResource`.
+    #[cfg(feature = "unsafe-arena")]
+    struct CloseFlagResource {
+        closed: std::sync::atomic::AtomicBool,
+        closes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    impl dreamvm_term::ErasedResource for CloseFlagResource {
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn force_close(&self) {
+            // Idempotent: count the first close only (matches `ResourceInner`).
+            if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.closes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Move a boxed/cons `Term`'s word into a from-space cell as `head`, with
+    /// `tail`, transferring its strong reference to the cell (the cell's word now
+    /// holds the reference; the `Term`'s `Drop` is suppressed via `forget`, the
+    /// same ownership transfer `cons_alloc`'s `into_raw_forget` performs but using
+    /// only the `pub` cross-crate seam `slot_word` + `forget`).
+    #[cfg(feature = "unsafe-arena")]
+    fn bump_owning(region: &mut Region, head: Term, tail_word: u64) -> ConsPtr {
+        let hw = slot_word(&head);
+        std::mem::forget(head);
+        region.bump(hw, tail_word)
+    }
+
+    /// A `ResourceDropHook` mirroring the production `ForceCloseResourceDropHook`
+    /// last-reference gate (the TWO-layer `Arc` gate, SE-12): close only when this
+    /// dropped term is the last OUTER `Arc<Boxed>` holder AND the inner
+    /// `ResourceRef` is unique. This is the contract `reclaim_dead` honours.
+    #[cfg(feature = "unsafe-arena")]
+    struct CloseOnDrop;
+
+    #[cfg(feature = "unsafe-arena")]
+    impl ResourceDropHook for CloseOnDrop {
+        fn on_term_dropped(&self, t: &Term) {
+            if let ReprView::Resource(r) = t.view()
+                && t.boxed_strong_count() == 1
+                && r.strong_count() == 1
+            {
+                r.close();
+            }
+        }
+    }
+
+    /// Build a `Term::resource` over a fresh `CloseFlagResource`, returning the
+    /// term and a SHARED close-counter the test can observe WITHOUT holding an
+    /// inner-`ResourceRef` `Arc` (so the inner `strong_count()` reflects only the
+    /// genuine holders, exactly as production sockets do).
+    #[cfg(feature = "unsafe-arena")]
+    fn resource_term() -> (Term, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner: std::sync::Arc<dyn dreamvm_term::ErasedResource> =
+            std::sync::Arc::new(CloseFlagResource {
+                closed: std::sync::atomic::AtomicBool::new(false),
+                closes: std::sync::Arc::clone(&closes),
+            });
+        let rref = dreamvm_term::ResourceRef::from_erased(inner, "test::CloseFlagResource");
+        (Term::resource(rref), closes)
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    fn closes_count(c: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        c.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn shared_box_survives_a_siblings_drop() {
+        // Two cons cells share ONE `Arc<Boxed::Resource>` (word-copy share via the
+        // outer-`Arc` clone). One cell is dead (un-forwarded -> reclaimed by
+        // `reclaim_dead`), one is rooted (forwarded -> survives). After the GC, the
+        // resource must NOT be closed (the outer strong_count went 2 -> 1, never
+        // zero) and the surviving cell's deref must be sound.
+        let mut from = Region::new();
+        let mut to = Region::new();
+
+        let (res, closes) = resource_term();
+        // Two references to the SAME box: the original + a clone (outer Arc -> 2).
+        // The clone SHARES the box (an outer-`Arc` bump), it does NOT clone the
+        // inner `ResourceRef` -- so the inner count stays 1.
+        let res2 = res.clone();
+        assert_eq!(
+            res2.boxed_strong_count(),
+            2,
+            "the clone shares the box (Arc 2)"
+        );
+
+        // Dead cell D = [res | nil] (NOT rooted -> never forwarded -> reclaimed).
+        let nil = into_word(Term::nil());
+        let dead = bump_owning(&mut from, res, nil);
+        // Live cell L = [res2 | nil], rooted.
+        let live = bump_owning(&mut from, res2, into_word(Term::nil()));
+        let mut root_live = root_of(live.retag_word());
+        // The dead cell's word is not rooted; drop the transient handle to it.
+        let dead_word = dead.retag_word();
+        let _ = dead_word;
+
+        cheney_collect([&mut root_live], &mut to);
+        // The live cell relocated (1 cell); the dead cell stayed in from-space.
+        assert_eq!(to.len(), 1, "only the live cell forwarded");
+
+        // Reclaim the dead from-space cell: its `res` head is dropped through the
+        // hook. The box's outer Arc was 2, so at hook time `boxed_strong_count`
+        // is 2 -> the last-reference gate FAILS -> the resource is NOT closed; the
+        // drop decrements the outer Arc 2 -> 1, the surviving cell keeps it alive.
+        reclaim_dead(&from, Some(&CloseOnDrop));
+        assert_eq!(
+            closes_count(&closes),
+            0,
+            "shared resource must survive a sibling cell's reclamation (Arc 2 -> 1)"
+        );
+
+        // The surviving cell's resource head is still sound and value-present.
+        let term_live = root_of(slot_word(&root_live));
+        let (h, _t) = term_live.as_cons().expect("live cons");
+        assert!(
+            matches!(h.view(), ReprView::Resource(r) if !r.is_closed()),
+            "the rooted cell's shared resource deref is sound and not closed"
+        );
+        // The surviving cell is now the SOLE outer holder (Arc 1).
+        assert_eq!(
+            h.boxed_strong_count(),
+            1,
+            "the survivor is the last box holder"
+        );
+        std::mem::forget(term_live);
+
+        // Now the live cell dies too: drop its surviving reference (the to-space
+        // cell head). It is the last outer holder AND the inner ResourceRef is
+        // unique, so the hook fires force_close exactly once (strong 1 -> 0).
+        // SAFETY: `to`'s sole live cell head is the last `Arc` reference; take and
+        // drop it through the hook exactly once.
+        let to_cell = to.cell_at(0).expect("the forwarded cell");
+        let head_word = unsafe { to_cell.head_word() };
+        let last = root_of(head_word);
+        CloseOnDrop.on_term_dropped(&last);
+        drop(last); // last outer Arc reference -> the Boxed::Resource frees
+        assert_eq!(
+            closes_count(&closes),
+            1,
+            "the LAST reference's drop fires force_close exactly once (strong 1 -> 0)"
+        );
+
+        std::mem::forget(root_live);
+        from.bulk_reclaim();
+        // `to`'s head was consumed above; null it so bulk_reclaim does not re-read.
+        // SAFETY: overwrite the consumed head with an immediate nil word.
+        unsafe {
+            to.cell_at(0)
+                .expect("cell")
+                .set_head_word(into_word(Term::nil()));
+        }
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn interior_rewrite_on_a_refcount_gt_1_box() {
+        // Two cons cells share an `Arc<Boxed::Tuple([cons]))>`; a GC relocates the
+        // interior cons. BOTH cells must see the rewritten to-space interior (they
+        // point at the SAME `Arc` payload) and the interior must not double-
+        // evacuate (the SE-9 visited-set + shared-`Arc` idempotence).
+        let mut from = Region::new();
+        let mut to = Region::new();
+
+        // The shared tuple {42, [5,6]} with an arena-interior list. Outer Arc -> 1.
+        let inner = from_list_term(&[5, 6], &mut from);
+        let shared_tuple = Term::tuple(vec![Term::int(42), inner]);
+        // A clone bumps the SAME outer Arc to 2 (word-identical share).
+        let shared_clone = shared_tuple.clone();
+        assert_eq!(
+            slot_word(&shared_tuple),
+            slot_word(&shared_clone),
+            "the clone shares the identical Arc<Boxed> word (intra-process share)"
+        );
+
+        // Two from-space lists A=[tuple|nil], B=[tuple-clone|nil].
+        let nil = into_word(Term::nil());
+        let a = bump_owning(&mut from, shared_tuple, nil);
+        let b = bump_owning(&mut from, shared_clone, into_word(Term::nil()));
+        let mut root_a = root_of(a.retag_word());
+        let mut root_b = root_of(b.retag_word());
+
+        cheney_collect([&mut root_a, &mut root_b], &mut to);
+
+        // to-space: A's cell + B's cell + the shared [5,6] copied ONCE = 4.
+        assert_eq!(
+            to.len(),
+            4,
+            "shared box interior list copied once despite two referrers"
+        );
+
+        // BOTH cells' heads are the identical (unmoved) shared tuple box word, and
+        // BOTH observe the rewritten interior pointing into to-space, value-intact.
+        let term_a = root_of(slot_word(&root_a));
+        let term_b = root_of(slot_word(&root_b));
+        let (ha, _) = term_a.as_cons().unwrap();
+        let (hb, _) = term_b.as_cons().unwrap();
+        assert_eq!(
+            slot_word(ha),
+            slot_word(hb),
+            "both cells share the identical Arc<Boxed::Tuple> (unmoved)"
+        );
+        assert_eq!(
+            collect_ints(slot_word(&ha.as_tuple().unwrap()[1])),
+            vec![5, 6]
+        );
+        assert_eq!(
+            collect_ints(slot_word(&hb.as_tuple().unwrap()[1])),
+            vec![5, 6]
+        );
+        std::mem::forget(term_a);
+        std::mem::forget(term_b);
+
+        // Reclaim: the shared tuple is owned via TWO to-space cell heads (the outer
+        // Arc is 2). Drop each surviving reference exactly once; the box frees on
+        // the second (strong 2 -> 1 -> 0), once.
+        for i in 0..to.len() {
+            let cell = to.cell_at(i).expect("cell");
+            // SAFETY: a live to-space cell; reconstitute and drop its head/tail
+            // references exactly once each.
+            unsafe {
+                let (hw, tw) = (cell.head_word(), cell.tail_word());
+                drop(root_of(hw));
+                drop(root_of(tw));
+            }
+        }
+        std::mem::forget(root_a);
+        std::mem::forget(root_b);
+        from.bulk_reclaim();
+        to.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn last_reference_fires_the_hook_exactly_once() {
+        // A single `Arc<Boxed::Resource>` referenced by one dead cell (outer Arc
+        // 1, inner ResourceRef unique). After `reclaim_dead`, the resource closes
+        // exactly once (the two-layer gate both at floor, SE-12); the outer
+        // `Arc<Boxed>` reaching zero drops the `Boxed::Resource`, dropping the
+        // inner `ResourceRef`.
+        let mut from = Region::new();
+
+        let (res, closes) = resource_term();
+        let nil = into_word(Term::nil());
+        let dead = bump_owning(&mut from, res, nil);
+        let _ = dead.retag_word(); // not rooted
+
+        // No live roots; the cell is dead. Reclaim fires the hook exactly once.
+        reclaim_dead(&from, Some(&CloseOnDrop));
+        assert_eq!(
+            closes_count(&closes),
+            1,
+            "the sole reference's drop fires force_close exactly once (SE-12 compose)"
+        );
+        from.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn no_cross_boundary_arc_share() {
+        // `deep_copy_word` (the cross-process / ETS / cross-sched copy path) must
+        // produce an INDEPENDENT box, NOT an `Arc` share (SE-10). A boxed tuple
+        // deep-copied yields a DISTINCT pointer, and dropping the copy does not
+        // affect the original's resource. This is the soundness linchpin: an `Arc`
+        // must never cross a heap boundary, else two processes observe one box.
+        let (res, closes) = resource_term();
+        let original = Term::tuple(vec![Term::int(7), res]);
+
+        // The cross-boundary copy (the real `Term::copy_into` -> `deep_copy_word`
+        // body, the message-send / ETS / cross-sched path). It must NOT bump the
+        // original's outer Arc -- it deep-copies into an INDEPENDENT box.
+        let copy = original.copy_into(&mut dreamvm_term::Arena::off_heap());
+
+        // The OUTER tuple boxes are DISTINCT allocations (no Arc share, SE-10), so
+        // each names a separate `Arc<Boxed>` -- the original's outer count is 1.
+        assert_ne!(
+            slot_word(&original),
+            slot_word(&copy),
+            "deep_copy produces an INDEPENDENT outer box, not an Arc share (SE-10)"
+        );
+        assert_eq!(
+            original.boxed_strong_count(),
+            1,
+            "the original's outer Arc was NOT bumped by the cross-boundary copy"
+        );
+        assert_eq!(
+            copy.boxed_strong_count(),
+            1,
+            "the copy is its own outer box"
+        );
+        // The interior resource boxes are likewise distinct outer allocations.
+        let orig_res_word = slot_word(&original.as_tuple().expect("tuple")[1]);
+        let copy_res_word = slot_word(&copy.as_tuple().expect("tuple")[1]);
+        assert_ne!(
+            orig_res_word, copy_res_word,
+            "the interior resource is an independent box in the copy (SE-10)"
+        );
+
+        // Dropping the COPY frees only the copy's outer boxes; the original's boxes
+        // and its resource stay intact (no cross-box Arc aliasing). The inner
+        // `ResourceRef` is shared (a `ResourceRef::clone`), so neither drop closes
+        // it while the other holder lives -- closes stays 0.
+        drop(copy);
+        assert_eq!(
+            closes_count(&closes),
+            0,
+            "dropping the copy must not close a resource the original still holds"
+        );
+        let orig_elems = original.as_tuple().expect("tuple");
+        assert!(
+            matches!(orig_elems[1].view(), ReprView::Resource(r) if !r.is_closed()),
+            "the original's box is independent and intact after the copy drops"
+        );
+        drop(original);
+    }
 }
