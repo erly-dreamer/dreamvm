@@ -28,15 +28,34 @@ archive boot (`escript:start/0` -> `set_primary_archive/4` -> `escript:run/2`
 -> `rebar3:main/1` -> `rebar3:run/1` -> `rebar3:init_config/0`) runs, with two
 erlexec-injected-flag gaps closed along the way (`-home` injection unblocked
 `rebar_dir:home_dir/0`'s `{ok,[[Home]]} = init:get_argument(home)` hard match).
-The **next cliff is a BIF gap, not an escript/launcher gap**:
+The next two cliffs were BIF/code gaps, not escript/launcher gaps:
 
-- **`erlang:phash/2` undefined.** `rebar_state:new/1` builds a `dict`;
-  `dict:store/3` -> `dict:get_slot/2` -> `erlang:phash(Key, Slots)`. DREAM has
-  `erlang:phash2/{1,2}` but not the legacy `erlang:phash/2`. Stack:
-  `[{erlang,phash,2},{dict,get_slot,2},{dict,store,3},{lists,foldl,3},
-  {rebar_state,new,1},{rebar3,init_config,0},...]`. Fixing it requires
-  reproducing C BEAM's legacy `phash` algorithm exactly (dict/sets bucket
-  placement must match), so it is its own chunk under the BIF-surface cluster.
+- **`erlang:phash/2` undefined. [CLOSED 2026-06-13]** `rebar_state:new/1`
+  builds a `dict`; `dict:store/3` -> `dict:get_slot/2` -> `erlang:phash(Key,
+  Slots)`. DREAM had `erlang:phash2/{1,2}` but not the legacy `erlang:phash/2`.
+  Implemented as a `#[bif]` in `dreamvm-bif-erlang` (`src/phash2.rs`, the
+  `make_hash` section) -- a bit-for-bit reproduction of OTP's legacy
+  `make_hash` (`erts/emulator/beam/erl_term_hashing.c`) with the `phash_2`
+  range wrapper (`bif.c`: `1 + make_hash(T) rem Range`, 1-based; the `2^32`
+  special case returns `make_hash(T) + 1`). Differential proof:
+  `crates/dreamvm-bif-erlang/tests/phash_oracle.rs` asserts the exact values
+  OTP-29.0.1 returns across atoms / small+big ints / floats / tuples / lists /
+  binaries / maps / pids / the rebar3 dict key shapes (`rebar3`,
+  `{default_formatters, []}`). `phash2` is verified non-regressed.
+
+- **NEXT CLIFF: `{badmatch,undefined}` in `rebar3:run_aux/2`.** With `phash/2`
+  landed, rebar3 now clears `init_config/0` and `dict:store/3` end-to-end and
+  reaches `rebar3:run_aux/2`. There it raises `{badmatch,undefined}`; the
+  diagnostic stack is `[{rebar3,run_aux,2},{rebar3,main,1},{escript,run,2},
+  {escript,start,1},...]` (no inner frame -- the failing match is inside
+  `run_aux/2`). Candidate sources, in source order
+  (`apps/rebar/src/rebar3.erl::run_aux/2`): the leading
+  `case code:ensure_loaded(prim_tty) of {module,_}|{error,_}` (a bare
+  `undefined` return would badmatch), or one of the `rebar_state:get/3` /
+  `application:get_env/3` / `rebar_state:current_app/1` results being matched
+  against a non-`undefined` pattern. This is a fresh chunk, not part of the
+  phash work; re-probe with `DIAGNOSTIC=1 dream escript <rebar3> version` and
+  instrument `run_aux/2` to localise the exact match.
 
 ---
 

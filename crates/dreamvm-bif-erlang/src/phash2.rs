@@ -794,3 +794,464 @@ pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
     };
     Ok(Term::from(final_hash as i64))
 }
+
+// ===========================================================================
+// erlang:phash/2 -- the LEGACY portable hash (`make_hash`)
+// ===========================================================================
+//
+// `erlang:phash/2` is the deprecated-but-still-present sibling of `phash2/2`.
+// It is backed by OTP's `make_hash` (NOT `make_hash2`): a distinct, frozen
+// algorithm with its own per-type "FUNNY_NUMBER" constants. `dict` and `sets`
+// use it for bucket placement (`dict:get_slot/2 -> erlang:phash(Key, Slots)`),
+// so the value must match C BEAM bit-for-bit. OTP sources:
+//   - `erts/emulator/beam/erl_term_hashing.c` `make_hash` (the algorithm)
+//   - `erts/emulator/beam/bif.c` `phash_2` (the BIF wrapper + range handling)
+//
+// `make_hash` is documented in `erl_term_hashing.c`:
+//   H = H*C + X  (mod 2^32)
+// where C is one of the FUNNY_NUMBER primes (each just above 2^28) chosen per
+// term type, and X is each byte / sub-word of the value. All arithmetic is on
+// `Uint32` and wraps mod 2^32.
+
+/// `make_hash` per-type constants. Transcribed verbatim from OTP
+/// `erl_term_hashing.c` (`#define FUNNY_NUMBER1 ..15`). "Some prime numbers
+/// just above 2^28."
+const FUNNY_NUMBER1: u32 = 268_440_163;
+const FUNNY_NUMBER2: u32 = 268_439_161;
+const FUNNY_NUMBER3: u32 = 268_435_459;
+const FUNNY_NUMBER4: u32 = 268_436_141;
+const FUNNY_NUMBER5: u32 = 268_438_633;
+const FUNNY_NUMBER6: u32 = 268_437_017;
+const FUNNY_NUMBER9: u32 = 268_439_627;
+const FUNNY_NUMBER10: u32 = 268_440_479;
+const FUNNY_NUMBER12: u32 = 268_440_581;
+const FUNNY_NUMBER13: u32 = 268_440_593;
+const FUNNY_NUMBER14: u32 = 268_440_611;
+
+/// The `make_hash` running accumulator. A single wrapping `u32`, exactly like
+/// OTP's `hash` word.
+struct LegacyHasher {
+    hash: u32,
+}
+
+impl LegacyHasher {
+    #[inline]
+    fn new() -> Self {
+        Self { hash: 0 }
+    }
+
+    /// OTP `UINT32_HASH_STEP(Expr, Prime1)`: fold a 32-bit value in bytewise,
+    /// least-significant byte first, mixing with `prime` after every byte.
+    /// The final byte is `x >> 24` (the full top byte). All wrapping.
+    #[inline]
+    fn uint32_hash_step(&mut self, x: u32, prime: u32) {
+        let mut h = self.hash;
+        h = h.wrapping_mul(prime).wrapping_add(x & 0xFF);
+        h = h.wrapping_mul(prime).wrapping_add((x >> 8) & 0xFF);
+        h = h.wrapping_mul(prime).wrapping_add((x >> 16) & 0xFF);
+        h = h.wrapping_mul(prime).wrapping_add(x >> 24);
+        self.hash = h;
+    }
+
+    /// OTP `UINT32_HASH_RET(Expr, Prime1, Prime2)`: a `UINT32_HASH_STEP`
+    /// followed by `hash *= Prime2`.
+    #[inline]
+    fn uint32_hash_ret(&mut self, x: u32, prime1: u32, prime2: u32) {
+        self.uint32_hash_step(x, prime1);
+        self.hash = self.hash.wrapping_mul(prime2);
+    }
+}
+
+/// A pending node for the legacy `make_hash` traversal stack.
+///
+/// OTP threads the tuple/list arity and the list-CDR post-step through its
+/// WSTACK; we model the same control flow with explicit work items.
+enum LegacyWork {
+    /// Hash this term next.
+    Term(Term),
+    /// OTP `MAKE_HASH_TUPLE_OP`: after all elements, fold the tuple arity:
+    /// `hash = hash*FUNNY_NUMBER9 + arity`.
+    TupleArity(u32),
+    /// OTP `MAKE_HASH_CDR_PRE_OP`: process the CDR of a list whose CAR was a
+    /// non-byte. If the CDR is itself a list, continue the list traversal
+    /// (no post-op yet); otherwise push a `ListPost` and hash the improper /
+    /// nil tail. Carries the CDR term.
+    CdrPre(Term),
+    /// OTP `MAKE_HASH_CDR_POST_OP`: the final (non-list) list tail has been
+    /// hashed; finalise the whole list with `hash *= FUNNY_NUMBER8`. Fires
+    /// exactly once per top-level list, at the very end of the chain.
+    ListPost,
+}
+
+/// OTP `FUNNY_NUMBER8`, used only by the list post-op. Inlined as a const so
+/// the `ListPost` arm reads clearly.
+const FUNNY_NUMBER8: u32 = 268_437_511;
+
+/// `is_byte` for the legacy list string optimisation: a small integer in
+/// `0 ..= 255`. Identical predicate to the `phash2` `is_byte`.
+#[inline]
+fn legacy_is_byte(t: &Term) -> bool {
+    matches!(t.view(), ReprView::Int(v) if (0..=255).contains(&v))
+}
+
+/// Compute OTP's legacy `make_hash` of `term` as a `u32`. BEAM-exact.
+///
+/// OTP source: `erl_term_hashing.c` `make_hash`. All arithmetic is `Uint32`
+/// and wraps mod 2^32.
+fn make_hash(term: &Term) -> u32 {
+    let mut h = LegacyHasher::new();
+    let mut stack: Vec<LegacyWork> = Vec::new();
+    let mut current = Some(term.clone());
+
+    loop {
+        if let Some(t) = current.take() {
+            make_hash_one(&mut h, &mut stack, t);
+        }
+        match stack.pop() {
+            None => return h.hash,
+            Some(LegacyWork::Term(t)) => current = Some(t),
+            Some(LegacyWork::TupleArity(arity)) => {
+                // OTP: hash = hash*FUNNY_NUMBER9 + arity.
+                h.hash = h.hash.wrapping_mul(FUNNY_NUMBER9).wrapping_add(arity);
+            }
+            Some(LegacyWork::CdrPre(cdr)) => {
+                // OTP MAKE_HASH_CDR_PRE_OP: if the CDR is a list, continue the
+                // list traversal (the post-op is deferred to the chain's end);
+                // otherwise push ListPost and hash the improper/nil tail.
+                if matches!(cdr.view(), ReprView::Cons(_, _)) {
+                    make_hash_list(&mut h, &mut stack, cdr);
+                } else {
+                    stack.push(LegacyWork::ListPost);
+                    current = Some(cdr);
+                }
+            }
+            Some(LegacyWork::ListPost) => {
+                // OTP MAKE_HASH_CDR_POST_OP: hash *= FUNNY_NUMBER8.
+                h.hash = h.hash.wrapping_mul(FUNNY_NUMBER8);
+            }
+        }
+    }
+}
+
+/// Hash a single term node for `make_hash`, pushing children for the common
+/// loop. Does not recurse.
+fn make_hash_one(h: &mut LegacyHasher, stack: &mut Vec<LegacyWork>, term: Term) {
+    match term.into_repr_owned() {
+        ReprOwned::Nil => {
+            // OTP NIL_DEF: hash = hash*FUNNY_NUMBER3 + 1.
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER3).wrapping_add(1);
+        }
+        ReprOwned::Atom(a) => {
+            // OTP ATOM_DEF: hash = hash*FUNNY_NUMBER1 + atom_hvalue.
+            // The atom's stored `hvalue` is OTP's `atom_hash` of its name.
+            let av = atom_hash(a.atom().as_bytes());
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(av);
+        }
+        ReprOwned::Int(v) => {
+            if is_otp_small(v) {
+                make_hash_small(h, v);
+            } else {
+                make_hash_bignum(h, &num_bigint::BigInt::from(v));
+            }
+        }
+        ReprOwned::BigInt(ref b) => {
+            // Classify by value: a BigInt that fits OTP's small range hashes
+            // as a small (OTP comment: "Note that this is the exact same thing
+            // as the hashing of smalls").
+            if let Ok(v) = i64::try_from(b)
+                && is_otp_small(v)
+            {
+                make_hash_small(h, v);
+                return;
+            }
+            make_hash_bignum(h, b);
+        }
+        ReprOwned::Float(f) => {
+            // OTP FLOAT_DEF: positive-zero-normalise, then
+            // hash = hash*FUNNY_NUMBER6 + (fw[0] ^ fw[1]).
+            let f = if f == 0.0 { 0.0 } else { f };
+            let bits = f.to_bits();
+            let low = (bits & 0xffff_ffff) as u32;
+            let high = (bits >> 32) as u32;
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER6).wrapping_add(low ^ high);
+        }
+        ReprOwned::Pid(p) => {
+            // OTP PID_DEF: UINT32_HASH_RET(pid_number, FUNNY_NUMBER5, FUNNY_NUMBER6).
+            // Only the (15-bit) pid number is hashed; serial is not.
+            h.uint32_hash_ret(p.inner().id(), FUNNY_NUMBER5, FUNNY_NUMBER6);
+        }
+        ReprOwned::Port(p) => {
+            // OTP PORT_DEF: split the 64-bit port number; mix the high word
+            // (if nonzero) with FUNNY_NUMBER11, then
+            // UINT32_HASH_RET(low, FUNNY_NUMBER9, FUNNY_NUMBER10).
+            let number = p.inner().id();
+            let low = (number & 0xffff_ffff) as u32;
+            let high = (number >> 32) as u32;
+            if high != 0 {
+                // FUNNY_NUMBER11 = 268440577 (inlined; only used here).
+                h.uint32_hash_step(high, 268_440_577);
+            }
+            h.uint32_hash_ret(low, FUNNY_NUMBER9, FUNNY_NUMBER10);
+        }
+        ReprOwned::Ref(r) => {
+            // OTP REF_DEF: UINT32_HASH_RET(ref_numbers[0], FUNNY_NUMBER9,
+            // FUNNY_NUMBER10). Only the least-significant id word is hashed.
+            let first = r.inner().ids().first().copied().unwrap_or(0);
+            h.uint32_hash_ret(first, FUNNY_NUMBER9, FUNNY_NUMBER10);
+        }
+        ReprOwned::Tuple(elems) => {
+            // OTP TUPLE_DEF: hash all elements, then fold the arity with
+            // FUNNY_NUMBER9 (TupleArity post-op).
+            let arity = elems.len() as u32;
+            stack.push(LegacyWork::TupleArity(arity));
+            // Elements are popped in index order (elem[0] first).
+            for e in elems.into_iter().rev() {
+                stack.push(LegacyWork::Term(e));
+            }
+        }
+        ReprOwned::Cons(cell_h, cell_t) => {
+            make_hash_list(h, stack, Term::cons(cell_h, cell_t));
+        }
+        ReprOwned::Binary(bytes) => {
+            // OTP BITSTRING_DEF (byte-aligned): hash every byte with
+            // FUNNY_NUMBER1, then hash = hash*FUNNY_NUMBER4 + bytesize.
+            for b in bytes.iter() {
+                h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(*b as u32);
+            }
+            h.hash = h
+                .hash
+                .wrapping_mul(FUNNY_NUMBER4)
+                .wrapping_add(bytes.len() as u32);
+        }
+        ReprOwned::BitBinary(bb) => {
+            // OTP `hash_binary_bytes`: hash full bytes with FUNNY_NUMBER1; if a
+            // sub-byte tail exists, fold it as
+            //   hash = (hash*FUNNY_NUMBER1 + (last >> (8 - tail))) * FUNNY_NUMBER12
+            //          + tail_bits
+            // then finalise with hash = hash*FUNNY_NUMBER4 + bytesize.
+            // `to_canonical_bytes` normalises to offset 0 (OTP `bitoffs == 0`).
+            let (bytes, tail_bits) = bb.to_canonical_bytes();
+            let full_len = (bb.bit_len() / 8) as usize;
+            for &b in &bytes[..full_len] {
+                h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(b as u32);
+            }
+            if tail_bits > 0 {
+                let last = (bytes[full_len] >> (8 - tail_bits)) as u32;
+                h.hash = h
+                    .hash
+                    .wrapping_mul(FUNNY_NUMBER1)
+                    .wrapping_add(last)
+                    .wrapping_mul(FUNNY_NUMBER12)
+                    .wrapping_add(tail_bits as u32);
+            }
+            // OTP `hash_binary_bytes` finaliser: bytesize is BYTE_SIZE(size),
+            // which rounds the bit length UP to whole bytes.
+            let bytesize = bb.bit_len().div_ceil(8) as u32;
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER4).wrapping_add(bytesize);
+        }
+        ReprOwned::Map(sm) => {
+            // OTP MAP_DEF: hash = hash*FUNNY_NUMBER13 + FUNNY_NUMBER14 +
+            // make_hash2(map). The legacy hash defers to the portable hash for
+            // maps (OTP `erl_term_hashing.c` MAP_DEF arm).
+            let h2 = make_hash2(&Term::from_repr_owned(ReprOwned::Map(sm)));
+            h.hash = h
+                .hash
+                .wrapping_mul(FUNNY_NUMBER13)
+                .wrapping_add(FUNNY_NUMBER14)
+                .wrapping_add(h2);
+        }
+        ReprOwned::HamtMap(hamt) => {
+            let h2 = make_hash2(&Term::from_repr_owned(ReprOwned::HamtMap(hamt)));
+            h.hash = h
+                .hash
+                .wrapping_mul(FUNNY_NUMBER13)
+                .wrapping_add(FUNNY_NUMBER14)
+                .wrapping_add(h2);
+        }
+        ReprOwned::Fun(closure) => {
+            // OTP FUN_DEF. Local funs and external funs differ; mirror the
+            // `make_hash` FUN_DEF arm exactly (FUNNY_NUMBER10/11 + atom hvalues).
+            use dreamvm_term::FunKind;
+            match closure.kind {
+                FunKind::Local => {
+                    let num_free = closure.env.len() as u32;
+                    let mod_av = atom_hash(closure.module.atom().as_bytes());
+                    // hash = hash*FUNNY_NUMBER10 + num_free
+                    h.hash = h.hash.wrapping_mul(FUNNY_NUMBER10).wrapping_add(num_free);
+                    // hash = hash*FUNNY_NUMBER1 + module_hvalue
+                    h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(mod_av);
+                    // hash = hash*FUNNY_NUMBER2 + index
+                    h.hash = h
+                        .hash
+                        .wrapping_mul(FUNNY_NUMBER2)
+                        .wrapping_add(closure.index);
+                    // hash = hash*FUNNY_NUMBER2 + old_uniq
+                    h.hash = h
+                        .hash
+                        .wrapping_mul(FUNNY_NUMBER2)
+                        .wrapping_add(closure.old_uniq);
+                    // Then hash each free variable (env[0] first).
+                    for e in closure.env.into_iter().rev() {
+                        stack.push(LegacyWork::Term(e));
+                    }
+                }
+                FunKind::External => {
+                    // hash = hash*FUNNY_NUMBER11 + arity
+                    // FUNNY_NUMBER11 = 268440577 (inlined; shared with the port high-word).
+                    h.hash = h.hash.wrapping_mul(268_440_577).wrapping_add(closure.arity);
+                    let mod_av = atom_hash(closure.module.atom().as_bytes());
+                    h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(mod_av);
+                    let fun_av = atom_hash(closure.function.atom().as_bytes());
+                    h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(fun_av);
+                }
+            }
+        }
+        ReprOwned::Resource(r) => {
+            // Resources are a DREAM additive extension; OTP `make_hash` has no
+            // resource arm (a NIF resource is not a `phash`-able value in C
+            // BEAM). Hash the identity pointer deterministically, matching the
+            // `phash2` resource policy so the two agree on additive terms.
+            let ptr = r.as_ptr() as usize as u64;
+            h.uint32_hash_step((ptr & 0xffff_ffff) as u32, FUNNY_NUMBER5);
+            h.uint32_hash_step((ptr >> 32) as u32, FUNNY_NUMBER6);
+        }
+        ReprOwned::NonValue | ReprOwned::MatchContext(_) => {
+            // Internal sentinels, never user terms. Hash deterministically
+            // rather than panic inside a BIF body.
+            h.uint32_hash_step(0, FUNNY_NUMBER1);
+        }
+    }
+}
+
+/// OTP `make_hash` SMALL_DEF arm. Hash the magnitude bytewise with
+/// FUNNY_NUMBER2 (two 32-bit halves on 64-bit), then multiply by FUNNY_NUMBER3
+/// (non-negative) or FUNNY_NUMBER4 (negative).
+fn make_hash_small(h: &mut LegacyHasher, v: i64) {
+    let mag: u64 = v.unsigned_abs();
+    h.uint32_hash_step((mag & 0xffff_ffff) as u32, FUNNY_NUMBER2);
+    // OTP (ARCH_64): if (y2 >> 32) hash the high word too.
+    if (mag >> 32) != 0 {
+        h.uint32_hash_step((mag >> 32) as u32, FUNNY_NUMBER2);
+    }
+    h.hash = h
+        .hash
+        .wrapping_mul(if v < 0 { FUNNY_NUMBER4 } else { FUNNY_NUMBER3 });
+}
+
+/// OTP `make_hash` BIG_DEF arm. Walk the bignum's `ErtsDigit` array
+/// little-endian, byte by byte, mixing each byte with FUNNY_NUMBER2; then
+/// multiply by FUNNY_NUMBER3/4 by sign. On a 64-bit build `ErtsDigit` is 8
+/// bytes; the final digit hashes only 4 bytes when its high 32 bits are zero.
+fn make_hash_bignum(h: &mut LegacyHasher, value: &num_bigint::BigInt) {
+    let neg = value.is_negative();
+    let magnitude = value.magnitude();
+    let mut digits = magnitude.to_u64_digits(); // little-endian 64-bit limbs
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    let last = digits.len() - 1;
+    for (i, &d) in digits.iter().enumerate() {
+        // Number of bytes to mix from this digit. Full 8 for all but the last;
+        // the last digit drops to 4 when its high 32 bits are zero (OTP
+        // `if (!(d >> 32)) k /= 2`).
+        let nbytes = if i == last && (d >> 32) == 0 { 4 } else { 8 };
+        let mut dd = d;
+        for _ in 0..nbytes {
+            h.hash = h
+                .hash
+                .wrapping_mul(FUNNY_NUMBER2)
+                .wrapping_add((dd & 0xff) as u32);
+            dd >>= 8;
+        }
+    }
+    h.hash = h
+        .hash
+        .wrapping_mul(if neg { FUNNY_NUMBER4 } else { FUNNY_NUMBER3 });
+}
+
+/// OTP `make_hash` LIST_DEF arm with the string-byte optimisation.
+///
+/// While the head is a byte (`0..255`), each byte folds inline as
+/// `hash = hash*FUNNY_NUMBER2 + byte`. A non-byte head recurses; the CDR is
+/// pushed for the common loop. The proper/improper tail is then hashed, and a
+/// trailing `MAKE_HASH_CDR_POST_OP` (`hash *= FUNNY_NUMBER8`) is folded after
+/// EACH non-nil tail segment, matching OTP's `MAKE_HASH_CDR_PRE/POST` pairing.
+fn make_hash_list(h: &mut LegacyHasher, stack: &mut Vec<LegacyWork>, list: Term) {
+    // `list` is a cons cell on entry (callers guarantee it).
+    let mut current = list;
+    loop {
+        let (head, tail) = match current.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
+            // Unreachable: only entered with a cons; the byte-loop and CdrPre
+            // both re-check before recursing here.
+            other => {
+                stack.push(LegacyWork::ListPost);
+                current = Term::from_repr_owned(other);
+                // Hash the lone tail via the common loop (defensive).
+                stack.push(LegacyWork::Term(current));
+                return;
+            }
+        };
+
+        if legacy_is_byte(&head) {
+            let ReprView::Int(b) = head.view() else {
+                unreachable!("legacy_is_byte guaranteed ReprView::Int(0..=255)")
+            };
+            // OTP string-byte optimisation: hash = hash*FUNNY_NUMBER2 + byte.
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER2).wrapping_add(b as u32);
+            if matches!(tail.view(), ReprView::Cons(_, _)) {
+                current = tail;
+                continue;
+            }
+            // Tail is not a cons: this is the end of the chain. OTP pushes ONE
+            // CDR_POST_OP then hashes the (nil/improper) tail.
+            stack.push(LegacyWork::ListPost);
+            stack.push(LegacyWork::Term(tail));
+            return;
+        }
+
+        // Non-byte head: OTP pushes (CDR, CDR_PRE_OP) then hashes CAR. The
+        // CDR_PRE_OP decides whether to continue the list or terminate with a
+        // single CDR_POST_OP -- so the post-op fires exactly once for the whole
+        // chain, never per segment.
+        stack.push(LegacyWork::CdrPre(tail));
+        stack.push(LegacyWork::Term(head));
+        return;
+    }
+}
+
+/// `erlang:phash/2` -- the LEGACY portable hash.
+///
+/// Returns a value in `1 .. Range` (1-based!). OTP source: `bif.c` `phash_2`:
+///   - `Range` must be a positive integer in `1 .. 2^32` (the value `2^32` is
+///     a documented special case meaning "no modulus").
+///   - `final_hash = 1 + (make_hash(Term) % Range)` for an in-range `Range`.
+///   - For the `2^32` special case, `final_hash = make_hash(Term) + 1` (which
+///     may be `2^32`, a bignum, when the hash is `0xFFFFFFFF`).
+///   - non-integer / out-of-range `Range` raises `badarg`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "phash", arity = 2, cost = 1)]
+pub fn bif_phash_2(term: Term, range: Term) -> Result<Term, Exception> {
+    // Decode Range: a positive integer in 1 ..= 2^32. The OTP check rejects
+    // `u == 0` and `((u >> 16) >> 16) != 0` (i.e. >= 2^32), but accepts exactly
+    // 2^32 via the `term_equals_2pow32` special case.
+    let range_u: u64 = match range.view() {
+        ReprView::Int(v) if v >= 1 => v as u64,
+        ReprView::BigInt(b) => match u64::try_from(b) {
+            Ok(u) if u >= 1 => u,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if range_u > (1u64 << 32) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let hash = make_hash(&term) as u64;
+    let final_hash: u64 = if range_u == (1u64 << 32) {
+        // Special case: 1 + hash, no modulus. `hash + 1` can reach 2^32.
+        hash + 1
+    } else {
+        1 + (hash % range_u)
+    };
+    Ok(Term::from(final_hash as i64))
+}

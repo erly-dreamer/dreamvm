@@ -58,10 +58,10 @@ The two PARTIAL docs carry live open work:
 1. `phoenix-feature-investigation.md` -- Phoenix Channels raw WS probe,
    Ecto/DBConnection, `code_change/3` callback.
 2. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
-   interactive shell, zip compressed mode remain as open cliffs. NEW (CB-2
-   live re-probe): `dream escript rebar3` now launches rebar3's own code; the
-   next cliff is `erlang:phash/2` undefined (`dict:store/3` ->
-   `dict:get_slot/2`, from `rebar_state:new/1`).
+   interactive shell, zip compressed mode remain as open cliffs. `dream escript
+   rebar3` now launches rebar3's own code; `erlang:phash/2` landed (clears
+   `dict:store/3` in `init_config/0`), so the next cliff is
+   `{badmatch,undefined}` in `rebar3:run_aux/2`.
 
 The cowboy follow-on (`erlang:decode_packet/3`) noted in the now-RESOLVED
 `ranch-verify-investigation.md` remains valid forward-looking context for a

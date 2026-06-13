@@ -202,11 +202,13 @@ OTP's `erl_compile.beam`.
   (rebar3, gleam, mix shell-outs) depends on. Recoverable via `DREAM_LOG=info`.
 
   **rebar3 headline**: `dream escript rebar3 version` now launches rebar3's own
-  code end-to-end (escript archive boot -> `rebar3:main/1` -> `init_config/0`),
-  surfacing the next *non-escript* cliff: `erlang:phash/2` is undefined
-  (`dict:store/3` -> `dict:get_slot/2` -> `erlang:phash(Key, N)`, hit from
-  `rebar_state:new/1`). `phash2` exists; the legacy `phash/2` does not. This is
-  a BIF gap, not an escript-launcher gap -- tracked separately.
+  code end-to-end (escript archive boot -> `rebar3:main/1` -> `init_config/0`).
+  The `erlang:phash/2` BIF gap (`dict:store/3` -> `dict:get_slot/2` ->
+  `erlang:phash(Key, N)`, hit from `rebar_state:new/1`) is closed -- a
+  bit-for-bit `make_hash` reproduction with a differential oracle against
+  OTP-29.0.1 (`dreamvm-bif-erlang/tests/phash_oracle.rs`). The next cliff is
+  `{badmatch,undefined}` in `rebar3:run_aux/2` (a fresh chunk, tracked in
+  `docs/process/rebar3-empirical-investigation.md`).
 - **`dialyzer`** / **`typer`** -> native dispatch
   (`-run dialyzer plain_cl` / `-run typer start`), but the *apps* behind
   them (`dialyzer`, `hipe`-free PLT machinery, `compiler`, `syntax_tools`)
@@ -387,8 +389,8 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    (ADR 0012). Source / beam / archive (basename + `-escript main`) all match
    OTP-29 stdout + exit code (`tests/dream_escript_run.rs`). *Unblocks:*
    `rebar3` (it IS an escript -- now launches end-to-end into rebar3's own
-   code, next cliff is the `erlang:phash/2` BIF gap), Gleam's escript
-   shell-outs, any escript-packaged tool.
+   code; `erlang:phash/2` landed, next cliff is `{badmatch,undefined}` in
+   `rebar3:run_aux/2`), Gleam's escript shell-outs, any escript-packaged tool.
 4. **CB-3 Elixir release-bundle boot.** `-s elixir start_iex` dispatch +
    `elixir.beam`/`eex.beam`/`mix.beam`/`logger` on the code path;
    basename-aware dispatch so bare `iex` opens IEx (not erl REPL).

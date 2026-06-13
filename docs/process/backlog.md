@@ -287,14 +287,6 @@ remaining work items.
   Chain A). Re-test once Chain A AC lands.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
   ERLY-OWNED cluster).
-- **`erlang:phash/2` (legacy hash BIF).** rebar3's next cliff after the
-  CB-2 escript launcher: `rebar_state:new/1` -> `dict:store/3` ->
-  `dict:get_slot/2` -> `erlang:phash(Key, Slots)`. DREAM has
-  `erlang:phash2/{1,2}` but not the legacy `erlang:phash/2`. Must reproduce
-  C BEAM's legacy `phash` algorithm exactly -- `dict`/`sets` bucket
-  placement depends on the precise hash, so a differential oracle against
-  OTP is required. OTP source: `erts/emulator/beam/utils.c::make_hash`.
-  See `docs/process/rebar3-empirical-investigation.md` (CB-2 re-probe).
 - **escript run-past-halt (drain-design divergence).** A script `main` that
   prints *after* `erlang:halt(N)` emits that output under DREAM where OTP
   (immediate halt) would not -- DREAM's flush-drain lets the calling process
@@ -561,8 +553,10 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   substrate fixes: primary-archive ROOT module resolution
   (`code_path.rs` Case 4), `halt/N` first-writer-wins exit code
   (`maybe_arm_halt_drain`), launcher quiet-mode (`QUIET_LAUNCHER`). `rebar3`
-  now launches end-to-end; next cliff is the `erlang:phash/2` BIF gap (own
-  entry above). Then -> CB-3 Elixir release-bundle boot (IO side unblocked;
+  now launches end-to-end; `erlang:phash/2` landed (clears `dict:store/3` in
+  `init_config/0`), so the next cliff is `{badmatch,undefined}` in
+  `rebar3:run_aux/2` (see `rebar3-empirical-investigation.md`). Then -> CB-3
+  Elixir release-bundle boot (IO side unblocked;
   unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table -> CB-5 `epmd` daemon (ERLY-OWNED
