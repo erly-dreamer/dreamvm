@@ -96,14 +96,40 @@ pub(crate) struct T2bOptions {
     /// Compression level: `None` means uncompressed; `Some(0)` means no
     /// compression (same as uncompressed); `Some(1..=9)` applies zlib deflate.
     pub(crate) compression: Option<u8>,
+    /// `deterministic` (OTP 26+): the encoding must be reproducible across
+    /// runs. DREAM's ETF encoder is already deterministic (no map-ordering or
+    /// hash-seed nondeterminism), so the flag is accepted-and-validated but
+    /// changes no output. Tracked only to enforce the OTP rule that
+    /// `deterministic` and `local` are mutually exclusive.
+    pub(crate) deterministic: bool,
+    /// `local` (OTP 26+): emit the node-local encoding optimisation. DREAM
+    /// does not implement local encoding (single-node terms encode identically
+    /// to the portable form), so the flag is accepted-and-validated only.
+    pub(crate) local: bool,
 }
 
 /// Parse a `term_to_binary/2` option. Returns `Err(badarg)` on anything
 /// unsupported.
+///
+/// Mirrors OTP's `parse_t2b_opts` (`erts/emulator/beam/external.c`): besides
+/// `compressed` / `{compressed, L}` / `{minor_version, V}`, the bare atoms
+/// `deterministic` and `local` (OTP 26+) are valid. The shared parser does NOT
+/// accept `iovec` -- that atom is only valid for `term_to_iovec/2`, handled by
+/// [`parse_t2b_option_iovec`]. The `deterministic && local` mutual-exclusion is
+/// enforced by the caller after the full option list is parsed (matching OTP's
+/// post-loop check).
 fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     if atom_is(opt, "compressed") {
         // Default compression level is 6 (matching OTP's `term_to_binary(T, [compressed])`).
         out.compression = Some(6);
+        return Ok(());
+    }
+    if atom_is(opt, "deterministic") {
+        out.deterministic = true;
+        return Ok(());
+    }
+    if atom_is(opt, "local") {
+        out.local = true;
         return Ok(());
     }
     if let ReprView::Tuple(elems) = opt.view()
@@ -128,6 +154,16 @@ fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
         }
     }
     Err(Exception::badarg_no_interner())
+}
+
+/// Enforce OTP's post-parse rule: `deterministic` and `local` together is
+/// `badarg` (`external.c::parse_t2b_opts`: `if (deterministic && local) return
+/// 0;`).
+fn check_t2b_option_combo(opts: &T2bOptions) -> Result<(), Exception> {
+    if opts.deterministic && opts.local {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(())
 }
 
 /// Apply the `nonode@nohost` -> live-node-atom rewrite to a term, if warranted.
@@ -297,6 +333,7 @@ pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
     for opt in &options {
         parse_t2b_option(opt, &mut parsed)?;
     }
+    check_t2b_option_combo(&parsed)?;
     let bytes = encode_term(&term, &parsed)?;
     Ok(Term::binary(bytes))
 }
@@ -353,6 +390,7 @@ pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
     for opt in &options {
         parse_t2b_option_iovec(opt, &mut parsed)?;
     }
+    check_t2b_option_combo(&parsed)?;
     let bytes = encode_term(&term, &parsed)?;
     let bin = Term::binary(bytes);
     Ok(Term::cons(bin, Term::nil()))
@@ -360,17 +398,14 @@ pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
 
 /// Extended option parser for `term_to_iovec/2`.
 ///
-/// Accepts everything `parse_t2b_option` accepts, plus `deterministic` and
-/// `local` (OTP 26+) which are validated for compat but have no effect in
-/// DREAM (all output is already deterministic; local encoding is not
-/// implemented).
+/// Accepts everything [`parse_t2b_option`] accepts (including `deterministic`
+/// and `local`), plus the `iovec` atom -- the OTP option that is only valid
+/// for `term_to_iovec/2` (`external.c::parse_t2b_opts` guards it behind
+/// `iovecp`). DREAM always returns a single-binary iovec, so `iovec` is
+/// accepted-and-validated with no effect.
 fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
-    // Check for the iovec-specific atoms first.
-    if let ReprView::Atom(a) = opt.view() {
-        match a.atom().as_str() {
-            "deterministic" | "local" => return Ok(()),
-            _ => {}
-        }
+    if atom_is(opt, "iovec") {
+        return Ok(());
     }
     parse_t2b_option(opt, out)
 }
@@ -1072,6 +1107,53 @@ mod tests {
     fn term_to_iovec_2_unknown_option_is_badarg() {
         let r = bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("bogus_opt")]));
         assert!(r.is_err());
+    }
+
+    /// `term_to_binary/2` with `deterministic` is valid (OTP 26+; the `beam_asm`
+    /// literal-table pass uses `term_to_binary(Lit, [{minor_version,2},
+    /// deterministic])`, so rejecting it broke `dream erlc` end-to-end compiles).
+    /// Verified against OTP 29.0.1: `term_to_binary(T,[{minor_version,2},
+    /// deterministic])` returns a binary; the flag does not change DREAM's
+    /// already-deterministic output. OTP source: `external.c::parse_t2b_opts`.
+    #[test]
+    fn term_to_binary_2_deterministic_option_accepted() {
+        let bin = bif_term_to_binary_2_inner(
+            tuple(vec![atom("a"), atom("b")]),
+            list(vec![
+                tuple(vec![atom("minor_version"), Term::from(2i64)]),
+                atom("deterministic"),
+            ]),
+        )
+        .expect("term_to_binary/2 must accept {minor_version,2} + deterministic");
+        let ReprView::Binary(bytes) = bin.view() else {
+            panic!("term_to_binary must return a binary");
+        };
+        // Round-trips back to the original term.
+        let back = bif_binary_to_term_1_inner(Term::binary(bytes.to_vec())).unwrap();
+        assert_eq!(back, tuple(vec![atom("a"), atom("b")]));
+    }
+
+    /// `term_to_binary/2` accepts the bare `local` atom (OTP 26+), no effect.
+    #[test]
+    fn term_to_binary_2_local_option_accepted() {
+        let bin = bif_term_to_binary_2_inner(atom("ok"), list(vec![atom("local")]))
+            .expect("term_to_binary/2 must accept the local option");
+        assert!(matches!(bin.view(), ReprView::Binary(_)));
+    }
+
+    /// `term_to_binary/2` with both `deterministic` and `local` is `badarg`
+    /// (OTP's post-parse mutual-exclusion: `if (deterministic && local) return
+    /// 0;`). Verified against OTP 29.0.1.
+    #[test]
+    fn term_to_binary_2_deterministic_and_local_is_badarg() {
+        let r = bif_term_to_binary_2_inner(
+            atom("ok"),
+            list(vec![atom("deterministic"), atom("local")]),
+        );
+        assert!(
+            r.is_err(),
+            "deterministic + local together must raise badarg (OTP parity)"
+        );
     }
 
     /// Roundtrip: `binary_to_term(iolist_to_binary(term_to_iovec(T)))` == T.

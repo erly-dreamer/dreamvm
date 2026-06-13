@@ -1493,6 +1493,20 @@ async fn run_node(
     // after the kernelProcess(application_controller) directive.
     run_start_apps(&mut scheduler, &args, &config, boot_script_ran, &env_tuples)?;
 
+    // Bring up the headless kernel IO process tree (`standard_error` + `user`)
+    // before any `-s`/`-run`/`-eval` dispatch. OTP's real `standard_error`
+    // kernel_sup child drives the `prim_tty` NIF stack, which DREAM does not
+    // load, so its `restart => temporary` child dies during boot and
+    // `whereis(standard_error)` stays `undefined`. Compat tools read it before
+    // writing: `erl_compile:compile_cmdline1/1` (the `erlc` worker) does
+    // `group_leader(whereis(standard_error), self())`, which raises `badarg`
+    // when the name is unbound -- failing the compile before any `.beam` is
+    // written. Registering a faithful headless io_server under that name (and
+    // `user`, when no real one exists) closes the gap for erlc/escript/Elixir
+    // IO. Idempotent: each name is `whereis`-guarded, so a prior real
+    // registration (e.g. an interactive `user_drv` that took `user`) wins.
+    register_kernel_io_processes(&mut scheduler)?;
+
     // Mark the VM ready for traffic: /readyz now returns 200. Called after
     // all start_apps have been started (or immediately if there are none).
     // This mirrors sd_notify_ready's semantics: "all apps running".
@@ -3330,6 +3344,54 @@ fn run_start_apps(
     for app in &apps {
         daemon_note!("dreamvm daemon: started application {app}");
     }
+    Ok(())
+}
+
+/// Register the headless kernel IO process tree (`standard_error` + `user`).
+///
+/// Dispatches `dreamvm_user_io:ensure_kernel_io/0` through the boot executor.
+/// That function spawns + registers a lightweight io_server under
+/// `standard_error` (routing output to host stderr) and, when no `user` is yet
+/// registered, under `user` (routing to host stdout). Both are `whereis`
+/// guarded so the call is idempotent.
+///
+/// # Why this exists
+///
+/// OTP brings `standard_error` up as an unconditional `kernel_sup` child
+/// (`{standard_error, start_link, []}`, `lib/kernel/src/kernel.erl`), backed by
+/// `standard_error:server/0` -> `prim_tty:init(#{output => cooked, ofd =>
+/// stderr})` (`lib/kernel/src/standard_error.erl`). DREAM does not load the
+/// `prim_tty_nif.so` NIF library, so OTP's `standard_error:start/0` raises
+/// inside `prim_tty:init/1`; its `restart => temporary` child dies and the
+/// `standard_error` name is never bound. Any compat tool that reads
+/// `whereis(standard_error)` -- `erl_compile:compile_cmdline1/1` (erlc),
+/// `escript`, Elixir's IO setup -- then trips a `badarg` (e.g.
+/// `group_leader(undefined, self())`) before producing output.
+///
+/// This is the faithful headless subset of the kernel IO tree (ADR 0012's
+/// "consume OTP `.beam` where possible" yields to the NIF gap here): the full
+/// `prim_tty`-backed `standard_error`/`user_drv` stack is a documented
+/// follow-up; the registered names + io_server protocol shapes match OTP.
+fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
+
+    let script = BootScript {
+        name: "kernel_io".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"dreamvm_user_io").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_kernel_io").expect("static atom"),
+            args: vec![],
+        })],
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
+
+    daemon_note!("dreamvm daemon: kernel IO tree registered (standard_error + user)");
     Ok(())
 }
 

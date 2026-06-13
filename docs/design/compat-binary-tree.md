@@ -89,8 +89,8 @@ below is cited to the actual `dreamvm-cli` source.
 | `iex`/`elixir`/`mix` shim | **PARTIAL** | basenames dispatch to the erl parser (`main.rs:38`), but full Elixir boot needs `-s elixir start_iex` dispatch + `elixir.beam`/`eex.beam`/`mix.beam` on the code path. Direct bare `iex` opens an Erlang REPL, not IEx (backlog-noted). |
 | `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
 | EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
-| `erlc` | **MISSING** | not a shim basename, not a subcommand. |
-| `escript` | **MISSING** as a binary | `escript:*` BIF surface partly auto-loads (backlog 292-296) but there is no `escript` launcher/basename. |
+| `erlc` | **DONE (compiles end-to-end)** | `dream erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
+| `escript` | **MISSING** as a binary | IO side unblocked (shared `standard_error`/`user` bring-up); `escript:*` BIF surface partly auto-loads but there is no `escript` launcher/basename. |
 | `epmd` (daemon) | **MISSING** | client only; no daemon. Decision open (see 2a). |
 | `heart` | **MISSING** | flag stubbed; the external binary is never provided. |
 | `run_erl` / `to_erl` | **MISSING** | no detached-console support. |
@@ -121,25 +121,43 @@ with a fixed flag prefix and the user args after `-extra`, plus the OTP
 module on the code path. **DREAM does not write a Rust `erlc`.** It runs
 OTP's `erl_compile.beam`.
 
-- **`erlc`** -> native dispatch. **DONE (launcher); CB-1 full-compile
-  BLOCKED on the kernel IO process tree.** Basename `erlc` (or
-  `dream erlc`) assembles `-noinput -mode minimal -boot no_dot_erlang
-  -s erl_compile compile_cmdline -extra <args>` (`main.rs::erlc_erl_flags`,
-  verified against `erlc.c:307-311`) and routes through the existing
-  `run_as_erl` machinery, consuming OTP's own `erl_compile.beam`
-  (ADR 0012). With CB-0 + two faithful substrate fixes (see below) the
-  `no_dot_erlang` boot script now runs to completion and dispatches
-  `erl_compile:compile_cmdline`. The remaining blocker is a kernel-IO gap:
-  `erl_compile:compile_cmdline1/1` spawns a worker that calls
-  `whereis(standard_error)` + `group_leader(StdError, self())`, and DREAM's
-  kernel boot does not register the `standard_error` IO process, so
-  `group_leader(undefined, _)` raises `badarg` before any `.beam` is
-  written. This is the `user`/`standard_error`/`user_drv` process-tree
-  surface -- a substrate gap outside the erlc launcher's scope, tracked as
-  CB-1's remaining work.
+- **`erlc`** -> native dispatch. **DONE (end-to-end compile).** Basename
+  `erlc` (or `dream erlc`) assembles `-noinput -mode minimal -boot
+  no_dot_erlang -s erl_compile compile_cmdline -extra <args>`
+  (`main.rs::erlc_erl_flags`, verified against `erlc.c:307-311`) and routes
+  through the existing `run_as_erl` machinery, consuming OTP's own
+  `erl_compile.beam` + `compile.beam` (ADR 0012). `dream erlc foo.erl`
+  produces a `.beam` whose functions return results identical to
+  OTP-29.0.1-erlc's output (differential test:
+  `crates/dreamvm-cli/tests/dream_erlc_compile.rs`). Two substrate fixes on
+  top of CB-0 closed the path:
+  1. **Kernel IO tree (`standard_error` + `user`).**
+     `erl_compile:compile_cmdline1/1` spawns a worker that does
+     `group_leader(whereis(standard_error), self())`
+     (`lib/stdlib/src/erl_compile.erl:71-72`) before writing output. OTP's
+     real `standard_error` kernel_sup child (`{standard_error, start_link,
+     []}`, `kernel.erl:124`) drives the `prim_tty` NIF stack, which DREAM
+     does not load, so the `restart => temporary` child dies and the name
+     was unbound -- `group_leader(undefined, _)` raised `badarg`. The daemon
+     now brings up a faithful headless io_server under `standard_error`
+     (output routed to host stderr via `io:put_chars/2`'s BIF intercept) and
+     `user` during boot (`daemon_cmd.rs::register_kernel_io_processes` ->
+     `dreamvm_user_io:ensure_kernel_io/0`), idempotently (each name is
+     `whereis`-guarded, so a real `user_drv` still wins `user`). The full
+     `prim_tty`-backed `standard_error`/`user_drv` stack remains a documented
+     follow-up; the registered names + io_server protocol shapes match OTP.
+  2. **`term_to_binary/2` `deterministic`/`local` options.** `beam_asm`'s
+     literal-table pass calls `term_to_binary(Lit, [{minor_version,2},
+     deterministic])` (`beam_dict.erl::my_term_to_binary/1`); DREAM's
+     option parser rejected `deterministic` with `badarg`, crashing the
+     final assembly pass. Now accepted-and-validated (no output change --
+     DREAM's encoder is already deterministic), with OTP's `deterministic &&
+     local` mutual-exclusion enforced (`external.c::parse_t2b_opts`).
 - **`escript`** -> native dispatch: `erl -noshell ... -run escript start
-  -extra <args>`. The `escript:*` BIF surface (backlog 292-296) must be
-  verified first; `escript.beam` must be loadable.
+  -extra <args>`. **IO side now unblocked** (the `standard_error`/`user`
+  bring-up above is shared; escript writes errors to `standard_error`). The
+  `escript:*` BIF surface (backlog) must still be verified and an `escript`
+  launcher/basename added; `escript.beam` must be loadable.
 - **`dialyzer`** / **`typer`** -> native dispatch
   (`-run dialyzer plain_cl` / `-run typer start`), but the *apps* behind
   them (`dialyzer`, `hipe`-free PLT machinery, `compiler`, `syntax_tools`)
@@ -292,18 +310,20 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 
 **P0 -- build/run loop (unblocks the BEAM-developer first-day flow).**
 
-1. **CB-1 `erlc` basename + launcher.** **DONE (launcher);
-   full-compile BLOCKED on the kernel IO process tree.** `erlc` dispatches
-   via `main.rs::erlc_erl_flags` (a dedicated launcher, NOT a member of the
-   pass-through `OTP_SHIM_NAMES` -- it prepends the prefix) and `dream erlc
-   <args>` as a clap subcommand; both assemble `-noinput -mode minimal
-   -boot no_dot_erlang -s erl_compile compile_cmdline -extra <args>` and run
-   it through `run_as_erl`. The boot now runs to completion and reaches
-   `erl_compile:compile_cmdline`; producing a `.beam` is blocked on
-   `standard_error` not being a registered IO process (see Class A above).
-   *Prereq:* CB-0 (named-boot resolver, done). *Unblocks (once the IO gap
-   closes):* compiling `.erl` -> `.beam` without a system OTP; `rebar3`
-   compile step; `mix` Erlang-source compile.
+1. **CB-1 `erlc` basename + launcher.** **DONE (compiles end-to-end).**
+   `erlc` dispatches via `main.rs::erlc_erl_flags` (a dedicated launcher, NOT
+   a member of the pass-through `OTP_SHIM_NAMES` -- it prepends the prefix)
+   and `dream erlc <args>` as a clap subcommand; both assemble `-noinput
+   -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra
+   <args>` and run it through `run_as_erl`. The boot runs to completion,
+   reaches `erl_compile:compile_cmdline`, the kernel IO tree
+   (`standard_error` + `user`) is registered, and the assembler's
+   `term_to_binary(_, [..,deterministic])` call succeeds -- `dream erlc
+   foo.erl` writes a `.beam` behaviourally identical to OTP-erlc's
+   (`tests/dream_erlc_compile.rs`). *Prereq:* CB-0 (named-boot resolver,
+   done). *Unblocks:* compiling `.erl` -> `.beam` without a system OTP;
+   `rebar3` compile step; `mix` Erlang-source compile; the shared IO bring-up
+   also unblocks CB-2 (escript) + CB-3 (Elixir) on the stderr side.
 2. **CB-0 named-boot resolver.** **DONE.** Resolve `-boot start_clean` /
    `-boot no_dot_erlang` via `init.erl::get_boot/2`'s search (as-given
    `.boot` then `$ROOT/bin/<name>.boot`). *Unblocks:* CB-1, CB-2, and
@@ -316,8 +336,11 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 4. **CB-3 Elixir release-bundle boot.** `-s elixir start_iex` dispatch +
    `elixir.beam`/`eex.beam`/`mix.beam`/`logger` on the code path;
    basename-aware dispatch so bare `iex` opens IEx (not erl REPL).
-   *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6
-   acceptance first-day flow, roadmap 336).
+   IO side now unblocked: Elixir's `:elixir` app and `Mix` write to
+   `standard_error`/`user`, which the shared kernel-IO bring-up (CB-1) now
+   registers; the remaining work is the launcher + the Elixir `.beam` set on
+   the code path. *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the
+   v0.6 acceptance first-day flow).
 
 **P1 -- distribution/ops tooling.**
 

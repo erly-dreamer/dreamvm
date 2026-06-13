@@ -8,7 +8,7 @@
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
 //! - `dream_log_handler` -- DREAM OTP logger handler.
-//! - `dreamvm_user_io` -- lightweight io_server registered as `user`.
+//! - `dreamvm_user_io` -- lightweight io_server for `user` + `standard_error`.
 //! - `dreamvm_dist_ac` -- distributed-application controller skeleton.
 //!
 //! # Parse cache
@@ -54,17 +54,22 @@ pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_boot_
 /// 0012 (Rust-AC sunset).
 pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_app_master.beam");
 
-/// DREAM-shipped lightweight io_server registered as `user` (`dreamvm_user_io.beam`).
+/// DREAM-shipped lightweight io_server for `user` + `standard_error`
+/// (`dreamvm_user_io.beam`).
 ///
-/// Pre-registered by `Scheduler::new`. The OTP `user_sup.erl::start_user/3`
-/// path is directed at this module via a synthesised `-user dreamvm_user_io`
-/// init-arg (see `init_get_argument_answer`). `user_sup:init/1` calls
-/// `dreamvm_user_io:start/0` which registers itself as `user` and enters
-/// the io_server receive loop. The result: `whereis(user)` returns a live
-/// pid after boot and `io:format/2` calls on the target node route to
-/// host stdout without the full OTP `user_drv` + `group` + `prim_tty` stack
-/// (which DREAM does not implement -- see
-/// `docs/process/user-drv-remsh-investigation.md` Phase A).
+/// Pre-registered by `Scheduler::new` (the module). The daemon boot calls
+/// `dreamvm_user_io:ensure_kernel_io/0`
+/// (`daemon_cmd.rs::register_kernel_io_processes`) for the `-noinput`/
+/// `-noshell` compat modes, which spawns + registers a server under
+/// `standard_error` (output routed to host stderr) and, when no `user` is yet
+/// registered, under `user` (output to host stdout). The result:
+/// `whereis(standard_error)` + `whereis(user)` return live pids after boot --
+/// so `erl_compile`'s `group_leader(whereis(standard_error), self())` and
+/// every `io:format/2` route correctly without the full OTP `user_drv` +
+/// `group` + `prim_tty` stack (which DREAM does not implement: OTP's real
+/// `standard_error` kernel_sup child dies on the `prim_tty` NIF load --
+/// see `docs/process/user-drv-remsh-investigation.md` Phase A and
+/// `docs/design/compat-binary-tree.md` CB-1).
 pub const USER_IO_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_user_io.beam");
 
 /// DREAM-shipped distributed-application controller skeleton
@@ -173,12 +178,12 @@ pub fn preload_dream_fixtures(
             // handler-chain filters. Preloaded so it is available immediately
             // after `logger_server` starts (before any `ensure_all_started`).
             ("dream_log_handler", dream_log_handler_repr()),
-            // Lightweight io_server registered as `user`. OTP's `user_sup`
-            // is directed at this module via a synthesised `-user
-            // dreamvm_user_io` init-arg; it calls `dreamvm_user_io:start/0`
-            // which registers the process as `user` and enters the
-            // io_server receive loop.  See Phase A in
-            // `docs/process/user-drv-remsh-investigation.md`.
+            // Lightweight io_server for `user` (stdout) + `standard_error`
+            // (stderr). The daemon boot calls `dreamvm_user_io:
+            // ensure_kernel_io/0` to register both names for the compat
+            // tools (`erlc`/`escript`/Elixir IO). See Phase A in
+            // `docs/process/user-drv-remsh-investigation.md` and
+            // `docs/design/compat-binary-tree.md` CB-1.
             ("dreamvm_user_io", user_io_repr()),
             // The distributed-application controller skeleton. Registered as
             // `dreamvm_dist_ac` so boot scripts can start it; it self-

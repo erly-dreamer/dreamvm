@@ -471,6 +471,7 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
             // as term_to_binary/2.
             let opts = crate::term_to_binary::T2bOptions {
                 compression: Some(level),
+                ..Default::default()
             };
             crate::term_to_binary::encode_term(&term, &opts)
                 .map_err(|_| Exception::badarg_no_interner())?
@@ -7353,6 +7354,7 @@ mod phase4_iter_tests {
         let t = large_redundant_binary();
         let opts = T2bOptions {
             compression: Some(9),
+            ..Default::default()
         };
         let encoded = encode_term(&t, &opts).expect("encode_term ok");
         let expected_len = encoded.len() as i64;

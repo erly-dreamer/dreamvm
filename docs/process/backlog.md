@@ -529,18 +529,22 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
 
 - **P0 build/run loop:** ~~CB-0 named-boot resolver~~ **DONE** (`-boot
   start_clean`/`no_dot_erlang` resolve via `init.erl::get_boot/2`'s search;
-  `resolve_boot_value` + `extract_boot_flag` in `daemon_cmd.rs`). CB-1
-  `erlc` launcher **DONE** (`main.rs::erlc_erl_flags` + `dream erlc`
-  subcommand; boot runs to completion + dispatches `erl_compile:
-  compile_cmdline`), **but full `.erl` -> `.beam` is BLOCKED on a kernel-IO
-  gap**: `erl_compile:compile_cmdline1/1`'s worker calls
-  `whereis(standard_error)` + `group_leader(StdError, self())`, and DREAM's
-  kernel boot does not register the `standard_error` IO process, so
-  `group_leader(undefined, _)` raises `badarg` before any output is
-  written. Remaining CB-1 work = the `user`/`standard_error`/`user_drv`
-  process-tree surface (overlaps CB-3 Elixir's IO needs). Then ->
-  CB-2 `escript` (unblocks `rebar3`) -> CB-3 Elixir release-bundle boot
-  (unblocks `iex -S mix` / `mix test` / `mix release`).
+  `resolve_boot_value` + `extract_boot_flag` in `daemon_cmd.rs`).
+  ~~CB-1 `erlc`~~ **DONE (compiles end-to-end)**: `dream erlc foo.erl`
+  produces a `.beam` behaviourally identical to OTP-erlc's output
+  (`tests/dream_erlc_compile.rs`). The two substrate fixes that closed it
+  also unblock CB-2/CB-3 on the IO side: (1) the daemon registers a faithful
+  headless kernel IO tree (`standard_error` -> host stderr + `user`,
+  idempotent, via `dreamvm_user_io:ensure_kernel_io/0` from
+  `register_kernel_io_processes`) so `erl_compile`'s
+  `group_leader(whereis(standard_error), _)` no longer badargs -- the full
+  `prim_tty`-backed `user_drv`/`standard_error` stack is a documented
+  follow-up (see "user_drv + group full stack" below); (2) `term_to_binary/2`
+  accepts the OTP-26+ `deterministic`/`local` options (the `beam_asm`
+  literal-table pass uses `[{minor_version,2},deterministic]`). Then ->
+  CB-2 `escript` (IO side now unblocked; needs the launcher + `escript:*`
+  BIF surface; unblocks `rebar3`) -> CB-3 Elixir release-bundle boot (IO
+  side unblocked; unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table -> CB-5 `epmd` daemon (ERLY-OWNED
   `erly-epmd-host-*`; ship our own, not client-only) -> CB-6 `erl_call`

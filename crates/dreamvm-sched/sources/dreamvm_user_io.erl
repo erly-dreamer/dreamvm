@@ -1,9 +1,22 @@
-%% Minimal io_server registered as `user` for DREAM nodes.
+%% Minimal io_server registered as `user` (and `standard_error`) for DREAM
+%% nodes.
 %%
 %% OTP's full `user_drv` + `group` stack is a TTY controller that manages
-%% readline editing, history, job control, and terminal geometry. DREAM is
-%% headless; none of that applies. What it _does_ need is a process registered
-%% as `user` that speaks the io_server protocol -- specifically:
+%% readline editing, history, job control, and terminal geometry, and a
+%% separate `standard_error` server (`lib/kernel/src/standard_error.erl`)
+%% drives `prim_tty` with `ofd => stderr`. DREAM is headless and does not
+%% load `prim_tty_nif.so`, so neither of those NIF-backed servers comes up:
+%% OTP's `standard_error:start/0` raises inside `prim_tty:init/1`, its
+%% `restart => temporary` kernel_sup child dies, and `whereis(standard_error)`
+%% stays `undefined`. That breaks every compat tool that touches stderr before
+%% writing output -- notably `erl_compile:compile_cmdline1/1` (the `erlc`
+%% worker), which does `StdError = whereis(standard_error), group_leader(
+%% StdError, self())`: with `StdError =:= undefined`, `group_leader/2` raises
+%% `badarg` before any `.beam` is written.
+%%
+%% This module is the faithful headless subset: a single io_server loop that
+%% can be registered under either name. What it needs to speak is the io_server
+%% protocol -- specifically:
 %%
 %%   - Output: `{io_request, From, ReplyAs, {put_chars, Encoding, Chars}}`
 %%             Write Chars to stdout; reply `{io_reply, ReplyAs, ok}`.
@@ -23,17 +36,22 @@
 %%   lib/stdlib/src/io.erl    -- execute_request/3 for the send/receive cycle.
 %%
 %% Registration: `register(user, self())` mirrors OTP's user_sup relay/1 and
-%% group:start/3 `{name, user}` option. The process must be registered before
-%% kernel's user supervisor child is considered started (user_sup:init/1 waits
-%% up to 10 seconds for `whereis(user)` to be non-undefined).
+%% group:start/3 `{name, user}` option; `register(standard_error, self())`
+%% mirrors OTP's `standard_error:server/0`. The process must be registered
+%% before kernel's user supervisor child is considered started (user_sup:init/1
+%% waits up to 10 seconds for `whereis(user)` to be non-undefined), and before
+%% any compat tool reads `whereis(standard_error)`.
 %%
-%% Boot wiring: this module is not yet auto-started by DREAM. The investigation
-%% doc at docs/process/user-drv-remsh-investigation.md (Phase A) describes the
-%% small Rust-side change needed to wire it into the kernel boot sequence
-%% instead of the current `nouser` suppression.
+%% Boot wiring: started by DREAM's daemon boot (`daemon_cmd.rs::
+%% register_kernel_io_processes`) for the `-noinput`/`-noshell` compat modes,
+%% which spawns `dreamvm_user_io:start_standard_error/0` and (when no `user` is
+%% already registered) `dreamvm_user_io:start/0`.
 -module(dreamvm_user_io).
 
--export([start/0, start_link/0, loop/1]).
+-export([start/0, start_link/0,
+         start_standard_error/0, start_standard_error_link/0,
+         ensure_kernel_io/0,
+         loop/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server. Keys: binary, encoding, echo, line_history, expand_fun, log.
@@ -45,33 +63,88 @@
          {expand_fun,   false},
          {log,          none}]).
 
+%% --- boot entry: register the headless kernel IO tree ----------------------
+%%
+%% Idempotent bring-up of the two named IO servers a `-noinput`/`-noshell`
+%% compat boot needs:
+%%
+%%   * `standard_error` -- always registered if absent. OTP's real
+%%     `standard_error` kernel_sup child (`restart => temporary`) dies on
+%%     DREAM because it drives the `prim_tty` NIF stack, leaving the name
+%%     unbound. Compat tools (`erlc`, `escript`, Elixir's IO) read
+%%     `whereis(standard_error)` and route errors there, so it MUST exist.
+%%   * `user` -- registered only if absent, so a later/real `user` (e.g. an
+%%     interactive `user_drv`) wins. A bare daemon boot has none, so the
+%%     headless server fills the slot.
+%%
+%% Each `whereis/1` guard makes a double call (e.g. AC re-running kernel boot,
+%% or a `.boot` script that did register `user`) a no-op rather than a
+%% `register/2` `badarg`.
+-spec ensure_kernel_io() -> ok.
+ensure_kernel_io() ->
+    case whereis(standard_error) of
+        undefined -> _ = start_standard_error(), ok;
+        _SerrPid -> ok
+    end,
+    case whereis(user) of
+        undefined -> _ = start(), ok;
+        _UserPid -> ok
+    end,
+    ok.
+
+%% --- `user` (stdout) -------------------------------------------------------
+
 -spec start() -> pid().
 start() ->
-    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS]),
+    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, standard_io]),
     register(user, Pid),
     Pid.
 
 -spec start_link() -> {ok, pid()}.
 start_link() ->
-    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS]),
+    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, standard_io]),
     register(user, Pid),
     {ok, Pid}.
 
-%% Main receive loop. Opts is a proplist of current io_server options.
--spec loop([{atom(), term()}]) -> no_return().
-loop(Opts) ->
+%% --- `standard_error` (stderr) ---------------------------------------------
+%%
+%% OTP's `standard_error` server registers under the `standard_error` name and
+%% writes to fd 2. We mirror the name + the fd-2 routing without the prim_tty
+%% NIF stack: the loop's `write_chars` routes to `standard_error` (fd 2) via
+%% DREAM's `io:put_chars/2` BIF intercept, which classifies the `standard_error`
+%% device straight to host stderr (no io_server round-trip, so no self-loop).
+%%
+%% OTP source: `lib/kernel/src/standard_error.erl` `server/0`
+%% (`register(standard_error, self())`).
+-spec start_standard_error() -> pid().
+start_standard_error() ->
+    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, standard_error]),
+    register(standard_error, Pid),
+    Pid.
+
+-spec start_standard_error_link() -> {ok, pid()}.
+start_standard_error_link() ->
+    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, standard_error]),
+    register(standard_error, Pid),
+    {ok, Pid}.
+
+%% Main receive loop. Opts is a proplist of current io_server options; Device
+%% is the host sink (`standard_io` -> stdout, `standard_error` -> stderr) every
+%% put_chars routes to.
+-spec loop([{atom(), term()}], standard_io | standard_error) -> no_return().
+loop(Opts, Device) ->
     receive
         %% -- output requests --------------------------------------------------
 
         {io_request, _From, ReplyAs, {put_chars, _Encoding, Chars}} ->
-            write_chars(Chars),
+            write_chars(Device, Chars),
             reply(ReplyAs, ok),
-            loop(Opts);
+            loop(Opts, Device);
 
         {io_request, _From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
             try apply(Mod, Fun, Args) of
                 Chars when is_list(Chars); is_binary(Chars) ->
-                    write_chars(Chars),
+                    write_chars(Device, Chars),
                     reply(ReplyAs, ok);
                 _ ->
                     reply(ReplyAs, {error, request})
@@ -79,36 +152,36 @@ loop(Opts) ->
                 _:_ ->
                     reply(ReplyAs, {error, request})
             end,
-            loop(Opts);
+            loop(Opts, Device);
 
         %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
         {io_request, _From, ReplyAs, {put_chars, Chars}} ->
-            write_chars(Chars),
+            write_chars(Device, Chars),
             reply(ReplyAs, ok),
-            loop(Opts);
+            loop(Opts, Device);
 
         %% Batch requests
         {io_request, From, ReplyAs, {requests, Reqs}} ->
-            NewOpts = handle_requests(Reqs, From, ReplyAs, Opts),
-            loop(NewOpts);
+            NewOpts = handle_requests(Reqs, From, ReplyAs, Opts, Device),
+            loop(NewOpts, Device);
 
         %% -- option requests --------------------------------------------------
 
         {io_request, _From, ReplyAs, {setopts, NewOpts}} ->
             Merged = merge_opts(NewOpts, Opts),
             reply(ReplyAs, ok),
-            loop(Merged);
+            loop(Merged, Device);
 
         {io_request, _From, ReplyAs, getopts} ->
             reply(ReplyAs, Opts),
-            loop(Opts);
+            loop(Opts, Device);
 
         %% -- geometry / terminal state ----------------------------------------
 
         {io_request, _From, ReplyAs, {get_geometry, _What}} ->
             %% DREAM is headless; no terminal dimensions.
             reply(ReplyAs, {error, enotsup}),
-            loop(Opts);
+            loop(Opts, Device);
 
         %% -- input requests (headless: eof) -----------------------------------
         %%
@@ -122,40 +195,40 @@ loop(Opts) ->
 
         {io_request, _From, ReplyAs, {get_line, _Encoding, _Prompt}} ->
             reply(ReplyAs, eof),
-            loop(Opts);
+            loop(Opts, Device);
 
         {io_request, _From, ReplyAs, {get_chars, _Encoding, _Prompt, _N}} ->
             reply(ReplyAs, eof),
-            loop(Opts);
+            loop(Opts, Device);
 
         {io_request, _From, ReplyAs, {get_until, _Encoding, _Prompt, _M, _F, _As}} ->
             reply(ReplyAs, eof),
-            loop(Opts);
+            loop(Opts, Device);
 
         {io_request, _From, ReplyAs, {get_password, _Encoding}} ->
             reply(ReplyAs, eof),
-            loop(Opts);
+            loop(Opts, Device);
 
         %% -- unknown request --------------------------------------------------
 
         {io_request, _From, ReplyAs, _Unknown} ->
             reply(ReplyAs, {error, request}),
-            loop(Opts);
+            loop(Opts, Device);
 
         %% -- EXIT from a linked process ---------------------------------------
 
         {'EXIT', _Pid, normal} ->
-            loop(Opts);
+            loop(Opts, Device);
         {'EXIT', _Pid, _Reason} ->
             %% On abnormal linked-process exit, stay up. `user` outlives
             %% individual shell processes. OTP's user_drv restarts the group;
             %% our stub just keeps running.
-            loop(Opts);
+            loop(Opts, Device);
 
         %% -- anything else: discard ------------------------------------------
 
         _Other ->
-            loop(Opts)
+            loop(Opts, Device)
     end.
 
 %% Walk a `{requests, Reqs}` batch. Each sub-request is applied in order.
@@ -163,21 +236,21 @@ loop(Opts) ->
 %% as the From so ACKs from those are discarded; the last one carries the
 %% real From/ReplyAs. We mirror that by handling each inline and only replying
 %% once, at the end. Returns (possibly updated) Opts.
-handle_requests([], _From, ReplyAs, Opts) ->
+handle_requests([], _From, ReplyAs, Opts, _Device) ->
     reply(ReplyAs, ok),
     Opts;
-handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts) ->
+handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
     Merged = merge_opts(NewOpts, Opts),
-    handle_requests(Rest, From, ReplyAs, Merged);
-handle_requests([{put_chars, _Encoding, Chars} | Rest], From, ReplyAs, Opts) ->
-    write_chars(Chars),
-    handle_requests(Rest, From, ReplyAs, Opts);
-handle_requests([{put_chars, Chars} | Rest], From, ReplyAs, Opts) ->
-    write_chars(Chars),
-    handle_requests(Rest, From, ReplyAs, Opts);
-handle_requests([_ | Rest], From, ReplyAs, Opts) ->
+    handle_requests(Rest, From, ReplyAs, Merged, Device);
+handle_requests([{put_chars, _Encoding, Chars} | Rest], From, ReplyAs, Opts, Device) ->
+    write_chars(Device, Chars),
+    handle_requests(Rest, From, ReplyAs, Opts, Device);
+handle_requests([{put_chars, Chars} | Rest], From, ReplyAs, Opts, Device) ->
+    write_chars(Device, Chars),
+    handle_requests(Rest, From, ReplyAs, Opts, Device);
+handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
     %% Unknown sub-request: skip, continue.
-    handle_requests(Rest, From, ReplyAs, Opts).
+    handle_requests(Rest, From, ReplyAs, Opts, Device).
 
 %% Send the io_reply ACK back to the caller.
 %% OTP's io.erl::execute_request/3 sends `{io_request, self(), Mref, ...}`
@@ -186,20 +259,21 @@ reply(ReplyAs, Reply) ->
     try ReplyAs ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
 
-%% Write IoData (binary, charlist, iolist) to stdout.
+%% Write IoData (binary, charlist, iolist) to the configured host sink.
 %%
-%% DREAM is headless: there is no real TTY driver. The fastest path to
-%% the host's stdout is `io:put_chars/2` with `standard_io` -- DREAM's
-%% io_format BIF intercept short-circuits that to `std::io::stdout`
-%% without a further io_server round-trip (the fast path in io_format.rs
-%% applies when GL == self, which is the case for this process).
+%% DREAM is headless: there is no real TTY driver. The fastest path to the
+%% host's stdout/stderr is `io:put_chars/2` with the `standard_io` /
+%% `standard_error` device atom -- DREAM's io_format BIF intercept
+%% short-circuits both to `std::io::stdout` / `std::io::stderr` without a
+%% further io_server round-trip (`classify_device` in io_format.rs).
 %%
-%% We do NOT call ourselves recursively (which would loop): `standard_io`
-%% resolves to `group_leader()`, and for this process its GL is self
-%% (registered user process has no explicit GL set), so DREAM's BIF takes
-%% the fast path straight to host stdout.
-write_chars(Chars) ->
-    try io:put_chars(standard_io, Chars) catch _:_ -> ok end,
+%% No self-loop: `io:put_chars(standard_error, _)` is a BIF intercept that
+%% writes straight to host fd 2; it does NOT resolve `whereis(standard_error)`
+%% and re-enter this server. The `standard_io` device resolves to this
+%% process's group leader, which is self (a registered server has no explicit
+%% GL), so DREAM takes the fast path straight to host stdout.
+write_chars(Device, Chars) ->
+    try io:put_chars(Device, Chars) catch _:_ -> ok end,
     ok.
 
 %% Merge a new proplist of opts into the stored opts. Later entries in
