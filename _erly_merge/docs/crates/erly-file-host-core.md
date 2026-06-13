@@ -60,6 +60,17 @@ So `-core` is not optional structure; it is the artifact the BYO-runtime
 consumer depends on, with the two runtime crates as thin conveniences for
 the `erly-node-*` consumers.
 
+**Streaming-device drive note.** The `file_io_server` device (see *In scope --
+the streaming device*) spawns a device pid with its own mailbox.
+`FileHost::handle_device_event` routes one device-pid mailbox event into the
+device; a consumer's drive loop must read each device pid's mailbox and call it.
+DREAM (the BYO consumer) does this directly against its own process table. The
+`-blocking` / `-tokio` bridges currently drive only the `file_server_2`
+mailbox; wiring their drive loops to also drain device-pid mailboxes is a
+thin **bridge-tier follow-on** (deferred-with-trigger: an `erly-node-*`
+consumer that needs `file:open`-style streaming, as opposed to the BYO
+consumer that already drives `-core` directly).
+
 ## What this crate is
 
 `erly-file` is **codec + `-blocking` client only**: it lets a Rust tool
@@ -183,6 +194,61 @@ re-encoded to the OTP wire reply, and answered via
 - `{make_symlink, Existing, New}` / `{make_link, Existing, New}` ->
   `ok | {error, Posix}`
 
+### In scope -- the streaming device (`file_io_server`)
+
+`{open, Name, ModeList}` -> `{ok, DevicePid} | {error, Reason}`. This is the
+server-side `file_io_server` device that unblocks `file:open/2`,
+`file:path_consult/2`, `file:consult/1`, and `net_adm:host_file/0` -- the BEAM
+verbs that open a file and *stream* it through a device process rather than
+reading it whole.
+
+OTP's `file_server_2` answers `{open, ...}` (`file_server.erl:100-105`) by
+spawning a `file_io_server` process owned by the caller and replying
+`{ok, DevicePid}`; the caller then drives the device by sending
+`{io_request, From, ReplyAs, Req}` / `{file_request, From, ReplyAs, Req}` and
+matching `{io_reply, ReplyAs, Reply}` / `{file_reply, ReplyAs, Reply}`. erly's
+foreign-substrate model has no per-process driver loop, so the host spawns the
+device pid via `NodeSubstrate::spawn_local`, monitors the owner, keys the
+device state by its pid, and routes the device pid's mailbox events back in via
+`FileHost::handle_device_event` (the consumer's drive loop reads each device
+pid's mailbox and hands the event to this method). The device state machine
+itself (`FileIoDevice`) is pure over the request protocol -- it never reaches
+back to the substrate.
+
+**Open semantics** (faithful to `file_server.erl` / `file_io_server.erl`):
+
+- `{open, Name, ModeList}` with a proper-list `ModeList` -> spawn + monitor +
+  `{ok, DevicePid}` once the OS open succeeds.
+- A non-list `Mode` -> `{error, einval}` (`file_server.erl:104`).
+- A `{encoding, E}` naming an unsupported encoding (or utf16/utf32, deferred)
+  -> `{error, badarg}` (`file_io_server.erl` `valid_enc(_)`).
+- An OS open failure (missing path, etc.) -> `{error, Posix}`; no device is
+  spawned. A `write`/`append` open under the read-only `FileHostConfig` ->
+  `{error, eacces}` (the write surface's read-only gate applies to opens too).
+- The owner going down (`'DOWN'`) tears the device down
+  (`file_io_server.erl:216`).
+
+**io_request protocol served** (the boot-path core):
+
+- `get_line` (R13 `{get_line, OutEnc, Prompt}` + bc `{get_line, Prompt}`) ->
+  the next line up to and including `\n`, or the atom `eof`.
+- `get_chars` (`{get_chars, OutEnc, Prompt, N}` + bc) -> N characters
+  (latin1: bytes; unicode: codepoints), or `eof`; a non-integer N ->
+  `{error, get_chars}`.
+- `put_chars` (`{put_chars, Enc, Chars}` + bc) -> writes chardata to the
+  handle; a read-only handle -> `{error, ebadf}`; latin1 over-range chardata ->
+  the `no_translation` error shape.
+- `setopts` (`binary` / `list` / `{binary, Bool}` / `{encoding, E}`) and
+  `getopts` -> the current `binary` / `encoding` options.
+- `{requests, [Req]}` -> a batch, short-circuiting on the first failure.
+
+**file_request protocol served:** `close` (stop the device), `{position, At}`
+(seek, buffer-aware), `datasync` / `sync`.
+
+The read modes (`list` -> charlist, `binary` -> binary) and the latin1 / utf8
+encodings are honoured; utf16 / utf32 and the remaining io/file_requests are
+deferred (see *Out of scope -- Deferred*).
+
 Unrecognised requests follow OTP's `file_server` catch-all
 (`error_logger:error_msg` + `{noreply, State}`): the host sends **no reply**
 (matching the `code-host` no-reply faithfulness for unhandled shapes). It does
@@ -258,13 +324,29 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   Trigger: a consumer that needs server-side cwd semantics. (`get_cwd`
   continues to report the fixed root.)
 
-- **Streaming / chunked file handles** (`{open, Name, ModeList}` ->
-  `file_io_server` + `file:read/2`'s server-side fd state machine, and the
-  `{copy, ...}` request that opens both ends) -- **deferred** with an
-  engineering reason: the boot path (`prim_consult` of the `.app`, whole-file
-  `.beam` reads) is whole-file, and the handle state machine is a separate,
-  larger protocol. Trigger: a consumer needing server-side
-  `file:open`/`pread`/`pwrite`.
+- **`{copy, ...}`** (the `file:copy/2,3` request that opens both a source and a
+  destination device and streams between them) -- **deferred** with an
+  engineering reason: it composes two `file_io_server` devices plus a copy
+  loop, a distinct protocol the boot path does not exercise. Trigger: a
+  consumer needing server-side `file:copy`.
+
+- **Streaming-device io_requests beyond the boot core** -- the
+  `file_io_server` device (`{open, Name, ModeList}` -> device pid) is now in
+  scope (see *In scope -- the streaming device*), serving the boot-path
+  protocol core. The remaining io_requests / file_requests are
+  **deferred-with-engineering-reason**, each answered with a typed error so a
+  `gen_server`-style caller fails fast rather than hangs:
+  - `{get_until, ...}` / `getopts`-driven custom scanners beyond `get_line` /
+    `get_chars` -- `{error, {request, _}}` (`file_io_server.erl:405-408`).
+    Trigger: a consumer using `io:fread`-style custom scan over a file device.
+  - `pread` / `pwrite` / `advise` / `allocate` / `truncate` /
+    `read_handle_info` file_requests -- `{error, enotsup}`. Trigger: a consumer
+    needing positioned / sparse-file device I/O. (`close`, `position`,
+    `datasync`/`sync` are served.)
+  - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) -- carried
+    as `BadEncoding` -> `{error, badarg}` at open, and `{error, badarg}` from
+    `setopts`. latin1 + utf8 are served. Trigger: a consumer opening a device
+    under a utf16/utf32 encoding.
 
 - **Latin-1 native filename encoding (`+fnl`) and no_translation error
   mode (`+fnue`)** -- **deferred-with-engineering-reason**: the codec
@@ -319,6 +401,14 @@ v0.1 ships:
 - **Write surface** behind `FileHostConfig` opt-in, disabled by default:
   `write_file`, `make_dir`, `del_dir`, `delete`, `rename`, `make_symlink`,
   `make_link`.
+- **Streaming device** (`file_io_server`): `{open, Name, ModeList}` spawns a
+  device pid (`spawn_local` + owner monitor) and replies `{ok, DevicePid}`;
+  the device serves the io_request core (`get_line` / `get_chars` /
+  `put_chars` / `setopts` / `getopts` / `{requests, _}`) and the file_request
+  core (`close` / `{position, _}` / `sync`); `close` and owner-`'DOWN'` tear
+  the device down. Mode-list error outcomes (`einval` non-list, `badarg` bad
+  encoding, `{error, Posix}` open failure) are faithful to OTP. The remaining
+  io/file_requests and utf16/utf32 encodings are deferred-with-trigger.
 - **`FileRoot`** and **`FileHostConfig`**: sandbox root + read/write opt-in.
 - **Typed errors**: `FileHostError<E>` with `Substrate(E)` variant and
   `std::io::Error` -> `PosixError` -> `{error, Atom}` mapping; no
@@ -372,6 +462,14 @@ request is a capability the consumer must enable deliberately.
   `tempfile`-backed root through the spike's `StubSubstrate` (node-agnostic,
   keeping `-core` free of any concrete-Node dependency even in tests); assert
   the recorded `reply_gen_call` term.
+- **Streaming-device integration tests** (`tests/device_tests.rs`): open a
+  `tempfile`-backed file through the host, then drive the spawned device pid's
+  io_request / file_request protocol via `handle_device_event` and assert the
+  `{io_reply, _}` / `{file_reply, _}` payloads (`get_line` reads lines then
+  `eof`; `get_chars` reads N; `put_chars` writes; `close` and owner-`'DOWN'`
+  free the device slot; non-list mode -> `einval`, bad encoding -> `badarg`,
+  missing path -> `enoent`). The pure mode-list / encoding / position decoding
+  is unit-tested in `device.rs`.
 - **Round-trip against the `erly-file` codec (the wire-shape pin):** for the
   three shapes the codec decodes (`read_file`, `list_dir`,
   `read_file_info`), encode on the host then decode with

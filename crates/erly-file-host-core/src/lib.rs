@@ -38,6 +38,7 @@
 #![warn(missing_docs)]
 
 mod config;
+mod device;
 mod encoding;
 mod error;
 pub mod fs_ops;

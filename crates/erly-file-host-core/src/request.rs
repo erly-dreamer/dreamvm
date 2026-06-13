@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use erly_etf::{Term, term_to_u64};
 use erly_file::FileTimeFormat;
 
+use crate::device::OpenModes;
+
 // ---------------------------------------------------------------------------
 // TimeOption
 // ---------------------------------------------------------------------------
@@ -59,6 +61,25 @@ pub enum TimeOption {
 /// for `get_cwd`). Reference: `kernel/src/file_server.erl` `handle_call/3`.
 #[derive(Debug)]
 pub enum FileRequest {
+    // --- Streaming device surface ---
+    /// `{open, Name, ModeList}` -- open a file and return a `file_io_server`
+    /// device pid that serves the `io_request` / `file_request` protocol.
+    ///
+    /// OTP's `file_server_2` answers `{open, Name, ModeList}` by spawning a
+    /// `file_io_server` process owned by the caller and replying
+    /// `{ok, DevicePid}` (or `{error, Reason}`); the caller then drives
+    /// `file:read_line/1`, `file:read/2`, etc. against that pid. This is the
+    /// device that unblocks `file:open/2`, `file:path_consult/2`,
+    /// `file:consult/1`, and `net_adm:host_file/0`.
+    ///
+    /// Reference: `kernel/src/file_server.erl` `handle_call({open, ...})`
+    /// (line 101) and `kernel/src/file_io_server.erl` `do_start/4`.
+    Open {
+        /// The path to open (sandbox-resolved by the host).
+        path: PathBuf,
+        /// The parsed mode list (`read` / `write` / `binary` / encoding / ...).
+        modes: OpenModes,
+    },
     // --- Read surface ---
     /// `{read_file, Name}` -- read the whole file.
     ReadFile(PathBuf),
@@ -179,6 +200,18 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
                 _ => return None,
             };
             match op {
+                // --- Streaming device surface ---
+                // `{open, Name, ModeList}` -- OTP's file_server.erl matches
+                // `{open, Name, ModeList} when is_list(ModeList)` (line 101)
+                // and spawns a file_io_server; a non-list `Mode` falls to the
+                // `{open, _Name, _Mode}` clause -> `{error, einval}` (line 105).
+                // We decode the modes here; `OpenModes::parse` carries the
+                // einval / badarg outcome so the host replies faithfully.
+                "open" if fields.len() == 3 => {
+                    let path = decode_path(&fields[1])?;
+                    let modes = OpenModes::parse(&fields[2]);
+                    return Some(FileRequest::Open { path, modes });
+                }
                 // --- Read surface ---
                 "read_file" if fields.len() == 2 => {
                     let path = decode_path(&fields[1])?;

@@ -14,12 +14,17 @@
 //! `prim_file_nif.c` (the underlying stat) and `prim_file:read_info_1/3`
 //! (the `{time, T}` calendar/posix rendering).
 
+use std::collections::HashMap;
+
 use erly_etf::Term;
 use erly_file::{FileInfo, FileTimeFormat, PosixError};
-use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-use erly_symbols::{Atom, Pid};
+use erly_node_substrate::{NodeSubstrate, SendTarget, SpawnOptions, SubstrateEvent};
+use erly_symbols::{Atom, MonitorTarget, Pid};
 
 use crate::config::{FileHostConfig, FileRoot};
+use crate::device::{
+    DeviceRef, FileIoDevice, OpenModes, build_reply, open_error_reply, open_ok_reply,
+};
 use crate::encoding::{
     encode_badarg, encode_file_info_ok, encode_list_dir_all_ok, encode_list_dir_ok, encode_ok,
     encode_posix_error, encode_read_file_ok, encode_read_link_all_reply, encode_read_link_reply,
@@ -67,6 +72,29 @@ pub struct FileHost<M> {
     mailbox: M,
     root: FileRoot,
     config: FileHostConfig,
+    /// Live `file_io_server` streaming devices, keyed by the device pid.
+    ///
+    /// `file_server_2`'s `{open, Name, ModeList}` spawns one entry here per
+    /// open file; the device serves the `io_request` / `file_request` protocol
+    /// against its owned handle until `close` (or the owner going down). The
+    /// host owns the device's owner-monitor ref ([`DeviceEntry::owner_mref`])
+    /// so it can demonitor on teardown and recognise the owner's `'DOWN'`.
+    /// Mirrors OTP, where each `file_io_server` is a distinct process the
+    /// `file_server` does not track -- erly's foreign-substrate model has no
+    /// per-process driver, so the host routes device-pid mailbox events back
+    /// in via [`handle_device_event`](Self::handle_device_event), and this map
+    /// is the device-pid -> state lookup that routing needs.
+    devices: HashMap<Pid, DeviceEntry>,
+}
+
+/// A live device plus the host-owned bookkeeping for its owner monitor.
+struct DeviceEntry {
+    /// The per-open file state machine ([`FileIoDevice`]).
+    device: FileIoDevice,
+    /// The monitor ref the host holds on the device's owner, so the owner
+    /// going down tears the device down (OTP `file_io_server.erl:84` monitors
+    /// the owner; the DOWN clause at line 216 stops the device).
+    owner_mref: DeviceRef,
 }
 
 impl<M> FileHost<M> {
@@ -103,6 +131,7 @@ impl<M> FileHost<M> {
             mailbox,
             root,
             config,
+            devices: HashMap::new(),
         })
     }
 
@@ -152,10 +181,208 @@ impl<M> FileHost<M> {
             return Ok(());
         };
 
-        let reply = self.dispatch(request);
+        // `{open, ...}` is the one request that needs the substrate (it spawns
+        // a device pid and monitors the owner), so it is served here rather
+        // than in the substrate-free `dispatch`. The owner is the gen_call
+        // caller (`envelope.from_pid`); OTP's `file_io_server` is owned by and
+        // monitors exactly that caller (`file.erl:open/2` ->
+        // `file_server_2 ! {open, ...}` -> the device is spawned with the
+        // caller as owner).
+        let reply = match request {
+            FileRequest::Open { path, modes } => {
+                self.open_device(substrate, &envelope.from_pid, path, modes)?
+            }
+            other => self.dispatch(other),
+        };
         substrate
             .reply_gen_call(&envelope, reply)
             .map_err(FileHostError::Substrate)
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming device: open + per-device event routing
+    // -----------------------------------------------------------------------
+
+    /// Serve `{open, Name, ModeList}`: spawn a `file_io_server` device, open
+    /// the file, monitor the owner, and return the `{ok, DevicePid}` /
+    /// `{error, Reason}` reply.
+    ///
+    /// Mode-list outcomes follow OTP faithfully:
+    /// - [`OpenModes::NotAList`] -> `{error, einval}` (`file_server.erl:105`,
+    ///   the `{open, _Name, _Mode}` non-list clause).
+    /// - [`OpenModes::BadEncoding`] -> `{error, badarg}`
+    ///   (`file_io_server.erl` `valid_enc(_) -> {error, badarg}`).
+    /// - [`OpenModes::Parsed`] -> resolve the path against the sandbox root,
+    ///   `std::fs`-open the handle; on success spawn the device pid, monitor
+    ///   the owner, stash the [`DeviceEntry`], and reply `{ok, DevicePid}`; on
+    ///   an OS open error reply `{error, Posix}` (no device is spawned).
+    ///
+    /// # Errors
+    ///
+    /// Returns `FileHostError::Substrate` only if a substrate op (`spawn_local`
+    /// / `monitor`) fails; the device-open filesystem error is an
+    /// `{error, Posix}` reply term, not a host error.
+    fn open_device<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        owner: &Pid,
+        path: std::path::PathBuf,
+        modes: OpenModes,
+    ) -> Result<Term, FileHostError<S::Error>> {
+        let (read_mode, unic, read, write, append) = match modes {
+            OpenModes::NotAList => {
+                return Ok(open_error_reply(atom_term("einval")));
+            }
+            OpenModes::BadEncoding => {
+                return Ok(open_error_reply(atom_term("badarg")));
+            }
+            OpenModes::Parsed {
+                read_mode,
+                unic,
+                read,
+                write,
+                append,
+            } => (read_mode, unic, read, write, append),
+        };
+
+        // Sandbox-resolve before opening (same correctness bound the whole-file
+        // read surface uses). A traversal outside the root surfaces as a posix
+        // error reply, never a real escape. `encode_posix_error` already emits
+        // the full `{error, Posix}` tuple OTP's `file:open` returns.
+        let abs = match self.root.resolve(&path) {
+            Ok(p) => p,
+            Err(e) => return Ok(encode_posix_error(&e)),
+        };
+
+        // A write open is a write op: gate it behind the read-only config the
+        // same way the whole-file write surface is gated. OTP's `file:open`
+        // with a write mode against a read-only mount gets `eacces`; we apply
+        // the same answer for the host's read-only stance.
+        if (write || append) && self.config.read_only {
+            return Ok(encode_posix_error(&PosixError::Eacces));
+        }
+
+        let device = match FileIoDevice::open(&abs, read_mode, unic, read, write, append) {
+            Ok(d) => d,
+            Err(e) => {
+                let posix = crate::posix::io_error_to_posix(&e);
+                return Ok(encode_posix_error(&posix));
+            }
+        };
+
+        // The file opened: now allocate the device pid and monitor the owner.
+        // Order matters -- spawn first so a spawn failure leaves no orphan
+        // monitor, monitor second so the owner-DOWN teardown is wired before
+        // the device pid is observable to any peer.
+        let (device_pid, _device_mailbox) = substrate
+            .spawn_local(SpawnOptions { trap_exit: false })
+            .map_err(FileHostError::Substrate)?;
+        let owner_mref =
+            match substrate.monitor(device_pid.clone(), MonitorTarget::Pid(owner.clone())) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Monitor failed: reclaim the just-spawned device slot so we do
+                    // not leak a process on the error path, then surface the error.
+                    substrate.terminate_local(&device_pid);
+                    return Err(FileHostError::Substrate(e));
+                }
+            };
+
+        self.devices
+            .insert(device_pid.clone(), DeviceEntry { device, owner_mref });
+        Ok(open_ok_reply(&device_pid))
+    }
+
+    /// Route one mailbox event for a spawned device pid back into its device.
+    ///
+    /// erly's foreign-substrate model has no per-process driver loop, so the
+    /// consumer's drive loop reads each device pid's mailbox and hands the
+    /// resulting [`SubstrateEvent`] here, keyed by the device pid the event was
+    /// delivered to. The host looks the device up and:
+    ///
+    /// - [`SubstrateEvent::Message`] -> decode the `{io_request, ...}` /
+    ///   `{file_request, ...}` envelope, serve it against the open handle, send
+    ///   the `{io_reply, ...}` / `{file_reply, ...}` back to the request's
+    ///   `From`, and -- if the request was `close` or a fatal error -- tear the
+    ///   device down (demonitor the owner, `terminate_local` the device pid).
+    /// - [`SubstrateEvent::MonitorDown`] whose ref matches the device's owner
+    ///   monitor -> the owner died; stop the device (OTP
+    ///   `file_io_server.erl:216`).
+    ///
+    /// Any other event, an unknown device pid, or a message that is not a
+    /// device-request envelope is a silent no-op (matching
+    /// `file_io_server:server_loop/1`'s catch-all `_ -> server_loop`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `FileHostError::Substrate` only if a substrate op (`send`,
+    /// `demonitor`, ...) fails.
+    pub fn handle_device_event<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        device_pid: &Pid,
+        event: SubstrateEvent,
+    ) -> Result<(), FileHostError<S::Error>> {
+        match event {
+            SubstrateEvent::Message(message) => {
+                self.device_message(substrate, device_pid, &message)
+            }
+            SubstrateEvent::MonitorDown { ref_, .. } => {
+                // Owner went down: if the ref is this device's owner monitor,
+                // tear the device down (OTP file_io_server.erl:216 DOWN clause).
+                if let Some(entry) = self.devices.get(device_pid)
+                    && entry.owner_mref == ref_
+                {
+                    self.devices.remove(device_pid);
+                    substrate.terminate_local(device_pid);
+                }
+                Ok(())
+            }
+            // Any other event for a device pid is ignored (server_loop catch-all).
+            _ => Ok(()),
+        }
+    }
+
+    /// Serve one `{io_request, ...}` / `{file_request, ...}` message for a
+    /// device, dispatch the reply to the request's `From`, and tear the device
+    /// down if the request stopped it (`close` / fatal error).
+    fn device_message<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        device_pid: &Pid,
+        message: &Term,
+    ) -> Result<(), FileHostError<S::Error>> {
+        let Some(entry) = self.devices.get_mut(device_pid) else {
+            // Unknown device pid: no-op (server_loop catch-all).
+            return Ok(());
+        };
+        let Some(action) = entry.device.handle_message(message) else {
+            // Not a device-request envelope: ignored (server_loop catch-all).
+            return Ok(());
+        };
+
+        let reply = build_reply(&action);
+        let to = action.to.clone();
+        let stop = action.stop;
+
+        // Route the {io_reply | file_reply, ...} back to the request's `From`.
+        let target = if substrate.is_local_pid(&to) {
+            SendTarget::LocalPid(to)
+        } else {
+            SendTarget::RemotePid(to)
+        };
+        substrate
+            .send(target, reply)
+            .map_err(FileHostError::Substrate)?;
+
+        if stop {
+            // close / fatal error: demonitor the owner and reclaim the slot.
+            if let Some(entry) = self.devices.remove(device_pid) {
+                let _ = substrate.demonitor(device_pid.clone(), entry.owner_mref);
+            }
+            substrate.terminate_local(device_pid);
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -166,6 +393,12 @@ impl<M> FileHost<M> {
     /// and encode the reply term.
     fn dispatch(&mut self, request: FileRequest) -> Term {
         match request {
+            // `Open` needs the substrate (it spawns a device pid and monitors
+            // the owner), so `handle_event` intercepts it before reaching here.
+            // It can never arrive at the substrate-free `dispatch`.
+            FileRequest::Open { .. } => {
+                unreachable!("FileRequest::Open is served in handle_event, not dispatch")
+            }
             // --- Read surface ---
             FileRequest::ReadFile(path) => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
@@ -373,4 +606,15 @@ fn read_info_reply(
             Err(e) => encode_posix_error(&e),
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// small term helper
+// ---------------------------------------------------------------------------
+
+/// Build an atom term from a static string (the `einval` / `badarg` open-error
+/// reasons that are not POSIX errnos and so do not route through
+/// `encode_posix_error`).
+fn atom_term(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
