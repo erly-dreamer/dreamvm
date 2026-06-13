@@ -6,22 +6,30 @@ C-BEAM-relative compute/memory harnesses
 contention-class criterion rigs
 (`crates/dreamvm-ets/benches/ets_ops.rs`,
 `crates/dreamvm/benches/sched_contention.rs`) and the Class-4 cold-start
-rig (`crates/dreamvm/benches/cold_start.rs`) have shipped. Two bar
-classes from `docs/stewardship/performance-bar.md` still have NO
-harness:
+rig (`crates/dreamvm/benches/cold_start.rs`) have shipped. The
+remaining bar-class harness status from
+`docs/stewardship/performance-bar.md`:
 
-- **Class-3 distribution throughput** -- no 2-node harness yet.
+- **Class-3 distribution throughput** -- LANDED.
+  `scripts/perf-dist-throughput.sh` (the 2-node network rig) +
+  `crates/dreamvm-cli/examples/dist_storm.rs` (the driver) +
+  `crates/dreamvm-etf/benches/dist_codec.rs` (the in-process codec
+  floor, 1.6). See "Status: LANDED" at the end of Section 1 for what it
+  measures, the bounded-smoke numbers, and the two findings it
+  surfaced.
 - **Class-1 Phoenix LiveView under load** -- the cold-start half landed
   (`crates/dreamvm-acceptance/tests/perf.rs`'s `g3a_cold_start...`); the
   *under-load* half is the deferred companion harness that file's
   "Throughput bar (Phase 7 deferred to companion harness)" note names.
+  Still DESIGN ONLY (Section 2).
 
-This document specifies how to build both so a future impl chunk can
-land them under resource guards. It is DESIGN ONLY: the rigs are
+This document specified how to build both under resource guards. The
+Class-3 rig is now LANDED (Section 1 + its Status block); Section 2
+remains DESIGN ONLY for the Phoenix-under-load rig. The rigs are
 2-node / full-Phoenix heavy, and the dispatch-perf cliff makes heavy
 runs dangerous (a sibling typer run just hit ~10GB / ~32min). The
 resource-guard discipline (Section 4) is non-negotiable and is
-specified before either rig so the eventual impl cannot run away.
+specified before either rig so the impl cannot run away.
 
 The shipped rigs are the pattern to copy. Every one of them: is a
 MEASUREMENT rig not a pass/fail test, hard-codes NO numbers and asserts
@@ -205,8 +213,87 @@ the `dream_to_etf` / `etf_to_dream` conversion beneath it) moved down to
 `dreamvm-distribution`'s `term_conv.rs` is now a thin delegating wrapper.
 The bench measures the codec where it actually lives and avoids dragging
 the TLS / tokio dist dep tree into a micro-bench. The 2-node network
-script (Sections 1.2-1.5) is still the gate for the Class-3 bar; this
+script (Sections 1.2-1.5) is the gate for the Class-3 bar; this
 companion isolates the codec share of that figure.
+
+### 1.7 Status: LANDED
+
+`scripts/perf-dist-throughput.sh` + the `dist_storm` driver
+(`crates/dreamvm-cli/examples/dist_storm.rs`) ship the 2-node network
+rig. What landed deviates from the 1.2-1.3 sketch in two principled,
+documented ways, both forced by the levers DREAM actually exposes today
+(not by convenience):
+
+- **Roles (vs the 1.3 "echo proc on DREAM node B" picture).** Driving an
+  arbitrary in-VM responder MFA into a *running* daemon needs either an
+  OTP-release boot (a `rex`/echo gen_server up) or an erpc method on the
+  `erly-rpc-tokio` `AsyncClient` (it exposes only the legacy rex
+  `run_rpc` today; the DREAM daemon answers the *erpc spawn* path, the
+  one `dreamvm-host-runtime`'s `erpc_spawn_reply_roundtrip` proves, not
+  legacy rex). Both are out of scope for a measurement rig. So the rig
+  measures DREAM's dist **client** against a real responder: the
+  RESPONDER is a C-BEAM `erl` node (runs rex), the DREAM-DRIVER
+  (`dist_storm`, DREAM's real dist client over `erly-erldist-tokio`)
+  storms it, and a plain `erl` rpc loop is the C-BEAM-DRIVER baseline
+  against the *same* responder. The ratio (C-BEAM-driver msgs/sec over
+  DREAM-driver's) isolates DREAM's dist-client cost -- the honest,
+  achievable Class-3 client signal. The DREAM-as-responder gap is
+  recorded as a FINDING leg (below), not faked.
+- **Workload MFA.** `rpc:call(Peer, erlang, byte_size, [Bin])` -- a core
+  BIF identical on both VMs, so the reply (the payload size) is also the
+  correctness oracle (a corrupted round-trip returns the wrong size). No
+  `.beam` fixture is needed; the term is a binary the driver builds. The
+  three modes (small / large / erpc) are the same round-trip differing
+  in payload size + reporting emphasis.
+
+The rig keeps the full discipline: in-process round-trip timing (node
+boot outside the bracket, the perf-throughput.sh honesty), bounded
+counts, per-call + global deadlines, kill-on-drop teardown (one EXIT
+trap reaps the daemons + the `erl` peer + the private epmd),
+self-skip-green on absent prereqs, NOT in `just preflight`.
+
+**Resource guard.** `systemd-run --user` is preferred but unavailable on
+the headless dev box (no user DBus session), so the rig falls back to
+`ulimit -v` (VSZ) + `timeout`. A release DREAM daemon reserves ~2.6 GiB
+*virtual* address space while resident is only ~17 MiB, and a C-BEAM
+`erl` heap needs room on the large leg -- so the VSZ-cap fallback uses a
+SEPARATE, larger knob (`VSZ_CAP`, default 8 GiB) than the RSS-oriented
+`MemoryMax`/`MEM_CAP` (default 4 GiB): 8 GiB clears both VSZ floors yet
+still bounds a true runaway far below the ~10 GiB the typer disaster
+hit. The systemd path caps RSS via `MEM_CAP` and is unaffected.
+
+**Bounded-smoke result (2026-06-13, this box, ulimit fallback,
+small=500 / large=30 / erpc=150):**
+
+- `small` -- DREAM-driver ~62k msgs/sec vs C-BEAM-driver ~71k; **C/D
+  = 1.15x, WITHIN the 1.5x bar.** DREAM RTT p50=15us / p95=18us /
+  p99=38us (C-BEAM p50=13us).
+- `erpc` -- DREAM RTT p50=21us / p95=27us / p99=143us.
+- `formation` -- 2 DREAM daemons cold to EPMD-registered +
+  dist-listening: ~106 ms.
+
+**Two findings the rig surfaced (the point of a measurement rig):**
+
+1. **Outbound dist FRAGMENTATION breaks at the 64 KiB boundary.** The
+   DREAM dist client (`dist_storm` over `erly-erldist-tokio`) sends
+   cleanly at 32 KiB but the connection dies ("async driver task ended
+   unexpectedly") at exactly 65536 bytes and up -- the dist
+   fragmentation threshold. The C-BEAM baseline sends the same 256 KiB
+   payload fine. Fragmentation correctness is a v0.6-IN hard
+   prerequisite (`performance-bar.md` class 3); this is the bisected
+   evidence. Routed to the backlog as a v0.6-IN dist defect.
+2. **A bare daemon runs no `rex`.** A rex `rpc:call` to a `dreamvm-cli
+   daemon` (no `--boot`) times out: the handshake + dist LISTENER work
+   (the daemon logs "accepted inbound peer"), but no rex server replies.
+   DREAM-as-responder throughput needs an OTP-release boot or an erpc
+   method on the `erly-rpc-tokio` client. Recorded; not a regression
+   (the daemon is lazy-load-only by design), it bounds what the
+   responder leg can measure today.
+
+Run it: `scripts/perf-dist-throughput.sh` (build + measure);
+`SKIP_CBEAM=1` for DREAM-driver-only; `COUNT_SMALL=... VSZ_CAP=...
+DEADLINE=...` to tune. Header documents every knob + how to read the
+numbers.
 
 ---
 
@@ -429,12 +516,12 @@ self-protection.
 
 ---
 
-## 5. Summary -- what the impl chunk builds
+## 5. Summary -- the rigs
 
 | Rig | Form | Reuses | Guards |
 | --- | ---- | ------ | ------ |
-| Dist throughput (Class-3) | `scripts/perf-dist-throughput.sh` + `dreamvm-etf/benches/dist_codec.rs` criterion (LANDED) | acceptance daemon/EPMD guards; live_node `DreamNode`; `DistTransport` codec; erpc NodeSubstrate seam | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded counts + timeouts + kill-on-drop |
-| Phoenix under load (Class-1) | `scripts/perf-phoenix-load.sh` + a `#![cfg(acceptance)]` WS load-driver helper | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mix phx.server` oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded ceiling/counts + timeouts + kill-on-drop |
+| Dist throughput (Class-3) -- **LANDED** | `scripts/perf-dist-throughput.sh` + `dreamvm-cli` `dist_storm` example driver + `dreamvm-etf/benches/dist_codec.rs` criterion | acceptance EPMD/daemon shapes (private epmd, plaintext-dist daemon); `erly-erldist-tokio` + `erly-rpc-tokio` connect/RPC (the `cluster status` path); `mise` `erl` responder + baseline | `systemd-run MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback; bounded counts + timeouts + kill-on-drop EXIT trap |
+| Phoenix under load (Class-1) -- DESIGN ONLY | `scripts/perf-phoenix-load.sh` + a `#![cfg(acceptance)]` WS load-driver helper | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mix phx.server` oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded ceiling/counts + timeouts + kill-on-drop |
 
 Both: MEASUREMENT rigs (no asserted numbers; the bar lives in
 `performance-bar.md`), C-BEAM-relative within 1.5x, startup-subtracted

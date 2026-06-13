@@ -1,0 +1,29 @@
+dist_storm -- bounded distribution message/RPC storm driver
+
+Drives a transient hidden prober node against a peer over real dist and
+issues a BOUNDED storm of rpc:call(Peer, erlang, byte_size, [Payload])
+round-trips, timing each one. The load driver behind
+scripts/perf-dist-throughput.sh (Class-3 dist-throughput rig).
+
+USAGE
+  cargo run -p dreamvm-cli --example dist_storm -- [FLAGS]
+
+FLAGS
+  --peer NODE              Peer node to dial (name@host).            (required)
+  --cookie COOKIE          Shared dist cookie.                      (default "")
+  --self-name NODE         This prober's node name.
+                                          (default dream_storm@127.0.0.1)
+  --mode MODE              small | large | erpc (reporting emphasis only;
+                           all three are the same rpc round-trip).  (default small)
+  --count N                Number of round-trips (BOUNDED).         (default 10000)
+  --payload BYTES          Payload binary size in bytes.            (default 8)
+  --epmd HOST:PORT         Private EPMD address to resolve the peer through
+                           (sets ERL_EPMD_ADDRESS/ERL_EPMD_PORT).
+  --call-timeout-secs S    Per-round-trip timeout.                  (default 10)
+  --deadline-secs S        Global wall-clock deadline; on hit, report partials
+                           and exit non-zero (cap-hit is the finding). (default 120)
+
+OUTPUT
+  KEY: value lines on stdout (mode, count, ok, mismatch, elapsed_us,
+  msgs_per_sec, bytes_per_sec, rtt_p50/p95/p99_us). Exit 0 on a clean run,
+  1 on connect/timeout/deadline/mismatch, 2 on bad args.

@@ -148,6 +148,20 @@ remaining work items.
 
 ## Distribution
 
+- **Outbound dist FRAGMENTATION breaks at the 64 KiB boundary**
+  (v0.6-IN; surfaced by the Class-3 `perf-dist-throughput.sh` rig,
+  2026-06-13). The DREAM dist client (`dist_storm` driving
+  `erly-erldist-tokio`) sends a `byte_size/1` round-trip cleanly at a
+  32 KiB payload but the drive task dies ("async driver task ended
+  unexpectedly") at exactly 65536 bytes and above -- the dist
+  fragmentation threshold. A C-BEAM driver sends the same 256 KiB
+  payload to the same responder fine, so it is a DREAM/erly outbound
+  fragmentation defect, not a responder limit. Fragmentation
+  correctness is a v0.6-IN hard prerequisite (`performance-bar.md`
+  class 3). Bisected evidence + repro: `scripts/perf-dist-throughput.sh`
+  large leg (`PAYLOAD_LARGE` >= 65536). Likely fix is on the
+  erly-erldist-tokio send/fragment path; confirm DREAM-vs-erly
+  ownership before routing.
 - **Distributed-spawn residuals.**
   - **DREAM-as-INITIATOR + true two-DREAM-daemon.** DREAM driving
     `spawn_request/4` as the initiator end to end from inside a running
@@ -1432,24 +1446,29 @@ run + which trigger/bar each informs; pointer also in
 `docs/stewardship/performance-bar.md`). The cold-start rig measures the
 Class-4 boot-to-ready latency (bare scheduler-init floor vs full OTP
 kernel boot to ready: kernel_sup + code_server + file_server_2 up);
-run it with `cargo bench -p dreamvm --bench cold_start`. The remaining
-perf-rig work that still gates CONTINGENT triggers:
+run it with `cargo bench -p dreamvm --bench cold_start`.
+
+The **Class-3 distribution-throughput rig has LANDED**
+(`scripts/perf-dist-throughput.sh` + the `dist_storm` driver
+`crates/dreamvm-cli/examples/dist_storm.rs` + the in-process codec floor
+`crates/dreamvm-etf/benches/dist_codec.rs`). It measures DREAM's dist
+client (msgs/sec, RTT p50/p95/p99) against a C-BEAM `erl` responder,
+with a C-BEAM `erl` rpc loop as the baseline -- the ratio is the
+Class-3 bar verdict (small leg measured ~1.15x, within 1.5x). It feeds
+the dist arm of the JIT-Tier-2 evidence + the Class-3 regression gate.
+Two findings it surfaced: the outbound-fragmentation 64 KiB defect (see
+`## Distribution`) and the bare-daemon-runs-no-rex responder bound (both
+recorded in `docs/design/remaining-perf-rigs.md` Section 1.7). The
+remaining perf-rig work that still gates CONTINGENT triggers:
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
-  trigger + the X-register-scale trigger + the Class-1 bar.
-- **Distribution-throughput rig** (Class-3) -- the in-process codec
-  companion has LANDED (`crates/dreamvm-etf/benches/dist_codec.rs`,
-  `cargo bench -p dreamvm-etf --bench dist_codec` -- per-message
-  encode/decode floor over the dist message shapes). The 2-node network
-  harness (`scripts/perf-dist-throughput.sh`) is still outstanding and is
-  what gates the dist arm of the JIT-Tier-2 evidence + the Class-3 bar.
-
-Both are specified in `docs/design/remaining-perf-rigs.md` (setup,
-workload, measurement, the bar thresholds + triggers each unblocks, and
-the MANDATORY resource-guard discipline -- `systemd-run` `MemoryMax` +
-bounded counts + timeouts, because the dispatch cliff makes heavy runs a
-box-killing runaway risk). The impl chunk builds them from that doc; both
-are standalone release-readiness-walk scripts, not `just preflight`.
+  trigger + the X-register-scale trigger + the Class-1 bar. Specified in
+  `docs/design/remaining-perf-rigs.md` Section 2 (setup, workload,
+  measurement, bar thresholds + triggers, and the MANDATORY
+  resource-guard discipline -- `systemd-run MemoryMax` + bounded counts +
+  timeouts, because the dispatch cliff makes heavy runs a box-killing
+  runaway risk). A standalone release-readiness-walk script, not
+  `just preflight`.
 
 ---
 
