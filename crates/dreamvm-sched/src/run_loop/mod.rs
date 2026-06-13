@@ -665,10 +665,18 @@ impl Scheduler {
         };
         // C4 copying-collector S3a -- context-OUT: clear `current_arena` now the
         // dispatch block has released its `&mut self.table` borrow. The
-        // process's `Region` pointer must not outlive the slot (the table may
-        // mutate between slots); the no-arena state is the design's `Box`-RAII
-        // fallback for a `Term::cons` outside any process slot. Inert with the
-        // flip OFF / a no-op with the feature OFF.
+        // process's `Region` pointer must not outlive the slot; the no-arena
+        // state is the design's `Box`-RAII fallback for a `Term::cons` outside
+        // any process slot. Inert with the flip OFF / a no-op with the feature
+        // OFF.
+        //
+        // S3b BLOCKER: the installed pointer is NOT even slot-stable. A mid-slot
+        // `spawn` inserts into `self.table` (`HashMap<ErlPid, Process>`) and can
+        // rehash, MOVING the running `Process` and its embedded young `Region`
+        // between this context-IN install and here. So the S3b flip cannot deref
+        // the installed pointer until the young `Region` gets a slot-stable home
+        // (a `Box<Region>`, or the arena moved onto the scheduler-stable `Task`).
+        // See `docs/design/c4-copying-collector.md` section 8.1.
         dreamvm_gc::exit_arena();
         for dm in loaded_modules {
             self.register_module(dm);

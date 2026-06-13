@@ -6,9 +6,14 @@ behind `unsafe-arena`, Miri-gated, NOT yet wired)**, and **S3a (the scheduler
 arena seam -- each `ProcessHeap` owns a per-process young `Region`, the scheduler
 sets/clears the `current_arena` thread-local on context-IN/OUT; SAFE + INERT
 with the flip OFF) are LANDED**. **S3b (the atomic cons-ownership flip +
-boxed-trace reclamation) is the next step, now UNBLOCKED by S3a.** The
-S3-attempt-1 findings + the corrected S3a/S3b sequencing are recorded under
-section 8. The collector stays gated (default OFF, S2-isolated); no unsound flip
+boxed-trace reclamation) is BLOCKED**: the slot-stable-arena precondition
+section 5 assumes is false on DREAM's by-value `ProcessTable` -- a mid-slot
+`spawn` rehashes the inline-`Process` `HashMap` and moves the running process,
+dangling the installed `*mut Region`. The fix needs an ADR-0014-preserving
+stable-address home for the young `Region` (a `Box<Region>`, or moving the arena
+onto the slot-stable `Task`); see section 8.1. The S3-attempt-1 findings, the
+corrected S3a/S3b sequencing, and the S3b-attempt blocker are recorded under
+section 8 / 8.1. The collector stays gated (default OFF, S2-isolated); no unsound flip
 has landed -- S3a is behaviour-identical (the per-process `Region` is allocated
 but unused; the RAII cons path is unchanged). The enabling representation
 (N3 step 4, ADR 0013)
@@ -832,23 +837,22 @@ S3a; findings 2 + 3 remain S3b's coupled work):
   arena round-trip + per-process + inert seam tests (Miri-green under the
   feature) + the full `cargo test --workspace` differential suite unchanged
   (behaviour-identical).*
-- **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE). NEXT
-  -- now unblocked.** On top of S3a: cons `Drop` no-op / `Clone` word-copy /
-  `cons` arena-alloc (teach `cons_alloc` to consult the now-installed
-  `current_arena` -- the deref side lives in `dreamvm-gc`, which can name
-  `Region`) / `copy_into` evacuate, `gc_minor`/`gc_major` Cheney scan over the
-  per-process `Region` (S3a's field), AND the boxed-payload reclamation the
-  no-op `Drop` strands (the section-2.2.7 boxed pass that fires
-  `ResourceDropHook` for dead boxed heads -- which the current snapshot filter
-  cannot host). This couples what the roadmap split as S3+S4, because the no-op
-  cons `Drop` makes the boxed pass a *correctness* requirement, not a perf
-  follow-on. One sharp edge S3a leaves for S3b: the installed `Region` pointer
-  must stay valid for the slot, so once `cons_alloc` derefs it, the process's
-  `ProcessHeap` must not move between context-IN and context-OUT (the
-  `ProcessTable` entry is pinned for the slot; confirm no slot-time table
-  reallocation moves a live `Process`).
+- **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE).
+  BLOCKED -- the slot-stable-arena precondition is false on the by-value
+  `ProcessTable` (section 8.1).** The intended scope was: on top of S3a, cons
+  `Drop` no-op / `Clone` word-copy / `cons` arena-alloc (teach `cons_alloc` to
+  consult the now-installed `current_arena` -- the deref side lives in
+  `dreamvm-gc`, which can name `Region`) / `copy_into` evacuate,
+  `gc_minor`/`gc_major` Cheney scan over the per-process `Region` (S3a's field),
+  AND the boxed-payload reclamation the no-op `Drop` strands (the
+  section-2.2.7 boxed pass that fires `ResourceDropHook` for dead boxed heads --
+  which the current snapshot filter cannot host). This couples what the roadmap
+  split as S3+S4, because the no-op cons `Drop` makes the boxed pass a
+  *correctness* requirement, not a perf follow-on. **The sharp edge S3a flagged
+  for S3b turned out to be a hard blocker, not a confirmable invariant** -- the
+  installed `Region` pointer does NOT stay valid for the slot. See section 8.1.
 
-S2 + S3a are the banked, green, isolated outcome until S3b lands the flip.
+S2 + S3a are the banked, green, isolated outcome. S3b is blocked on section 8.1.
 
 - **S4 -- Boxed liveness via the trace (perf, optional).** Replace the boxed
   `=:=` HashSet with the reach-set the cons trace already produces. Pure perf;
@@ -857,6 +861,140 @@ S2 + S3a are the banked, green, isolated outcome until S3b lands the flip.
 - **S5 -- Cross-sched / ETS representation hardening.** Confirm the transient
   `Box`-RAII (intra-node) and ETF (inter-node) cross-boundary forms under load
   (pg-mesh, the acceptance cluster). *Oracle: `just acceptance`.*
+
+#### Section 8.1: S3b attempt -- BLOCKED on the slot-stable-arena precondition (the by-value `ProcessTable` invalidates the installed `Region` pointer)
+
+A focused S3b implementation pass (2026-06-13) verified the sharp edge S3a left
+open before touching the flip, found it is a **real hazard rooted in an ADR-0014
+invariant**, and -- per the project's "do not force an unsound flip; a correct
+'blocked, here is why' beats a botched flip" discipline -- did NOT land the flip.
+The collector stays gated (default OFF, S2 + S3a isolated; the default build is
+byte-identical). This section records the blocker precisely so the next attempt
+sequences the missing piece first.
+
+**The precondition the design assumed (section 5).** `cons_alloc`, once the flip
+wires it to consult `current_arena`, derefs a `*mut Region` for *every* cons
+allocation in the running process's slot. S3a installs that pointer at
+context-IN as `&raw mut self.young_region` -- the address of a field embedded
+*inline* inside the running process's `ProcessHeap`, inside its `Process`, inside
+the scheduler's `ProcessTable`. For the deref to be sound the `Process` (and thus
+that embedded field) **must not move in memory between context-IN and
+context-OUT**. S3a's own note hedged this as "confirm no slot-time table
+reallocation moves a live `Process`." It does.
+
+**The hazard, with the load-bearing facts.**
+
+1. **`Process` lives by value, inline, in a growable `HashMap`.**
+   `ProcessTable.processes` is `HashMap<ErlPid, Process>`
+   (`dreamvm-process/src/table.rs`), constructed with `HashMap::new()` (capacity
+   0, never pre-sized to `max_processes`). `young_region` is a directly-embedded
+   field of `ProcessHeap` (`dreamvm-gc/src/heap.rs`), which is a directly-embedded
+   field of `Process` (`dreamvm-process/src/process.rs`). No `Box`/`Arc`
+   indirection: a `Process`'s address is the address of a slot in the `HashMap`'s
+   bucket array.
+
+2. **`spawn`/`spawn_link`/`spawn_monitor` insert into that `HashMap`
+   *synchronously, mid-slot*.** The spawn BIFs
+   (`dreamvm-bif-erlang/src/process.rs`) call `table.try_spawn_from` /
+   `table.try_spawn_link` on the live `&mut self.table` reached through
+   `ProcessBifCtx` *inside the dispatch block*; those call `spawn_impl`, which
+   does `self.processes.insert(erl_pid, process)` (`table.rs`) right then. They
+   are NOT deferred -- `spawn_requests`/`drain_spawn_intents` handle a different
+   path and run *after* context-OUT.
+
+3. **A mid-slot `HashMap::insert` that crosses the load-factor threshold rehashes
+   and relocates every entry**, including the running process. The instant that
+   happens, the `*mut Region` installed at context-IN dangles. The very next
+   `Term::cons` in the slot (and the hot path allocates cons cells constantly)
+   would bump-allocate through a freed/moved `Region` -- a textbook
+   use-after-free / use-after-move. This is not a corner case: a list-building
+   process that spawns a worker is the common shape, and the table starts at
+   capacity 0 so early spawns rehash routinely.
+
+A naive S3b flip therefore fails its own Miri gate by construction (UAF in the
+live-flip path), and the design's section-5 "the thread-local carries a slot-stable
+`*mut Region`" model is simply not true on this runtime. The S2-attempt-1 author
+refused to ship on weaker evidence than this; the same call holds here.
+
+**Why the obvious fix is itself blocked.** The investigation's first instinct --
+store `Process` behind a `Box` (`HashMap<ErlPid, Box<Process>>`) so its address is
+stable across a rehash -- **violates ADR 0014**, which makes by-value `Process`
+storage a *central, explicitly-defended* invariant: the lock-free per-instruction
+`get_mut`, the move-via-inbox migration model, and every R1-R6 seam rest on it,
+and the ADR specifically *rejects* the indirection alternative
+(`DashMap<Pid, Mutex<Process>>` and, by the same reasoning, any heap-indirected
+PCB). So "box the Process" is not a free safe fix -- it is an ADR-level reversal
+that needs its own decision with its own trigger. This is a genuine, unreconciled
+design conflict between two banked decisions: ADR 0014's by-value table and this
+doc's section-5 slot-stable-arena assumption. It was never surfaced because S0-S3a
+are all inert with the flip OFF.
+
+**Re-sequencing -- the prerequisite chunk S3b needs (call it S3a').** Before the
+flip can land, the running process's young `Region` must live somewhere with a
+**slot-stable address that no mid-slot table mutation can move.** Candidate seams,
+in rough order of preference (each needs its own validation pass; none is
+free-standing-shippable as part of *this* chunk because each is a non-trivial
+ownership change and the flip cannot land until one is chosen and proven):
+
+- **(A) Move the young `Region` off the table-resident `Process` and onto the
+  scheduler-local slot the dispatch loop already drives by stable `&mut`.** The
+  interpreter state for the running process lives in the `Pool`'s `Task`
+  (`task.interp`, driven by `Dispatcher::new(&mut task.interp, ...)`), *not* in
+  the table-resident `Process`. The `Task` is held by `&mut` for the whole slot
+  and is not inserted-into mid-slot the way the table is. Hanging the active
+  young `Region` (or a `Box<Region>` / pinned handle) off the slot's `Task`, or
+  off a scheduler-thread-local owned by the run loop rather than by a `HashMap`
+  slot, gives `cons_alloc` a pointer the slot owns and nothing relocates. This
+  keeps ADR 0014's by-value `Process` intact (the `Region`'s *storage* moves to
+  the scheduler, the `Process` PCB does not gain indirection). Cost: the
+  context-switch must move the `Region` between the table-resident `Process` and
+  the slot-active home on context-IN/OUT (or the `Region` lives permanently on
+  the `Task` and the `ProcessHeap` snapshot bookkeeping references it), and the
+  GC entry points read it from the new home. This is the most ADR-faithful path
+  and is the recommended next chunk.
+
+- **(B) `Box<Region>` on the `ProcessHeap`** (heap-indirect the *arena only*, not
+  the whole `Process`). `young_region: Box<Region>` makes the `Region` itself
+  address-stable across a `Process` move (the `Box`'s heap allocation does not
+  move when the `HashMap` rehashes the `Process` that owns the `Box`); the
+  installed pointer would be `&raw mut *self.young_region`. This is a much smaller
+  blast radius than boxing the whole `Process` and does **not** touch ADR 0014's
+  by-value-`Process` rule (the PCB is still stored by value; only one of its
+  fields gains a heap box). It costs one pointer-chase + one allocation per
+  process. Needs a check that nothing else takes the address of `Region`'s
+  *contents* expecting them inline. This is the cheapest correct fix and may be
+  preferable to (A) if the per-process `Box` allocation is acceptable.
+
+- **(C) Pin the table** (pre-size `HashMap::with_capacity(max_processes)` so no
+  rehash ever occurs, or swap to a stable-address container). **Rejected:** a
+  table sized to `+P` (default ~262k) wastes memory for the common small-process
+  case, and "no rehash ever" is a fragile invariant one `insert` past the
+  reserve silently breaks -- exactly the kind of action-at-a-distance UB the
+  unsafe gate exists to forbid. A stable-address container (slab/`elsa`/`Box`
+  arena) is really option (A)/(B) wearing a different hat.
+
+The chosen seam is an ADR-touching call (it sits at the ADR-0014 / section-5
+boundary), so the next attempt opens with that decision -- most likely **(B)
+`Box<Region>` as the minimal ADR-0014-preserving fix, or (A) if the
+context-switch `Region` hand-off proves cleaner** -- lands it as a SAFE +
+INERT chunk (the `Box` indirection is behaviour-identical with the flip OFF, the
+same posture S3a shipped), and only then re-attempts the flip on a now-genuinely-
+slot-stable arena.
+
+**Boxed-payload reclamation (finding 2 from S3-attempt-1) is unaffected by this
+blocker but remains coupled to the flip.** It is still a correctness requirement
+the moment cons `Drop` becomes a no-op; it does not become shippable on its own
+ahead of the flip (a boxed-reclaim pass with cons `Drop` still freeing would be
+dead code). It rides with S3b once the arena seam is stable.
+
+**What this attempt banked:** the verification itself (the slot-stable-arena
+precondition is false, with the exact mechanism and the ADR-0014 conflict named),
+this section, and the re-sequenced plan. No code changed -- S2 + S3a remain the
+green, isolated, default-OFF state; the default build is byte-identical; nothing
+was reverted. The criterion delta is **not measured** this attempt: there is no
+flip to measure, and benching the unbuilt arena path would be fabrication. The
+>=20% ADR-0009 gate is deferred to the attempt that lands the flip on a stable
+arena.
 
 ### Rollback story
 

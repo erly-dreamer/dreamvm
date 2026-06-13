@@ -272,8 +272,21 @@ impl ProcessHeap {
     ///
     /// The returned pointer is NOT dereferenced by anything yet -- the cons path
     /// ignores `current_arena` until S3b. Installing it is a pure thread-local
-    /// write. The pointer is valid as long as this `ProcessHeap` is not moved;
-    /// the scheduler clears it on context-OUT, well within the region's life.
+    /// write. Because nothing derefs it, the install is sound today even though
+    /// the pointee can move (see the blocker below); it stays a pure write.
+    ///
+    /// # S3b BLOCKER: this pointer is NOT slot-stable (do not deref it as-is)
+    ///
+    /// `young_region` is embedded inline in this `ProcessHeap`, which lives inline
+    /// in a `Process`, which lives inline in `ProcessTable.processes:
+    /// HashMap<ErlPid, Process>`. A mid-slot `spawn` inserts into that `HashMap`
+    /// synchronously and can rehash, **moving the running `Process` and this
+    /// field**. So once S3b makes `cons_alloc` deref this pointer, a spawn during
+    /// the slot would dangle it -- a use-after-move. The S3b flip MUST first give
+    /// the young `Region` a slot-stable home (a `Box<Region>` here, or the arena
+    /// moved onto the scheduler-stable `Task`); see
+    /// `docs/design/c4-copying-collector.md` section 8.1 for the full analysis and
+    /// the ADR-0014 constraint that rules out boxing the whole `Process`.
     ///
     /// `*mut ()` rather than `*mut Region` because the consumer
     /// (`dreamvm-term`, layer 4) cannot name `Region` (layer 6); the type is

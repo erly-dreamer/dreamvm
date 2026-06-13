@@ -91,21 +91,34 @@ three v0.6 gates are still materially open, and these two items lead:
    the full `cargo test --workspace` differential suite is unchanged.
 
    **S3b (the atomic cons-ownership flip + boxed-trace reclamation) is
-   the NEXT step, now UNBLOCKED.** On top of S3a: cons `Drop` no-op /
-   `Clone` word-copy / `cons` arena-alloc (teach `cons_alloc` to consult
-   the now-installed `current_arena`; the deref lives in `dreamvm-gc`,
-   which can name `Region`) / `copy_into` evacuate, `gc_minor`/`gc_major`
-   Cheney scan over the per-process `Region`, AND the boxed-payload
-   reclamation the no-op `Drop` strands (cons `Drop` is the only path
-   that reaches a list's boxed heads, so a no-op `Drop` would strand
-   `ResourceDropHook` closes + Arc decrements -- making the boxed pass a
-   correctness requirement, coupling roadmap S3+S4). One sharp edge S3a
-   leaves: the installed `Region` pointer must stay valid for the slot,
-   so once `cons_alloc` derefs it, confirm no slot-time `ProcessTable`
-   reallocation moves a live `Process`. Full breakdown in
-   `docs/design/c4-copying-collector.md` (section 8). Gates remain the
-   full ADR-0008 differential + ADR-0009 `unsafe-arena` >=20% sieve/ring
-   criterion + Miri.
+   BLOCKED.** The sharp edge S3a flagged turned out to be a real hazard,
+   verified before any flip landed: the `current_arena` the flip would
+   deref is installed as `&raw mut self.young_region`, the address of a
+   field embedded inline in the running `Process`, which lives inline in
+   `ProcessTable.processes: HashMap<ErlPid, Process>`. A mid-slot `spawn`
+   inserts into that `HashMap` synchronously (the spawn BIFs call
+   `table.try_spawn_*` -> `spawn_impl` -> `processes.insert` inside the
+   dispatch block, NOT deferred) and can rehash, **moving the running
+   process and dangling the installed `*mut Region`** -- a use-after-move
+   the next `Term::cons` would hit. The table starts at capacity 0, so
+   early spawns rehash routinely; this is the common shape, not a corner
+   case. The obvious fix (box the whole `Process`) **violates ADR 0014's
+   by-value `ProcessTable` invariant** (the lock-free per-instruction
+   `get_mut` + move-via-inbox migration rest on it; the ADR rejects PCB
+   indirection). So S3b needs a prerequisite chunk that gives the young
+   `Region` a *slot-stable* address WITHOUT boxing the `Process`:
+   recommended **`young_region: Box<Region>`** (heap-indirect the arena
+   only -- address-stable across a `Process` move, ADR-0014-preserving,
+   one alloc/process), or **move the active arena onto the
+   scheduler-stable `Task`** (the dispatch loop already drives
+   `task.interp` by stable `&mut` for the whole slot). Land that as a
+   SAFE + INERT chunk (same posture as S3a), THEN re-attempt the flip.
+   No code changed this pass beyond the blocker docs/comments; S2 + S3a
+   remain green, default-OFF, byte-identical. Full analysis in
+   `docs/design/c4-copying-collector.md` section 8.1. Gates for the
+   eventual flip remain the full ADR-0008 differential + ADR-0009
+   `unsafe-arena` >=20% sieve/ring criterion + Miri (deferred to the
+   flip attempt; not measurable until the arena is stable).
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*
