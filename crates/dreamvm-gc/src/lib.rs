@@ -39,11 +39,13 @@
 //!
 //! `docs/crates/dreamvm-gc.md`.
 
-/// C4 copying-collector S2 -- the isolated Cheney copying kernel (`Region`,
-/// `evacuate`, `cheney_collect`, `bulk_reclaim`). UNSAFE, behind `unsafe-arena`,
-/// Miri-gated, ISOLATED (NOT wired to the live GC -- that is the S3 flip). The
-/// single `#[allow(unsafe_code)]` module in this crate. See
-/// `docs/design/c4-copying-collector.md` (S2).
+/// C4 copying-collector -- the Cheney copying scan (`evacuate`,
+/// `cheney_collect`) over the `Region` bump arena. UNSAFE, behind
+/// `unsafe-arena`, Miri-gated, ISOLATED (NOT wired to the live GC -- that is the
+/// S3b flip). The single `#[allow(unsafe_code)]` module in this crate. The
+/// `Region` / `Slab` / `ConsPtr` bump-allocation substrate lives in
+/// `dreamvm_term::arena_kernel` (layer 4; S3b component 1). See
+/// `docs/design/c4-copying-collector.md` (S2 / S3b).
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
 pub mod collector;
@@ -54,7 +56,12 @@ mod rootset;
 mod stats;
 
 #[cfg(feature = "unsafe-arena")]
-pub use collector::{Region, cheney_collect, evacuate, region_is_empty_via_ptr};
+pub use collector::{cheney_collect, evacuate};
+// `Region` and the type-erased deref query live in `dreamvm_term::arena_kernel`
+// (S3b component 1: moved down so layer-4 `cons_alloc` can bump the arena). Re-
+// exported here so `dreamvm-gc` remains the GC-facing surface for both.
+#[cfg(feature = "unsafe-arena")]
+pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
 
 /// Context-OUT: clear the calling scheduler thread's `current_arena` (C4 S3a).

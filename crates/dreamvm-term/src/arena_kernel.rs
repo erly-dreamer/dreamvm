@@ -451,6 +451,190 @@ impl Drop for Slab {
 // are themselves `Send` by the crate's existing contract.
 unsafe impl Send for Slab {}
 
+// ---------------------------------------------------------------------------
+// Region -- the bump arena (C4 S3b component 1: moved DOWN from `dreamvm-gc`)
+// ---------------------------------------------------------------------------
+
+/// Cons cells per [`Region`] slab. Matches the `cons_pool` slab granularity
+/// (4096 cells = 64 KiB): one allocation amortised across many cells, and the
+/// region rolls to a fresh slab when one fills.
+const REGION_SLAB_CELLS: usize = 4096;
+
+/// A from-space or to-space arena: a growable sequence of bump-allocated
+/// [`Slab`]s holding cons cells. A `Region` is process-local and torn down
+/// stop-the-world, so no cross-thread machinery is needed -- the simpler
+/// bump-and-discard is exactly the from-space-discard the Cheney scan wants
+/// (design section 6: the collector reclaims regions wholesale, vs the
+/// `cons_pool`'s per-cell free-list).
+///
+/// As to-space, the collector's `evacuate` bumps cells into it. As from-space,
+/// it owns the cells the trace relocates *out of* and is discarded by
+/// [`bulk_reclaim`](Region::bulk_reclaim).
+///
+/// # Why this type lives in `dreamvm-term`, not `dreamvm-gc` (S3b component 1)
+///
+/// `Region` is only a `Vec<Slab>` + a `usize`, and [`Slab`] / [`ConsPtr`]
+/// already live here at layer 4. The S3b flip teaches `cons_alloc`
+/// (`tagged.rs`, layer 4) to bump the running process's `Region` for every
+/// in-slot cons allocation; `cons_alloc` cannot name a layer-6 type, so
+/// `Region` must live at layer 4 (the layer DAG forbids `dreamvm-term ->
+/// dreamvm-gc`). The Cheney *scan* (`evacuate` / `cheney_collect`) stays in
+/// `dreamvm-gc::collector` operating on this relocated type -- "pool = how
+/// slabs are allocated; collector = when cells are reclaimed", now a layer
+/// boundary (design section 6, 9.2).
+pub struct Region {
+    /// The slabs, in allocation order. `slabs[i]`'s cells precede `slabs[i+1]`'s
+    /// in the global cell index, so the Cheney scan walks them in order.
+    slabs: Vec<Slab>,
+    /// Per-slab capacity (cells). Constant for the region's life.
+    slab_cells: usize,
+}
+
+impl Region {
+    /// A fresh, empty region with the default slab granularity.
+    pub fn new() -> Region {
+        Region {
+            slabs: Vec::new(),
+            slab_cells: REGION_SLAB_CELLS,
+        }
+    }
+
+    /// A fresh region with an explicit slab size -- for tests that want to force
+    /// the multi-slab roll-over path with a handful of cells.
+    pub fn with_slab_cells(slab_cells: usize) -> Region {
+        assert!(slab_cells > 0, "a region slab must hold at least one cell");
+        Region {
+            slabs: Vec::new(),
+            slab_cells,
+        }
+    }
+
+    /// Total cons cells handed out across all slabs (the global bump extent).
+    pub fn len(&self) -> usize {
+        self.slabs.iter().map(Slab::len).sum()
+    }
+
+    /// Whether the region has handed out no cells.
+    pub fn is_empty(&self) -> bool {
+        self.slabs.iter().all(Slab::is_empty)
+    }
+
+    /// Bump-allocate one cell carrying `head_word`/`tail_word`, rolling to a
+    /// fresh slab when the current one is full. Returns a [`ConsPtr`] to the
+    /// newly-written cell.
+    pub fn bump(&mut self, head_word: u64, tail_word: u64) -> ConsPtr {
+        if let Some(last) = self.slabs.last_mut()
+            && let Some(p) = last.bump(head_word, tail_word)
+        {
+            return p;
+        }
+        // No slab, or the last one is full: allocate a fresh slab and bump it.
+        let mut slab = Slab::with_capacity(self.slab_cells);
+        let p = slab
+            .bump(head_word, tail_word)
+            .expect("a fresh slab always has room for the first cell");
+        self.slabs.push(slab);
+        p
+    }
+
+    /// The cell at global index `idx` (across slabs in order), or `None` past the
+    /// bump extent. The Cheney scan walks `[0, alloc)` through this.
+    pub fn cell_at(&self, idx: usize) -> Option<ConsPtr> {
+        let mut base = 0usize;
+        for slab in &self.slabs {
+            let n = slab.len();
+            if idx < base + n {
+                return slab.cell_at(idx - base);
+            }
+            base += n;
+        }
+        None
+    }
+
+    /// Discard from-space wholesale: drop every slab, freeing all cells'
+    /// backing memory in bulk (design section 2.2 step 6). Dead cells -- never
+    /// visited by the trace -- cost zero per-cell work; the forwarding shadows
+    /// of live cells (now copied to to-space) are discarded with them.
+    ///
+    /// This consumes the region. After it, no `ConsPtr` into this from-space is
+    /// valid -- which is sound because the Cheney scan has already rewritten
+    /// every live reference to point into to-space.
+    pub fn bulk_reclaim(self) {
+        // Dropping `self` drops each `Slab`, whose `Drop` frees the backing
+        // allocation as raw memory (no per-cell `Term::Drop` -- the words are
+        // forwarding marks or dead words the collector has accounted; design
+        // section 2.3). Explicit for intent.
+        drop(self);
+    }
+}
+
+impl Default for Region {
+    fn default() -> Region {
+        Region::new()
+    }
+}
+
+/// Bump one cons cell carrying `head_word`/`tail_word` into the `Region` the
+/// type-erased `current_arena` pointer addresses, returning the freshly-written
+/// [`ConsPtr`]. The S3b flip's `cons_alloc` calls this for every in-slot cons
+/// allocation: the deref of the opaque `current_arena` pointer (installed by
+/// `ProcessHeap::young_region_ptr` -> `set_current_arena`) lives HERE, in the
+/// crate that owns `Region`, so `tagged.rs` never names a layer-6 type and the
+/// raw cast stays inside this audited module (design section 9.2).
+///
+/// # Safety
+///
+/// `arena` MUST be a live `*mut Region` minted by
+/// `ProcessHeap::young_region_ptr` for a `ProcessHeap` that is still alive. The
+/// boxed `Region` pointee is move-stable across a `Process` relocation (S3a',
+/// section 8.1 option B), so a pointer captured at context-IN stays valid for
+/// the whole slot even across a mid-slot `ProcessTable` rehash. The running
+/// scheduler thread holds the only `&mut` to that process this slot
+/// (`ProcessHeap` is `Send + !Sync`), so the `&mut Region` taken here does not
+/// alias a live borrow.
+#[inline]
+pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> ConsPtr {
+    debug_assert!(!arena.is_null(), "region_bump on a null arena pointer");
+    // SAFETY: by the contract `arena` addresses a live, move-stable boxed
+    // `Region` and the caller (the running scheduler thread) holds the only
+    // `&mut` to the owning process, so this exclusive borrow does not alias.
+    let region: &mut Region = unsafe { &mut *(arena as *mut Region) };
+    region.bump(head_word, tail_word)
+}
+
+/// Recover a `&Region` from the type-erased `*mut ()` the scheduler arena seam
+/// installs (`ProcessHeap::young_region_ptr` -> `set_current_arena`), and report
+/// whether it has handed out no cells.
+///
+/// This is the deref side of the arena seam (C4 S3a' / S3b): it lives in the
+/// crate that owns `Region` (S3b component 1 moved `Region` here from
+/// `dreamvm-gc`), so the `current_arena` pointer's concrete type is re-derived
+/// at the same home as the `region_bump` allocation side.
+///
+/// At S3a' it backs the slot-stable-arena precondition test
+/// (`dreamvm-process::boxed_young_region_survives_table_rehash`): after a
+/// `ProcessTable` rehash, the installed pointer must still deref to the live
+/// (empty) boxed `Region`.
+///
+/// # Safety / contract
+///
+/// `ptr` MUST be a pointer returned by `ProcessHeap::young_region_ptr` for a
+/// `ProcessHeap` that is still alive (the boxed `Region` has not been dropped).
+/// The boxed `Region`'s heap address is stable across a `Process` move, so a
+/// pointer captured before a table rehash is still valid after it -- which is
+/// the property this function exists to check. The caller holds the only `&mut`
+/// to that process this slot (`ProcessHeap` is `Send + !Sync`), so the shared
+/// borrow taken here does not alias a live `&mut Region`.
+pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
+    assert!(!ptr.is_null(), "arena pointer must be non-null");
+    // SAFETY: by the contract `ptr` addresses a live, boxed `Region` minted by
+    // `ProcessHeap::young_region_ptr`; the boxed allocation is move-stable, so
+    // the pointer is valid here. We take a shared borrow for a read-only query
+    // and do not retain it past the call.
+    let region: &Region = unsafe { &*(ptr as *const Region) };
+    region.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +714,69 @@ mod tests {
         assert_eq!(w & TAG_MASK, TAG_CONS);
         // The word masks back to the cell's address.
         assert_eq!((w & !TAG_MASK) as usize, p.addr());
+    }
+
+    // -- Region (S3b component 1: moved here from `dreamvm-gc::collector`) --
+
+    #[test]
+    fn region_bumps_and_counts_across_slabs() {
+        // A tiny slab forces the roll-over path; the global cell count and the
+        // cross-slab `cell_at` indexing must both be correct.
+        let mut region = Region::with_slab_cells(3);
+        assert!(region.is_empty());
+        let mut ptrs = Vec::new();
+        for n in 0..7i64 {
+            ptrs.push(region.bump(
+                Term::int(n).into_raw_forget(),
+                Term::nil().into_raw_forget(),
+            ));
+        }
+        assert_eq!(region.len(), 7);
+        assert!(!region.is_empty());
+        // `cell_at` walks the slabs in order: cell `i` carries int `i`.
+        for (i, p) in ptrs.iter().enumerate() {
+            let at = region.cell_at(i).expect("cell within extent");
+            assert_eq!(at.addr(), p.addr(), "cell_at(i) addresses the i-th bump");
+            // SAFETY: a freshly-bumped, initialized cell.
+            unsafe {
+                assert_eq!(crate::tagged::small_decode(at.head_word()), i as i64);
+            }
+        }
+        assert!(region.cell_at(7).is_none(), "past the bump extent is None");
+        region.bulk_reclaim();
+    }
+
+    #[test]
+    fn region_bump_via_type_erased_ptr_round_trips() {
+        // The S3b `cons_alloc` seam: `region_bump` derefs the type-erased
+        // `*mut ()` arena pointer and bumps it, exactly as the flip's cons path
+        // will. A boxed `Region` (the slot-stable S3a' shape) is the live owner.
+        let mut region = Box::new(Region::new());
+        let arena: *mut () = (&raw mut *region) as *mut ();
+        // SAFETY: `arena` addresses the live boxed `Region`; this thread holds
+        // the only borrow.
+        let p = unsafe {
+            region_bump(
+                arena,
+                Term::int(42).into_raw_forget(),
+                Term::nil().into_raw_forget(),
+            )
+        };
+        // SAFETY: freshly-bumped, initialized cell.
+        unsafe {
+            assert_eq!(crate::tagged::small_decode(p.head_word()), 42);
+        }
+        assert_eq!(region.len(), 1);
+        // The empty-query deref side agrees the region is now non-empty.
+        assert!(!region_is_empty_via_ptr(arena));
+        region.bulk_reclaim();
+    }
+
+    #[test]
+    fn region_is_empty_via_ptr_reads_a_fresh_region_empty() {
+        let mut region = Box::new(Region::new());
+        let arena: *mut () = (&raw mut *region) as *mut ();
+        assert!(region_is_empty_via_ptr(arena));
+        region.bulk_reclaim();
     }
 }

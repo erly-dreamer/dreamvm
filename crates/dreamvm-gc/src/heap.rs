@@ -58,11 +58,11 @@ use std::time::Instant;
 
 use dreamvm_term::Term;
 
-#[cfg(feature = "unsafe-arena")]
-use crate::collector::Region;
 use crate::hook::ResourceDropHook;
 use crate::rootset::Rootset;
 use crate::stats::GcStats;
+#[cfg(feature = "unsafe-arena")]
+use dreamvm_term::arena_kernel::Region;
 
 // ---------------------------------------------------------------------------
 // Constants (BEAM defaults)

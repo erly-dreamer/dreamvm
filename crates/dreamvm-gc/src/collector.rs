@@ -1,12 +1,23 @@
 //! C4 copying-collector S2 -- the isolated Cheney copying kernel.
 //!
-//! UNSAFE (behind `unsafe-arena`), Miri-gated, ISOLATED: this module builds the
-//! reachability-tracing copying collector's core -- [`Region`], [`evacuate`],
-//! the two-cursor [`cheney_collect`] scan, and [`Region::bulk_reclaim`] -- and
-//! tests it standalone against hand-built cons graphs. It is **NOT yet called by
-//! the live GC**; the ownership flip (cons `Drop` no-op, cons `Clone` word copy,
-//! `gc_minor`/`gc_major` routed through this scan) is the S3 chunk. See
-//! `docs/design/c4-copying-collector.md` (sections 2, 4, 8 -- step S2).
+//! UNSAFE (behind `unsafe-arena`), Miri-gated, ISOLATED: this module is the
+//! reachability-tracing copying collector's *scan* -- [`evacuate`], the
+//! two-cursor [`cheney_collect`] -- operating over the [`Region`] bump arena.
+//! It is tested standalone against hand-built cons graphs. It is **NOT yet
+//! called by the live GC**; the ownership flip (cons `Drop` no-op, cons `Clone`
+//! word copy, `gc_minor`/`gc_major` routed through this scan) is the S3b chunk.
+//! See `docs/design/c4-copying-collector.md` (sections 2, 4, 8, 9 -- steps
+//! S2/S3b).
+//!
+//! # The layer split (S3b component 1)
+//!
+//! [`Region`] / [`Slab`](dreamvm_term::arena_kernel::Slab) / [`ConsPtr`] and
+//! the bump-allocation into a region live in `dreamvm_term::arena_kernel`
+//! (layer 4) so the S3b flip's `cons_alloc` (also layer 4) can bump the running
+//! process's arena without an upward `dreamvm-term -> dreamvm-gc` edge. This
+//! module owns only the *collection over* a region: the Cheney scan. "Pool =
+//! how slabs are allocated; collector = when cells are reclaimed" (design
+//! section 6), now expressed as a layer boundary (design section 9.2).
 //!
 //! # The algorithm (design section 2.2, mirroring OTP `do_minor`)
 //!
@@ -51,149 +62,9 @@
 //! boxed terms.
 
 use dreamvm_term::Term;
-use dreamvm_term::arena_kernel::{ConsPtr, ConsWord, Slab, classify_word, rewrite_slot, slot_word};
-
-/// Cons cells per to-space slab. Matches the `cons_pool` slab granularity
-/// (4096 cells = 64 KiB): one allocation amortised across many cells, and the
-/// Region rolls to a fresh slab when one fills.
-const REGION_SLAB_CELLS: usize = 4096;
-
-/// A from-space or to-space arena: a growable sequence of bump-allocated
-/// [`Slab`]s holding cons cells. A `Region` is process-local and torn down
-/// stop-the-world, so no cross-thread machinery is needed -- the simpler
-/// bump-and-discard is exactly the from-space-discard the Cheney scan wants
-/// (design section 6: the collector reclaims regions wholesale, vs the
-/// `cons_pool`'s per-cell free-list).
-///
-/// As to-space, [`evacuate`] bumps cells into it. As from-space, it owns the
-/// cells the trace relocates *out of* and is discarded by [`bulk_reclaim`].
-pub struct Region {
-    /// The slabs, in allocation order. `slabs[i]`'s cells precede `slabs[i+1]`'s
-    /// in the global cell index, so the Cheney scan walks them in order.
-    slabs: Vec<Slab>,
-    /// Per-slab capacity (cells). Constant for the region's life.
-    slab_cells: usize,
-}
-
-impl Region {
-    /// A fresh, empty region with the default slab granularity.
-    pub fn new() -> Region {
-        Region {
-            slabs: Vec::new(),
-            slab_cells: REGION_SLAB_CELLS,
-        }
-    }
-
-    /// A fresh region with an explicit slab size -- for tests that want to force
-    /// the multi-slab roll-over path with a handful of cells.
-    pub fn with_slab_cells(slab_cells: usize) -> Region {
-        assert!(slab_cells > 0, "a region slab must hold at least one cell");
-        Region {
-            slabs: Vec::new(),
-            slab_cells,
-        }
-    }
-
-    /// Total cons cells handed out across all slabs (the global bump extent).
-    pub fn len(&self) -> usize {
-        self.slabs.iter().map(Slab::len).sum()
-    }
-
-    /// Whether the region has handed out no cells.
-    pub fn is_empty(&self) -> bool {
-        self.slabs.iter().all(Slab::is_empty)
-    }
-
-    /// Bump-allocate one cell carrying `head_word`/`tail_word`, rolling to a
-    /// fresh slab when the current one is full. Returns a [`ConsPtr`] to the
-    /// newly-written to-space cell.
-    fn bump(&mut self, head_word: u64, tail_word: u64) -> ConsPtr {
-        if let Some(last) = self.slabs.last_mut()
-            && let Some(p) = last.bump(head_word, tail_word)
-        {
-            return p;
-        }
-        // No slab, or the last one is full: allocate a fresh slab and bump it.
-        let mut slab = Slab::with_capacity(self.slab_cells);
-        let p = slab
-            .bump(head_word, tail_word)
-            .expect("a fresh slab always has room for the first cell");
-        self.slabs.push(slab);
-        p
-    }
-
-    /// The cell at global index `idx` (across slabs in order), or `None` past the
-    /// bump extent. The Cheney scan walks `[0, alloc)` through this.
-    fn cell_at(&self, idx: usize) -> Option<ConsPtr> {
-        let mut base = 0usize;
-        for slab in &self.slabs {
-            let n = slab.len();
-            if idx < base + n {
-                return slab.cell_at(idx - base);
-            }
-            base += n;
-        }
-        None
-    }
-
-    /// Discard from-space wholesale: drop every slab, freeing all cells'
-    /// backing memory in bulk (design section 2.2 step 6). Dead cells -- never
-    /// visited by the trace -- cost zero per-cell work; the forwarding shadows
-    /// of live cells (now copied to to-space) are discarded with them.
-    ///
-    /// This consumes the region. After it, no `ConsPtr` into this from-space is
-    /// valid -- which is sound because the Cheney scan has already rewritten
-    /// every live reference to point into to-space.
-    pub fn bulk_reclaim(self) {
-        // Dropping `self` drops each `Slab`, whose `Drop` frees the backing
-        // allocation as raw memory (no per-cell `Term::Drop` -- the words are
-        // forwarding marks or dead words the collector has accounted; design
-        // section 2.3). Explicit for intent.
-        drop(self);
-    }
-}
-
-impl Default for Region {
-    fn default() -> Region {
-        Region::new()
-    }
-}
-
-/// Recover a `&Region` from the type-erased `*mut ()` the scheduler arena seam
-/// installs (`ProcessHeap::young_region_ptr` -> `set_current_arena`), and report
-/// whether it has handed out no cells.
-///
-/// This is the deref side of the arena seam (C4 S3a' / S3b): `dreamvm-term`
-/// (layer 4) cannot name `Region` (layer 6), so the installed `current_arena`
-/// pointer is opaque there; the concrete type is re-derived HERE, in the crate
-/// that owns `Region`, exactly as the design section 5 specifies ("the deref
-/// lives in `dreamvm-gc` which can name `Region`"). The S3b flip's
-/// `cons_alloc`-consults-`current_arena` path will recover the `Region` the same
-/// way to bump it.
-///
-/// At S3a' it backs the slot-stable-arena precondition test
-/// (`boxed_young_region_survives_table_rehash`): after a `ProcessTable` rehash,
-/// the installed pointer must still deref to the live (empty) boxed `Region`.
-///
-/// # Safety / contract
-///
-/// `ptr` MUST be a pointer returned by `ProcessHeap::young_region_ptr` for a
-/// `ProcessHeap` that is still alive (the boxed `Region` has not been dropped).
-/// The boxed `Region`'s heap address is stable across a `Process` move, so a
-/// pointer captured before a table rehash is still valid after it -- which is
-/// the property this function exists to check. The caller holds the only `&mut`
-/// to that process this slot (`ProcessHeap` is `Send + !Sync`), so the shared
-/// borrow taken here does not alias a live `&mut Region`.
-#[cfg(feature = "unsafe-arena")]
-pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
-    assert!(!ptr.is_null(), "arena pointer must be non-null");
-    // SAFETY: by the contract `ptr` addresses a live, boxed `Region` minted by
-    // `ProcessHeap::young_region_ptr`; the boxed allocation is move-stable, so
-    // the pointer is valid here. We take a shared borrow for a read-only query
-    // and do not retain it past the call.
-    let region: &Region = unsafe { &*(ptr as *const Region) };
-    region.is_empty()
-}
+use dreamvm_term::arena_kernel::{
+    ConsPtr, ConsWord, Region, classify_word, rewrite_slot, slot_word,
+};
 
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
 /// [`ConsPtr`]. The `MOVE_CONS` analogue (design section 2.2 step 4):
