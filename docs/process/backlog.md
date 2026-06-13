@@ -1054,13 +1054,6 @@ direction already settled.
   tests is a `Term::is_*` helper in `dreamvm-term`; moving the
   tuple-record predicate there and pointing both consumers at it
   drops the edge. Three-crate refactor; deliberately deferred.
-- **Kernel boot logs `Supervisor received unexpected message {'DOWN',
-  Ref, process, Pid, normal}`.** Every `--start kernel` boot emits one
-  such error report (observed on all `dream erl` runs). Some DREAM
-  substrate delivers a monitor DOWN that OTP never sees (a monitor not
-  demonitored on the success path, or a DOWN routed to the wrong
-  process). Cosmetic in output but a real divergence; locate the
-  monitor's origin and fix the leak.
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and

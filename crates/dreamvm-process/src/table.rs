@@ -3641,6 +3641,71 @@ mod tests {
     }
 
     #[test]
+    fn flush_down_scrubs_a_fired_monitors_down_from_the_mailbox() {
+        // Regression for the kernel-boot "Supervisor received unexpected
+        // message: {'DOWN', Ref, process, Pid, normal}" leak.
+        //
+        // This is the *fired-monitor* arm of `erlang:demonitor(Ref, [flush])`,
+        // distinct from the dead-target arm above. The monitored process exits
+        // FIRST; the observer's next receive drains the DOWN into the mailbox
+        // and deactivates the monitor (removes monitors_out[ref] -- a fired
+        // monitor is one-shot, OTP-faithful). A LATER demonitor(Ref, [flush])
+        // therefore finds NO live monitor: `bif_demonitor` takes
+        // `demonitor_impl`'s ref-not-found arm and calls `ProcessTable::flush_down`
+        // (not `ProcessTable::demonitor`). That path must STILL scrub the
+        // already-queued DOWN from the mailbox.
+        //
+        // OTP: `demonitor_2` (erts/emulator/beam/bif.c:636-643) traps to
+        // `erts_internal:flush_monitor_messages/3` whenever `[flush]` was passed
+        // -- INCLUDING the `am_false` (no-live-monitor) result path. The
+        // deterministic victim was kernel_sup's proc_lib:start_link-synced
+        // on_load child: it acks and exits `normal` before `gen`'s post-sync
+        // demonitor, so the stale DOWN surfaced as an unexpected message in the
+        // supervisor's `handle_info` where real OTP boots silently.
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let r = make_ref(7);
+        t.monitor(&observer, &target, r.clone()).unwrap();
+
+        // Reproduce the fired-and-drained state: the monitored target exited
+        // and the observer already drained the DOWN into its mailbox, which (per
+        // the LoopRec drain) deactivates the monitor by removing monitors_out[ref].
+        let down = crate::signal_queue::down_message(
+            &r,
+            &Pid::new(target.clone()),
+            Term::atom_indexed(t.atom_table().intern("normal").unwrap()),
+            t.atom_table(),
+        );
+        {
+            let obs = t.get_mut(&observer).unwrap();
+            obs.push_with_token(down, None);
+            obs.monitors_out.remove(&r);
+        }
+        assert_eq!(
+            t.get(&observer).unwrap().mailbox.len(),
+            1,
+            "precondition: the fired monitor's DOWN sits in the observer's mailbox"
+        );
+        assert!(
+            t.get(&observer).unwrap().monitors_out.is_empty(),
+            "precondition: the fired monitor is already deactivated (one-shot)"
+        );
+
+        // The fired-monitor arm: erlang:demonitor(Ref, [flush]) with the monitor
+        // already gone resolves to ProcessTable::flush_down.
+        t.flush_down(&observer, &r);
+
+        assert_eq!(
+            t.get(&observer).unwrap().mailbox.len(),
+            0,
+            "demonitor(Ref, [flush]) must scrub a fired monitor's DOWN from the \
+             mailbox -- otherwise it leaks to the next receive as an unexpected \
+             message (the kernel-boot supervisor noise)"
+        );
+    }
+
+    #[test]
     fn demonitor_dead_observer_returns_false() {
         // The observer-missing case is the only path that still returns false:
         // a dead observer has no state to clean up.
