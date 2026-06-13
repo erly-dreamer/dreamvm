@@ -270,8 +270,12 @@ incremental cache.
 
 **Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
 `.cargo/config.toml` in the worktree with `[build] target-dir =
-"/tmp/dream-wt-<worktree-name>"`. This runs automatically via the
-`SessionStart` hook in `.claude/settings.json`. The resulting
+"$HOME/dream-<worktree-name>-disk"`. The target lives on the
+on-disk home filesystem, NOT `/tmp`: `/tmp` is a RAM-backed tmpfs
+and a full workspace target is ~40-60G, so building there eats
+active memory and parallel agents can exhaust it. This runs
+automatically via the `SessionStart` hook in
+`.claude/settings.json`. The resulting
 `.cargo/config.toml` is marked `--assume-unchanged` in git so it
 does not appear in `git status` or get committed accidentally.
 
@@ -291,7 +295,7 @@ bash scripts/init-worktree-cargo.sh
 ```bash
 cargo metadata --no-deps --format-version 1 | python3 -c \
   "import json,sys; print(json.load(sys.stdin)['target_directory'])"
-# should print: /tmp/dream-wt-agent-<id>
+# should print: /home/<user>/dream-<worktree-name>-disk
 ```
 
 ## Genuine ambiguity
