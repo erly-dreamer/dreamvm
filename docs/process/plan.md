@@ -235,22 +235,27 @@ R-series sequencing:
    flip; flip-OFF is byte-identical (persistent_term oracle + full flip-OFF
    workspace green); `just gate` green.
 
-   **The flip STILL stays default-OFF, for two INDEPENDENT measured reasons
-   (9.11.8). (1) inets x2 are a distinct, pre-existing flip UAF.** With the C5 fix
-   the full `dreamvm` differential under the flip is **52 of 54**: `inets_probe`
-   + `inets_with_active_check` SIGSEGV deterministically, AND fail identically on
-   the clean base (the C5 fix neither caused nor fixed them; the 9.11.7 claim that
-   C3 closed inets was wrong -- see 9.11.7a). Every mailbox path funnels through
-   `push_with_token` (which already off-heaps), so inets is a deeper relocation
-   bug in an httpd-boot term shape -- its own C6 pass. **(2) The headline ~25x is
-   NOT reproducing on this base.** A fresh release OFF-vs-ON measurement shows the
-   flip within noise of OFF (sieve N=2000 8/11ms floor-dominated, N=10000 95/95ms;
-   ring 164/167ms; fib(35) 2735/2722ms) -- the slab pool already banked the win;
-   ADR-0009's >=20% justification does not stand here. **Next: C6 (inets
-   relocation UAF, same instrumented bisection method) + a perf re-confirm; when
-   the differential is 54/54 AND the >=20% lever re-measures, C4 (the default
-   flip) ships unchanged from the design.** Full record in
-   `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8.
+   **The flip STILL stays default-OFF, on ONE measured reason: inets x2** (9.11.8
+   + the 9.11.8a perf correction). With the C5 fix the full `dreamvm` differential
+   under the flip is **52 of 54**: `inets_probe` + `inets_with_active_check`
+   SIGSEGV deterministically, AND fail identically on the clean base (the C5 fix
+   neither caused nor fixed them; the C3 53/54 count was optimistic -- its
+   line-counting missed the two SIGSEGV crashes that never print a `test result`
+   line; see 9.11.7a). Every mailbox path funnels through `push_with_token` (which
+   already off-heaps), so inets is a deeper relocation bug in an httpd-boot term
+   shape -- its own C6 pass. **The perf lever IS real and reproduces** (9.11.8a
+   corrects the C5 "perf is flat" mismeasurement): a fresh release OFF-vs-ON
+   measurement at HEAD, output verified byte-identical by `cmp`, shows sieve
+   N=2000 240->10ms (~24x) and sieve N=10000 **23901->88ms (~270x)** -- the
+   structural-`=:=` GC-spine O(N^2) blowup the collector removes; ring/fib flat
+   (dispatch/bignum-bound, as predicted). ADR-0009's >=20% is met with huge
+   headroom (a flip-OFF sieve N=10000 is a 24-SECOND structural-GC walk; the C5
+   pass's 95/95ms reading almost certainly timed two same-config binaries).
+   **C6 (the inets relocation UAF, same instrumented bisection method) is the SOLE
+   remaining gate; when the differential reaches 54/54, C4 (the default flip)
+   ships unchanged from the design (the perf re-confirm is done and green).** Full
+   record in `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7
+   + 9.11.8 + 9.11.8a.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

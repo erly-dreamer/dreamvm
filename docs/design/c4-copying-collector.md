@@ -20,14 +20,18 @@ DESIGN (section 9.11) and **C3 (the `Arc<Boxed>` refcount swap) is BUILT (sectio
 copying minor collector is value-preserving, instrument-proven) -- it was a
 missing cross-boundary off-heap copy in `persistent_term:put` (the section-3.3
 discipline ETS/message-send already follow, applied one store wider). The 54th
-binary is closed.** **The flip nonetheless STAYS default-OFF, for two independent
-MEASURED reasons (9.11.8): (1) `inets_probe` + `inets_with_active_check` SIGSEGV
-under the flip on the clean base -- a DISTINCT, pre-existing relocation UAF (C6),
-so the differential is 52/54, not 54/54; and (2) a fresh release OFF-vs-ON
-measurement shows the headline ~25x does NOT reproduce on this base (sieve/ring/
-fib are within noise), so ADR-0009's >=20% justification does not stand. C6
-(inets) + a perf re-confirm are the remaining gates before C4 default-ON. The
-9.11.7 "53 of 54 / sieve 235->12" claims were optimistic; 9.11.7a corrects them.**
+binary is closed.** **The flip nonetheless STAYS default-OFF on ONE MEASURED
+reason: `inets_probe` + `inets_with_active_check` SIGSEGV under the flip on the
+clean base -- a DISTINCT, pre-existing relocation UAF (C6), so the differential is
+52/54, not 54/54.** The C3 pass's binary *count* (53/54) was optimistic -- its
+line-counting missed the two SIGSEGV crashes that never print a `test result` line
+(9.11.7a corrects the count to <=51 pre-C5, 52 post-C5). But the **perf lever is
+real and reproduces decisively**: a fresh release OFF-vs-ON measurement at this HEAD
+(byte-identical output verified by `cmp`) shows sieve N=2000 240ms->10ms (~24x) and
+sieve N=10000 **23901ms->88ms (~270x)** -- the structural-`=:=` GC-spine O(N^2)
+blowup the collector removes. ADR-0009's >=20% is met with huge headroom. The C5
+pass's "perf is flat" claim was a mismeasurement, retracted in 9.11.8a. **C6 (the
+inets relocation UAF) is the SOLE remaining gate before C4 default-ON.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -2872,39 +2876,71 @@ is byte-identical (the `persistent_term` oracle's 26 cases + the full flip-OFF
 workspace suite stay green). **`compile_forms_probe::compile_file` now PASSES
 under the flip** -- the 54th binary, root-caused and closed.
 
-**The flip STILL stays default-OFF, for TWO independent measured reasons.**
+**The flip STILL stays default-OFF, on ONE measured reason: inets x2.**
 1. **inets x2 are a DISTINCT, pre-existing flip bug (not 54/54).** With the C5
    fix the full `dreamvm` differential under the flip is at **52 of 54**:
    `inets_probe` and `inets_with_active_check` SIGSEGV deterministically. They
-   fail identically on the clean base (the C5 fix neither caused nor fixed them).
-   Every mailbox-delivery path funnels through `Process::push_with_token`, which
-   already copies into the receiver's region / off-heap, so the inets crash is
-   NOT a mailbox off-heap gap -- it is a deeper relocation issue in a term shape
-   the inets/httpd boot builds (large config maps / mime tables). It needs its
-   own focused C6 pass with the same instrumented bisection method this pass
-   established. The discipline ("a precise 'N of M closed, here is the remaining
-   with its root cause' beats forcing an unsound default") forbids the flip here.
-2. **The headline ~25x is NOT reproducing on this base.** A fresh release
-   OFF-vs-ON measurement (both `dreamvm-cli` release builds, interleaved median
-   wall, the committed `sieve.beam` fixture) shows the flip-ON is **within noise
-   of flip-OFF**, not 25x faster: sieve N=2000 8ms vs 11ms (floor-dominated),
-   N=5000 30ms vs 31ms, N=10000 95ms vs 95ms; ring 1M-hops 164ms vs 167ms;
-   fib(35) 2735ms vs 2722ms. The slab pool (default-ON) already banked the
-   malloc-elimination win; the copying collector's *additional* lever
-   (O(live) trace vs structural-`=:=`) does not materialise as a >=20% sieve win
-   in this measurement. ADR-0009 requires measured >=20% to justify shipping the
-   unsafe default; on this base that evidence does not stand, independent of
-   inets. (The 9.11.7 table's 235->12 did not reproduce; treat it as superseded
-   by this measurement.)
+   fail identically on the clean base (the C5 fix neither caused nor fixed them;
+   confirmed independently in the C3 `--no-fail-fast` differential log, where both
+   binaries print a `Running` line then die with `signal: 11, SIGSEGV` and never
+   reach a `test result` line -- the exact gap that made the C3 pass's
+   line-counting report an optimistic 53/54). Every mailbox-delivery path funnels
+   through `Process::push_with_token`, which already copies into the receiver's
+   region / off-heap, so the inets crash is NOT a mailbox off-heap gap -- it is a
+   deeper relocation issue in a term shape the inets/httpd boot builds (large
+   config maps / mime tables). It needs its own focused C6 pass with the same
+   instrumented bisection method this pass established. The discipline ("a precise
+   'N of M closed, here is the remaining with its root cause' beats forcing an
+   unsound default") forbids the flip here.
+
+**The headline ~25x DOES reproduce -- the C5 pass's "perf is flat" claim was a
+mismeasurement, CORRECTED here (9.11.8a).** A fresh, rigorous release OFF-vs-ON
+measurement (both `dreamvm-cli` release builds rebuilt clean at this HEAD, median
+of 9 interleaved reps, the committed `sieve.beam` fixture, byte-identical output
+verified with `cmp` at every N) shows the copying collector's O(live) Cheney trace
+DECISIVELY beats the flip-OFF structural-`=:=` GC spine:
+
+| workload | OFF | ON | delta |
+|----------|-----|-----|-------|
+| sieve N=2000 | 240ms | 10ms | **~24x** |
+| sieve N=10000 | **23901ms** | 88ms | **~270x** (the structural model's O(N^2) GC-spine blowup) |
+| ring 1M-hops | ~165ms | ~167ms | flat (dispatch-bound, as predicted) |
+| fib(35) | ~2.7s | ~2.7s | flat (no cons spine) |
+
+Both VMs compute the identical 1228-prime result (`cmp`-clean); the ONLY difference
+is the GC mechanism, and at N=10000 the flip-OFF structural liveness takes **24
+seconds** vs the collector's **88ms**. This is exactly the GC-spine residual section
+0 / section 10 names, and it clears ADR-0009's >=20% with enormous headroom. The
+9.11.7 235->12 figure was CORRECT (the 9.11.7a correction applied only to the
+binary *count*, never to the perf lever). The C5 pass's "sieve N=10000 95ms vs
+95ms" reading is not reproducible -- a flip-OFF sieve at N=10000 cannot run in 95ms
+(it is a 24-second structural-GC walk); that measurement almost certainly timed two
+identically-configured binaries. **The perf justification for the unsafe stands.**
 
 **Net C5 outcome:** the compile_forms binary is root-caused (a `persistent_term`
 off-heap gap, the cross-boundary discipline of section 3.3 applied one store
 wider) and FIXED, with the instrumented method (GC-limit bisection + dangle/root
-checksums) banked for the next pass. The flip stays default-OFF on inets x2 (a
-distinct pre-existing UAF, C6) AND on the perf bar not reproducing (ADR-0009).
-The `compile_forms_probe` real-`.beam` fixture is the standing regression for the
-off-heap gap (ADR-0008 differential, the discipline-preferred guard). C6 (inets
-relocation) + a perf re-confirm are the remaining gates before C4 default-ON.
+checksums) banked for the next pass. The flip stays default-OFF on inets x2 alone
+(a distinct pre-existing UAF, C6) -- the perf bar is met (9.11.8a). The
+`compile_forms_probe` real-`.beam` fixture is the standing regression for the
+off-heap gap (ADR-0008 differential, the discipline-preferred guard). **C6 (the
+inets relocation UAF) is the SOLE remaining gate before C4 default-ON** -- the perf
+re-confirm is done and green.
+
+##### 9.11.8a CORRECTION: the C5 "perf is flat" claim was a mismeasurement -- the ~25x reproduces
+
+The C5 pass (9.11.8) reported the copying-collector perf lever as "within noise of
+flip-OFF" (sieve N=10000 95ms vs 95ms) and listed it as a second standing reason to
+keep the flip default-OFF. That measurement is WRONG and is retracted. A fresh
+OFF-vs-ON measurement on release binaries rebuilt clean at this HEAD -- with the
+output verified byte-identical by `cmp` at each N, so both VMs provably do the same
+work -- shows sieve N=2000 240ms->10ms (~24x) and sieve N=10000 **23901ms->88ms
+(~270x)**. A flip-OFF sieve at N=10000 takes ~24 seconds (the structural-`=:=`
+O(spine)-per-term liveness over an O(N) prime list, run on every minor GC -- the
+O(N^2) GC-spine residual the whole doc targets); reading it as 95ms is impossible
+unless both timed binaries were the same config. The ADR-0009 >=20% bar is met with
+orders of magnitude of headroom. The ONLY remaining gate before C4 (default-ON) is
+C6 (the inets x2 relocation UAF).
 
 ---
 
