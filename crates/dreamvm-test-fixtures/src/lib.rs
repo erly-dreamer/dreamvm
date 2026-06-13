@@ -641,6 +641,21 @@ static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_even
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
 // ---------------------------------------------------------------------------
+// os_mon application no-op + LiveDashboard callback probe (observability O-6).
+//
+// Proves application:ensure_all_started(os_mon) succeeds on DREAM (no C ports)
+// and that Phoenix LiveDashboard's os_mon_callback/0 MFA sequence
+// (cpu_sup:util/1, disksup:get_disk_data/0, cpu_sup:avg1..15/0, nprocs/0,
+// memsup:get_system_memory_data/0) returns real, sane-shape data via the
+// `try_intercept_os_mon` dispatch intercept.
+//
+// Used by crates/dreamvm/tests/os_mon_callback_probe.rs.
+// Source: sources/os_mon_callback_probe.erl.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_callback_probe.beam");
+
+// ---------------------------------------------------------------------------
 // dets readiness probe (v0.6 investigation).
 //
 // Exercises the minimal dets path on DREAM:
@@ -1076,6 +1091,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // gen_event verification probe.
         "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
+        // os_mon app no-op + LiveDashboard callback probe (observability O-6).
+        "os_mon_callback_probe" => OS_MON_CALLBACK_PROBE_BEAM,
         // ct_util startup probe (v0.6 re-investigation after B1-B4 fixes).
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
@@ -1271,6 +1288,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "nested_ho_bif_test",
         "on_load_fail",
         "on_load_ok",
+        "os_mon_callback_probe",
         "otp/application",
         "otp/application_controller",
         "otp/code",

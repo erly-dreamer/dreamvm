@@ -1,6 +1,6 @@
 # dreamvm-bif-os-mon
 
-Status: ready (O-1..O-5 landed; O-6 pending)
+Status: ready (O-1..O-6 landed; os_mon CLOSED)
 Milestone: v0.6 (observability; Phoenix LiveDashboard + Prometheus VM metrics)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
@@ -134,10 +134,27 @@ Landed (O-2..O-5):
   and `get_almost_full_threshold/0` -> `80` (0.80 default percent)
   return the config-default integers (`disksup.erl::param_default/1`).
 
-Pending (later wave):
+Landed (O-6 -- the `:os_mon` application no-op):
 
-- O-6: `try_intercept_os_mon` dispatch wiring + the `:os_mon` app no-op
-  + LiveDashboard `os_mon_callback/0` acceptance smoke.
+- `os_mon:init/1` -> `{ok, {{one_for_one, 4, 3600}, []}}`. This is the
+  supervisor callback `os_mon:start/2` invokes via
+  `supervisor:start_link({local, os_mon_sup}, os_mon, [])`. Unmodified,
+  `os_mon.erl::init/1` returns child specs for the cpu_sup/memsup/disksup
+  gen_servers (`os_mon.erl::childspec/2`), each of which opens an os_mon C
+  port in its own `init/1` -- e.g. `disksup` does
+  `open_port({spawn, "sh -s disksup 2>&1"}, [stream])`
+  (`disksup.erl::start_portprogram/0`). DREAM ships no such ports, so the
+  first child start raises `badarg` and
+  `application:ensure_all_started(os_mon)` fails with
+  `{shutdown, {failed_to_start_child, disksup, badarg}}`. Returning the OTP
+  unix `SupFlags` (`os_mon.erl::init/1`, non-win32 clause) with an EMPTY
+  child list makes `os_mon_sup` start cleanly with zero children; the
+  gen_servers' public API is served by the native intercepts above, so the
+  children are not needed for data. `os_mon` is therefore in `OS_MON_MODULES`
+  *only* for `init/1`; `os_mon:start/2`, `call/3`, `get_env/2`,
+  `open_port/2` are NOT in the registry and run as real beam (the intercept
+  falls through). Proven end-to-end by
+  `crates/dreamvm/tests/os_mon_callback_probe.rs`.
 
 ## Dispatch-level interception
 
@@ -234,7 +251,7 @@ anti-pattern). Two tiers:
 
 ### Pending (later wave, with chunk numbers)
 
-- **O-6** -- the `try_intercept_os_mon` dispatch wiring, the `:os_mon`
-  application no-op, and the LiveDashboard `os_mon_callback/0`
-  acceptance smoke that closes the backlog entry.
-</invoke>
+- None. O-1..O-6 landed; os_mon is CLOSED. The only residual -- a full
+  Phoenix LiveDashboard *web boot* rendering the OS-data page over HTTP --
+  is an acceptance-harness item (`docs/process/backlog.md`, Observability),
+  not an os_mon-backend gap.

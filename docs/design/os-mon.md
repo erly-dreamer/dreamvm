@@ -1,6 +1,15 @@
 # os_mon: native-Rust cpu_sup / memsup / disksup backend
 
-Status: O-1..O-5 LANDED (cpu_sup avg/util/nprocs, memsup, disksup native /proc backend + intercept); O-6 (the :os_mon app no-op + LiveDashboard acceptance smoke) pending
+Status: O-1..O-6 LANDED -- os_mon CLOSED. O-1..O-5: cpu_sup avg/util/nprocs,
+memsup, disksup native /proc backend + the `try_intercept_os_mon` dispatch
+intercept. O-6: the `:os_mon` application no-op (`os_mon:init/1` intercepted to
+an empty-children supervisor so `application:ensure_all_started(os_mon)`
+succeeds without the C ports) + the LiveDashboard `os_mon_callback/0` callback
+proof (`crates/dreamvm/tests/os_mon_callback_probe.rs` drives the exact MFA
+sequence through the real VM dispatch surface and asserts real, sane-shaped
+data). The one residual -- a full Phoenix LiveDashboard *web boot* that renders
+the OS-data page over HTTP -- is an acceptance-harness item (see
+`docs/process/backlog.md`, Observability), NOT an os_mon-backend gap.
 Milestone: v0.6 (observability; Phoenix LiveDashboard + Prometheus VM metrics)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:
@@ -404,15 +413,44 @@ shape tests below are the per-chunk gate. No chunk lands without its test.
   mount does not drift between two reads seconds apart). The config
   getters return their default-derived integers.
 
-- **O-6 -- intercept wiring + os_mon app no-op + acceptance smoke.** Wire
-  `dreamvm-interp::try_intercept_os_mon` into the call + tail-call dispatch
-  chains (ahead of the generic BIF path, like `try_intercept_password_nif`);
-  make starting the `:os_mon` application a satisfied no-op so
-  `application:ensure_all_started(:os_mon)` succeeds and LiveDashboard's
-  `os_mon_callback/0` returns real data end-to-end. Gate: a
-  `dreamvm-acceptance` test that runs the LiveDashboard `os_mon_callback/0`
-  MFA sequence on a DREAM node and asserts every field is the real
-  (non-dummy) shape. Backlog os_mon entry closed.
+- **O-6 -- os_mon app no-op + LiveDashboard callback proof. LANDED.** The
+  `try_intercept_os_mon` call + tail-call dispatch wiring landed with
+  O-1..O-5. O-6 closed the remaining two pieces:
+
+  1. **`:os_mon` application no-op.** `application:ensure_all_started(os_mon)`
+     was NOT clean before O-6: the real `os_mon:start/2` ->
+     `supervisor:start_link({local, os_mon_sup}, os_mon, [])` -> `os_mon:init/1`
+     returns child specs for the cpu_sup/memsup/disksup gen_servers, each of
+     which opens an os_mon C port in its `init/1`. DREAM ships no such ports,
+     so the first child to start (`disksup`, via
+     `open_port({spawn, "sh -s disksup 2>&1"}, [stream])`) raises `badarg` and
+     the app fails with `{shutdown, {failed_to_start_child, disksup, badarg}}`.
+     Fix: intercept `os_mon:init/1` (`dreamvm-bif-os-mon::bif_os_mon_init_1`,
+     registered + added to `OS_MON_MODULES`) to return
+     `{ok, {{one_for_one, 4, 3600}, []}}` -- the OTP unix `SupFlags`
+     (`os_mon.erl::init/1`, non-win32 clause) with an EMPTY child list. The
+     `os_mon_sup` supervisor then starts cleanly with zero children; the
+     gen_servers' public API is served by the native intercept (O-1..O-5).
+     `os_mon:start/2`, `call/3`, `get_env/2`, `open_port/2` are NOT intercepted
+     and run as real beam (unreachable for the intercepted public API).
+     This is the literal realization of Decision 1's "no-op supervisor whose
+     children's API is served natively," and matches the AC-intercept posture.
+
+  2. **LiveDashboard callback proof.** `crates/dreamvm/tests/os_mon_callback_probe.rs`
+     boots the OTP AC + kernel, runs `application:ensure_all_started(os_mon)`
+     (asserts `{ok, [os_mon]}` + `os_mon` in `which_applications/0`), then
+     runs the EXACT `phoenix_live_dashboard` `os_mon_callback/0` MFA sequence
+     (`cpu_sup:util([detailed, per_cpu])`, `disksup:get_disk_data/0`,
+     `cpu_sup:avg1/avg5/avg15/nprocs`, `memsup:get_system_memory_data/0`)
+     through the real VM dispatch surface (loader -> IR -> interp ->
+     intercept) via the `os_mon_callback_probe.erl` fixture, pinning shape +
+     invariant ranges (the O-1..O-5 discipline). This proves the data
+     LiveDashboard needs is available without a heavy/flaky full web boot.
+
+  The full Phoenix LiveDashboard *web boot* (render the OS-data page over
+  HTTP) is deliberately scoped OUT of O-6 -- it is an acceptance-harness item
+  (see `docs/process/backlog.md`, Observability), not an os_mon-backend gap.
+  Backlog os_mon entry closed.
 
 Sequencing rationale: O-2/O-3 are the highest-value, lowest-risk wins
 (pure `/proc` reads, deterministic-on-snapshot differentials) and unblock

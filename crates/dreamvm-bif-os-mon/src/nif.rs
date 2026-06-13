@@ -237,6 +237,53 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
     Ok(Term::int((usize::BITS) as i64))
 }
 
+// ===========================================================================
+// os_mon -- application no-op supervisor (O-6)
+// ===========================================================================
+
+/// `os_mon:init([]) -> {ok, {SupFlags, ChildSpecs}}` -- the supervisor
+/// callback OTP's `os_mon:start/2` invokes via
+/// `supervisor:start_link({local, os_mon_sup}, os_mon, [])`.
+///
+/// On unmodified OTP/Linux this returns child specs for the `cpu_sup`,
+/// `disksup`, and `memsup` gen_servers (`os_mon.erl::init/1` +
+/// `childspec/2`). Each child's `init/1` opens an os_mon C port: `cpu_sup`
+/// spawns the `cpu_sup` port program, `memsup` the `memsup` port program,
+/// and `disksup` does `open_port({spawn, "sh -s disksup 2>&1"}, [stream])`
+/// (`disksup.erl::start_portprogram/0`). DREAM ships none of those ports, so
+/// every child `init/1` crashes (`disksup` raises `badarg` on the port open),
+/// and `os_mon:start/2` fails with `{shutdown, {failed_to_start_child, ...}}`.
+///
+/// DREAM serves every os_mon public-API MFA natively via the
+/// `try_intercept_os_mon` dispatch intercept (the /proc + statvfs backend in
+/// this crate), so the gen_servers are not needed for data. We therefore make
+/// `os_mon` a no-op supervisor: return the real OTP unix `SupFlags`
+/// (`{one_for_one, 4, 3600}` -- `os_mon.erl::init/1`, the non-win32 clause)
+/// with an EMPTY child list. `os_mon:start/2` then starts the `os_mon_sup`
+/// supervisor cleanly with zero children, `application:ensure_all_started(os_mon)`
+/// succeeds, and apps that list os_mon as a dependency (Phoenix LiveDashboard,
+/// PromEx) boot. This is the literal realization of the scope doc's Decision 1
+/// ("os_mon the application becomes a no-op supervisor whose children's API is
+/// served natively"); the rest of `os_mon.erl` (`call/3`, `get_env/2`,
+/// `open_port/2`) is left to run as real beam (it is unreachable for the
+/// intercepted public API, and harmless otherwise).
+///
+/// The single arg is the supervisor init arg `[]` (`os_mon.erl::start/2` passes
+/// `[]`); we ignore it and always return the empty-children spec.
+#[dreamvm_bif_macro::bif(module = "os_mon", name = "init", arity = 1, cost = 1)]
+pub fn bif_os_mon_init_1(_init_arg: Term) -> Result<Term, Exception> {
+    // SupFlags = {one_for_one, MaxRestarts=4, MaxSeconds=3600} -- the OTP unix
+    // os_mon supervisor flags, faithfully reproduced.
+    let sup_flags = Term::tuple(vec![atom("one_for_one"), Term::int(4), Term::int(3600)]);
+    // No children: the cpu_sup/memsup/disksup gen_servers are replaced by the
+    // native dispatch intercept.
+    let child_specs = Term::nil();
+    Ok(Term::tuple(vec![
+        atom("ok"),
+        Term::tuple(vec![sup_flags, child_specs]),
+    ]))
+}
+
 /// Read the host `/proc/meminfo`, or `None` if non-Linux / unreadable.
 fn read_meminfo_opt() -> Option<proc::MemInfo> {
     if !cfg!(target_os = "linux") {

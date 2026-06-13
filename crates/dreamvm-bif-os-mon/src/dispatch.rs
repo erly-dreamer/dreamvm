@@ -23,6 +23,7 @@ use crate::nif::{
     bif_disksup_get_disk_data_0_shim, bif_disksup_get_disk_info_0_shim,
     bif_disksup_get_disk_info_1_shim, bif_memsup_get_memory_data_0_shim,
     bif_memsup_get_os_wordsize_0_shim, bif_memsup_get_system_memory_data_0_shim,
+    bif_os_mon_init_1_shim,
 };
 
 /// A single BIF registration entry (mirrors `dreamvm-bif-crypto::BifEntry`).
@@ -151,6 +152,17 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 1,
         func: bif_disksup_get_almost_full_threshold_0_shim,
     },
+    // os_mon -- the application's supervisor init callback. Returns the OTP
+    // unix SupFlags with an EMPTY child list so `application:start(os_mon)`
+    // succeeds without the cpu_sup/memsup/disksup C-port gen_servers (whose
+    // public API is served by the dispatch intercept). See `nif::bif_os_mon_init_1`.
+    BifEntry {
+        module: "os_mon",
+        function: "init",
+        arity: 1,
+        cost: 1,
+        func: bif_os_mon_init_1_shim,
+    },
 ];
 
 /// The runtime BIF dispatch table for the os_mon MFAs.
@@ -230,8 +242,12 @@ impl BifResolver for BifTable {
 /// Used by `dreamvm-interp::try_intercept_os_mon` to distinguish "an os_mon
 /// MFA we back" from any other module.
 ///
-/// `cpu_sup`, `memsup` and `disksup` are all served natively.
-pub const OS_MON_MODULES: &[&str] = &["cpu_sup", "memsup", "disksup"];
+/// `cpu_sup`, `memsup` and `disksup` have their public-API MFAs served
+/// natively (the /proc + statvfs backend). `os_mon` itself appears here only
+/// for its `init/1` supervisor callback (the application no-op, O-6) -- all
+/// other `os_mon` functions (`call/3`, `get_env/2`, `open_port/2`) are not in
+/// the registry, so the intercept falls through to the real `os_mon.beam`.
+pub const OS_MON_MODULES: &[&str] = &["cpu_sup", "memsup", "disksup", "os_mon"];
 
 #[cfg(test)]
 mod tests {

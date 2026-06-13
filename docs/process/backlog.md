@@ -307,24 +307,6 @@ remaining work items.
   DREAM; would undef on any call.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
-- `os_mon` remaining surface (O-6). The `dreamvm-bif-os-mon` crate
-  (layer 6) + the `try_intercept_os_mon` MFA intercept landed O-1..O-5:
-  `cpu_sup:avg1..15/0` + `nprocs/0` (over `/proc/loadavg`),
-  `cpu_sup:util/0,1` (over `/proc/stat` deltas),
-  `memsup:get_system_memory_data/0` + `get_memory_data/0` +
-  `get_os_wordsize/0` (over `/proc/meminfo`), and
-  `disksup:get_disk_data/0` + `get_disk_info/0,1` +
-  `get_check_interval/0` + `get_almost_full_threshold/0` (over
-  `/proc/mounts` + `statvfs(2)`) -- the LiveDashboard / PromEx memory +
-  load + disk unblock. Remaining:
-  - **O-6** the `:os_mon` application no-op (so
-    `application:ensure_all_started(:os_mon)` succeeds) + the
-    LiveDashboard `os_mon_callback/0` acceptance smoke that asserts every
-    field is the real (non-dummy) shape end-to-end. This is the one
-    chunk that touches the app/intercept layer, hence deferred.
-  Full design + OTP source citations + chunk specs in
-  `docs/design/os-mon.md`; per-crate scope in
-  `docs/crates/dreamvm-bif-os-mon.md`.
 - `ets:tab2file/2` write side -- **ERLY-OWNED disk_log halt-log writer**
   (`:cover`, dialyzer PLT, operator warm-cache scripts). `file2tab/1` now
   reads the OTP-faithful `disk_log` halt-log format via `erly-ets-snapshot`
@@ -692,6 +674,18 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `io:get_line`/`get_chars`, `-remsh` passthrough) are in; the full
   user_drv/group stack rides the interactive-shell arc in plan.md.
   Largest daily-ops pain.
+- **LiveDashboard OS-data page full web-boot acceptance smoke.** The
+  `os_mon` native backend (cpu_sup/memsup/disksup over /proc + statvfs)
+  AND the `:os_mon` application no-op are LANDED and CLOSED (O-1..O-6;
+  see `docs/design/os-mon.md`). `application:ensure_all_started(os_mon)`
+  succeeds and the exact LiveDashboard `os_mon_callback/0` MFA sequence
+  returns real data -- proven end-to-end through the VM dispatch surface
+  by `crates/dreamvm/tests/os_mon_callback_probe.rs`. The only residual
+  is a full Phoenix LiveDashboard *web boot* that drives the OS-data page
+  over HTTP and asserts the rendered metrics -- an acceptance-harness item
+  (heavy + flaky, belongs with the cluster/Phoenix acceptance suite), not
+  an os_mon-backend gap. Candidate when the acceptance harness grows a
+  LiveDashboard page-render probe.
 
 ## Daemon lifecycle + systemd
 
