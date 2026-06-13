@@ -272,11 +272,34 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
 /// a cons pointer.
 #[cfg(debug_assertions)]
 fn word_is_arena_cons(w: u64) -> bool {
-    // C1.5: the arena is never live (the flip is OFF), so a cons word is always
-    // pool/`Box`-allocated, never arena-resident. The arena-range check is added
-    // when C2 makes the arena live; until then the honest answer is `false`.
-    let _ = w;
-    false
+    // A cons word whose cell lies in the CURRENTLY-INSTALLED young `Region` is
+    // arena-resident. Under C2 the off-heap promotion (C1.6) routes HamtMap
+    // interiors through the `Box`-RAII form, so a HamtMap interior must NEVER be
+    // in the installed arena -- if one is, a construction path forgot the
+    // off-heap copy (a UAF waiting to happen, since the in-place trace skips
+    // HamtMap). This is the load-bearing arena-range check that supersedes the
+    // C1.5 flip-OFF `false` stub (design section 9.9.6).
+    //
+    // The check is against the currently-installed arena only (the running
+    // process's young region during construction, or the from-space during a
+    // GC) -- a process's old region or a sibling's region is not consulted (no
+    // global region registry exists, and it would be unsound to deref one). That
+    // covers the construction-site leak the tripwire exists to catch: a HamtMap
+    // built in a process slot whose interior landed in that slot's young region.
+    // Non-cons words are never arena cons.
+    if w & TAG_MASK != TAG_CONS {
+        return false;
+    }
+    let arena = crate::arena::current_arena_ptr();
+    if arena.is_null() || arena == crate::arena::copy_into_sentinel() {
+        return false;
+    }
+    let addr = (w & !TAG_MASK) as usize;
+    // SAFETY: a non-null, non-sentinel `current_arena` is a live `*mut Region`
+    // the scheduler installed (move-stable boxed pointee, S3a'); the running
+    // thread holds the only `&mut` to it, so this shared borrow does not alias.
+    let region: &Region = unsafe { &*(arena as *const Region) };
+    region.owns_addr(addr)
 }
 
 /// A provenance-carrying handle to a 16-byte [`ConsCell`], the unit the copying
@@ -533,6 +556,29 @@ impl Slab {
         self.cursor
     }
 
+    /// Whether `addr` falls within this slab's backing `[ConsCell; capacity]`
+    /// allocation (the C4 generational from-space check: a cons cell is "young"
+    /// iff it lives in the young region's slabs). O(1) range test against the
+    /// slab's base and capacity -- the per-slab range check the GC-time
+    /// generational scan uses (NOT a per-cell scan). A cell address is
+    /// `base + i*size_of::<ConsCell>()`; the half-open range
+    /// `[base, base + capacity*16)` covers exactly this slab's cells.
+    #[inline]
+    pub fn owns_addr(&self, addr: usize) -> bool {
+        let (base, end) = self.addr_range();
+        addr >= base && addr < end
+    }
+
+    /// The slab's `[base, end)` cell-address range.
+    #[inline]
+    pub fn addr_range(&self) -> (usize, usize) {
+        let base = self.base.addr();
+        (
+            base,
+            base + self.capacity * core::mem::size_of::<ConsCell>(),
+        )
+    }
+
     /// Whether no cell has been handed out.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -647,6 +693,26 @@ impl Region {
     /// Whether the region has handed out no cells.
     pub fn is_empty(&self) -> bool {
         self.slabs.iter().all(Slab::is_empty)
+    }
+
+    /// Whether `addr` is the base of a cons cell this region owns (any slab's
+    /// range). The C4 generational from-space test: the minor GC evacuates only
+    /// cells in the young region; cells already in old (or off-heap `Box`-RAII
+    /// literals) are left in place. O(slabs) -- a handful of range checks at GC
+    /// time, never on the cons hot path (design section 2.2 step 5 / SE-8).
+    #[inline]
+    pub fn owns_addr(&self, addr: usize) -> bool {
+        self.slabs.iter().any(|s| s.owns_addr(addr))
+    }
+
+    /// The `[base, end)` address range of each slab, for the generational scan's
+    /// from-space predicate. The collector captures these by value so its
+    /// predicate closure borrows no `Region` (keeping the from-space borrow
+    /// short and the `dreamvm-gc::heap` field-borrow split clean). Cheap: one
+    /// entry per slab (cells / 4096).
+    #[inline]
+    pub fn slab_ranges(&self) -> Vec<(usize, usize)> {
+        self.slabs.iter().map(|s| s.addr_range()).collect()
     }
 
     /// Bump-allocate one cell carrying `head_word`/`tail_word`, rolling to a

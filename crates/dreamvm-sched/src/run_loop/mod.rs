@@ -1263,6 +1263,17 @@ impl Scheduler {
             // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
             // path can read it after the borrow releases.
             let did_gc_cell = std::cell::Cell::new(false);
+            // C4 flip: the PEAK heap occupancy (young + old cons cells) just
+            // BEFORE the slot's collection. `max_heap_size` is checked against
+            // this peak, not the post-GC occupancy: a real copying collector
+            // reclaims dead intermediates (e.g. an unused `_Big = build_list(N)`)
+            // at the slot-boundary GC, so the post-GC size can be ~0 even when a
+            // transient term blew past the limit. C BEAM kills when the heap
+            // *needs* to exceed the limit (`reached_max_heap_size` is consulted
+            // at the collection that the over-limit allocation forces), i.e. at
+            // the pre-collection high-water -- so the peak is the faithful figure.
+            let gc_peak_cell = std::cell::Cell::new(0usize);
+            let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
             // system_monitor hook state, populated inside the proc borrow and
             // consumed after. `gc_elapsed` is nanosecond-precision so the
             // long_gc threshold comparison works for sub-ms GCs.
@@ -1369,6 +1380,13 @@ impl Scheduler {
                     // DREAM holds them in `ProcessImpl::x_regs` (Rust Vecs) etc.
                     // Explicitly copying them in here gives the GC meaningful
                     // young-gen content to evaluate.
+                    //
+                    // C4 flip (SE-7): under the copying collector this
+                    // deep-clone snapshot push is DELETED -- the per-process
+                    // young `Region` IS the young gen (`cons_alloc` bumped it all
+                    // slot), and the GC's Cheney scan rewrites the rootset slots
+                    // directly. `young_full()` reads the region's cell count.
+                    #[cfg(not(feature = "unsafe-arena"))]
                     for slot in roots.iter() {
                         proc_heap.alloc(slot.clone());
                     }
@@ -1377,8 +1395,11 @@ impl Scheduler {
                     // push occupancy the `will_gc` prediction above mirrors).
                     let should_gc = proc_heap.young_full() || explicit_gc;
                     if should_gc {
+                        // Capture the pre-collection high-water occupancy for the
+                        // max_heap_size check below (C4 flip; see `gc_peak_cell`).
+                        gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());
                         let hook = ForceCloseResourceDropHook;
-                        let stats = proc_heap.gc_minor_roots(&roots, Some(&hook));
+                        let stats = proc_heap.gc_minor_roots(&mut roots, Some(&hook));
                         // Fold this pass into the node-wide aggregate read by
                         // `erlang:statistics(garbage_collection)` -> `{NumGcs,
                         // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
@@ -1417,7 +1438,14 @@ impl Scheduler {
                 // so they contribute zero -- faithfully matching OTP, where an
                 // `off_heap` mailbox has no `max_heap_size` backstop at all.
                 if let Some(limit) = proc.flags.max_heap_size {
-                    let heap_words = proc.heap.young_len() + proc.heap.old_len();
+                    let post_gc = proc.heap.young_len() + proc.heap.old_len();
+                    // Under the flip, check against the pre-collection high-water
+                    // (`gc_peak_cell`), not the post-GC occupancy -- the copying
+                    // collector reclaims dead transients, so the post-GC figure
+                    // understates the peak the over-limit allocation forced.
+                    // Flip-OFF the peak cell stays 0 and this is the post-GC count
+                    // as before (byte-identical).
+                    let heap_words = post_gc.max(gc_peak_cell.get());
                     // Count on-heap mailbox messages toward the limit by their
                     // structural word-size (off-heap msgq is uncounted).
                     let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
@@ -1607,6 +1635,11 @@ impl Scheduler {
             Ok(return_value) => {
                 // Process returned normally. Capture X[0] before removing the
                 // task so callers (e.g. `Vm::run_scheduled`) can read the result.
+                // C4 flip: the return value ESCAPES the dying process, but its
+                // cons cells are arena-resident in the heap `exit_process` drops
+                // below -- detach into the off-heap form first (design section 3).
+                #[cfg(feature = "unsafe-arena")]
+                let return_value = return_value.copy_into(&mut dreamvm_term::Arena::off_heap());
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
                 // OTP: `erts_do_exit_process` -> `erts_port_release` for each
@@ -1752,6 +1785,44 @@ impl Scheduler {
                 // state. On the next message the process is woken Waiting ->
                 // Runnable and re-enters at the MFA entry with the collapsed
                 // stack -- it never returns to the hibernate caller.
+                //
+                // Under the flip `resume_args` is unused (we root from the live
+                // `x_regs` slots instead -- see below); the canonical resume args
+                // already live in `x_regs`.
+                #[cfg(feature = "unsafe-arena")]
+                let _ = &resume_args;
+                // Under the C4 flip the resume context's cons cells are
+                // arena-resident in the process's region, so the hibernate
+                // full-sweep MUST root from the live interpreter state
+                // (`x_regs`, the canonical resume args, + the full rootset) and
+                // rewrite those slots in place -- rooting a throwaway value copy
+                // of `resume_args` would leave `x_regs` dangling after the
+                // region is reclaimed (the same reason the main GC point roots
+                // from slots, not value clones). Under flip-OFF the snapshot
+                // value-API is behaviour-identical, so we keep it there.
+                #[cfg(feature = "unsafe-arena")]
+                {
+                    let proc = self.table.get_mut(&erl_pid);
+                    let task = self.pool.get_task_mut(&erl_pid);
+                    if let (Some(proc), Some(task)) = (proc, task) {
+                        let hook = ForceCloseResourceDropHook;
+                        let x_end = task.interp.x_regs.len();
+                        let mut roots = dreamvm_gc::Rootset::with_capacity(
+                            x_end + task.interp.y_stack.len() + 4,
+                        );
+                        roots.extend(task.interp.x_regs.iter_mut());
+                        roots.extend(task.interp.y_stack.iter_mut());
+                        for (k, v) in task.interp.pdict.iter_mut() {
+                            roots.push(k);
+                            roots.push(v);
+                        }
+                        roots.push(&mut task.interp.caught_stacktrace);
+                        roots.extend(proc.mailbox.roots_mut());
+                        proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                        proc.status = ProcessStatus::Waiting;
+                    }
+                }
+                #[cfg(not(feature = "unsafe-arena"))]
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.hibernate(&resume_args, Some(&hook));
@@ -1809,6 +1880,20 @@ impl Scheduler {
                     }
                     _ => exc.value.clone(),
                 };
+                // C4 flip: the exit reason + the returned exception ESCAPE the
+                // dying process, but their cons cells are arena-resident in the
+                // process's young/old `Region` -- which `exit_process` below
+                // drops (bulk-reclaiming the cells). Copy them into the
+                // heap-independent off-heap `Box`-RAII form BEFORE the heap dies,
+                // or the escaped term dangles (a cross-boundary escape the same
+                // way message send / ETS are, design section 3). Flip-OFF this
+                // is `clone` (the terms are already independent RAII spines).
+                #[cfg(feature = "unsafe-arena")]
+                let mut exc = exc;
+                #[cfg(feature = "unsafe-arena")]
+                let reason_term = reason_term.copy_into(&mut dreamvm_term::Arena::off_heap());
+                #[cfg(feature = "unsafe-arena")]
+                exc.detach_from_arena();
                 let is_normal_exit = exc.class == ExceptionClass::Exit
                     && matches!(reason_term.view(), ReprView::Atom(a)
                         if a.atom().as_str() == "normal");

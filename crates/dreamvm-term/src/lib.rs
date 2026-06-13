@@ -70,7 +70,7 @@ pub mod bit_binary;
 /// second audited `#[allow(unsafe_code)]` module; it is the DEFAULT cons path,
 /// compiled unless the `safe-cons-box` opt-out reverts to the `Box` path. See
 /// `docs/design/c4-cons-arena.md`.
-#[cfg(not(feature = "safe-cons-box"))]
+#[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[allow(unsafe_code)]
 mod cons_pool;
 mod float_fmt;

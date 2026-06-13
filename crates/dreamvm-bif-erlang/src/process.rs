@@ -881,7 +881,13 @@ fn route_send(
             // `clone`; the seam pre-wires the transient-form copy for S3/S5.
             let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
                 target: (*p).clone(),
-                msg: msg.copy_into(&mut Arena::current()),
+                // The transient must be HEAP-INDEPENDENT (off-heap `Box`-RAII):
+                // it is shipped to a sibling scheduler thread, so it must not
+                // share the sender's collectable `Region` cells (the sender GCs
+                // independently on its own thread -- a cross-thread arena ref
+                // would dangle, design section 3.1). The receiver re-copies it
+                // into the target process's arena on delivery (`push_with_token`).
+                msg: msg.copy_into(&mut Arena::off_heap()),
             });
             if routed {
                 return Ok(msg);

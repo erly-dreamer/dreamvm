@@ -65,8 +65,11 @@ use std::collections::HashSet;
 
 use dreamvm_term::Term;
 use dreamvm_term::arena_kernel::{
-    ConsPtr, ConsWord, Region, classify_word, rewrite_slot, slot_word, visit_boxed_interior_slots,
+    ConsPtr, ConsWord, Region, classify_word, from_word, rewrite_slot, slot_word,
+    visit_boxed_interior_slots,
 };
+
+use crate::hook::ResourceDropHook;
 
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
 /// [`ConsPtr`]. The `MOVE_CONS` analogue (design section 2.2 step 4):
@@ -104,16 +107,40 @@ pub fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
 /// walk is iterative (an explicit work-stack), not recursive (design section
 /// 9.9.1's contingency made the default): a pathologically deep boxed nesting
 /// (`{{{...}}}`) must not overflow the Rust stack.
-struct Scan {
+struct Scan<F> {
     /// SE-9 (section 9.9.4): boxed-payload addresses already walked this cycle,
     /// so a shared box reached twice does not re-evacuate its (now to-space)
     /// interior cons. Cons cells use the forwarding mark instead; this is only
     /// for the boxes the collector does NOT move.
+    ///
+    /// It ALSO holds the addresses of non-from-space ("old"-generation) cons
+    /// cells already scanned in place during a generational minor GC: those
+    /// cells are not relocated (only the young generation moves, design section
+    /// 2.2 / SE-8), but they must be scanned once to fix up any interior
+    /// pointer into the young from-space, and tracked so an old-cons cycle
+    /// terminates (they carry no forwarding mark, having not moved).
     visited: HashSet<usize>,
     /// Boxes discovered but whose interiors have not yet been walked. Drained by
     /// [`drain_pending_boxes`]; this is the explicit stack that replaces the
     /// recursion through nested boxes.
     pending_boxes: Vec<u64>,
+    /// Non-from-space cons cells (old-generation, on a minor GC) discovered but
+    /// not yet scanned-in-place for interior young pointers. The iterative
+    /// work-stack that bounds the intergenerational scan by the heap, not the
+    /// Rust call stack.
+    pending_old_cons: Vec<ConsPtr>,
+    /// `from(addr) == true` iff a cons cell at `addr` is in this collection's
+    /// from-space (and so must be relocated into `to_space`). For a minor GC
+    /// this is `young.owns_addr`; for a major GC `young.owns_addr ||
+    /// old.owns_addr`; for the isolated S2/C1.5 kernel tests it is `|_| true`
+    /// (every cons is from-space). A cons NOT in from-space (an old-gen cell on
+    /// a minor GC, or an off-heap `Box`-RAII literal) is left in place and
+    /// scanned-through for interior young pointers.
+    ///
+    /// `F` is `Fn(usize) -> bool` built from the from-space regions' safe
+    /// `owns_addr` (the unsafe region deref stays out of `dreamvm-gc::heap`,
+    /// which is not an allow-unsafe module).
+    from: F,
 }
 
 /// Evacuate the cons pointer in `word` (if it is one) into `to_space`, returning
@@ -130,11 +157,30 @@ struct Scan {
 ///
 /// The unit shared by root evacuation, the Cheney cursor's head/tail fixup, and
 /// the boxed-interior walk.
-fn evacuate_word(word: u64, to_space: &mut Region, scan: &mut Scan) -> u64 {
+fn evacuate_word<F: Fn(usize) -> bool>(
+    word: u64,
+    to_space: &mut Region,
+    scan: &mut Scan<F>,
+) -> u64 {
     match classify_word(word) {
         ConsWord::Cons(from) => {
-            let to = evacuate(from, to_space);
-            to.retag_word()
+            if (scan.from)(from.addr()) {
+                // A from-space cell: relocate it into to_space and return the
+                // re-tagged to-space word.
+                let to = evacuate(from, to_space);
+                to.retag_word()
+            } else {
+                // NOT from-space (an old-gen cell on a minor GC, or an off-heap
+                // `Box`-RAII literal): leave it in place. Its WORD is unchanged
+                // (the cell did not move), but its interior may point into the
+                // young from-space, so enqueue it for a one-time scan-in-place
+                // (deduped by the visited-set, which also terminates an old-cons
+                // cycle that carries no forwarding mark).
+                if scan.visited.insert(from.addr()) {
+                    scan.pending_old_cons.push(from);
+                }
+                word
+            }
         }
         ConsWord::Boxed(boxed_word) => {
             // The box's address (the pointer bits) keys the SE-9 visited-set;
@@ -159,18 +205,38 @@ fn evacuate_word(word: u64, to_space: &mut Region, scan: &mut Scan) -> u64 {
 /// (design section 9.9.1 -- the explicit-stack contingency). The interior cons
 /// cells land in `to_space` and are picked up by the main Cheney cursor's
 /// transitive scan.
-fn drain_pending_boxes(to_space: &mut Region, scan: &mut Scan) {
-    while let Some(boxed_word) = scan.pending_boxes.pop() {
-        // SAFETY: stop-the-world scan; the collector holds the only handle to
-        // this boxed payload this slot (`ProcessHeap` is `Send + !Sync`). The
-        // `visit` closure evacuates each interior cons and rewrites the slot;
-        // nested boxes are enqueued, not recursed.
-        unsafe {
-            visit_boxed_interior_slots(boxed_word, &mut |slot| {
-                let nw = evacuate_word(slot_word(slot), to_space, scan);
-                rewrite_slot(slot, nw);
-            });
+fn drain_pending<F: Fn(usize) -> bool>(to_space: &mut Region, scan: &mut Scan<F>) {
+    loop {
+        if let Some(boxed_word) = scan.pending_boxes.pop() {
+            // SAFETY: stop-the-world scan; the collector holds the only handle to
+            // this boxed payload this slot (`ProcessHeap` is `Send + !Sync`). The
+            // `visit` closure evacuates each interior cons and rewrites the slot;
+            // nested boxes are enqueued, not recursed.
+            unsafe {
+                visit_boxed_interior_slots(boxed_word, &mut |slot| {
+                    let nw = evacuate_word(slot_word(slot), to_space, scan);
+                    rewrite_slot(slot, nw);
+                });
+            }
+            continue;
         }
+        if let Some(old) = scan.pending_old_cons.pop() {
+            // A non-from-space (old-gen) cons cell, scanned IN PLACE: its
+            // head/tail may point into the young from-space; evacuate those and
+            // rewrite the cell's words in place. The cell itself is not moved.
+            // SAFETY: a live cell uniquely owned by the collector this scan.
+            let (head_word, tail_word) = unsafe { (old.head_word(), old.tail_word()) };
+            let new_head = evacuate_word(head_word, to_space, scan);
+            let new_tail = evacuate_word(tail_word, to_space, scan);
+            // SAFETY: same live cell; raw-word writes (no Drop of the old words,
+            // which addressed from-space cells now relocated, or unchanged).
+            unsafe {
+                old.set_head_word(new_head);
+                old.set_tail_word(new_tail);
+            }
+            continue;
+        }
+        break;
     }
 }
 
@@ -186,25 +252,92 @@ fn drain_pending_boxes(to_space: &mut Region, scan: &mut Scan) {
 /// immediate is left untouched; a boxed root is not moved but its interior is
 /// walked.
 pub fn cheney_collect<'a>(roots: impl IntoIterator<Item = &'a mut Term>, to_space: &mut Region) {
+    // The isolated-kernel / single-space contract: EVERY cons is from-space, so
+    // every reachable cell is relocated into `to_space`. The S2 / C1.5 tests and
+    // the under-the-flip MAJOR GC over a unioned from-space both want this shape
+    // (major's predicate degenerates to "all reachable cons move"). The
+    // generational minor GC uses [`cheney_collect_generational`].
+    cheney_collect_with(roots, |_| true, to_space)
+}
+
+/// Generational Cheney scan: relocate only cons cells the `from` predicate marks
+/// as from-space into `to_space`; leave others (old-generation cells on a minor
+/// GC, off-heap `Box`-RAII literals) in place, scanning them once for interior
+/// young pointers. The live-VM minor-GC entry (design section 2.2 step 5 /
+/// SE-8): `from = young.owns_addr`, `to_space = old`.
+/// Generational Cheney scan with the from-space given as a slice of regions
+/// (the live-VM entry; safe -- the from-space predicate is built from each
+/// region's safe `owns_addr`, so no unsafe region deref leaks into
+/// `dreamvm-gc::heap`). Minor GC: `from_regions = [&young]`, `to_space = old`.
+/// Major GC: `from_regions = [&young, &old]`, `to_space = fresh old`.
+pub fn cheney_collect_regions<'a>(
+    roots: impl IntoIterator<Item = &'a mut Term>,
+    from_regions: &[&Region],
+    to_space: &mut Region,
+) {
+    // The to-space scan cursor must start PAST any cells `to_space` already holds
+    // (a MINOR GC promotes survivors into the existing old region, which already
+    // contains live cells from prior collections). Re-scanning those pre-existing
+    // cells would re-evacuate their (already-promoted) children and corrupt the
+    // graph -- the classic Cheney invariant assumes to-space starts empty, so we
+    // seed the cursor at the pre-existing extent. For a MAJOR GC `to_space` is a
+    // fresh region (extent 0), so this is 0 there.
+    let scan_start = to_space.len();
+    // Capture the slab base/len ranges by value so the predicate borrows
+    // nothing (the regions are borrowed only here, before `to_space` is mutated;
+    // an interior cons might land in `to_space`, but a to-space address is never
+    // in `from_regions`, so the captured ranges stay correct for the scan).
+    let ranges: Vec<(usize, usize)> = from_regions.iter().flat_map(|r| r.slab_ranges()).collect();
+    let from = move |addr: usize| ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
+    cheney_collect_with_start(roots, from, to_space, scan_start)
+}
+
+/// Generational Cheney scan with a from-space predicate, into an empty
+/// `to_space` (scan cursor starts at 0). The S2/C1.5 kernel-test and
+/// single-space entry; [`cheney_collect_with_start`] is the variant that seeds
+/// the cursor for a non-empty to-space (a minor GC promoting into old).
+pub fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
+    roots: impl IntoIterator<Item = &'a mut Term>,
+    from: F,
+    to_space: &mut Region,
+) {
+    cheney_collect_with_start(roots, from, to_space, 0)
+}
+
+/// As [`cheney_collect_with`], but the to-space scan cursor starts at
+/// `scan_start` -- the pre-existing extent of `to_space`, so a MINOR GC that
+/// promotes survivors into a NON-EMPTY old region does not re-scan the
+/// already-promoted cells (which would re-evacuate their children and corrupt
+/// the graph; see [`cheney_collect_regions`]).
+pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
+    roots: impl IntoIterator<Item = &'a mut Term>,
+    from: F,
+    to_space: &mut Region,
+    scan_start: usize,
+) {
     let mut scan = Scan {
         visited: HashSet::new(),
         pending_boxes: Vec::new(),
+        pending_old_cons: Vec::new(),
+        from,
     };
 
-    // (1) Evacuate roots, rewriting each slot in place, then walk any boxes the
-    // roots enqueued.
+    // (1) Evacuate roots, rewriting each slot in place, then drain any boxes /
+    // in-place old cons the roots enqueued.
     for slot in roots {
         let new_word = evacuate_word(slot_word(slot), to_space, &mut scan);
         rewrite_slot(slot, new_word);
     }
-    drain_pending_boxes(to_space, &mut scan);
+    drain_pending(to_space, &mut scan);
 
     // (2) Scan to-space. The bump cursor (`to_space.len()`) is the `alloc`
     // cursor; it GROWS as the scan evacuates interior cells, so we re-read it
     // each iteration -- the classic Cheney loop that terminates when `scan_idx`
-    // catches `alloc`. A head/tail that is a box enqueues it; we drain the
-    // pending boxes after each cell so their interior cons join the scan.
-    let mut scan_idx = 0usize;
+    // catches `alloc`. A head/tail that is a box / old cons enqueues it; we
+    // drain after each cell so the interior cons join the scan. The cursor
+    // starts at `scan_start` so a minor GC does not re-scan the old region's
+    // pre-existing (already-correct) cells.
+    let mut scan_idx = scan_start;
     while scan_idx < to_space.len() {
         let cell = to_space
             .cell_at(scan_idx)
@@ -230,10 +363,67 @@ pub fn cheney_collect<'a>(roots: impl IntoIterator<Item = &'a mut Term>, to_spac
             cell.set_head_word(new_head);
             cell.set_tail_word(new_tail);
         }
-        // Walk any boxes the head/tail enqueued (their interior cons land in
-        // to-space and are picked up as the cursor advances).
-        drain_pending_boxes(to_space, &mut scan);
+        // Walk any boxes / old cons the head/tail enqueued (their interior cons
+        // land in to-space and are picked up as the cursor advances).
+        drain_pending(to_space, &mut scan);
         scan_idx += 1;
+    }
+}
+
+/// Fire the `ResourceDropHook` for the boxed heads of DEAD from-space cells,
+/// then let those payloads drop -- the C4 boxed-payload reclamation (C2
+/// component 4, design section 9.5). Under the flip cons `Drop` is a total
+/// no-op, so the spine-walk that used to drop a dead list's boxed heads is gone;
+/// the GC must do it, mirroring OTP's `sweep_off_heap` dead branch
+/// (`erl_gc.c:3057-3078`): a payload's reclamation is driven by ABSENCE from the
+/// reach-set (here: the cell was never forwarded).
+///
+/// MUST run STRICTLY AFTER [`cheney_collect_with`] returns and BEFORE
+/// `from_space.bulk_reclaim()` (SE-4): the `is_forwarded` test is only valid
+/// once the full transitive closure is forwarded, else a cell reached late in
+/// the scan would be wrongly reclaimed.
+///
+/// - A FORWARDED cell (live; relocated to to-space) has a `TAG_MOVED` head + a
+///   raw-address tail, both immediates -- skipped (its head/tail payloads moved
+///   to to-space, which now owns them).
+/// - An UN-FORWARDED cell (dead) holds its original head/tail words. Each is
+///   reconstituted as a `Term` and dropped: a boxed head fires the hook (a
+///   `Resource`'s `force_close` at `strong_count() == 1`, an `Arc` decrement)
+///   and drops the box; a cons head/tail (another dead cell) drops as a no-op
+///   under the flip, so the boxed payloads each dead cell DIRECTLY owns are
+///   freed exactly once. This is sound for the same reason the pre-flip
+///   `drop_word` spine-walk was: a cons cell's boxed head is uniquely owned by
+///   that cell (boxed `Clone` deep-copies; cons `Clone` shares the CELL, not the
+///   boxed payload).
+pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
+    let n = from_space.len();
+    for i in 0..n {
+        let cell = match from_space.cell_at(i) {
+            Some(c) => c,
+            None => continue,
+        };
+        // SAFETY: `cell` is a live (initialized) from-space cell within the bump
+        // extent; reading its forwarding state and words does not move out.
+        let dead = unsafe { !cell.is_forwarded() };
+        if !dead {
+            continue;
+        }
+        // SAFETY: a dead from-space cell's head/tail are its ORIGINAL words; this
+        // cell is unreachable (never forwarded), so we are the sole owner.
+        // `from_word` takes ownership; dropping fires the hook for boxed heads
+        // and is a no-op for cons / immediates (cons `Drop` is a total no-op
+        // under the flip). Each boxed payload is owned by exactly one cell, so
+        // no double-free.
+        unsafe {
+            let (hw, tw) = (cell.head_word(), cell.tail_word());
+            for w in [hw, tw] {
+                let t = from_word(w);
+                if let Some(h) = hook {
+                    h.on_term_dropped(&t);
+                }
+                drop(t);
+            }
+        }
     }
 }
 
@@ -540,7 +730,7 @@ mod tests {
     fn reclaim_test_boxes(roots: &[&Term], to: &Region) {
         let mut pending: Vec<u64> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
-        let mut push_if_box = |w: u64, pending: &mut Vec<u64>| {
+        let push_if_box = |w: u64, pending: &mut Vec<u64>| {
             if w & 0b111 == 0 {
                 pending.push(w);
             }

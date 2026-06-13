@@ -318,7 +318,26 @@ impl Mailbox {
     /// returns the mailbox contents without affecting the process's receive
     /// state.
     pub fn peek_all(&self) -> Vec<Term> {
-        self.queue.iter().cloned().collect()
+        // C4 flip: under the copying collector a cons `clone` is a word copy
+        // (shares the process's region cells), so a plain `cloned()` would return
+        // terms that DANGLE once the owning process's heap is reclaimed -- and
+        // `peek_all`'s callers (introspection, tests reading a parked process's
+        // mailbox) hold the result past that point. Detach into the
+        // heap-independent off-heap `Box`-RAII form so the returned terms are
+        // genuinely owned and outlive the process (the same escape discipline as
+        // an exit reason / return value, design section 3). Flip-OFF `clone` is
+        // already an independent deep copy, so this is `clone` there.
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.queue
+                .iter()
+                .map(|t| t.copy_into(&mut dreamvm_term::Arena::off_heap()))
+                .collect()
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.queue.iter().cloned().collect()
+        }
     }
 
     /// Iterate the queued messages as in-place-rewritable `&mut Term` slots.

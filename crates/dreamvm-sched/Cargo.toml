@@ -6,6 +6,19 @@ publish.workspace = true
 license.workspace = true
 description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sans-io per ADR 0002"
 
+[features]
+default = []
+# C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to the GC +
+# process arena features so the scheduler's GC point drives the Cheney scan over
+# the per-process `Region` and the message-copy path targets the receiver arena.
+# Default OFF; the live VM is byte-identical with it off (the snapshot-`Vec`-
+# `=:=` GC model runs). See `docs/design/c4-copying-collector.md` (C2).
+unsafe-arena = [
+    "dreamvm-gc/unsafe-arena",
+    "dreamvm-process/unsafe-arena",
+    "dreamvm-error/unsafe-arena",
+]
+
 [dependencies]
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }

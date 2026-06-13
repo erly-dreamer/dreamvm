@@ -85,6 +85,11 @@ erly-rpc = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
 [features]
+# C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to
+# `dreamvm/unsafe-arena` so a release `dreamvm-cli --features unsafe-arena`
+# binary runs the live copying collector -- the binary the criterion sieve/ring
+# delta (ON vs OFF) is measured against. Default OFF (byte-identical).
+unsafe-arena = ["dreamvm/unsafe-arena"]
 # Enable the OTP-interpreter boot path (loads application_controller.beam
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
 # flip once the OTP AC gen_server boot is wired end-to-end.

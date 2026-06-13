@@ -574,7 +574,7 @@ impl Table {
         // thread's one cons pool, so `copy_into` is behaviourally `clone`; when
         // the C4 flip lands this becomes the table-owned `Box`-RAII copy. See
         // `docs/design/c4-copying-collector.md` section 3.3.
-        let obj = obj.copy_into(&mut Arena::current());
+        let obj = obj.copy_into(&mut Arena::off_heap());
         let key = self.extract_key(&obj)?.clone();
         let ttype = self.options.table_type;
         let mut guard = self.inner.write().unwrap();

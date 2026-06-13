@@ -6,6 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Exception machinery -- three-class taxonomy (error / exit / throw), try/catch unwinding, stack-trace generation"
 
+[features]
+default = []
+# C4 copying-collector flip (C2): enables `Exception::detach_from_arena`, which
+# off-heaps an escaping exception's reason/stacktrace terms before the dying
+# process's arena is reclaimed. Forwards to `dreamvm-term/unsafe-arena`. Default
+# OFF; inert with the flip off.
+unsafe-arena = ["dreamvm-term/unsafe-arena"]
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

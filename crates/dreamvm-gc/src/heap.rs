@@ -137,7 +137,13 @@ pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
 ///
 /// ## Usage
 ///
-/// ```
+/// ```no_run
+/// // (Illustrative; this is the snapshot-model value API. Under the C4
+/// // copying-collector flip -- `unsafe-arena` -- `young_len`/`gc_minor` operate
+/// // on the per-process `Region`, so the exact `young_kept`/`young_dropped`
+/// // counts here are the snapshot-model values, not the flip's. `no_run` so the
+/// // doctest compiles under both feature legs without asserting either model's
+/// // exact counts.)
 /// use dreamvm_gc::ProcessHeap;
 /// use dreamvm_term::Term;
 ///
@@ -217,6 +223,15 @@ pub struct ProcessHeap {
     /// byte-identical.
     #[cfg(feature = "unsafe-arena")]
     young_region: Box<Region>,
+    /// C4 copying-collector flip (C2 / SE-8): the per-process OLD cons `Region`,
+    /// the promotion target for minor-GC survivors. A minor GC evacuates the
+    /// young region's live cells into THIS region (the conservative "survived
+    /// one minor GC -> old" rule, mirroring OTP's high-water promotion,
+    /// `erl_gc.c:1662`); a major GC collapses young + old into a fresh old.
+    /// `Box<Region>` for the same slot-stable-address reason as `young_region`
+    /// (S3a' option B). Inert with the flip OFF (the snapshot `Vec` model runs).
+    #[cfg(feature = "unsafe-arena")]
+    old_region: Box<Region>,
 }
 
 impl ProcessHeap {
@@ -270,6 +285,8 @@ impl ProcessHeap {
             // around an empty `Vec<Slab>`, zero slabs until first use).
             #[cfg(feature = "unsafe-arena")]
             young_region: Box::new(Region::new()),
+            #[cfg(feature = "unsafe-arena")]
+            old_region: Box::new(Region::new()),
         }
     }
 
@@ -356,7 +373,18 @@ impl ProcessHeap {
     ///
     /// The scheduler consults this to decide when to trigger a minor GC.
     pub fn young_full(&self) -> bool {
-        self.young.len() >= self.young_limit
+        // C4 flip (SE-7): the GC trigger counts the young `Region`'s cells, not
+        // the snapshot `Vec` (which the flip no longer populates). The
+        // `young_limit` threshold is unchanged, so the trigger fires at the same
+        // occupancy and `process_info` stays lockstep.
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.young_region.len() >= self.young_limit
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.young.len() >= self.young_limit
+        }
     }
 
     /// Whether the old generation has reached its current size limit.
@@ -364,17 +392,40 @@ impl ProcessHeap {
     /// When true, the next collection should be a major GC regardless of
     /// the minor-GC counter.
     pub fn old_full(&self) -> bool {
-        self.old.len() >= self.old_limit
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.old_region.len() >= self.old_limit
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.old.len() >= self.old_limit
+        }
     }
 
     /// Current number of live terms in the young generation.
     pub fn young_len(&self) -> usize {
-        self.young.len()
+        // C4 flip: the young region's live cons-cell count (the real young-gen
+        // occupancy). Pre-flip: the snapshot `Vec` length.
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.young_region.len()
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.young.len()
+        }
     }
 
     /// Current number of live terms in the old generation.
     pub fn old_len(&self) -> usize {
-        self.old.len()
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.old_region.len()
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.old.len()
+        }
     }
 
     /// Number of minor GCs performed since the last major GC.
@@ -465,11 +516,91 @@ impl ProcessHeap {
     /// same set of root terms.
     pub fn gc_minor_roots(
         &mut self,
-        roots: &Rootset<'_>,
+        roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
-        let refs: Vec<&Term> = roots.iter().collect();
-        self.gc_minor_refs(&refs, hook)
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.gc_minor_arena(roots, hook)
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            let refs: Vec<&Term> = roots.iter().collect();
+            self.gc_minor_refs(&refs, hook)
+        }
+    }
+
+    /// C4 copying-collector flip (C2 components 3+4): minor GC as a real Cheney
+    /// scan over the per-process young `Region` (from-space), promoting survivors
+    /// into the old `Region` (to-space, SE-8). Replaces the snapshot-`Vec`-`=:=`
+    /// filter (design section 9.4). The rootset slots are rewritten in place to
+    /// point into the old region; the dead from-space cells' boxed heads get the
+    /// `ResourceDropHook` via `reclaim_dead` (SE-4); then from-space is
+    /// bulk-reclaimed and a fresh young region installed (SE-3).
+    #[cfg(feature = "unsafe-arena")]
+    fn gc_minor_arena(
+        &mut self,
+        roots: &mut Rootset<'_>,
+        hook: Option<&dyn ResourceDropHook>,
+    ) -> GcStats {
+        use dreamvm_term::arena_kernel::Region;
+
+        let start = Instant::now();
+
+        // Escalate to major on counter saturation or old-gen pressure -- the
+        // EXACT trigger the snapshot model used, so `process_info` stays
+        // lockstep (the sizes/triggers are unchanged; only the mechanism moves
+        // to a Cheney scan).
+        if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
+            let mut stats = self.gc_major_arena(roots, hook);
+            stats.elapsed = start.elapsed();
+            return stats;
+        }
+
+        let young_before = self.young_region.len();
+        let old_before = self.old_region.len();
+
+        // Young from-space -> old to-space. Only the young region's cells are
+        // from-space; cells already in old stay put (scanned in place for
+        // interior young pointers). `young_region` (shared) and `old_region`
+        // (&mut) are distinct fields, so the borrows do not conflict.
+        let from_regions: [&Region; 1] = [&self.young_region];
+        crate::collector::cheney_collect_regions(
+            roots.slots_mut().map(|s| &mut **s),
+            &from_regions,
+            &mut self.old_region,
+        );
+
+        // Dead young cells' boxed heads -> the drop hook (SE-4, strictly after
+        // the scan). Then discard from-space wholesale.
+        crate::collector::reclaim_dead(&self.young_region, hook);
+        let old_after = self.old_region.len();
+        let survivors = old_after.saturating_sub(old_before);
+        let dropped = young_before.saturating_sub(survivors);
+
+        // Reset the young region to a fresh, empty one (bulk-discard from-space)
+        // and RE-INSTALL its pointer as the current arena (SE-3: the region ptr
+        // changed, else the next cons UAFs the freed from-space).
+        let dead = std::mem::replace(&mut self.young_region, Box::new(Region::new()));
+        dead.bulk_reclaim();
+        self.install_arena();
+
+        // Grow limits on the SAME triggers as the snapshot model (lockstep).
+        if young_before >= self.young_limit {
+            self.young_limit = grow(self.young_limit);
+        }
+        while self.old_region.len() >= self.old_limit {
+            self.old_limit = grow(self.old_limit);
+        }
+        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+
+        GcStats {
+            young_kept: survivors,
+            young_dropped: dropped,
+            old_kept: 0,
+            old_dropped: 0,
+            elapsed: start.elapsed(),
+        }
     }
 
     /// Minor-GC core over borrowed root references.
@@ -567,14 +698,94 @@ impl ProcessHeap {
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
     pub fn gc_major_roots(
         &mut self,
-        roots: &Rootset<'_>,
+        roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
-        let refs: Vec<&Term> = roots.iter().collect();
-        let start = Instant::now();
-        let mut stats = self.gc_major_refs(&refs, hook);
-        stats.elapsed = start.elapsed();
-        stats
+        #[cfg(feature = "unsafe-arena")]
+        {
+            let start = Instant::now();
+            let mut stats = self.gc_major_arena(roots, hook);
+            stats.elapsed = start.elapsed();
+            stats
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            let refs: Vec<&Term> = roots.iter().collect();
+            let start = Instant::now();
+            let mut stats = self.gc_major_refs(&refs, hook);
+            stats.elapsed = start.elapsed();
+            stats
+        }
+    }
+
+    /// C4 flip major GC (`major_collection`, `erl_gc.c:1824`): both young and old
+    /// regions become from-space; a single fresh old `Region` is to-space;
+    /// `cheney_collect` runs over the union; both from-spaces are bulk-reclaimed.
+    /// `adjust_after_fullsweep` (`erl_gc.c:2030`) sizing is the retained
+    /// `old_limit` shrink/grow logic.
+    #[cfg(feature = "unsafe-arena")]
+    fn gc_major_arena(
+        &mut self,
+        roots: &mut Rootset<'_>,
+        hook: Option<&dyn ResourceDropHook>,
+    ) -> GcStats {
+        use dreamvm_term::arena_kernel::Region;
+
+        let young_before = self.young_region.len();
+        let old_before = self.old_region.len();
+
+        // Everything reachable moves into a fresh old region; BOTH young and old
+        // are from-space, so all live cons are relocated (off-heap `Box`-RAII
+        // literals stay put). `to_space` is a fresh local region, distinct from
+        // both from-space fields.
+        let mut to_space = Box::new(Region::new());
+        let from_regions: [&Region; 2] = [&self.young_region, &self.old_region];
+        crate::collector::cheney_collect_regions(
+            roots.slots_mut().map(|s| &mut **s),
+            &from_regions,
+            &mut to_space,
+        );
+
+        // Dead cells in BOTH from-spaces fire the drop hook (SE-4, post-scan).
+        crate::collector::reclaim_dead(&self.young_region, hook);
+        crate::collector::reclaim_dead(&self.old_region, hook);
+        let survivors = to_space.len();
+        let young_dropped = young_before.saturating_sub(survivors.min(young_before));
+
+        // Install the compacted survivors as the new old region; bulk-discard
+        // both from-spaces; reset young + RE-INSTALL the arena pointer (SE-3).
+        let dead_young = std::mem::replace(&mut self.young_region, Box::new(Region::new()));
+        let dead_old = std::mem::replace(&mut self.old_region, to_space);
+        dead_young.bulk_reclaim();
+        dead_old.bulk_reclaim();
+        self.install_arena();
+
+        // adjust_after_fullsweep sizing (the retained old_limit shrink/grow).
+        let need_after = self.old_region.len();
+        if need_after >= self.old_limit {
+            while self.old_region.len() >= self.old_limit {
+                self.old_limit = grow(self.old_limit);
+            }
+        } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
+            let wanted = 2 * need_after;
+            let shrunk = if wanted < INITIAL_HEAP_SIZE {
+                INITIAL_HEAP_SIZE
+            } else {
+                next_heap_size(wanted, 0)
+            };
+            if shrunk < self.old_limit {
+                self.old_limit = shrunk;
+            }
+        }
+        self.minor_gc_count = 0;
+
+        GcStats {
+            young_kept: survivors.saturating_sub(old_before.min(survivors)),
+            young_dropped,
+            old_kept: old_before.min(survivors),
+            old_dropped: old_before.saturating_sub(survivors.min(old_before)),
+            elapsed: std::time::Duration::ZERO,
+        }
     }
 
     /// Inner major-GC logic (no timing), over borrowed root references.
@@ -702,10 +913,22 @@ impl ProcessHeap {
 
     /// Hibernate from the complete `&mut`-slot [`Rootset`] (C4 S0). See
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
-    pub fn hibernate_roots(&mut self, roots: &Rootset<'_>, hook: Option<&dyn ResourceDropHook>) {
-        let refs: Vec<&Term> = roots.iter().collect();
-        self.gc_major_refs(&refs, hook);
-        self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+    pub fn hibernate_roots(
+        &mut self,
+        roots: &mut Rootset<'_>,
+        hook: Option<&dyn ResourceDropHook>,
+    ) {
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.gc_major_arena(roots, hook);
+            self.old_limit = INITIAL_HEAP_SIZE.max(self.old_region.len() + 1);
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            let refs: Vec<&Term> = roots.iter().collect();
+            self.gc_major_refs(&refs, hook);
+            self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+        }
     }
 }
 
@@ -785,6 +1008,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn alloc_populates_young_gen() {
         let mut heap = ProcessHeap::new();
         assert_eq!(heap.young_len(), 0);
@@ -801,6 +1025,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn young_backing_store_grows_on_demand() {
         // An idle process allocates nothing, so its young backing `Vec` must
         // hold zero capacity -- not the eager 233 slots (~13 kB) that the
@@ -843,6 +1068,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_promotes_surviving_terms_to_old() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(10));
@@ -860,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_empty_roots_frees_everything() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(1));
@@ -875,6 +1102,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_all_roots_survive() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(1));
@@ -889,6 +1117,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_survivors_are_valid_after_collection() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(42));
@@ -907,6 +1136,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_drop_hook_fires_for_dead_terms() {
         use std::sync::{Arc, Mutex};
 
@@ -936,6 +1166,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_minor_drop_hook_does_not_fire_for_live_terms() {
         use std::sync::{Arc, Mutex};
 
@@ -967,6 +1198,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_collects_old_and_young() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(1));
@@ -995,6 +1227,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_resets_minor_gc_counter() {
         let mut heap = ProcessHeap::new();
         heap.set_max_minor_gcs(3);
@@ -1012,6 +1245,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_drop_hook_fires_for_old_gen_dead_terms() {
         use std::sync::{Arc, Mutex};
 
@@ -1045,6 +1279,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn minor_gc_escalates_to_major_when_counter_saturates() {
         // BEAM semantics (erl_gc.c): after `max_minor_gcs` minor GCs have
         // completed, the NEXT call to gc_minor triggers a full sweep.
@@ -1073,6 +1308,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn hibernate_clears_young_and_compacts_old() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(1));
@@ -1090,6 +1326,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn hibernate_drop_hook_fires_for_dead_terms() {
         // Three dead terms (not in roots=[]) must each invoke the hook.
         // This verifies that hibernate cannot bypass the drop-hook pipeline
@@ -1127,6 +1364,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_shrinks_old_limit_when_occupancy_collapses() {
         // OTP's `adjust_after_fullsweep` (erl_gc.c:2031-2066) shrinks the
         // post-sweep heap when the survivors need less than 25% of the current
@@ -1174,6 +1412,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_does_not_shrink_above_quarter_threshold() {
         // OTP only shrinks when survivors need < 25% of capacity. A major GC
         // whose survivors still occupy a healthy fraction of the limit must
@@ -1351,30 +1590,31 @@ mod tests {
         crate::exit_arena();
     }
 
-    /// With the flip OFF the installed arena is INERT: a `Term::cons` while the
-    /// arena is installed still allocates via the RAII slab pool and the live
-    /// VM is behaviour-identical. The region must remain empty -- nothing bumps
-    /// it until S3b. (This is the byte-identical-live-VM guarantee S3a rests on.)
+    /// C4 flip (C2): with the arena installed, a `Term::cons` BUMPS the
+    /// process's young `Region` (the flip is live). A two-cell spine yields two
+    /// region cells; the term is a valid cons. (The flip-OFF inert counterpart
+    /// the S3a precursor asserted is superseded -- cons now consults the arena.)
     #[cfg(feature = "unsafe-arena")]
     #[test]
-    fn installed_arena_is_inert_with_flip_off() {
+    fn installed_arena_bumps_the_region_under_the_flip() {
         let mut heap = ProcessHeap::new();
         heap.install_arena();
 
-        // Allocate a cons spine while the arena is installed.
+        // Allocate a two-cell cons spine while the arena is installed.
         let list = Term::cons(int(1), Term::cons(int(2), Term::nil()));
 
-        // The young Region was NOT bumped: cons still went through the RAII
-        // pool. (We re-borrow the heap after the cons; the region is a field.)
+        // The young Region was bumped: two cells (the flip routes cons into the
+        // arena). Clear the arena before re-borrowing the heap field.
         crate::exit_arena();
-        assert!(
-            heap.young_region.is_empty(),
-            "with the flip OFF the installed region must stay empty -- cons \
-             still routes through the RAII pool, so the live VM is unchanged"
+        assert_eq!(
+            heap.young_region.len(),
+            2,
+            "with the flip ON, a 2-cell spine bumps 2 region cells"
         );
-
-        // The list is a normal, valid term (RAII-owned), proving the cons path
-        // is untouched.
         assert!(matches!(list.view(), ReprView::Cons(..)));
+        // The cons cells are arena-owned; forget the term so its (no-op) Drop
+        // does not matter and the region owns the cells. The region drops with
+        // the heap, freeing the cells' backing memory.
+        std::mem::forget(list);
     }
 }

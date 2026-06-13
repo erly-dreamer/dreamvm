@@ -157,6 +157,36 @@ pub struct Exception {
 }
 
 impl Exception {
+    /// C4 copying-collector flip: detach every reason/stacktrace `Term` this
+    /// exception carries from the (dying) process's young/old `Region` by copying
+    /// it into the heap-independent off-heap `Box`-RAII form. An uncaught
+    /// exception ESCAPES the process boundary (returned to the scheduler caller,
+    /// propagated to linked processes), but its cons cells are arena-resident; the
+    /// process's `ProcessHeap` is dropped on exit, bulk-reclaiming those cells, so
+    /// the escaped term would dangle unless detached first (the same cross-boundary
+    /// escape message-send / ETS handle, design section 3). Call this BEFORE the
+    /// process heap is dropped. Gated to `unsafe-arena` (only meaningful under the
+    /// flip; off-heap-copying a RAII spine is a behaviour-identical no-op-shaped
+    /// deep copy otherwise, so it is feature-gated to avoid the needless copy).
+    #[cfg(feature = "unsafe-arena")]
+    pub fn detach_from_arena(&mut self) {
+        let mut off = dreamvm_term::Arena::off_heap();
+        self.value = self.value.copy_into(&mut off);
+        if let Some(args) = self.top_frame_args.as_deref() {
+            self.top_frame_args = Some(Box::new(args.copy_into(&mut off)));
+        }
+        if let Some(stack) = self.captured_stack.as_deref() {
+            self.captured_stack = Some(Box::new(stack.copy_into(&mut off)));
+        }
+        if let Some(tf) = self.synthetic_top_frame.as_deref() {
+            self.synthetic_top_frame = Some(Box::new((
+                tf.0.copy_into(&mut off),
+                tf.1.copy_into(&mut off),
+                tf.2.copy_into(&mut off),
+            )));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------

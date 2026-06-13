@@ -66,6 +66,50 @@ pub const UNTABLED_GEN: u16 = 0xFFFF;
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 
+/// Build an `imbl::HashMap` HamtMap interior, off-heaping every key/value under
+/// the C4 copying-collector flip (C1.6, design section 9.9.2). A HamtMap is
+/// structurally shared (`Arc`-backed); the in-place boxed-interior trace skips
+/// it (a rewrite of a shared node would alias every clone, in this process and
+/// in others / ETS / persistent_term -- a UAF), so its interior cons MUST be the
+/// heap-independent `Box`-RAII form, never arena-resident. By design section
+/// 9.9.0 `copy_into(off_heap)` is value-preserving, so the map's value-based
+/// `Hash`/`Eq`/ordering are unchanged.
+///
+/// Flip-OFF (default / safe-cons-box) this is the identity collect -- no arena
+/// exists, so there is no separable off-heap form and `copy_into` is `clone`.
+#[inline]
+fn hamt_from_sorted_pairs(pairs: Vec<(Term, Term)>) -> imbl::HashMap<Term, Term> {
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    {
+        let mut off = crate::Arena::off_heap();
+        pairs
+            .into_iter()
+            .map(|(k, v)| (k.copy_into(&mut off), v.copy_into(&mut off)))
+            .collect()
+    }
+    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+    {
+        pairs.into_iter().collect()
+    }
+}
+
+/// Off-heap every key/value of an already-built HamtMap (the `hamt_map`
+/// direct-construction path). See [`hamt_from_sorted_pairs`].
+#[inline]
+fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    {
+        let mut off = crate::Arena::off_heap();
+        hamt.into_iter()
+            .map(|(k, v)| (k.copy_into(&mut off), v.copy_into(&mut off)))
+            .collect()
+    }
+    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+    {
+        hamt
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SortedMap -- compile-time sorted-key invariant for Repr::Map
 // ---------------------------------------------------------------------------
@@ -825,8 +869,7 @@ impl Term {
     pub fn map_from_pairs(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::new(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term::from_boxed(Boxed::HamtMap(hamt))
+            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -855,8 +898,7 @@ impl Term {
     pub fn map_from_sorted_unchecked(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term::from_boxed(Boxed::HamtMap(hamt))
+            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -873,8 +915,7 @@ impl Term {
     #[inline]
     pub fn map_from_sorted_map(sm: SortedMap) -> Term {
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term::from_boxed(Boxed::HamtMap(hamt))
+            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -892,7 +933,7 @@ impl Term {
     /// pre-N3 behaviour of the inline construction.
     #[inline]
     pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
-        Term::from_boxed(Boxed::HamtMap(hamt))
+        Term::from_boxed(Boxed::HamtMap(hamt_off_heap(hamt)))
     }
 
     /// Construct a binary `Term` from owned bytes.

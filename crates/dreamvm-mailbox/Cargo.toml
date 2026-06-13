@@ -6,6 +6,13 @@ publish.workspace = true
 license.workspace = true
 description = "Untyped FIFO process mailbox with BEAM-equivalent selective-receive semantics"
 
+[features]
+default = []
+# C4 copying-collector flip (C2): `peek_all` detaches messages into the off-heap
+# form so they outlive the owning process's reclaimed heap. Forwards to
+# `dreamvm-term/unsafe-arena`. Default OFF; `clone` (independent) without it.
+unsafe-arena = ["dreamvm-term/unsafe-arena"]
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 

@@ -290,11 +290,51 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
 /// Pool-allocating variant of [`cons_alloc`] (the C4 sieve lever, the default).
 /// Hands the cell out of the calling thread's slab pool instead of the global
 /// allocator.
-#[cfg(not(feature = "safe-cons-box"))]
+#[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let ptr = crate::cons_pool::alloc_cell(head, tail);
     (ptr.expose_provenance() as u64) | TAG_CONS
+}
+
+/// Arena-allocating variant of [`cons_alloc`] (the C4 copying-collector flip,
+/// C2 component 2, design section 9.3). When a real per-process young `Region`
+/// is installed in the `current_arena` thread-local (the scheduler set it at
+/// context-IN), bump the cons cell into THAT region: the cell is owned by the
+/// process's young heap and reclaimed in bulk by the Cheney scan, never freed by
+/// `Drop`.
+///
+/// **The `Box`-RAII fallback (SE-6).** When no arena is installed -- the pointer
+/// is null (outside any process slot: loader literals, BIF setup, the test
+/// harness) or the copy-into sentinel (an S1 `copy_into` scope with no scheduler
+/// arena) -- fall back to the heap-independent `Box` form, exactly as
+/// `safe-cons-box` does. A literal cons list built outside a slot is GC-
+/// independent and immortal, mirroring OTP's separate non-moving literal area
+/// (`erts_garbage_collect_literals`, `erl_gc.c:1105`); the `Box` form is its
+/// DREAM analogue. Cons `Drop` is a TOTAL no-op under the flip (the arena owns
+/// in-slot cells; the bounded out-of-slot `Box` fallback is immortal-or-test-
+/// transient, design section 9.3.2), so this path never threads a free-list.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
+    let arena = crate::arena::current_arena_ptr();
+    if arena.is_null() || arena == crate::arena::copy_into_sentinel() {
+        // No process arena in scope: the heap-independent `Box` form (SE-6).
+        let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
+        (addr as u64) | TAG_CONS
+    } else {
+        // In a process slot: bump the running process's young `Region`. The
+        // head/tail words are MOVED in (`into_raw_forget`), so the cell owns
+        // them and neither double-frees.
+        // SAFETY: `arena` is a live, slot-stable `*mut Region` the scheduler
+        // installed at context-IN (`ProcessHeap::young_region_ptr` over a
+        // `Box<Region>`, move-stable per S3a'); the running scheduler thread
+        // holds the only `&mut` to it (`ProcessHeap` is `Send + !Sync`).
+        let cp = unsafe {
+            crate::arena_kernel::region_bump(arena, head.into_raw_forget(), tail.into_raw_forget())
+        };
+        cp.retag_word()
+    }
 }
 
 /// Borrow a boxed payload from a live word.
@@ -378,7 +418,7 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 /// # Safety
 /// `w` is a live `0b001` cons word from the pool path, consumed EXACTLY ONCE,
 /// never used after.
-#[cfg(not(feature = "safe-cons-box"))]
+#[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     // SAFETY: by the fn contract `w` is a live pool cons word consumed once.
@@ -390,6 +430,33 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
         let cell = ptr.read();
         crate::cons_pool::free_cell(ptr);
         (cell.head, cell.tail)
+    }
+}
+
+/// Arena-era variant of [`cons_take`] (the C4 copying-collector flip, C2). Under
+/// the flip a cons cell does NOT uniquely own its head/tail: the young `Region`
+/// owns the cell, and any number of `Term` word-copies may alias it (cons
+/// `Clone` is a word copy, design section 9.3). So "moving the head out and
+/// freeing the cell" -- the RAII contract -- is unsound: it would hand the
+/// caller a head a still-live arena cell also references (a dangling/double-owned
+/// boxed payload). Instead this CLONES head and tail into independent owned
+/// values (deep for boxed, word-copy for immediates/cons via [`clone_word`]) and
+/// does NOT free the cell: an arena cell is reclaimed in bulk by the Cheney scan,
+/// and a `Box`-RAII fallback cell is immortal-or-bounded (cons `Drop` is a total
+/// no-op under the flip, design section 9.3.2). This is the `into_owned` /
+/// `into_repr_owned` consuming-projection seam made share-safe.
+///
+/// # Safety
+/// `w` is a live `0b001` cons word (arena-resident or `Box`-RAII fallback). The
+/// cell is only borrowed (read) here, never freed.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
+    // SAFETY: by the fn contract `w` is a live cons word; `cons_ref` borrows the
+    // cell read-only for the duration of the two clones, which do not free it.
+    unsafe {
+        let cell = cons_ref(w);
+        (cell.head.clone(), cell.tail.clone())
     }
 }
 
@@ -408,6 +475,18 @@ pub(crate) fn drop_word(w: u64) {
             let payload = unsafe { boxed_take(w) };
             drop(payload); // the payload's own Drop runs (Arc decrements, etc.)
         }
+        // C4 copying-collector flip (C2 component 2, design section 9.3.2): cons
+        // `Drop` is a TOTAL no-op. A cons cell going out of scope on the
+        // interpreter stack must NOT free its cell -- the young `Region` owns it
+        // and the Cheney scan reclaims it (or it is unreachable and bulk-
+        // discarded with from-space). A `Box`-RAII fallback cell (literals, out-
+        // of-slot) is immortal-or-bounded (SE-6). This collapses the spine-walk
+        // free -- the hot-path `Drop` cost -- to nothing. The boxed heads a
+        // dead list used to drop here are reclaimed by the GC's `reclaim_dead`
+        // pass (design section 9.5), not by `Drop`.
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        TAG_CONS => {}
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         TAG_CONS => {
             // Iterative spine walk. Each step takes ownership of one cons cell,
             // drops its head (element nesting is shallow for real iolists), and
@@ -441,6 +520,16 @@ pub(crate) fn clone_word(w: u64) -> u64 {
             let payload = unsafe { boxed_ref(w) };
             boxed_alloc(clone_boxed(payload))
         }
+        // C4 copying-collector flip (C2 component 2, design section 9.3.3): cons
+        // `Clone` is the verbatim tagged word -- two `Term`s pointing at one cons
+        // cell is the intended shared state; the GC trace decides lifetime. This
+        // collapses the spine-rebuild allocation pass to a register move (the
+        // single largest hot-path win after the slab pool). A copy that must be
+        // INDEPENDENT (cross the process/arena boundary) goes through
+        // `Term::copy_into` (design section 9.4 / SE-5), NOT `clone`.
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        TAG_CONS => w,
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         TAG_CONS => {
             // Collect cloned heads down the original spine, then fold from the
             // terminal back up to rebuild a fresh, properly-linked clone.
@@ -460,6 +549,101 @@ pub(crate) fn clone_word(w: u64) -> u64 {
             tail_word
         }
         _ => w, // immediate: a true word copy
+    }
+}
+
+/// The C4 copying-collector flip's `copy_into` body (C2 component 3, design
+/// section 9.4 / SE-5): deep-copy a term word into the CURRENTLY-INSTALLED
+/// destination arena, producing an INDEPENDENT term. Under the flip cons
+/// `Clone` is a word copy (sharing), so `copy_into` can NOT be `self.clone()` --
+/// it must rebuild the cons spine so the copy's cells are arena-resident in the
+/// *destination* (`Term::cons` -> `cons_alloc` bumps the installed dest `Region`
+/// when this runs inside the `copy_into` scope). This is OTP's `copy_struct`
+/// (the size-then-copy `erts_send_message` runs into the receiver's heap).
+///
+/// - **Immediate:** word copy.
+/// - **Cons:** rebuild the spine ITERATIVELY (collect deep-copied heads down the
+///   original, then fold back up via `cons_alloc` so the fresh cells land in the
+///   dest arena), mirroring `clone_word`'s non-recursive spine discipline so a
+///   long list does not overflow the stack.
+/// - **Boxed Tuple / Map / Fun:** deep-copy interior `Term`s (so interior cons
+///   land in the dest arena too), then `boxed_alloc` a fresh box.
+/// - **Boxed HamtMap:** `hamt.clone()` -- a structural share of its OFF-HEAP
+///   `Box`-RAII interiors (C1.6 keeps HamtMap interiors off-heap, design section
+///   9.9.2); sharing the heap-independent off-heap form across the boundary is
+///   sound, the same property ETS relies on (section 9.9.6).
+/// - **Other boxed** (no interior `Term`): `clone_boxed` (Arc bump / value copy).
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn deep_copy_word(w: u64) -> u64 {
+    match w & TAG_MASK {
+        TAG_CONS => {
+            // Collect deep-copied heads down the original spine, then fold from
+            // the terminal back up, allocating fresh cells into the installed
+            // dest arena.
+            let mut heads: Vec<Term> = Vec::new();
+            let mut cur = w;
+            while cur & TAG_MASK == TAG_CONS {
+                // SAFETY: `cur` is a live cons word borrowed for this step only.
+                let cell = unsafe { cons_ref(cur) };
+                heads.push(Term::from_raw_word(deep_copy_word(cell.head.raw_word())));
+                cur = cell.tail.raw_word();
+            }
+            // The terminal (Nil / improper / boxed): deep-copy it as a word.
+            let mut tail_word = deep_copy_word(cur);
+            for head in heads.into_iter().rev() {
+                tail_word = cons_alloc(head, Term::from_raw_word(tail_word));
+            }
+            tail_word
+        }
+        TAG_BOXED => {
+            // SAFETY: `w` is a live boxed word borrowed (not consumed) here.
+            let payload = unsafe { boxed_ref(w) };
+            boxed_alloc(deep_copy_boxed(payload))
+        }
+        _ => w, // immediate: a true word copy
+    }
+}
+
+/// Deep-copy a boxed payload for [`deep_copy_word`]: interior-`Term`-bearing
+/// variants (`Tuple`/`Map`/`Fun`) deep-copy their interiors so interior cons
+/// land in the dest arena; `HamtMap` shares its off-heap interiors; everything
+/// else is an ordinary `clone_boxed`.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+fn deep_copy_boxed(b: &Boxed) -> Boxed {
+    match b {
+        Boxed::Tuple(elems) => Boxed::Tuple(
+            elems
+                .iter()
+                .map(|e| Term::from_raw_word(deep_copy_word(e.raw_word())))
+                .collect(),
+        ),
+        Boxed::Map(sm) => {
+            // Deep-copy keys + values. By design section 9.9.0 the copy is
+            // value-preserving, so the strictly-ascending key order is preserved
+            // -- rebuild via `from_sorted_unchecked`.
+            let pairs: Vec<(Term, Term)> = sm
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        Term::from_raw_word(deep_copy_word(k.raw_word())),
+                        Term::from_raw_word(deep_copy_word(v.raw_word())),
+                    )
+                })
+                .collect();
+            Boxed::Map(SortedMap::from_sorted_unchecked(pairs))
+        }
+        Boxed::Fun(c) => {
+            let mut c2 = c.clone();
+            for e in c2.env.iter_mut() {
+                *e = Term::from_raw_word(deep_copy_word(e.raw_word()));
+            }
+            Boxed::Fun(c2)
+        }
+        // HamtMap interiors are off-heap `Box`-RAII (C1.6, section 9.9.2); a
+        // clone shares them, which is sound across the boundary.
+        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
+        // No interior `Term`: an ordinary clone (Arc bump / value copy).
+        _ => clone_boxed(b),
     }
 }
 

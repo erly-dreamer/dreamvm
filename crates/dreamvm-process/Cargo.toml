@@ -14,7 +14,11 @@ default = []
 # pointer (`young_region_ptr`) stays valid across a `ProcessTable` rehash --
 # the slot-stable-arena precondition the S3b flip rests on (section 8.1
 # option B). Default OFF; inert with the flip OFF (the live VM is unchanged).
-unsafe-arena = ["dreamvm-gc/unsafe-arena"]
+unsafe-arena = [
+    "dreamvm-gc/unsafe-arena",
+    "dreamvm-mailbox/unsafe-arena",
+    "dreamvm-error/unsafe-arena",
+]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

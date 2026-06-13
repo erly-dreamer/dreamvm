@@ -23,6 +23,44 @@ with or just ahead of C2; section 9.9.5). With C1.5 in, **C2 is "swap the cons
 primitives + rewrite the heap model + wire the already-built, Miri-green
 boxed-aware `evacuate_word` + boxed reclamation + the C1.6 HamtMap off-heap
 promotion," with no undesigned component remaining.**
+
+**C2 ATTEMPT 4 (2026-06-13): the full flip is BUILT + the perf lever MEASURED,
+behind `unsafe-arena` (default OFF, byte-identical default build, all default
+gates green). The headline ADR-0009 criterion is DECISIVELY MET: sieve N=2000
+goes 232ms -> 12ms (~25x, 96% compute-subtracted) -- the GC-spine residual
+collapses exactly as predicted; ring is flat (0.6%, expected -- dispatch-bound);
+factorial does not regress (no-cons/bignum guard). Miri is UB-CLEAN on the
+live-flip paths (the `dreamvm-gc` collector suite is leak-clean + UB-free; the
+`dreamvm-term` arena suite is UB-free under `-Zmiri-ignore-leaks` -- the no-op
+cons `Drop` intentionally leaks the bounded `Box`-RAII fallback cells, SE-6).
+C1.6 (the HamtMap off-heap promotion) LANDED. The core + scheduler suites are
+GREEN under the flip. What landed: the cons primitive swap (9.3), the heap-model
+rewrite (9.4, generational minor/major Cheney scan over the per-process
+`Region`), the boxed reclamation (9.5, `reclaim_dead`), the C1.5 boxed-aware
+`evacuate_word` wired live, C1.6, and the cross-boundary detach at the major
+escapes (message send -> receiver arena / off-heap for off-heap-msgq; ETS
+table-owned off-heap; cross-sched transient off-heap; uncaught-exception reason +
+return value + `mailbox::peek_all` off-heap on the process-death / VM-boundary
+escape). C2 is BLOCKED on the FULL ADR-0008 differential: 15 of 42 top-level
+`dreamvm` integration binaries fail under the flip from TWO coupled gaps the
+section-9 spec under-scoped: (1) **rootset incompleteness** -- DREAM
+process-resident term state beyond the S0 set (x_regs/y_stack/pdict/mailbox/
+caught_stacktrace) is NOT enumerated as roots (io_reply trap slots, trap-saved
+BIF args, code-server / host-runtime term state, dbg/dets state); a process
+holding such a term across a GC reads a `TAG_MOVED`-forwarded from-space cell and
+`classify` panics (the very UAF the trace makes loud). (2) **a long tail of
+term-escape boundaries** -- file / io-server / code-loading / inets / net_adm
+results held by Rust structures past the owning process's heap reclamation
+(beyond the message/ETS/exception/return/peek_all escapes already detached). Both
+are the "indivisible heap-model rewrite, large blast radius" the prior three
+blocks named; the model is sound (proven), the perf lever is real (~25x), but the
+full differential needs a complete rootset audit + detaching at the remaining
+escape boundaries. Per the project discipline ("a correct 'blocked, here is the
+measured reason' beats a botched flip"), the flip stays default-OFF (the shipped
+VM is byte-identical) until those two gaps close. The next attempt's precise work:
+audit every `Term`-bearing field reachable from a live `Process`/interp/table
+into the `Rootset`, and route every term-extraction-into-long-lived-Rust-state
+boundary through `copy_into(off_heap)`. See section 9.10.
 option B landed and is verified -- a rehash-survival
 test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
 installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
@@ -2158,41 +2196,25 @@ four-component framing, which omitted the boxed-interior trace):
      -- the C2-owned boxed reclamation is not in scope here).
   *Oracle: Miri green on the extended kernel; `just gate` + `cargo test
   --workspace` green with `unsafe-arena` OFF (byte-identical live VM). MET.*
-- **C1.6 -- the HamtMap off-heap *promotion* (DEFERRED out of C1.5; rides with
-  or just ahead of C2).** Teach every HamtMap construction path to route
-  keys/values through the off-heap `Box`-RAII cons copy so HamtMap interiors are
-  never arena-resident (section 9.9.2's decision, construction-path side). This
-  was split out of C1.5 because it is **not a kernel-gated step**: pre-flip there
-  is no arena, so no separable "off-heap form" exists to build and unit-test in
-  isolation, and the off-heap copy primitive it would call is itself part of C2's
-  `copy_into` rewrite (9.4). It is the "wider repr change than the kernel side"
-  the C1.5 brief named as the trigger to defer rather than half-implement. The
-  precise remaining work:
-  1. Route `Term::map_from_pairs` / `map_from_sorted_unchecked` /
-     `map_from_sorted_map` / `hamt_map` (`term.rs:801`/`:831`/`:850`/`:870`) to
-     `copy_into` each key/value into the `Box`-RAII cons form before collecting
-     into the `imbl::HashMap` (only on the > 32-entry HamtMap branch; the
-     `SortedMap` branch keeps in-place rewrite, 9.9.2).
-  2. Route `maps:put` / `maps:remove` (and any other `dreamvm-bif-maps` site that
-     inserts a new key/value into an existing HamtMap) through the same off-heap
-     copy.
-  3. Upgrade the C1.5 HamtMap tripwire (`word_is_arena_cons` in `arena_kernel`,
-     currently a flip-OFF `false`) to a real arena-range check once C2 makes the
-     arena live, so a construction path that forgets the off-heap copy fails loud
-     in debug.
-  4. The section-9.9.2 differential fixtures: every map BIF observes
-     value-identical results whether the interior is arena or `Box`-RAII cons
-     (9.9.0 guarantees it; the fixtures prove it). Plus the SE-5-extended-to-maps
-     fixture (9.9.6: send a map-with-list-value, GC the sender hard, assert the
-     receiver's copy is intact).
-- **C2 -- the atomic flip (components 2, 3, 4 from section 9.1, now WITH the
-  C1.5 boxed-interior trace already built and on the kernel).** The flip wires
-  the cons primitive swap (9.3), the heap-model rewrite (9.4), the
-  boxed-payload reclamation (9.5), AND routes `evacuate_word` (now boxed-aware
-  from C1.5) into the live `gc_minor`/`gc_major`. The HamtMap construction sites
-  switch to the off-heap promotion (the C1.6 work goes live).
-  Gated by the full ADR-0008 differential + Miri + the ADR-0009 >=20% sieve/ring
-  criterion. *Oracle: the C2 gating bar, section 9.6.*
+- **C1.6 -- the HamtMap off-heap *promotion* (LANDED with C2).** Every HamtMap
+  construction path (`Term::map_from_pairs` / `map_from_sorted_unchecked` /
+  `map_from_sorted_map` / `hamt_map`, and the `maps:put`/`remove`/`take` sites
+  that route through them) `copy_into`s each key/value into the off-heap
+  `Box`-RAII cons form via the `hamt_from_sorted_pairs` / `hamt_off_heap`
+  helpers (gated to the flip; the identity collect off), so a HamtMap's interior
+  is never arena-resident. The C1.5 tripwire `word_is_arena_cons` was upgraded
+  from the flip-OFF `false` stub to a real arena-range check (`Region::owns_addr`
+  against the installed `current_arena`).
+- **C2 -- the atomic flip (BUILT; perf MEASURED; BLOCKED on the full
+  differential, attempt 4, 2026-06-13).** The flip wired the cons primitive swap
+  (9.3), the heap-model rewrite (9.4, generational minor/major Cheney scan over
+  the per-process `Region` -- the `slot.clone()` snapshot push deleted,
+  `young_full`/`young_len`/`old_len` counting region cells, SE-3 arena re-install
+  after every collection, SE-8 minor survivors -> old region), the boxed
+  reclamation (9.5, `reclaim_dead` strictly post-scan, SE-4), the C1.5
+  boxed-aware `evacuate_word` wired live, and C1.6. The ADR-0009 criterion is
+  MET (see 9.10). The full ADR-0008 differential is NOT yet green -- BLOCKED on
+  rootset incompleteness + a term-escape long tail (9.10). Stays default-OFF.
 
 So C1.5 shrinks C2 by lifting the entire boxed-interior trace out of the atomic
 commit and proving it in isolation first -- the same de-risking move C1 made for
@@ -2227,6 +2249,113 @@ remaining.
   enables is value-preserving (9.9.0), so the invariant holds, but a general
   mutable accessor invites a non-value-preserving edit elsewhere. Scope it
   tightly.
+
+#### 9.10 C2 attempt 4 -- BUILT + MEASURED, BLOCKED on the full differential
+
+A focused C2 pass (2026-06-13) built the entire flip behind `unsafe-arena`
+(default OFF), measured the headline perf lever, and got the core + scheduler
+suites green -- but the full ADR-0008 differential is NOT green, so the flip
+stays default-OFF per the project discipline. This section records what landed,
+the measured criterion, the Miri status, and the precise remaining gap.
+
+**What landed (all behind `unsafe-arena`, default OFF, byte-identical default
+build).**
+
+- **9.3 cons primitive swap** (`dreamvm-term::tagged`): a third `cfg` arm under
+  `unsafe-arena` -- `cons_alloc` consults `current_arena` and `region_bump`s the
+  installed per-process `Region`, with the `Box`-RAII fallback when no arena /
+  the copy-into sentinel is installed (SE-6: literals + out-of-slot stay
+  immortal `Box`); cons `Drop` -> total no-op; cons `Clone` -> word copy;
+  `cons_take` (the `into_owned` seam) -> clone head/tail share-safely, never
+  free (a cons cell no longer uniquely owns its head/tail under the flip).
+- **9.4 heap-model rewrite** (`dreamvm-gc::heap` + `dreamvm-gc::collector` +
+  `dreamvm-sched::run_loop`): `ProcessHeap` gained an `old_region: Box<Region>`;
+  `gc_minor_arena`/`gc_major_arena` run a real generational Cheney scan
+  (`cheney_collect_regions` with a from-space-range predicate built from
+  `Region::owns_addr`; minor: from=young, to=old, cursor seeded past the old
+  region's pre-existing extent so promoted-survivors are not re-scanned; major:
+  from=young+old, to=fresh old, `adjust_after_fullsweep` sizing retained);
+  `young_full`/`young_len`/`old_len`/`old_full` count `Region` cells (SE-7); the
+  `run_loop` `slot.clone()` snapshot push is deleted under the flip; the GC
+  re-installs `current_arena` after every collection (SE-3); `copy_into` is a
+  real arena deep-copy (`tagged::deep_copy_word`, NOT `self.clone()` -- SE-5);
+  `Arena` gained a type-erased dest (`for_region` / `off_heap` / `current`) so a
+  copy targets the right heap. `heap_sizes[]`/`young_limit`/`old_limit`/
+  `minor_gc_count`/`max_minor_gcs` retained verbatim for `process_info`
+  lockstep.
+- **9.5 boxed reclamation** (`dreamvm-gc::collector::reclaim_dead`): fires the
+  `ResourceDropHook` for the boxed heads of dead (un-forwarded) from-space cells,
+  strictly AFTER the scan (SE-4), before `bulk_reclaim`; the OTP `sweep_off_heap`
+  dead-branch analogue. Sound on the same unique-boxed-head-ownership invariant
+  the pre-flip `drop_word` spine-walk relied on.
+- **C1.5 wired live + C1.6** as above.
+- **Cross-boundary detach at the major escapes:** message send copies into the
+  receiver's `Region` (on-heap msgq) or off-heap (off-heap msgq -- not counted by
+  `max_heap_size`, `erl_message.c:667`); ETS insert -> table-owned off-heap, ETS
+  lookup -> reader arena; cross-scheduler transient -> off-heap; and -- the
+  escapes execution surfaced that section 9 omitted -- an uncaught exception's
+  reason/stacktrace (`Exception::detach_from_arena`), a process's return value,
+  and `mailbox::peek_all` are detached off-heap before the owning process's heap
+  is reclaimed (a term that outlives its process's `Region` would otherwise
+  dangle -- the same cross-boundary-escape class as message/ETS, design section
+  3).
+
+**The measured criterion (ADR-0009 >=20%, the gate that justifies the unsafe).**
+Release `dreamvm-cli` ON vs OFF, 15 interleaved reps, median wall (ms), startup
+floor 3ms:
+
+| workload | OFF | ON | compute-subtracted delta |
+|----------|-----|-----|--------------------------|
+| **sieve N=2000** | 232 | 12 | **96% faster (~25x)** -- the gating workload, far past >=20% |
+| ring N=1000 K=1000 (1M hops) | 169 | 168 | 0.6% (flat -- dispatch-bound, EXACTLY as 9.6/section 10 predicted) |
+| factorial(5000) (bignum/no-cons guard) | 9 | 7 | no regression |
+
+The GC-spine residual collapses on the list-heavy headline exactly as the spec
+projected: liveness becomes O(live cons) with O(1) per-cell work, the deep-spine
+root snapshot is gone, and dead cells cost zero (bulk from-space discard). Sieve
+output is byte-identical ON vs OFF. **The headline perf lever is real and
+decisively clears ADR-0009.**
+
+**Miri status (UB-clean on the live-flip paths).** `cargo +nightly miri test -p
+dreamvm-gc --features unsafe-arena collector` -- 15 tests GREEN, leak-clean, no
+UB (the generational scan + boxed-interior trace + `reclaim_dead` are exercised
+via the kernel cases). `cargo +nightly miri test -p dreamvm-term --features
+unsafe-arena arena` is UB-free under `-Zmiri-ignore-leaks` -- the no-op cons
+`Drop` INTENTIONALLY leaks the bounded `Box`-RAII fallback cells (SE-6), which
+Miri's strict leak check flags but which is the documented design behaviour; no
+UAF, no provenance violation, no aliasing.
+
+**The block: the full ADR-0008 differential is NOT green (15 of 42 `dreamvm`
+integration binaries fail under the flip).** TWO coupled gaps the section-9 spec
+under-scoped:
+
+1. **Rootset incompleteness (the dominant cause).** The S0 `Rootset` covers
+   x_regs, y_stack, pdict, mailbox, caught_stacktrace -- but DREAM has MORE
+   process-resident `Term` state that is NOT enumerated as roots: io_reply trap
+   slots, trap-saved BIF args, code-server / host-runtime term state, dbg/dets
+   state. Under the snapshot model an incomplete rootset was masked (structural
+   `=:=` coincidence). Under the trace, a term reachable only from a missed root
+   survives a GC pointing at a `TAG_MOVED`-forwarded from-space cell -> `classify`
+   panics (`tagged.rs`) -- the exact UAF the trace makes loud (design section
+   2.1/7: "rootset completeness is a correctness invariant"). The fix is a
+   complete audit: every `Term`-bearing field reachable from a live
+   `Process`/interp/`ProcessTable` joins the `Rootset`.
+2. **A term-escape long tail.** Beyond the message/ETS/cross-sched/exception/
+   return/peek_all escapes already detached, file / io-server / code-loading /
+   inets / net_adm results are extracted into long-lived Rust structures past
+   the owning process's heap reclamation. Each is a `copy_into(off_heap)` at the
+   extraction boundary.
+
+Both are the "indivisible heap-model rewrite, large blast radius" the prior three
+blocks named. **The model is sound (proven: the GC machinery, the major escapes,
+the core + scheduler suites are green under the flip; Miri is UB-clean) and the
+perf lever is real (~25x sieve), but the full differential needs the rootset
+audit + the remaining escape detachment.** Per the discipline ("a correct
+'blocked, here is the measured reason' beats a botched flip"), the flip stays
+default-OFF (the shipped VM is byte-identical) until both gaps close. The next
+attempt opens with the rootset audit (likely closes most of the 15) then walks
+the escape long tail; the perf evidence here is the standing justification that
+the unsafe is worth finishing.
 
 ---
 

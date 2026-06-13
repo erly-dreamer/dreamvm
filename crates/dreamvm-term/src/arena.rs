@@ -63,23 +63,62 @@ use crate::term::Term;
 /// cross-boundary copy site; pass `&mut` it to `copy_into`.
 #[derive(Debug, Default)]
 pub struct Arena {
-    // Zero-sized in S1. A private unit field keeps `Arena` non-constructible
-    // outside this crate except through the named constructors, so the future
-    // S3 payload can be added without it ever having been a public tuple/unit
-    // struct callers pattern-matched on.
-    _private: (),
+    /// The destination `Region` a `copy_into` targeting this `Arena` should bump
+    /// (type-erased `*mut ()`; `dreamvm-term` is layer 4 and cannot name the
+    /// layer-6 `Region`). Null means "the calling thread's current arena" -- the
+    /// RAII-era / no-explicit-destination marker [`Arena::current`] produces.
+    ///
+    /// A real destination ([`Arena::for_region`]) is the C4 flip's
+    /// copy-into-the-RECEIVER's-arena seam (design section 3.1 / 9.4): a message
+    /// crossing into a process's mailbox is copied into THAT process's young
+    /// `Region`, not the sender's, so the sender can GC independently. Under the
+    /// flip-OFF builds the pointer is never dereferenced (the body is
+    /// `self.clone()`), so it is inert.
+    dest: *mut (),
 }
 
 impl Arena {
     /// The calling thread's current cons arena.
     ///
-    /// In S1 this is the thread-local cons pool (there is exactly one), so the
-    /// handle is a marker. A cross-boundary copy site that has no explicit
-    /// destination heap in scope (which is every site in the RAII era) uses
-    /// this to name "copy into wherever this thread allocates".
+    /// In the RAII era this is the thread-local cons pool (there is exactly
+    /// one), so the handle is a marker. Under the C4 flip it means "copy into
+    /// whatever arena is installed on this thread" -- used for a copy where the
+    /// destination is the running process itself (or, in the RAII fallback,
+    /// where there is no per-process arena). A cross-process copy into a
+    /// *specific* receiver uses [`Arena::for_region`].
     #[inline]
     pub fn current() -> Arena {
-        Arena { _private: () }
+        Arena {
+            dest: std::ptr::null_mut(),
+        }
+    }
+
+    /// An `Arena` naming a specific destination `Region` by its type-erased
+    /// pointer (from `ProcessHeap::young_region_ptr`). The C4 flip's
+    /// copy-into-the-receiver seam: `push_with_token` / `ets:insert` build this
+    /// from the *target* process / table arena so `copy_into` lands the
+    /// independent copy in the right heap (design section 3.1, 9.4).
+    ///
+    /// In the flip-OFF builds the pointer is inert -- `copy_into`'s body is
+    /// `self.clone()` and never reads it -- so this is behaviourally identical to
+    /// [`Arena::current`] until the flip is on.
+    #[inline]
+    pub fn for_region(dest: *mut ()) -> Arena {
+        Arena { dest }
+    }
+
+    /// An `Arena` naming the heap-independent, table-owned `Box`-RAII cons form
+    /// -- NOT any process's collectable `Region`. The C4 off-heap seam (design
+    /// section 3.3): ETS / persistent_term store terms here so a process GC can
+    /// never relocate or reclaim them out from under the table. Under the flip
+    /// this forces `cons_alloc`'s `Box` fallback even when a process arena is
+    /// installed (the running process's region must NOT own a table's cells).
+    /// Under flip-OFF it is `clone` (the pool/`Box` path), the current behaviour.
+    #[inline]
+    pub fn off_heap() -> Arena {
+        Arena {
+            dest: copy_into_sentinel(),
+        }
     }
 }
 
@@ -110,7 +149,7 @@ thread_local! {
 /// scope" for the presence check without pointing at any real arena -- it is
 /// never dereferenced (the flip is OFF; `cons_alloc` ignores the arena).
 #[inline]
-fn copy_into_sentinel() -> *mut () {
+pub(crate) fn copy_into_sentinel() -> *mut () {
     NonNull::<()>::dangling().as_ptr()
 }
 
@@ -181,8 +220,30 @@ impl CurrentArena {
     /// pointer instead of the sentinel. For now it installs a non-null sentinel
     /// so the presence check is satisfied without naming a real arena.
     #[inline]
-    fn enter(_dest: &mut Arena) -> CurrentArena {
-        let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));
+    fn enter(dest: &mut Arena) -> CurrentArena {
+        // Decide what to install for the copy's duration:
+        //
+        // - A real destination region ([`Arena::for_region`], non-null `dest`):
+        //   install it -- the C4 copy-into-the-RECEIVER seam, so `cons_alloc`
+        //   inside `deep_copy_word` bumps the target process's `Region`.
+        // - No explicit destination (`Arena::current`, null `dest`): under the
+        //   flip, KEEP whatever arena is currently installed (the running
+        //   process's region, or null -> the `Box` fallback for an out-of-slot
+        //   copy); under flip-OFF, install the non-null sentinel to mark "inside
+        //   a copy scope" (the S1 marker the RAII-era tests assert on).
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        let to_install = if dest.dest.is_null() {
+            current_arena_ptr()
+        } else {
+            dest.dest
+        };
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+        let to_install = if dest.dest.is_null() {
+            copy_into_sentinel()
+        } else {
+            dest.dest
+        };
+        let prev = CURRENT_ARENA.with(|c| c.replace(to_install));
         CurrentArena { prev }
     }
 }
@@ -222,10 +283,25 @@ impl Term {
     #[inline]
     pub fn copy_into(&self, dest: &mut Arena) -> Term {
         let _scope = CurrentArena::enter(dest);
-        // Under RAII the clone routes cons allocation through the thread-local
-        // pool (== `dest`'s arena, there being one per thread); boxed payloads
-        // clone in place. Behaviour-identical to `self.clone()`.
-        self.clone()
+        // Under RAII (default / safe-cons-box) the clone routes cons allocation
+        // through the thread-local pool (== `dest`'s arena, there being one per
+        // thread); boxed payloads clone in place. Behaviour-identical to
+        // `self.clone()`.
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+        {
+            self.clone()
+        }
+        // Under the C4 copying-collector flip (C2, SE-5) cons `Clone` is a word
+        // copy (sharing), so `copy_into` can NOT be `self.clone()` -- that would
+        // share cells across the process/arena boundary (a cross-process pointer
+        // into a collectable heap, the exact hazard design section 3 forbids).
+        // It must DEEP-COPY the cons spine into the destination arena. The
+        // `CurrentArena::enter(dest)` scope installs `dest`'s `Region` pointer
+        // (S3b), so `cons_alloc` inside `deep_copy_word` bumps `dest`.
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        {
+            Term::from_raw_word(crate::tagged::deep_copy_word(self.raw_word()))
+        }
     }
 }
 
@@ -289,6 +365,11 @@ mod tests {
             let inner_copy = inner_list.copy_into(&mut inner_arena);
             assert_eq!(inner_copy, inner_list);
             // After the inner scope drops, the outer marker is still set.
+            // Flip-OFF: `Arena::current()` installs the non-null sentinel, so the
+            // marker is set. Flip-ON: `Arena::current()` keeps the (here null,
+            // no-scheduler-arena) installed pointer, so it is null -- the
+            // Box-fallback path, which still produces a correct independent copy.
+            #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
             assert!(!current_arena_ptr().is_null());
             outer_list.clone()
         };
@@ -319,8 +400,14 @@ mod tests {
     }
 
     /// A `copy_into` nested inside a scheduler slot restores the slot's arena
-    /// on exit -- the context arena survives a copy-into scope. (Inert with the
-    /// flip OFF, but the save/restore discipline must hold for S3b.)
+    /// on exit -- the context arena survives a copy-into scope.
+    ///
+    /// Flip-OFF: a dangling stand-in arena is fine (cons never derefs it).
+    /// Flip-ON: `copy_into(Arena::current())` KEEPS the installed arena and
+    /// `cons_alloc` bumps it, so the installed arena must be a REAL `Region` (a
+    /// dangling pointer would be a UAF). Either way the scope must restore the
+    /// installed pointer on exit.
+    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
     #[test]
     fn copy_into_restores_scheduler_arena() {
         let fake_arena = NonNull::<()>::dangling().as_ptr();
@@ -335,5 +422,95 @@ mod tests {
 
         clear_current_arena();
         assert!(current_arena_ptr().is_null());
+    }
+
+    /// Flip-ON counterpart: a real young `Region` is installed as the slot
+    /// arena; `copy_into(Arena::current())` keeps it installed and bumps it, and
+    /// restores it on exit. Proves the save/restore composes with a live arena.
+    ///
+    /// `#[cfg_attr(miri, ignore)]`: under the flip cons `Drop` is a TOTAL no-op
+    /// (SE-6), so the `Box`-RAII fallback cells this test allocates leak by
+    /// design (the bounded, documented test-transient leak, section 9.3.2). Miri
+    /// validates the UB-freedom of the live-flip paths via the `dreamvm-gc`
+    /// collector suite (leak-clean there); this test's intentional bounded leak
+    /// is not a Miri concern, so we skip it under Miri's strict leak check.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn copy_into_restores_scheduler_arena() {
+        use crate::arena_kernel::Region;
+        let mut region = Box::new(Region::new());
+        let region_ptr = (&raw mut *region) as *mut ();
+        set_current_arena(region_ptr);
+
+        let list = Term::cons(Term::int(1), Term::nil());
+        let mut dest = Arena::current();
+        let copy = list.copy_into(&mut dest);
+        assert_eq!(copy, list);
+
+        // The scope restored the installed (real) arena, not null.
+        assert_eq!(current_arena_ptr(), region_ptr);
+
+        // The cons cells (the original `list`'s two cells: it was built with the
+        // arena installed, so they are arena-resident) live in `region`; forget
+        // the terms so their no-op Drop is irrelevant and the region owns them.
+        clear_current_arena();
+        std::mem::forget(list);
+        std::mem::forget(copy);
+        region.bulk_reclaim();
+        assert!(current_arena_ptr().is_null());
+    }
+
+    /// Repro of the trace-message shape: a tuple CONTAINING a list, built in a
+    /// "sender" arena, copied into a distinct "receiver" region, read back. The
+    /// receiver copy must be value-identical and independent (its interior list
+    /// head must be the int, not a dangling boxed). Mirrors `push_with_token`.
+    ///
+    /// `#[cfg_attr(miri, ignore)]`: the `Box`-RAII tuple boxes built here leak
+    /// under the flip's no-op cons `Drop` (SE-6 bounded test leak); Miri's
+    /// UB-validation of the live-flip paths is carried by the leak-clean
+    /// `dreamvm-gc` collector suite.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn copy_tuple_with_interior_list_into_receiver_region() {
+        use crate::ReprView;
+        use crate::arena_kernel::Region;
+
+        // "Sender" arena: build `{1, [5]}` with the sender region installed.
+        let mut sender = Box::new(Region::new());
+        set_current_arena((&raw mut *sender) as *mut ());
+        let inner = Term::cons(Term::int(5), Term::nil());
+        let tup = Term::tuple(vec![Term::int(1), inner]);
+
+        // Copy into the RECEIVER region (the `push_with_token` seam).
+        let mut recv = Box::new(Region::new());
+        let mut dest = Arena::for_region((&raw mut *recv) as *mut ());
+        let copy = tup.copy_into(&mut dest);
+
+        // Drop the sender region's cells out from under the original (simulate
+        // the sender process exiting / GCing): reclaim the sender region. The
+        // receiver copy MUST stay intact (independent).
+        clear_current_arena();
+        std::mem::forget(tup);
+        let dead_sender = std::mem::replace(&mut sender, Box::new(Region::new()));
+        dead_sender.bulk_reclaim();
+
+        // Read back the receiver copy: `{1, [5]}`, interior list head is int 5.
+        let ReprView::Tuple(elems) = copy.view() else {
+            panic!("receiver copy must be a tuple");
+        };
+        assert_eq!(elems[0].as_int(), Some(1));
+        let (h, t) = elems[1].as_cons().expect("interior list cons");
+        assert_eq!(
+            h.as_int(),
+            Some(5),
+            "interior list head must be int 5, not a dangling boxed"
+        );
+        assert!(t.is_nil());
+
+        std::mem::forget(copy);
+        recv.bulk_reclaim();
+        sender.bulk_reclaim();
     }
 }

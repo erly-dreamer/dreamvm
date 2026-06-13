@@ -1865,7 +1865,31 @@ impl Process {
         // when the C4 flip lands, the body of `copy_into` targets this
         // process's young heap and this site is already correct. See
         // `docs/design/c4-copying-collector.md` section 3.1.
-        let msg = msg.copy_into(&mut dreamvm_term::Arena::current());
+        // Under the C4 flip the destination depends on the mailbox mode:
+        //
+        // - ON-HEAP msgq (default): copy into THIS (receiver) process's young
+        //   `Region` -- we hold `&mut self`, so the receiver is parked and
+        //   bumping its region does not race its scheduler thread. The message is
+        //   a GC root and counts toward the heap (and `max_heap_size`), matching
+        //   OTP's on-heap msgq.
+        // - OFF-HEAP msgq: the message lives in its OWN fragment, NOT the process
+        //   heap (`erl_message.c:667-686`), and is never folded into
+        //   `total_heap_size` / `max_heap_size`. So copy into the heap-
+        //   independent off-heap `Box`-RAII form -- a victim flooded with
+        //   off-heap messages must NOT have them inflate its `Region` (which
+        //   would wrongly trip `max_heap_size`).
+        //
+        // Under flip-OFF `Arena` is inert and `copy_into` is `clone`, so all arms
+        // are behaviour-identical there.
+        #[cfg(feature = "unsafe-arena")]
+        let mut dest = if self.flags.message_queue_data_off_heap {
+            dreamvm_term::Arena::off_heap()
+        } else {
+            dreamvm_term::Arena::for_region(self.heap.young_region_ptr())
+        };
+        #[cfg(not(feature = "unsafe-arena"))]
+        let mut dest = dreamvm_term::Arena::current();
+        let msg = msg.copy_into(&mut dest);
         self.mailbox.push(msg);
         self.mailbox_tokens.push_back(token);
     }

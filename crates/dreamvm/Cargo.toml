@@ -6,6 +6,15 @@ publish.workspace = true
 license.workspace = true
 description = "Top-level DREAM library -- the embeddable Vm API"
 
+[features]
+default = []
+# C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to
+# `dreamvm-sched/unsafe-arena` so a `cargo test -p dreamvm --features
+# unsafe-arena` runs the whole differential under the live copying collector.
+# Default OFF; byte-identical live VM with it off. See
+# `docs/design/c4-copying-collector.md` (C2).
+unsafe-arena = ["dreamvm-sched/unsafe-arena"]
+
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }

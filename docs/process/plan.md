@@ -154,21 +154,35 @@ R-series sequencing:
    keeps in-place rewrite -- only the *shared* HamtMap is off-heaped, the
    minimal principled cut.
 
-   **C1.6 (the HamtMap off-heap promotion):** route every HamtMap
-   construction path (`Term::map_from_pairs` / `map_from_sorted_unchecked` /
-   `map_from_sorted_map` / `hamt_map` in `term.rs`, plus `maps:put` /
-   `maps:remove` in `dreamvm-bif-maps`) to `copy_into` each key/value into
-   the `Box`-RAII cons form before inserting into the `imbl::HashMap`;
-   verify every map BIF observes value-identical results (the section-9.9.2
-   differential fixtures) and the C1.5 HamtMap tripwire upgrades to a real
-   arena-range check once the arena is live. Rides with or just ahead of C2
-   (it is only meaningful once cons can be arena-resident).
-
-   C2 then wires the cons primitive swap + heap-model rewrite + boxed
-   reclamation + the already-built, Miri-green boxed-aware `evacuate_word`
-   (C1.5), atomically, against the ADR-0008 differential + Miri + the
-   ADR-0009 sieve/ring criterion. Full spec + SE-9 + the C1.5/C1.6/C2
-   landing order in section 9.9.
+   **C2 (attempt 4) + C1.6 are BUILT + the perf lever MEASURED, behind
+   `unsafe-arena` (default OFF, byte-identical default build, all default gates
+   green); C2 is BLOCKED on the full ADR-0008 differential.** The flip wired the
+   cons primitive swap (9.3), the generational heap-model rewrite (9.4: Cheney
+   scan over the per-process `Region`, `slot.clone()` snapshot push deleted,
+   region-cell `young_full`/`young_len`, SE-3 arena re-install, SE-8 promotion to
+   old), the boxed reclamation (9.5 `reclaim_dead`, SE-4), the C1.5 boxed-aware
+   `evacuate_word` live, C1.6 (HamtMap off-heap promotion + the real
+   arena-range tripwire), and the cross-boundary detach at the major escapes
+   (message send / ETS / cross-sched / uncaught-exception reason / return value /
+   `mailbox::peek_all`). **ADR-0009 criterion DECISIVELY MET:** sieve N=2000
+   232ms -> 12ms (~25x, 96% compute-subtracted -- the gating workload, far past
+   >=20%); ring flat (0.6%, expected -- dispatch-bound); factorial no regression.
+   **Miri UB-clean** on the live-flip paths (the `dreamvm-gc` collector suite is
+   leak-clean + UB-free; the `dreamvm-term` arena suite is UB-free under
+   `-Zmiri-ignore-leaks` -- the no-op cons `Drop` intentionally leaks the bounded
+   `Box`-RAII fallback, SE-6). The core + scheduler suites are GREEN under the
+   flip. **BLOCKED on the full differential** (15 of 42 top-level `dreamvm`
+   integration binaries fail) from two coupled gaps section 9 under-scoped:
+   (1) **rootset incompleteness** -- process-resident term state beyond the S0
+   set (io_reply trap slots, trap-saved BIF args, code-server/host-runtime,
+   dbg/dets) is not a root, so a missed term reads a `TAG_MOVED`-forwarded cell
+   and `classify` panics (the UAF the trace makes loud); and (2) **a term-escape
+   long tail** (file/io/code-loading/inets/net_adm results held by Rust past the
+   process's heap reclamation). Per the discipline, the flip stays default-OFF
+   (shipped VM byte-identical) until both close. Next attempt: complete the
+   rootset audit (likely closes most of the 15), then walk the escape long tail;
+   the measured ~25x is the standing justification. Full record + criterion
+   deltas in `docs/design/c4-copying-collector.md` section 9.10.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate
