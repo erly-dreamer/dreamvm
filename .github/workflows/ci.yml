@@ -142,6 +142,21 @@ jobs:
           cargo test -p dreamvm-term --features unsafe-cons-arena
         working-directory: ${{ github.workspace }}
 
+      # WORKSPACE differential under the pool. The `-p dreamvm-term` leg above
+      # exercises the term layer in isolation, but the 2026-06-13 default-on
+      # attempt proved the pool's cross-thread slab-lifetime bug is INVISIBLE to
+      # a term-only test binary: it surfaces only when a cons cell allocated on
+      # one thread is freed at scheduler teardown on another (the
+      # `dreamvm --test dets_probe` UAF -- see ADR 0009's C4 entry +
+      # `docs/design/c4-cons-arena.md` section 9). Running the full workspace
+      # test under `--features dreamvm-term/unsafe-cons-arena` is the gate that
+      # catches it; it is also the gate any future default-on attempt must
+      # clear. (Feature-on is the non-default path here, so this protects the
+      # opt-in leg, not the default build, which the `preflight` job covers.)
+      - name: test workspace (unsafe-cons-arena)
+        run: cargo test --workspace --features dreamvm-term/unsafe-cons-arena
+        working-directory: ${{ github.workspace }}
+
       # Miri soundness gate on the cons-pool unsafe kernel (default permissive-
       # provenance mode, matching the N3 tagged-word kernel's posture). Scoped
       # to the kernel + integration tests; the proptest suite is too slow under

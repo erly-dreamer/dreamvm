@@ -253,9 +253,42 @@ separate axis).
   provenance posture as `tagged.rs`, no new provenance hazard.
 - **CI matrix (section 7):** two `dreamvm-term` legs (default = `Box`;
   `--features unsafe-cons-arena` = pool); the pool leg adds the Miri run.
-- **Default stays OFF** per ADR 0009 (the operator opts in); the
-  evidence to flip the default is banked once CI runs both legs green.
-  See `docs/design/c4-cons-arena.md`.
+- **Default stays OFF** per ADR 0009 (the operator opts in).
+
+#### Default-on attempt BLOCKED (2026-06-13): cross-thread teardown UAF
+
+A session ran the full default-on evidence battery (the pool as the default
+cons path behind an opt-out `safe-cons-box` feature). The `dreamvm-term`-scoped
+gates passed -- `cargo test -p dreamvm-term` (default = pool) 318 green incl.
+the golden oracle, `--features safe-cons-box` (Box) 314 green with an identical
+golden oracle, and `cargo +nightly miri test -p dreamvm-term cons_pool` green.
+
+But section 5's gate is the FULL differential (section 8 / ADR 0008), and
+`cargo test --workspace` under the pool **deterministically aborts** in
+`dreamvm --test dets_probe` with `double free or corruption` / a
+`ptr/unique.rs` non-unwinding panic -- heap corruption. The same test is green
+on the Box path, isolating the cause to the slab pool.
+
+Root cause: the slab pool ties slab `Box` storage to THREAD lifetime, but cons
+cells reachable from cross-thread-owned structures (a `ProcessTable` torn down
+on a different thread than the worker that allocated the cells) outlive the
+allocating thread's pool. When that thread's `thread_local` pool drops, the
+slab storage is freed out from under still-live cells; the later cross-thread
+`free_cell` writes into freed memory. The `cons_pool` cross-thread unit test
+missed it (it keeps the OWNING thread alive); Miri runs `-p dreamvm-term` only,
+where the cross-crate teardown never occurs; and the existing
+`unsafe-cons-arena` CI leg also runs `-p dreamvm-term` only, so even
+feature-on CI would not surface it.
+
+Per this ADR's "without benchmark evidence the safe path stays" + the brief's
+"do NOT force a failing gate," the default was **reverted to OFF**. The 2.07x
+sieve win is real but the slab-lifetime model is unsound for DREAM's actual
+multi-thread process ownership. The next default-on attempt must (a) decouple
+slab storage lifetime from thread lifetime (an `Arc`-owned, live-cell-counted
+slab, or the copying collector of c4 section 7), (b) carry a regression test
+reproducing the teardown UAF, and (c) gate on a full `cargo test --workspace`
+under the pool, not the `-p dreamvm-term` legs alone. Full diagnosis in
+`docs/design/c4-cons-arena.md` section 9.
 
 ## Resolved deviations
 

@@ -1,7 +1,10 @@
 # C4 cons-cell arena implementation playbook (the sieve lever)
 
-Status: First slice LANDED (slab pool + free-list); copying-collector
-follow-on DEFERRED with a real engineering reason (see section 7)
+Status: First slice LANDED (slab pool + free-list), default OFF. Default-on
+attempt BLOCKED 2026-06-13 by a cross-thread teardown UAF (section 9) -- the
+feature stays opt-in until the slab-lifetime model is made sound.
+Copying-collector follow-on DEFERRED with a real engineering reason (see
+section 7)
 Date: 2026-06-13
 Governs: ADR 0013's named C4 follow-on, behind the ADR-0009
 `dreamvm-term/unsafe-cons-arena` perf gate
@@ -387,3 +390,103 @@ slice), the interp `seq_trace` area, or any identity type. The parallel
 lanes (N3-BIF-audit, seq_trace-events, migration-design) are
 crate-disjoint or behind the public `Term` API, which the pool does not
 change.
+
+---
+
+## 9. Default-on attempt (2026-06-13): BLOCKED by a cross-thread teardown UAF
+
+The default-flip session ran the full ADR-0009 default-on evidence battery
+against the pool-on-by-default build (an opt-out `safe-cons-box` feature
+reverting to the `Box` path). The `dreamvm-term`-scoped gates all passed:
+
+- `cargo test -p dreamvm-term` (default = pool): 318 pass, incl. the four
+  `cons_pool` tests + the golden-vector oracle.
+- `cargo test -p dreamvm-term --features safe-cons-box` (Box path): 314 pass,
+  golden oracle green -- behaviourally identical at the term layer.
+- `cargo +nightly miri test -p dreamvm-term cons_pool` (default = pool): green.
+
+But the **full ADR-0008 workspace differential aborts**. `cargo test
+--workspace` fails deterministically in `dreamvm --test dets_probe` with a
+`double free or corruption (out)` (glibc) / non-unwinding panic at
+`core/src/ptr/unique.rs:88` -- both signatures of heap corruption. The same
+test is **green on the `safe-cons-box` (Box) path**, isolating the cause to
+the slab pool. Three pool-path runs abort; three Box-path runs pass.
+
+### Root cause: the slab storage lifetime is tied to the thread, but cons cells outlive it
+
+The backtrace lands at SCHEDULER TEARDOWN: `Scheduler::drop` ->
+`ProcessTable::drop` (a `HashMap<Pid, Process>`) -> each `Process`'s
+`ProcessHeap` (`Vec<Term>`) -> `Term::drop` -> `cons_take` -> `free_cell`.
+
+`dets_probe` runs its `BootExecutor` on a `std::thread::scope` /
+`spawn_scoped` worker thread, while the `Scheduler` is created and dropped on
+the main test thread. The sequence that corrupts the heap:
+
+1. The worker thread allocates cons cells from ITS `thread_local! POOL`
+   (slab `Box` storage owned by that thread's `Pool`).
+2. The worker thread exits -> its `thread_local` `Pool` is **dropped** ->
+   every slab's backing `Box<[Slot; N]>` is **freed**.
+3. The `Process` heaps -- holding `Term`s whose cons cells lived in that
+   now-freed slab storage -- are owned by the `Scheduler` on the MAIN thread,
+   so they are still alive.
+4. `Scheduler::drop` on the main thread drops those `Term`s; `free_cell` runs
+   on cells whose backing slab memory was already freed in step 2. The
+   `owns(addr)` check misses (not local), `push_remote` consults the registry,
+   and the write `(*slot).next = ...` lands in freed memory -> UAF /
+   double-free.
+
+This directly contradicts section 1.1's "Slabs are retained for the thread's
+lifetime ... dropped wholesale when the thread ends" and section 1.2's
+implicit assumption that a thread's pool outlives every cell it allocated. It
+does not: a cons cell reachable from a cross-thread-owned structure (the
+`ProcessTable`, the message-passing path, any `Term` moved to another thread's
+ownership) **outlives the allocating thread's pool**, and the slab `Box`
+storage is freed out from under it.
+
+### Why the existing gates did not catch it
+
+- The `cons_pool` unit `cross_thread_free_routes_to_owner` test keeps the
+  PARENT (owning) thread -- and thus its pool's slabs -- alive across the
+  child's free, so the slab storage is never freed early. The real hazard is
+  the inverse: the ALLOCATING thread dies first, then the cell is freed.
+- Miri runs `-p dreamvm-term` only; the corrupting interaction is cross-crate
+  (term cells owned by a `dreamvm-process` heap inside a `dreamvm-sched`
+  scheduler, torn down across a thread boundary) and never appears in a
+  term-only test binary.
+- The existing CI `unsafe-cons-arena` leg (ADR 0009 section 7) also runs
+  `-p dreamvm-term` only -- so even with the feature on, CI would not have
+  surfaced this. The differential that catches it is the FULL workspace test
+  with the pool selected, which is exactly what default-on makes the standard
+  `cargo test --workspace` path.
+
+### Outcome and the fix the collector follow-on must carry
+
+Default stays **OFF** (`unsafe-cons-arena`, opt-in). This is the ADR-0009
+"do NOT force a failing gate" outcome: the win is real (2.07x sieve) but the
+slab-lifetime model is unsound for DREAM's actual multi-thread process
+ownership, so the feature stays gated until the lifetime is fixed.
+
+The sound fix is to **decouple slab storage lifetime from thread lifetime**:
+a slab must live until the LAST cell allocated from it is freed, not until the
+allocating thread ends. Options for the next attempt (each is a real design
+chunk, not a tweak):
+
+- Make each `Slab`'s backing storage `Arc`-owned and registered; a slab frees
+  only when its `Arc` strong count hits zero (every cell returned). The
+  registry already holds an `Arc<Shared>` per slab; extend it to keep the slab
+  STORAGE alive too, and track a per-slab live-cell count so a fully-drained,
+  thread-dead slab can actually be reclaimed.
+- OR adopt the deferred copying collector (section 7) wholesale, where the
+  arena -- not the thread -- owns cons memory and reclaims it on GC, which is
+  the model that makes the cross-thread-ownership question moot.
+
+Either way, a regression test that reproduces the teardown UAF -- allocate
+cons cells on a thread, let that thread (and its pool) die, THEN drop a `Term`
+holding those cells from another thread -- must be the gate the next default-on
+attempt clears, ALONGSIDE a `cargo test --workspace` run under the pool (the
+`dets_probe` differential), not just the `-p dreamvm-term` legs.
+
+The sections above (1-8) describe the design AS ATTEMPTED; section 1.1/1.2's
+thread-lifetime slab-retention claim is the specific unsound assumption this
+section corrects. The malloc-elimination win and the same-thread sieve fast
+path are sound; the cross-thread slab-lifetime is not.

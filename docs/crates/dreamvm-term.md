@@ -70,8 +70,16 @@ identity remains in erly.
   cross-thread drop routes through a process-global slab registry to the
   owner's `Mutex`-guarded remote-free stack (`#[cold]`). Measured **51.7%
   faster (2.07x) on sieve N=2000**, clearing the ADR-0009 >=20% gate. The
-  safe `Box` path stays canonical (default) until CI runs both matrix legs
-  green and the default-flip decision lands. Miri-gated (the same default
+  safe `Box` path stays canonical (**default OFF**). A 2026-06-13 default-on
+  attempt was BLOCKED and reverted: the slab pool ties slab storage to THREAD
+  lifetime, but cons cells reachable from cross-thread-owned structures (a
+  `ProcessTable` torn down on a different thread than the worker that allocated
+  the cells) outlive the allocating thread's pool, so `cargo test --workspace`
+  under the pool aborts in `dreamvm --test dets_probe` with a double-free / UAF
+  at scheduler teardown (green on the Box path; the `-p dreamvm-term` legs +
+  Miri all pass and miss it). The feature stays opt-in until the slab-lifetime
+  model is made sound; see ADR 0009's C4 entry + `docs/design/c4-cons-arena.md`
+  section 9. Miri-gated (the same default
   permissive-provenance posture as `tagged.rs`; no new provenance hazard).
   The full OTP copying collector (arena owns cons memory, RAII off,
   reachability trace) is the deferred follow-on. See

@@ -10,10 +10,18 @@ description = "The Term(Repr) newtype and in-VM identity wrappers (AtomIndex, Pi
 default = []
 # ADR 0009 perf gate (C4, the sieve lever): allocate cons cells from a
 # thread-local slab pool with a free-list instead of one global-allocator Box
-# per cell. Default OFF -- the safe Box path in `tagged.rs` is canonical until
-# the >=20% sieve benchmark evidence justifies flipping the default. Identical
-# observable behaviour on both paths (RAII Drop semantics preserved); the
-# difference is allocator traffic only. See `docs/design/c4-cons-arena.md`.
+# per cell. Default OFF -- the safe Box path in `tagged.rs` is canonical.
+#
+# The 2026-06-13 default-on attempt (banked in `docs/design/c4-cons-arena.md`
+# section 9) was REVERTED: with the pool on by default, the full ADR-0008
+# workspace differential aborts in `dreamvm --test dets_probe` with a
+# `double free or corruption` / `ptr/unique.rs` non-unwinding panic at SCHEDULER
+# TEARDOWN. A `ProcessTable` (every scheduler thread's processes) is dropped
+# from ONE thread; cons cells allocated on a thread whose pool has already been
+# dropped point into freed slab `Box` storage -- a cross-thread UAF the
+# single-thread Miri kernel + unit cross-thread test never exercised. The pool
+# stays default OFF (an opt-in perf path) until the cross-thread teardown
+# lifetime is made sound. See `docs/design/c4-cons-arena.md` section 9.
 unsafe-cons-arena = []
 
 [dependencies]
