@@ -37,8 +37,13 @@
 //! - `call_count` / `call_time` per-MFA counters (`:cprof` / `:eprof` substrate):
 //!   substantial counter+timer state; land after the call-tracing skeleton works.
 //!   Deferred to a follow-on v0.6 chunk.
-//! - IP-tracer port (`{ip, Port}` tracer): requires the port substrate.
-//!   Deferred to a follow-on v0.6 chunk.
+//! - IP-tracer port (`{ip, Port}` tracer): LANDED (observability O9). A
+//!   `{tracer, Port}` association is recorded in `VmRegistries::port_tracers`,
+//!   and `route_trace_event` (the deliver-site fork used by every `emit_*`
+//!   helper) queues the trace term for the port via `port_tracer_for` ->
+//!   `drain_pending_ip_traces`, which the scheduler drains into the live
+//!   `dreamvm-port::IpTracerPort` at the slot boundary. See O9 in
+//!   `docs/design/beam-observability-surface.md`.
 //! - `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` event emission hooks:
 //!   hooks at the relevant dispatch points are straightforward but each needs
 //!   its own test fixture. The `call` hook lands here; the rest are documented
@@ -379,6 +384,61 @@ pub fn port_tracer_for(tracee: &ErlPid) -> Option<erly_symbols::Port> {
     let vm = trace_vm();
     let map = vm.port_tracers.read().unwrap();
     map.get(tracee).cloned()
+}
+
+// ---------------------------------------------------------------------------
+// IP-tracer emit routing: the deliver-site fork (process tracer vs port tracer)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Trace terms destined for an IP-tracer *port*, queued by the emit sites
+    /// during a dispatch slot and drained by the scheduler at the slot boundary
+    /// into the live `PortTable` (`route_trace_to_ip_tracer` + `flush_ip_tracers`).
+    ///
+    /// The emit sites (this crate, L6) build the trace term and know the tracee,
+    /// but the `IpTracerPort` (its framing engine + socket) lives in the
+    /// scheduler's `PortTable` (L8). This thread-local is the seam: the emit
+    /// path pushes `(port_id, term)` here instead of `deliver_external`, and the
+    /// scheduler -- which owns both the `VmRegistries` and the `PortTable` --
+    /// drains it post-slot. This keeps L6 free of any `dreamvm-port` dependency
+    /// while routing the live trace stream to the port driver.
+    ///
+    /// OTP analogue: the emulator's `send_to_tracer_nif` dispatches on the
+    /// `ErtsTracer` kind (pid vs port); the port kind hands the term to the
+    /// driver's `outputv`. DREAM splits that across the slot boundary because
+    /// the driver state is scheduler-owned.
+    static PENDING_IP_TRACE: std::cell::RefCell<Vec<(u64, Term)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Route a built trace term to its tracer: a port tracer (queued for the
+/// scheduler's post-slot IP-tracer drain) when the tracee has one installed,
+/// otherwise the process tracer's mailbox via `deliver_external`.
+///
+/// This is the single deliver-site fork the IP-tracer live-wiring adds: every
+/// `emit_*` helper routes through here instead of calling `deliver_external`
+/// directly. `tracee` selects the port-tracer association; `tracer` is the
+/// already-resolved process tracer used for the mailbox path.
+///
+/// OTP: `send_to_tracer_nif_raw` (`erl_trace.c`) dispatches on the tracer kind
+/// -- `is_internal_pid` -> message send, `is_internal_port` -> driver output.
+fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+    if let Some(port) = port_tracer_for(tracee) {
+        PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
+    } else {
+        // Use `deliver_external` so a Waiting tracer process is woken up.
+        table.deliver_external(tracer, msg);
+    }
+}
+
+/// Drain the trace terms queued for IP-tracer ports this slot.
+///
+/// Called by the scheduler at the slot boundary; each `(port_id, term)` is fed
+/// to `dreamvm_port::PortTable::route_trace_to_ip_tracer`, after which the
+/// scheduler calls `flush_ip_tracers` to write the framed bytes to the sockets.
+/// Returns the queued pairs in emit order (FIFO), draining the thread-local.
+pub fn drain_pending_ip_traces() -> Vec<(u64, Term)> {
+    PENDING_IP_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1873,8 +1933,9 @@ pub fn emit_call_event_ms_silent(
             elems.push(msg.clone());
         }
         let msg = finish_trace_message(elems, ts);
-        // Use `deliver_external` so a Waiting tracer process is woken up.
-        table.deliver_external(session_tracer, msg);
+        // Route to the port tracer (queued for the post-slot IP-tracer drain)
+        // or the process tracer's mailbox.
+        route_trace_event(table, tracee, session_tracer, msg);
     }
 
     aggregate
@@ -1914,8 +1975,7 @@ pub fn emit_return_to_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1957,8 +2017,7 @@ pub fn emit_return_from_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 // NOTE: `exception_from` emission (the 5-tuple `{trace, Pid, exception_from,
@@ -2000,8 +2059,7 @@ pub fn emit_send_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, event_msg);
+    route_trace_event(table, tracee, tracer, event_msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2025,8 +2083,7 @@ pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, event_msg);
+    route_trace_event(table, tracee, tracer, event_msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,8 +2117,7 @@ pub fn emit_spawn_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, parent, tracer, msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,8 +2146,7 @@ pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2129,8 +2184,7 @@ pub fn emit_gc_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2171,8 +2225,7 @@ pub fn emit_proc_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 /// Emit a scheduler `running`/`exiting` event:
@@ -2205,8 +2258,7 @@ pub fn emit_sched_event(
         ],
         ts,
     );
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+    route_trace_event(table, tracee, tracer, msg);
 }
 
 // ---------------------------------------------------------------------------

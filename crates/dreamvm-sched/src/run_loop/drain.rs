@@ -2072,6 +2072,31 @@ impl Scheduler {
             ]);
             self.deliver_to_mailbox(&server_pid, msg);
         }
+
+        // --- IP-tracer ports (observability O9) ---
+        //
+        // The trace-emit sites (`dreamvm-bif-erlang`) route a trace term to an
+        // IP-tracer *port* by queueing `(port_id, term)` in a thread-local
+        // (`drain_pending_ip_traces`) rather than delivering to a process
+        // mailbox, because the live `IpTracerPort` -- its framing engine and
+        // socket -- lives here in the scheduler's `PortTable`. Drain those
+        // queued terms into the port table (`route_trace_to_ip_tracer` frames +
+        // enqueues each) and flush every IP tracer's queue to its socket so the
+        // remote `dbg:trace_client(ip, ...)` receives the stream this slot.
+        //
+        // OTP: the emulator hands a port-kind tracer's term straight to the
+        // driver's `outputv`; DREAM defers the driver write to the slot boundary
+        // because the driver state is scheduler-owned.
+        let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();
+        if !pending_ip_traces.is_empty() {
+            for (port_id, term) in pending_ip_traces {
+                self.io.port_table.route_trace_to_ip_tracer(port_id, &term);
+            }
+        }
+        // Always flush: a frame queued on a prior slot may have been held while
+        // its `dbg:trace_client` had not yet connected (the lazy accept happens
+        // inside `flush_ip_tracers` -> `IpTracerPort::flush`).
+        self.io.port_table.flush_ip_tracers();
     }
 
     /// Resume processes whose blocking-I/O BIF trap (K1) has completed.

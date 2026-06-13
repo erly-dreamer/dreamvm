@@ -121,10 +121,17 @@ command.
   port layer, so their bytes are out of this counter's scope (matching that
   OTP's `bytes_in/out` cover the port driver layer). Pinned by the
   `statistics_profile_oracle` differential.
-- **IP-tracer port driver (`ip_tracer`) -- observability O9 core**: the
+- **IP-tracer port driver (`ip_tracer`) -- observability O9**: the
   `dbg:trace_port(ip, ...)` backend that streams trace events to a REMOTE
-  `dbg:trace_client(ip, Host, PortNo)`. `IpTracerPort` owns a non-blocking
-  `TcpStream` to the client + a bounded drop-coalescing queue. `feed(term)`
+  `dbg:trace_client(ip, Host, PortNo)`. `IpTracerPort` is built over either an
+  already-connected socket (`new`, tests) or a bound TCP listener (`listen`,
+  the live `dbg:trace_port(ip, {PortNo, QueueSize})` path); the listener case
+  accepts the remote client lazily inside `flush` (mirroring
+  `trace_ip_drv.c`'s listen-socket readiness) and buffers frames until then
+  (OTP's `FILL_ALWAYS`). `local_port()` reports the bound port (the ephemeral
+  `PortNo == 0` case's OS-assigned port, OTP's `$p` get-listen-port control).
+  It owns a non-blocking socket to the client + a bounded drop-coalescing
+  queue. `feed(term)`
   serializes the trace term via `dreamvm-etf` `term_to_binary` (full
   `0x83`-prefixed external format) and enqueues an `OP_BINARY` frame, or
   coalesces a drop when the queue is full; `flush()` drains queued frames to
@@ -152,6 +159,22 @@ command.
   true, [{tracer, Port}])` no longer badargs) + the `Pid -> Port` side map live
   in `dreamvm-bif-erlang` (`VmRegistries::port_tracers`, `record_port_tracer` /
   `port_tracer_for`).
+- **IP-tracer `open_port` recognition (`ops`) -- O9 live wiring**: `open_port`
+  recognises the `{spawn, "trace_ip_drv P Q F"}` command form -- the exact
+  string `dbg:trace_port(ip, {PortNo, QueueSize})` builds (`dbg.erl:1339`),
+  parsed the way `trace_ip_drv.c`'s `sscanf` parses it -- and binds a
+  listener-backed `IpTracerPort` via `register_ip_tracer` instead of forking a
+  shell (there is no `trace_ip_drv` executable; the driver is in-VM). A normal
+  `{spawn, Cmd}` is unaffected. `ip_tracer_local_port(id)` on `PortTable`
+  exposes the bound port for the ephemeral case. The full live path
+  (`open_port` recognition -> the scheduler emit-routing fork -> the post-slot
+  `route_trace_to_ip_tracer` + `flush_ip_tracers` drain) is pinned end-to-end
+  by `dreamvm-sched`'s `ip_tracer_live_oracle.rs`: a real `TRACE_SEND` worker's
+  `{trace, From, send, Msg, To}` event is framed + streamed to a loopback
+  client decoding the OTP wire format. The emit-routing seam (a thread-local
+  drained by the scheduler) lives in `dreamvm-bif-erlang`
+  (`route_trace_event` / `drain_pending_ip_traces`) so L6 takes no
+  `dreamvm-port` dependency.
 
 ## Out of scope
 
@@ -164,19 +187,6 @@ command.
 
 ### Deferred (with engineering reason)
 
-- **IP-tracer port live wiring (observability O9 follow-on).** The driver +
-  wire framing + `PortTable` routing + `{tracer, Port}` BIF acceptance landed
-  (the load-bearing wire differential, see Implemented). The remaining piece is
-  the scheduler-side integration: wiring `open_port` to recognise the IP-driver
-  form, bind/accept the remote client socket, and `register_ip_tracer`; and
-  routing the live interp trace-emit sites through `port_tracer_for` ->
-  `route_trace_to_ip_tracer` with a `flush_ip_tracers` at the post-slot drain.
-  Engineering reason: that wiring touches the ~10 trace emit dispatch sites in
-  `dreamvm-interp`/`dreamvm-sched` (the trace-emit lane's territory) + the
-  scheduler slot loop, a different change surface than the port-driver chunk;
-  it is sequenced out per the parallel-lane split. No message-shape or
-  wire-format work remains -- the trace tuples are the same ones the
-  process-tracer path (O5) already delivers, framed by the landed driver.
 - **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.
 - **Port descriptors / port_set_data / port_get_data.** Niche; no v0.3 consumer.
 - **Criterion benchmark for pipe throughput.** Deferred to C4 (v0.3 benchmark

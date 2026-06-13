@@ -115,11 +115,99 @@ pub fn open_port(
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
 ) -> Result<Term, Exception> {
+    // `dbg:trace_port(ip, {PortNo, QueueSize})` opens its tracer via
+    // `open_port({spawn, "trace_ip_drv PortNo QueueSize Flags"}, [eof])`
+    // (`lib/runtime_tools/src/dbg.erl:1322-1342`). Recognise that driver form
+    // and create a listener-backed `IpTracerPort` instead of forking a shell --
+    // there is no `trace_ip_drv` executable, the driver is in-VM.
+    if let Some(spec) = ip_tracer_spec(&port_name) {
+        return open_ip_tracer_port(spec, table);
+    }
     let (program, spawn_args, name_tag) = parse_port_name(port_name)?;
     let config = parse_port_opts(program, spawn_args, name_tag, opts)?;
     let port_id = table
         .open_port(&config, owner_pid, handle)
         .map_err(|_| badarg())?;
+    Ok(Term::from(Port::new(port_id)))
+}
+
+/// The parsed `trace_ip_drv` spawn-command arguments: the TCP port to listen on
+/// (0 = ephemeral) and the bounded queue size.
+///
+/// OTP command form: `"trace_ip_drv <PortNo> <QueueSize> <Flags>"`
+/// (`dbg.erl:1339`; the driver parses it with `sscanf` at
+/// `trace_ip_drv.c:283`). `Flags` is always `2` (`FLAG_FILL_ALWAYS`) from dbg;
+/// DREAM's `IpTracerPort` already fills the queue regardless of a connected
+/// client, so the flag value is accepted but not separately stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IpTracerSpec {
+    port_no: u16,
+    queue_size: usize,
+}
+
+/// Recognise a `{spawn, "trace_ip_drv P Q F"}` port name and parse its args.
+///
+/// Returns `None` for any non-IP-tracer port name (the normal `open_port`
+/// path). A `{spawn, _}` whose command starts with `trace_ip_drv` but is
+/// otherwise malformed also returns `None`, so it falls through to the shell
+/// path and raises the usual `badarg` (there is no such executable).
+fn ip_tracer_spec(port_name: &Term) -> Option<IpTracerSpec> {
+    let ReprView::Tuple(elems) = port_name.view() else {
+        return None;
+    };
+    if elems.len() != 2 {
+        return None;
+    }
+    let ReprView::Atom(tag) = elems[0].view() else {
+        return None;
+    };
+    if tag.atom().as_str() != "spawn" {
+        return None;
+    }
+    let cmd = term_to_string(&elems[1]).ok()?;
+    parse_trace_ip_drv_cmd(&cmd)
+}
+
+/// Parse the `"trace_ip_drv <PortNo> <QueueSize> <Flags>"` command string.
+///
+/// OTP: `sscanf(buff, "trace_ip_drv %d %d %d", ...)` (`trace_ip_drv.c:283`),
+/// rejecting `portno < 0 || quesiz < 0` (`:286`). DREAM only needs the port and
+/// queue size; the flags field is parsed for shape-validation but ignored
+/// (dbg always passes `FLAG_FILL_ALWAYS`, which is DREAM's queue policy).
+fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
+    let mut it = cmd.split_whitespace();
+    if it.next()? != "trace_ip_drv" {
+        return None;
+    }
+    let port_no: u16 = it.next()?.parse().ok()?;
+    let queue_size: usize = it.next()?.parse().ok()?;
+    // A flags field is present in the OTP form; parse it for shape validation.
+    let _flags: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None; // trailing garbage
+    }
+    Some(IpTracerSpec {
+        port_no,
+        queue_size,
+    })
+}
+
+/// Bind the IP-tracer's TCP listener and register it in the port table.
+///
+/// Binds `0.0.0.0:<PortNo>` (0 = ephemeral) and listens for the remote
+/// `dbg:trace_client(ip, Host, PortNo)` to connect. The accept happens lazily
+/// on the scheduler's post-slot `flush_ip_tracers` drain. Returns the new
+/// port's `Term`.
+///
+/// OTP: `trace_ip_drv` `start` binds + listens (`trace_ip_drv.c:305-343`).
+fn open_ip_tracer_port(spec: IpTracerSpec, table: &mut PortTable) -> Result<Term, Exception> {
+    use std::net::TcpListener;
+
+    // OTP binds `INADDR_ANY:PortNo` (`trace_ip_drv.c:303-307`).
+    let listener = TcpListener::bind(("0.0.0.0", spec.port_no)).map_err(|_| badarg())?;
+    let tracer =
+        crate::ip_tracer::IpTracerPort::listen(listener, spec.queue_size).map_err(|_| badarg())?;
+    let port_id = table.register_ip_tracer(tracer);
     Ok(Term::from(Port::new(port_id)))
 }
 
@@ -1190,6 +1278,64 @@ mod tests {
             "open_port must return a Port term"
         );
         assert_eq!(table.len(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // IP-tracer (dbg:trace_port(ip, {PortNo, QueueSize})) recognition
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn parse_trace_ip_drv_cmd_extracts_port_and_queue() {
+        // The exact dbg command form: `io_lib:format("~s ~p ~p 2", ...)`.
+        let spec = parse_trace_ip_drv_cmd("trace_ip_drv 4711 200 2").unwrap();
+        assert_eq!(spec.port_no, 4711);
+        assert_eq!(spec.queue_size, 200);
+    }
+
+    #[test]
+    fn parse_trace_ip_drv_cmd_rejects_non_ip_driver() {
+        assert!(parse_trace_ip_drv_cmd("trace_file_drv n /tmp/x").is_none());
+        assert!(
+            parse_trace_ip_drv_cmd("trace_ip_drv 4711").is_none(),
+            "missing fields"
+        );
+        assert!(parse_trace_ip_drv_cmd("trace_ip_drv 4711 200 2 junk").is_none());
+        assert!(parse_trace_ip_drv_cmd("trace_ip_drv x 200 2").is_none());
+    }
+
+    #[test]
+    fn open_port_ip_tracer_form_registers_listener_backed_port() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        // {spawn, "trace_ip_drv 0 200 2"} -- ephemeral port (0).
+        let port_name = Term::tuple(vec![
+            atom_term("spawn"),
+            Term::binary(b"trace_ip_drv 0 200 2".to_vec()),
+        ]);
+        let opts = Term::cons(atom_term("eof"), Term::nil());
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("IP-tracer open_port must succeed");
+        let ReprView::Port(p) = result.view() else {
+            panic!("open_port must return a Port term");
+        };
+        assert!(
+            table.is_ip_tracer(p.inner().id()),
+            "the returned port must be a registered IP tracer, not an OS port"
+        );
+        // No OS child process was spawned for the IP tracer.
+        assert_eq!(table.len(), 0, "IP tracer is not an OS-backed port");
+    }
+
+    #[test]
+    fn open_port_non_ip_spawn_falls_through_to_shell() {
+        // A normal `{spawn, Cmd}` is unaffected by the IP-tracer recognition.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"echo hi".to_vec())]);
+        let port_term = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
+            .expect("normal spawn must still work");
+        assert!(matches!(port_term.view(), ReprView::Port(_)));
+        assert_eq!(table.len(), 1, "shell port is an OS-backed port");
     }
 
     #[test]

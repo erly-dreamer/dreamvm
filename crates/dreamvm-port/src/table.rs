@@ -206,6 +206,19 @@ impl PortTable {
         self.ip_tracers.contains_key(&port_id)
     }
 
+    /// The TCP port an IP-tracer is listening on (or connected through), if the
+    /// numeric ID names a registered IP tracer.
+    ///
+    /// For the ephemeral (`open_port({spawn, "trace_ip_drv 0 ..."})`) case this
+    /// is the OS-assigned port the remote `dbg:trace_client(ip, Host, PortNo)`
+    /// must connect to -- the OTP `$p` get-listen-port control message
+    /// (`trace_ip_drv.c:541`).
+    pub fn ip_tracer_local_port(&self, port_id: u64) -> Option<u16> {
+        self.ip_tracers
+            .get(&port_id)
+            .and_then(|t| t.local_port().ok())
+    }
+
     /// Flush every IP-tracer port's queued frames to its socket.
     ///
     /// Called by the scheduler after a dispatch slot (the same cadence as

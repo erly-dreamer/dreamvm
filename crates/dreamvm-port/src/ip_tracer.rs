@@ -64,7 +64,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 
 use dreamvm_term::Term;
 
@@ -150,22 +150,43 @@ impl QueuedFrame {
 // IpTracerPort
 // ---------------------------------------------------------------------------
 
+/// The socket side of an IP-tracer port: either still waiting for the remote
+/// `dbg:trace_client(ip, Host, PortNo)` to connect, or connected and streaming.
+///
+/// OTP's `trace_ip_drv` binds + listens at `start` (`FLAG_LISTEN_PORT`,
+/// `trace_ip_drv.c:326,341`) and accepts the client lazily on the listen
+/// socket's readiness, dropping the listen state once a client attaches
+/// (`trace_ip_drv.c:419-432`). DREAM mirrors that with this two-state enum: the
+/// queue fills while `Listening` (dbg always passes the `FILL_ALWAYS` flag, so
+/// events accumulate up to `QueueSize` before a client is present) and drains
+/// once `Connected`.
+enum Conn {
+    /// Bound + listening; no client has connected yet. The accept is attempted
+    /// (non-blocking) on each [`IpTracerPort::flush`].
+    Listening(TcpListener),
+    /// A client `dbg:trace_client` is connected; frames stream to this socket.
+    Connected(TcpStream),
+}
+
 /// An IP-tracer port: the framing engine + bounded drop-coalescing queue +
 /// non-blocking socket writer behind `dbg:trace_port(ip, ...)`.
 ///
 /// ## Lifecycle
 ///
-/// 1. A connected [`TcpStream`] is handed in at construction ([`Self::new`]).
-///    In a live node this is the socket accepted from the remote
-///    `dbg:trace_client(ip, Host, PortNo)` connect; the listener/accept wiring
-///    is the scheduler-side integration (see the crate scope doc's
-///    "Deferred" note).
+/// 1. The port is created over a bound TCP **listener** ([`Self::listen`], the
+///    `dbg:trace_port(ip, {PortNo, QueueSize})` path) or, in tests, directly
+///    over an already-connected socket ([`Self::new`]). In a live node the
+///    listener accepts the socket from the remote `dbg:trace_client(ip, Host,
+///    PortNo)` connect on the first [`Self::flush`] that finds a pending
+///    connection.
 /// 2. Each trace event calls [`Self::feed`] with the built trace `Term`. The
 ///    term is `term_to_binary`-serialized and enqueued as an `OP_BINARY`
-///    frame, or -- if the queue is full -- coalesced into a drop count.
-/// 3. [`Self::flush`] drains the queue to the socket with non-blocking writes,
-///    matching OTP's non-blocking driver semantics (a slow/absent reader
-///    cannot block the VM; excess events become drops).
+///    frame, or -- if the queue is full -- coalesced into a drop count. Events
+///    enqueue even before a client connects (OTP's `FILL_ALWAYS`).
+/// 3. [`Self::flush`] first accepts a pending client (transitioning out of the
+///    listen state), then drains the queue to the socket with non-blocking
+///    writes, matching OTP's non-blocking driver semantics (a slow/absent
+///    reader cannot block the VM; excess events become drops).
 ///
 /// ## Back-pressure model
 ///
@@ -174,10 +195,11 @@ impl QueuedFrame {
 /// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
 /// one if the tail is a binary). This is OTP's exact `enque_message` policy.
 pub struct IpTracerPort {
-    /// The connected socket to the remote `dbg:trace_client`. Set to
-    /// non-blocking so a stalled reader degrades to drops rather than blocking
-    /// the scheduler thread (OTP's driver does non-blocking `write`s).
-    sock: TcpStream,
+    /// The socket side: a listener awaiting the client, or the connected stream.
+    /// A connected stream is non-blocking so a stalled reader degrades to drops
+    /// rather than blocking the scheduler thread (OTP's driver does
+    /// non-blocking `write`s).
+    conn: Conn,
     /// Pending frames awaiting a socket write.
     queue: VecDeque<QueuedFrame>,
     /// Maximum number of queued records (`QueueSize`). Zero means "unbounded"
@@ -196,10 +218,43 @@ impl IpTracerPort {
     pub fn new(sock: TcpStream, queue_limit: usize) -> std::io::Result<Self> {
         sock.set_nonblocking(true)?;
         Ok(Self {
-            sock,
+            conn: Conn::Connected(sock),
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
         })
+    }
+
+    /// Build an IP-tracer port over a bound, listening TCP socket -- the
+    /// live-node `dbg:trace_port(ip, {PortNo, QueueSize})` path.
+    ///
+    /// `listener` is already bound to `PortNo` (0 = ephemeral) and put in
+    /// listening mode by the caller; this constructor switches it to
+    /// non-blocking so the lazy accept in [`Self::flush`] never blocks the
+    /// scheduler thread. Trace events enqueue immediately (OTP's `FILL_ALWAYS`)
+    /// and stream once the remote `dbg:trace_client` connects.
+    ///
+    /// OTP: `trace_ip_drv` `start` binds + listens (`trace_ip_drv.c:305-343`).
+    pub fn listen(listener: TcpListener, queue_limit: usize) -> std::io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            conn: Conn::Listening(listener),
+            queue: VecDeque::new(),
+            queue_limit: queue_limit.max(1),
+        })
+    }
+
+    /// The TCP port the listener (or connected socket's local end) is bound to.
+    ///
+    /// For the ephemeral (`PortNo == 0`) case this is the OS-assigned port the
+    /// remote `dbg:trace_client(ip, Host, PortNo)` must connect to -- the OTP
+    /// analogue of the driver's `$p` get-listen-port control message
+    /// (`trace_ip_drv.c:541`).
+    pub fn local_port(&self) -> std::io::Result<u16> {
+        let addr = match &self.conn {
+            Conn::Listening(l) => l.local_addr()?,
+            Conn::Connected(s) => s.local_addr()?,
+        };
+        Ok(addr.port())
     }
 
     /// Number of records currently queued (test/introspection aid).
@@ -251,7 +306,34 @@ impl IpTracerPort {
         }
     }
 
+    /// Accept a pending `dbg:trace_client` connection if the port is still
+    /// listening and a client is waiting, transitioning to the connected state.
+    ///
+    /// Non-blocking: a `WouldBlock` (no client yet) leaves the port listening
+    /// and is not an error. OTP: the listen socket's readiness triggers
+    /// `my_accept` and clears `FLAG_LISTEN_PORT` (`trace_ip_drv.c:419-432`).
+    fn try_accept(&mut self) -> std::io::Result<()> {
+        if let Conn::Listening(listener) = &self.conn {
+            match listener.accept() {
+                Ok((sock, _peer)) => {
+                    sock.set_nonblocking(true)?;
+                    self.conn = Conn::Connected(sock);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // No client connected yet; stay in listen mode.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Drain the queue to the socket with non-blocking writes.
+    ///
+    /// First accepts a pending `dbg:trace_client` connection (the lazy accept,
+    /// mirroring OTP's listen-socket readiness handler). While no client is
+    /// connected the queued frames are retained (OTP's `FILL_ALWAYS`) and
+    /// nothing is written.
     ///
     /// Returns the number of records written. A `WouldBlock` (the remote reader
     /// is not keeping up) stops the drain and leaves the remaining records
@@ -261,10 +343,15 @@ impl IpTracerPort {
     ///
     /// OTP: `trywrite` / the queued-write drain (`trace_ip_drv.c:757-779`).
     pub fn flush(&mut self) -> std::io::Result<usize> {
+        self.try_accept()?;
+        let Conn::Connected(sock) = &mut self.conn else {
+            // Still listening, no client yet: hold the queued frames.
+            return Ok(0);
+        };
         let mut written = 0;
         while let Some(frame) = self.queue.front() {
             let bytes = frame.to_wire();
-            match self.sock.write_all(&bytes) {
+            match sock.write_all(&bytes) {
                 Ok(()) => {
                     self.queue.pop_front();
                     written += 1;
@@ -424,6 +511,45 @@ mod tests {
         match client_read_term(&mut reader_sock) {
             Decoded::Term(t) => assert_eq!(t, send, "second frame decodes to the send term"),
             Decoded::Drop(_) => panic!("expected a binary frame, got a drop"),
+        }
+    }
+
+    /// The listener-backed port (the `dbg:trace_port(ip, {PortNo, QueueSize})`
+    /// path) holds queued frames while no client is connected, then accepts the
+    /// client lazily on `flush` and streams the buffered frames -- exactly the
+    /// `FILL_ALWAYS` + lazy-accept behaviour of OTP's `trace_ip_drv`.
+    #[test]
+    fn listen_backed_port_buffers_then_streams_on_client_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_no = listener.local_addr().unwrap().port();
+        let mut port = IpTracerPort::listen(listener, 64).unwrap();
+        assert_eq!(port.local_port().unwrap(), port_no);
+
+        // Feed events BEFORE any client connects: they buffer (FILL_ALWAYS).
+        let evt = Term::tuple(vec![atom("trace"), atom("call"), atom("buffered")]);
+        assert!(port.feed(&evt));
+        // A flush with no client writes nothing and keeps the frame queued.
+        assert_eq!(port.flush().unwrap(), 0, "no client yet: nothing written");
+        assert_eq!(port.queued(), 1, "frame retained while listening");
+
+        // The remote `dbg:trace_client(ip, Host, PortNo)` connects.
+        let mut client = TcpStream::connect(("127.0.0.1", port_no)).unwrap();
+
+        // The next flush accepts the client and streams the buffered frame.
+        let n = port.flush().unwrap();
+        assert_eq!(n, 1, "buffered frame streamed after accept");
+        match client_read_term(&mut client) {
+            Decoded::Term(t) => assert_eq!(t, evt, "client decodes the buffered trace term"),
+            Decoded::Drop(_) => panic!("expected the buffered binary frame"),
+        }
+
+        // A subsequent event flushes straight through now that we are connected.
+        let evt2 = Term::tuple(vec![atom("trace"), atom("send"), atom("live")]);
+        assert!(port.feed(&evt2));
+        assert_eq!(port.flush().unwrap(), 1);
+        match client_read_term(&mut client) {
+            Decoded::Term(t) => assert_eq!(t, evt2),
+            Decoded::Drop(_) => panic!("expected the live binary frame"),
         }
     }
 
