@@ -704,37 +704,42 @@ fn erl_symlink_bare_invocation_opens_shell() {
 // CB-0: named-boot resolver + CB-1 erlc launcher (differential against OTP)
 // ---------------------------------------------------------------------------
 
-/// CB-0 differential proof: `dream erlc <file>` makes the named-boot resolver
-/// resolve `-boot no_dot_erlang` to `$ROOT/bin/no_dot_erlang.boot` (OTP's
-/// `init.erl::get_boot/2` search) and the OTP boot script runs to completion
-/// on DREAM. The launcher (CB-1) consumes OTP's own `erl_compile.beam`
-/// (ADR 0012) -- it does not reimplement the compiler.
+/// CB-0 + CB-1 differential proof: `dream erlc <file>` makes the named-boot
+/// resolver resolve `-boot no_dot_erlang` to `$ROOT/bin/no_dot_erlang.boot`
+/// (OTP's `init.erl::get_boot/2` search), the OTP boot script runs to
+/// completion on DREAM, and the consumed-OTP compiler (`erl_compile.beam`,
+/// ADR 0012 -- not a reimplementation) writes a real `.beam` to disk.
 ///
-/// ## What this asserts (CB-0, the chunk that is DONE)
+/// ## What this asserts
 ///
-/// The combined output contains `.boot script complete`: the resolver found
-/// the named boot file and the `BootExecutor` walked all 21 instructions
-/// (prim_load + kernelProcess + apply), including starting `code_server` /
-/// `kernel_sup`, without wedging. Two faithful fixes made this reachable:
-///   1. the boot driver now treats a kernelProcess returning `ignore` as a
-///      benign skip (OTP `init.erl::new_kernelpid/3` matches `{_Name,ignore}`;
-///      `heart:start/0` returns `ignore` when `-heart` is unset);
-///   2. the `erl_prim_loader` loader config is seeded
-///      (`persistent_term:put(erl_prim_loader, {efile, undefined})`) the way
-///      the C emulator does before `init`, so `code_server:init/3`'s
-///      `erl_prim_loader:get_loader_config/0` answers instead of `badarg`.
+/// 1. CB-0 -- the combined output contains `.boot script complete`: the
+///    resolver found the named boot file and the `BootExecutor` walked all 21
+///    instructions (prim_load + kernelProcess + apply), including starting
+///    `code_server` / `kernel_sup`, without wedging. Two faithful fixes made
+///    this reachable:
+///      - the boot driver treats a kernelProcess returning `ignore` as a
+///        benign skip (OTP `init.erl::new_kernelpid/3` matches `{_Name,ignore}`;
+///        `heart:start/0` returns `ignore` when `-heart` is unset);
+///      - the `erl_prim_loader` loader config is seeded
+///        (`persistent_term:put(erl_prim_loader, {efile, undefined})`) the way
+///        the C emulator does before `init`, so `code_server:init/3`'s
+///        `erl_prim_loader:get_loader_config/0` answers instead of `badarg`.
+/// 2. CB-1 -- `dream erlc` exits 0 and a `.beam` lands next to the source.
+///    The compile worker (`erl_compile:compile_cmdline1/1`) does
+///    `group_leader(whereis(standard_error), self())`; once the kernel IO
+///    tree registers `standard_error` (logged as "kernel IO tree
+///    registered") that no longer `badarg`s and the compile completes.
 ///
-/// ## What this does NOT yet assert (CB-1, BLOCKED)
+/// ## Why assert the produced `.beam`, not a trace substring
 ///
-/// A produced `.beam` on disk. After the boot completes, `erl_compile:
-/// compile_cmdline1/1` spawns the compile worker, which calls
-/// `whereis(standard_error)` + `group_leader(StdError, self())`. DREAM's
-/// kernel boot does not register the `standard_error` IO process, so
-/// `group_leader(undefined, _)` raises `badarg` and the compile aborts before
-/// writing output. That is a kernel-IO-process-tree substrate gap (the
-/// `user`/`standard_error`/`user_drv` surface), tracked separately -- not part
-/// of CB-0/CB-1's launcher+resolver scope. When the IO tree lands, this test
-/// gets a follow-up assertion that the `.beam` is produced and loads.
+/// An earlier revision grepped the captured stderr for the literal
+/// `erl_compile` to "prove" dispatch. That string is only present when the
+/// boot emits it at a particular log level, so the test passed under
+/// `cargo test --workspace` (which sets the env that surfaces it) and failed
+/// in isolation -- a flaky, timing-/log-level-sensitive assertion on
+/// incidental output. The deterministic contract is the *outcome*: a `.beam`
+/// on disk, exit 0 -- the same shape the sibling `dream_erlc_compile.rs`
+/// asserts. The compiled module is loaded under OTP `erl` to prove it is real.
 #[test]
 fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
     let Some(otp_root) = mise_otp_root() else {
@@ -787,10 +792,43 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
         combined.contains(".boot script complete"),
         "expected the no_dot_erlang boot script to complete (CB-0); got:\n{combined}"
     );
-    // CB-0 proof: the compiler entry point was actually reached (the boot
-    // dispatched `erl_compile:compile_cmdline`), not skipped.
+
+    // CB-1 proof: the compile actually ran. Assert the outcome -- exit 0 and a
+    // `.beam` next to the source -- rather than grepping the log stream for an
+    // `erl_compile` substring (which is incidental, log-level-dependent output
+    // and made this test flaky in isolation while green under --workspace).
     assert!(
-        combined.contains("erl_compile"),
-        "expected the boot to dispatch erl_compile:compile_cmdline; got:\n{combined}"
+        out.status.success(),
+        "dream erlc exited non-zero ({:?}); got:\n{combined}",
+        out.status
+    );
+    let beam = scratch.path().join("cb_probe.beam");
+    assert!(
+        beam.is_file(),
+        "dream erlc did not write {}; the kernel IO tree (standard_error) \
+         must be registered so erl_compile's group_leader(whereis(standard_error)) \
+         does not badarg. Boot output:\n{combined}",
+        beam.display()
+    );
+
+    // The produced `.beam` is a real, loadable module: run it under OTP `erl`
+    // and confirm cb_probe:answer() returns 42.
+    let probe = Command::new(otp_root.join("bin/erl"))
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(scratch.path())
+        .arg("-eval")
+        .arg("io:format(\"~p~n\", [cb_probe:answer()]), halt().")
+        .output()
+        .expect("spawn OTP erl to load the dream-compiled beam");
+    assert!(
+        probe.status.success(),
+        "OTP erl failed to load the dream-compiled cb_probe.beam: stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim(),
+        "42",
+        "dream-compiled cb_probe:answer() did not return 42 under OTP"
     );
 }
