@@ -1,10 +1,13 @@
 # 0014: Multi-scheduler runtime -- N dedicated scheduler threads over a shared `Arc<Environment>`
 
 Status: Accepted -- IMPLEMENTED (R1-R6 landed; the multi-scheduler runtime is
-COMPLETE, with two scoped follow-ons noted in `multi-scheduler-runtime.md`
-"After R6": cross-table migration / steal-on-idle work-pulling, and the
-`DistInboxRouter` N-shard cross-node fan-out)
-Date: 2026-06-12
+COMPLETE). The cross-table migration / steal-on-idle work-pulling follow-on
+now has a committed design (`docs/design/scheduler-migration.md`, the M1-M5
+chunk series) -- see the "Amendment (migration)" section below for the
+ownership decision that discharges the "After R6" deferral. The
+`DistInboxRouter` N-shard cross-node fan-out remains the one open follow-on
+noted in `multi-scheduler-runtime.md` "After R6".
+Date: 2026-06-12 (amended 2026-06-13: migration ownership decision)
 
 ## Context
 
@@ -220,8 +223,84 @@ on (option (a)).** Specifically:
   `worker_threads = CPU count` is likely oversized once BEAM execution
   moves off the tokio pool; tuned at R6.
 
+## Amendment (migration): the cross-table process-migration ownership model
+
+*Added 2026-06-13. Discharges the "Steal-on-idle is not OTP's full
+`check_balance`" / "cross-table migration is the documented post-R6
+follow-on" deferral recorded in this ADR's "Negative / risks accepted"
+and in `multi-scheduler-runtime.md` "After R6". The full design is
+`docs/design/scheduler-migration.md` (the M1-M5 chunk series); this
+amendment records the load-bearing ownership decision so the ADR stays
+the authority on it. No landed decision changes; this fills the one
+reserved seam (the "sharded override consulted only after migration"
+named in Decision point 3).*
+
+R6 distributes load by **placement** (independent process trees seeded
+across the N schedulers via the home-by-pid-id resolver); a process
+never moves between schedulers. Dynamic balancing -- an idle scheduler
+pulling work off a busy one (steal-on-idle, the R3 `Stealer` seam's
+purpose) -- requires *migrating* a process across two scheduler tables.
+DREAM's `Process` (lifecycle) lives by value in the owning scheduler's
+`ProcessTable`, and its `Task` (interp state) lives by value in the
+owning scheduler's `Pool`; a run-queue entry is only a pid. So a steal
+is not OTP's atomic `p->run_queue` CAS (`erl_process.h:2702`,
+`erts_try_change_runq_proc`) -- OTP's proc is a shared, ref-counted heap
+struct, only the scheduling re-homes -- but a **physical cross-thread
+move of two owned records**.
+
+**Decision: migration is move-via-inbox, not shared-structure.** A
+migration is a new `CrossSchedSignal` variant: the thief (idle scheduler)
+sends a `MigrateRequest` onto the victim's R2 inbox; the victim, at its
+own slot boundary under its own `&mut`, removes the `Process` from its
+`ProcessTable` and the `Task` from its `Pool`, packs them into a handoff
+envelope, and enqueues it onto the thief's inbox; the thief installs them
+under its own `&mut` at its next slot boundary. The records travel by
+value over the same MPSC `Channel` the R2 signal inbox uses (`Process`
+and `Task` are already `Send`). This **preserves this ADR's central
+invariant verbatim** -- a process lives in exactly one scheduler's table,
+every `&mut Process` runs on its owner, cross-scheduler effects are an
+enqueue onto the destination applied under its `&mut` (Decision point 3,
+Consequences "process placement and the `&mut self.table` boundary"). The
+migration *is* a signal whose payload happens to be a process; it adds no
+new concurrency primitive.
+
+The alternative -- making `Process`/`Task` live in a shared
+`DashMap<Pid, Mutex<Process>>` so migration becomes a cheap re-home tag
+(OTP's model) -- is **rejected** on the same grounds this ADR rejected
+option (b) for the runtime: it re-introduces the per-process lock OTP
+keeps off the hot path (the interpreter's per-instruction `get_mut`), it
+un-lands the by-value `ProcessTable` every R1-R6 seam assumes, and it
+re-pays on the common case a cost the inbox already eliminated to "save"
+on an event (migration) that is rare by construction. Owned-by-value
+tables are *why* the rest of the VM is lock-free; migration pays the
+one-time record move so the interpreter never pays a lock.
+
+**The reserved override directory ships with M1.** Decision point 3
+reserved "a sharded override consulted only after migration." Migration
+makes it load-bearing: a migrated process no longer lives where
+`pid.id() % N` says, so `home_of` consults a sharded
+`pid -> scheduler` override (empty until the first migration, written
+only at migration, scrubbed at exit) after the pure resolver. A signal
+that races a migration (routed to the old home after the victim packed
+the process) is forwarded one hop to the new home rather than dropped --
+the migration analogue of OTP's proxy-process forward (`erl_process.c:6460`)
+without a standing proxy object. The per-sender FIFO invariant (this
+ADR's invariant #2, "including across migration") holds via the
+slot-boundary-pack discipline (a process is packed only between slots,
+never mid-slot) plus the single-receiver-inbox FIFO; loom harness #6
+(deferred at R6 with "there is no migration-flush code path to model
+yet") models it directly. The steal *policy* (steal half the victim's
+lower-priority lane, capped; anti-thrash guards) follows OTP's
+`try_steal_task_from_victim` (`erl_process.c:4468`); the full periodic
+`check_balance` push (`erl_process.c:4894`) stays deferred behind the
+fairness oracle (the M4 producer/consumer fixture is its named,
+reproducible trigger). See `docs/design/scheduler-migration.md`.
+
 ## References
 
+- `docs/design/scheduler-migration.md` -- the migration + work-stealing
+  design (the M1-M5 chunk series; the move-via-inbox ownership decision,
+  the override directory, the steal/balance policy, the fairness oracle).
 - `docs/design/multi-scheduler-runtime.md` -- the full architecture +
   roadmap (this ADR is the core commitment).
 - `docs/design/scheduler-environment-decomposition.md` -- the
