@@ -1853,6 +1853,28 @@ pub fn bif_monotonic_time_0() -> Result<Term, Exception> {
 // resolves to the same unit (`erts_internal:perf_counter_unit() = 1000000000`).
 const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
 
+/// Extract an i64 from an integer `Time` argument, accepting both the
+/// immediate small-int and the boxed-bignum representations.
+///
+/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
+/// range is stored as a boxed `BigInt` and viewed as [`ReprView::BigInt`], not
+/// [`ReprView::Int`]. `convert_time_unit/3`'s `Time` argument is routinely such
+/// a value: `os:system_time()` returns native-unit nanoseconds (~1.78e18 as of
+/// 2025), which exceeds `1 << 60` (~1.15e18) and so boxes as a bignum. Matching
+/// only `ReprView::Int` therefore badarg'd on the `ssl_pem_cache:init/1` boot
+/// path (the regression this guards). A bignum genuinely outside i64 range is
+/// rejected as `badarg` -- the flooring-division arithmetic is defined on i64,
+/// and no real native-time value approaches `i64::MAX` nanoseconds (~292 years).
+fn time_int_arg(t: &Term) -> Result<i64, Exception> {
+    match t.view() {
+        ReprView::Int(n) => Ok(n),
+        ReprView::BigInt(n) => {
+            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 /// Resolve a time-unit term to its frequency in Hz, per OTP's
 /// `convert_time_unit/3` unit table (`erlang.erl`):
 ///
@@ -2204,10 +2226,7 @@ pub fn bif_convert_time_unit_3(
     from_unit: Term,
     to_unit: Term,
 ) -> Result<Term, Exception> {
-    let t = match time.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    let t = time_int_arg(&time)?;
     let from_hz = time_unit_hz(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
     let to_hz = time_unit_hz(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
     Ok(Term::int(convert_time(t, from_hz, to_hz)))
