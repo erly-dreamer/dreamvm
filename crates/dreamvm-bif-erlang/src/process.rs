@@ -1286,11 +1286,7 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     let mod_idx_for_trace = mod_idx.clone();
     let fun_idx_for_trace = fun_idx.clone();
     let intent = if fun_arity == 0 {
-        SpawnIntent::Mfa {
-            module: mod_idx,
-            function: fun_idx,
-            args: env,
-        }
+        SpawnIntent::mfa(mod_idx, fun_idx, env)
     } else {
         SpawnIntent::BadArityFun { closure: fun_term }
     };
@@ -1439,11 +1435,7 @@ fn bif_spawn_link_1(
 
     // Record the spawn intent: dispatch the closure body with its captured env.
     if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent::Mfa {
-            module: mod_idx,
-            function: fun_idx,
-            args: env,
-        });
+        proc.spawn_intent = Some(SpawnIntent::mfa(mod_idx, fun_idx, env));
     }
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
@@ -1509,11 +1501,11 @@ fn spawn_mfa(
 
     // Record the spawn intent.
     if let Some(proc) = table.get_mut(&erl_pid) {
-        proc.spawn_intent = Some(SpawnIntent::Mfa {
-            module: module_idx.clone(),
-            function: func_idx.clone(),
-            args: spawn_args.clone(),
-        });
+        proc.spawn_intent = Some(SpawnIntent::mfa(
+            module_idx.clone(),
+            func_idx.clone(),
+            spawn_args.clone(),
+        ));
     }
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
@@ -1603,11 +1595,7 @@ fn bif_erts_internal_spawn_system_process(
     // Set the system_process flag and record the spawn intent.
     if let Some(proc) = table.get_mut(&erl_pid) {
         proc.flags.system_process = true;
-        proc.spawn_intent = Some(SpawnIntent::Mfa {
-            module: module_idx,
-            function: func_idx,
-            args: spawn_args,
-        });
+        proc.spawn_intent = Some(SpawnIntent::mfa(module_idx, func_idx, spawn_args));
     }
 
     // Chain B: emit spawn trace if the parent has TRACE_PROCS set.
@@ -1777,11 +1765,7 @@ fn bif_spawn_opt_4(
     let spawn_args = collect_list(&args_term);
 
     if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent::Mfa {
-            module: module_idx,
-            function: func_idx,
-            args: spawn_args,
-        });
+        proc.spawn_intent = Some(SpawnIntent::mfa(module_idx, func_idx, spawn_args));
     }
 
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
@@ -1980,11 +1964,7 @@ fn bif_spawn_opt_2(
         // Direct dispatch into the closure's defining function with the
         // captured environment loaded as initial registers. (Or the
         // `{M, F}` form's `M:F()` direct call.)
-        SpawnIntent::Mfa {
-            module: mod_idx,
-            function: fun_idx,
-            args: env,
-        }
+        SpawnIntent::mfa(mod_idx, fun_idx, env)
     } else {
         // Arity-mismatched fun: spawn must succeed (return the child pid)
         // and the child must crash with `{badarity, {Fun, []}}` on its

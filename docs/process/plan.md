@@ -235,27 +235,39 @@ R-series sequencing:
    flip; flip-OFF is byte-identical (persistent_term oracle + full flip-OFF
    workspace green); `just gate` green.
 
-   **The flip STILL stays default-OFF, on ONE measured reason: inets x2** (9.11.8
-   + the 9.11.8a perf correction). With the C5 fix the full `dreamvm` differential
-   under the flip is **52 of 54**: `inets_probe` + `inets_with_active_check`
-   SIGSEGV deterministically, AND fail identically on the clean base (the C5 fix
-   neither caused nor fixed them; the C3 53/54 count was optimistic -- its
-   line-counting missed the two SIGSEGV crashes that never print a `test result`
-   line; see 9.11.7a). Every mailbox path funnels through `push_with_token` (which
-   already off-heaps), so inets is a deeper relocation bug in an httpd-boot term
-   shape -- its own C6 pass. **The perf lever IS real and reproduces** (9.11.8a
-   corrects the C5 "perf is flat" mismeasurement): a fresh release OFF-vs-ON
-   measurement at HEAD, output verified byte-identical by `cmp`, shows sieve
-   N=2000 240->10ms (~24x) and sieve N=10000 **23901->88ms (~270x)** -- the
-   structural-`=:=` GC-spine O(N^2) blowup the collector removes; ring/fib flat
-   (dispatch/bignum-bound, as predicted). ADR-0009's >=20% is met with huge
-   headroom (a flip-OFF sieve N=10000 is a 24-SECOND structural-GC walk; the C5
-   pass's 95/95ms reading almost certainly timed two same-config binaries).
-   **C6 (the inets relocation UAF, same instrumented bisection method) is the SOLE
-   remaining gate; when the differential reaches 54/54, C4 (the default flip)
-   ships unchanged from the design (the perf re-confirm is done and green).** Full
+   **C6 (9.11.9) closed the SIGSEGV class: 52 -> 53/54, ZERO crashes.** The two
+   inets SIGSEGVs were TWO distinct escape/root UAFs, root-caused by a
+   `DREAM_GC_LEAK`-bisection + dangle/reclaim-range instrumentation and FIXED:
+   (1) **spawn-args escape** -- `SpawnIntent::Mfa` held the spawner's arena cons
+   cells, but the spawner's slot-boundary GC runs BEFORE the spawn-intent drain,
+   so the child read freed cells; fixed by detaching the args off-heap at intent
+   construction (`SpawnIntent::mfa`, OTP `erl_create_process` `copy_struct`),
+   routed through all 6 BIF sites + the dist-spawn path; (2) **y-stack rooting
+   gap** -- `y_gc_extent` rooted only `[..max(y_top, catch_depth)]`, but a `Return`
+   restoring `caller_y_top` (or a catch unwind) brings LIVE latent slots above
+   `y_top` back into scope in a deep call chain (proc_lib/gen_server/supervisor);
+   fixed by rooting the ENTIRE y_stack under the flip (the X-register full-file
+   analogue, 9.10.1). Plus a defensive trap-resume off-heap detach. ALL byte-
+   identical flip-OFF (`copy_into`==`clone`). `inets_with_active_check` now PASSES;
+   the differential is **53/54 with ZERO SIGSEGV** (`tcp_active_once_probe` is a
+   pre-existing flaky socket-delivery race, fails ~1/3 on the clean base too). Miri
+   collector suite 19/0 UB-clean post-fix.
+
+   **The flip STAYS default-OFF on ONE remaining MEASURED reason: `inets_probe` is
+   now a NON-crashing behavioural divergence** -- a distinct, deeper reclaim UAF
+   where a TRANSIENT reader (never a gathered GC root: the post-scan root verifier
+   is clean, no un-rooted young register/stack slot, no gathered-root-into-prior-
+   reclaimed-range) reads a bulk-reclaimed young cell on a path between GCs (prime
+   suspects: a term captured inside an opaque trap future, or reconstructed from
+   non-root storage in the deep http-parse path). It is NOT an escape/root the
+   rootset can cover -- its own focused chunk with a producer-side trace (catch the
+   WRITE, not the read). **The perf lever IS real and reproduces** (9.11.8a): sieve
+   N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**; ring/fib flat.
+   ADR-0009's >=20% met with huge headroom. **The flip stays default-OFF on this
+   one precisely-characterised non-crashing divergence; when it closes (54/54), C4
+   (the default flip) ships unchanged from the design (perf re-confirm done).** Full
    record in `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7
-   + 9.11.8 + 9.11.8a.
+   + 9.11.8 + 9.11.8a + 9.11.9.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

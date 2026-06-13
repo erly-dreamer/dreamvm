@@ -2185,6 +2185,14 @@ impl Scheduler {
                 std::task::Poll::Ready(Ok(result)) => {
                     proc.pending_trap = None;
                     proc.status = ProcessStatus::Runnable;
+                    // C4 flip: the trap future built `result` OUTSIDE any process
+                    // slot (no `current_arena` installed during the poll), so its
+                    // cons cells are heap-independent `Box`-RAII -- safe to hand
+                    // to the resuming process. Detach off-heap to make the
+                    // ownership explicit and uniform with the other cross-boundary
+                    // escapes (design section 3); flip-OFF this is `clone`, so the
+                    // default build is byte-identical.
+                    let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
                     if let Some(task) = self.pool.get_task_mut(&pid) {
                         task.interp.x_regs[0] = result;
                     }
@@ -2198,6 +2206,16 @@ impl Scheduler {
                 std::task::Poll::Ready(Err(exc)) => {
                     proc.pending_trap = None;
                     proc.status = ProcessStatus::Runnable;
+                    // Detach the exception's terms off-heap (as for the Ok arm).
+                    // `detach_from_arena` is `unsafe-arena`-gated (a no-op-shaped
+                    // deep copy otherwise), so the detach is feature-gated; the
+                    // flip-OFF build keeps the exception as-is (byte-identical).
+                    #[cfg(feature = "unsafe-arena")]
+                    let exc = {
+                        let mut exc = exc;
+                        exc.detach_from_arena();
+                        exc
+                    };
                     if let Some(task) = self.pool.get_task_mut(&pid) {
                         task.interp.exception = Some(exc);
                     }

@@ -20,18 +20,34 @@ DESIGN (section 9.11) and **C3 (the `Arc<Boxed>` refcount swap) is BUILT (sectio
 copying minor collector is value-preserving, instrument-proven) -- it was a
 missing cross-boundary off-heap copy in `persistent_term:put` (the section-3.3
 discipline ETS/message-send already follow, applied one store wider). The 54th
-binary is closed.** **The flip nonetheless STAYS default-OFF on ONE MEASURED
-reason: `inets_probe` + `inets_with_active_check` SIGSEGV under the flip on the
-clean base -- a DISTINCT, pre-existing relocation UAF (C6), so the differential is
-52/54, not 54/54.** The C3 pass's binary *count* (53/54) was optimistic -- its
+binary is closed.** **C6 (section 9.11.9) then root-caused the two inets SIGSEGVs
+as TWO distinct escape/root UAFs and FIXED both: (1) the spawn-args escape --
+`SpawnIntent::Mfa` stored the spawner's arena cons cells, and the spawner's
+slot-boundary GC runs BEFORE the spawn-intent drain, so the child read freed
+cells; fixed by detaching the args off-heap at intent construction
+(`SpawnIntent::mfa`), the OTP `erl_create_process` `copy_struct` discipline. (2)
+the y-stack rooting gap -- `y_gc_extent` rooted only `[..max(y_top, catch_depth)]`,
+but a deep call chain (proc_lib/gen_server/supervisor) leaves LIVE values in
+latent slots ABOVE `y_top` that a `Return`/catch unwind restores; fixed by rooting
+the ENTIRE y_stack under the flip (the X-register full-file conservative analogue,
+9.10.1). Both fixes are byte-identical flip-OFF (`copy_into`==`clone`). The
+result: ALL SIGSEGVs are GONE -- `inets_with_active_check` PASSES, the full
+differential is now 53/54 with ZERO crashes (was 52/54 + 2 SIGSEGV).** **The flip
+STAYS default-OFF on ONE remaining MEASURED reason: `inets_probe` is now a
+NON-crashing behavioural divergence -- a residual reclaim UAF where a TRANSIENT
+reader (never a gathered GC root, confirmed by a post-scan dangle verifier) reads a
+bulk-reclaimed young cell. It is a distinct, deeper long-tail item (a non-root
+transient holder, not an escape/root the rootset can cover), requiring its own
+focused chunk.** The C3 pass's binary *count* (53/54) was optimistic -- its
 line-counting missed the two SIGSEGV crashes that never print a `test result` line
 (9.11.7a corrects the count to <=51 pre-C5, 52 post-C5). But the **perf lever is
 real and reproduces decisively**: a fresh release OFF-vs-ON measurement at this HEAD
 (byte-identical output verified by `cmp`) shows sieve N=2000 240ms->10ms (~24x) and
 sieve N=10000 **23901ms->88ms (~270x)** -- the structural-`=:=` GC-spine O(N^2)
 blowup the collector removes. ADR-0009's >=20% is met with huge headroom. The C5
-pass's "perf is flat" claim was a mismeasurement, retracted in 9.11.8a. **C6 (the
-inets relocation UAF) is the SOLE remaining gate before C4 default-ON.**
+pass's "perf is flat" claim was a mismeasurement, retracted in 9.11.8a. **C6 closed
+the SIGSEGV class (52->53/54); ONE non-crashing divergence (`inets_probe`,
+transient-reader reclaim UAF) is the SOLE remaining gate before C4 default-ON.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -2941,6 +2957,89 @@ O(N^2) GC-spine residual the whole doc targets); reading it as 95ms is impossibl
 unless both timed binaries were the same config. The ADR-0009 >=20% bar is met with
 orders of magnitude of headroom. The ONLY remaining gate before C4 (default-ON) is
 C6 (the inets x2 relocation UAF).
+
+##### 9.11.9 C6 -- the inets SIGSEGVs root-caused as TWO escape/root UAFs + FIXED; SIGSEGV class GONE (52->53/54); one non-crashing divergence remains
+
+A focused C6 pass (2026-06-13) reproduced both inets SIGSEGVs under the flip,
+root-caused them by gdb backtrace + an instrumented dangle/reclaim-range scan, and
+FIXED both. They were NOT one bug -- they were two distinct escape/root UAFs of the
+exact class section 3 governs, each on a path the other 52 binaries do not hit.
+
+**The instrumentation method (banked).** A `DREAM_GC_LEAK` toggle (skip the
+from-space `bulk_reclaim`) was the decisive bisector: under LEAK the inets test
+PASSES, proving the crash is a *reclaim* UAF -- a live holder reading freed young
+slab memory (in plain mode the freed slab is reused -> a reserved-tag `classify`
+panic / null-`Arc` SIGSEGV; under LEAK the cell keeps its valid data). A
+`DREAM_GC_OFF` toggle (skip GC) also passed (confirming GC-relocation, not a
+non-GC difference); `DREAM_GC_NO_MAJOR`/`MAJOR_ONLY` localised it to the minor
+path; `DREAM_GC_NO_RECLAIM` (skip `reclaim_dead`) did NOT fix it (so not a
+premature boxed-payload drop -- it is the cons bulk-discard). A pre-GC dangle scan
+of the full register file + y_stack (flagging slots pointing into the young
+from-space outside the rooted extent) and a post-scan verifier (deep-walking the
+gathered roots for any residual young pointer) pinpointed each holder.
+
+**Bug 1 -- the spawn-args escape (closed `inets_with_active_check` + half of
+`inets_probe`'s SIGSEGV).** Backtrace: `proc_lib` reading a register holding a
+`TAG_MOVED` (`0x7`) forwarding word. Root cause: `erlang:spawn*` /
+`proc_lib:spawn*` recorded a `SpawnIntent::Mfa { args, .. }` holding the SPAWNER's
+arena cons cells (the closure env / the args list), but `drain_spawn_intents`
+(which installs the args into the CHILD via `set_args`) runs at the END of the
+slot, AFTER the spawner's slot-boundary GC (`run_one` order: GC then spawn drain).
+The spawn-intent args are NOT a GC root, so the spawner's minor GC
+relocated/bulk-reclaimed them, and the child's `set_args` (a word-copy `clone`
+under the flip) installed dangling words. **Fix:** detach the args off-heap at
+intent construction -- a new `SpawnIntent::mfa(module, function, args)` constructor
+(`dreamvm-process`) `copy_into(Arena::off_heap())`s each arg, routed through by all
+six BIF construction sites + the dist-spawn path. This is OTP's `erl_create_process`
+behaviour (the spawn args are `copy_struct`'d into the new process, not aliased
+from the spawner's heap), and the same cross-process-boundary discipline as
+message-send / ETS / persistent_term (section 3).
+
+**Bug 2 -- the y-stack rooting gap (closed the rest of `inets_probe`'s SIGSEGV --
+which then surfaced bug 3 below).** After bug 1, the dangle scan showed live cons
+cells in y_stack slots ABOVE `y_gc_extent` (= `max(y_top, catch_depth)`). Root
+cause: a `Return` restores the caller's saved `caller_y_top`, which can EXCEED the
+callee's current `y_top` (the trim-before-`call_last` partial-deallocation pattern,
+see `ReturnFrame`), and a catch unwind can lift `y_top` back over latent slots; in
+a deep call chain (proc_lib/gen_server/supervisor -- the inets boot) those latent
+slots hold LIVE values the rootset dropped, so they were bulk-reclaimed and the
+post-return read dangled. Under the structural-`=:=` snapshot model this was
+harmless (RAII owned the cell); under the copying trace it is a UAF. **Fix:** root
+the ENTIRE allocated y_stack under the flip (`y_gc_extent = y_stack.len()`) and do
+NOT truncate it -- the exact live extent at an arbitrary slot-boundary GC point is
+not recoverable from `y_top`+catch+caller_y_top alone, so DREAM does what OTP does
+(root the whole stack region `[p->stop, STACK_START)`), conservatively keeping a
+latent-but-dead cell alive (the X-register full-file analogue, 9.10.1). Flip-OFF
+keeps the original `max(y_top, catch_depth)` extent (byte-identical default).
+
+**Also closed (defensive, same class): the trap-resume escape.**
+`resume_completed_traps` installed the trap future's result `Term` directly into
+`x_regs[0]` (and the exception into `interp.exception`) with no off-heap detach;
+both now `copy_into(off_heap)` / `detach_from_arena`, uniform with the other
+cross-boundary escapes. Byte-identical flip-OFF.
+
+**Outcome: the SIGSEGV class is ELIMINATED.** Full `dreamvm` differential under
+the flip (no diagnostics, `--no-fail-fast`): **53/54, ZERO SIGSEGV** (was 52/54 + 2
+deterministic SIGSEGVs). `inets_with_active_check` PASSES. (`tcp_active_once_probe`
+is a PRE-EXISTING flaky active-mode socket-delivery ordering race -- it fails ~1/3
+on the CLEAN base under the flip too, unrelated to GC/C6.)
+
+**The ONE remaining failure -- `inets_probe` -- is now a NON-crashing behavioural
+divergence, a distinct deeper residual.** It is STILL a reclaim UAF (LEAK passes),
+in `http_request`'s `select_val` on a register. But the post-scan root verifier is
+CLEAN (every gathered root points out of young after the scan), the pre-GC dangle
+scan finds NO un-rooted young register/stack slot, and a "gathered root points into
+a prior-reclaimed range" check never fires. So the holder is a **TRANSIENT reader
+that is never a gathered GC root** -- it reads a bulk-reclaimed young cell on a path
+between GCs without the slot ever being in the rootset (not an escape/root the
+rootset can cover; the prime remaining suspects are a transient captured inside an
+opaque trap future or a value reconstructed from non-root storage in the deep
+http-parse path). This needs its own focused chunk with a producer-side trace
+(catch the WRITE of the doomed pointer, not the read). **The flip stays default-OFF
+on this one measured, precisely-characterised reason** -- per the arc's discipline
+("measured + blocked precisely beats a forced unsound default"). The two landed
+escape/root fixes are sound, OTP-faithful, byte-identical flip-OFF, and move the
+differential 52->53/54 with the entire SIGSEGV (silent-corruption) class removed.
 
 ---
 

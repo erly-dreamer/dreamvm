@@ -1213,7 +1213,33 @@ impl Scheduler {
                         .map(|f| f.y_stack_depth as usize)
                         .max()
                         .unwrap_or(0);
+                    #[cfg_attr(feature = "unsafe-arena", allow(unused_variables))]
                     let extent = task.interp.y_top.max(catch_depth);
+                    // C4 copying-collector flip (C6): root the ENTIRE allocated
+                    // y_stack, not just `[..max(y_top, catch_depth)]`. The `y_top`
+                    // watermark tracks the CURRENT frame, but a deep call chain
+                    // (proc_lib / gen_server / supervisor -- the inets boot)
+                    // leaves live values in LATENT slots ABOVE `y_top`: a `Return`
+                    // restores the caller's saved `caller_y_top` (which can exceed
+                    // the callee's `y_top` -- the partial-deallocation /
+                    // trim-before-call_last pattern, see `ReturnFrame`), and a
+                    // catch unwind can lift `y_top` back over latent slots. The
+                    // exact live extent at an arbitrary slot-boundary GC point is
+                    // not recoverable from `y_top` + catch alone. Under the
+                    // structural-`=:=` snapshot model an un-rooted-but-live Y slot
+                    // was harmless (RAII owned the cell); under the copying trace
+                    // it is a use-after-free -- the cell is bulk-reclaimed and the
+                    // post-return / post-unwind read dereferences a freed slot.
+                    // OTP roots the whole stack region `[p->stop, STACK_START)`
+                    // (design section 2.1 rootset); DREAM does the same here.
+                    // Conservatively keeping a latent-but-dead cell alive (a minor
+                    // memory over-approximation, like the X-register full-file
+                    // scan, 9.10.1) is correct against a silent UAF. Paired with
+                    // NOT truncating y_stack under the flip (below). Flip-OFF
+                    // keeps the original `max(y_top, catch_depth)` extent, so the
+                    // shipped default build is byte-identical.
+                    #[cfg(feature = "unsafe-arena")]
+                    let extent = task.interp.y_stack.len();
                     extent.min(task.interp.y_stack.len())
                 })
                 .unwrap_or(0);
@@ -1659,6 +1685,16 @@ impl Scheduler {
             // "current" for processes that grow the Y-stack once then
             // shrink.  The y_stack.len() >= y_top invariant is preserved
             // because y_gc_extent >= y_top by construction.
+            //
+            // C4 copying-collector flip: do NOT truncate. Under the flip
+            // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
+            // latent slot above `y_top` can hold a live cell a later return /
+            // catch brings back -- the C6 fix above), so the latent slots are
+            // GC roots and must not be dropped. Truncating a rooted slot would
+            // discard a live cell the trace just relocated. The "max-seen ->
+            // current" shrink optimisation is given up under the flip (a minor
+            // memory over-approximation, paired with the full-stack rooting).
+            #[cfg(not(feature = "unsafe-arena"))]
             if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                 task.interp.y_stack.truncate(y_gc_extent);
             }

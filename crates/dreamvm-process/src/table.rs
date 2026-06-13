@@ -1561,11 +1561,9 @@ impl ProcessTable {
         };
 
         if let Some(proc) = self.processes.get_mut(&child) {
-            proc.spawn_intent = Some(crate::process::SpawnIntent::Mfa {
-                module,
-                function,
-                args,
-            });
+            // Detach the args off-heap (see `SpawnIntent::mfa`): the child runs
+            // them on its first slot, after this process's GC may have run.
+            proc.spawn_intent = Some(crate::process::SpawnIntent::mfa(module, function, args));
             // The wire frame carries the requester's group leader; the child
             // runs under it, same as a local spawn inheriting the parent's GL.
             // OTP: `dist.c` SPAWN_REQUEST sets `so.group_leader = gl`;

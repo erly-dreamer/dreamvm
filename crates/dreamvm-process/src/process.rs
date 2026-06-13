@@ -1107,6 +1107,42 @@ pub enum SpawnIntent {
 }
 
 impl SpawnIntent {
+    /// Build an [`SpawnIntent::Mfa`], DETACHING each argument into the
+    /// heap-independent off-heap (`Box`-RAII) cons form.
+    ///
+    /// This is a cross-process boundary (the args are built in the SPAWNING
+    /// process's young arena, but the intent outlives the spawner's slot and
+    /// is installed into the CHILD's registers later by `drain_spawn_intents`).
+    /// Under the C4 copying collector (`unsafe-arena`) the spawner's
+    /// slot-boundary GC runs BEFORE the spawn-intent drain, so an arg left
+    /// pointing into the spawner's young `Region` is relocated / bulk-reclaimed
+    /// out from under the still-pending intent -- a use-after-free the child
+    /// then reads as a dangling / forwarded (`TAG_MOVED`) word. Detaching
+    /// off-heap at construction makes the args immortal `Box`-RAII cons cells
+    /// that no process GC ever relocates, exactly the boundary discipline ETS /
+    /// persistent_term / message-send follow (design section 3 in
+    /// `docs/design/c4-copying-collector.md`). This mirrors OTP's
+    /// `erl_create_process`, which `copy_struct`s the spawn args into the new
+    /// process rather than aliasing the spawner's heap (`erl_process.c`).
+    ///
+    /// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a plain
+    /// arg clone and the shipped default build is byte-identical.
+    pub fn mfa(
+        module: dreamvm_term::AtomIndex,
+        function: dreamvm_term::AtomIndex,
+        args: Vec<dreamvm_term::Term>,
+    ) -> SpawnIntent {
+        let args = args
+            .into_iter()
+            .map(|a| a.copy_into(&mut dreamvm_term::Arena::off_heap()))
+            .collect();
+        SpawnIntent::Mfa {
+            module,
+            function,
+            args,
+        }
+    }
+
     /// The module atom this intent targets (when one applies). Used by
     /// the code server's purge orchestration to find processes pending
     /// dispatch into a soon-to-be-replaced module. `BadArityFun` intents
