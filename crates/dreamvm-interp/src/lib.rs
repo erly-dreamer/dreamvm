@@ -16804,18 +16804,40 @@ fn drain_signals(
                 let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     // A link-propagated exit (DOP_EXIT or local link death,
                     // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
-                    // is still present in this process's link set. OTP looks the
-                    // link up (`erts_link_tree_lookup`) and, if it is gone,
-                    // ignores AND destroys the signal -- no death, no
-                    // `{'EXIT',...}` message (`erl_proc_sig_queue.c:4674-4682`,
-                    // `if (!lnk) ignore = destroy = !0;`). When the link is
-                    // present it is removed before delivery
+                    // is still ACTIVE in this process's link set. OTP looks the
+                    // link up (`erts_link_tree_lookup`) and ignores AND destroys
+                    // the signal -- no death, no `{'EXIT',...}` message -- in
+                    // EITHER of two cases (`erl_proc_sig_queue.c:4674-4685`):
+                    //
+                    //   1. the link is gone (`if (!lnk) ignore = destroy = !0;`);
+                    //   2. the link is present but `unlinking` is set, i.e. this
+                    //      process called `unlink(from)` and is awaiting the ack
+                    //      (`if (((ErtsILink *) lnk)->unlinking)
+                    //        ignore = destroy = !0; /* No longer active */`).
+                    //
+                    // Case 2 is the unlink-before-kill BEAM-compat invariant:
+                    // `unlink/1` severs the caller's half from the caller's view
+                    // immediately (it sets `unlinking` without deleting the link
+                    // from the tree, `bif.c::unlink_1`), so a `kill` exit walking
+                    // back over the now-severed link must be discarded -- the
+                    // caller stays alive and never propagates the kill onward to
+                    // its other links. Without this, the caller dies `killed` and
+                    // cascades the kill onto every still-linked sibling.
+                    //
+                    // When the link IS active OTP removes it before delivery
                     // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
                     // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
                     // link set; it always applies.
-                    if link_exit && !proc.links.remove(from.inner()) {
-                        // Stale link: the signal has no effect. Continue draining.
-                        continue;
+                    if link_exit {
+                        let unlinking = proc.links_unlinking.contains_key(from.inner());
+                        let had_link = proc.links.remove(from.inner());
+                        if !had_link || unlinking {
+                            // Stale or severed link: the signal has no effect.
+                            // The peer is now dead, so no UnlinkAck will ever
+                            // arrive; drop the in-flight unlink bookkeeping too.
+                            proc.links_unlinking.remove(from.inner());
+                            continue;
+                        }
                     }
                     SignalDispatch::deliver_exit_signal_with_token(
                         proc,
@@ -24311,6 +24333,106 @@ mod tests {
         assert_eq!(
             mailbox_len, 0,
             "stale link death must not deliver an EXIT message"
+        );
+    }
+
+    /// Unlink-before-kill BEAM-compat invariant: a link-propagated kill
+    /// (`link_exit = true`, `reason = Kill`) whose `from` pid IS still in the
+    /// receiver's link set but is currently being unlinked (an entry in
+    /// `links_unlinking`) must be DROPPED -- the non-trapping receiver survives,
+    /// receives no `{'EXIT', ...}` message, and its stale link + in-flight
+    /// `links_unlinking` bookkeeping are cleaned up (the peer is dead so no
+    /// `UnlinkAck` will ever arrive).
+    ///
+    /// This is the regression that surfaced while proving R2: a non-trapping
+    /// caller doing `spawn_link(P)`, `unlink(P)`, `exit(P, kill)` kept the link
+    /// active until the async ack drained, so the `kill` walked back over the
+    /// (logically severed) link and killed the caller -- which then cascaded
+    /// the kill onto every still-linked sibling. C BEAM discards it.
+    ///
+    /// OTP `handle_exit_signal` for `op == ERTS_SIG_Q_OP_EXIT_LINKED` looks the
+    /// link up and, when `((ErtsILink *) lnk)->unlinking` is set, sets
+    /// `ignore = destroy = !0` ("No longer active",
+    /// `erl_proc_sig_queue.c:4682-4685`). `bif.c::unlink_1` sets
+    /// `ilnk->unlinking` WITHOUT deleting the link from the tree, so the link is
+    /// present-but-unlinking at the instant the kill arrives.
+    ///
+    /// Without the fix the receiver (non-trapping) terminates with an exit-class
+    /// `Exception`, so this test fails -- proving the bug, then the fix.
+    #[test]
+    fn link_exit_for_unlinking_link_is_dropped() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let sender = make_signal_sender_pid();
+
+        // Receiver does NOT trap exits. It IS still linked to `sender` (the link
+        // is not deleted until the ack drains) but has an `links_unlinking`
+        // entry for it -- exactly the state `unlink(sender)` leaves behind while
+        // the async ack is in flight. Queue a link-propagated KILL from sender
+        // (its death walking back over the link).
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.links.insert(sender.inner().clone());
+            proc.links_unlinking.insert(sender.inner().clone(), 1);
+            proc.push_signal(Signal::Exit {
+                from: sender.clone(),
+                reason: ExitReason::Kill,
+                link_exit: true,
+                normal_kills: false,
+                trace_token: None,
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        );
+
+        // The severed-link kill must be dropped: the non-trapping receiver
+        // survives and parks on its empty mailbox. It must NOT terminate.
+        assert!(
+            matches!(result, Err(InterpError::WaitingForMessage { .. })),
+            "kill over a severed (unlinking) link must be dropped: receiver should \
+             park waiting, got {result:?}"
+        );
+
+        let proc = ctx
+            .table
+            .get(&caller_erl_pid)
+            .expect("receiver must be alive");
+        // No `{'EXIT', ...}` message delivered (kill never converts for a
+        // non-trapping process anyway, but a stale link must not even reach
+        // the delivery arm).
+        assert_eq!(
+            proc.mailbox.len(),
+            0,
+            "severed-link kill must not deliver any message"
+        );
+        // The stale link is cleaned up (the peer is dead).
+        assert!(
+            !proc.links.contains(sender.inner()),
+            "the dead peer's link must be removed after the dropped kill"
+        );
+        // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
+        assert!(
+            !proc.links_unlinking.contains_key(sender.inner()),
+            "the links_unlinking entry must be cleared once the peer is dead"
         );
     }
 

@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T12:10:26Z"
-git_commit   = "60ac7cc9692c7137d8b1004c5dd42c7e4d5baf3f"
+generated_at = "2026-06-13T12:36:30Z"
+git_commit   = "9580bb32106b09357b7c6df78abc381eb87fc546"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -151,6 +151,7 @@ trace_sos_events = "f08701fb3c2ab2efc7aaff09fca54229abb57997051aac650f71d3579e53
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
 try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
 unlink_ack_protocol = "636d6d7bd5c853f098ff63d4794af7d73707743b7a797e9db03af91bebae8ee7"
+unlink_kill_sever = "ea595c95ea7ed3541ac4da8643ecd431f5f800614b17d523d97e238a0b502b6c"
 update_record_test = "74036d6eb852861f1a48fa832e3af1ebdd2d0aff872584a5a386efb6fe7ea789"
 wait_timeout_test = "1e9801d2de6d4c70c3a5dfac929e5aeecf8d42ce9067d42b97f73e0ba4aa36bf"
 writable_binary = "a1dfa91d2cea9304aab786d859837606407393f12858736b5f612028dbd0abbc"

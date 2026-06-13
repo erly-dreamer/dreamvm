@@ -124,6 +124,38 @@ fn unlink_ack_protocol_passes() {
     assert_pass(&result, "unlink_ack_protocol");
 }
 
+/// Unlink-before-kill BEAM-compat regression -- end-to-end differential.
+///
+/// A NON-TRAPPING caller (`run/0`) does `spawn_link(P)`, `unlink(P)`, makes `P`
+/// die with reason `kill`, then `spawn_link(P2)`. The caller must SURVIVE and
+/// `P2` must stay alive. On C BEAM `unlink/1` severs the caller's half of the
+/// link from the caller's view immediately, so a `kill` exit propagated back
+/// over the now-severed link is discarded; the caller lives and `P2` lives.
+///
+/// This is the differential half: the SAME `.beam` fixture returns `pass` on
+/// OTP 29.0.1 (the `mise.toml` pin) and must return `pass` on DREAM. It pins
+/// the user-observable outcome.
+///
+/// The DETERMINISTIC failing-test-first proof of the underlying fix lives in
+/// `dreamvm_interp`'s `link_exit_for_unlinking_link_is_dropped`: it sets up the
+/// exact divergent signal state (the link present + `links_unlinking` set + an
+/// `EXIT_LINKED` kill queued) and asserts the receiver is NOT killed. That race
+/// ordering -- the peer dying while still holding the link, after the caller
+/// has set `unlinking` -- cannot be forced through this cooperative-scheduler
+/// fixture (P drains the queued `Unlink` at its receive boundary before it dies,
+/// which severs the link on P's side too, so no kill propagates back), so the
+/// interp test carries the regression burden.
+///
+/// OTP authority: `erl_proc_sig_queue.c` exit-signal handler -- for an
+/// `ERTS_SIG_Q_OP_EXIT_LINKED` signal, `if (((ErtsILink *) lnk)->unlinking)
+/// ignore = destroy = !0; /* No longer active */` (OTP 29 lines 4682-4685);
+/// `bif.c::unlink_1` sets `ilnk->unlinking` without deleting the link.
+#[test]
+fn unlink_then_kill_does_not_reach_caller() {
+    let result = run_fixture("unlink_kill_sever");
+    assert_pass(&result, "unlink_kill_sever");
+}
+
 // ---------------------------------------------------------------------------
 // process_flag(max_heap_size) -- unit-level enforcement
 // ---------------------------------------------------------------------------

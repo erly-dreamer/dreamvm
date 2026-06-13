@@ -534,6 +534,14 @@ static G6_STATEM_TIMEOUTS_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_ti
 /// OTP `bif.c::unlink_1` + `erl_proc_sig_queue.c` UNLINK / UNLINK_ACK drain.
 static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_protocol.beam");
 
+/// Unlink-before-kill BEAM-compat regression: a non-trapping caller does
+/// `spawn_link(P)`, `unlink(P)`, `exit(P, kill)`, then `spawn_link(P2)`. The
+/// caller must SURVIVE -- per OTP, `unlink/1` severs the caller's half of the
+/// link from the caller's view immediately, so the `kill` exit propagated back
+/// over the now-severed link is discarded. OTP `erl_proc_sig_queue.c`
+/// exit-signal handler: `unlinking` link -> `ignore = destroy = 1`.
+static UNLINK_KILL_SEVER_BEAM: &[u8] = include_bytes!("../fixtures/unlink_kill_sever.beam");
+
 /// error_handler flag: set process_flag(error_handler, M); call undefined function.
 /// OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
 static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
@@ -1032,6 +1040,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
         // v0.6 process-model fixtures.
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
+        "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
@@ -1346,6 +1355,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trim_test",
         "try_catch_test",
         "unlink_ack_protocol",
+        "unlink_kill_sever",
         "update_record_test",
         "wait_timeout_test",
         "writable_binary",

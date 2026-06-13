@@ -849,25 +849,6 @@ across other clusters. This section names them as a coherent set.
   proven by `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`
   (binary-clean on-disk round-trip + bare `error` for a missing path).
 
-## Exit-signal / async-unlink fidelity
-
-- **`unlink(P), exit(P, kill)` mis-routes the `killed` signal to the
-  caller.** Surfaced while proving R2 (release-handling sys-chain).
-  A non-trapping process that does `spawn_link(P)`, `unlink(P)`,
-  `exit(P, kill)` then `spawn_link(P2)` dies itself with reason
-  `killed` on DREAM; on C BEAM the caller is unaffected and `P2` is
-  alive. C BEAM's `erlang:unlink/1` removes the caller's half of the
-  link immediately, so a `kill` exit signal arriving back from `P`
-  over the (now-severed) link is discarded; DREAM's async-unlink /
-  exit-signal walk still propagates it to the caller. Likely lives in
-  `dreamvm-process` (`links` / `links_unlinking` + the exit-signal
-  walk in `table.rs`). BEAM-compat divergence; write the failing
-  repro test first (minimal: the four-step spawn/unlink/kill/spawn
-  sequence asserting the caller survives and `P2` is alive), then fix
-  the unlink-before-kill ordering. Cite
-  `erts/emulator/beam/erl_process.c` (link/unlink signal handling) +
-  the OTP async-unlink protocol (`UNLINK_ACK`).
-
 ## Cluster semantics doc
 
 - **`code:atomic_load/1` cluster meaning** -- "atomic" is single-
