@@ -585,7 +585,7 @@ impl HoBifTable {
         process: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
-    ) -> Result<Term, Exception> {
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         use crate::higher_order::{
             lists_filtermap_2_ho, lists_merge_3_ho, lists_sort_2_ho, lists_umerge_3_ho,
             lists_usort_2_ho, lists_zipwith_3_ho, lists_zipwith3_4_ho,

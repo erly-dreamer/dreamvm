@@ -419,3 +419,217 @@ fn maps_fold_empty() {
         "maps:fold/3 on empty map must return initial accumulator"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #54 yieldable native HO BIFs (trap+resume). RESULTS must be byte-identical
+// to OTP 29.0.1 (verified in the fixture comments) -- the migration only
+// changes WHEN control returns to the scheduler, never WHAT value is produced.
+// These entries pass before and after the trap+resume conversion (the sync
+// fallback and the trap path compute the same values), which is the
+// differential regression guarantee (ADR 0008).
+// ---------------------------------------------------------------------------
+
+/// Helper: extract a fixed-arity tuple's elements.
+fn as_tuple(t: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+    match t.view() {
+        ReprView::Tuple(elems) => elems.to_vec(),
+        _ => panic!("expected tuple, got {t:?}"),
+    }
+}
+
+#[test]
+fn lists_sort2_ascending() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_sort2_ascending")),
+        vec![1, 2, 3, 4, 5]
+    );
+}
+
+#[test]
+fn lists_sort2_reverse() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_sort2_reverse")),
+        vec![5, 4, 3, 2, 1]
+    );
+}
+
+/// Stability: ties keep input order. The fixture sorts {Key, Tag} pairs by Key;
+/// the tags must preserve input order among equal keys.
+#[test]
+fn lists_sort2_stable_ties() {
+    let mut vm = build_vm();
+    let result = run(&mut vm, "lists_sort2_stable_ties");
+    // Expected [{1,b},{1,d},{2,a},{2,c}] -- read the (key, tag) pairs.
+    let pairs: Vec<(i64, String)> = list_to_vec_pairs(&result);
+    assert_eq!(
+        pairs,
+        vec![
+            (1, "b".into()),
+            (1, "d".into()),
+            (2, "a".into()),
+            (2, "c".into())
+        ],
+        "merge-sort must be stable: equal keys keep input order"
+    );
+}
+
+/// Read a proper list of `{Int, Atom}` tuples.
+fn list_to_vec_pairs(t: &dreamvm_term::Term) -> Vec<(i64, String)> {
+    let mut v = Vec::new();
+    let mut cur = t;
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(h, tl) => {
+                let elems = as_tuple(h);
+                v.push((as_int(&elems[0]), as_atom(&elems[1])));
+                cur = tl;
+            }
+            other => panic!("expected proper list, got {other:?}"),
+        }
+    }
+    v
+}
+
+#[test]
+fn lists_sort2_empty() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_sort2_empty")),
+        Vec::<i64>::new()
+    );
+}
+
+#[test]
+fn lists_usort2_dedup() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_usort2_dedup")),
+        vec![1, 2, 3]
+    );
+}
+
+#[test]
+fn lists_usort2_singleton() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_usort2_singleton")),
+        vec![7]
+    );
+}
+
+#[test]
+fn lists_merge3_disjoint() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_merge3_disjoint")),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+}
+
+#[test]
+fn lists_merge3_stable_ties() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_merge3_stable_ties")),
+        vec![3, 4, 5, 5],
+        "merge stability: equal elements take from L1 first"
+    );
+}
+
+#[test]
+fn lists_umerge3_dedup() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_umerge3_dedup")),
+        vec![1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn lists_filtermap2_mixed() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_filtermap2_mixed")),
+        vec![20, 40],
+        "filtermap {{true,V}} and false arms"
+    );
+}
+
+#[test]
+fn lists_filtermap2_keep_true() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_filtermap2_keep_true")),
+        vec![1, 2, 3],
+        "filtermap bare-true keep-unchanged arm"
+    );
+}
+
+#[test]
+fn lists_zipwith3_pairs() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_zipwith3_pairs")),
+        vec![11, 22, 33]
+    );
+}
+
+#[test]
+fn lists_zipwith34_triples() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "lists_zipwith34_triples")),
+        vec![111, 222]
+    );
+}
+
+#[test]
+fn maps_merge_with3_collide() {
+    let mut vm = build_vm();
+    let elems = as_tuple(&run(&mut vm, "maps_merge_with3_collide"));
+    // {V1, V2, V3} for keys 1,2,3 -- key 2 collides: 20+5=25.
+    assert_eq!(
+        (as_int(&elems[0]), as_int(&elems[1]), as_int(&elems[2])),
+        (10, 25, 30)
+    );
+}
+
+#[test]
+fn maps_merge_with3_disjoint() {
+    let mut vm = build_vm();
+    assert_eq!(
+        as_int(&run(&mut vm, "maps_merge_with3_disjoint")),
+        2,
+        "disjoint merge_with: no combiner call, size 2"
+    );
+}
+
+#[test]
+fn maps_intersect_with3_shared() {
+    let mut vm = build_vm();
+    let elems = as_tuple(&run(&mut vm, "maps_intersect_with3_shared"));
+    // {V2, V3, size} -- products of shared keys 2,3.
+    assert_eq!(
+        (as_int(&elems[0]), as_int(&elems[1]), as_int(&elems[2])),
+        (60, 120, 2)
+    );
+}
+
+#[test]
+fn maps_intersect_with3_empty() {
+    let mut vm = build_vm();
+    assert_eq!(as_int(&run(&mut vm, "maps_intersect_with3_empty")), 0);
+}
+
+#[test]
+fn maps_iterator2_fun_keys() {
+    let mut vm = build_vm();
+    assert_eq!(
+        list_to_vec(&run(&mut vm, "maps_iterator2_fun_keys")),
+        vec![1, 2, 3],
+        "maps:iterator/2 fun-order returns [SortedKeys | Map]"
+    );
+}

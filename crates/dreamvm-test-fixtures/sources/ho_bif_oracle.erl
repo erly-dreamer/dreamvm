@@ -44,7 +44,26 @@
     maps_filter_keeps_large/0,
     maps_filter_empty_result/0,
     maps_fold_sum_values/0,
-    maps_fold_empty/0
+    maps_fold_empty/0,
+    %% #54 yieldable native HO BIFs -- one entry per continuation group.
+    lists_sort2_ascending/0,
+    lists_sort2_reverse/0,
+    lists_sort2_stable_ties/0,
+    lists_sort2_empty/0,
+    lists_usort2_dedup/0,
+    lists_usort2_singleton/0,
+    lists_merge3_disjoint/0,
+    lists_merge3_stable_ties/0,
+    lists_umerge3_dedup/0,
+    lists_filtermap2_mixed/0,
+    lists_filtermap2_keep_true/0,
+    lists_zipwith3_pairs/0,
+    lists_zipwith34_triples/0,
+    maps_merge_with3_collide/0,
+    maps_merge_with3_disjoint/0,
+    maps_intersect_with3_shared/0,
+    maps_intersect_with3_empty/0,
+    maps_iterator2_fun_keys/0
 ]).
 
 %% lists:map/2 -- apply fun element-wise.
@@ -180,3 +199,106 @@ maps_fold_sum_values() ->
 %% maps:fold(fun(_K, V, Acc) -> Acc + V end, 42, #{}) = 42
 maps_fold_empty() ->
     maps:fold(fun(_K, V, Acc) -> Acc + V end, 42, #{}).
+
+%% ---------------------------------------------------------------------------
+%% #54 yieldable native HO BIFs. RESULTS verified against OTP 29.0.1; the
+%% trap+resume migration must keep these byte-identical (only yield timing
+%% changes). One entry per continuation group + the SHARP-EDGE cases
+%% (stability ties, dedup, the {true,V}/true/false filtermap arms, collision
+%% vs disjoint keyed combiners, the [Keys|Map] iterator-fun shape).
+%% ---------------------------------------------------------------------------
+
+%% lists:sort(fun(A,B)->A=<B end,[3,1,2,5,4]) = [1,2,3,4,5]
+lists_sort2_ascending() ->
+    lists:sort(fun(A, B) -> A =< B end, [3, 1, 2, 5, 4]).
+
+%% lists:sort(fun(A,B)->A>=B end,[3,1,2,5,4]) = [5,4,3,2,1]
+lists_sort2_reverse() ->
+    lists:sort(fun(A, B) -> A >= B end, [3, 1, 2, 5, 4]).
+
+%% Stable sort: ties keep input order. Sort pairs by first element.
+%% lists:sort(fun({A,_},{B,_})->A=<B end,[{2,a},{1,b},{2,c},{1,d}])
+%%   = [{1,b},{1,d},{2,a},{2,c}]
+lists_sort2_stable_ties() ->
+    lists:sort(
+        fun({A, _}, {B, _}) -> A =< B end,
+        [{2, a}, {1, b}, {2, c}, {1, d}]
+    ).
+
+%% lists:sort(fun(A,B)->A=<B end,[]) = []
+lists_sort2_empty() ->
+    lists:sort(fun(A, B) -> A =< B end, []).
+
+%% lists:usort(fun(A,B)->A=<B end,[3,1,2,1,3,2]) = [1,2,3]
+lists_usort2_dedup() ->
+    lists:usort(fun(A, B) -> A =< B end, [3, 1, 2, 1, 3, 2]).
+
+%% lists:usort(fun(A,B)->A=<B end,[7]) = [7]  (the n<=1 short-circuit)
+lists_usort2_singleton() ->
+    lists:usort(fun(A, B) -> A =< B end, [7]).
+
+%% lists:merge(fun(A,B)->A=<B end,[1,3,5],[2,4,6]) = [1,2,3,4,5,6]
+lists_merge3_disjoint() ->
+    lists:merge(fun(A, B) -> A =< B end, [1, 3, 5], [2, 4, 6]).
+
+%% Merge stability: equal elements take L1 first.
+%% lists:merge(fun(A,B)->A=<B end,[3,5],[4,5]) = [3,4,5,5]
+lists_merge3_stable_ties() ->
+    lists:merge(fun(A, B) -> A =< B end, [3, 5], [4, 5]).
+
+%% lists:umerge(fun(A,B)->A=<B end,[1,2,3],[2,3,4]) = [1,2,3,4]
+lists_umerge3_dedup() ->
+    lists:umerge(fun(A, B) -> A =< B end, [1, 2, 3], [2, 3, 4]).
+
+%% filtermap with all three arms exercised:
+%% even -> {true, X*10}; odd -> false. [1,2,3,4,5] = [20,40]
+lists_filtermap2_mixed() ->
+    lists:filtermap(
+        fun(X) when X rem 2 =:= 0 -> {true, X * 10};
+           (_) -> false
+        end,
+        [1, 2, 3, 4, 5]
+    ).
+
+%% filtermap keep-unchanged arm: fun returns bare `true`.
+%% lists:filtermap(fun(_)->true end,[1,2,3]) = [1,2,3]
+lists_filtermap2_keep_true() ->
+    lists:filtermap(fun(_) -> true end, [1, 2, 3]).
+
+%% lists:zipwith(fun(X,Y)->X+Y end,[1,2,3],[10,20,30]) = [11,22,33]
+lists_zipwith3_pairs() ->
+    lists:zipwith(fun(X, Y) -> X + Y end, [1, 2, 3], [10, 20, 30]).
+
+%% lists:zipwith3(fun(X,Y,Z)->X+Y+Z end,[1,2],[10,20],[100,200]) = [111,222]
+lists_zipwith34_triples() ->
+    lists:zipwith3(fun(X, Y, Z) -> X + Y + Z end, [1, 2], [10, 20], [100, 200]).
+
+%% maps:merge_with collision: key 2 in both -> 20+5=25.
+%% Returns {V1, V2, V3} for keys 1,2,3 = {10, 25, 30}.
+maps_merge_with3_collide() ->
+    M = maps:merge_with(fun(_K, V1, V2) -> V1 + V2 end, #{1 => 10, 2 => 20}, #{2 => 5, 3 => 30}),
+    {maps:get(1, M), maps:get(2, M), maps:get(3, M)}.
+
+%% maps:merge_with disjoint: no combiner call, size 2.
+maps_merge_with3_disjoint() ->
+    M = maps:merge_with(fun(_K, V1, V2) -> V1 + V2 end, #{1 => 10}, #{2 => 20}),
+    map_size(M).
+
+%% maps:intersect_with shared keys 2,3 -> products. {V2, V3, size}.
+maps_intersect_with3_shared() ->
+    M = maps:intersect_with(
+        fun(_K, V1, V2) -> V1 * V2 end,
+        #{1 => 10, 2 => 20, 3 => 30},
+        #{2 => 3, 3 => 4}
+    ),
+    {maps:get(2, M), maps:get(3, M), map_size(M)}.
+
+%% maps:intersect_with disjoint -> empty map (size 0).
+maps_intersect_with3_empty() ->
+    map_size(maps:intersect_with(fun(_K, V1, V2) -> V1 * V2 end, #{1 => 10}, #{2 => 20})).
+
+%% maps:iterator(M, Fun) fun-order returns [SortedKeys | Map]; return the keys.
+%% maps:iterator(#{3=>c,1=>a,2=>b}, fun(A,B)->A=<B end) -> [[1,2,3] | Map].
+maps_iterator2_fun_keys() ->
+    [Keys | _] = maps:iterator(#{3 => c, 1 => a, 2 => b}, fun(A, B) -> A =< B end),
+    Keys.

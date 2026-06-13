@@ -49,6 +49,7 @@
 mod construction;
 mod dispatch;
 mod higher_order;
+mod ho_drivers;
 mod key;
 mod search;
 mod sequence;
@@ -56,4 +57,8 @@ mod sort;
 
 pub use dispatch::{
     BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,
+};
+pub use higher_order::{
+    resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
+    resume_lists_zipwith3, start_resumable_sort,
 };

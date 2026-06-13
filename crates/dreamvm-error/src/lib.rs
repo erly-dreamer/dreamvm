@@ -64,6 +64,94 @@ pub enum EtsFoldKind {
     Right,
 }
 
+/// The two-call dedup state for `lists:umerge/3` and `lists:usort/2`.
+///
+/// OTP defines two elements as equal under an ordering fun iff
+/// `Fun(Last, Elem)` AND `Fun(Elem, Last)` are both `true`. Each call is a
+/// distinct dispatch step that may yield *between* the two, so the first
+/// result (`le`) is carried across the yield in `sub`. Plain data; the driver
+/// lives in `dreamvm-bif-lists`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DedupState {
+    /// Index into the merged/sorted source Vec being scanned for duplicates.
+    pub dedup_idx: usize,
+    /// Survivors accumulated so far (first of each equivalence class).
+    pub result: Vec<dreamvm_term::Term>,
+    /// Which of the two equivalence comparator calls is in flight.
+    pub sub: DedupSub,
+}
+
+/// Which comparator call of the two-call equivalence check is outstanding.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DedupSub {
+    /// Awaiting `Fun(last, elem)` -- the first of the equivalence pair.
+    AwaitLe,
+    /// Awaiting `Fun(elem, last)` -- carries the result of `Fun(last, elem)`.
+    AwaitGe {
+        /// Result of the first comparator call (`Fun(last, elem)`).
+        le: bool,
+    },
+}
+
+/// Phase of a `lists:merge/3` / `lists:umerge/3` two-pointer merge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergePhase {
+    /// Plain merge: when both cursors are consumed, emit `out` and finish.
+    Merge,
+    /// `umerge/3` dedup pass over the merged Vec (`out`).
+    Dedup(DedupState),
+}
+
+/// Bottom-up merge-sort control state for `lists:sort/2`, `lists:usort/2`,
+/// and `maps:iterator/2` (fun-order).
+///
+/// Plain data so it can live in `dreamvm-error` alongside the continuation
+/// enum; the `start`/`step` driver methods are inherent impls in
+/// `dreamvm-bif-lists` (which already depends on `dreamvm-error`). The driver
+/// mirrors the synchronous `merge_sort_by_fun` bottom-up sort exactly, so the
+/// resumable path produces a byte-identical ordering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeSortState {
+    /// Source Vec for the current pass.
+    pub src: Vec<dreamvm_term::Term>,
+    /// Scratch buffer the current pass merges into.
+    pub buf: Vec<dreamvm_term::Term>,
+    /// Total element count (constant across passes).
+    pub n: usize,
+    /// Current run width (1, 2, 4, ...); the sort is done when `width >= n`.
+    pub width: usize,
+    /// Current run-pair offset within this pass.
+    pub i: usize,
+    /// Inner `merge_slices` left-run start (absolute index into `src`).
+    pub left: usize,
+    /// Inner `merge_slices` boundary between the two runs.
+    pub mid: usize,
+    /// Inner `merge_slices` right-run end (exclusive).
+    pub right: usize,
+    /// Inner cursor into the left run.
+    pub ai: usize,
+    /// Inner cursor into the right run.
+    pub bi: usize,
+    /// Inner write cursor into `buf`.
+    pub di: usize,
+}
+
+/// Post-sort handling for `ListsSort`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SortPost {
+    /// `lists:sort/2`: return the sorted list.
+    Plain,
+    /// `lists:usort/2`: dedup pass after the sort (reuses `DedupState`).
+    /// `None` until the sort completes and the dedup pass is initialised.
+    Usort(Option<DedupState>),
+    /// `maps:iterator/2` fun-order: wrap as `[SortedKeys | Map]`.
+    MapsIterator {
+        /// The original map, threaded so the resume hook can build the
+        /// `[SortedKeys | Map]` improper list.
+        map: dreamvm_term::Term,
+    },
+}
+
 /// Typed continuation for a higher-order BIF that has called `apply_fun` and
 /// needs to resume after the closure parks (receive / yield / async trap).
 ///
@@ -117,6 +205,114 @@ pub enum ApplyFunContinuation {
         fun_term: dreamvm_term::Term,
         /// Traversal direction (informational; objects are pre-ordered).
         kind: EtsFoldKind,
+    },
+    /// `lists:filtermap/2` -- single-list linear filter+map. `Fun(Elem)` is
+    /// called once per element; the result (`false` / `true` / `{true, V}`)
+    /// is scrutinised in the resume hook.
+    ListsFiltermap {
+        /// Source elements (snapshot at BIF entry).
+        input: Vec<dreamvm_term::Term>,
+        /// Next index to dispatch. The in-flight call is for `pending_elem`.
+        next_idx: usize,
+        /// Accumulated output.
+        out: Vec<dreamvm_term::Term>,
+        /// The `Elem` whose `Fun(Elem)` is in flight (needed for `true` /
+        /// `{true, V}` arms on resume).
+        pending_elem: dreamvm_term::Term,
+        /// The user-supplied fun term.
+        fun_term: dreamvm_term::Term,
+    },
+    /// `lists:zipwith/3` -- two-list element-wise map. `Fun(X, Y)` per index.
+    ListsZipwith {
+        /// First input list (snapshot at BIF entry).
+        xs: Vec<dreamvm_term::Term>,
+        /// Second input list (same length as `xs`, checked at entry).
+        ys: Vec<dreamvm_term::Term>,
+        /// Next index to dispatch.
+        next_idx: usize,
+        /// Accumulated output.
+        out: Vec<dreamvm_term::Term>,
+        /// The user-supplied fun term.
+        fun_term: dreamvm_term::Term,
+    },
+    /// `lists:zipwith3/4` -- three-list element-wise map. `Fun(X, Y, Z)`.
+    ListsZipwith3 {
+        /// First input list.
+        xs: Vec<dreamvm_term::Term>,
+        /// Second input list.
+        ys: Vec<dreamvm_term::Term>,
+        /// Third input list.
+        zs: Vec<dreamvm_term::Term>,
+        /// Next index to dispatch.
+        next_idx: usize,
+        /// Accumulated output.
+        out: Vec<dreamvm_term::Term>,
+        /// The user-supplied fun term.
+        fun_term: dreamvm_term::Term,
+    },
+    /// `lists:merge/3` and `lists:umerge/3` -- two-pointer comparator merge.
+    /// The comparator result is consumed on resume to decide the advance.
+    ListsMerge {
+        /// First pre-sorted list.
+        a: Vec<dreamvm_term::Term>,
+        /// Second pre-sorted list.
+        b: Vec<dreamvm_term::Term>,
+        /// Cursor into `a`.
+        ai: usize,
+        /// Cursor into `b`.
+        bi: usize,
+        /// Merged output so far (also the dedup source in the umerge phase).
+        out: Vec<dreamvm_term::Term>,
+        /// The ordering fun.
+        fun_term: dreamvm_term::Term,
+        /// `true` for `umerge/3` (dedup pass follows the merge); `false` for
+        /// plain `merge/3`. Needed in the merge phase because the
+        /// merge-vs-dedup transition happens on cursor exhaustion.
+        dedup: bool,
+        /// `Merge` for the two-pointer pass; `Dedup` for the umerge/3 dedup.
+        phase: MergePhase,
+    },
+    /// `lists:sort/2`, `lists:usort/2`, `maps:iterator/2` (fun-order) --
+    /// comparator merge-sort. The bottom-up control state is a single owned
+    /// struct so the continuation enum stays readable.
+    ListsSort {
+        /// Bottom-up merge-sort control state + inner merge cursors.
+        state: MergeSortState,
+        /// The ordering fun.
+        fun_term: dreamvm_term::Term,
+        /// What to do once the sort completes.
+        post: SortPost,
+    },
+    /// `maps:merge_with/3` -- combiner over colliding keys.
+    MapsMergeWith {
+        /// Result pairs (sorted), seeded with map1 + all non-colliding map2
+        /// keys; `result[idx]` is spliced on each resume.
+        result: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
+        /// Pending collisions: `(idx_in_result, key, v1, v2)` in iteration
+        /// order. The combiner is called `Fun(key, v1, v2)`.
+        collisions: Vec<(
+            usize,
+            dreamvm_term::Term,
+            dreamvm_term::Term,
+            dreamvm_term::Term,
+        )>,
+        /// Next collision index to combine. The in-flight call is for
+        /// `collisions[next_idx - 1]`.
+        next_idx: usize,
+        /// The combiner fun.
+        fun_term: dreamvm_term::Term,
+    },
+    /// `maps:intersect_with/3` -- combiner over shared keys.
+    MapsIntersectWith {
+        /// Shared keys with both values: `(key, v1, v2)`, in sorted key order.
+        shared: Vec<(dreamvm_term::Term, dreamvm_term::Term, dreamvm_term::Term)>,
+        /// Next shared-key index to combine. The in-flight call is for
+        /// `shared[next_idx - 1]`.
+        next_idx: usize,
+        /// Accumulated `(key, combined)` pairs (sorted key order).
+        result: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
+        /// The combiner fun.
+        fun_term: dreamvm_term::Term,
     },
 }
 

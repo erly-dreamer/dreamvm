@@ -481,11 +481,9 @@ impl HoBifTable {
             // erts_internal:map_next/3 -- no apply_fun barrier).
             ("update_with", 3) => maps_update_with_3_ho(process, ctx, args),
             ("update_with", 4) => maps_update_with_4_ho(process, ctx, args),
-            ("merge_with", 3) => maps_merge_with_3_ho(process, ctx, args).map(BifReturn::Term),
-            ("intersect_with", 3) => {
-                maps_intersect_with_3_ho(process, ctx, args).map(BifReturn::Term)
-            }
-            ("iterator", 2) => maps_iterator_2_fun_ho(process, ctx, args).map(BifReturn::Term),
+            ("merge_with", 3) => maps_merge_with_3_ho(process, ctx, args),
+            ("intersect_with", 3) => maps_intersect_with_3_ho(process, ctx, args),
+            ("iterator", 2) => maps_iterator_2_fun_ho(process, ctx, args),
             (f, a) => panic!("unregistered maps HO BIF dispatch: {f}/{a}"),
         }
     }

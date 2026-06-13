@@ -37,7 +37,6 @@ use crate::helpers::{
     as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put, map_repr,
     map_repr_get,
 };
-use dreamvm_term::ReprView;
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
 #[inline]
@@ -312,7 +311,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let combiner = &args[0];
     let map1 = &args[1];
@@ -329,40 +328,100 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     let pairs1 = as_map(map1).ok_or_else(|| badmap(map1.clone()))?;
     let pairs2 = as_map(map2).ok_or_else(|| badmap(map2.clone()))?;
 
-    // Build the merged result: start with a plain merge (right-wins), then
-    // override collisions with the combiner result.
-    // Simpler approach: walk pairs2, for each key:
-    //   - If in pairs1: call Combiner(K, V1, V2), put result.
-    //   - If not in pairs1: just put V2.
-    // Then take all pairs1 keys that are NOT in pairs2 unchanged.
-    //
-    // This is O(n * log m) -- correct and clear. OTP's Erlang body also
-    // iterates linearly (iterate small map, lookup in big map).
-
-    // Start with all pairs from map1 (as a mutable sorted vec).
+    // Pre-build `result` seeded with all of map1 plus every map2-only key
+    // (inserted with NO combiner call -- matching OTP). Collisions (keys in
+    // both) are recorded as a pending work-list and combined one fun call at a
+    // time, so a parking combiner yields the scheduler. The combiner sees
+    // `Fun(K, V1, V2)` with V1 from map1, V2 from map2 (OTP arg order),
+    // regardless of map sizes.
     let mut result = pairs1.into_owned();
-
+    let mut collisions: Vec<(usize, Term, Term, Term)> = Vec::new();
     for (k2, v2) in pairs2.iter() {
         match result.binary_search_by(|(k, _)| k.cmp(k2)) {
             Ok(idx) => {
-                // Key present in both -- call Combiner(K, V1, V2).
                 let v1 = result[idx].1.clone();
-                process.charge_reductions(1);
-                let combined = process.apply_fun(
-                    combiner,
-                    &[k2.clone(), v1, v2.clone()],
-                    reborrow_ctx(&mut ctx),
-                )?;
-                result[idx].1 = combined;
+                collisions.push((idx, k2.clone(), v1, v2.clone()));
             }
             Err(idx) => {
-                // Key only in map2 -- insert as-is.
                 result.insert(idx, (k2.clone(), v2.clone()));
+                // Indices recorded earlier shift by one if they were >= idx.
+                for c in collisions.iter_mut() {
+                    if c.0 >= idx {
+                        c.0 += 1;
+                    }
+                }
             }
         }
     }
 
-    Ok(make_map_sorted(result))
+    if collisions.is_empty() {
+        return Ok(BifReturn::Term(make_map_sorted(result)));
+    }
+
+    let (_, k, v1, v2) = collisions[0].clone();
+    process.charge_reductions(1);
+    if process
+        .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
+        .is_some()
+    {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::MapsMergeWith {
+                result,
+                collisions,
+                next_idx: 1,
+                fun_term: combiner.clone(),
+            },
+        })
+    } else {
+        // Synchronous fallback (stub processes / external funs).
+        for (idx, k, v1, v2) in collisions {
+            process.charge_reductions(1);
+            let combined = process.apply_fun(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            result[idx].1 = combined;
+        }
+        Ok(BifReturn::Term(make_map_sorted(result)))
+    }
+}
+
+/// Resume `maps:merge_with/3`. Splice the combiner result into `result` at the
+/// recorded index, then combine the next collision or finish.
+pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    mut result: Vec<(Term, Term)>,
+    collisions: Vec<(usize, Term, Term, Term)>,
+    next_idx: usize,
+    fun_term: Term,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    // The in-flight call was for collisions[next_idx - 1].
+    let prev = &collisions[next_idx - 1];
+    result[prev.0].1 = closure_result;
+    if next_idx >= collisions.len() {
+        return Ok(BifReturn::Term(make_map_sorted(result)));
+    }
+    let (_, k, v1, v2) = collisions[next_idx].clone();
+    process.charge_reductions(1);
+    if process
+        .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
+        .is_some()
+    {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::MapsMergeWith {
+                result,
+                collisions,
+                next_idx: next_idx + 1,
+                fun_term,
+            },
+        })
+    } else {
+        for (idx, k, v1, v2) in collisions.into_iter().skip(next_idx) {
+            process.charge_reductions(1);
+            let combined = process.apply_fun(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            result[idx].1 = combined;
+        }
+        Ok(BifReturn::Term(make_map_sorted(result)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +447,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let combiner = &args[0];
     let map1 = &args[1];
@@ -404,24 +463,85 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     let pairs1 = as_map(map1).ok_or_else(|| badmap(map1.clone()))?;
     let pairs2 = as_map(map2).ok_or_else(|| badmap(map2.clone()))?;
 
-    // Walk pairs1; for each key also in pairs2, call Combiner.
-    let mut result: Vec<(Term, Term)> = Vec::new();
-
+    // Collect the shared keys (with both values) in sorted key order -- pairs1
+    // is sorted, so the work-list is too. The combiner is called once per
+    // shared key, `Fun(K, V1, V2)`, one trap+resume step at a time.
+    let mut shared: Vec<(Term, Term, Term)> = Vec::new();
     for (k1, v1) in pairs1.iter() {
         if let Ok(idx2) = pairs2.binary_search_by(|(k, _)| k.cmp(k1)) {
-            let v2 = pairs2[idx2].1.clone();
-            process.charge_reductions(1);
-            let combined = process.apply_fun(
-                combiner,
-                &[k1.clone(), v1.clone(), v2],
-                reborrow_ctx(&mut ctx),
-            )?;
-            // result is built in sorted order (we walk pairs1 which is sorted).
-            result.push((k1.clone(), combined));
+            shared.push((k1.clone(), v1.clone(), pairs2[idx2].1.clone()));
         }
     }
 
-    Ok(make_map_sorted(result))
+    if shared.is_empty() {
+        return Ok(BifReturn::Term(make_map_sorted(Vec::new())));
+    }
+
+    let (k, v1, v2) = shared[0].clone();
+    process.charge_reductions(1);
+    if process
+        .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
+        .is_some()
+    {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::MapsIntersectWith {
+                shared,
+                next_idx: 1,
+                result: Vec::new(),
+                fun_term: combiner.clone(),
+            },
+        })
+    } else {
+        let mut result: Vec<(Term, Term)> = Vec::with_capacity(shared.len());
+        for (k, v1, v2) in shared {
+            process.charge_reductions(1);
+            let combined =
+                process.apply_fun(combiner, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            result.push((k, combined));
+        }
+        Ok(BifReturn::Term(make_map_sorted(result)))
+    }
+}
+
+/// Resume `maps:intersect_with/3`. Push the combiner result, then combine the
+/// next shared key or finish.
+pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    shared: Vec<(Term, Term, Term)>,
+    next_idx: usize,
+    mut result: Vec<(Term, Term)>,
+    fun_term: Term,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    // The in-flight call was for shared[next_idx - 1].
+    result.push((shared[next_idx - 1].0.clone(), closure_result));
+    if next_idx >= shared.len() {
+        return Ok(BifReturn::Term(make_map_sorted(result)));
+    }
+    let (k, v1, v2) = shared[next_idx].clone();
+    process.charge_reductions(1);
+    if process
+        .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
+        .is_some()
+    {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::MapsIntersectWith {
+                shared,
+                next_idx: next_idx + 1,
+                result,
+                fun_term,
+            },
+        })
+    } else {
+        for (k, v1, v2) in shared.into_iter().skip(next_idx) {
+            process.charge_reductions(1);
+            let combined =
+                process.apply_fun(&fun_term, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            result.push((k, combined));
+        }
+        Ok(BifReturn::Term(make_map_sorted(result)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +565,7 @@ pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     let map = &args[0];
     let fun = &args[1];
@@ -457,90 +577,17 @@ pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
         return Err(badarg());
     }
 
-    // Collect keys and sort using Fun as comparator.
-    let mut keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
-    // Merge-sort using Fun (reuse the merge_sort_by_fun pattern).
-    merge_sort_by_fun_maps(process, &mut ctx, &mut keys, fun)?;
-
-    // Build key list.
-    let key_list = crate::helpers::vec_to_list(keys);
-
-    // Return [KeyList | Map] (improper list).
-    Ok(Term::cons(key_list, map.clone()))
-}
-
-/// Bottom-up merge sort for maps iterator/2 (identical algorithm to lists version
-/// but lives here to avoid a cross-crate dep).
-fn merge_sort_by_fun_maps<P: BifProcess + ?Sized>(
-    process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    elems: &mut Vec<Term>,
-    fun: &Term,
-) -> Result<(), Exception> {
-    let n = elems.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let mut buf = elems.clone();
-    let src = elems;
-    let mut width = 1usize;
-    while width < n {
-        let mut i = 0;
-        while i < n {
-            let left = i;
-            let mid = (i + width).min(n);
-            let right = (i + 2 * width).min(n);
-            merge_slices_maps(
-                process,
-                ctx,
-                fun,
-                &src[left..mid],
-                &src[mid..right],
-                &mut buf[left..right],
-            )?;
-            i += 2 * width;
-        }
-        std::mem::swap(src, &mut buf);
-        width *= 2;
-    }
-    Ok(())
-}
-
-fn merge_slices_maps<P: BifProcess + ?Sized>(
-    process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    a: &[Term],
-    b: &[Term],
-    dst: &mut [Term],
-) -> Result<(), Exception> {
-    let mut ai = 0;
-    let mut bi = 0;
-    let mut di = 0;
-    while ai < a.len() && bi < b.len() {
-        process.charge_reductions(1);
-        let r = process.apply_fun(fun, &[a[ai].clone(), b[bi].clone()], reborrow_ctx(ctx))?;
-        let take_a = !matches!(r.view(), ReprView::Atom(at) if at.atom().as_str() == "false");
-        if take_a {
-            dst[di] = a[ai].clone();
-            ai += 1;
-        } else {
-            dst[di] = b[bi].clone();
-            bi += 1;
-        }
-        di += 1;
-    }
-    while ai < a.len() {
-        dst[di] = a[ai].clone();
-        ai += 1;
-        di += 1;
-    }
-    while bi < b.len() {
-        dst[di] = b[bi].clone();
-        bi += 1;
-        di += 1;
-    }
-    Ok(())
+    // OTP body: Keys = lists:sort(CmpFun, maps:keys(M)), [Keys | M]. Reuse the
+    // lists comparator merge-sort driver (trap+resume), wrapping the sorted
+    // keys as `[Keys | Map]` via SortPost::MapsIterator on completion.
+    let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    dreamvm_bif_lists::start_resumable_sort(
+        process,
+        &mut ctx,
+        fun,
+        keys,
+        dreamvm_error::SortPost::MapsIterator { map: map.clone() },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +705,15 @@ mod tests {
 
     fn int_map(pairs: Vec<(i64, i64)>) -> Term {
         make_map(pairs.into_iter().map(|(k, v)| (int(k), int(v))).collect())
+    }
+
+    /// Unwrap a synchronous `BifReturn::Term` (the StubProcess sync-fallback
+    /// path always produces `Term`, never `ApplyFunCall`).
+    fn term_of(result: BifReturn) -> Term {
+        match result {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term (sync fallback), got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -788,7 +844,7 @@ mod tests {
         let mut proc = StubProcess;
         let map1 = int_map(vec![(1, 10), (2, 20)]);
         let map2 = int_map(vec![(2, 5), (3, 30)]);
-        let result = maps_merge_with_3_ho(&mut proc, None, &[fun(7), map1, map2]).unwrap();
+        let result = term_of(maps_merge_with_3_ho(&mut proc, None, &[fun(7), map1, map2]).unwrap());
         let expected = int_map(vec![(1, 10), (2, 25), (3, 30)]);
         assert_eq!(result, expected);
     }
@@ -799,7 +855,7 @@ mod tests {
         let map1 = int_map(vec![(1, 10)]);
         let map2 = int_map(vec![(2, 20)]);
         // Combiner never called (no overlapping keys).
-        let result = maps_merge_with_3_ho(&mut proc, None, &[fun(7), map1, map2]).unwrap();
+        let result = term_of(maps_merge_with_3_ho(&mut proc, None, &[fun(7), map1, map2]).unwrap());
         let expected = int_map(vec![(1, 10), (2, 20)]);
         assert_eq!(result, expected);
     }
@@ -822,7 +878,8 @@ mod tests {
         let mut proc = StubProcess;
         let map1 = int_map(vec![(1, 10), (2, 20), (3, 30)]);
         let map2 = int_map(vec![(2, 3), (3, 4)]);
-        let result = maps_intersect_with_3_ho(&mut proc, None, &[fun(8), map1, map2]).unwrap();
+        let result =
+            term_of(maps_intersect_with_3_ho(&mut proc, None, &[fun(8), map1, map2]).unwrap());
         let expected = int_map(vec![(2, 60), (3, 120)]);
         assert_eq!(result, expected);
     }
@@ -832,7 +889,8 @@ mod tests {
         let mut proc = StubProcess;
         let map1 = int_map(vec![(1, 10)]);
         let map2 = int_map(vec![(2, 20)]);
-        let result = maps_intersect_with_3_ho(&mut proc, None, &[fun(8), map1, map2]).unwrap();
+        let result =
+            term_of(maps_intersect_with_3_ho(&mut proc, None, &[fun(8), map1, map2]).unwrap());
         assert_eq!(result, int_map(vec![]));
     }
 
@@ -938,7 +996,9 @@ mod tests {
         let mut proc = StubProcess;
         let m = int_map(vec![(2, 20), (1, 10), (3, 30)]);
         // fun(9): (A, B) -> A =< B -- ascending order.
-        let r = maps_iterator_2_fun_ho(&mut proc, None, &[m.clone(), fun_of_arity(9, 2)]).unwrap();
+        let r = term_of(
+            maps_iterator_2_fun_ho(&mut proc, None, &[m.clone(), fun_of_arity(9, 2)]).unwrap(),
+        );
         let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected [Keys | Map] Cons");
         };

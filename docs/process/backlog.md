@@ -248,19 +248,8 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - `maps:update_with/{3,4}` external-fun trap path (currently
   synchronous fallback breaks preemption).
 - **HO BIF differential oracle** for `lists` + `maps` -- expand
-  beyond the initial 22 entries on the next stdlib sweep.
-- **Native HO BIFs yieldable on long inputs.** The non-yielding
-  path is the native HO BIFs registered in `HoBifTable`
-  (`lists:sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
-  `zipwith/3`, `zipwith3/4`; `maps:merge_with/3`, `intersect_with/3`,
-  `iterator/2` fun-order) which use sync `apply_fun` throughout.
-  Converting to trap+resume requires: (a) changing `HoBifTable::dispatch`
-  return type from `Result<Term, Exception>` to `Result<BifReturn, Exception>`;
-  (b) adding multi-item `ApplyFunContinuation` variants (list-tail +
-  acc); (c) adding resume handlers in
-  `handle_sentinel_with_pending_apply_fun`. This IS the "multi-item
-  apply_fun trap+resume" substrate piece named in the plan.md
-  landmines. The `EtsFold` continuation is the template.
+  beyond the current 40 entries (`ho_bif_oracle.rs`) on the next stdlib
+  sweep as new fun-driven BIFs land.
 - `re:` exotic-PCRE2 residue (latent). The engine is now `fancy-regex`
   (DECIDED -- see docs/crates/dreamvm-bif-erlang.md *re: engine
   decision*); lookahead / lookbehind / backreferences / named groups

@@ -16,8 +16,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
+use dreamvm_bif_lists::{
+    resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
+    resume_lists_zipwith3,
+};
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
-use dreamvm_bif_maps::{resume_maps_update_with_3, resume_maps_update_with_4};
+use dreamvm_bif_maps::{
+    resume_maps_intersect_with, resume_maps_merge_with, resume_maps_update_with_3,
+    resume_maps_update_with_4,
+};
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind, Exception};
 use dreamvm_ets::resume_ets_fold;
@@ -1322,6 +1329,16 @@ pub enum DispatchStep {
 /// (a module's instruction stream is bounded well below `usize::MAX`).
 pub const APPLY_FUN_RETURN_SENTINEL: usize = usize::MAX;
 
+/// Resume-IP marker for a HO BIF that was invoked as a *tail call*
+/// (`call_ext_only`) when the caller frame was itself a sentinel/halt frame
+/// (top-level entry, or a closure body whose final action is the tail HO
+/// call). The HO BIF's caller frame is not a real return target to jump to;
+/// instead, once the HO BIF produces its final value the sentinel handler must
+/// perform a tail return (pop the next frame, honouring the halt sentinel).
+/// `handle_sentinel_with_pending_apply_fun` special-cases this value in its
+/// `BifReturn::Term` arm.
+pub const APPLY_FUN_TAIL_RETURN: usize = usize::MAX - 1;
+
 /// One entry on the call-return stack.
 ///
 /// Pushed by [`Instruction::Call`]; popped by [`Instruction::Return`].
@@ -1677,6 +1694,20 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Invariant: both copies are consistent. The interp pushes/pops its copy;
     /// the scheduler pushes/pops the process-table copy at park/wake time.
     pub pending_apply_fun: Vec<dreamvm_process::PendingApplyFun>,
+
+    /// Caller-module stack parallel to `pending_apply_fun`: the `cur_module`
+    /// active when each HO BIF was dispatched. A HO BIF's closure may run in a
+    /// *different* module (cross-module fun), which leaves `cur_module` pointing
+    /// at the closure's module after the closure returns. When the HO BIF
+    /// finishes and the sentinel handler resumes at the caller's `resume_ip`,
+    /// `cur_module` must be restored to the caller's module (where `resume_ip`
+    /// indexes) -- this stack carries it. Pushed at the HO-BIF dispatch site
+    /// (capturing the caller `cur_module`); popped + restored in
+    /// `handle_sentinel_with_pending_apply_fun` when the HO BIF returns its
+    /// final value. Interp-private (the scheduler does not touch it): a HO BIF
+    /// that parks is re-entered on the same interp via the dispatch loop, so the
+    /// stack survives across slots alongside `pending_apply_fun`.
+    pub ho_caller_modules: Vec<Arc<DreamModule>>,
 
     /// Stacktrace of the last caught exception.
     ///
@@ -4785,6 +4816,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fr_regs: Vec::new(),
             failed_autoload: None,
             pending_apply_fun: Vec::new(),
+            ho_caller_modules: Vec::new(),
             caught_stacktrace: Term::nil(),
             trace_flags: 0,
             save_calls_depth: None,
@@ -5230,6 +5262,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_trace: None,
         });
         self.ip = entry_ip;
+        // Record the closure's module so the dispatcher can switch `cur_module`
+        // to it before running the closure body (the closure may live in a
+        // different module than the HO BIF's caller). Consumed by the
+        // dispatch-site / sentinel-handler closure-entry wiring.
+        self.dispatch_module = Some(Arc::clone(&module));
 
         Ok(Some(()))
     }
@@ -6475,6 +6512,78 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Returns `Err(InterpError::ApplyFunSentinelHit)` when the sentinel frame
     /// is popped with `!pending_apply_fun.is_empty()` -- the closure body finished
     /// inside an HO BIF iteration. The scheduler calls the HO BIF resume hook.
+    /// Common tail-call handling when a higher-order BIF (lists/maps) invoked
+    /// via `call_ext_only` traps for closure dispatch.
+    ///
+    /// `setup_closure_entry` (run inside the HO BIF body) has already pushed the
+    /// `APPLY_FUN_RETURN_SENTINEL` frame on top of the call stack and set
+    /// `ip` to the closure entry. Because this is a *tail* call, the caller's
+    /// frame sitting *below* the sentinel is this function's real return target
+    /// and tail semantics consume it. We:
+    ///
+    /// 1. pop the sentinel (top),
+    /// 2. resolve the caller frame below it:
+    ///    - a real caller frame: pop it, restore its `y_top`/`cur_module`, and
+    ///      resume at its `return_ip` once the HO BIF's final value is ready;
+    ///    - a sentinel/halt frame (top-level entry, or a closure body that
+    ///      tail-called the HO BIF): leave it in place and resume via
+    ///      `APPLY_FUN_TAIL_RETURN`, which makes the sentinel handler perform a
+    ///      tail return (honouring the halt sentinel),
+    /// 3. re-push the sentinel so the closure return still routes through
+    ///    `handle_sentinel_with_pending_apply_fun`.
+    ///
+    /// Leaving the caller frame in place would double-execute the call site
+    /// when the closure eventually returns.
+    fn ho_tail_apply_fun_call(
+        &mut self,
+        cont: ApplyFunContinuation,
+    ) -> Result<DispatchStep, InterpError> {
+        let closure_entry_ip = self.process.ip;
+        let sentinel = self
+            .process
+            .call_stack
+            .pop()
+            .filter(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL)
+            .expect("setup_closure_entry must have pushed the APPLY_FUN_RETURN_SENTINEL");
+
+        let caller_is_sentinel = self
+            .process
+            .call_stack
+            .last()
+            .map(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL)
+            .unwrap_or(true);
+
+        let resume_ip = if caller_is_sentinel {
+            APPLY_FUN_TAIL_RETURN
+        } else {
+            let frame = self
+                .process
+                .call_stack
+                .pop()
+                .expect("checked: caller frame is a real return target");
+            self.process.y_top = frame.caller_y_top;
+            if let Some(cm) = frame.return_module {
+                self.cur_module = cm;
+            }
+            frame.return_ip
+        };
+
+        // Re-push the sentinel so the closure return is intercepted.
+        self.process.call_stack.push(sentinel);
+
+        // Record the caller's module so the sentinel handler can restore it
+        // when the HO BIF completes (the closure may run cross-module).
+        self.process
+            .ho_caller_modules
+            .push(Arc::clone(&self.cur_module));
+
+        Err(InterpError::ApplyFunRequested {
+            closure_entry_ip,
+            resume_ip,
+            cont: Box::new(cont),
+        })
+    }
+
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
         match self.process.call_stack.pop() {
             Some(frame) => {
@@ -7425,6 +7534,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let resume_ip = pending.resume_ip;
 
+        // The lists/maps HO BIF dispatch arms push the caller's module onto
+        // `ho_caller_modules` (the closure may run cross-module); their resume
+        // must restore it on completion. The ETS fold arm does not push, so its
+        // resume must not pop. Gate the restore on the continuation variant.
+        let restores_caller_module =
+            !matches!(pending.continuation, ApplyFunContinuation::EtsFold { .. });
+
         let bif_result = match pending.continuation {
             ApplyFunContinuation::MapsUpdateWith3 { pairs, key, idx } => {
                 resume_maps_update_with_3(pairs, key, idx, closure_result)
@@ -7454,18 +7570,175 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
                 .map_err(InterpError::Exception)?
             }
+            ApplyFunContinuation::ListsFiltermap {
+                input,
+                next_idx,
+                out,
+                pending_elem,
+                fun_term,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_lists_filtermap(
+                    self.process,
+                    ctx,
+                    input,
+                    next_idx,
+                    out,
+                    pending_elem,
+                    fun_term,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::ListsZipwith {
+                xs,
+                ys,
+                next_idx,
+                out,
+                fun_term,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_lists_zipwith(
+                    self.process,
+                    ctx,
+                    xs,
+                    ys,
+                    next_idx,
+                    out,
+                    fun_term,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::ListsZipwith3 {
+                xs,
+                ys,
+                zs,
+                next_idx,
+                out,
+                fun_term,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_lists_zipwith3(
+                    self.process,
+                    ctx,
+                    xs,
+                    ys,
+                    zs,
+                    next_idx,
+                    out,
+                    fun_term,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::ListsMerge {
+                a,
+                b,
+                ai,
+                bi,
+                out,
+                fun_term,
+                dedup,
+                phase,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_lists_merge(
+                    self.process,
+                    ctx,
+                    a,
+                    b,
+                    ai,
+                    bi,
+                    out,
+                    fun_term,
+                    dedup,
+                    phase,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::ListsSort {
+                state,
+                fun_term,
+                post,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_lists_sort(self.process, ctx, state, fun_term, post, closure_result)
+                    .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::MapsMergeWith {
+                result,
+                collisions,
+                next_idx,
+                fun_term,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_maps_merge_with(
+                    self.process,
+                    ctx,
+                    result,
+                    collisions,
+                    next_idx,
+                    fun_term,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::MapsIntersectWith {
+                shared,
+                next_idx,
+                result,
+                fun_term,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_maps_intersect_with(
+                    self.process,
+                    ctx,
+                    shared,
+                    next_idx,
+                    result,
+                    fun_term,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
         };
 
         match bif_result {
             BifReturn::Term(result) => {
-                // HO BIF is done: place result in X[0] and continue from resume_ip.
+                // HO BIF is done: place result in X[0] and restore the caller's
+                // module (the closure may have run in a different module).
                 self.process.x_regs[0] = result;
+                if restores_caller_module
+                    && let Some(caller_module) = self.process.ho_caller_modules.pop()
+                {
+                    self.cur_module = Arc::clone(&caller_module);
+                    self.process.dispatch_module = Some(caller_module);
+                }
+                if resume_ip == APPLY_FUN_TAIL_RETURN {
+                    // The HO BIF was tail-called from a sentinel/halt frame:
+                    // perform a tail return so the result propagates to the
+                    // real return target (or halts at top level).
+                    return self.tail_return_step();
+                }
                 self.process.ip = resume_ip;
                 Ok(DispatchStep::Continue)
             }
             BifReturn::ApplyFunCall { cont } => {
                 // Next iteration: closure entry is already set up in self.process.ip
-                // (done by setup_closure_entry inside the resume hook).
+                // (done by setup_closure_entry inside the resume hook). The
+                // caller-module stack is unchanged -- the same HO BIF is still
+                // active; only the closure changes.
+                //
+                // Dispatch continues IN THIS SLOT, so `cur_module` must be
+                // switched to the next closure's module now (setup_closure_entry
+                // recorded it on `dispatch_module` but cannot touch the
+                // Dispatcher's `cur_module`). Without this, the closure's
+                // `ip` would be decoded against the previous module.
+                if let Some(closure_module) = self.process.dispatch_module.clone() {
+                    self.cur_module = closure_module;
+                }
                 let closure_entry_ip = self.process.ip;
                 self.process.pending_apply_fun.push(PendingApplyFun {
                     continuation: cont,
@@ -10518,12 +10791,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .lists_ho_bif_table
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
-                            // Fallback 2a: higher-order lists BIF (A4).
+                            // Fallback 2a: higher-order lists BIF (A4 + #54).
                             // The HO BIF dispatch threads the full
                             // `&mut ProcessBifCtx` (the `BifProcess::Ctx`
                             // GAT) so funs invoked from the HO BIF can
                             // re-enter dispatch_loop with the same self.proc_ctx
-                            // (re: spawn/send/ets/etc.).
+                            // (re: spawn/send/ets/etc.). The dispatch now returns
+                            // `BifReturn`: trap+resume HO BIFs (sort/merge/...)
+                            // emit `ApplyFunCall` so each user-fun call is a
+                            // preemptible dispatch step (mirrors the maps arm).
+                            let outer_resume_ip = self.process.ip + 1;
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -10538,9 +10815,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &args,
                             );
                             match result {
-                                Ok(result) => {
+                                Ok(BifReturn::Term(result)) => {
                                     self.process.x_regs[0] = result;
-                                    self.process.ip += 1;
+                                    self.process.ip = outer_resume_ip;
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    // setup_closure_entry set self.process.ip = closure_entry.
+                                    let closure_entry_ip = self.process.ip;
+                                    // Preserve the caller's module for restore on
+                                    // completion (closure may run cross-module).
+                                    self.process
+                                        .ho_caller_modules
+                                        .push(Arc::clone(&self.cur_module));
+                                    return Err(InterpError::ApplyFunRequested {
+                                        closure_entry_ip,
+                                        resume_ip: outer_resume_ip,
+                                        cont: Box::new(cont),
+                                    });
+                                }
+                                Ok(BifReturn::Trap(_)) => {
+                                    unreachable!("lists HO BIFs do not trap")
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -10571,6 +10865,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
                                     // setup_closure_entry set self.process.ip = closure_entry.
                                     let closure_entry_ip = self.process.ip;
+                                    // Preserve the caller's module for restore on
+                                    // completion (closure may run cross-module).
+                                    self.process
+                                        .ho_caller_modules
+                                        .push(Arc::clone(&self.cur_module));
                                     return Err(InterpError::ApplyFunRequested {
                                         closure_entry_ip,
                                         resume_ip: outer_resume_ip,
@@ -11533,7 +11832,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .lists_ho_bif_table
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
-                            // Fallback 2a: higher-order lists BIF (tail, A4).
+                            // Fallback 2a: higher-order lists BIF (tail, A4 + #54).
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -11546,9 +11845,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &args,
                             );
                             match result {
-                                Ok(result) => {
+                                Ok(BifReturn::Term(result)) => {
+                                    // Synchronous fallback: no sentinel was pushed,
+                                    // so the standard tail return is correct.
                                     self.process.x_regs[0] = result;
                                     return self.tail_return_step();
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    return self.ho_tail_apply_fun_call(cont);
+                                }
+                                Ok(BifReturn::Trap(_)) => {
+                                    unreachable!("lists HO BIFs do not trap")
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -11558,7 +11865,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .maps_ho_bif_table
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
-                            // Fallback 2b: higher-order maps BIF (tail, A4, #54 chunk 4).
+                            // Fallback 2b: higher-order maps BIF (tail, A4 + #54).
+                            // Tail-call frame handling identical to the lists tail
+                            // arm above.
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -11576,43 +11885,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return self.tail_return_step();
                                 }
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
-                                    // `call_ext_last` is a tail call: pop the caller's
-                                    // frame to get the resume address, mirroring the
-                                    // ETS HO BIF tail-call fix. Without this pop, the
-                                    // caller's frame is left on the stack, causing
-                                    // double-execution of the call site when the closure
-                                    // eventually returns. See the ETS HO BIF arm below
-                                    // for a detailed explanation.
-                                    let closure_entry_ip = self.process.ip;
-                                    match self.process.call_stack.pop() {
-                                        Some(frame)
-                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
-                                        {
-                                            return Err(InterpError::ApplyFunRequested {
-                                                closure_entry_ip,
-                                                resume_ip: closure_entry_ip,
-                                                cont: Box::new(cont),
-                                            });
-                                        }
-                                        Some(frame) => {
-                                            self.process.y_top = frame.caller_y_top;
-                                            if let Some(cm) = frame.return_module {
-                                                self.cur_module = cm;
-                                            }
-                                            return Err(InterpError::ApplyFunRequested {
-                                                closure_entry_ip,
-                                                resume_ip: frame.return_ip,
-                                                cont: Box::new(cont),
-                                            });
-                                        }
-                                        None => {
-                                            return Err(InterpError::ApplyFunRequested {
-                                                closure_entry_ip,
-                                                resume_ip: closure_entry_ip,
-                                                cont: Box::new(cont),
-                                            });
-                                        }
-                                    }
+                                    return self.ho_tail_apply_fun_call(cont);
                                 }
                                 Ok(BifReturn::Trap(_)) => {
                                     unreachable!("maps HO BIFs do not trap")
@@ -17566,17 +17839,41 @@ fn raise_exception<P: SchedulingPolicy>(
         // exception unwinding stops at the BIF boundary; BIFs (including the
         // HO BIFs that call `apply_fun`) propagate the exception up.
         let target_depth = frame.stack_depth as usize;
-        let crosses_apply_fun_barrier = process
+        let sentinels_crossed = process
             .call_stack
             .iter()
             .skip(target_depth)
-            .any(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL);
-        if crosses_apply_fun_barrier {
-            // Leave the catch frame in place; the HO BIF (the apply_fun
-            // caller) returns the exception, the outer dispatch_loop
-            // re-enters raise_exception in the OUTER frame, and the catch
-            // frame is consumed at the correct nesting level.
-            return Err(InterpError::Exception(exc));
+            .filter(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL)
+            .count();
+        if sentinels_crossed > 0 {
+            if process.pending_apply_fun.is_empty() {
+                // SYNC apply_fun barrier: the HO BIF runs the closure via a
+                // recursive dispatch_loop. Leave the catch frame in place; the
+                // BIF returns the exception, the OUTER dispatch_loop re-enters
+                // raise_exception in the outer frame, and the catch frame is
+                // consumed at the correct nesting level.
+                return Err(InterpError::Exception(exc));
+            }
+            // TRAP+RESUME barrier (#54): the closure runs in THIS dispatch loop,
+            // so there is no recursive loop to punt to. The HO BIF's
+            // continuation must be abandoned and the partially-built
+            // result discarded (no partial value escapes -- matches OTP, where
+            // the whole call raises). Discard the crossed `pending_apply_fun`
+            // entries (and their caller-module records) so a later sentinel pop
+            // cannot misfire, then fall through to the normal catch unwind
+            // below, which truncates the call stack (sentinels included) to the
+            // catch frame's depth.
+            let surviving = process
+                .pending_apply_fun
+                .len()
+                .saturating_sub(sentinels_crossed);
+            process.pending_apply_fun.truncate(surviving);
+            let caller_surviving = process
+                .ho_caller_modules
+                .len()
+                .saturating_sub(sentinels_crossed);
+            process.ho_caller_modules.truncate(caller_surviving);
+            // Fall through to the catch handler below.
         }
     }
     if let Some(frame) = process.catch_stack.last().cloned() {

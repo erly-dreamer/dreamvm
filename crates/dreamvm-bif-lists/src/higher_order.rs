@@ -34,10 +34,14 @@
 #![forbid(unsafe_code)]
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::Exception;
+use dreamvm_error::{
+    ApplyFunContinuation, BifReturn, DedupState, DedupSub, Exception, MergePhase, MergeSortState,
+    SortPost,
+};
 use dreamvm_term::{ReprView, Term};
 
 use crate::construction::{term_to_vec, vec_to_list};
+use crate::ho_drivers::{SortStep, sort_start, sort_step};
 
 // ---------------------------------------------------------------------------
 // Reborrow helper
@@ -82,12 +86,54 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
 ) -> Result<bool, Exception> {
     process.charge_reductions(1);
     let result = process.apply_fun(fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
+    scrutinize_ord(result)
+}
+
+/// Interpret an ordering-fun return value as a boolean, raising
+/// `error:{case_clause, V}` on any non-boolean (OTP's `case Fun(X,Y) of ...`).
+///
+/// Shared between the synchronous `call_ord_fun` and the trap+resume hooks
+/// (which receive the closure result directly, without re-dispatching).
+fn scrutinize_ord(result: Term) -> Result<bool, Exception> {
     match result.view() {
         ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
         ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
         // Any other value falls through the case in OTP's ordering clauses.
         _ => Err(Exception::case_clause_no_interner(result)),
     }
+}
+
+/// Interpret a `lists:filtermap/2` callback return: `false` -> drop,
+/// `true` -> keep `elem`, `{true, V}` -> push `V`, else
+/// `error:{case_clause, V}`. OTP `lib/stdlib/src/lists.erl:2604`.
+fn scrutinize_filtermap(result: Term, elem: &Term) -> Result<Option<Term>, Exception> {
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(None),
+        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(Some(elem.clone())),
+        ReprView::Tuple(parts)
+            if parts.len() == 2
+                && matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "true") =>
+        {
+            Ok(Some(parts[1].clone()))
+        }
+        _ => Err(Exception::case_clause_no_interner(result)),
+    }
+}
+
+/// Set up the closure entry for `Fun(args)` on a real interpreter; returns
+/// `Ok(true)` when the trap+resume path is taken (the caller must return
+/// `ApplyFunCall`), `Ok(false)` on the synchronous-fallback path (stub
+/// processes / external funs).
+fn try_setup<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    args: &[Term],
+) -> Result<bool, Exception> {
+    process.charge_reductions(1);
+    Ok(process
+        .setup_closure_entry(fun, args, reborrow_ctx(ctx))?
+        .is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -104,9 +150,9 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
 /// OTP source: `lib/stdlib/src/lists.erl` lines 1882-1887.
 pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -115,20 +161,233 @@ pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 2) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_sort_2_inner(process, ctx, fun, list)
+    let elems = list_arg_to_vec(list)?;
+    start_resumable_sort(process, &mut ctx, fun, elems, SortPost::Plain)
 }
 
-/// Inner implementation of `sort/2`, callable from tests without the arity guard.
-pub(crate) fn lists_sort_2_inner<P: BifProcess + ?Sized>(
+/// Begin a resumable comparator merge-sort. Shared by `sort/2`, `usort/2`,
+/// and `maps:iterator/2` (via the maps trap-entry). On a real interpreter the
+/// first comparator pair is set up for trap+resume; on a stub process the sort
+/// runs synchronously and the `post` step is applied inline.
+pub fn start_resumable_sort<P: BifProcess + ?Sized>(
     process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
     fun: &Term,
-    list: &Term,
-) -> Result<Term, Exception> {
-    let mut elems = list_arg_to_vec(list)?;
-    merge_sort_by_fun(process, &mut ctx, &mut elems, fun)?;
-    Ok(vec_to_list(elems))
+    elems: Vec<Term>,
+    post: SortPost,
+) -> Result<BifReturn, Exception> {
+    let (state, step) = sort_start(elems);
+    match step {
+        SortStep::Done(sorted) => finish_sort(process, ctx, fun, sorted, post),
+        SortStep::NeedCompare(a, b) => {
+            if try_setup(process, ctx, fun, &[a.clone(), b.clone()])? {
+                Ok(BifReturn::ApplyFunCall {
+                    cont: ApplyFunContinuation::ListsSort {
+                        state,
+                        fun_term: fun.clone(),
+                        post,
+                    },
+                })
+            } else {
+                // Synchronous fallback: drive the whole sort inline.
+                let mut state = state;
+                let mut cur_a = a;
+                let mut cur_b = b;
+                loop {
+                    process.charge_reductions(1);
+                    let r = process.apply_fun(
+                        fun,
+                        &[cur_a.clone(), cur_b.clone()],
+                        reborrow_ctx(ctx),
+                    )?;
+                    let take_left = scrutinize_ord(r)?;
+                    match sort_step(&mut state, take_left) {
+                        SortStep::Done(sorted) => {
+                            return finish_sort(process, ctx, fun, sorted, post);
+                        }
+                        SortStep::NeedCompare(na, nb) => {
+                            cur_a = na;
+                            cur_b = nb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply the post-sort handling once the comparator merge-sort completes.
+fn finish_sort<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    sorted: Vec<Term>,
+    post: SortPost,
+) -> Result<BifReturn, Exception> {
+    match post {
+        SortPost::Plain => Ok(BifReturn::Term(vec_to_list(sorted))),
+        SortPost::MapsIterator { map } => {
+            // [SortedKeys | Map] improper list (maps:iterator/2 fun-order).
+            Ok(BifReturn::Term(Term::cons(vec_to_list(sorted), map)))
+        }
+        SortPost::Usort(_) => {
+            // Begin the dedup pass over the sorted Vec; the continuation keeps
+            // the `ListsSort` variant with `post = Usort(Some(dedup))`.
+            match start_dedup(process, ctx, fun, &sorted)? {
+                DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
+                DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
+                    cont: ApplyFunContinuation::ListsSort {
+                        // Park the sorted Vec in `src` so resume can read it.
+                        state: dedup_carrier_state(sorted),
+                        fun_term: fun.clone(),
+                        post: SortPost::Usort(Some(dedup)),
+                    },
+                }),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-call dedup pass (shared by usort/2 and umerge/3)
+// ---------------------------------------------------------------------------
+
+/// Outcome of initialising or advancing the dedup pass.
+enum DedupStep {
+    /// More comparator calls needed; the closure entry is already set up and
+    /// `DedupState` carries the resume position.
+    Trapped(DedupState),
+    /// Dedup complete; survivors ready.
+    Done(Vec<Term>),
+}
+
+/// Stash the dedup source Vec in a `MergeSortState` so the `ListsSort`
+/// continuation can carry it across the dedup pass (the sort proper is over;
+/// only `src` is read by the dedup resume path).
+fn dedup_carrier_state(source: Vec<Term>) -> MergeSortState {
+    MergeSortState {
+        src: source,
+        buf: Vec::new(),
+        n: 0,
+        width: usize::MAX,
+        i: 0,
+        left: 0,
+        mid: 0,
+        right: 0,
+        ai: 0,
+        bi: 0,
+        di: 0,
+    }
+}
+
+/// Begin a dedup pass over `source` (a sorted/merged Vec). The first element
+/// always survives (no comparator call); the first comparator call is
+/// `Fun(source[0], source[1])`. Returns `Done` immediately for inputs of
+/// length <= 1.
+fn start_dedup<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    source: &[Term],
+) -> Result<DedupStep, Exception> {
+    if source.len() <= 1 {
+        return Ok(DedupStep::Done(source.to_vec()));
+    }
+    let result = vec![source[0].clone()];
+    // Prime Fun(result.last(), source[1]) == Fun(source[0], source[1]).
+    let last = result.last().unwrap().clone();
+    let elem = source[1].clone();
+    let dedup = DedupState {
+        dedup_idx: 1,
+        result,
+        sub: DedupSub::AwaitLe,
+    };
+    if try_setup(process, ctx, fun, &[last, elem])? {
+        Ok(DedupStep::Trapped(dedup))
+    } else {
+        // Synchronous fallback: run the whole dedup inline.
+        let survivors = run_dedup_sync(process, ctx, fun, source, dedup)?;
+        Ok(DedupStep::Done(survivors))
+    }
+}
+
+/// Drive the dedup pass to completion synchronously (stub-process fallback),
+/// starting from the given (just-primed) `DedupState`.
+fn run_dedup_sync<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    source: &[Term],
+    mut dedup: DedupState,
+) -> Result<Vec<Term>, Exception> {
+    loop {
+        let last = dedup
+            .result
+            .last()
+            .expect("result seeded with source[0]")
+            .clone();
+        let elem = source[dedup.dedup_idx].clone();
+        let (a, b) = match dedup.sub {
+            DedupSub::AwaitLe => (last, elem),
+            DedupSub::AwaitGe { .. } => (elem, last),
+        };
+        process.charge_reductions(1);
+        let r = process.apply_fun(fun, &[a, b], reborrow_ctx(ctx))?;
+        let cmp = scrutinize_ord(r)?;
+        if let Some(survivors) = advance_dedup(&mut dedup, source, cmp) {
+            return Ok(survivors);
+        }
+    }
+}
+
+/// Apply one comparator result to the dedup state machine.
+///
+/// Returns `Some(survivors)` when the pass is complete, `None` when another
+/// comparator call is needed (state mutated in place).
+fn advance_dedup(dedup: &mut DedupState, source: &[Term], cmp: bool) -> Option<Vec<Term>> {
+    match dedup.sub {
+        DedupSub::AwaitLe => {
+            // First of the equivalence pair: stash and await Fun(elem, last).
+            dedup.sub = DedupSub::AwaitGe { le: cmp };
+            None
+        }
+        DedupSub::AwaitGe { le } => {
+            let is_dup = le && cmp;
+            if !is_dup {
+                dedup.result.push(source[dedup.dedup_idx].clone());
+            }
+            dedup.dedup_idx += 1;
+            dedup.sub = DedupSub::AwaitLe;
+            if dedup.dedup_idx >= source.len() {
+                Some(std::mem::take(&mut dedup.result))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Set up the comparator call for the current dedup position (real interp).
+/// Returns `Ok(true)` when trap+resume is taken, `Ok(false)` on synchronous
+/// fallback.
+fn setup_dedup_compare<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    source: &[Term],
+    dedup: &DedupState,
+) -> Result<bool, Exception> {
+    let last = dedup
+        .result
+        .last()
+        .expect("result seeded with source[0]")
+        .clone();
+    let elem = source[dedup.dedup_idx].clone();
+    let (a, b) = match dedup.sub {
+        DedupSub::AwaitLe => (last, elem),
+        DedupSub::AwaitGe { .. } => (elem, last),
+    };
+    try_setup(process, ctx, fun, &[a, b])
 }
 
 // ---------------------------------------------------------------------------
@@ -145,9 +404,9 @@ pub(crate) fn lists_sort_2_inner<P: BifProcess + ?Sized>(
 /// Raises `error:function_clause` if `Fun` is not a 2-arity function.
 pub fn lists_usort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -155,36 +414,8 @@ pub fn lists_usort_2_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 2) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_usort_2_inner(process, ctx, fun, list)
-}
-
-pub(crate) fn lists_usort_2_inner<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    list: &Term,
-) -> Result<Term, Exception> {
-    let mut elems = list_arg_to_vec(list)?;
-    merge_sort_by_fun(process, &mut ctx, &mut elems, fun)?;
-
-    // Dedup: keep first of any equivalence class (Fun(A,B) && Fun(B,A)).
-    let fun_clone = fun.clone();
-    let mut out: Vec<Term> = Vec::with_capacity(elems.len());
-    for elem in elems {
-        let is_dup = if let Some(last) = out.last() {
-            let le = call_ord_fun(process, &mut ctx, &fun_clone, last, &elem)?;
-            let ge = call_ord_fun(process, &mut ctx, &fun_clone, &elem, last)?;
-            le && ge
-        } else {
-            false
-        };
-        if !is_dup {
-            out.push(elem);
-        }
-    }
-
-    Ok(vec_to_list(out))
+    let elems = list_arg_to_vec(list)?;
+    start_resumable_sort(process, &mut ctx, fun, elems, SortPost::Usort(None))
 }
 
 // ---------------------------------------------------------------------------
@@ -201,9 +432,9 @@ pub(crate) fn lists_usort_2_inner<P: BifProcess + ?Sized>(
 /// Raises `error:function_clause` if `Fun` is not a 2-arity function.
 pub fn lists_merge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -212,21 +443,129 @@ pub fn lists_merge_3_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 2) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_merge_3_inner(process, ctx, fun, list1, list2)
-}
-
-pub(crate) fn lists_merge_3_inner<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    list1: &Term,
-    list2: &Term,
-) -> Result<Term, Exception> {
     let a = list_arg_to_vec(list1)?;
     let b = list_arg_to_vec(list2)?;
-    let result = merge_sorted_vecs_by_fun(process, &mut ctx, a, b, fun)?;
-    Ok(vec_to_list(result))
+    start_resumable_merge(process, &mut ctx, fun, a, b, false)
+}
+
+/// Begin a resumable two-pointer comparator merge. `dedup` selects plain
+/// `merge/3` (false) vs `umerge/3` (true, dedup pass after the merge).
+pub(crate) fn start_resumable_merge<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    a: Vec<Term>,
+    b: Vec<Term>,
+    dedup: bool,
+) -> Result<BifReturn, Exception> {
+    let out: Vec<Term> = Vec::with_capacity(a.len() + b.len());
+    let merge = MergeWork {
+        a,
+        b,
+        ai: 0,
+        bi: 0,
+        out,
+        dedup,
+    };
+    // If either side is empty, drain immediately (no comparator calls) and
+    // proceed to dedup-or-finish.
+    if merge.ai >= merge.a.len() || merge.bi >= merge.b.len() {
+        return merge.drain_and_continue(process, ctx, fun);
+    }
+    let pa = merge.a[merge.ai].clone();
+    let pb = merge.b[merge.bi].clone();
+    if try_setup(process, ctx, fun, &[pa, pb])? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: merge.into_continuation(fun, MergePhase::Merge),
+        })
+    } else {
+        merge.run_sync(process, ctx, fun)
+    }
+}
+
+/// Working state for a resumable two-pointer merge (held only transiently in
+/// the trap-entry / sync-fallback; the continuation reconstructs it from
+/// `ListsMerge` fields on resume).
+struct MergeWork {
+    a: Vec<Term>,
+    b: Vec<Term>,
+    ai: usize,
+    bi: usize,
+    out: Vec<Term>,
+    dedup: bool,
+}
+
+impl MergeWork {
+    fn into_continuation(self, fun: &Term, phase: MergePhase) -> ApplyFunContinuation {
+        ApplyFunContinuation::ListsMerge {
+            a: self.a,
+            b: self.b,
+            ai: self.ai,
+            bi: self.bi,
+            out: self.out,
+            fun_term: fun.clone(),
+            dedup: self.dedup,
+            phase,
+        }
+    }
+
+    /// One side is (or just became) exhausted: drain the remaining tail with no
+    /// comparator calls, then either finish (`merge/3`) or enter the dedup pass
+    /// (`umerge/3`).
+    fn drain_and_continue<P: BifProcess + ?Sized>(
+        mut self,
+        process: &mut P,
+        ctx: &mut Option<&mut P::Ctx<'_>>,
+        fun: &Term,
+    ) -> Result<BifReturn, Exception> {
+        while self.ai < self.a.len() {
+            self.out.push(self.a[self.ai].clone());
+            self.ai += 1;
+        }
+        while self.bi < self.b.len() {
+            self.out.push(self.b[self.bi].clone());
+            self.bi += 1;
+        }
+        if !self.dedup {
+            return Ok(BifReturn::Term(vec_to_list(self.out)));
+        }
+        // umerge: dedup the merged Vec.
+        match start_dedup(process, ctx, fun, &self.out)? {
+            DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
+            DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
+                cont: ApplyFunContinuation::ListsMerge {
+                    a: Vec::new(),
+                    b: Vec::new(),
+                    ai: 0,
+                    bi: 0,
+                    out: self.out,
+                    fun_term: fun.clone(),
+                    dedup: true,
+                    phase: MergePhase::Dedup(dedup),
+                },
+            }),
+        }
+    }
+
+    /// Run the whole merge (and umerge dedup) synchronously (stub fallback).
+    fn run_sync<P: BifProcess + ?Sized>(
+        mut self,
+        process: &mut P,
+        ctx: &mut Option<&mut P::Ctx<'_>>,
+        fun: &Term,
+    ) -> Result<BifReturn, Exception> {
+        while self.ai < self.a.len() && self.bi < self.b.len() {
+            let take_a = call_ord_fun(process, ctx, fun, &self.a[self.ai], &self.b[self.bi])?;
+            if take_a {
+                self.out.push(self.a[self.ai].clone());
+                self.ai += 1;
+            } else {
+                self.out.push(self.b[self.bi].clone());
+                self.bi += 1;
+            }
+        }
+        self.drain_and_continue(process, ctx, fun)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,9 +582,9 @@ pub(crate) fn lists_merge_3_inner<P: BifProcess + ?Sized>(
 /// Raises `error:function_clause` if `Fun` is not a 2-arity function.
 pub fn lists_umerge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -254,39 +593,9 @@ pub fn lists_umerge_3_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 2) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_umerge_3_inner(process, ctx, fun, list1, list2)
-}
-
-pub(crate) fn lists_umerge_3_inner<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    list1: &Term,
-    list2: &Term,
-) -> Result<Term, Exception> {
     let a = list_arg_to_vec(list1)?;
     let b = list_arg_to_vec(list2)?;
-
-    // Merge then dedup (Fun-equivalence: Fun(X,Y) && Fun(Y,X)).
-    let merged = merge_sorted_vecs_by_fun(process, &mut ctx, a, b, fun)?;
-
-    let fun_clone = fun.clone();
-    let mut out: Vec<Term> = Vec::with_capacity(merged.len());
-    for elem in merged {
-        let is_dup = if let Some(last) = out.last() {
-            let le = call_ord_fun(process, &mut ctx, &fun_clone, last, &elem)?;
-            let ge = call_ord_fun(process, &mut ctx, &fun_clone, &elem, last)?;
-            le && ge
-        } else {
-            false
-        };
-        if !is_dup {
-            out.push(elem);
-        }
-    }
-
-    Ok(vec_to_list(out))
+    start_resumable_merge(process, &mut ctx, fun, a, b, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -307,9 +616,9 @@ pub(crate) fn lists_umerge_3_inner<P: BifProcess + ?Sized>(
 /// Raises `error:function_clause` if `Fun` is not arity 1.
 pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -317,8 +626,26 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 1) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_filtermap_2_inner(process, ctx, fun, list)
+    let input = list_arg_to_vec(list)?;
+    let out: Vec<Term> = Vec::with_capacity(input.len());
+    if input.is_empty() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    let pending_elem = input[0].clone();
+    if try_setup(process, &mut ctx, fun, std::slice::from_ref(&pending_elem))? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsFiltermap {
+                input,
+                next_idx: 1,
+                out,
+                pending_elem,
+                fun_term: fun.clone(),
+            },
+        })
+    } else {
+        // Synchronous fallback (stub processes / external funs).
+        lists_filtermap_2_inner(process, ctx, fun, list).map(BifReturn::Term)
+    }
 }
 
 pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
@@ -371,9 +698,9 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
 /// `L2` have different lengths (with the `fail` behaviour OTP's default).
 pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -382,8 +709,30 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 2) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_zipwith_3_inner(process, ctx, fun, list1, list2)
+    let xs = list_arg_to_vec(list1)?;
+    let ys = list_arg_to_vec(list2)?;
+    // Default `fail` behaviour: lists must have equal length (checked before
+    // any fun call -- stays in the trap-entry, not the resume hook).
+    if xs.len() != ys.len() {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let out: Vec<Term> = Vec::with_capacity(xs.len());
+    if xs.is_empty() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    if try_setup(process, &mut ctx, fun, &[xs[0].clone(), ys[0].clone()])? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsZipwith {
+                xs,
+                ys,
+                next_idx: 1,
+                out,
+                fun_term: fun.clone(),
+            },
+        })
+    } else {
+        lists_zipwith_3_inner(process, ctx, fun, list1, list2).map(BifReturn::Term)
+    }
 }
 
 pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
@@ -424,9 +773,9 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
 /// lists have different lengths.
 pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 4);
     let fun = &args[0];
     let list1 = &args[1];
@@ -436,8 +785,35 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     if !is_fun_arity(fun, 3) {
         return Err(Exception::function_clause_no_interner());
     }
-
-    lists_zipwith3_4_inner(process, ctx, fun, list1, list2, list3)
+    let xs = list_arg_to_vec(list1)?;
+    let ys = list_arg_to_vec(list2)?;
+    let zs = list_arg_to_vec(list3)?;
+    if xs.len() != ys.len() || xs.len() != zs.len() {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let out: Vec<Term> = Vec::with_capacity(xs.len());
+    if xs.is_empty() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    if try_setup(
+        process,
+        &mut ctx,
+        fun,
+        &[xs[0].clone(), ys[0].clone(), zs[0].clone()],
+    )? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsZipwith3 {
+                xs,
+                ys,
+                zs,
+                next_idx: 1,
+                out,
+                fun_term: fun.clone(),
+            },
+        })
+    } else {
+        lists_zipwith3_4_inner(process, ctx, fun, list1, list2, list3).map(BifReturn::Term)
+    }
 }
 
 pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
@@ -467,131 +843,323 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// Internal: merge sort with Fun comparator
+// Resume hooks (#54 -- called by the interp sentinel handler with the closure
+// result after each user-fun call returns through the dispatch loop)
 // ---------------------------------------------------------------------------
 
-/// Bottom-up merge sort of `elems` in-place using `Fun(A, B) -> bool`.
-///
-/// `Fun(A, B)` returns `true` if `A =< B` in the ordering. On `Fun` raising
-/// an exception, the sort is aborted and the error is propagated.
-fn merge_sort_by_fun<P: BifProcess + ?Sized>(
+/// Resume `lists:filtermap/2`. Scrutinise the closure result for the in-flight
+/// `pending_elem`, append to `out`, and either dispatch the next element or
+/// return the final list.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    elems: &mut Vec<Term>,
-    fun: &Term,
-) -> Result<(), Exception> {
-    let n = elems.len();
-    if n <= 1 {
-        return Ok(());
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    input: Vec<Term>,
+    next_idx: usize,
+    mut out: Vec<Term>,
+    pending_elem: Term,
+    fun_term: Term,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    if let Some(value) = scrutinize_filtermap(closure_result, &pending_elem)? {
+        out.push(value);
     }
-
-    // Bottom-up merge sort: runs of 1, then 2, 4, 8, ... until fully merged.
-    let mut buf: Vec<Term> = elems.clone();
-    let mut width = 1usize;
-    let src = elems;
-
-    while width < n {
-        let mut i = 0;
-        while i < n {
-            let left = i;
-            let mid = (i + width).min(n);
-            let right = (i + 2 * width).min(n);
-            merge_slices(
-                process,
-                ctx,
-                fun,
-                &src[left..mid],
-                &src[mid..right],
-                &mut buf[left..right],
+    if next_idx >= input.len() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    let next_elem = input[next_idx].clone();
+    if try_setup(
+        process,
+        &mut ctx,
+        &fun_term,
+        std::slice::from_ref(&next_elem),
+    )? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsFiltermap {
+                input,
+                next_idx: next_idx + 1,
+                out,
+                pending_elem: next_elem,
+                fun_term,
+            },
+        })
+    } else {
+        // External-fun fallback: finish synchronously.
+        let mut idx = next_idx;
+        let mut acc = out;
+        let mut elem = next_elem;
+        loop {
+            process.charge_reductions(1);
+            let r = process.apply_fun(
+                &fun_term,
+                std::slice::from_ref(&elem),
+                reborrow_ctx(&mut ctx),
             )?;
-            i += 2 * width;
+            if let Some(value) = scrutinize_filtermap(r, &elem)? {
+                acc.push(value);
+            }
+            idx += 1;
+            if idx >= input.len() {
+                return Ok(BifReturn::Term(vec_to_list(acc)));
+            }
+            elem = input[idx].clone();
         }
-        // Swap src and buf.
-        std::mem::swap(src, &mut buf);
-        width *= 2;
     }
-
-    Ok(())
 }
 
-/// Merge two sorted slices `a` and `b` into `dst` using `Fun`.
-///
-/// When `Fun(a_elem, b_elem)` is true, `a_elem =< b_elem`; take from `a`.
-/// On equal elements (Fun(a,b) && Fun(b,a)), take from `a` first (stability).
-fn merge_slices<P: BifProcess + ?Sized>(
+/// Resume `lists:zipwith/3`. Push the closure result to `out` and dispatch the
+/// next index, or return the final list.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    a: &[Term],
-    b: &[Term],
-    dst: &mut [Term],
-) -> Result<(), Exception> {
-    let mut ai = 0;
-    let mut bi = 0;
-    let mut di = 0;
-
-    while ai < a.len() && bi < b.len() {
-        // Fun(a[ai], b[bi]): true means a[ai] =< b[bi], so take from a.
-        let take_a = call_ord_fun(process, ctx, fun, &a[ai], &b[bi])?;
-        if take_a {
-            dst[di] = a[ai].clone();
-            ai += 1;
-        } else {
-            dst[di] = b[bi].clone();
-            bi += 1;
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    xs: Vec<Term>,
+    ys: Vec<Term>,
+    next_idx: usize,
+    mut out: Vec<Term>,
+    fun_term: Term,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    out.push(closure_result);
+    if next_idx >= xs.len() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    if try_setup(
+        process,
+        &mut ctx,
+        &fun_term,
+        &[xs[next_idx].clone(), ys[next_idx].clone()],
+    )? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsZipwith {
+                xs,
+                ys,
+                next_idx: next_idx + 1,
+                out,
+                fun_term,
+            },
+        })
+    } else {
+        let mut idx = next_idx;
+        let mut acc = out;
+        loop {
+            process.charge_reductions(1);
+            let r = process.apply_fun(
+                &fun_term,
+                &[xs[idx].clone(), ys[idx].clone()],
+                reborrow_ctx(&mut ctx),
+            )?;
+            acc.push(r);
+            idx += 1;
+            if idx >= xs.len() {
+                return Ok(BifReturn::Term(vec_to_list(acc)));
+            }
         }
-        di += 1;
     }
-    while ai < a.len() {
-        dst[di] = a[ai].clone();
-        ai += 1;
-        di += 1;
-    }
-    while bi < b.len() {
-        dst[di] = b[bi].clone();
-        bi += 1;
-        di += 1;
-    }
-    Ok(())
 }
 
-/// Stable merge of two pre-sorted `Vec<Term>` using `Fun`.
-///
-/// Elements from `a` are preferred when `Fun(a_elem, b_elem)` is true
-/// (i.e. a_elem =< b_elem), matching OTP's stability contract.
-fn merge_sorted_vecs_by_fun<P: BifProcess + ?Sized>(
+/// Resume `lists:zipwith3/4`. As `resume_lists_zipwith` but three parallel
+/// inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    xs: Vec<Term>,
+    ys: Vec<Term>,
+    zs: Vec<Term>,
+    next_idx: usize,
+    mut out: Vec<Term>,
+    fun_term: Term,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    out.push(closure_result);
+    if next_idx >= xs.len() {
+        return Ok(BifReturn::Term(vec_to_list(out)));
+    }
+    if try_setup(
+        process,
+        &mut ctx,
+        &fun_term,
+        &[
+            xs[next_idx].clone(),
+            ys[next_idx].clone(),
+            zs[next_idx].clone(),
+        ],
+    )? {
+        Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::ListsZipwith3 {
+                xs,
+                ys,
+                zs,
+                next_idx: next_idx + 1,
+                out,
+                fun_term,
+            },
+        })
+    } else {
+        let mut idx = next_idx;
+        let mut acc = out;
+        loop {
+            process.charge_reductions(1);
+            let r = process.apply_fun(
+                &fun_term,
+                &[xs[idx].clone(), ys[idx].clone(), zs[idx].clone()],
+                reborrow_ctx(&mut ctx),
+            )?;
+            acc.push(r);
+            idx += 1;
+            if idx >= xs.len() {
+                return Ok(BifReturn::Term(vec_to_list(acc)));
+            }
+        }
+    }
+}
+
+/// Resume `lists:merge/3` / `lists:umerge/3`. Drive the two-pointer merge (or
+/// the umerge dedup pass) one comparator result at a time.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_lists_merge<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     a: Vec<Term>,
     b: Vec<Term>,
-    fun: &Term,
-) -> Result<Vec<Term>, Exception> {
-    let total = a.len() + b.len();
-    let mut result: Vec<Term> = Vec::with_capacity(total);
-    let mut ai = a.into_iter().peekable();
-    let mut bi = b.into_iter().peekable();
-
-    loop {
-        let take_a = match (ai.peek(), bi.peek()) {
-            (Some(x), Some(y)) => call_ord_fun(process, ctx, fun, x, y)?,
-            (Some(_), None) => {
-                result.extend(ai);
-                break;
+    ai: usize,
+    bi: usize,
+    out: Vec<Term>,
+    fun_term: Term,
+    dedup: bool,
+    phase: MergePhase,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    match phase {
+        MergePhase::Merge => {
+            let take_a = scrutinize_ord(closure_result)?;
+            let mut work = MergeWork {
+                a,
+                b,
+                ai,
+                bi,
+                out,
+                dedup,
+            };
+            // Apply the comparator result to the current pair.
+            if take_a {
+                work.out.push(work.a[work.ai].clone());
+                work.ai += 1;
+            } else {
+                work.out.push(work.b[work.bi].clone());
+                work.bi += 1;
             }
-            (None, Some(_)) => {
-                result.extend(bi);
-                break;
+            // Continue merging, or drain if a side is now exhausted.
+            if work.ai >= work.a.len() || work.bi >= work.b.len() {
+                return work.drain_and_continue(process, &mut ctx, &fun_term);
             }
-            (None, None) => break,
-        };
-        if take_a {
-            result.push(ai.next().unwrap());
-        } else {
-            result.push(bi.next().unwrap());
+            let pa = work.a[work.ai].clone();
+            let pb = work.b[work.bi].clone();
+            if try_setup(process, &mut ctx, &fun_term, &[pa, pb])? {
+                Ok(BifReturn::ApplyFunCall {
+                    cont: work.into_continuation(&fun_term, MergePhase::Merge),
+                })
+            } else {
+                work.run_sync(process, &mut ctx, &fun_term)
+            }
+        }
+        MergePhase::Dedup(mut dedup_state) => {
+            // `out` is the merged Vec being deduped.
+            let cmp = scrutinize_ord(closure_result)?;
+            if let Some(survivors) = advance_dedup(&mut dedup_state, &out, cmp) {
+                return Ok(BifReturn::Term(vec_to_list(survivors)));
+            }
+            if setup_dedup_compare(process, &mut ctx, &fun_term, &out, &dedup_state)? {
+                Ok(BifReturn::ApplyFunCall {
+                    cont: ApplyFunContinuation::ListsMerge {
+                        a,
+                        b,
+                        ai,
+                        bi,
+                        out,
+                        fun_term,
+                        dedup: true,
+                        phase: MergePhase::Dedup(dedup_state),
+                    },
+                })
+            } else {
+                let survivors = run_dedup_sync(process, &mut ctx, &fun_term, &out, dedup_state)?;
+                Ok(BifReturn::Term(vec_to_list(survivors)))
+            }
         }
     }
+}
 
-    Ok(result)
+/// Resume `lists:sort/2`, `lists:usort/2`, or `maps:iterator/2` (fun-order).
+/// Drive the merge-sort one comparator step at a time, then apply `post`.
+pub fn resume_lists_sort<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    mut state: MergeSortState,
+    fun_term: Term,
+    post: SortPost,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    // The usort dedup pass parks under SortPost::Usort(Some(_)); dispatch it
+    // separately (state.src carries the sorted source Vec).
+    if let SortPost::Usort(Some(mut dedup)) = post {
+        let source = state.src;
+        let cmp = scrutinize_ord(closure_result)?;
+        if let Some(survivors) = advance_dedup(&mut dedup, &source, cmp) {
+            return Ok(BifReturn::Term(vec_to_list(survivors)));
+        }
+        if setup_dedup_compare(process, &mut ctx, &fun_term, &source, &dedup)? {
+            return Ok(BifReturn::ApplyFunCall {
+                cont: ApplyFunContinuation::ListsSort {
+                    state: dedup_carrier_state(source),
+                    fun_term,
+                    post: SortPost::Usort(Some(dedup)),
+                },
+            });
+        }
+        let survivors = run_dedup_sync(process, &mut ctx, &fun_term, &source, dedup)?;
+        return Ok(BifReturn::Term(vec_to_list(survivors)));
+    }
+
+    // Sort phase: apply the comparator result and advance.
+    let take_left = scrutinize_ord(closure_result)?;
+    match sort_step(&mut state, take_left) {
+        SortStep::Done(sorted) => finish_sort(process, &mut ctx, &fun_term, sorted, post),
+        SortStep::NeedCompare(a, b) => {
+            if try_setup(process, &mut ctx, &fun_term, &[a.clone(), b.clone()])? {
+                Ok(BifReturn::ApplyFunCall {
+                    cont: ApplyFunContinuation::ListsSort {
+                        state,
+                        fun_term,
+                        post,
+                    },
+                })
+            } else {
+                // External-fun fallback: drive the rest synchronously.
+                let mut cur_a = a;
+                let mut cur_b = b;
+                loop {
+                    process.charge_reductions(1);
+                    let r = process.apply_fun(
+                        &fun_term,
+                        &[cur_a.clone(), cur_b.clone()],
+                        reborrow_ctx(&mut ctx),
+                    )?;
+                    let tl = scrutinize_ord(r)?;
+                    match sort_step(&mut state, tl) {
+                        SortStep::Done(sorted) => {
+                            return finish_sort(process, &mut ctx, &fun_term, sorted, post);
+                        }
+                        SortStep::NeedCompare(na, nb) => {
+                            cur_a = na;
+                            cur_b = nb;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -622,18 +1190,25 @@ fn is_fun_arity(term: &Term, expected_arity: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::{AtomIndex, FunClosure, FunKind};
 
-    // Stub process: Fun dispatch via Int codes.
-    //   Int(0) -- (A, B) -> A =< B using natural i64 order (ordering fun for sort/2)
-    //   Int(1) -- (A, B) -> A >= B (reversed ordering fun for reverse sort)
-    //   Int(2) -- (X) -> false (drop everything for filtermap)
-    //   Int(3) -- (X) -> true (keep everything for filtermap)
-    //   Int(4) -- (X) -> {true, X * 2} (double and keep for filtermap)
-    //   Int(5) -- (X, Y) -> X + Y (zipwith add)
-    //   Int(6) -- (X, Y, Z) -> X + Y + Z (zipwith3 add)
-    //   Int(7) -- (A, B) -> A =< B (same as 0, used to distinguish sort/usort)
-    //   Int(8) -- (..) -> ok (non-boolean atom: bad ordering / filtermap return)
-    //   Int(9) -- (X)  -> {ok, X} (bad two-tuple filtermap return)
+    // -----------------------------------------------------------------------
+    // StubProcess: drives the *_ho entry points through the synchronous
+    // fallback (`setup_closure_entry` returns the default `Ok(None)`), so each
+    // test exercises the same result-producing code the trap+resume path uses
+    // (the sync drain loops in start_resumable_sort / start_resumable_merge /
+    // the *_inner fallbacks). The fun's behaviour is selected by its
+    // `FunClosure::index` code:
+    //   0 / 7 -- (A, B) -> A =< B          (ascending ordering fun)
+    //   1     -- (A, B) -> A >= B          (descending ordering fun)
+    //   2     -- (X)    -> false           (filtermap drop-all)
+    //   3     -- (X)    -> true            (filtermap keep-all)
+    //   4     -- (X)    -> {true, X * 2}   (filtermap double)
+    //   5     -- (X, Y) -> X + Y           (zipwith add)
+    //   6     -- (X,Y,Z)-> X + Y + Z       (zipwith3 add)
+    //   8     -- (..)   -> ok              (non-boolean / bad return)
+    //   9     -- (X)    -> {ok, X}         (bad filtermap two-tuple)
+    // -----------------------------------------------------------------------
 
     struct StubProcess;
 
@@ -648,51 +1223,37 @@ mod tests {
             args: &[Term],
             _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
-            match fun_term.view() {
-                ReprView::Int(0) | ReprView::Int(7) => {
-                    // Ordering: A =< B -> true
-                    match (args[0].view(), args[1].view()) {
-                        (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a <= b)),
-                        _ => Err(Exception::badarg_no_interner()),
+            let code = match fun_term.view() {
+                ReprView::Fun(f) => f.index,
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            match code {
+                0 | 7 => match (args[0].view(), args[1].view()) {
+                    (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a <= b)),
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                1 => match (args[0].view(), args[1].view()) {
+                    (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a >= b)),
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                2 => Ok(false_term()),
+                3 => Ok(true_term()),
+                4 => match args[0].view() {
+                    ReprView::Int(v) => Ok(Term::tuple(vec![true_term(), Term::int(v * 2)])),
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                5 => match (args[0].view(), args[1].view()) {
+                    (ReprView::Int(a), ReprView::Int(b)) => Ok(Term::int(a + b)),
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                6 => match (args[0].view(), args[1].view(), args[2].view()) {
+                    (ReprView::Int(a), ReprView::Int(b), ReprView::Int(c)) => {
+                        Ok(Term::int(a + b + c))
                     }
-                }
-                ReprView::Int(1) => {
-                    // Reversed ordering: A >= B -> true
-                    match (args[0].view(), args[1].view()) {
-                        (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a >= b)),
-                        _ => Err(Exception::badarg_no_interner()),
-                    }
-                }
-                ReprView::Int(2) => Ok(false_term()), // always drop
-                ReprView::Int(3) => Ok(true_term()),  // always keep
-                ReprView::Int(4) => {
-                    // filtermap: {true, X*2}
-                    match args[0].view() {
-                        ReprView::Int(v) => Ok(Term::tuple(vec![true_term(), Term::int(v * 2)])),
-                        _ => Err(Exception::badarg_no_interner()),
-                    }
-                }
-                ReprView::Int(5) => {
-                    // zipwith: X + Y
-                    match (args[0].view(), args[1].view()) {
-                        (ReprView::Int(a), ReprView::Int(b)) => Ok(Term::int(a + b)),
-                        _ => Err(Exception::badarg_no_interner()),
-                    }
-                }
-                ReprView::Int(6) => {
-                    // zipwith3: X + Y + Z
-                    match (args[0].view(), args[1].view(), args[2].view()) {
-                        (ReprView::Int(a), ReprView::Int(b), ReprView::Int(c)) => {
-                            Ok(Term::int(a + b + c))
-                        }
-                        _ => Err(Exception::badarg_no_interner()),
-                    }
-                }
-                ReprView::Int(8) => Ok(atom_term("ok")), // non-boolean return
-                ReprView::Int(9) => {
-                    // bad filtermap two-tuple: {ok, X}
-                    Ok(Term::tuple(vec![atom_term("ok"), args[0].clone()]))
-                }
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+                8 => Ok(atom_term("ok")),
+                9 => Ok(Term::tuple(vec![atom_term("ok"), args[0].clone()])),
                 _ => Err(Exception::badarg_no_interner()),
             }
         }
@@ -710,21 +1271,42 @@ mod tests {
         vec_to_list(v.into_iter().map(int).collect())
     }
 
-    fn fun(code: i64) -> Term {
-        // Stub fun: use Int as a tag for the StubProcess dispatcher.
-        // is_fun_arity checks Repr::Fun | Repr::ExportFun, but for unit tests
-        // we bypass the check by calling the inner functions directly.
-        Term::int(code)
+    /// Build a real `Repr::Fun` of the given arity, stashing the dispatch
+    /// `code` in `FunClosure::index` so `StubProcess::apply_fun` can select
+    /// the behaviour. A real fun is required so the `is_fun_arity` guard in
+    /// the `*_ho` entry points passes.
+    fn fun_a(code: u32, arity: u32) -> Term {
+        let m = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"stub").unwrap(), 0, 0);
+        Term::fun(FunClosure {
+            module: m.clone(),
+            function: m,
+            arity,
+            fun_label: 0,
+            env: vec![],
+            index: code,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        })
     }
 
     fn true_term() -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap())
+        atom_term("true")
     }
     fn false_term() -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap())
+        atom_term("false")
     }
     fn bool_term(b: bool) -> Term {
         if b { true_term() } else { false_term() }
+    }
+
+    /// Run an `*_ho` entry point and unwrap the synchronous `BifReturn::Term`.
+    fn term_of(result: Result<BifReturn, Exception>) -> Term {
+        match result.expect("HO BIF must succeed") {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term (sync fallback), got {other:?}"),
+        }
     }
 
     fn assert_list_eq(result: Term, expected: Vec<i64>) {
@@ -733,327 +1315,286 @@ mod tests {
         assert_eq!(got, exp, "list mismatch");
     }
 
-    // -----------------------------------------------------------------------
-    // merge_sort_by_fun (internal)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn merge_sort_by_fun_ascending_order() {
-        let mut proc = StubProcess;
-        let mut elems = vec![int(3), int(1), int(2)];
-        let ordering = fun(0);
-        let mut ctx = None;
-        merge_sort_by_fun(&mut proc, &mut ctx, &mut elems, &ordering).unwrap();
-        assert_eq!(elems, vec![int(1), int(2), int(3)]);
-    }
-
-    #[test]
-    fn merge_sort_by_fun_descending_order() {
-        let mut proc = StubProcess;
-        let mut elems = vec![int(1), int(3), int(2)];
-        let ordering = fun(1);
-        let mut ctx = None;
-        merge_sort_by_fun(&mut proc, &mut ctx, &mut elems, &ordering).unwrap();
-        assert_eq!(elems, vec![int(3), int(2), int(1)]);
-    }
-
-    #[test]
-    fn merge_sort_by_fun_empty() {
-        let mut proc = StubProcess;
-        let mut elems: Vec<Term> = vec![];
-        let ordering = fun(0);
-        let mut ctx = None;
-        merge_sort_by_fun(&mut proc, &mut ctx, &mut elems, &ordering).unwrap();
-        assert!(elems.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // sort/2 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    // sort/2 -------------------------------------------------------------
 
     #[test]
     fn sort_2_ascending() {
         let mut proc = StubProcess;
-        let result = lists_sort_2_inner(&mut proc, None, &fun(0), &list(vec![3, 1, 2])).unwrap();
-        assert_list_eq(result, vec![1, 2, 3]);
+        let r = lists_sort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![3, 1, 2])]);
+        assert_list_eq(term_of(r), vec![1, 2, 3]);
     }
 
     #[test]
     fn sort_2_descending() {
         let mut proc = StubProcess;
-        let result = lists_sort_2_inner(&mut proc, None, &fun(1), &list(vec![1, 3, 2])).unwrap();
-        assert_list_eq(result, vec![3, 2, 1]);
+        let r = lists_sort_2_ho(&mut proc, None, &[fun_a(1, 2), list(vec![1, 3, 2])]);
+        assert_list_eq(term_of(r), vec![3, 2, 1]);
     }
 
     #[test]
-    fn sort_2_empty() {
+    fn sort_2_empty_and_singleton() {
         let mut proc = StubProcess;
-        let result = lists_sort_2_inner(&mut proc, None, &fun(0), &list(vec![])).unwrap();
-        assert_list_eq(result, vec![]);
+        let r = lists_sort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![])]);
+        assert_list_eq(term_of(r), vec![]);
+        let r = lists_sort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![42])]);
+        assert_list_eq(term_of(r), vec![42]);
     }
 
-    // -----------------------------------------------------------------------
-    // usort/2 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    #[test]
+    fn sort_2_larger_input_matches_reference() {
+        let mut proc = StubProcess;
+        let input = vec![9, 3, 7, 1, 8, 2, 6, 4, 5, 0, 3, 7];
+        let mut expected = input.clone();
+        expected.sort();
+        let r = lists_sort_2_ho(&mut proc, None, &[fun_a(0, 2), list(input)]);
+        assert_list_eq(term_of(r), expected);
+    }
+
+    // usort/2 ------------------------------------------------------------
 
     #[test]
     fn usort_2_removes_duplicates() {
         let mut proc = StubProcess;
-        let result =
-            lists_usort_2_inner(&mut proc, None, &fun(0), &list(vec![3, 1, 2, 1])).unwrap();
-        assert_list_eq(result, vec![1, 2, 3]);
+        let r = lists_usort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![3, 1, 2, 1])]);
+        assert_list_eq(term_of(r), vec![1, 2, 3]);
     }
 
     #[test]
     fn usort_2_all_same() {
         let mut proc = StubProcess;
-        let result = lists_usort_2_inner(&mut proc, None, &fun(0), &list(vec![1, 1, 1])).unwrap();
-        assert_list_eq(result, vec![1]);
+        let r = lists_usort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![1, 1, 1])]);
+        assert_list_eq(term_of(r), vec![1]);
     }
 
-    // -----------------------------------------------------------------------
-    // merge/3 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    #[test]
+    fn usort_2_empty_and_singleton() {
+        let mut proc = StubProcess;
+        let r = lists_usort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![])]);
+        assert_list_eq(term_of(r), vec![]);
+        let r = lists_usort_2_ho(&mut proc, None, &[fun_a(0, 2), list(vec![7])]);
+        assert_list_eq(term_of(r), vec![7]);
+    }
+
+    // merge/3 ------------------------------------------------------------
 
     #[test]
     fn merge_3_ascending_disjoint() {
         let mut proc = StubProcess;
-        let result = lists_merge_3_inner(
+        let r = lists_merge_3_ho(
             &mut proc,
             None,
-            &fun(0),
-            &list(vec![1, 3, 5]),
-            &list(vec![2, 4, 6]),
-        )
-        .unwrap();
-        assert_list_eq(result, vec![1, 2, 3, 4, 5, 6]);
+            &[fun_a(0, 2), list(vec![1, 3, 5]), list(vec![2, 4, 6])],
+        );
+        assert_list_eq(term_of(r), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
     fn merge_3_empty_lists() {
         let mut proc = StubProcess;
-        let result =
-            lists_merge_3_inner(&mut proc, None, &fun(0), &list(vec![]), &list(vec![])).unwrap();
-        assert_list_eq(result, vec![]);
+        let r = lists_merge_3_ho(&mut proc, None, &[fun_a(0, 2), list(vec![]), list(vec![])]);
+        assert_list_eq(term_of(r), vec![]);
     }
 
-    // -----------------------------------------------------------------------
-    // umerge/3 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    #[test]
+    fn merge_3_stable_takes_left_on_equal() {
+        // L1 = [3,5], L2 = [4,5]; equal 5s -> L1's first. Expected [3,4,5,5].
+        let mut proc = StubProcess;
+        let r = lists_merge_3_ho(
+            &mut proc,
+            None,
+            &[fun_a(0, 2), list(vec![3, 5]), list(vec![4, 5])],
+        );
+        assert_list_eq(term_of(r), vec![3, 4, 5, 5]);
+    }
+
+    // umerge/3 -----------------------------------------------------------
 
     #[test]
     fn umerge_3_deduplicates_on_merge() {
         let mut proc = StubProcess;
-        // [1,2,3] and [2,3,4] -- 2 and 3 appear in both.
-        let result = lists_umerge_3_inner(
+        let r = lists_umerge_3_ho(
             &mut proc,
             None,
-            &fun(0),
-            &list(vec![1, 2, 3]),
-            &list(vec![2, 3, 4]),
-        )
-        .unwrap();
-        assert_list_eq(result, vec![1, 2, 3, 4]);
+            &[fun_a(0, 2), list(vec![1, 2, 3]), list(vec![2, 3, 4])],
+        );
+        assert_list_eq(term_of(r), vec![1, 2, 3, 4]);
     }
 
-    // -----------------------------------------------------------------------
-    // filtermap/2 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    // filtermap/2 --------------------------------------------------------
 
     #[test]
     fn filtermap_drop_all() {
         let mut proc = StubProcess;
-        let result =
-            lists_filtermap_2_inner(&mut proc, None, &fun(2), &list(vec![1, 2, 3])).unwrap();
-        assert_list_eq(result, vec![]);
+        let r = lists_filtermap_2_ho(&mut proc, None, &[fun_a(2, 1), list(vec![1, 2, 3])]);
+        assert_list_eq(term_of(r), vec![]);
     }
 
     #[test]
     fn filtermap_keep_all() {
         let mut proc = StubProcess;
-        let result =
-            lists_filtermap_2_inner(&mut proc, None, &fun(3), &list(vec![1, 2, 3])).unwrap();
-        assert_list_eq(result, vec![1, 2, 3]);
+        let r = lists_filtermap_2_ho(&mut proc, None, &[fun_a(3, 1), list(vec![1, 2, 3])]);
+        assert_list_eq(term_of(r), vec![1, 2, 3]);
     }
 
     #[test]
     fn filtermap_double_all() {
         let mut proc = StubProcess;
-        let result =
-            lists_filtermap_2_inner(&mut proc, None, &fun(4), &list(vec![1, 2, 3])).unwrap();
-        assert_list_eq(result, vec![2, 4, 6]);
+        let r = lists_filtermap_2_ho(&mut proc, None, &[fun_a(4, 1), list(vec![1, 2, 3])]);
+        assert_list_eq(term_of(r), vec![2, 4, 6]);
     }
 
     #[test]
     fn filtermap_empty_list() {
         let mut proc = StubProcess;
-        let result = lists_filtermap_2_inner(&mut proc, None, &fun(3), &list(vec![])).unwrap();
-        assert_list_eq(result, vec![]);
+        let r = lists_filtermap_2_ho(&mut proc, None, &[fun_a(3, 1), list(vec![])]);
+        assert_list_eq(term_of(r), vec![]);
     }
 
-    // -----------------------------------------------------------------------
-    // zipwith/3 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    // zipwith/3 ----------------------------------------------------------
 
     #[test]
     fn zipwith_add_two_lists() {
         let mut proc = StubProcess;
-        let result = lists_zipwith_3_inner(
+        let r = lists_zipwith_3_ho(
             &mut proc,
             None,
-            &fun(5),
-            &list(vec![1, 2, 3]),
-            &list(vec![10, 20, 30]),
-        )
-        .unwrap();
-        assert_list_eq(result, vec![11, 22, 33]);
+            &[fun_a(5, 2), list(vec![1, 2, 3]), list(vec![10, 20, 30])],
+        );
+        assert_list_eq(term_of(r), vec![11, 22, 33]);
     }
 
     #[test]
     fn zipwith_empty_lists() {
         let mut proc = StubProcess;
-        let result =
-            lists_zipwith_3_inner(&mut proc, None, &fun(5), &list(vec![]), &list(vec![])).unwrap();
-        assert_list_eq(result, vec![]);
+        let r = lists_zipwith_3_ho(&mut proc, None, &[fun_a(5, 2), list(vec![]), list(vec![])]);
+        assert_list_eq(term_of(r), vec![]);
     }
 
-    // -----------------------------------------------------------------------
-    // zipwith3/4 (inner, bypasses arity guard)
-    // -----------------------------------------------------------------------
+    #[test]
+    fn zipwith_mismatched_lengths_function_clause() {
+        let mut proc = StubProcess;
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[fun_a(5, 2), list(vec![1, 2]), list(vec![10])],
+        )
+        .unwrap_err();
+        assert_function_clause(&err);
+    }
+
+    // zipwith3/4 ---------------------------------------------------------
 
     #[test]
     fn zipwith3_add_three_lists() {
         let mut proc = StubProcess;
-        let result = lists_zipwith3_4_inner(
+        let r = lists_zipwith3_4_ho(
             &mut proc,
             None,
-            &fun(6),
-            &list(vec![1, 2]),
-            &list(vec![10, 20]),
-            &list(vec![100, 200]),
-        )
-        .unwrap();
-        assert_list_eq(result, vec![111, 222]);
+            &[
+                fun_a(6, 3),
+                list(vec![1, 2]),
+                list(vec![10, 20]),
+                list(vec![100, 200]),
+            ],
+        );
+        assert_list_eq(term_of(r), vec![111, 222]);
     }
 
-    // -----------------------------------------------------------------------
-    // merge_sorted_vecs_by_fun (internal)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn merge_sorted_vecs_merges_ascending() {
-        let mut proc = StubProcess;
-        let mut ctx = None;
-        let a = vec![int(1), int(3), int(5)];
-        let b = vec![int(2), int(4), int(6)];
-        let r = merge_sorted_vecs_by_fun(&mut proc, &mut ctx, a, b, &fun(0)).unwrap();
-        assert_eq!(r, vec![int(1), int(2), int(3), int(4), int(5), int(6)]);
-    }
-
-    #[test]
-    fn merge_sorted_vecs_stable_takes_a_on_equal() {
-        // When Fun(a, b) is true for equal elements, a is taken first.
-        let mut proc = StubProcess;
-        let mut ctx = None;
-        // Both lists have element 5; a's 5 should appear before b's 5.
-        let a = vec![int(3), int(5)];
-        let b = vec![int(4), int(5)];
-        let r = merge_sorted_vecs_by_fun(&mut proc, &mut ctx, a, b, &fun(0)).unwrap();
-        // Expected: [3, 4, 5, 5] -- a's 5 taken first (Fun(5,5) returns true -> take a).
-        assert_eq!(r, vec![int(3), int(4), int(5), int(5)]);
-    }
-
-    // -----------------------------------------------------------------------
+    // -------------------------------------------------------------------
     // OTP error-class fidelity (verified against live OTP 29.0.1)
-    // -----------------------------------------------------------------------
+    // -------------------------------------------------------------------
 
     use dreamvm_error::Class;
 
-    /// Assert the exception is `error:{case_clause, ExpectedValue}`.
     fn assert_case_clause(exc: &Exception, expected_value: Term) {
         assert_eq!(exc.class, Class::Error, "class must be error");
         let expected = Term::tuple(vec![atom_term("case_clause"), expected_value]);
-        assert_eq!(
-            exc.value, expected,
-            "reason must be {{case_clause, V}} carrying the bad fun return"
-        );
+        assert_eq!(exc.value, expected, "reason must be {{case_clause, V}}");
     }
 
-    /// Assert the exception is `error:function_clause`.
     fn assert_function_clause(exc: &Exception) {
         assert_eq!(exc.class, Class::Error, "class must be error");
-        assert_eq!(
-            exc.value,
-            atom_term("function_clause"),
-            "reason must be function_clause"
-        );
+        assert_eq!(exc.value, atom_term("function_clause"));
     }
 
     // F-0005: ordering fun returning a non-boolean raises {case_clause, V}.
-    // OTP: lists:sort(fun(_,_) -> ok end, [2,1]) -> error:{case_clause, ok}.
     #[test]
     fn sort_2_non_boolean_ord_fun_raises_case_clause() {
         let mut proc = StubProcess;
-        let err = lists_sort_2_inner(&mut proc, None, &fun(8), &list(vec![2, 1])).unwrap_err();
+        let err = lists_sort_2_ho(&mut proc, None, &[fun_a(8, 2), list(vec![2, 1])]).unwrap_err();
         assert_case_clause(&err, atom_term("ok"));
     }
 
     #[test]
     fn usort_2_non_boolean_ord_fun_raises_case_clause() {
         let mut proc = StubProcess;
-        let err = lists_usort_2_inner(&mut proc, None, &fun(8), &list(vec![2, 1, 1])).unwrap_err();
+        let err =
+            lists_usort_2_ho(&mut proc, None, &[fun_a(8, 2), list(vec![2, 1, 1])]).unwrap_err();
         assert_case_clause(&err, atom_term("ok"));
     }
 
     #[test]
     fn merge_3_non_boolean_ord_fun_raises_case_clause() {
         let mut proc = StubProcess;
-        let err = lists_merge_3_inner(&mut proc, None, &fun(8), &list(vec![1]), &list(vec![2]))
-            .unwrap_err();
+        let err = lists_merge_3_ho(
+            &mut proc,
+            None,
+            &[fun_a(8, 2), list(vec![1]), list(vec![2])],
+        )
+        .unwrap_err();
         assert_case_clause(&err, atom_term("ok"));
     }
 
     // F-0006: a non-list argument raises function_clause (NOT badarg).
-    // OTP: lists:sort(fun(A,B)->A=<B end, foo) -> error:function_clause.
     #[test]
     fn sort_2_non_list_raises_function_clause() {
         let mut proc = StubProcess;
-        let err = lists_sort_2_inner(&mut proc, None, &fun(0), &atom_term("foo")).unwrap_err();
+        let err = lists_sort_2_ho(&mut proc, None, &[fun_a(0, 2), atom_term("foo")]).unwrap_err();
         assert_function_clause(&err);
     }
 
     #[test]
     fn filtermap_2_non_list_raises_function_clause() {
         let mut proc = StubProcess;
-        let err = lists_filtermap_2_inner(&mut proc, None, &fun(3), &atom_term("foo")).unwrap_err();
+        let err =
+            lists_filtermap_2_ho(&mut proc, None, &[fun_a(3, 1), atom_term("foo")]).unwrap_err();
         assert_function_clause(&err);
     }
 
     #[test]
     fn zipwith_3_non_list_raises_function_clause() {
         let mut proc = StubProcess;
-        let err =
-            lists_zipwith_3_inner(&mut proc, None, &fun(5), &atom_term("foo"), &list(vec![1]))
-                .unwrap_err();
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[fun_a(5, 2), atom_term("foo"), list(vec![1])],
+        )
+        .unwrap_err();
         assert_function_clause(&err);
     }
 
     // F-0007: filtermap callback returning a non-{false,true,{true,V}} value
-    // raises {case_clause, V}, NOT function_clause.
-    // OTP: lists:filtermap(fun(_) -> ok end, [1]) -> error:{case_clause, ok}.
+    // raises {case_clause, V}.
     #[test]
     fn filtermap_2_bad_atom_return_raises_case_clause() {
         let mut proc = StubProcess;
-        let err = lists_filtermap_2_inner(&mut proc, None, &fun(8), &list(vec![1])).unwrap_err();
+        let err = lists_filtermap_2_ho(&mut proc, None, &[fun_a(8, 1), list(vec![1])]).unwrap_err();
         assert_case_clause(&err, atom_term("ok"));
     }
 
-    // OTP: lists:filtermap(fun(_) -> {ok,1} end, [1]) -> error:{case_clause, {ok,1}}.
     #[test]
     fn filtermap_2_bad_tuple_return_raises_case_clause() {
         let mut proc = StubProcess;
-        let err = lists_filtermap_2_inner(&mut proc, None, &fun(9), &list(vec![1])).unwrap_err();
-        let expected = Term::tuple(vec![atom_term("ok"), int(1)]);
-        assert_case_clause(&err, expected);
+        let err = lists_filtermap_2_ho(&mut proc, None, &[fun_a(9, 1), list(vec![1])]).unwrap_err();
+        assert_case_clause(&err, Term::tuple(vec![atom_term("ok"), int(1)]));
+    }
+
+    // Arity-guard fidelity: a non-fun first arg raises function_clause.
+    #[test]
+    fn sort_2_non_fun_raises_function_clause() {
+        let mut proc = StubProcess;
+        let err =
+            lists_sort_2_ho(&mut proc, None, &[atom_term("nope"), list(vec![1])]).unwrap_err();
+        assert_function_clause(&err);
     }
 }

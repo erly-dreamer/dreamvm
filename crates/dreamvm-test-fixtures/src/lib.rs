@@ -741,6 +741,10 @@ static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_pro
 // ---------------------------------------------------------------------------
 static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.beam");
 
+// #54 preemption + park-survival pins for the yieldable native HO BIFs.
+// Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
+static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
+
 /// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
 /// OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
 static SYSTEM_MONITOR_LARGE_HEAP_BEAM: &[u8] =
@@ -1056,6 +1060,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_sos_events" => TRACE_SOS_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
+        "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_event" => OTP_GEN_EVENT_BEAM,
@@ -1197,6 +1202,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gen_event_probe",
         "guards",
         "ho_bif_oracle",
+        "ho_bif_preempt",
         "inets_probe",
         "inets_with_active_check",
         "jump_test",

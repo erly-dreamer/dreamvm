@@ -7,6 +7,7 @@ license.workspace = true
 description = "BIFs from the maps: module (plus the erts_internal map iterator-protocol primitives) for OTP behaviours and Phoenix-readiness"
 
 [dependencies]
+dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }

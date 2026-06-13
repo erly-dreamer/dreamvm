@@ -63,4 +63,7 @@ mod iteration;
 pub use dispatch::{
     BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,
 };
-pub use higher_order::{resume_maps_update_with_3, resume_maps_update_with_4};
+pub use higher_order::{
+    resume_maps_intersect_with, resume_maps_merge_with, resume_maps_update_with_3,
+    resume_maps_update_with_4,
+};

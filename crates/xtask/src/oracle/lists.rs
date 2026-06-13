@@ -222,6 +222,40 @@ pub fn gen_lists_oracle() -> Result<(), String> {
         &otp_version,
     )?;
 
+    // #54 yieldable native HO BIFs -- spot-check the remaining fun-driven
+    // forms against live OTP (the full differential vectors live in
+    // crates/dreamvm/tests/ho_bif_oracle.rs).
+    expect_erl(
+        "ho_usort2_dedup",
+        "io:format(\"~p~n\", [lists:usort(fun(A,B) -> A =< B end, [3,1,2,1,3])]), halt(0).",
+        "[1,2,3]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_merge3_disjoint",
+        "io:format(\"~p~n\", [lists:merge(fun(A,B) -> A =< B end, [1,3,5], [2,4,6])]), halt(0).",
+        "[1,2,3,4,5,6]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_umerge3_dedup",
+        "io:format(\"~p~n\", [lists:umerge(fun(A,B) -> A =< B end, [1,2,3], [2,3,4])]), halt(0).",
+        "[1,2,3,4]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_filtermap2_mixed",
+        "io:format(\"~p~n\", [lists:filtermap(fun(X) when X rem 2 =:= 0 -> {true, X*10}; (_) -> false end, [1,2,3,4,5])]), halt(0).",
+        "[20,40]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_zipwith3_pairs",
+        "io:format(\"~p~n\", [lists:zipwith(fun(X,Y) -> X+Y end, [1,2,3], [10,20,30])]), halt(0).",
+        "[11,22,33]",
+        &otp_version,
+    )?;
+
     eprintln!("gen-lists-oracle: all spot-checks passed; oracle valid against OTP {otp_version}");
     eprintln!(
         "gen-lists-oracle: to refresh the oracle after an OTP bump, update \
