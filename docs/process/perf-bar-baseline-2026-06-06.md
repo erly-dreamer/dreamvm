@@ -11,7 +11,9 @@ does not yet exist.
 - Host: Arch Linux, x86_64
 - Cargo profile: `bench` (optimized, LTO disabled by default)
 - Cargo target dir: `/tmp/dream-wt-agent-a05e9c211807e2bcb` (isolated)
-- OTP version (oracle): 28.3 (pinned in `mise.toml`)
+- OTP version (oracle): 28.3 (the `mise.toml` pin on 2026-06-06;
+  `mise.toml` was later bumped to 29.0.1 -- this snapshot's numbers
+  predate that bump and are NOT re-measured against 29.0.1)
 - Caveat: workspace was active during measurement (concurrent builds
   likely). Numbers are indicative baselines, not quiet-system figures.
   Re-run on an idle host before using as a release gate.

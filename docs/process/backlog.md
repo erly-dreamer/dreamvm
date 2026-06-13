@@ -1405,11 +1405,13 @@ The exact C-BEAM-relative compute/memory harnesses
 (`scripts/perf-throughput.sh`, `scripts/perf-spawn-rss.sh`) exist; the
 authoritative post-flip verdict and per-workload levers live in
 `docs/process/substrate-progress-post-n3.md` and the v0.6 readiness
-audit. The remaining perf-rig work that still gates CONTINGENT triggers:
+audit. The ETS-contention and multi-scheduler-contention criterion rigs
+have landed (`crates/dreamvm-ets/benches/ets_ops.rs`,
+`crates/dreamvm/benches/sched_contention.rs` -- see the bench header for
+how to run + which trigger each informs; pointer also in
+`docs/process/performance-bar.md`). The remaining perf-rig work that
+still gates CONTINGENT triggers:
 
-- **ETS criterion bench** -- blocks the CATree / `decentralized_counters`
-  triggers.
-- **Multi-scheduler contention rig** -- blocks contention-class triggers.
 - **Phoenix-under-load load rig** -- blocks the HAMT large-map trigger
   and the Class-1 (LiveView under load) bar.
 - **Distribution-throughput + cold-start rigs** -- the Class-3 / Class-4

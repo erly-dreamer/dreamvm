@@ -8,7 +8,7 @@ performance claims get measured rather than asserted.
 DREAM is positioned as a Rust BEAM-compatible VM. Performance
 comparisons are against the C BEAM running the same `.beam` files
 on the same hardware, not against an absolute number. The pinned
-OTP version (per `mise.toml`, currently OTP 28.3) is the oracle.
+OTP version (per `mise.toml`, currently OTP 29.0.1) is the oracle.
 
 **The oracle is BeamAsm-enabled C BEAM** (the default JIT build is
 what `scripts/perf-throughput.sh` runs). This matters for how the bar
@@ -205,7 +205,13 @@ only if the measurement says they need to:
   `write_concurrency` flags are accepted but inert (no per-key
   sharding). If concurrent ETS reads under multi-scheduler show
   contention beyond the bar, the CATree backend lands; otherwise
-  the sorted-Vec / HAMT shape stays.
+  the sorted-Vec / HAMT shape stays. **Measurement rig:**
+  `crates/dreamvm-ets/benches/ets_ops.rs` (`cargo bench -p
+  dreamvm-ets --bench ets_ops`) drives concurrent insert / lookup /
+  `update_counter` on a single table at 1 vs 4 writers/readers; the
+  contended-writer-vs-baseline gap is the CATree /
+  `decentralized_counters` signal (the `set/4w_rwc` case shows the
+  flags are currently inert). See the bench header.
 - **Lock-free atom-table read path.** Current `RwLock<HashMap>`
   is contended only at module load. If atom-intern throughput
   appears in profiles under multi-scheduler workload, the
@@ -249,7 +255,7 @@ that justified it.
 Performance claims have workload + budget + measurement. "DREAM
 is 2x faster than C BEAM" is meaningless without naming the
 workload; "DREAM runs the `ring` benchmark in 1.2x of C BEAM on
-$hardware, measured by criterion against OTP 28.3" is the shape
+$hardware, measured by criterion against OTP 29.0.1" is the shape
 we accept.
 
 Gaming a benchmark (special-case-ing the input, hand-tuning for
@@ -272,3 +278,25 @@ binary) is the starting point.
 
 Both scripts run in the release-readiness walk; on a regression
 they block the readiness gate.
+
+**Contention-class measurement rigs** (criterion, scaling rather
+than C-BEAM-relative -- they answer "do DREAM's own contention
+guards hold as the lock / scheduler count scales," informing the
+CONTINGENT triggers above):
+
+- `crates/dreamvm-ets/benches/ets_ops.rs` (`cargo bench -p
+  dreamvm-ets --bench ets_ops`) -- ETS insert / lookup /
+  `update_counter` at 1 vs 4 concurrent writers/readers on one
+  table; the contended-writer-vs-single-writer gap informs the
+  CATree / `decentralized_counters` triggers.
+- `crates/dreamvm/benches/sched_contention.rs` (`cargo bench -p
+  dreamvm --bench sched_contention`) -- multi-scheduler throughput
+  as scheduler count scales (N=1,2,4) on a CPU-storm and a
+  cross-scheduler message-storm workload; flat per-thread
+  wall-clock as N rises = the contention guards (per-scheduler
+  inbox, work-stealing run queue, steal-on-idle) hold. Informs the
+  contention-class triggers.
+
+Both bench headers document how to read the numbers and which
+trigger each case informs. Criterion stores its own baselines;
+no numbers are committed as assertions.
