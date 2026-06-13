@@ -2024,6 +2024,12 @@ fn configure_code_path(
     // `dream erl` / `erlc` work without -pa plumbing. Discovered OTP ebins
     // go AFTER user-supplied dirs, matching erl's "-pa prepends to the
     // standard path" semantics.
+    // The Elixir launchers (`elixir`/`iex`, CB-3) inject `-boot no_dot_erlang`
+    // so the `application_controller` is up before
+    // `application:ensure_all_started(elixir)` runs; that boot also satisfies
+    // `needs_otp_libs` here, so kernel/stdlib join the path. Elixir's sibling
+    // app ebins (eex/iex/logger/mix/...) are then added by `elixir:start/2` via
+    // `code:add_pathsa/2` once `-elixir_root` is honoured (init:get_argument).
     let needs_otp_libs = args.shell || args.boot.is_some();
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
         match discover_otp_lib_ebins() {

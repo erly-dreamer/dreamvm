@@ -86,7 +86,8 @@ below is cited to the actual `dreamvm-cli` source.
 | `-boot` (`.boot` script) | **PARTIAL** | `--boot` flag parsed (`daemon_cmd.rs:175`); `BootExecutor` runs a supplied `.boot`. `start_clean`/`no_dot_erlang` *named* boot resolution is the gap (the erlc/escript/dialyzer launchers all pass `-boot no_dot_erlang` by basename, expecting the `.boot` file in `$ROOT/bin`). |
 | release-layout discovery | **DONE** | `release_layout.rs` (`start_erl.data` parse, `autodetect_release_root`, sys.config/vm.args resolution; OTP `erlexec.c::get_start_erl_data` cited). |
 | `.erlang` startup file | **PARTIAL** | `read_erlang_startup_file` (`daemon_cmd.rs:2620`) is a stub on the lazy-load path: stdlib not preloaded, so `c:erlangrc/0` would `{error,nofile}`. The `.boot`-path case works for free (the script ends with `{apply,{c,erlangrc,[]}}`). Blocked on eager-stdlib (Chain C). |
-| `iex`/`elixir`/`mix` shim | **PARTIAL** | basenames dispatch to the erl parser (`main.rs:38`), but full Elixir boot needs `-s elixir start_iex` dispatch + `elixir.beam`/`eex.beam`/`mix.beam` on the code path. Direct bare `iex` opens an Erlang REPL, not IEx (backlog-noted). |
+| `elixir`/`iex` launcher | **DONE (launcher + code path)** | `elixir`/`iex` are now dedicated launchers (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through `OTP_SHIM_NAMES` members. `elixir` assembles `-noshell -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli -extra <args>`; `iex` is the `-user elixir +iex` interactive variant. `discover_elixir_root` resolves `<root>` (`DREAM_ELIXIR_ROOT` or the `elixir`/`iex` on PATH). `-elixir_root` is honoured via `init:get_argument` (`elixir:start/2` `code:add_pathsa`'s the sibling eex/iex/logger/mix ebins), and `configure_code_path` brings kernel/stdlib onto the path for the Elixir `-noshell` launch. Boot reachability: see CB-3 below. |
+| `mix` shim | **PARTIAL** | `mix` is `elixir -S mix`; not yet a dedicated launcher (follow-up after CB-3 boot lands). |
 | `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
 | EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
 | `erlc` | **DONE (compiles end-to-end)** | `dream erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
@@ -391,14 +392,43 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    `rebar3` (it IS an escript -- now launches end-to-end into rebar3's own
    code; `erlang:phash/2` landed, next cliff is `{badmatch,undefined}` in
    `rebar3:run_aux/2`), Gleam's escript shell-outs, any escript-packaged tool.
-4. **CB-3 Elixir release-bundle boot.** `-s elixir start_iex` dispatch +
-   `elixir.beam`/`eex.beam`/`mix.beam`/`logger` on the code path;
-   basename-aware dispatch so bare `iex` opens IEx (not erl REPL).
-   IO side now unblocked: Elixir's `:elixir` app and `Mix` write to
-   `standard_error`/`user`, which the shared kernel-IO bring-up (CB-1) now
-   registers; the remaining work is the launcher + the Elixir `.beam` set on
-   the code path. *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the
-   v0.6 acceptance first-day flow).
+4. **CB-3 Elixir release-bundle boot.** **LAUNCHER DONE; BOOT REACHABLE BUT
+   PERF-BLOCKED.** `elixir`/`iex` are now dedicated launchers
+   (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through
+   `OTP_SHIM_NAMES` members. `elixir` assembles `-noshell -boot no_dot_erlang
+   -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
+   -extra <args>` (verified against `bin/elixir` via `ELIXIR_CLI_DRY_RUN=1`);
+   `iex` is the `-user elixir +iex` interactive variant. The install root is
+   resolved by `discover_elixir_root` (`DREAM_ELIXIR_ROOT` or the
+   `elixir`/`iex` on PATH). Per ADR 0012 DREAM consumes Elixir's own `.beam`
+   set: `-elixir_root` is honoured through `init:get_argument`, so
+   `elixir:start/2` `code:add_pathsa`'s the sibling `eex`/`ex_unit`/`iex`/
+   `logger`/`mix` ebins; the injected `-boot no_dot_erlang` brings up
+   `application_controller` before `application:ensure_all_started(elixir)`,
+   and `configure_code_path` puts kernel/stdlib on the path. The shared kernel-
+   IO bring-up (CB-1) supplies `standard_error`/`user`.
+
+   **Finding (bounded smoke, `tests/dream_elixir_smoke.rs`):** the launcher
+   dispatches `elixir:start_cli/0`, the boot LOADS Elixir's `.beam` and reaches
+   `application:ensure_all_started(elixir)` -- then loading/starting the
+   ~271-module, 6-app Elixir tree hits the **same dispatch/memory cliff as
+   rebar3 (~90s) and typer (~10 GB)**: under a 3 GB / 30s budget it
+   OOM-aborts in ~2s before `IO.puts/1` prints. Two distinct gates were
+   crossed: (a) without `-boot`, the boot fails fast with `{noproc,
+   application_controller}` (FIXED by injecting `-boot no_dot_erlang`); (b)
+   with the app controller up, the run is purely perf-blocked on the
+   dispatch loop (the documented v0.6 perf lever, NOT a launcher/code-path
+   gap). The end-state DoD test (`dream_elixir_io_puts_matches_system`) is
+   `#[ignore]`d-with-reason and flips green once the dispatch loop is fast
+   enough to boot Elixir within budget.
+
+   **Concrete next step for CB-3:** lift the dispatch loop (the headline v0.6
+   perf lever -- same root as the sieve/ring/gen_server throughput work). No
+   launcher, code-path, or BIF gap remains on the Elixir boot path that the
+   smoke surfaced; the wall is throughput. After that: un-ignore the DoD test,
+   then add the `mix` launcher (`elixir -S mix`) and the `iex -S mix` flow.
+   *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6 acceptance
+   first-day flow).
 
 **P1 -- distribution/ops tooling.**
 

@@ -561,9 +561,24 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   `dream escript rebar3 version` runs to completion (`rebar 3.25.1 on
   Erlang/OTP 29`). Next cliff is a PERF cliff: app-loading drives an
   `erl_scan`/`erl_anno` tight loop that takes ~90s for `version` (see
-  `rebar3-empirical-investigation.md`). Then -> CB-3
-  Elixir release-bundle boot (IO side unblocked;
-  unblocks `iex -S mix` / `mix test` / `mix release`).
+  `rebar3-empirical-investigation.md`). Then -> ~~CB-3 launcher~~
+  **CB-3 LAUNCHER DONE; BOOT PERF-BLOCKED**: `elixir`/`iex` are dedicated
+  launchers (`main.rs::elixir_erl_flags`/`iex_erl_flags`), no longer
+  pass-through `OTP_SHIM_NAMES`. `elixir` -> `-noshell -boot no_dot_erlang
+  -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
+  -extra`; `iex` -> `-user elixir +iex`. `discover_elixir_root`
+  (`DREAM_ELIXIR_ROOT` or `elixir`/`iex` on PATH). Elixir's `.beam` set is
+  consumed (ADR 0012): `-elixir_root` honoured via `init:get_argument` so
+  `elixir:start/2` `code:add_pathsa`'s the sibling ebins; injected `-boot
+  no_dot_erlang` starts `application_controller` (without it the boot dies
+  `{noproc, application_controller}`). Bounded smoke
+  (`tests/dream_elixir_smoke.rs`): boot LOADS Elixir + reaches
+  `application:ensure_all_started(elixir)`, then hits the dispatch/memory
+  cliff (OOM-aborts in ~2s under a 3 GB cap -- same root as rebar3 ~90s /
+  typer ~10 GB). **CB-3 next step = the dispatch-loop perf lever** (no
+  launcher/code-path/BIF gap remains on the boot path); then un-ignore
+  `dream_elixir_io_puts_matches_system` + add the `mix` launcher (`elixir -S
+  mix`). Unblocks `iex -S mix` / `mix test` / `mix release`.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity

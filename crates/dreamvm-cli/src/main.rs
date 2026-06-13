@@ -33,16 +33,20 @@ use std::process::ExitCode;
 /// entire argv into the existing OTP-flag parser the `daemon` subcommand uses
 /// for its `-- ERL_FLAGS...` trailing tokens.
 ///
-/// `iex`, `elixir`, and `mix` also use `erl` under the hood (Elixir's boot
-/// scripts invoke `erl` directly), so they share the same dispatch path.
+/// `erl` is the only pure pass-through shim: its argv is OTP-flag-shaped
+/// already, so it routes straight into the OTP-flag parser.
 ///
-/// `erlc` and `escript` are NOT in this set: each is a *launcher* that prepends
-/// a fixed flag prefix rather than passing argv straight through. `erlc`
-/// prepends `-mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
-/// -extra` ([`erlc_erl_flags`]); `escript` prepends `-noshell -boot
-/// no_dot_erlang -run escript start -extra` ([`escript_erl_flags`]). Both
-/// dispatch via their flag-assembler -> [`daemon_cmd::run_as_erl`] in `main`.
-const OTP_SHIM_NAMES: &[&str] = &["erl", "iex", "elixir", "mix"];
+/// `erlc`, `escript`, `dialyzer`, `typer`, `elixir`, and `iex` are NOT in this
+/// set: each is a *launcher* that prepends a fixed flag prefix rather than
+/// passing argv straight through. `erlc` prepends `-mode minimal -boot
+/// no_dot_erlang -s erl_compile compile_cmdline -extra` ([`erlc_erl_flags`]);
+/// `escript` prepends `-noshell -boot no_dot_erlang -run escript start -extra`
+/// ([`escript_erl_flags`]); `elixir` prepends `-noshell -elixir_root <root>/lib
+/// -pa <root>/lib/elixir/ebin -s elixir start_cli -extra` ([`elixir_erl_flags`]);
+/// `iex` is `elixir` in interactive mode (`-user elixir +iex`,
+/// [`iex_erl_flags`]). Each dispatches via its flag-assembler ->
+/// [`daemon_cmd::run_as_erl`] in `main`.
+const OTP_SHIM_NAMES: &[&str] = &["erl"];
 
 /// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
 /// OTP's own `erl_compile.beam` rather than reimplementing the compiler
@@ -211,6 +215,194 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// CB-3: assemble the `erl_flags` vector for an `elixir` invocation, consuming
+/// Elixir's own `.beam` set (`elixir.beam` + the `eex`/`ex_unit`/`iex`/`logger`/
+/// `mix` app ebins) rather than reimplementing the Elixir runtime (ADR 0012).
+///
+/// Mirrors the `bin/elixir` shell launcher, whose load-bearing `exec` line
+/// (verified via `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`) is:
+///
+/// ```text
+/// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
+///     -s elixir start_cli -extra <user args>
+/// ```
+///
+/// The load-bearing pieces DREAM reproduces:
+///
+/// - `-noshell`: Elixir is non-interactive by default and drives its own IO; the
+///   shim already classifies this as shell-suppressed
+///   (`erl_shim_wants_shell`).
+/// - `-elixir_root <ROOT>/lib`: read by `elixir:start/2` (the `:elixir` app start
+///   callback) via `init:get_argument(elixir_root)`, which then
+///   `code:add_pathsa/2`s the sibling app ebins (`eex`, `ex_unit`, `iex`,
+///   `logger`, `mix`, `elixir`). DREAM honours the flag through the
+///   `init:get_argument/1` intercept, and `application:ensure_all_started(elixir)`
+///   (driven by `start_cli/0`) runs that callback -- so the sibling ebins join
+///   the path at boot without the launcher enumerating them. Reference:
+///   `lib/elixir/src/elixir.erl:40-49`.
+/// - `-pa <ROOT>/lib/elixir/ebin`: the `:elixir` app's own ebin, needed before
+///   `-s elixir start_cli` can resolve `elixir:start_cli/0`. DREAM's
+///   `configure_code_path` consumes `-pa` from the forward-compat flag stream.
+/// - `-s elixir start_cli`: `elixir:start_cli/0` does
+///   `application:ensure_all_started(elixir)` then dispatches the post-`-extra`
+///   argv (`-e`, `-r`, a script, ...). Reference: `lib/elixir/src/elixir.erl:187`.
+/// - everything after `-extra` is the user's Elixir CLI args, reaching
+///   `init:get_plain_arguments/0` which `:elixir`'s CLI parser reads.
+///
+/// `discover_elixir_root` resolves `<ROOT>` (`DREAM_ELIXIR_ROOT`, else the
+/// `elixir`/`iex` on PATH walked to its install root). When no Elixir install is
+/// found, the prefix is assembled without `-elixir_root`/`-pa` and the run will
+/// fail loudly at `elixir:start_cli/0` resolution -- matching OTP's behaviour
+/// when its own ebins are absent, with a diagnostic emitted by the resolver.
+///
+/// ## `-boot no_dot_erlang` (the application_controller prerequisite)
+///
+/// The `bin/elixir` shell launcher passes no `-boot`, relying on `erlexec`'s
+/// default `start.boot` to bring kernel up. `start_cli/0`'s
+/// `application:ensure_all_started(elixir)` then `gen_server:call`s the
+/// `application_controller`. DREAM's no-`-boot` path does NOT start that
+/// gen_server, so the call dies with `{noproc, ...}` before any Elixir code
+/// runs. DREAM therefore injects `-boot no_dot_erlang`: its boot script starts
+/// kernel (including `application_controller`) the same way `start.boot` does,
+/// without `.erlang` evaluation (which Elixir does not want anyway). The
+/// named-boot resolver (CB-0) maps the bare name to `$ROOT/bin/no_dot_erlang.boot`.
+fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut flags = vec![
+        "-noshell".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+    ];
+    flags.extend(elixir_root_flags());
+    flags.extend([
+        "-s".to_string(),
+        "elixir".to_string(),
+        "start_cli".to_string(),
+        "-extra".to_string(),
+    ]);
+    flags.extend(user_args);
+    flags
+}
+
+/// CB-3: assemble the `erl_flags` vector for an `iex` invocation -- the
+/// interactive-shell variant of `elixir` (ADR 0012, consume Elixir's `.beam`).
+///
+/// Mirrors `bin/iex`, which is literally `elixir --no-halt --erl "-user elixir"
+/// +iex "$@"`. Because `+iex` sets the launcher's `MODE=iex`, the `bin/elixir`
+/// script does NOT prepend `-s elixir start_cli`; instead the `-user elixir`
+/// user process + the `+iex` plain-arg drive IEx startup. The verified
+/// dry-run `exec` line is:
+///
+/// ```text
+/// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
+///     -user elixir -extra --no-halt +iex <user args>
+/// ```
+///
+/// `-user elixir` installs Elixir's user process (so `iex` opens IEx, not the
+/// Erlang shell); the shim classifies `-user <Mod>` as shell-suppressed, so the
+/// Erlang shell stays off. `--no-halt` and `+iex` land after `-extra` as plain
+/// args the `:elixir` CLI reads. Note: IEx is genuinely interactive -- a
+/// non-interactive smoke uses `elixir -e`, not `iex`.
+///
+/// Like `elixir_erl_flags`, `-boot no_dot_erlang` is injected so the
+/// `application_controller` is up before `application:ensure_all_started(elixir)`
+/// runs (see `elixir_erl_flags` for the rationale).
+fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut flags = vec![
+        "-noshell".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+    ];
+    flags.extend(elixir_root_flags());
+    flags.extend([
+        "-user".to_string(),
+        "elixir".to_string(),
+        "-extra".to_string(),
+        "--no-halt".to_string(),
+        "+iex".to_string(),
+    ]);
+    flags.extend(user_args);
+    flags
+}
+
+/// Shared `-elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin` prefix for the
+/// `elixir`/`iex` launchers. Returns an empty vector (no `-elixir_root`/`-pa`)
+/// when no Elixir install can be discovered; the resolver emits the diagnostic.
+fn elixir_root_flags() -> Vec<String> {
+    match discover_elixir_root() {
+        Some(root) => {
+            let lib = root.join("lib");
+            let elixir_ebin = lib.join("elixir").join("ebin");
+            vec![
+                "-elixir_root".to_string(),
+                lib.to_string_lossy().into_owned(),
+                "-pa".to_string(),
+                elixir_ebin.to_string_lossy().into_owned(),
+            ]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`,
+/// `lib/iex/ebin`, ...): `DREAM_ELIXIR_ROOT` if set, else the `elixir` (or
+/// `iex`) binary on PATH resolved to its real path and walked up two levels
+/// (`<root>/bin/elixir` -> `<root>`).
+///
+/// Mirrors the `bin/elixir` launcher, which computes `SCRIPT_PATH` as
+/// `dirname(readlink_f("$0"))` and uses `$SCRIPT_PATH/../lib`. DREAM walks the
+/// resolved `bin/elixir` up to `<root>` and re-joins `lib` at use sites so the
+/// `$ROOT`-shaped layout is explicit.
+///
+/// Returns `None` (with a diagnostic) when no install is found, rather than
+/// guessing -- a wrong root would load a mismatched Elixir against the OTP.
+fn discover_elixir_root() -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
+        let p = PathBuf::from(root);
+        if p.join("lib").join("elixir").join("ebin").is_dir() {
+            return Some(p);
+        }
+        eprintln!(
+            "dreamvm: DREAM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
+            p.display()
+        );
+        return None;
+    }
+
+    // The `elixir`/`iex` on PATH lives at `<root>/bin/<name>`. Resolve symlinks
+    // (mise shims, asdf), then walk `bin/<name>` -> `bin` -> `<root>`.
+    for name in ["elixir", "iex"] {
+        let Some(bin) = which_on_path(name) else {
+            continue;
+        };
+        // If this is our own symlink (the OTP-shim install), skip it -- it would
+        // not have a `lib/elixir/ebin` sibling anyway.
+        let Ok(real) = bin.canonicalize() else {
+            continue;
+        };
+        if let Some(root) = real.parent().and_then(Path::parent)
+            && root.join("lib").join("elixir").join("ebin").is_dir()
+        {
+            return Some(root.to_path_buf());
+        }
+    }
+
+    eprintln!(
+        "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset and \
+         no `elixir`/`iex` with a lib/elixir/ebin is on PATH). Set \
+         DREAM_ELIXIR_ROOT to an Elixir install root."
+    );
+    None
+}
+
+/// Minimal PATH lookup (std has no `which`): first executable named `name` in
+/// the `PATH` env var's entries. Mirrors `daemon_cmd::which_on_path`.
+fn which_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// DT-1: assemble the `erl_flags` vector for a `dialyzer` invocation, consuming
@@ -510,6 +702,32 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run Elixir code with Elixir's own runtime (CB-3).
+    ///
+    /// A faithful `elixir`: boots the emulator with `-noshell -elixir_root
+    /// <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli` and forwards
+    /// the Elixir CLI args (`-e`, `-r`, a script path, ...) after `-extra`. Per
+    /// ADR 0012, DREAM runs Elixir's own `.beam` set -- it does not reimplement
+    /// the Elixir runtime. The install root is `DREAM_ELIXIR_ROOT` or the
+    /// `elixir`/`iex` on PATH. Equivalent to invoking the `elixir` symlink to
+    /// `dream`.
+    Elixir {
+        /// The Elixir CLI arguments, forwarded verbatim after `-extra` (e.g.
+        /// `-e 'IO.puts(:ok)'`, `script.exs`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Start the IEx interactive shell with Elixir's own runtime (CB-3).
+    ///
+    /// A faithful `iex`: the interactive variant of `elixir` (`-user elixir
+    /// +iex`). Per ADR 0012, DREAM runs Elixir's own `.beam` set. IEx is
+    /// genuinely interactive; for a non-interactive eval use `dream elixir -e`.
+    /// Equivalent to invoking the `iex` symlink to `dream`.
+    Iex {
+        /// The IEx arguments, forwarded verbatim after `-extra` (e.g. `-S mix`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -594,6 +812,27 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl(typer_erl_flags(user_args));
     }
 
+    // CB-3: `elixir` launcher. When invoked as `elixir` (a symlink to `dream`,
+    // or `dream elixir ...`), assemble Elixir's flag prefix (`-noshell
+    // -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
+    // -extra <args>`) and route through `run_as_erl`, consuming Elixir's own
+    // `.beam` set (ADR 0012).
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "elixir"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(elixir_erl_flags(user_args));
+    }
+
+    // CB-3: `iex` launcher. The interactive-shell variant of `elixir`
+    // (`-user elixir +iex`).
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "iex"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(iex_erl_flags(user_args));
+    }
+
     if is_otp_shim_invocation() {
         // Recursion guard for interactive-shell OTP discovery: when a
         // shell-mode dreamvm queries the `erl` on PATH for
@@ -640,6 +879,8 @@ fn main() -> ExitCode {
         Command::Escript { args } => daemon_cmd::run_as_erl(escript_erl_flags(args)),
         Command::Dialyzer { args } => daemon_cmd::run_as_erl(dialyzer_erl_flags(args)),
         Command::Typer { args } => daemon_cmd::run_as_erl(typer_erl_flags(args)),
+        Command::Elixir { args } => daemon_cmd::run_as_erl(elixir_erl_flags(args)),
+        Command::Iex { args } => daemon_cmd::run_as_erl(iex_erl_flags(args)),
     }
 }
 
@@ -1327,18 +1568,18 @@ mod unit_tests {
     }
 
     #[test]
-    fn is_otp_shim_name_iex() {
-        assert!(OTP_SHIM_NAMES.contains(&"iex"));
+    fn iex_is_not_a_passthrough_shim_name() {
+        // CB-3: `iex` dispatches via a dedicated launcher (`iex_erl_flags`),
+        // not the pass-through `OTP_SHIM_NAMES` set -- it prepends the Elixir
+        // flag prefix (`-noshell -boot no_dot_erlang -user elixir +iex`).
+        assert!(!OTP_SHIM_NAMES.contains(&"iex"));
     }
 
     #[test]
-    fn is_otp_shim_name_elixir() {
-        assert!(OTP_SHIM_NAMES.contains(&"elixir"));
-    }
-
-    #[test]
-    fn is_otp_shim_name_mix() {
-        assert!(OTP_SHIM_NAMES.contains(&"mix"));
+    fn elixir_is_not_a_passthrough_shim_name() {
+        // CB-3: `elixir` dispatches via a dedicated launcher
+        // (`elixir_erl_flags`), not the pass-through `OTP_SHIM_NAMES` set.
+        assert!(!OTP_SHIM_NAMES.contains(&"elixir"));
     }
 
     #[test]
@@ -1598,6 +1839,68 @@ mod unit_tests {
         // Bare `dialyzer` (no args) assembles the prefix and stops at `-extra`.
         let flags = dialyzer_erl_flags(vec![]);
         assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    // -- CB-3: elixir / iex launcher flag assembly --
+    //
+    // These assert the LAUNCHER's load-bearing structure (the fixed prefix and
+    // the post-`-extra` tail), independent of whether an Elixir install is
+    // discoverable in the test environment. The `-elixir_root`/`-pa` pair is
+    // present only when `discover_elixir_root` finds an install, so the tests
+    // anchor on the install-independent invariants: the `-noshell -boot
+    // no_dot_erlang` head, the `-s elixir start_cli` (elixir) / `-user elixir`
+    // (iex) dispatch, and the user args reaching `init:get_plain_arguments/0`
+    // verbatim after `-extra`.
+
+    #[test]
+    fn elixir_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        // The application_controller prerequisite: `-boot no_dot_erlang` brings
+        // kernel up before `application:ensure_all_started(elixir)` runs.
+        let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn elixir_erl_flags_dispatches_start_cli() {
+        let flags = elixir_erl_flags(vec![]);
+        // `-s elixir start_cli` must immediately precede `-extra`.
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+    }
+
+    #[test]
+    fn elixir_erl_flags_user_args_after_extra_unmangled() {
+        // Elixir CLI args (incl. hyphenated) reach init:get_plain_arguments/0
+        // verbatim -- they are NOT interpreted as emulator flags.
+        let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["-e", "IO.puts(:ok)"]);
+    }
+
+    #[test]
+    fn iex_erl_flags_uses_user_elixir_not_start_cli() {
+        // iex installs Elixir's user process (`-user elixir`) and drives IEx via
+        // the `+iex` plain-arg; it does NOT prepend `-s elixir start_cli` (that
+        // is the non-interactive `elixir` path).
+        let flags = iex_erl_flags(vec![]);
+        assert!(flags.windows(2).any(|w| w == ["-user", "elixir"]));
+        assert!(
+            !flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]),
+            "iex must not use the start_cli dispatch"
+        );
+        // `--no-halt +iex` land after `-extra` as plain args the CLI reads.
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..extra + 3], &["--no-halt", "+iex"]);
+    }
+
+    #[test]
+    fn iex_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        let flags = iex_erl_flags(vec![]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
     }
 
     // -- arg parser (pre-existing tests) --
