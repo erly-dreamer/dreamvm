@@ -1414,9 +1414,12 @@ perf-rig work that still gates CONTINGENT triggers:
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar.
-- **Distribution-throughput rig** (Class-3) -- no harness yet (needs a
-  2-node harness); blocks the dist arm of the JIT-Tier-2 evidence + the
-  Class-3 bar.
+- **Distribution-throughput rig** (Class-3) -- the in-process codec
+  companion has LANDED (`crates/dreamvm-etf/benches/dist_codec.rs`,
+  `cargo bench -p dreamvm-etf --bench dist_codec` -- per-message
+  encode/decode floor over the dist message shapes). The 2-node network
+  harness (`scripts/perf-dist-throughput.sh`) is still outstanding and is
+  what gates the dist arm of the JIT-Tier-2 evidence + the Class-3 bar.
 
 Both are specified in `docs/design/remaining-perf-rigs.md` (setup,
 workload, measurement, the bar thresholds + triggers each unblocks, and

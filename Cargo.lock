@@ -1569,6 +1569,7 @@ dependencies = [
 name = "dreamvm-etf"
 version = "0.4.0"
 dependencies = [
+ "criterion",
  "dreamvm-atom-table",
  "dreamvm-term",
  "erly-etf",

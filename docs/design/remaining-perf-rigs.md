@@ -184,19 +184,29 @@ RTT does not mask the per-message CPU cost.
   headless box.
 - Run under the Section 4 guards (timeout + `MemoryMax`), MANDATORY.
 
-### 1.6 Optional in-process codec companion (criterion)
+### 1.6 In-process codec companion (criterion) -- LANDED
 
-A thin criterion bench (`crates/dreamvm-distribution/benches/dist_codec.rs`)
-that times ONLY the encode + decode of a REG_SEND control message + a
-range of payload shapes (small tuple, large fragmented binary) through
-the real `DistTransport` codec -- NO socket, NO second node. This is the
+A thin criterion bench that times ONLY the encode + decode of a range of
+distribution message shapes (small atom-tagged tuple, medium proplist /
+map, large binary / list, and the dist-specific pid / ref / port identity
+forms) through the real codec -- NO socket, NO second node. This is the
 per-message CPU floor beneath the network RTT, the dist analogue of
 `cold_start.rs`'s `scheduler_init` floor. It is in-process, deterministic,
 cheap, and safe to run in CI; it does NOT need the Section 4 OS-level
 guards (no daemon spawn). It informs the same atom-table / dispatch
-triggers by attributing the per-message cost. Land it only if the
-script's network figure leaves the encode/decode share ambiguous;
-otherwise the script alone covers the bar.
+triggers by attributing the per-message cost.
+
+**Landed** as `crates/dreamvm-etf/benches/dist_codec.rs` -- run with
+`cargo bench -p dreamvm-etf --bench dist_codec` (`-- --quick` for a fast
+smoke). It lives in `dreamvm-etf`, not `dreamvm-distribution` as this doc
+originally named: the real `term_to_binary` / `binary_to_term` codec (and
+the `dream_to_etf` / `etf_to_dream` conversion beneath it) moved down to
+`dreamvm-etf` (layer 5) so the layer-6 BIFs could reach it;
+`dreamvm-distribution`'s `term_conv.rs` is now a thin delegating wrapper.
+The bench measures the codec where it actually lives and avoids dragging
+the TLS / tokio dist dep tree into a micro-bench. The 2-node network
+script (Sections 1.2-1.5) is still the gate for the Class-3 bar; this
+companion isolates the codec share of that figure.
 
 ---
 
@@ -340,11 +350,10 @@ multi-process, OS-spawning question that does not fit criterion's model
 already sit on. So both new headline rigs are standalone scripts in
 `scripts/`, run in the release-readiness walk, NOT in `just preflight`.
 
-The only criterion piece proposed is the OPTIONAL in-process dist-codec
-companion (1.6): in-process, deterministic, CI-safe, no second node, no
-OS guards needed -- it isolates the per-message encode/decode CPU floor
-the network script cannot. Land it only if the network figure leaves the
-codec share ambiguous.
+The only criterion piece is the in-process dist-codec companion (1.6,
+LANDED as `crates/dreamvm-etf/benches/dist_codec.rs`): in-process,
+deterministic, CI-safe, no second node, no OS guards needed -- it isolates
+the per-message encode/decode CPU floor the network script cannot.
 
 ---
 
@@ -424,7 +433,7 @@ self-protection.
 
 | Rig | Form | Reuses | Guards |
 | --- | ---- | ------ | ------ |
-| Dist throughput (Class-3) | `scripts/perf-dist-throughput.sh` + optional `dist_codec.rs` criterion | acceptance daemon/EPMD guards; live_node `DreamNode`; `DistTransport` codec; erpc NodeSubstrate seam | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded counts + timeouts + kill-on-drop |
+| Dist throughput (Class-3) | `scripts/perf-dist-throughput.sh` + `dreamvm-etf/benches/dist_codec.rs` criterion (LANDED) | acceptance daemon/EPMD guards; live_node `DreamNode`; `DistTransport` codec; erpc NodeSubstrate seam | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded counts + timeouts + kill-on-drop |
 | Phoenix under load (Class-1) | `scripts/perf-phoenix-load.sh` + a `#![cfg(acceptance)]` WS load-driver helper | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mix phx.server` oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` + bounded ceiling/counts + timeouts + kill-on-drop |
 
 Both: MEASUREMENT rigs (no asserted numbers; the bar lives in
