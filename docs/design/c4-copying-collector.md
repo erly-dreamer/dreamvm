@@ -1,8 +1,11 @@
 # C4 cons-cell copying collector -- the GC-spine perf lever
 
-Status: DESIGN (implementor-ready). The enabling representation (N3 step 4,
-ADR 0013) and the allocation substrate (the C4 slab pool, default-on) are both
-LANDED; this doc specifies the collection half -- the whole-VM ownership flip
+Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), and **S2 (the isolated
+Cheney kernel -- `Region` / `evacuate` / the two-cursor scan / `bulk_reclaim`,
+behind `unsafe-arena`, Miri-gated, NOT yet wired) are LANDED**; S3 (the atomic
+cons-ownership flip) is next. The enabling representation (N3 step 4, ADR 0013)
+and the allocation substrate (the C4 slab pool, default-on) are both LANDED;
+this doc specifies the collection half -- the whole-VM ownership flip
 from RAII-owned cons cells to a GC-owned young heap with a real reachability
 trace. It is the deferred follow-on `docs/design/c4-cons-arena.md` section 7
 names ("the genuine copying-GC milestone ... its own ADR amendment").
@@ -437,19 +440,34 @@ The collector's unsafe is the **to-space allocation + the cell copy + the
 forwarding-mark read/write + the pointer re-derivation**. Per ADR 0013 section
 4's established posture, it lives in the smallest possible audited kernel. The
 slab pool already owns the slab allocation + provenance machinery
-(`cons_pool.rs`); the collector extends it with:
+(`cons_pool.rs`); the collector extends it. **As built (S2, LANDED)** the unsafe
+splits across two audited `#[allow(unsafe_code)]` modules:
 
-- a `Region` (from-space / to-space) over the pool's slabs,
-- `evacuate(from: *mut ConsCell, to_region: &mut Region) -> *mut ConsCell`,
-- the forwarding mark read/write (`TAG_MOVED` in the from-space `head` word),
-- `bulk_reclaim(region)` returning slabs to the pool's free pool.
+- `dreamvm-term::arena_kernel` (gated `dreamvm-term/unsafe-arena`) owns the raw-
+  cons primitives that operate on the cons *representation* -- co-located with
+  `tagged.rs`'s provenance idiom because the forwarding mark reuses a reserved
+  primary tag and the re-tag synthesises a `0b001` word from a fresh to-space
+  pointer: `ConsPtr` (`head_word`/`tail_word`/`set_*`, `is_forwarded`/
+  `forwarded_to`/`mark_forwarded` -- the `TAG_MOVED` = `0b111` mark in `head` +
+  the fwd pointer in `tail` -- and `retag_word` = `expose_provenance() |
+  TAG_CONS`), the region-private bump `Slab` (NO free-list / NO cross-thread
+  `Arc`; a region is process-local and discarded wholesale), and the
+  word<->`Term` boundary (`classify_word`/`slot_word`/`rewrite_slot`/`into_word`/
+  `from_word`) so no raw `*mut ConsCell` or int-to-ptr cast leaks above it.
+- `dreamvm-gc::collector` (gated `dreamvm-gc/unsafe-arena`, which enables the
+  term feature) owns the orchestration over the typed facade: `Region` (a
+  `Vec<Slab>` bump arena) + `bulk_reclaim` (drop the slabs wholesale),
+  `evacuate(from: ConsPtr, &mut Region) -> ConsPtr`, and the two-cursor
+  `cheney_collect(roots, &mut to_space)` scan.
 
-Each is one `unsafe fn` with a `# Safety` contract, behind a safe `dreamvm-gc`
-facade, exactly as `cons_pool.rs`'s `alloc_cell` / `free_cell` are. The
-`dreamvm-gc` crate adopts the same `#![deny(unsafe_code)]` + single
-`#[allow(unsafe_code)]` collector module posture ADR 0013 section 4 establishes
-for `dreamvm-term` (the ADR-0009 amendment note already sanctions this for the
-gc-arena axis).
+Each `unsafe fn` carries a `# Safety` contract behind a safe facade, exactly as
+`cons_pool.rs`'s `alloc_cell` / `free_cell` are. Both crates adopt the
+`#![deny(unsafe_code)]` + single `#[allow(unsafe_code)]` module posture ADR 0013
+section 4 establishes for `dreamvm-term` (the ADR-0009 amendment note sanctions
+it for the gc-arena axis). NB the signature shifted from this section's earlier
+sketch (`*mut ConsCell` -> the `ConsPtr` typed wrapper) so the raw pointer never
+leaves the audited module and the orchestration layer is safe Rust over the
+facade.
 
 ### 4.2 Provenance
 
@@ -680,11 +698,32 @@ intermediate state is green and shippable.
   message-passing suites pass unchanged.*
 
 - **S2 -- The Region + Cheney kernel (UNSAFE, behind `unsafe-arena`, NOT yet
-  wired).** Build `Region`, `evacuate`, the forwarding mark, the two-cursor
-  scan, `bulk_reclaim` in the `dreamvm-gc` collector module, unit + Miri tested
-  in isolation against hand-built cons graphs (proper, improper, shared, cyclic).
-  Not yet called by the live GC. *Oracle: Miri + the copy-once / forwarding
-  property tests.*
+  wired). DONE.** The isolated Cheney copying kernel landed behind the
+  `unsafe-arena` feature (default OFF), split across two audited
+  `#[allow(unsafe_code)]` modules:
+  - `dreamvm-term::arena_kernel` (the third audited module in the crate, after
+    `tagged` + `cons_pool`) owns the raw-cons primitives -- `ConsPtr` (head/tail
+    read/write, the `TAG_MOVED` = `0b111` forwarding-mark read/write, the
+    re-tag-into-a-cons-word op), the region-private bump `Slab`, and the
+    word<->`Term` boundary (`classify_word`, `slot_word`, `rewrite_slot`,
+    `into_word`, `from_word`). It co-locates the provenance discipline with the
+    cons representation it operates on (`tagged.rs`'s expose/recover idiom), so
+    no raw `*mut ConsCell` or int-to-ptr cast leaks above it.
+  - `dreamvm-gc::collector` (the single audited module in `dreamvm-gc`; the crate
+    relaxes `forbid`->`deny` + the one allow-module under the feature) owns the
+    orchestration -- `Region` (a `Vec<Slab>` bump arena), `evacuate(from,
+    &mut Region) -> ConsPtr` (forwarding-check-then-copy-then-mark), the
+    two-cursor `cheney_collect(roots, &mut to_space)` scan (evacuate roots,
+    rewrite slots in place, then scan to-space copying the transitive cons
+    closure), and `Region::bulk_reclaim` (drop from-space's slabs wholesale).
+
+  Boxed payloads are NOT moved (section 4.4): a non-cons word is passed through
+  unchanged. The forwarding mark dedups shared/cyclic substructure to copy-once.
+  Not yet called by the live GC. *Oracle: Miri (`cargo +nightly miri test -p
+  dreamvm-gc --features unsafe-arena collector`) GREEN + the copy-once / improper
+  / deep-spine (50k, iterative, no overflow) / multi-slab / dead-cells / cyclic
+  property tests. `just gate` + `cargo test --workspace` green with the feature
+  OFF (the live VM is unchanged -- behaviour-identical).*
 
 - **S3 -- The flip (UNSAFE, the atomic cons-ownership inversion).** In one
   commit: cons `Drop` -> no-op, cons `Clone` -> word copy, `Term::cons` ->

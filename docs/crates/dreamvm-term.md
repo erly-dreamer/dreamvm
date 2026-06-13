@@ -93,6 +93,28 @@ identity remains in erly.
   reachability trace) is the deferred follow-on. See
   `docs/design/c4-cons-arena.md`.
 
+  **The C4 copying-collector S2 primitives (`arena_kernel.rs`).** A THIRD
+  audited `#[allow(unsafe_code)]` module, behind the `unsafe-arena` feature
+  (default OFF; enabled transitively by `dreamvm-gc/unsafe-arena`). It owns the
+  raw-cons primitives the Cheney copying kernel in `dreamvm-gc` is built on,
+  co-located here because they operate on the cons *representation* and reuse
+  `tagged.rs`'s provenance idiom: `ConsPtr` (a provenance-carrying `*mut
+  ConsCell` wrapper -- `head_word`/`tail_word`/`set_head_word`/`set_tail_word`,
+  `is_forwarded`/`forwarded_to`/`mark_forwarded` for the `TAG_MOVED` = `0b111`
+  forwarding mark in the from-space `head` word + the fwd pointer in `tail`, and
+  `retag_word` = `expose_provenance() | TAG_CONS`), the region-private bump
+  `Slab` (NO free-list / NO cross-thread `Arc` -- a collector `Region` is
+  process-local and discarded wholesale, so the `cons_pool` teardown machinery
+  is unnecessary), and the word<->`Term` boundary (`classify_word`/`slot_word`/
+  `rewrite_slot`/`into_word`/`from_word`) so the `dreamvm-gc` collector never
+  touches `Term`'s private raw word or writes `unsafe` against the rep. The
+  provenance discipline is `tagged.rs`'s exactly: NEVER bit-copy a tagged cons
+  `u64` across a relocation -- copy the cell, synthesise the to-space word from
+  the fresh pointer's exposed provenance. Gate: `cargo +nightly miri test -p
+  dreamvm-term --features unsafe-arena arena_kernel` GREEN. ISOLATED + NOT wired
+  to the live GC (S3 is the ownership flip). See
+  `docs/design/c4-copying-collector.md` (S2) and ADR 0009.
+
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
   reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`

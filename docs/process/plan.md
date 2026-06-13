@@ -61,14 +61,30 @@ authoritative inventory of what is done vs what remains. Two of the
 three v0.6 gates are still materially open, and these two items lead:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
-   The cons-cell slab pool (allocation half) is in; the *collection*
-   half -- the Cheney copying collector -- is DESIGN-only, not built. It
-   is the single highest-leverage perf lever: it attacks the worst
-   failing workload (sieve), enabled by the narrow `Term`. Gated by
-   ADR 0008 differential + ADR 0009 `unsafe-arena` >=20% criterion
-   evidence + Miri. The ownership flip (RAII cons -> GC-owned young heap)
-   is a flag-day for the cons variant; no other Term-rep chunk runs
-   concurrent with it.
+   The cons-cell slab pool (allocation half) is in. The *collection*
+   half is now partly built: **S0 (rootset), S1 (copy-into seam), and S2
+   (the isolated Cheney kernel) are LANDED.** S2 added the
+   reachability-tracing copying kernel behind `unsafe-arena` (default
+   OFF) -- `Region` / `evacuate` / the two-cursor `cheney_collect` scan /
+   `bulk_reclaim` in `dreamvm-gc::collector`, over the raw-cons
+   primitives (`ConsPtr`, the `TAG_MOVED` forwarding mark, the
+   region-private `Slab`) in `dreamvm-term::arena_kernel`. It is ISOLATED
+   (NOT wired to the live GC) + Miri-gated (copy-once / improper / 50k
+   deep / multi-slab / dead-cells / cyclic, all GREEN); with the feature
+   OFF the live VM is behaviour-identical.
+
+   **S3 is next: the atomic cons-ownership flip.** In one commit: cons
+   `Drop` -> no-op, cons `Clone` -> word copy, `Term::cons` ->
+   current-arena alloc (with the `Box`-RAII fallback for no-arena
+   contexts), `copy_into`'s body -> a real `evacuate`-based arena copy,
+   and `ProcessHeap::gc_minor`/`gc_major` -> the Cheney scan over the
+   cons regions (boxed liveness stays structural `=:=` this cut). This is
+   the irreducible flag-day for the cons variant; S0-S2 shrank it to
+   "swap the three cons primitives + the GC entry points." Gated by the
+   full ADR-0008 differential pass + ADR-0009 `unsafe-arena` >=20%
+   sieve/ring criterion evidence (the S2 isolated-kernel benchmark feeds
+   the measured residual) + Miri. The flip is a flag-day for the cons
+   variant; no other Term-rep chunk runs concurrent with it.
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*

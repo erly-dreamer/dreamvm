@@ -231,6 +231,34 @@ applies to each:
    gate is the full differential pass on top of this ADR's >=20%
    criterion bar. The collector is the GC-spine perf lever the slab
    pool's malloc-elimination win could not reach.
+
+   **S2 (the isolated Cheney kernel) LANDED behind `unsafe-arena`,
+   default OFF, ISOLATED + Miri-gated, NOT wired to the live GC.** The
+   feature now exists and compiles two audited `#[allow(unsafe_code)]`
+   modules: `dreamvm-term::arena_kernel` (the third audited module in
+   that crate -- the `ConsPtr` raw-cons primitives, the `TAG_MOVED` =
+   `0b111` forwarding mark, the region-private bump `Slab`, the
+   word<->`Term` boundary; `dreamvm-term/unsafe-arena`) and
+   `dreamvm-gc::collector` (the first audited module in `dreamvm-gc`,
+   which relaxes its inlined `[lints.rust] unsafe_code` to "deny" + the
+   one allow-module under the feature -- `Region`, `evacuate`, the
+   two-cursor `cheney_collect` scan, `bulk_reclaim`). `dreamvm-gc/
+   unsafe-arena` enables `dreamvm-term/unsafe-arena` transitively.
+   Soundness (section 6): `cargo +nightly miri test -p dreamvm-gc
+   --features unsafe-arena collector` GREEN (8/8 -- copy-once forwarding
+   dedup on shared/cyclic graphs, improper lists, a 50k-deep iterative
+   spine with no overflow, multi-slab roll-over, dead-cells-never-
+   visited; no UB/UAF/provenance violation) plus the `-p dreamvm-term
+   arena_kernel` primitive tests. The kernel is NOT yet called by the
+   live GC (the S3 ownership flip wires `copy_into` -> `evacuate`, cons
+   `Drop` -> no-op, cons `Clone` -> word copy, `gc_minor`/`gc_major` ->
+   the Cheney scan), so with the feature OFF (the default) the live VM
+   is behaviour-identical and `cargo test --workspace` is unchanged. The
+   ADR-0008 differential pass + the section-5 >=20% measurement gate are
+   the S3 gates, not S2's -- S2's gate is Miri + the copy-once /
+   forwarding property tests (the ADR-0013-section-4 "enter the unsafe
+   with measured evidence" discipline produces the isolated-kernel
+   benchmark before S3 ships).
 2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
    instruction-pointer walking.
 3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-

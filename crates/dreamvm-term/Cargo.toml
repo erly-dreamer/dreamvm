@@ -27,6 +27,15 @@ default = []
 # legs alone.
 safe-cons-box = []
 
+# ADR 0009 perf gate (C4 copying collector, S2): compiles the `arena_kernel`
+# module -- the raw-cons primitives (`ConsPtr`, the `TAG_MOVED` forwarding mark,
+# the region-private `Slab`) the Cheney copying kernel in `dreamvm-gc` is built
+# on. The third audited `#[allow(unsafe_code)]` module in this crate; default
+# OFF -- it is ISOLATED and not yet wired to the live GC (that is the S3
+# ownership flip). Enabled transitively by `dreamvm-gc/unsafe-arena`. See
+# `docs/design/c4-copying-collector.md` (S2).
+unsafe-arena = []
+
 [dependencies]
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
@@ -42,8 +51,10 @@ proptest = { workspace = true }
 # lints here and relaxes `unsafe_code` to "deny" -- so the audited
 # `#[allow(unsafe_code)]` kernels can carry their primitives behind safe
 # wrappers: `mod tagged` (the tagged-word tag/untag/deref/alloc/dealloc kernel,
-# always compiled) and `mod cons_pool` (the C4 cons-cell slab pool, the DEFAULT
-# cons path -- ADR 0009; dropped only by the `safe-cons-box` opt-out). No other
+# always compiled), `mod cons_pool` (the C4 cons-cell slab pool, the DEFAULT
+# cons path -- ADR 0009; dropped only by the `safe-cons-box` opt-out), and
+# `mod arena_kernel` (the C4 copying-collector S2 raw-cons primitives -- the
+# `unsafe-arena` perf gate, default OFF, ISOLATED until the S3 flip). No other
 # module in the crate -- or the workspace -- may write `unsafe`. Keep these
 # in sync with `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]

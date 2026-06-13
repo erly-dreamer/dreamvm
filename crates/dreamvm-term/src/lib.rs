@@ -50,6 +50,15 @@
 /// `copy_into` is behaviourally `clone` until the S3 ownership flip. See
 /// `docs/design/c4-copying-collector.md` (S1).
 mod arena;
+/// C4 copying-collector S2 -- the raw-cons primitives (`ConsPtr`, the
+/// `TAG_MOVED` forwarding mark, the region-private `Slab`) the Cheney copying
+/// kernel in `dreamvm-gc` is built on. The third audited
+/// `#[allow(unsafe_code)]` module; compiled only under `unsafe-arena`, default
+/// OFF, ISOLATED (not wired to the live GC -- that is S3). See
+/// `docs/design/c4-copying-collector.md` (S2).
+#[cfg(feature = "unsafe-arena")]
+#[allow(unsafe_code)]
+pub mod arena_kernel;
 mod atom_index;
 mod bif_ref;
 pub mod binary_builder;

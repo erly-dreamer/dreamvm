@@ -243,6 +243,32 @@ the `ResourceInner` destructor for the leftover allocation.
   reachability trace replaces structural liveness) is the deferred
   follow-on -- a whole-VM ownership flip, its own ADR amendment. See
   `docs/design/c4-cons-arena.md` and Open question #1.
+- **C4 copying collector, S2 (the isolated Cheney kernel) LANDED in this
+  crate.** `mod collector` (`crates/dreamvm-gc/src/collector.rs`, behind the
+  `dreamvm-gc/unsafe-arena` feature, default OFF) is the first audited
+  `#[allow(unsafe_code)]` module in `dreamvm-gc` -- the crate relaxes its
+  inlined `[lints.rust] unsafe_code` from "forbid" to "deny" + the one
+  allow-module under the feature. It builds the reachability-tracing copying
+  kernel in ISOLATION: `Region` (a `Vec<Slab>` bump arena, from-space or
+  to-space) + `bulk_reclaim` (drop the slabs wholesale), `evacuate(from:
+  ConsPtr, &mut Region) -> ConsPtr` (forwarding-check, else bump-copy the
+  16-byte cell + write the `TAG_MOVED` mark), and the two-cursor
+  `cheney_collect(roots, &mut to_space)` scan (evacuate roots + rewrite slots
+  in place via `Rootset`'s `&mut Term` seam, then scan to-space copying the
+  transitive cons closure, re-reading the bump cursor each iteration so a deep
+  spine is iterative -- no recursion, no stack overflow). The raw-cons
+  primitives it builds on (`ConsPtr`, the forwarding mark, the region-private
+  `Slab`, the word<->`Term` boundary) live in `dreamvm-term::arena_kernel`
+  (co-located with the cons rep's provenance discipline); the collector is safe
+  Rust over that typed facade. Boxed payloads are NOT moved (design section
+  4.4). **NOT yet wired to the live GC** -- the ownership flip (cons `Drop` ->
+  no-op, cons `Clone` -> word copy, `copy_into` -> `evacuate`, `gc_minor`/
+  `gc_major` -> the Cheney scan) is S3; with the feature OFF the live VM is
+  behaviour-identical. Gate: `cargo +nightly miri test -p dreamvm-gc --features
+  unsafe-arena collector` GREEN (copy-once forwarding dedup on shared/cyclic
+  graphs, improper lists, 50k-deep iterative spine, multi-slab roll-over,
+  dead-cells-never-visited). See `docs/design/c4-copying-collector.md` (S2) and
+  ADR 0009.
 - **`unsafe` raw-pointer copying for the OLD-GEN promotion path.** Still
   open. Engineering reason: safe-Rust `Clone`-based promotion is correct
   today; the cons-arena win above is on the ALLOCATION path, not the

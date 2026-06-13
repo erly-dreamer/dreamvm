@@ -100,7 +100,7 @@ const PTR_MASK: u64 = !TAG_MASK;
 /// `0b000` -- a pointer to a heap [`Boxed`] payload.
 const TAG_BOXED: u64 = 0b000;
 /// `0b001` -- a pointer to a heap [`ConsCell`].
-const TAG_CONS: u64 = 0b001;
+pub(crate) const TAG_CONS: u64 = 0b001;
 /// `0b010` -- a small integer; bits `[63:3]` are a sign-extended `i61`.
 const TAG_SMALL: u64 = 0b010;
 /// `0b110` -- a special immediate; bits `[5:3]` select the subtag.
