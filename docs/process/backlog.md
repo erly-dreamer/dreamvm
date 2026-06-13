@@ -320,7 +320,8 @@ remaining work items.
   returns `false` so `cover.erl` falls back to the form-patch path
   without crashing); native coverage support is the remaining work.
 - `OTP_VERSION` file at install root for release tooling (`mix`,
-  `kerl`, `mise`, `asdf` read it).
+  `kerl`, `mise`, `asdf` read it) -- folded into the CB-4b install layout
+  (`docs/design/compat-binary-install-and-arity.md` section 2.2).
 ### Stdlib coverage gaps (2026-06-12)
 
 First-pass sweep: OTP 29.0.1 exports cross-checked against DREAM's
@@ -564,7 +565,14 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   Elixir release-bundle boot (IO side unblocked;
   unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
-  + erlexec-arity table -> CB-5 `epmd` daemon (ERLY-OWNED
+  + erlexec-arity table (**spec'd -- see
+  `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity
+  table from `erlexec.c` that fixes the `-env FOO -noshell` divergence via
+  a positional value-grouping scan; the `$ROOT`-shaped install +
+  `which erl` -> `dream` symlink decision; the busybox basename dispatch +
+  asdf/mise plugin (kerl out); chunks CB-4a arity table -> CB-4b install
+  layout -> CB-4c symlink wiring, CB-4d `erts-<vsn>` shim CONTINGENT) ->
+  CB-5 `epmd` daemon (ERLY-OWNED
   `erly-epmd-host-*`; ship our own, not client-only) -> CB-6 `erl_call`
   subcommand (over `erly-rpc-tokio`).
 - **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
