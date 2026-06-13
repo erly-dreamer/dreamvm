@@ -223,6 +223,25 @@ pub struct VmRegistries {
     /// build the `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns}}]` list,
     /// and cleared on `system_flag(microstate_accounting, reset)` and on enable.
     pub msacc_counters: std::sync::Mutex<HashMap<u32, crate::msacc::MsaccCounters>>,
+    /// Tracees whose tracer is an IP-tracer *port* rather than a process.
+    ///
+    /// Maps a traced process's `Pid` to the `Port` installed as its tracer via
+    /// `erlang:trace(Pid, true, [{tracer, Port}])` where `Port` is a
+    /// `dbg:trace_port(ip, ...)` IP tracer. The PCB `tracer` field holds an
+    /// `Option<Pid>` (a process tracer); a port tracer cannot be stored there,
+    /// so the association is recorded here and resolved by the trace-emit path
+    /// at the L7 seam (the scheduler owns both this registry, via the VM, and
+    /// the `PortTable` that holds the live `IpTracerPort`).
+    ///
+    /// This separation mirrors OTP's `ErtsTracer`, a tagged union that is
+    /// EITHER a pid OR a port (`erl_trace.h` `ErtsTracer`); DREAM keeps the
+    /// common process-tracer case on the PCB and tracks the rarer port-tracer
+    /// case in this side map so the PCB hot field stays a bare `Option<Pid>`.
+    ///
+    /// OTP analog: a process traced by `{tracer, Port}` carries a port-kind
+    /// `ErtsTracer` (`erl_bif_trace.c` accepts `is_internal_port(tracer)` in
+    /// the tracer-validation path).
+    pub port_tracers: RwLock<HashMap<erly_symbols::Pid, erly_symbols::Port>>,
 }
 
 impl VmRegistries {
@@ -242,6 +261,7 @@ impl VmRegistries {
             system_seq_tracer: RwLock::new(None),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
+            port_tracers: RwLock::new(HashMap::new()),
         }
     }
 }

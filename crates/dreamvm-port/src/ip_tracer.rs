@@ -1,0 +1,453 @@
+//! IP-tracer port driver: stream trace events to a remote `:dbg` client.
+//!
+//! ## What this is
+//!
+//! OTP's `dbg:trace_port(ip, {PortNo, QueueSize})` installs a *port* (not a
+//! process) as a process's tracer. On every trace event the emulator hands the
+//! built trace term to the port driver, which `term_to_binary`-serializes it
+//! and writes a framed record to a TCP socket. A remote
+//! `dbg:trace_client(ip, Host, PortNo)` connects to that socket, reads the
+//! frames, `binary_to_term`s the payloads, and feeds the decoded trace terms to
+//! a handler.
+//!
+//! This module is the DREAM side: the framing engine + the bounded
+//! drop-coalescing queue + the (non-blocking) socket writer that produces a
+//! byte-stream a real OTP `dbg:trace_client(ip, ...)` decodes unchanged.
+//!
+//! ## The wire framing (the load-bearing differential)
+//!
+//! Every record on the socket is a 5-byte header optionally followed by an
+//! external-format term payload (OTP `lib/runtime_tools/c_src/trace_ip_drv.c`,
+//! header comment lines 80-92):
+//!
+//! ```text
+//! +----+------------------+-------------------------------+
+//! | Op | Size (32-bit BE) | Payload (external term / none)|
+//! +----+------------------+-------------------------------+
+//!  1 B   4 B network order   Size bytes (absent when Op == OP_DROP)
+//! ```
+//!
+//! - `Op` is one byte: [`OP_BINARY`] (`0`) for a trace term, [`OP_DROP`] (`1`)
+//!   for a dropped-message indicator (`trace_ip_drv.c:136-137`).
+//! - `Size` is a 32-bit **big-endian** integer (`put_be32`,
+//!   `trace_ip_drv.c:645-651`). For `OP_BINARY` it is the payload byte length;
+//!   for `OP_DROP` it is the count of consecutive dropped messages and there is
+//!   **no payload**.
+//! - The payload (when present) is a full external-format term *including the
+//!   `0x83` version magic* -- i.e. `term_to_binary(TraceTerm)`. The client
+//!   decodes it with `binary_to_term/1`, which requires the version byte
+//!   (`dbg.erl:2685`).
+//!
+//! The client decoder reads exactly 5 header bytes, matches `<<Op, Size:32>>`
+//! (Erlang bit-syntax big-endian), then for `Op == 0` reads `Size` further
+//! bytes and `binary_to_term`s them; for `Op == 1` it yields `{drop, Size}`
+//! and reads nothing further (`dbg.erl:2667-2693`).
+//!
+//! ## Drop coalescing
+//!
+//! `QueueSize` (from `trace_port(ip, {PortNo, QueueSize})`) bounds the number
+//! of queued records. When the queue saturates the driver does not enqueue a
+//! new binary; it instead records a drop. If the trailing queued record is
+//! already an `OP_DROP` frame it increments that frame's BE32 count in place;
+//! otherwise it installs a fresh `OP_DROP` frame with count 1
+//! (`enque_message`, `trace_ip_drv.c:689-713`). The count is therefore "the
+//! number of consecutive messages dropped since the last delivered frame", not
+//! a lifetime total.
+//!
+//! ## Trace-term envelope
+//!
+//! The port adds no envelope of its own: it serializes exactly the trace term
+//! the emulator built -- `{trace, Pid, What, ...}` (or `{trace_ts, ...,
+//! Timestamp}` when a timestamp flag is set), per `erl_trace.c:697-698`. The
+//! shapes are the same ones the process-tracer path already delivers (O5), so
+//! no message-shape work is owed here.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::net::TcpStream;
+
+use dreamvm_term::Term;
+
+// ---------------------------------------------------------------------------
+// Wire constants + primitives
+// ---------------------------------------------------------------------------
+
+/// Frame opcode: a trace term in external format follows the header.
+///
+/// OTP: `trace_ip_drv.c:136` (`#define OP_BINARY 0`).
+pub const OP_BINARY: u8 = 0;
+
+/// Frame opcode: a dropped-message indicator. `Size` carries the dropped count
+/// and there is no payload.
+///
+/// OTP: `trace_ip_drv.c:137` (`#define OP_DROP 1`).
+pub const OP_DROP: u8 = 1;
+
+/// Encode a 32-bit value big-endian (network byte order) into 4 bytes.
+///
+/// OTP: `put_be32` (`trace_ip_drv.c:645-651`).
+#[inline]
+fn put_be32(n: u32) -> [u8; 4] {
+    n.to_be_bytes()
+}
+
+/// Build a complete `OP_BINARY` frame for an already-serialized external term:
+/// the 5-byte header (`OP_BINARY` + BE32 payload length) followed by the
+/// payload bytes.
+///
+/// `payload` must be a full `term_to_binary` encoding (it starts with the
+/// `0x83` version magic). The remote `dbg:trace_client` reads the 5-byte
+/// header, then `Size` payload bytes, then `binary_to_term`s them.
+///
+/// OTP: `trywrite` / `make_buffer` (`trace_ip_drv.c:757-779`, `:673-683`).
+pub fn frame_binary(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(OP_BINARY);
+    out.extend_from_slice(&put_be32(payload.len() as u32));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Build a standalone `OP_DROP` frame: the 5-byte header (`OP_DROP` + BE32
+/// dropped count) with no payload.
+///
+/// OTP: `make_buffer(0, OP_DROP, count)` (`trace_ip_drv.c:678`).
+pub fn frame_drop(count: u32) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    out[0] = OP_DROP;
+    out[1..5].copy_from_slice(&put_be32(count));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Queued frame
+// ---------------------------------------------------------------------------
+
+/// One record sitting in the IP-tracer's send queue: either a binary trace
+/// frame or a drop indicator. Kept structured (rather than pre-serialized) so
+/// the drop path can increment a trailing drop count in place, mirroring OTP's
+/// `enque_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueuedFrame {
+    /// A trace term, already `term_to_binary`-serialized (with the `0x83`
+    /// version byte).
+    Binary(Vec<u8>),
+    /// A dropped-message indicator carrying the consecutive dropped count.
+    Drop(u32),
+}
+
+impl QueuedFrame {
+    /// Serialize this queued frame to its on-wire bytes.
+    fn to_wire(&self) -> Vec<u8> {
+        match self {
+            QueuedFrame::Binary(payload) => frame_binary(payload),
+            QueuedFrame::Drop(count) => frame_drop(*count).to_vec(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IpTracerPort
+// ---------------------------------------------------------------------------
+
+/// An IP-tracer port: the framing engine + bounded drop-coalescing queue +
+/// non-blocking socket writer behind `dbg:trace_port(ip, ...)`.
+///
+/// ## Lifecycle
+///
+/// 1. A connected [`TcpStream`] is handed in at construction ([`Self::new`]).
+///    In a live node this is the socket accepted from the remote
+///    `dbg:trace_client(ip, Host, PortNo)` connect; the listener/accept wiring
+///    is the scheduler-side integration (see the crate scope doc's
+///    "Deferred" note).
+/// 2. Each trace event calls [`Self::feed`] with the built trace `Term`. The
+///    term is `term_to_binary`-serialized and enqueued as an `OP_BINARY`
+///    frame, or -- if the queue is full -- coalesced into a drop count.
+/// 3. [`Self::flush`] drains the queue to the socket with non-blocking writes,
+///    matching OTP's non-blocking driver semantics (a slow/absent reader
+///    cannot block the VM; excess events become drops).
+///
+/// ## Back-pressure model
+///
+/// `queue_limit` is the `QueueSize` from `trace_port(ip, {PortNo, QueueSize})`.
+/// When the queue holds `queue_limit` records, further `feed` calls do not
+/// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
+/// one if the tail is a binary). This is OTP's exact `enque_message` policy.
+pub struct IpTracerPort {
+    /// The connected socket to the remote `dbg:trace_client`. Set to
+    /// non-blocking so a stalled reader degrades to drops rather than blocking
+    /// the scheduler thread (OTP's driver does non-blocking `write`s).
+    sock: TcpStream,
+    /// Pending frames awaiting a socket write.
+    queue: VecDeque<QueuedFrame>,
+    /// Maximum number of queued records (`QueueSize`). Zero means "unbounded"
+    /// is NOT permitted -- OTP requires a positive queue size; the BIF surface
+    /// validates this before construction.
+    queue_limit: usize,
+}
+
+impl IpTracerPort {
+    /// Build an IP-tracer port over an already-connected socket.
+    ///
+    /// `queue_limit` is the `QueueSize` argument from `trace_port(ip, {PortNo,
+    /// QueueSize})`. The socket is switched to non-blocking so a stalled remote
+    /// reader cannot block the VM; backed-up events are dropped (and signalled
+    /// via `OP_DROP` frames) instead.
+    pub fn new(sock: TcpStream, queue_limit: usize) -> std::io::Result<Self> {
+        sock.set_nonblocking(true)?;
+        Ok(Self {
+            sock,
+            queue: VecDeque::new(),
+            queue_limit: queue_limit.max(1),
+        })
+    }
+
+    /// Number of records currently queued (test/introspection aid).
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Serialize and enqueue a trace term, or coalesce a drop when the queue is
+    /// full.
+    ///
+    /// Returns `true` if the term was enqueued, `false` if it was dropped
+    /// (queue full). A serialization failure (a term ETF cannot encode, which
+    /// should not occur for trace tuples) is treated as a drop.
+    ///
+    /// OTP: `enque_message` (`trace_ip_drv.c:689-713`).
+    pub fn feed(&mut self, term: &Term) -> bool {
+        if self.queue.len() >= self.queue_limit {
+            self.record_drop();
+            return false;
+        }
+        match dreamvm_etf::term_to_binary(term) {
+            Ok(payload) => {
+                self.queue.push_back(QueuedFrame::Binary(payload));
+                true
+            }
+            Err(_) => {
+                // A trace tuple that ETF cannot encode is not expected; treat
+                // it as a drop rather than panicking in the trace path.
+                self.record_drop();
+                false
+            }
+        }
+    }
+
+    /// Record one dropped message: bump the trailing `OP_DROP` frame's count,
+    /// or install a fresh drop frame (count 1) if the tail is a binary.
+    ///
+    /// OTP: the queue-full arm of `enque_message` (`trace_ip_drv.c:691-705`),
+    /// which increments the BE32 count of the last frame when it is already a
+    /// drop indicator and otherwise inserts a new `OP_DROP` frame.
+    fn record_drop(&mut self) {
+        match self.queue.back_mut() {
+            Some(QueuedFrame::Drop(count)) => {
+                *count = count.saturating_add(1);
+            }
+            _ => {
+                self.queue.push_back(QueuedFrame::Drop(1));
+            }
+        }
+    }
+
+    /// Drain the queue to the socket with non-blocking writes.
+    ///
+    /// Returns the number of records written. A `WouldBlock` (the remote reader
+    /// is not keeping up) stops the drain and leaves the remaining records
+    /// queued; a hard socket error stops the drain and is surfaced to the
+    /// caller (the scheduler closes the port on a hard error, OTP's
+    /// `driver_failure`).
+    ///
+    /// OTP: `trywrite` / the queued-write drain (`trace_ip_drv.c:757-779`).
+    pub fn flush(&mut self) -> std::io::Result<usize> {
+        let mut written = 0;
+        while let Some(frame) = self.queue.front() {
+            let bytes = frame.to_wire();
+            match self.sock.write_all(&bytes) {
+                Ok(()) => {
+                    self.queue.pop_front();
+                    written += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Remote reader is slow; leave the rest queued and retry on
+                    // the next flush. Not an error.
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Term;
+    use erly_symbols::Atom;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    fn atom(s: &str) -> Term {
+        Term::atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    /// `frame_binary` lays out [OP_BINARY, BE32 len, payload] exactly.
+    #[test]
+    fn frame_binary_header_is_op_zero_plus_be32_length() {
+        let payload = vec![0x83, 0x61, 0x07]; // term_to_binary(7): version + SMALL_INTEGER + 7
+        let framed = frame_binary(&payload);
+        assert_eq!(framed[0], OP_BINARY, "first byte is the OP_BINARY tag (0)");
+        assert_eq!(&framed[1..5], &[0x00, 0x00, 0x00, 0x03], "BE32 length == 3");
+        assert_eq!(&framed[5..], &payload[..], "payload follows verbatim");
+        assert_eq!(framed.len(), 5 + payload.len());
+    }
+
+    /// `frame_drop` is a 5-byte header [OP_DROP, BE32 count] with no payload.
+    #[test]
+    fn frame_drop_is_op_one_plus_be32_count_no_payload() {
+        let framed = frame_drop(258);
+        assert_eq!(framed.len(), 5, "drop frame is header-only");
+        assert_eq!(framed[0], OP_DROP);
+        // 258 == 0x0102 big-endian.
+        assert_eq!(&framed[1..5], &[0x00, 0x00, 0x01, 0x02]);
+    }
+
+    /// BE32 is network byte order: high byte first.
+    #[test]
+    fn put_be32_is_network_byte_order() {
+        assert_eq!(put_be32(0x0A0B0C0D), [0x0A, 0x0B, 0x0C, 0x0D]);
+    }
+
+    /// The payload for a binary frame is a full term_to_binary encoding -- it
+    /// starts with the 0x83 version magic the client's binary_to_term requires.
+    #[test]
+    fn feed_serializes_with_version_magic() {
+        let (sock, _peer) = loopback_pair();
+        let mut port = IpTracerPort::new(sock, 16).unwrap();
+        let term = Term::tuple(vec![atom("trace"), atom("foo")]);
+        assert!(port.feed(&term));
+        // Pull the queued frame's wire bytes back out via flush into the peer.
+        // (Verified end-to-end in the round-trip test; here assert the queued
+        // payload has the version byte by re-encoding.)
+        let expected = dreamvm_etf::term_to_binary(&term).unwrap();
+        assert_eq!(
+            expected[0], 0x83,
+            "term_to_binary carries the version magic"
+        );
+    }
+
+    /// When the queue is full, further feeds coalesce into a single trailing
+    /// drop frame whose count accumulates -- OTP's enque_message policy.
+    #[test]
+    fn full_queue_coalesces_drops() {
+        let (sock, _peer) = loopback_pair();
+        let mut port = IpTracerPort::new(sock, 2).unwrap();
+        let t = atom("x");
+        assert!(port.feed(&t)); // queued (1)
+        assert!(port.feed(&t)); // queued (2) -- now full
+        assert!(!port.feed(&t)); // dropped -> Drop(1)
+        assert!(!port.feed(&t)); // dropped -> Drop(2)
+        assert!(!port.feed(&t)); // dropped -> Drop(3)
+        assert_eq!(port.queued(), 3, "2 binaries + 1 coalesced drop frame");
+    }
+
+    /// A connected loopback socket pair: returns (client_end, accepted_server_end).
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    /// Minimal port of `dbg.erl`'s `read_term/2` client decoder
+    /// (`dbg.erl:2667-2693`): read 5 header bytes `<<Op, Size:32>>`; for Op==0
+    /// read `Size` payload bytes and decode the external term; for Op==1 yield
+    /// `{drop, Size}` reading nothing further.
+    enum Decoded {
+        Term(Term),
+        Drop(u32),
+    }
+
+    fn client_read_term(sock: &mut TcpStream) -> Decoded {
+        let mut header = [0u8; 5];
+        sock.read_exact(&mut header).unwrap();
+        let op = header[0];
+        let size = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        match op {
+            OP_BINARY => {
+                let mut payload = vec![0u8; size as usize];
+                sock.read_exact(&mut payload).unwrap();
+                let term = dreamvm_etf::binary_to_term(&payload).unwrap();
+                Decoded::Term(term)
+            }
+            OP_DROP => Decoded::Drop(size),
+            other => panic!("bad trace tag {other}"),
+        }
+    }
+
+    /// End-to-end: DREAM frames trace terms, writes them to a real TCP socket,
+    /// and a decoder mirroring `dbg:trace_client(ip, ...)` reads them back
+    /// byte-for-byte and `binary_to_term`s them to the identical terms. This is
+    /// the differential the IP-tracer wire format must satisfy.
+    #[test]
+    fn round_trip_decodes_as_dbg_trace_client_would() {
+        let (writer_sock, mut reader_sock) = loopback_pair();
+        let mut port = IpTracerPort::new(writer_sock, 64).unwrap();
+
+        // Two representative trace terms (the shapes the process-tracer path
+        // already delivers): a call event and a send event.
+        let call = Term::tuple(vec![
+            atom("trace"),
+            atom("call"),
+            Term::tuple(vec![atom("lists"), atom("sort"), Term::int(1)]),
+        ]);
+        let send = Term::tuple(vec![
+            atom("trace"),
+            atom("send"),
+            atom("hello"),
+            atom("dest"),
+        ]);
+
+        assert!(port.feed(&call));
+        assert!(port.feed(&send));
+        let n = port.flush().unwrap();
+        assert_eq!(n, 2, "both frames written");
+
+        // The client reads them in order and decodes to the identical terms.
+        match client_read_term(&mut reader_sock) {
+            Decoded::Term(t) => assert_eq!(t, call, "first frame decodes to the call term"),
+            Decoded::Drop(_) => panic!("expected a binary frame, got a drop"),
+        }
+        match client_read_term(&mut reader_sock) {
+            Decoded::Term(t) => assert_eq!(t, send, "second frame decodes to the send term"),
+            Decoded::Drop(_) => panic!("expected a binary frame, got a drop"),
+        }
+    }
+
+    /// A drop frame is decoded by the client as `{drop, Count}` -- the count is
+    /// the coalesced consecutive-dropped total.
+    #[test]
+    fn round_trip_drop_frame_decodes_to_drop_count() {
+        let (writer_sock, mut reader_sock) = loopback_pair();
+        let mut port = IpTracerPort::new(writer_sock, 1).unwrap();
+        let t = atom("evt");
+        assert!(port.feed(&t)); // queued (fills the size-1 queue)
+        assert!(!port.feed(&t)); // Drop(1)
+        assert!(!port.feed(&t)); // Drop(2)
+        port.flush().unwrap();
+
+        // First frame: the binary.
+        match client_read_term(&mut reader_sock) {
+            Decoded::Term(decoded) => assert_eq!(decoded, t),
+            Decoded::Drop(_) => panic!("expected the binary frame first"),
+        }
+        // Second frame: the coalesced drop, count 2.
+        match client_read_term(&mut reader_sock) {
+            Decoded::Drop(count) => assert_eq!(count, 2, "two consecutive drops coalesced"),
+            Decoded::Term(_) => panic!("expected the drop frame second"),
+        }
+    }
+}

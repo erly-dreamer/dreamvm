@@ -32,6 +32,9 @@ use dreamvm_error::{BifReturn, Exception};
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 use tokio::sync::Notify;
 
+use dreamvm_term::Term;
+
+use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortMessage};
 use crate::port_id::PortIdGenerator;
 
@@ -58,6 +61,20 @@ use crate::port_id::PortIdGenerator;
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
     ports: HashMap<u64, Port>,
+    /// IP-tracer ports keyed by numeric port ID.
+    ///
+    /// These are `dbg:trace_port(ip, ...)` tracer ports: a process traced with
+    /// `erlang:trace(Pid, true, [{tracer, Port}])` where `Port` is an
+    /// IP-tracer routes its trace events here, where each is `term_to_binary`-
+    /// framed (the OTP IP-tracer wire format) and written to the remote
+    /// `dbg:trace_client(ip, ...)` socket. Held in a separate map from OS
+    /// `Port`s because they have no child process or stdout reader -- they are
+    /// pure trace-event sinks.
+    ///
+    /// OTP: the IP tracer is an entry in the same port table as spawn ports
+    /// (`erts/emulator/beam/io.c`); DREAM separates the two backing maps but
+    /// shares the `PortIdGenerator` so the ID spaces do not collide.
+    ip_tracers: HashMap<u64, IpTracerPort>,
     id_gen: PortIdGenerator,
     /// Shared wakeup notifier fired by port reader tasks on every data arrival.
     ///
@@ -95,6 +112,7 @@ impl PortTable {
     pub fn new() -> Self {
         Self {
             ports: HashMap::new(),
+            ip_tracers: HashMap::new(),
             id_gen: PortIdGenerator::local(),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
@@ -147,6 +165,63 @@ impl PortTable {
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)
+    }
+
+    /// Register an IP-tracer port and return its fresh `ErlPort` identifier.
+    ///
+    /// `tracer` is a connected [`IpTracerPort`] (the framing engine + socket to
+    /// the remote `dbg:trace_client`). The returned port ID is the term a
+    /// caller installs as a process's tracer via
+    /// `erlang:trace(Pid, true, [{tracer, Port}])`.
+    ///
+    /// OTP: `dbg:trace_port(ip, {PortNo, QueueSize})` opens the IP tracer port
+    /// (`lib/runtime_tools/src/dbg.erl` `trace_port_ip` -> `open_port`); the
+    /// resulting port is used as the `{tracer, Port}` term.
+    pub fn register_ip_tracer(&mut self, tracer: IpTracerPort) -> ErlPort {
+        let id = self.id_gen.next();
+        self.ip_tracers.insert(id.id(), tracer);
+        id
+    }
+
+    /// Route a built trace term to the IP-tracer port with the given numeric
+    /// ID, framing + queueing it for the remote `dbg:trace_client`.
+    ///
+    /// Returns `true` if the term was enqueued, `false` if it was dropped
+    /// (queue full -- a drop frame is coalesced) or the ID is not a registered
+    /// IP tracer. The bytes are written on the next [`Self::flush_ip_tracers`].
+    ///
+    /// This is the port-tracer analogue of `ProcessTable::deliver_external`:
+    /// the trace-emit path sends a trace term to its tracer; for a process
+    /// tracer that is a mailbox enqueue, for a port tracer it is this framed
+    /// socket queue.
+    pub fn route_trace_to_ip_tracer(&mut self, port_id: u64, term: &Term) -> bool {
+        match self.ip_tracers.get_mut(&port_id) {
+            Some(tracer) => tracer.feed(term),
+            None => false,
+        }
+    }
+
+    /// `true` if the numeric ID names a registered IP-tracer port.
+    pub fn is_ip_tracer(&self, port_id: u64) -> bool {
+        self.ip_tracers.contains_key(&port_id)
+    }
+
+    /// Flush every IP-tracer port's queued frames to its socket.
+    ///
+    /// Called by the scheduler after a dispatch slot (the same cadence as
+    /// `drain_port_messages`) so trace frames reach the remote client promptly.
+    /// A hard socket error closes that tracer (OTP's `driver_failure` on the IP
+    /// tracer port); a `WouldBlock` leaves frames queued for the next flush.
+    pub fn flush_ip_tracers(&mut self) {
+        let mut failed: Vec<u64> = Vec::new();
+        for (id, tracer) in self.ip_tracers.iter_mut() {
+            if tracer.flush().is_err() {
+                failed.push(*id);
+            }
+        }
+        for id in failed {
+            self.ip_tracers.remove(&id);
+        }
     }
 
     /// Look up a port by its numeric ID.

@@ -26,12 +26,14 @@
 
 mod dispatch;
 pub mod io_accounting;
+pub mod ip_tracer;
 pub mod ops;
 mod port;
 mod port_id;
 mod table;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use ip_tracer::{IpTracerPort, OP_BINARY, OP_DROP, frame_binary, frame_drop};
 pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
 pub use port::{PacketMode, Port, PortConfig, PortMessage};
 pub use port_id::PortIdGenerator;

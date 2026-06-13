@@ -121,6 +121,37 @@ command.
   port layer, so their bytes are out of this counter's scope (matching that
   OTP's `bytes_in/out` cover the port driver layer). Pinned by the
   `statistics_profile_oracle` differential.
+- **IP-tracer port driver (`ip_tracer`) -- observability O9 core**: the
+  `dbg:trace_port(ip, ...)` backend that streams trace events to a REMOTE
+  `dbg:trace_client(ip, Host, PortNo)`. `IpTracerPort` owns a non-blocking
+  `TcpStream` to the client + a bounded drop-coalescing queue. `feed(term)`
+  serializes the trace term via `dreamvm-etf` `term_to_binary` (full
+  `0x83`-prefixed external format) and enqueues an `OP_BINARY` frame, or
+  coalesces a drop when the queue is full; `flush()` drains queued frames to
+  the socket with non-blocking writes (a stalled reader degrades to drops, not
+  a blocked VM -- OTP's non-blocking driver semantics). OTP-exact wire framing
+  (`lib/runtime_tools/c_src/trace_ip_drv.c`): a 5-byte header
+  `[Op][Size:32 big-endian]` -- `Op == OP_BINARY (0)` with an external-term
+  payload of `Size` bytes, or `Op == OP_DROP (1)` with `Size` = the consecutive
+  dropped count and no payload. Drop coalescing increments a trailing drop
+  frame's BE32 count in place (`enque_message`, `trace_ip_drv.c:689-713`). The
+  framing helpers (`frame_binary`, `frame_drop`, `put_be32`) are pub + unit
+  tested; the end-to-end `round_trip_decodes_as_dbg_trace_client_would` writes
+  framed terms over a real loopback socket and decodes them with a reader
+  mirroring `dbg.erl`'s `read_term/2` (`dbg.erl:2667-2693`), asserting both the
+  binary-frame term equality and the coalesced `{drop, N}` count -- the
+  BEAM-faithful wire differential.
+- **IP-tracer port routing (`PortTable`) -- O9 core**: IP-tracer ports live in
+  the table alongside OS ports (a separate backing map, shared `PortIdGenerator`
+  so the ID spaces do not collide). `register_ip_tracer(IpTracerPort) -> ErlPort`
+  issues the port the `{tracer, Port}` term names; `route_trace_to_ip_tracer(id,
+  term)` is the port-tracer analogue of `ProcessTable::deliver_external` (frame
+  + queue); `flush_ip_tracers()` is the post-slot socket drain (sibling to
+  `drain_port_messages`; a hard socket error closes that tracer, OTP's
+  `driver_failure`). The `{tracer, Port}` BIF acceptance (`erlang:trace(Pid,
+  true, [{tracer, Port}])` no longer badargs) + the `Pid -> Port` side map live
+  in `dreamvm-bif-erlang` (`VmRegistries::port_tracers`, `record_port_tracer` /
+  `port_tracer_for`).
 
 ## Out of scope
 
@@ -133,6 +164,19 @@ command.
 
 ### Deferred (with engineering reason)
 
+- **IP-tracer port live wiring (observability O9 follow-on).** The driver +
+  wire framing + `PortTable` routing + `{tracer, Port}` BIF acceptance landed
+  (the load-bearing wire differential, see Implemented). The remaining piece is
+  the scheduler-side integration: wiring `open_port` to recognise the IP-driver
+  form, bind/accept the remote client socket, and `register_ip_tracer`; and
+  routing the live interp trace-emit sites through `port_tracer_for` ->
+  `route_trace_to_ip_tracer` with a `flush_ip_tracers` at the post-slot drain.
+  Engineering reason: that wiring touches the ~10 trace emit dispatch sites in
+  `dreamvm-interp`/`dreamvm-sched` (the trace-emit lane's territory) + the
+  scheduler slot loop, a different change surface than the port-driver chunk;
+  it is sequenced out per the parallel-lane split. No message-shape or
+  wire-format work remains -- the trace tuples are the same ones the
+  process-tracer path (O5) already delivers, framed by the landed driver.
 - **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.
 - **Port descriptors / port_set_data / port_get_data.** Niche; no v0.3 consumer.
 - **Criterion benchmark for pipe throughput.** Deferred to C4 (v0.3 benchmark
@@ -189,6 +233,10 @@ pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
 ## Dependencies
 
 - `dreamvm-term` (path dep) -- `Term`, `Port` wrapper type.
+- `dreamvm-etf` (path dep, L5) -- `term_to_binary`: the IP-tracer port driver
+  serializes each trace term to the `0x83`-prefixed external format the OTP
+  IP-tracer wire framing carries (and the round-trip test's `binary_to_term`
+  decode side). Downward edge (L5 < L7); `check-layers` green.
 - `dreamvm-bif-inet` (path dep) -- `trap_io`: `Port::write` routes the async
   stdin write through it so the caller parks until the write completes.
 - `dreamvm-mailbox` (path dep) -- declared for completeness; message delivery

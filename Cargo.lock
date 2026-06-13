@@ -1800,6 +1800,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-resources",

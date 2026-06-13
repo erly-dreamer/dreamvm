@@ -259,9 +259,10 @@ fn term_nil() -> Term {
 /// `cpu_timestamp` is v0.6-OUT per ADR 0016: it is NOT decoded into a TS bit,
 /// so requesting it leaves events in the plain `{trace, ...}` form (the loud-
 /// `notsup` stance, not a silent NOW-timestamp substitution).
-fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exception> {
+fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
     let mut flags: u32 = 0;
     let mut tracer: Option<ErlPid> = None;
+    let mut port_tracer: Option<erly_symbols::Port> = None;
 
     let mut cur = flag_list.clone();
     loop {
@@ -271,7 +272,7 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
                 let head = &cell_h;
                 let tail = cell_t.clone();
                 match head.view() {
-                    // `{tracer, Pid}` option
+                    // `{tracer, Pid}` / `{tracer, Port}` option
                     ReprView::Tuple(elems) if elems.len() == 2 => {
                         if let ReprView::Atom(a) = elems[0].view()
                             && a.atom().as_str() == "tracer"
@@ -279,6 +280,13 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
                             match elems[1].view() {
                                 ReprView::Pid(p) => {
                                     tracer = Some(p.inner().clone());
+                                }
+                                // A port tracer: `dbg:trace_port(ip, ...)`
+                                // installs an IP-tracer port as the tracer. OTP
+                                // accepts `is_internal_port(tracer)` in the
+                                // tracer-validation path (`erl_bif_trace.c`).
+                                ReprView::Port(p) => {
+                                    port_tracer = Some(p.inner().clone());
                                 }
                                 _ => return Err(Exception::badarg_no_interner()),
                             }
@@ -300,8 +308,77 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
         }
     }
 
-    let has_timestamp = trace_flags::ts_type(flags) != 0;
-    Ok((flags, tracer, has_timestamp))
+    Ok(ParsedTraceFlags {
+        flags,
+        tracer,
+        port_tracer,
+    })
+}
+
+/// The parsed result of a `erlang:trace/3` flag list.
+///
+/// `tracer` and `port_tracer` are mutually-exclusive tracer destinations: a
+/// `{tracer, Pid}` populates `tracer`; a `{tracer, Port}` (an IP-tracer port)
+/// populates `port_tracer`. At most one of the two is `Some` for a well-formed
+/// flag list; when both are absent the caller defaults to the calling process
+/// as tracer (OTP's "no tracer -> caller" rule).
+///
+/// The timestamp-type bits ride inside `flags` (OTP's `erl_trace.h:32-43`
+/// layout); the trace-emit path derives the timestamp form via
+/// `trace_flags::ts_type(flags)`, so no separate `has_timestamp` field is kept.
+struct ParsedTraceFlags {
+    flags: u32,
+    tracer: Option<ErlPid>,
+    port_tracer: Option<erly_symbols::Port>,
+}
+
+// ---------------------------------------------------------------------------
+// Port-tracer association (IP-tracer port path)
+// ---------------------------------------------------------------------------
+
+/// Record (or clear) the IP-tracer *port* association for a tracee.
+///
+/// When `erlang:trace(Pid, true, [{tracer, Port}])` installs an IP-tracer port
+/// as `Pid`'s tracer, the port cannot live on the PCB `tracer: Option<Pid>`
+/// field, so the `Pid -> Port` association is recorded in the VM's
+/// `port_tracers` side map. `how == false` (untrace) removes it.
+///
+/// Only the single-pid spec form is recorded here -- the realistic
+/// `dbg:trace_client(ip, ...)` attach traces a specific process. A
+/// `{tracer, Port}` paired with an `all` / `new` / `existing` spec broadcasts a
+/// port tracer across many processes; that broadcast association is the
+/// scheduler-side live-routing integration noted in the crate scope doc's
+/// "Deferred" section, not this BIF-boundary record.
+///
+/// OTP: the per-tracee `ErtsTracer` carries the port directly; DREAM keeps the
+/// port out of the hot PCB field and in this side map (see
+/// `VmRegistries::port_tracers`).
+fn record_port_tracer(spec: &Term, port: &erly_symbols::Port, how: bool) {
+    let ReprView::Pid(p) = spec.view() else {
+        return;
+    };
+    let tracee = p.inner().clone();
+    let vm = trace_vm();
+    let mut map = vm.port_tracers.write().unwrap();
+    if how {
+        map.insert(tracee, port.clone());
+    } else {
+        map.remove(&tracee);
+    }
+}
+
+/// Read the IP-tracer port installed as `tracee`'s tracer, if any.
+///
+/// The trace-emit path consults this after finding that the tracee has trace
+/// flags but resolving its process tracer: a `Some` here means the trace term
+/// should be routed to the IP-tracer port (framed + socket-written by
+/// `dreamvm_port::PortTable::route_trace_to_ip_tracer`) rather than -- or in
+/// addition to -- a process mailbox. Returns the numeric port ID for the
+/// `PortTable` lookup.
+pub fn port_tracer_for(tracee: &ErlPid) -> Option<erly_symbols::Port> {
+    let vm = trace_vm();
+    let map = vm.port_tracers.read().unwrap();
+    map.get(tracee).cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -538,14 +615,17 @@ pub fn bif_erts_internal_trace_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let parsed = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
 
+    if let Some(port) = &parsed.port_tracer {
+        record_port_tracer(&pid_port_spec, port, how_bool);
+    }
     let count = apply_trace_spec(
         table,
         &pid_port_spec,
-        flags,
-        tracer,
+        parsed.flags,
+        parsed.tracer,
         &caller_pid,
         how_bool,
         SESSION_DEFAULT,
@@ -587,14 +667,17 @@ pub fn bif_erts_internal_trace_4(
     };
 
     let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
-    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let parsed = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
 
+    if let Some(port) = &parsed.port_tracer {
+        record_port_tracer(&pid_port_spec, port, how_bool);
+    }
     let count = apply_trace_spec(
         table,
         &pid_port_spec,
-        flags,
-        tracer,
+        parsed.flags,
+        parsed.tracer,
         &caller_pid,
         how_bool,
         session_id,
@@ -906,13 +989,16 @@ pub fn bif_erlang_trace_3(
         ReprView::Atom(a) if a.atom().as_str() == "false" => false,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let parsed = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
+    if let Some(port) = &parsed.port_tracer {
+        record_port_tracer(&pid_port_spec, port, how_bool);
+    }
     let count = apply_trace_spec(
         table,
         &pid_port_spec,
-        flags,
-        tracer,
+        parsed.flags,
+        parsed.tracer,
         &caller_pid,
         how_bool,
         SESSION_DEFAULT,
@@ -2391,23 +2477,49 @@ mod tests {
 
     #[test]
     fn parse_empty_flag_list_returns_zero() {
-        let (flags, tracer, _ts) = parse_flag_list(&nil()).unwrap();
-        assert_eq!(flags, 0);
-        assert!(tracer.is_none());
+        let parsed = parse_flag_list(&nil()).unwrap();
+        assert_eq!(parsed.flags, 0);
+        assert!(parsed.tracer.is_none());
+        assert!(parsed.port_tracer.is_none());
     }
 
     #[test]
     fn parse_call_flag() {
-        let (flags, _tracer, _ts) = parse_flag_list(&list1(atom("call"))).unwrap();
-        assert!(flags & TRACE_CALLS != 0);
+        let parsed = parse_flag_list(&list1(atom("call"))).unwrap();
+        assert!(parsed.flags & TRACE_CALLS != 0);
     }
 
     #[test]
     fn parse_send_and_receive_flags() {
         let fl = list2(atom("send"), atom("receive"));
-        let (flags, _, _) = parse_flag_list(&fl).unwrap();
-        assert!(flags & TRACE_SEND != 0);
-        assert!(flags & TRACE_RECEIVE != 0);
+        let parsed = parse_flag_list(&fl).unwrap();
+        assert!(parsed.flags & TRACE_SEND != 0);
+        assert!(parsed.flags & TRACE_RECEIVE != 0);
+    }
+
+    /// A `{tracer, Port}` option parses into `port_tracer` (the IP-tracer port
+    /// path), not `tracer`, and does not badarg -- BEAM-compat of the option
+    /// surface for `dbg:trace_port(ip, ...)`.
+    #[test]
+    fn parse_port_tracer_option() {
+        use erly_symbols::{Atom as SymAtom, Port as SymPort};
+        let node = SymAtom::from_utf8(b"nonode@nohost").unwrap();
+        let port = SymPort::new(node, 7, 0);
+        let fl = list2(
+            atom("call"),
+            Term::tuple(vec![
+                atom("tracer"),
+                Term::port(dreamvm_term::Port::new(port.clone())),
+            ]),
+        );
+        let parsed = parse_flag_list(&fl).unwrap();
+        assert!(parsed.flags & TRACE_CALLS != 0);
+        assert!(parsed.tracer.is_none(), "a port tracer is not a pid tracer");
+        assert_eq!(
+            parsed.port_tracer.map(|p| p.id()),
+            Some(7),
+            "the IP-tracer port is captured as port_tracer"
+        );
     }
 
     #[test]

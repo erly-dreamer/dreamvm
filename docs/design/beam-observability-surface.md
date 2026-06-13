@@ -35,7 +35,7 @@ backlog entries suggested. Verified against the tree on
 | `erlang:trace_pattern/2,3,4`              | LANDED (match-spec stored AND evaluated -- O1; public `/2,/3` BIF forwarders -- O5) |
 | Session tracer routing (`trace:session_create(_, Tracer, _)`) | LANDED (O5 -- stored + resolved so events reach the dedicated tracer process, not the API caller) |
 | `:dbg` / `recon_trace` end-to-end (tracer PROCESS) | LANDED (O5 -- full `dbg:tpl`+`dbg:p`+traced-call flow green; sequence pinned vs OTP 29.0.1) |
-| `:dbg` IP-tracer port (remote client attach) | ABSENT (O5 follow-on -- a `Repr::Resource` port-substrate chunk) |
+| `:dbg` IP-tracer port (remote client attach) | PARTIAL (O9 -- the IP-tracer port DRIVER + OTP-faithful wire framing + drop-coalescing queue + `PortTable` routing + `{tracer, Port}` BIF acceptance LANDED and round-trip-tested vs a `dbg:trace_client(ip,...)` decoder; the live interp emit-site routing + listener/accept wiring is the remaining scheduler-side integration) |
 | `erlang:trace_info/2`                     | LANDED  |
 | Trace flags emitting end-to-end: `call`, `return_to`, `send`, `receive`, `procs` (spawn+exit), `gc` (minor+major) | LANDED  |
 | `call_count` accumulator (`:tprof`/`:cprof`) | LANDED  |
@@ -377,10 +377,15 @@ work? Breakdown:
   routing + the public `erlang:trace*` forwarders are O5. The remaining
   piece is the **IP-tracer port** (the `dbg:trace_port(ip, ...)` backend
   that streams trace events over a socket to a REMOTE `:dbg` client) --
-  a `Repr::Resource` port type serializing OTP's binary trace format
-  (`erly-trace-events` / `erly-tracer-client` are the ERLY-OWNED codec +
-  client; DREAM wires the port). v0.6-IN, a distinct port-substrate
-  chunk; no message-shape work owed (same tuples O5 already delivers).
+  **O9 landed its load-bearing core**: the `dreamvm-port::ip_tracer` driver
+  serializes the trace term via `dreamvm-etf` `term_to_binary` and frames it
+  with OTP's IP-tracer wire format (the 5-byte `[Op][BE32 Size]` header +
+  external-term payload, the `OP_DROP` coalescing queue), round-trip-decoded
+  by a `dbg:trace_client(ip,...)`-mirroring reader; the `PortTable` routes a
+  port-tracer's events to it and `{tracer, Port}` is accepted at the BIF.
+  No message-shape work owed (same tuples O5 already delivers). The live
+  interp emit-routing + socket-accept wiring is the remaining scheduler-side
+  integration (O9 follow-on).
 
 - **`observer_cli`** (community curses TUI) + **`:recon`** -- pure
   Erlang driving the introspection BIFs (`process_info`, `statistics`,
@@ -526,8 +531,24 @@ the replay harness needs `dreamvm-sched`).
 8. **`statistics(garbage_collection|io)` real counters.**
 9. **IP-tracer port** (`dbg:trace_port(ip, ...)` backend) so a remote
    `:dbg` client can attach. *The tracer-PROCESS half of `:dbg` / `recon`
-   LANDED (O5); this remaining item is the port-substrate backend for
-   REMOTE client attach -- a distinct chunk, no message-shape work owed.*
+   LANDED (O5). **O9 LANDED the port-substrate backend's load-bearing core:**
+   the `dreamvm-port::ip_tracer` driver (OTP-exact 5-byte wire framing
+   `[Op][BE32 Size][external-term]`, `OP_BINARY`/`OP_DROP` tags, bounded
+   drop-coalescing queue per `trace_ip_drv.c`'s `enque_message`, non-blocking
+   socket writer), the `PortTable` routing (`register_ip_tracer` /
+   `route_trace_to_ip_tracer` / `flush_ip_tracers` -- the port-tracer analogue
+   of `deliver_external`), and the BIF-surface acceptance of `{tracer, Port}`
+   (parsed into the `VmRegistries::port_tracers` side map; `record_port_tracer`
+   / `port_tracer_for`). A real-socket round-trip test decodes DREAM's framed
+   bytes with a decoder mirroring `dbg.erl`'s `read_term/2`, asserting both the
+   binary-frame term equality and the coalesced drop-count -- the differential.
+   No message-shape work owed (the trace tuples are O5's). **Remaining
+   (scheduler-side integration, deferred):** wiring `open_port({spawn_driver,
+   "trace_ip_drv ..."} | {fd,...})` to bind/accept the client socket + register
+   the `IpTracerPort`, and routing the live interp emit sites through
+   `port_tracer_for` -> `route_trace_to_ip_tracer` (the same ~10 emit dispatch
+   sites the trace-emit lane owns) + a `flush_ip_tracers` call at the post-slot
+   drain. See O9 in section 9.*
 10. **`sys:get_state/get_status` shape verification** (oracle, no BIF
     change expected).
 11. **The trace differential oracle** (section 7). **LANDED (O7):**
@@ -738,13 +759,14 @@ real-`.beam`-fixture gate. Dependencies noted.
   only on the rebar3 + network package fetch, not a VM gap).
 
   *Depends on: O1 (match specs), O4e (`{process_dump}` -- LANDED).*
-  *Follow-on (sequenced, not deferred): the **IP-tracer port**
-  (`dbg:trace_port(ip,...)` -- a `Repr::Resource` port serializing OTP
-  binary trace format, consuming `erly-trace-events`/`erly-tracer-client`)
-  so a REMOTE `:dbg` client can attach over a socket. It is a distinct
-  port-substrate chunk (out of the interp/bif-erlang trace lane) with no
-  message-shape work owed -- the trace tuples it serializes are the same
-  ones this chunk delivers to a local tracer process. Tracked as IN item 9.*
+  *Follow-on (O9, core LANDED): the **IP-tracer port**
+  (`dbg:trace_port(ip,...)` -- a port serializing OTP binary trace format)
+  so a REMOTE `:dbg` client can attach over a socket. The driver + wire
+  framing + `PortTable` routing + `{tracer, Port}` BIF acceptance landed
+  (no message-shape work owed -- the trace tuples are the same ones this
+  chunk delivers to a local tracer process); the live emit-routing +
+  socket-accept wiring is the remaining scheduler-side integration. Tracked
+  as IN item 9; detail in O9 below.*
 - **O6 -- `seq_trace` cross-node token propagation. LANDED.** The
   sender's active `seq_trace` token rides the dist wire on the `_TT`
   control-message opcodes (`DOP_SEND_TT` op 12, `DOP_REG_SEND_TT` op 16,
@@ -873,6 +895,56 @@ real-`.beam`-fixture gate. Dependencies noted.
   the no-fabrication discipline the crate documents what it will wrap rather
   than inventing a BIF surface with no live pipeline behind it. See
   `docs/crates/dreamvm-trace.md` + `docs/crates/dreamvm-bif-runtime-tools.md`.
+- **O9 -- IP-tracer port (`dbg:trace_port(ip, ...)`). Core LANDED.** The
+  port-substrate backend so a REMOTE `dbg:trace_client(ip, Host, PortNo)` can
+  attach over a socket and decode DREAM's trace stream. The load-bearing
+  differential -- the wire framing -- is fully implemented and round-trip
+  tested; the live scheduler-side wiring is the documented follow-on.
+  - **The driver (`dreamvm-port::ip_tracer`).** `IpTracerPort` owns a
+    (non-blocking) `TcpStream` to the remote client + a bounded
+    drop-coalescing queue. `feed(term)` serializes the trace term via
+    `dreamvm-etf` `term_to_binary` (full `0x83`-prefixed external format) and
+    enqueues an `OP_BINARY` frame, or coalesces a drop when the queue is full;
+    `flush()` drains queued frames to the socket. OTP-exact wire framing
+    (`lib/runtime_tools/c_src/trace_ip_drv.c`): each record is a 5-byte header
+    `[Op][Size:32 big-endian]` -- `Op == OP_BINARY (0)` with a payload term, or
+    `Op == OP_DROP (1)` with `Size` = the consecutive dropped count and no
+    payload. Drop coalescing mirrors `enque_message` (`trace_ip_drv.c:689-713`):
+    a trailing drop frame's BE32 count is incremented in place rather than
+    appending a new record. The payload carries the version magic (the client's
+    `binary_to_term/1` requires it). Pure framing helpers (`frame_binary`,
+    `frame_drop`, `put_be32`) are unit-tested against the byte layout.
+  - **Routing (`dreamvm-port::PortTable`).** IP-tracer ports live in the same
+    table as OS ports (a separate backing map, shared ID generator):
+    `register_ip_tracer` (issues the `ErlPort` the `{tracer, Port}` term names),
+    `route_trace_to_ip_tracer(id, term)` (the port-tracer analogue of
+    `ProcessTable::deliver_external` -- frame + queue), `flush_ip_tracers` (the
+    post-slot socket drain, sibling to `drain_port_messages`; a hard socket
+    error closes that tracer, OTP's `driver_failure`).
+  - **BIF acceptance.** `erlang:trace(Pid, true, [{tracer, Port}])` no longer
+    badargs on a port tracer (BEAM-compat of the option surface): `parse_flag_list`
+    captures a `{tracer, Port}` into `port_tracer`, and `record_port_tracer`
+    stores the `Pid -> Port` association in `VmRegistries::port_tracers` (the
+    PCB `tracer: Option<Pid>` hot field stays a pid-only union member; the
+    port-tracer case rides this side map, mirroring OTP's tagged `ErtsTracer`).
+    `port_tracer_for(pid)` is the emit-path reader.
+  - **The differential.** `round_trip_decodes_as_dbg_trace_client_would` writes
+    framed trace terms over a real loopback socket and decodes them with a
+    reader mirroring `dbg.erl`'s `read_term/2` (`dbg.erl:2667-2693`), asserting
+    the binary frames `binary_to_term` back to the identical terms;
+    `round_trip_drop_frame_decodes_to_drop_count` asserts the coalesced
+    `{drop, N}` count. This is the BEAM-faithful wire contract a real OTP
+    `dbg:trace_client(ip, ...)` decodes.
+  - **Deferred (scheduler-side integration, not message-shape work).** Wiring
+    `open_port` to recognise the IP-driver form, bind/accept the client socket,
+    and `register_ip_tracer`; and routing the live interp emit sites through
+    `port_tracer_for` -> `route_trace_to_ip_tracer` with a `flush_ip_tracers`
+    at the post-slot drain. This touches the ~10 trace emit dispatch sites (the
+    trace-emit lane's territory) + the scheduler slot loop, so it is sequenced
+    out of the port-driver chunk per the lane split. The PCB `tracer` field
+    retains its `Option<Pid>` type; a full `Tracer` enum (pid | port) on the
+    PCB is the natural shape if/when the emit sites are reworked to consult one
+    resolved tracer destination. See `docs/crates/dreamvm-port.md`.
 
 `sys:get_state/get_status` shape verification (IN item 10) is a small
 test chunk that can land anytime (no dependency); fold it into O7's
