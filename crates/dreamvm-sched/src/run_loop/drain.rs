@@ -653,6 +653,84 @@ impl Scheduler {
         }
     }
 
+    /// Periodic push-rebalance trigger (multi-scheduler M5): an over-full
+    /// scheduler proactively pushes its tail toward the shortest sibling.
+    ///
+    /// This is the PUSH complement to [`Self::try_steal_on_idle`]'s pull. Steal
+    /// fires only from the idle arm, so a scheduler whose siblings NEVER idle
+    /// (a fast consumer always fed by a co-located producer) never has its backlog
+    /// pulled away (the M4 `fairness_producer_consumer` starvation trigger). This
+    /// trigger, fired on the [`REBALANCE_INTERVAL_SLOTS`] cadence from `run_one`'s
+    /// epilogue, drains that backlog: when this scheduler's run queue is over-full
+    /// relative to its shortest sibling (by more than [`PUSH_IMBALANCE_WATERMARK`]),
+    /// it sheds a bounded batch of its lower-priority tail toward that sibling.
+    ///
+    /// Unlike steal -- where the thief asks the victim to pack via a
+    /// `MigrateRequest` round-trip (only the victim can lawfully remove the records
+    /// from ITS `&mut` tables) -- the push initiator is the over-full scheduler
+    /// itself, which OWNS the records. So it packs DIRECTLY under its own `&mut` and
+    /// routes one `Migrate` handoff per candidate via
+    /// [`Self::pack_and_route_migration`] (push direction, `publish_override = true`
+    /// because the pushed pid moves AWAY from its pure-resolver home). The same
+    /// record-move as steal, one fewer hop.
+    ///
+    /// The steal-cooldown recency pin (shared with M2) is honoured here so a
+    /// just-arrived process is not immediately pushed back out -- the
+    /// `pack_and_route_migration` callee does not check it (the pull path checks it
+    /// in `grant_migration` before calling through), so this trigger checks it per
+    /// candidate before packing and re-enqueues a cooled-down one. At N=1
+    /// `self.steal` is `None`, so this is a no-op and the suite stays byte-identical.
+    ///
+    /// [`REBALANCE_INTERVAL_SLOTS`]: crate::migration::REBALANCE_INTERVAL_SLOTS
+    /// [`PUSH_IMBALANCE_WATERMARK`]: crate::migration::PUSH_IMBALANCE_WATERMARK
+    pub(crate) fn try_push_rebalance(&mut self) {
+        // Same pause gate as steal: a deterministic settle-to-fixpoint must not
+        // introduce fresh migration churn.
+        if !self.steal_enabled {
+            return;
+        }
+        // N=1 (or un-wired): no steal state, no sibling -- inert.
+        if self.steal.is_none() {
+            return;
+        }
+        let Some(_my_home) = self.table.cross_sched_home() else {
+            return;
+        };
+        let push = self
+            .steal
+            .as_mut()
+            .and_then(|steal| steal.probe_for_push_target());
+        let Some((target_home, candidates)) = push else {
+            return; // not over-full, or no shorter sibling -- nothing to push.
+        };
+        for pid in candidates {
+            let key = pid.clone();
+            // Steal-cooldown guard (shared with M2 anti-thrash 2): do not push a
+            // process that arrived here within STEAL_COOLDOWN_SLOTS -- it is
+            // pinned-by-recency so the push cannot ping-pong it straight back out.
+            // The push probe's `Stealer::steal` already popped its run-queue token,
+            // so a skipped candidate must be re-enqueued to restore it (the same
+            // token-repair the pull-decline path uses).
+            if let Some(t) = self.pool.get_task(&key)
+                && let Some(migrated_at) = t.migrated_at_slot
+                && self.slot_clock.saturating_sub(migrated_at)
+                    < crate::migration::STEAL_COOLDOWN_SLOTS
+            {
+                self.requeue_declined_steal(&key);
+                continue;
+            }
+            // Pack + route the handoff to the target sibling. The push MOVES the pid
+            // away from its pure-resolver home, so publish the override (`true`) for
+            // sends to find the new owner -- identical to the M2 steal grant.
+            self.pack_and_route_migration(DreamPid::new(key), target_home, true);
+        }
+        // Poke the target so a parked sibling wakes and drains the handoffs within
+        // one loop trip (the same wakeup poke the steal/grant paths use).
+        if let Some(steal) = &self.steal {
+            steal.notify_home(target_home);
+        }
+    }
+
     /// Grant a migration request under the victim's `&mut` (multi-scheduler M1).
     ///
     /// Packs the process + task, publishes the override, and routes the handoff

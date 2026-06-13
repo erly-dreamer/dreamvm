@@ -296,6 +296,25 @@ impl Scheduler {
         // send self-routes on the fast path) and this is byte-identical.
         self.drain_scheduler_inbox();
 
+        // Periodic push-rebalance trigger (multi-scheduler M5). On the balance
+        // cadence (every REBALANCE_INTERVAL_SLOTS of this scheduler's slots), an
+        // over-full scheduler pushes its lower-priority tail toward its shortest
+        // sibling -- OTP's `check_balance` push (erl_process.c:4894), the complement
+        // to M2's idle-arm steal pull. This fires here, AFTER the inbox drains (so
+        // the run-queue depths reflect any handoff just installed) and BEFORE
+        // pool.dequeue, so it runs once per cadence on EVERY active scheduler --
+        // crucially including one whose siblings never idle (a fast consumer always
+        // fed by a co-located producer), which steal-on-idle alone cannot drain. The
+        // cadence + the imbalance watermark + the cooldown pin keep it from
+        // over-correcting. At N=1 there is no sibling and the trigger is a no-op
+        // (self.steal is None), so the suite stays byte-identical.
+        if self
+            .slot_clock
+            .is_multiple_of(crate::migration::REBALANCE_INTERVAL_SLOTS)
+        {
+            self.try_push_rebalance();
+        }
+
         // Wedge sentinel (debug builds only, task #54).
         //
         // Invariant: every process with status `Runnable` MUST be in the run

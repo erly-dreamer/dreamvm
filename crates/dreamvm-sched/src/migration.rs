@@ -188,6 +188,75 @@ pub(crate) const STEAL_COOLDOWN_SLOTS: u64 = 16;
 /// against the ring / spawn workloads (the design's open question 1, default 8).
 pub(crate) const STEAL_BATCH_CAP: usize = 8;
 
+// ---------------------------------------------------------------------------
+// Periodic push-rebalance (multi-scheduler M5) -- the complement to M2's pull.
+// ---------------------------------------------------------------------------
+//
+// M2's steal-on-idle is a PULL: an idle scheduler reaches across to a busy
+// sibling and takes work. It fires only from the `None`-from-dequeue arm, so a
+// scheduler that NEVER idles never pulls -- and a never-idle fast consumer leaves
+// an over-full producer's backlog stuck (the M4 `fairness_producer_consumer`
+// trigger). M5 closes that gap with OTP's `check_balance` PUSH (erl_process.c:4894):
+// periodically, an OVER-FULL scheduler proactively shoves its tail toward the
+// shortest sibling, so a backlog drains even when no sibling ever idles to steal.
+//
+// The push reuses the M1 handoff in the PUSH direction: the over-full scheduler
+// is BOTH the selector (it picks its own tail) and the packer (it owns the
+// records), so -- unlike pull, which needs a `MigrateRequest` round-trip to ask
+// the victim to pack -- it packs directly under its own `&mut` and routes one
+// `Migrate` handoff to the target. Same record-move, same override publish (the
+// pushed pid moves AWAY from its pure-resolver home), different initiator.
+//
+// Three anti-thrash guards keep it from over-correcting:
+//   1. REBALANCE_INTERVAL_SLOTS -- the balance cadence (don't rebalance every slot).
+//   2. PUSH_IMBALANCE_WATERMARK -- only push when own_depth exceeds the shortest
+//      sibling by this margin (a small imbalance is left for steal-on-idle).
+//   3. The STEAL_COOLDOWN_SLOTS recency pin (shared with M2) -- a just-arrived
+//      process is not immediately pushed back out -- plus the PUSH_BATCH_CAP on
+//      how many move per pass, and the migration_count ceiling the oracle asserts.
+//
+// At N=1 there is no sibling, so `StealState` is `None` and the trigger is inert.
+
+/// The push-rebalance cadence: a scheduler attempts a push-rebalance once every
+/// this many of its own slots (multi-scheduler M5 anti-thrash guard 1).
+///
+/// OTP runs `check_balance` every `2000 * CONTEXT_REDS` reductions
+/// (`ERTS_RUNQ_CHECK_BALANCE_REDS_PER_SCHED`, `erl_process.c:63`). DREAM counts in
+/// SLOTS rather than reductions (its deterministic per-scheduler tick): each slot
+/// is one process run for up to `SLOT_BUDGET` reductions, so a slot-count cadence
+/// is the natural DREAM analogue of OTP's reduction cadence. Rebalancing on a
+/// cadence (not every slot) is the primary anti-thrash bound: an over-full
+/// scheduler gets many slots to drain naturally (via steal-on-idle siblings)
+/// between push passes, so the push only fires for a PERSISTENT imbalance no pull
+/// corrected. Small enough that a starving backlog drains promptly; large enough
+/// that the push is rare relative to ordinary scheduling.
+pub(crate) const REBALANCE_INTERVAL_SLOTS: u64 = 512;
+
+/// The run-queue depth margin (own minus shortest-sibling) above which a
+/// push-rebalance fires (multi-scheduler M5 anti-thrash guard 2).
+///
+/// A push only fires when this scheduler's run-queue depth exceeds the SHORTEST
+/// sibling's by more than this watermark -- so a minor imbalance (which
+/// steal-on-idle handles when a sibling next idles) does not trigger a push, and
+/// a push never shoves work toward a sibling that is already nearly as loaded.
+/// This is OTP's `check_balance` "migrate toward the run queue with the fewest"
+/// arithmetic reduced to a single watermark: DREAM pushes only when the gap is
+/// wide enough that the move is unambiguously corrective. Set above
+/// [`STEAL_MIN_VICTIM_LEN`] so the push and the pull policies do not fight over a
+/// shallow queue.
+pub(crate) const PUSH_IMBALANCE_WATERMARK: usize = 4;
+
+/// The maximum number of processes a single push-rebalance pass sheds toward the
+/// shortest sibling (multi-scheduler M5 batch cap).
+///
+/// Mirrors [`STEAL_BATCH_CAP`]'s role for the pull direction: each pushed process
+/// is a record-move handoff, so a bounded batch keeps the per-pass pack cost and
+/// the inbox payload bounded. A push pass moves at most this many, then waits for
+/// the next cadence tick -- so a large backlog drains over several passes rather
+/// than one big lurch, which (with the watermark re-checked each pass) settles
+/// toward balance without overshoot.
+pub(crate) const PUSH_BATCH_CAP: usize = 8;
+
 /// Per-scheduler steal-on-idle state (multi-scheduler M2).
 ///
 /// Installed by [`SchedulerSet`](crate::SchedulerSet) at N>1 alongside the
@@ -286,6 +355,107 @@ impl StealState {
             }
         }
         None
+    }
+
+    /// Probe for a push-rebalance target (multi-scheduler M5): if THIS scheduler's
+    /// run queue is over-full relative to its shortest sibling, return the sibling
+    /// to push toward plus the candidate pids to shed from this scheduler's tail.
+    ///
+    /// This is the PUSH complement to [`Self::probe_for_victim`]'s pull. Where the
+    /// pull probe inspects SIBLING queues for backlog to steal, the push probe
+    /// inspects THIS scheduler's own queue (`stealers[home]`) for an over-full
+    /// condition and, when found, picks the LEAST-loaded sibling as the push
+    /// target. It fires only when `own_depth - shortest_sibling_depth` exceeds
+    /// [`PUSH_IMBALANCE_WATERMARK`] -- a persistent imbalance steal-on-idle did not
+    /// correct (because no sibling ever idled to steal).
+    ///
+    /// The candidates are drawn from this scheduler's LOWER-priority lane first
+    /// (`normal` -> `high` -> `max`), mirroring the steal policy: a scheduler sheds
+    /// its background work, keeping its urgent lanes to run. They are selected by
+    /// popping this scheduler's OWN steal-end (the owner may use its `Stealer`; the
+    /// caller packs each by pid via `pack_task`, which scrubs the deque, so the
+    /// popped token and the record removal stay consistent -- a declined candidate
+    /// is re-enqueued by `requeue_declined_steal`, exactly as on the pull path).
+    ///
+    /// Returns `None` when this scheduler is not over-full (no push needed) or has
+    /// no sibling shorter than itself by the watermark (nowhere beneficial to push).
+    pub fn probe_for_push_target(&mut self) -> Option<(usize, Vec<ErlPid>)> {
+        let n = self.n();
+        let own_depth = lane_depth(&self.stealers[self.home]);
+        // Find the shortest sibling (the most beneficial push target).
+        let mut shortest: Option<(usize, usize)> = None; // (home, depth)
+        for sib in 0..n {
+            if sib == self.home {
+                continue;
+            }
+            let depth = lane_depth(&self.stealers[sib]);
+            match shortest {
+                Some((_, best)) if depth >= best => {}
+                _ => shortest = Some((sib, depth)),
+            }
+        }
+        let (target, target_depth) = shortest?;
+        // Only push for a PERSISTENT imbalance wide enough that the move is
+        // unambiguously corrective (the anti-thrash watermark). A `saturating_sub`
+        // keeps it a no-op when the sibling is as loaded as us.
+        if own_depth.saturating_sub(target_depth) <= PUSH_IMBALANCE_WATERMARK {
+            return None;
+        }
+        // Shed our tail (lowest-priority lane first), a bounded batch.
+        let candidates = select_push_candidates(&self.stealers[self.home])?;
+        Some((target, candidates))
+    }
+}
+
+/// Total run-queue depth across all three priority lanes of one scheduler's
+/// [`StealHandles`] (multi-scheduler M5). The `Stealer::len` reads are a cheap
+/// atomic load each; the sum is the scheduler's run-queue depth for the
+/// imbalance comparison.
+fn lane_depth(handles: &StealHandles) -> usize {
+    handles.normal.len() + handles.high.len() + handles.max.len()
+}
+
+/// Select push-rebalance candidates from THIS scheduler's own lanes, shedding the
+/// lower-priority tail first and capping at [`PUSH_BATCH_CAP`] (multi-scheduler M5).
+///
+/// Identical lane-preference to [`select_candidates`] (the pull selector) -- a
+/// scheduler sheds its background work, keeping its urgent lanes -- but capped at
+/// [`PUSH_BATCH_CAP`] and gated on the over-full condition the caller already
+/// checked (so unlike the pull selector there is no per-lane min-backlog
+/// watermark here: the whole-queue imbalance gate already qualified the push).
+/// Returns `None` when every lane is empty (nothing to shed).
+fn select_push_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
+    if let Some(c) = take_push_batch(&handles.normal, |item| item.0.clone()) {
+        return Some(c);
+    }
+    if let Some(c) = take_push_batch(&handles.high, |pid| pid.clone()) {
+        return Some(c);
+    }
+    take_push_batch(&handles.max, |pid| pid.clone())
+}
+
+/// Pop up to [`PUSH_BATCH_CAP`] candidate pids off one lane's
+/// [`Stealer`](crossbeam_deque::Stealer) for a push-rebalance (multi-scheduler M5).
+///
+/// `extract` maps the lane's item to the pid (the normal lane carries
+/// `(ErlPid, schedule_count)`, the strict lanes a bare `ErlPid`). Returns `None`
+/// when the lane yields nothing (empty or a transient deque race -- stop this pass
+/// and re-check at the next cadence tick rather than spinning).
+fn take_push_batch<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<ErlPid>>
+where
+    F: Fn(&T) -> ErlPid,
+{
+    let mut candidates = Vec::new();
+    for _ in 0..PUSH_BATCH_CAP {
+        match stealer.steal() {
+            Steal::Success(item) => candidates.push(extract(&item)),
+            Steal::Empty | Steal::Retry => break,
+        }
+    }
+    if candidates.is_empty() {
+        None
+    } else {
+        Some(candidates)
     }
 }
 

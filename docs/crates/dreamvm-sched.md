@@ -222,12 +222,13 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   receivers, 3600 cross-thread messages) asserts no-loss / no-dup / per-sender
   FIFO / no-deadlock across real threads; the transport is also loom-proven
   (`dreamvm-resources/tests/loom_cross_sched_inbox.rs`: harness #1 + an R6
-  concurrent-drain-vs-routers model). **The cross-table migration HANDOFF
-  MECHANISM (M1), the steal-on-idle TRIGGER (M2), spawn-placement RE-HOMING (M3),
-  and the deterministic fairness ORACLE (M4) are all LANDED**, so the multicore
-  runtime now redistributes work under imbalance AND places spawn bursts
-  coherently, not just at independent-tree placement time (M5, the periodic
-  push-rebalance, remains deferred with a named failing-test trigger). R6
+  concurrent-drain-vs-routers model). **The migration series is COMPLETE: the
+  cross-table migration HANDOFF MECHANISM (M1), the steal-on-idle TRIGGER (M2),
+  spawn-placement RE-HOMING (M3), the deterministic fairness ORACLE (M4), and the
+  periodic PUSH-REBALANCE (M5) are all LANDED**, so the multicore runtime now
+  redistributes work under imbalance via BOTH pull (steal-on-idle) and push
+  (periodic rebalance) AND places spawn bursts coherently -- a backlog drains even
+  when no sibling ever idles to steal it. R6
   distributes by placement (independent trees across schedulers);
   the home resolver is `pid.id() % N` (the production default, `build`) or an
   explicit closure (`build_with_home_of`, for callers that place by an explicit
@@ -384,14 +385,47 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     (`Environment::migration_count` `<= K * M`, `K=8`). The M2 redistribution +
     no-starvation gate, restated against real bytecode.
   - **`fairness_producer_consumer.beam`**
-    (`producer_consumer_starves_under_steal_only`, shipped `#[ignore]`): every
+    (`producer_consumer_redistributes_under_push_rebalance`, GREEN): every
     sibling `1..N` runs an always-busy consumer (a co-located producer feeds it so
     its mailbox never drains -> it never blocks -> its scheduler never idles ->
     never steals), while scheduler 0 holds a CPU-bound backlog. Steal-only leaves
-    the backlog stuck on scheduler 0 (verified: `0` moved off), so the
-    redistribution assertion FAILS -- the named, reproducible M5 trigger. When M5
-    (periodic push-rebalance) lands, un-ignore it; the push drains the over-full
-    scheduler and it must pass.
+    the backlog stuck on scheduler 0 (`0` moved off); M5's periodic push-rebalance
+    drains it (the over-full scheduler proactively pushes its tail toward the
+    idle-starved siblings on the balance cadence), so the redistribution assertion
+    PASSES. This was the named M5 trigger; it is now the M5 correctness gate.
+- **Periodic push-rebalance (multi-scheduler M5).** The OTP `check_balance`
+  (`erl_process.c:4894`) PUSH half -- the complement to M2's idle-arm steal PULL,
+  closing the migration series. Steal fires only from the idle arm, so a scheduler
+  whose siblings never idle (a fast consumer always fed by a co-located producer)
+  never has its backlog pulled away; M5 drains it by having the over-full scheduler
+  PUSH.
+  - **Trigger site + cadence.** `Scheduler::try_push_rebalance` fires from
+    `run_one`'s pre-dispatch region (after `drain_scheduler_inbox`, before
+    `pool.dequeue`), gated on `slot_clock % REBALANCE_INTERVAL_SLOTS == 0` (512, the
+    slot-count analogue of OTP's `2000 * CONTEXT_REDS` reduction cadence). Running
+    it there -- not the idle arm -- is the point: a never-idle scheduler still hits
+    it once per cadence on every active slot.
+  - **Reuses the M1 handoff, one fewer hop than pull.**
+    `migration::StealState::probe_for_push_target` compares this scheduler's
+    run-queue depth (`stealers[home]`) against its shortest sibling's and, when the
+    gap exceeds `PUSH_IMBALANCE_WATERMARK` (4), sheds a `PUSH_BATCH_CAP`-capped (8)
+    batch from its own lower-priority lane. The over-full scheduler OWNS the records,
+    so -- unlike steal's `MigrateRequest` round-trip -- it packs DIRECTLY and routes
+    the `Migrate` handoff via `pack_and_route_migration(pid, target_home,
+    publish_override = true)` (the same core `grant_migration` calls; override
+    published because the pid moves AWAY from its pure home).
+  - **Anti-thrash.** The cadence (don't rebalance every slot) + the watermark (only
+    a wide, persistent imbalance) + the shared `STEAL_COOLDOWN_SLOTS` recency pin
+    (a just-arrived process is re-enqueued, not pushed back out) + `PUSH_BATCH_CAP`
+    + the `migration_count` ceiling.
+  - **Inert at N=1 / when paused.** `self.steal` is `None` at N=1 (no sibling) and
+    the trigger is gated on `steal_enabled` (so the deterministic settle-to-fixpoint
+    initiates no fresh churn). N=1 byte-identical; the M1 loom harnesses cover the
+    reused transport (no new lock-free primitive, so no new harness).
+  - **DoD:** `fairness_producer_consumer.beam`
+    (`producer_consumer_redistributes_under_push_rebalance`) un-ignored + GREEN; the
+    balanced fixture + the M2/M3 regressions stay green; `loom_migration.rs`
+    #1/#6/#override still pass.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

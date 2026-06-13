@@ -42,12 +42,13 @@
 //! - **`fairness_balanced.beam`** (`balanced_workload_redistributes`): pull-based
 //!   steal-on-idle HANDLES this topology (idle siblings steal the backlog), so it
 //!   PASSES and gates M2.
-//! - **`fairness_producer_consumer.beam`** (`producer_consumer_starves_under_steal_only`,
-//!   `#[ignore]`): steal-only CANNOT balance a slow-producer/fast-consumer
-//!   topology (the consumer never idles, so never steals). Shipped `#[ignore]` as
-//!   the named, reproducible M5 trigger -- a failing test that documents the
-//!   deferral, not a silent gap (scope-and-completeness discipline). When M5 (the
-//!   periodic push-rebalance) lands, this is un-ignored and must pass.
+//! - **`fairness_producer_consumer.beam`**
+//!   (`producer_consumer_redistributes_under_push_rebalance`): steal-only CANNOT
+//!   balance a slow-producer/fast-consumer topology (the consumer never idles, so
+//!   never steals). This was the named M5 trigger; with the periodic
+//!   push-rebalance (M5) landed, the over-full scheduler proactively pushes its
+//!   tail toward the idle-starved siblings on the balance cadence, so it now
+//!   PASSES and gates M5.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -322,37 +323,34 @@ fn balanced_workload_redistributes() {
 }
 
 // ---------------------------------------------------------------------------
-// Producer/consumer fixture -- the M5 trigger (deferred; shipped #[ignore]).
+// Producer/consumer fixture -- the M5 push-rebalance gate (now GREEN).
 // ---------------------------------------------------------------------------
 
 /// `fairness_producer_consumer.beam`: a slow-producer/fast-consumer topology that
-/// pull-based steal-on-idle CANNOT balance, so a backlog on the over-full
-/// scheduler 0 NEVER REDISTRIBUTES -- and that failure is the documented,
-/// reproducible trigger to build M5 (the periodic push-rebalance,
-/// `erl_process.c:4894 check_balance`). Shipped `#[ignore]` as a failing test
-/// that names the deferral (scope-and-completeness discipline). When M5 lands,
-/// remove `#[ignore]`; it must then pass (the push-rebalance moves the over-full
-/// scheduler's tail toward shorter siblings even though no sibling ever idles).
+/// pull-based steal-on-idle CANNOT balance -- the named M5 trigger, now the M5
+/// CORRECTNESS GATE. The periodic push-rebalance (`erl_process.c:4894
+/// check_balance`, DREAM's [`Scheduler::try_push_rebalance`]) drains the over-full
+/// scheduler 0's backlog toward the idle-starved siblings even though no sibling
+/// ever idles to steal it, so the redistribution assertion now PASSES.
 ///
-/// # The topology pull cannot balance
+/// # The topology pull cannot balance (so push must)
 ///
 /// Steal-on-idle fires ONLY from the idle arm: a scheduler steals a victim's work
 /// only when its OWN run queue drains and it would otherwise park. So if EVERY
 /// sibling is kept perpetually busy -- a fast consumer that always has work --
 /// none ever idles, none ever probes a victim, and a backlog piled on one
-/// over-full scheduler is never pulled away. This test reproduces exactly that:
+/// over-full scheduler is never PULLED away. This test reproduces exactly that:
 /// each sibling `1..N` runs an always-runnable consumer (a producer co-located on
 /// the sibling feeds it, so its mailbox never drains -> it never blocks -> its
-/// scheduler never idles), while scheduler 0 holds a CPU-bound backlog. Under
-/// steal-only the backlog stays stuck on scheduler 0 (no sibling idles to steal
-/// it); the redistribution assertion below FAILS. M5's periodic PUSH -- the
-/// over-full scheduler proactively shoving its tail toward shorter siblings --
-/// is the only thing that balances this, which is why it is the named trigger.
+/// scheduler never idles), while scheduler 0 holds a CPU-bound backlog. Steal-only
+/// leaves the backlog stuck (no sibling idles to steal it); M5's periodic PUSH --
+/// the over-full scheduler proactively shoving its tail toward shorter siblings on
+/// the balance cadence -- is the mechanism that drains it. This is the converse of
+/// `balanced_workload_redistributes` (which steal-on-idle handles): together the
+/// two fixtures gate that DREAM balances BOTH the pull-tractable and the
+/// pull-intractable topology.
 #[test]
-#[ignore = "M5 trigger: steal-only cannot balance slow-producer/fast-consumer \
-            (no sibling ever idles to steal); un-ignore when the periodic \
-            push-rebalance (M5) lands"]
-fn producer_consumer_starves_under_steal_only() {
+fn producer_consumer_redistributes_under_push_rebalance() {
     const N: usize = 4;
     const BACKLOG: usize = 24; // CPU-bound backlog, all on scheduler 0
     const SPIN_N: i64 = 50_000_000;
@@ -483,11 +481,13 @@ fn producer_consumer_starves_under_steal_only() {
         }
     }
 
-    // REDISTRIBUTION assertion (the property M5 restores, steal-only fails). Count
-    // how many backlog processes ended up OFF scheduler 0. Under steal-only this is
-    // ZERO -- no sibling ever idled to steal them, so the backlog is still entirely
-    // on scheduler 0. The assertion below therefore FAILS under steal-only; M5's
-    // periodic push-rebalance would move the tail off scheduler 0 and satisfy it.
+    // REDISTRIBUTION assertion (the property M5's push restores; steal-only fails
+    // it). Count how many backlog processes ended up OFF scheduler 0. Under
+    // steal-only this is ZERO -- no sibling ever idles to steal them. With M5's
+    // periodic push-rebalance the over-full scheduler 0 proactively sheds its tail
+    // toward the idle-starved siblings on the balance cadence, so the backlog
+    // redistributes and this is > 0. (No-loss / no-dup is the balanced fixture's
+    // job; here we assert only that the push drains the over-full scheduler.)
     let mut moved_off_zero = 0usize;
     for (k, sched) in final_scheds.iter().enumerate() {
         if k == 0 {
@@ -501,11 +501,11 @@ fn producer_consumer_starves_under_steal_only() {
     }
     assert!(
         moved_off_zero > 0,
-        "the over-full scheduler 0's backlog must redistribute, but steal-only \
-         leaves all {BACKLOG} backlog processes on scheduler 0: no sibling ever \
-         idles (each runs an always-busy consumer), so none ever steals. This is \
-         the M5 push-rebalance trigger -- the periodic check_balance push is the \
-         only mechanism that drains an over-full scheduler whose siblings never \
-         idle ({moved_off_zero} moved off)"
+        "the over-full scheduler 0's backlog must redistribute via M5's periodic \
+         push-rebalance, even though no sibling ever idles to steal it (each runs \
+         an always-busy consumer). Steal-only leaves all {BACKLOG} backlog \
+         processes stranded on scheduler 0; the periodic check_balance push is the \
+         mechanism that drains an over-full scheduler whose siblings never idle \
+         ({moved_off_zero} moved off)"
     );
 }
