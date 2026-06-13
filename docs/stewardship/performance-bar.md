@@ -64,6 +64,26 @@ The reproducible synthetic benchmarks:
 Bar: within 1.5x of C BEAM on each. JIT Tier 2 is the lever if
 Tier 1 + LatencyPolicy + multi-scheduler does not meet it.
 
+**fib pure-dispatch microbench floor (ADR 0018).** One exception is
+named explicitly rather than left silent: `fibonacci` is a near-pure
+*dispatch* microbench (plain call/recursion, no lists, no spawn, no
+bignum). After the narrow-`Term` flip and the A4/A5 dispatch audits, its
+residual is genuine per-instruction dispatch cost -- the structural cost
+a safe-Rust *switch* interpreter pays that C BEAM's threaded-code
+interpreter (feeding a copy-patch JIT) does not. ADR 0018 establishes
+that **~1.5x on fib specifically is not reachable by any v0.6-scoped
+lever**: the remaining interpreter dispatch levers (instruction encoding
+/ superinstructions, IR instruction-count reduction, switch->threaded
+dispatch) plausibly take it from ~61x toward ~15x-30x, and a
+BeamAsm-class JIT (~2x-4x) cannot close the remainder either. So fib is
+gated at **best-achievable-by-the-interpreter**, with the residual
+documented as the switch-interpreter structural cost -- not at 1.5x. The
+aggregate 1.5x commitment across the application workloads and the
+realistic compute mix is unchanged; fib is a microbench artifact, not a
+representative production path, and the perf bar's real risk lives in the
+GC/messaging/scheduling substrate levers (which dominate the
+sieve/ring/gen_server residuals), not the JIT.
+
 ### Workload class 3 -- distribution throughput
 
 The inter-node hot path:
@@ -167,7 +187,15 @@ only if the measurement says they need to:
   fix). If it triggers, the `dreamvm-types` lattice consumer wires in.
   Tier 2 cannot precede narrow `Term`: it specializes over the term
   representation, and there is nothing to specialize to over a boxed
-  `Term`.
+  `Term`. **Trigger refined by ADR 0018** after the post-N3
+  re-measurement + A4/A5 audits: a dispatch-attributable residual arms
+  Tier 2 only when the interpreter-side dispatch levers (instruction
+  encoding / superinstructions, IR instruction-count reduction,
+  switch->threaded dispatch) are ALSO exhausted *and* the residual gap is
+  within the ~2x-4x a template JIT can plausibly close. fib's
+  pure-dispatch residual met the *letter* of ADR 0017's trigger and still
+  did NOT arm Tier 2 (the dispatch *mechanism/encoding/count* levers are
+  un-pulled, and ~2x-4x cannot close fib's ~61x regardless).
 - **X-register file scale** (NaN-boxing / tagged pointer rep).
   Current per-process memory floor is ~32KB (1024 x_regs * 32B).
   At 10k processes that's 320MB just for register files. If the

@@ -265,12 +265,30 @@ None. All C1 design questions resolved:
 - Y-register operands in comparison/BIF positions: deopt-to-interpreter via
   pre-scan. Tier 2 will pre-materialize Y->X before comparison ops.
 
-### JIT Tier 2 trigger -- DECIDED (ADR 0017): DEFER, substrate-first
+### JIT Tier 2 trigger -- DECIDED (ADR 0017): DEFER, substrate-first (trigger refined ADR 0018)
 
 The plan.md "JIT Tier 2 trigger condition" open question is settled by
 ADR 0017 (Accepted): go/no-go is **DEFER**. Tier 2 (type-specialized
 dispatch) + the `dreamvm-types` lattice consumer stay **CONTINGENT** and
 are sequenced **after** the substrate program, not in parallel with it.
+
+**Trigger refined by ADR 0018** (after the post-N3 re-measurement + the
+A4/A5 dispatch audits): fib's residual is now genuine per-instruction
+dispatch (the gating-bookkeeping sub-arc is exhausted), meeting the
+*letter* of ADR 0017's trigger -- yet Tier 2 still does NOT arm. The
+interpreter-side dispatch levers ADR 0017 implicitly treated as absent
+are real and un-pulled: instruction encoding (superinstructions + operand
+pre-resolution), IR instruction-count reduction (register allocation /
+`Move` elimination), and the dispatch *mechanism* itself -- DREAM
+dispatches by a `match` over the 592-variant `Instruction` enum (a
+*switch* interpreter), whereas OTP's interpreter (the layer BeamAsm
+amplifies) is computed-goto threaded code (`Goto(Rel) = goto *ptr`). A
+dispatch-attributable residual now arms Tier 2 only when those
+interpreter levers are ALSO exhausted AND the gap is within the ~2x-4x a
+template JIT can plausibly close (fib's ~61x is not -- even an optimistic
+~4x leaves ~15x). ADR 0018 also reframes the perf bar: fib's pure-
+dispatch microbench is gated at best-achievable-by-the-interpreter, not
+1.5x.
 ADR 0017 carries the full reasoning, the BeamAsm evidence (C BEAM's own
 JIT is a ~2x template/copy-patch JIT, far short of DREAM's 17x-1500x gap,
 which is a boxed-`Term` representation cost a JIT cannot recover), the

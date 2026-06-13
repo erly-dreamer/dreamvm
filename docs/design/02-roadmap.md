@@ -159,7 +159,17 @@ The 1.0-eligible milestone. Three gates, all hard:
    template JIT over the OTP interpreter, while DREAM's current gap is
    17x-1500x (a boxed-`Term` representation cost), so the bar is
    reached by fixing the interpreter, not by adding a JIT. JIT Tier 2
-   go/no-go is DECIDED (DEFER, substrate-first) in ADR 0017.
+   go/no-go is DECIDED (DEFER, substrate-first) in ADR 0017, with the
+   trigger refined post-re-measurement in ADR 0018. **One named
+   exception (ADR 0018):** `fibonacci` is a near-pure-dispatch microbench;
+   after the narrow-`Term` flip its residual is the structural cost a
+   safe-Rust *switch* interpreter pays vs C BEAM's threaded-code
+   interpreter. ~1.5x on fib is not reachable by any v0.6-scoped lever
+   (the interpreter dispatch levers take it toward ~15x-30x, the JIT's
+   ~2x-4x cannot close the rest), so fib is gated at
+   best-achievable-by-the-interpreter, not 1.5x. The aggregate bar across
+   the application + compute-mix workloads is unchanged; the perf risk
+   lives in the GC/messaging/scheduling substrate levers, not the JIT.
 3. **Empty BEAM-shaped backlog.** When v0.6 ships, every
    BEAM-shaped item in `docs/process/backlog.md` is closed.
    Remaining entries are DREAM-extension (typed mailboxes, native
@@ -296,16 +306,25 @@ Detailed entries live in `docs/process/backlog.md`. The clusters:
   exception oracle; jiffy oracle; mailbox-ordering oracle;
   signal-propagation oracle; scheduling-fairness oracle;
   `.provenance.toml` source-file hashes.
-- **JIT (perf-bar CONTINGENT -- DECIDED: DEFER, ADR 0017).** Tier 2
-  type-specialized dispatch is DEFERRED out of the v0.6 critical path
-  (ADR 0017): the measured root cause of the perf FAILs is the boxed
-  `Term`, below the JIT, and BeamAsm-class JITs buy only ~2x, far less
-  than DREAM's 17x-1500x gap. The interpreter substrate (ADR 0013 N3 +
-  dispatch + ADR 0014 multi-scheduler) lands first; the bar is
-  RE-MEASURED; Tier 2 triggers only if a workload still misses 1.5x
-  *and* the residual is dispatch-attributable. JIT reduction accounting
-  and `BifReturn::Trap` shim correctness are v0.6-IN regardless
-  (correctness, not perf).
+- **JIT (perf-bar CONTINGENT -- DECIDED: DEFER, ADR 0017; trigger
+  refined ADR 0018).** Tier 2 type-specialized dispatch is DEFERRED out
+  of the v0.6 critical path (ADR 0017): the measured root cause of the
+  perf FAILs is the boxed `Term`, below the JIT, and BeamAsm-class JITs
+  buy only ~2x, far less than DREAM's 17x-1500x gap. The interpreter
+  substrate (ADR 0013 N3 + dispatch + ADR 0014 multi-scheduler) lands
+  first; the bar is RE-MEASURED; Tier 2 triggers only if a workload still
+  misses 1.5x *and* the residual is dispatch-attributable. **ADR 0018**
+  re-adjudicated after the re-measurement + A4/A5 dispatch audits: fib's
+  now-pure-dispatch residual met the *letter* of the trigger and still
+  did NOT arm Tier 2, because (1) the interpreter-side dispatch levers --
+  instruction encoding/superinstructions, IR instruction-count reduction,
+  switch->threaded dispatch (DREAM dispatches by a `match` over a
+  592-variant enum; OTP's interpreter, the layer BeamAsm amplifies, is
+  computed-goto threaded code) -- are un-pulled and sit ahead of the JIT,
+  and (2) ~2x-4x cannot close fib's ~61x regardless. The refined trigger
+  requires those interpreter levers exhausted AND the gap within
+  template-JIT reach. JIT reduction accounting and `BifReturn::Trap` shim
+  correctness are v0.6-IN regardless (correctness, not perf).
 
 ### v0.6 acceptance shape
 

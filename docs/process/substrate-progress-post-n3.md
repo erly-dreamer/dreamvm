@@ -275,6 +275,45 @@ is still trending and not yet exhausted.
 (The JIT *correctness* items -- reduction accounting / anti-spin, Trap-shim
 correctness -- remain v0.6-IN independent of this DEFER, per ADR 0017.)
 
+### 4a. Post-A4/A5 re-adjudication (ADR 0018, 2026-06-13)
+
+The A4 gate landed (section 7) and the A5 audit followed: together they
+conclude the *gating-bookkeeping* dispatch sub-arc is EXHAUSTED -- every hot
+opcode's trace/call-count/profile-only work is gated, and the per-frame
+`call_stack` `Arc` clone is not a measurable bottleneck. fib's ~61x residual
+is therefore now **genuine per-instruction dispatch cost**, a PURE-DISPATCH
+residual. On the *letter* of ADR 0017's trigger ("dispatch-attributable miss"),
+fib now qualifies.
+
+ADR 0018 re-adjudicates and **keeps Tier 2 DEFERRED anyway**, on two
+independent grounds (either sufficient), and corrects the "trigger arms with no
+new ADR" expectation stated just above:
+
+- **The dispatch *arc* is not exhausted; the dispatch *bookkeeping* is.** The
+  A4/A5 audits closed one sub-arc (ungated per-opcode bookkeeping). Three
+  further interpreter/IR-side dispatch levers remain UN-PULLED and sit ahead of
+  the JIT: (a) instruction **encoding** -- superinstructions + operand
+  pre-resolution (stable Rust, no unsafe); (b) IR instruction **count** --
+  register-allocation / `Move` elimination (stable Rust); (c) the dispatch
+  **mechanism** itself -- DREAM dispatches by a `match` over a 592-variant
+  `Instruction` enum (a *switch* interpreter), whereas OTP's interpreter -- the
+  layer BeamAsm amplifies -- is a **computed-goto threaded-code** interpreter
+  (`Goto(Rel) = goto *ptr`, `beam_emu.c:70`). switch->threaded is a real
+  interpreter-side lever, though in Rust it needs `become`/`musttail`
+  (nightly/unstable) or a measured handler-table, so it is a *candidate*, not
+  shovel-ready. The trigger's *spirit* (reach for the JIT only when the
+  interpreter is out of dispatch levers) is not met.
+- **Even fully armed, Tier 2 cannot reach fib's bar.** ~61x / ~2x-4x
+  (BeamAsm's measured ceiling) = ~15x-30x -- still an order of magnitude past
+  1.5x. The JIT closes <1/10th of fib's gap by itself; the remainder must come
+  from the interpreter regardless. GO-as-the-mechanism is arithmetically
+  foreclosed.
+
+ADR 0018 refines the trigger accordingly: a dispatch-attributable residual
+arms Tier 2 only when the interpreter-side dispatch levers (encoding, count,
+threaded mechanism) are ALSO exhausted AND the residual gap is within the
+~2x-4x a template JIT can plausibly close. fib is not yet at that state.
+
 ## 5. The C4 cons-arena priority call
 
 **C4 (per-process cons-arena, ADR 0013's named follow-on, ADR-0009-gated) is
@@ -296,20 +335,44 @@ sharpens that to a clear priority.**
   arena, reference-based GC roots, O(1) pointer-identity liveness, behind
   `dreamvm-gc/unsafe-arena` per ADR 0009 (criterion >=20% evidence).
 
-**Priority ordering of the remaining perf levers, from this data:**
+**Priority ordering of the remaining perf levers, from this data** (updated
+per ADR 0018 to name the interpreter-dispatch lever class the A4/A5 audits
+surfaced):
 
 1. **C4 cons-arena** -- attacks the worst FAIL (sieve ~1043x) on its
    measured dominant cause; enabled and not yet started. Highest leverage.
-2. **A-series + N4 dispatch continuation** -- keeps paying down fib's ~69x
-   (and the dispatch fraction of ring/gen_server); already trending, low
-   risk, and the gate-keeper for whether the Tier-2 trigger ever arms on fib.
-3. **Scheduler/spawn + mailbox levers** -- ring (~95x) and gen_server (~19x)
-   residuals; lower individual leverage than C4/sieve but the path to those
-   two FAILs.
+2. **Scheduler/spawn + mailbox levers** -- ring (~95x) and gen_server (~19x)
+   residuals; the path to those two FAILs. (These dominate the non-fib gaps;
+   none is dispatch.)
+3. **Interpreter/IR dispatch levers (fib's residual, post-A4/A5).** With the
+   gating-bookkeeping sub-arc exhausted, the remaining fib dispatch levers are
+   (a) instruction **encoding** -- superinstructions + operand pre-resolution
+   (stable Rust, shovel-ready); (b) IR instruction **count** -- register
+   allocation / `Move` elimination (stable Rust); (c) the dispatch
+   **mechanism** -- switch->threaded, gated on `become`/`musttail` stabilising
+   or a measured handler-table (candidate, not shovel-ready). Plausible
+   combined ceiling on fib ~2x-4x (toward ~15x-30x), NOT to 1.5x.
 
-JIT Tier 2 is below all three: it is a ~2x amplifier contingent on the
-dispatch arc first being exhausted on fib, and it does nothing for the
-sieve/ring/gen_server residuals that dominate the remaining gap.
+JIT Tier 2 is below all of these: it is a ~2x amplifier contingent on the
+interpreter dispatch levers (encoding, count, mechanism) first being exhausted
+AND the residual being within template-JIT reach; it does nothing for the
+sieve/ring/gen_server residuals that dominate the remaining gap, and even on
+fib it cannot reach 1.5x (ADR 0018, Ground 2).
+
+**Perf-bar reframing (ADR 0018).** With the representation lever fired and fib
+still at ~61x on a pure-dispatch residual, the honest position is that **~1.5x
+on fib specifically is not reachable by any v0.6-scoped lever** -- it is a
+near-pure-dispatch microbench isolating exactly the cost a safe-Rust *switch*
+interpreter pays that a threaded-code-interpreter-plus-copy-patch-JIT (C BEAM)
+does not. The 1.5x bar stays the aggregate commitment across the application
+workloads (LiveView, distribution, cold start -- message/IO/boot-bound, ~1x
+BeamAsm territory) and the realistic compute mix; the fib-class pure-dispatch
+microbench is gated at **best-achievable-by-interpreter**, with the residual
+documented as the structural switch-interpreter cost. The perf bar's real risk
+is concentrated in the GC/messaging/scheduling substrate levers (levers 1-2
+above), not the JIT; fib is the single dispatch-dominated workload and is a
+microbench artifact, not a representative production path. See ADR 0018 for the
+full reframing.
 
 ## 6. Confidence ledger
 
@@ -391,6 +454,9 @@ measurement docs.
 
 - ADR 0017 (`docs/decisions/0017-jit-tier2-scope.md`) -- the gate this
   document evaluates; pre-specifies the Tier-2 trigger + definition.
+- ADR 0018 (`docs/decisions/0018-jit-tier2-trigger-re-evaluation.md`) -- the
+  post-A4/A5 re-adjudication (section 4a): trigger refined, interpreter
+  dispatch-lever class named, fib microbench-floor reframing.
 - ADR 0013 (`docs/decisions/0013-narrow-term-representation.md`) -- the N3
   tagged-word `Term`; the N3-as-built deviation (atom/pid/port boxed); the
   C4 cons-arena follow-on this re-measurement prioritises.

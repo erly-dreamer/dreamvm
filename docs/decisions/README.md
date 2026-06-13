@@ -22,7 +22,8 @@ supersede older ones.
 - [0014 -- Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
 - [0015 -- NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
 - [0016 -- BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
-- [0017 -- JIT Tier 2 scope -- go/no-go for v0.6 (DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted)
+- [0017 -- JIT Tier 2 scope -- go/no-go for v0.6 (DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted; amended by 0018)
+- [0018 -- JIT Tier 2 trigger re-evaluation after the dispatch-arc audits](0018-jit-tier2-trigger-re-evaluation.md) (accepted)
 
 ## How to add an ADR
 

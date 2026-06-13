@@ -1,7 +1,18 @@
 # 0017: JIT Tier 2 scope -- go/no-go for v0.6
 
-Status: Accepted
+Status: Accepted (amended by ADR 0018)
 Date: 2026-06-12
+
+> **Amended by ADR 0018 (2026-06-13).** After the post-N3 re-measurement
+> and the A4/A5 dispatch audits, ADR 0018 re-evaluates this ADR's Tier-2
+> trigger: it stays DEFERRED (fib's now-pure-dispatch residual does *not*
+> arm it), refines the trigger to require interpreter-side dispatch levers
+> (instruction encoding, IR instruction count, switch->threaded dispatch)
+> to be exhausted *before* a dispatch-attributable residual counts as
+> Tier-2 territory, and supplies the perf-bar reframing this ADR deferred
+> (the fib pure-dispatch microbench is gated at best-achievable-by-
+> interpreter, not 1.5x). Both ADRs apply; read 0018 for the current
+> trigger.
 
 ## Context
 
