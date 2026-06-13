@@ -1487,6 +1487,24 @@ fn tracee_ts_type(table: &ProcessTable, tracee: &ErlPid) -> u32 {
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
+/// Whether any session has `call_count` tracking active right now.
+///
+/// The interpreter's local-`call` arm builds the callee MFA name strings and
+/// scans `function_at_ip` only to feed [`maybe_increment_call_count`]. Both
+/// the name allocations and the O(n) lookup are pure tax on a non-traced hot
+/// loop (e.g. `fib/1`, which is one `call` per recursion and runs 2^N times).
+/// This probe lets that arm skip the whole block when no call_count session is
+/// active -- the same `sessions_with_call_count == 0` fast-path
+/// [`maybe_increment_call_count`] checks internally, exposed so the *caller*
+/// can avoid the work too, not just the callee's body.
+///
+/// One relaxed atomic load (through the slot-scoped `trace_vm()` Arc); the
+/// per-process trace-flag check stays the caller's responsibility.
+#[inline]
+pub fn any_call_count_active() -> bool {
+    trace_vm().sessions_with_call_count.load(Ordering::Relaxed) != 0
+}
+
 /// Unconditionally increment the per-MFA call_count counter for every session
 /// that has call_count tracking enabled for `(module, function, arity)`.
 ///

@@ -7475,8 +7475,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP: local-call breakpoints fire from the generic `call` path
         // (`beam_bp.c::erts_generic_breakpoint`), the same gating
         // `erts_call_trace` (`erl_trace.c:1173`) applies.
+        //
+        // HOT-PATH GATE: everything in this block (the two MFA name
+        // allocations, the O(n) `function_at_ip` scan, the args `Vec` collect)
+        // exists solely to feed call-count tracking and the match-spec call
+        // trace. Both are inert unless a call_count session is active OR this
+        // process carries trace flags. A non-traced recursive call (`fib/1` is
+        // the canonical case: one `call` per recursion, 2^N times) must not pay
+        // any of it. `any_call_count_active()` is one relaxed atomic load; the
+        // trace-flag read is a plain field. When both are clear we skip
+        // straight to the frame push below. OTP gets this for free: its
+        // breakpoint dispatch only runs when the code's breakpoint bit is set;
+        // DREAM has no per-code-pointer bit, so it gates on the VM counter.
         let mut return_trace_mark = None;
-        {
+        if dreamvm_bif_erlang::trace::any_call_count_active() || self.process.trace_flags != 0 {
             use dreamvm_bif_erlang::trace::maybe_increment_call_count;
             let mod_name = self.cur_module.name.atom().as_str().to_string();
             let callee = self.cur_module.function_at_ip(target_ip);

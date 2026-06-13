@@ -331,6 +331,51 @@ sieve/ring/gen_server residuals that dominate the remaining gap.
 - All five passed the correctness equality check against `erl` on every run.
   No harness failures, no sampling-window misses, no ENOSPC on this slot.
 
+## 7. Post-N3 dispatch follow-on -- A4 (local-call trace gate)
+
+The dispatch arc named in section 4 as fib's lever continued after this
+re-measurement. **A4** gates the local-`call` (`op_call`) opcode's trace
+bookkeeping behind a cheap "is any tracing active?" probe.
+
+The find: `op_call` (the `call/2` opcode -- fib runs two per recursion,
+2^N times) unconditionally built **two MFA name `String` allocations**, ran
+an **O(n) `function_at_ip` linear scan over every function in the module**,
+and collected an args `Vec` -- all to feed call-count tracking and the
+match-spec call trace. Both are inert unless a `call_count` session is active
+OR the process carries trace flags; a non-traced recursive loop paid the
+entire cost for nothing. (`op_gc_bif2`'s A2 inline-arith path already had no
+such tax; `op_call` was the one unguarded hot opcode.)
+
+The fix: a new `dreamvm_bif_erlang::trace::any_call_count_active()` (one
+relaxed atomic load) + the existing per-process `trace_flags` field gate the
+whole block. When both are clear, `op_call` is now just: resolve label, push
+the return frame, set `ip`. Behaviour is byte-identical -- the gated block
+only ran tracing work that is a no-op when both gates are false, and runs
+unchanged when either is true (full `cargo test --workspace` green, including
+the call_count + match-spec trace suites; the trace-oracle's 9 scenarios
+still pass).
+
+Measured (same host/method, `fib(35)`, wall-minus-floor, 9-run medians):
+
+| metric          | post-N3 (section 1) | post-A4 | move            |
+|-----------------|---------------------|---------|-----------------|
+| fib DREAM D-cmp | ~3496 ms            | ~3110 ms (1) | -~11% (~1.12x) |
+| fib ratio       | ~69x                | ~61x    | ~69x -> ~61x    |
+
+(1) Representative median across three post-A4 passes (3081 / 3100 / 3213 ms;
+the last on a busier box). The win is consistent ~10-12% on fib compute; the
+ratio read is approximate (erl fib C-cmp ~50 ms was not re-measured this
+session -- the DREAM-side D-cmp drop is the load-bearing number).
+
+A4 keeps the dispatch arc trending (fib 125x -> ~97x -> ~66x -> ~69x[N3] ->
+~61x) without touching `Term` representation or adding any `unsafe`. The next
+dispatch lever is the same shape applied to the remaining unconditional
+per-instruction bookkeeping: `op_return`'s `trace_flags != 0` check already
+gates its trace block, but the `Return` opcode still does a `call_stack.pop()`
++ `Arc` field reads every frame; and `op_call`'s `call_stack.push` clones the
+module `Arc` (atomic RMW) on every non-tail call -- a candidate for the same
+ptr_eq-guarded reuse the dispatch loop's `module_arc` already uses (A1).
+
 ## How to re-run
 
 ```bash
