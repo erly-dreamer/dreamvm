@@ -27,7 +27,7 @@ authority for open work.
 | `mnesia-smoke-investigation.md` | RESOLVED | Ram schema path: B1/B1r/B1r2 all fixed; probe green. Chain-A has since landed so disc paths may now be runnable -- but no disc-schema probe has been executed post-Chain-A. |
 | `observer-cli-investigation.md` | RESOLVED | B1-B4 all closed. Five-test acceptance suite in `dreamvm-sched/tests/observer_cli_bif_surface.rs` on regular gate. Scheduler wall_time gap remains (non-crash, backlogged). |
 | `phoenix-feature-investigation.md` | PARTIAL | Telemetry per-span, session cookie, Tracker race: closed. Open: Phoenix Channels raw WS probe, Ecto/DBConnection, `code_change/3` callback. Priority ranking remains valid for the open items. |
-| `ranch-verify-investigation.md` | PARTIAL | B1 (prim_tty), B2 (file_server_2), B3 (erpc) all confirmed closed in code. Ranch echo round-trip probe has NOT been re-run post Chain-A; a fresh live probe is the logical next step. Cowboy follow-on plan remains accurate. |
+| `ranch-verify-investigation.md` | RESOLVED | B1/B2/B3 closed. Ranch 2.2.0 echo round-trip re-run post Chain-A: PASS end-to-end on DREAM (real ranch lib + committed `ranch_acceptor_model_echo` fixture on the regular gate). No additional BIF gaps. Cowboy follow-on (`decode_packet/3`) remains valid forward-looking context. |
 | `rebar3-cliff-4-investigation.md` | RESOLVED | All cliff-#4 items green. `rebar3_cliff4_post_compile` probe on regular gate. |
 | `rebar3-empirical-investigation.md` | PARTIAL | Five of nine cliff items closed (see [CLOSED] tags). `{ok, rebar3_loaded}` probe is green. Open: `use_stdio`, `inets/httpc`, `rebar3 shell` interactive REPL, `zip` compressed. Use as the current rebar3 cliff map. |
 | `tracker-noproc-investigation.md` | RESOLVED | Fix A (front-of-queue spawn ordering) applied by "sched: close tracker-noproc race via front-of-queue spawn ordering". `g1b_liveview_mounts_over_https` passes in 3-daemon cluster. |
@@ -37,12 +37,12 @@ authority for open work.
 
 ## Summary counts
 
-- RESOLVED: 10 (ct-run B1-B7 counted as superseded below; these are the
+- RESOLVED: 11 (ct-run B1-B7 counted as superseded below; these are the
   fully-closed-in-code docs where a probe passes on the gate)
 - SUPERSEDED: 2 (ct-run-empirical, dialyzer-empirical -- live design doc
   owns the forward work)
-- PARTIAL: 4 (escript-verify, phoenix-feature, ranch-verify,
-  rebar3-empirical -- open items documented in each)
+- PARTIAL: 3 (escript-verify, phoenix-feature, rebar3-empirical -- open
+  items documented in each)
 - RESOLVED (no probe, residuals tracked): 2 (gc-pause Fix 2/3 deferred;
   mnesia disc schema not yet probed post Chain-A)
 
@@ -52,13 +52,15 @@ Total: 18 docs.
 
 ## Docs that are genuinely still current (open work items)
 
-The four PARTIAL docs carry live open work:
+The three PARTIAL docs carry live open work:
 
 1. `escript-verify-investigation.md` -- direct `escript:start/1`
    source-mode probe not yet re-run post B1-B3 landing.
 2. `phoenix-feature-investigation.md` -- Phoenix Channels raw WS probe,
    Ecto/DBConnection, `code_change/3` callback.
-3. `ranch-verify-investigation.md` -- ranch echo round-trip not re-probed
-   post Chain-A; cowboy follow-on (`decode_packet/3`) is still open.
-4. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
+3. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
    interactive shell, zip compressed mode remain as open cliffs.
+
+The cowboy follow-on (`erlang:decode_packet/3`) noted in the now-RESOLVED
+`ranch-verify-investigation.md` remains valid forward-looking context for a
+future cowboy probe; it is not blocked on ranch.

@@ -1,25 +1,85 @@
 # Ranch 2.2.0 verification probe
 
-<!-- STATUS: PARTIAL -->
-<!-- B1 (prim_tty on_load / kernel supervisor): CLOSED -- prim_file/prim_buffer
-     on_load short-circuits landed; kernel supervisor boots.
+<!-- STATUS: RESOLVED -->
+<!-- B1 (prim_tty on_load / kernel supervisor): CLOSED.
      B2 (file_server_2 not running): CLOSED -- Chain-A fully landed.
-     B3 (erpc:call not wired): CLOSED -- commit "feat(host-runtime): erpc host
-     + HostOp::SpawnReply requester widening (ADR 0015 C9)".
-     However, a live ranch echo round-trip probe under DREAM has not been
-     executed since these fixes landed. The "FAIL" verdict at the bottom
-     predates Chain-A; the underlying blockers are gone. -->
-<!-- Groomed: 2026-06-13 -->
+     B3 (erpc:call not wired): CLOSED -- erpc host + HostOp::SpawnReply.
+     Live ranch echo round-trip re-run post Chain-A: PASS (see "Empirical
+     verification" below). No additional BIF gaps. -->
+<!-- Resolved: 2026-06-13 -->
 
-**STATUS: PARTIAL (all named blockers closed; live probe not re-run)**
+**STATUS: RESOLVED -- ranch echo round-trip PASSES on DREAM end-to-end.**
 
-B1 (prim_tty cascade), B2 (file_server_2), and B3 (erpc:call) are all
-confirmed closed in code. The ranch echo round-trip probe has not been
-re-run since Chain-A and the erpc host landed. The BIF surface analysis
-("What passes today") remains accurate. A fresh live probe would confirm
-the end-to-end path; that is the logical next step. The cowboy follow-on
-plan (especially `erlang:decode_packet/3`) remains valid forward-looking
-context.
+The real ranch 2.2.0 lib runs green on DREAM, and a committed acceptor-model
+fixture pins the surface. No additional BIF gaps beyond the B1/B2/B3 blockers
+that already landed. The cowboy follow-on plan (especially
+`erlang:decode_packet/3`) remains valid forward-looking context.
+
+---
+
+## Empirical verification (2026-06-13)
+
+The static "FAIL (not reached)" verdict at the bottom of this doc predates
+Chain-A; it is superseded by this section. Two levels of proof were run:
+
+### 1. Real ranch 2.2.0 lib, end-to-end on DREAM -- PASS
+
+The ranch 2.2.0 source (pinned hex tarball at
+`~/projects/docs-md/artifacts/erlang/ranch/2.2.0/source-ranch-2.2.0.tar`) was
+compiled against mise OTP 29.0.1 and driven on DREAM through the real OTP
+kernel boot (application_controller + logger + `ensure_all_started(kernel)`),
+then:
+
+    {ok, _} = ranch_app:start(normal, []),          %% ranch_server ETS + ranch_sup
+    {ok, _} = ranch:start_listener(echo_listener, ranch_tcp,
+        #{socket_opts => [{port, 0}]}, ranch_echo_protocol, #{}),
+    Port = ranch:get_port(echo_listener),            %% > 0
+    {ok, Sock} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+    ok = gen_tcp:send(Sock, <<"ping">>),
+    {ok, <<"ping">>} = gen_tcp:recv(Sock, 0, 5000),  %% echo asserted
+    ok = gen_tcp:close(Sock).
+
+`ranch_app:start/2` is called directly rather than via
+`application:ensure_all_started(ranch)`: `ranch.app` lists `ssl` as an
+application dependency, but the `ranch_tcp` transport used here never touches
+ssl, so the ssl app graph is irrelevant to this round-trip. The direct start
+exercises the real ranch acceptor machinery: `ranch_listener_sup` ->
+`ranch_acceptors_sup` -> `ranch_acceptor:loop/5` (`Transport:accept` +
+`controlling_process` handoff) -> `ranch_conns_sup:start_protocol` ->
+`ranch_echo_protocol` (`ranch:handshake/1` + `Transport:recv/send`).
+
+Result: **PASS**, ~2.6s in debug. Identical to the C BEAM smoke. No additional
+BIF gaps surfaced -- the "What passes today" surface below was sufficient.
+
+(One C-BEAM-confirmed detail vs the original probe script: starting only
+`ranch_sup:start_link/0` crashes `ranch_server:init/1` with a missing
+`ranch_server` ETS table, because `ranch_app:start/2` is what creates that
+table. The driver calls `ranch_app:start/2` to boot ranch faithfully. This is
+ranch's own boot contract, not a DREAM behaviour -- C BEAM crashes the same way
+if you skip the app callback.)
+
+### 2. Committed regression fixture -- on the regular gate
+
+Vendoring 17 third-party ranch modules into the fixture tree is dep-management
+churn, not a fixture concern. The committed proof is
+`ranch_acceptor_model_echo` (source:
+`crates/dreamvm-test-fixtures/sources/ranch_acceptor_model_echo.erl`, driven by
+`crates/dreamvm/tests/ranch_acceptor_model_echo.rs`), a faithful reproduction
+of ranch's acceptor model over plain `gen_tcp` (the substrate `ranch_tcp` sits
+on): an acceptor process accepts and transfers the socket via
+`controlling_process/2` to a spawned protocol process, which runs the passive
+`{active, false}` `recv`/`send` echo loop; a client connects, sends, and
+asserts the echo. Verified PASS under OTP 29.0.1 before committing (ADR 0008),
+and PASS on DREAM (0.01s). The supervisor tree is collapsed into direct spawns
+-- the BIF surface (accept / controlling_process handoff / passive recv+send)
+is identical to ranch's.
+
+### Open question -- answered
+
+"Once B1 and B2 land, the ranch echo round-trip can run against DREAM with no
+further BIF additions required" -- **confirmed**. No additional inet/gen_tcp BIF
+gaps. The `erpc`/B3 teardown path (`ranch:stop_listener/1`) is not on the echo
+happy path and was not exercised; B3 is independently closed.
 
 ---
 
@@ -222,16 +282,19 @@ Modules load cleanly (pinned by `phase3_otp_module_loadability.rs`):
 
 ---
 
-## Ranch end-to-end result
+## Ranch end-to-end result (original static verdict -- superseded)
 
-**FAIL** (not reached). The dependency chain is blocked at B1 (`prim_tty`
-/ kernel supervisor) before ranch can start. The BIF surface required for
-the ranch echo round-trip is largely in place; the blocker is the boot
-substrate, not the ranch-specific BIF gaps.
+**FAIL** (not reached) was the static-analysis verdict as of 2026-06-06: the
+dependency chain was blocked at B1 (`prim_tty` / kernel supervisor) before
+ranch could start. B1/B2/B3 have since landed; the live re-run is PASS. See
+"Empirical verification (2026-06-13)" near the top of this doc for the current
+result.
 
-The C BEAM smoke confirms the probe code is correct. Once B1 and B2 land,
-the ranch echo round-trip probe can run against DREAM with no further BIF
-additions required (erpc/B3 only affects teardown, not the happy path).
+The original note holds: the BIF surface required for the ranch echo
+round-trip was largely in place; the blocker was the boot substrate, not
+ranch-specific BIF gaps. Once B1 and B2 landed, the round-trip ran against
+DREAM with no further BIF additions required (erpc/B3 only affects teardown,
+not the happy path) -- now confirmed empirically.
 
 ---
 
