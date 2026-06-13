@@ -180,17 +180,32 @@ R-series sequencing:
    OTP "literals live in a non-moving literal area" rule, now enforced. **ADR-0009
    criterion still DECISIVELY MET** (sieve ~25x, unchanged -- the fixes touch
    escape boundaries / the rootset, not the hot path); **Miri UB-clean**;
-   flip-OFF default suite + `just gate` GREEN (byte-identical default). **The
+   flip-OFF default suite + `just gate` GREEN (byte-identical default). The
    remaining ~7 (compile_forms, inets x2, phase4_elixir_boot, tprof, dream_erl
-   REPL x2) share a DEEPER class: a cons cell's boxed head points at freed boxed
-   memory under heavy workloads** -- NOT closed by leaking from-space slabs nor
-   by disabling `reclaim_dead`, so it is a boxed-payload lifetime gap distinct
-   from the rootset/escape classes (the hybrid "moving cons / non-moving
-   Box-RAII boxed" model, design section 4.4, has a lifetime hole when a boxed
-   payload referenced by a cons cell is freed while the cell survives). Per the
-   discipline, the flip stays default-OFF until it closes; the measured ~25x is
-   the standing justification. Full record + the precise remaining failure modes
-   in `docs/design/c4-copying-collector.md` section 9.10.
+   REPL x2) shared a DEEPER class -- a cons cell's boxed head points at freed
+   boxed memory under heavy workloads -- now root-caused AND **RESOLVED BY
+   DESIGN (`docs/design/c4-copying-collector.md` section 9.11): refcount the
+   boxed payloads (`Arc<Boxed>`, option a).** The hybrid model's
+   `reclaim_dead`/`into_owned`/no-op-Drop all rest on "a cons cell's boxed head
+   is uniquely owned by that cell," which word-copy cons `Clone` + the Cheney
+   cell copy + bulk reclaim violate; refcounting removes the "freed while
+   referenced" premise (free at strong-count zero, any drop order). It is OTP's
+   `sweep_off_heap` refc-the-off-heap-objects model
+   (`erl_gc.c:2965`/`erts_refc_*`) applied uniformly to DREAM's boxed set, NOT
+   moving boxed (option b, rejected -- variable-size, huge blast radius, risks
+   the cons hot path). The ~25x is PRESERVED: the change is the boxed arms of
+   alloc/clone/drop only, never the immediate-int cons hot path (boxed clone even
+   gets cheaper -- `Arc` bump vs deep copy). Miri-validated by a focused
+   prototype: the `Arc`-shared-sibling + interior-rewrite + free-at-zero shape is
+   UB-clean, while the negative control (today's `Box`-no-refcount) is the
+   measured dangling-pointer UAF. **Remaining build: C3 (the `Arc` refcount swap
+   behind `unsafe-arena`, flip-OFF byte-identical) gated by the full ADR-0008
+   differential GREEN on all ~20 binaries + the criterion re-confirm
+   (sieve still ~25x, ring flat, fib no regression) + the C3 Miri obligations
+   (shared-box-survives-sibling-drop, last-ref-fires-hook-once,
+   interior-rewrite-on-refcount>1, no-cross-boundary-Arc-share); then C4 flips
+   default-ON.** Full record in `docs/design/c4-copying-collector.md`
+   sections 9.10.1 + 9.11.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

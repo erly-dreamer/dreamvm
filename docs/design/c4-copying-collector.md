@@ -7,60 +7,32 @@ arena seam -- each `ProcessHeap` owns a per-process young `Region`, the schedule
 sets/clears the `current_arena` thread-local on context-IN/OUT; SAFE + INERT
 with the flip OFF)**, and **S3a' (the slot-stable-arena prerequisite -- the
 young `Region` is now `Box<Region>` so its address survives a `ProcessTable`
-rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b (the atomic
-cons-ownership flip + boxed-trace reclamation) remains DEFERRED, but the section-8.1
-blocker is now CLEARED**, and **S3b C1 (the `Region` layer move) and S3b C1.5
-(the boxed-interior scan-and-rewrite pass + the SE-9 visited-set + the HamtMap
-kernel-side no-op/tripwire) are now LANDED** -- C2 was BLOCKED on a fifth coupled
-component the section-9 spec omitted (boxed-interior cons scanning), RESOLVED and
-built by C1.5 (sections 9.8 the blocker, 9.9 the resolution + landing). C1.5
-landed components 1-3 + 5 (the boxed-interior trace for `Tuple`/`SortedMap`/`Fun`
-+ the SE-9 shared-box dedup) and the HamtMap *kernel-side* no-op; the HamtMap
-**off-heap promotion** (the construction-path change at `map_from_*`/`maps:put`)
-is split out to **C1.6** because it is not a kernel-gated step (pre-flip there is
-no arena, so no separable off-heap form exists to build in isolation -- it rides
-with or just ahead of C2; section 9.9.5). With C1.5 in, **C2 is "swap the cons
-primitives + rewrite the heap model + wire the already-built, Miri-green
-boxed-aware `evacuate_word` + boxed reclamation + the C1.6 HamtMap off-heap
-promotion," with no undesigned component remaining.**
+rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b C1 (the
+`Region` layer move), C1.5 (the boxed-interior scan-and-rewrite + the SE-9
+visited-set + the HamtMap kernel-side no-op/tripwire), C1.6 (the HamtMap off-heap
+promotion), and C2 (the atomic cons flip + heap-model rewrite + boxed
+reclamation + the cross-boundary detaches) are all BUILT behind `unsafe-arena`
+(default OFF). The rootset audit + the term-escape long tail are CLOSED (9.10.1).
+The final blocker -- the boxed-from-cons lifetime hole (9.10.1's residual ~7
+binaries) -- is now RESOLVED by DESIGN (section 9.11): refcount the boxed
+payloads (`Arc<Boxed>`, option a). The remaining build is C3 (the `Arc` refcount
+swap) then C4 (the default flip), gated by the full ADR-0008 differential + Miri +
+the ADR-0009 criterion re-confirm.**
 
-**C2 ATTEMPT 4 (2026-06-13): the full flip is BUILT + the perf lever MEASURED,
-behind `unsafe-arena` (default OFF, byte-identical default build, all default
-gates green). The headline ADR-0009 criterion is DECISIVELY MET: sieve N=2000
-goes 232ms -> 12ms (~25x, 96% compute-subtracted) -- the GC-spine residual
-collapses exactly as predicted; ring is flat (0.6%, expected -- dispatch-bound);
-factorial does not regress (no-cons/bignum guard). Miri is UB-CLEAN on the
-live-flip paths (the `dreamvm-gc` collector suite is leak-clean + UB-free; the
-`dreamvm-term` arena suite is UB-free under `-Zmiri-ignore-leaks` -- the no-op
-cons `Drop` intentionally leaks the bounded `Box`-RAII fallback cells, SE-6).
-C1.6 (the HamtMap off-heap promotion) LANDED. The core + scheduler suites are
-GREEN under the flip. What landed: the cons primitive swap (9.3), the heap-model
-rewrite (9.4, generational minor/major Cheney scan over the per-process
-`Region`), the boxed reclamation (9.5, `reclaim_dead`), the C1.5 boxed-aware
-`evacuate_word` wired live, C1.6, and the cross-boundary detach at the major
-escapes (message send -> receiver arena / off-heap for off-heap-msgq; ETS
-table-owned off-heap; cross-sched transient off-heap; uncaught-exception reason +
-return value + `mailbox::peek_all` off-heap on the process-death / VM-boundary
-escape). C2 is BLOCKED on the FULL ADR-0008 differential: 15 of 42 top-level
-`dreamvm` integration binaries fail under the flip from TWO coupled gaps the
-section-9 spec under-scoped: (1) **rootset incompleteness** -- DREAM
-process-resident term state beyond the S0 set (x_regs/y_stack/pdict/mailbox/
-caught_stacktrace) is NOT enumerated as roots (io_reply trap slots, trap-saved
-BIF args, code-server / host-runtime term state, dbg/dets state); a process
-holding such a term across a GC reads a `TAG_MOVED`-forwarded from-space cell and
-`classify` panics (the very UAF the trace makes loud). (2) **a long tail of
-term-escape boundaries** -- file / io-server / code-loading / inets / net_adm
-results held by Rust structures past the owning process's heap reclamation
-(beyond the message/ETS/exception/return/peek_all escapes already detached). Both
-are the "indivisible heap-model rewrite, large blast radius" the prior three
-blocks named; the model is sound (proven), the perf lever is real (~25x), but the
-full differential needs a complete rootset audit + detaching at the remaining
-escape boundaries. Per the project discipline ("a correct 'blocked, here is the
-measured reason' beats a botched flip"), the flip stays default-OFF (the shipped
-VM is byte-identical) until those two gaps close. The next attempt's precise work:
-audit every `Term`-bearing field reachable from a live `Process`/interp/table
-into the `Rootset`, and route every term-extraction-into-long-lived-Rust-state
-boundary through `copy_into(off_heap)`. See section 9.10.
+**C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
+MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
+default gates green). The headline ADR-0009 criterion is DECISIVELY MET: sieve
+N=2000 ~25x (96% compute-subtracted); ring flat (dispatch-bound); factorial no
+regression. Miri UB-clean on the live-flip paths. The rootset audit + the
+term-escape long tail are CLOSED (9.10.1: 12 of ~20 integration binaries green).
+The residual ~7 binaries (compile_forms / inets x2 / phase4_elixir_boot / tprof /
+the dream_erl REPL pair) were root-caused to the boxed-from-cons lifetime hole in
+the hybrid model and that hole is now RESOLVED (9.11): refcount the boxed payloads
+(`Arc<Boxed>`, option a), the OTP `sweep_off_heap` refc-the-off-heap-objects model
+applied uniformly; Miri-validated by a focused prototype (positive clean, negative
+control = the measured UAF). The flip stays default-OFF until C3 (the `Arc`
+refcount swap) lands and the full ADR-0008 differential + Miri + the criterion
+re-confirm are all green; then C4 flips default-ON. See sections 9.10.1, 9.11.
 option B landed and is verified -- a rehash-survival
 test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
 installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
@@ -2447,6 +2419,275 @@ chunk with its own design, NOT another rootset/escape pass. Per the discipline
 forcing an unsound default"), the flip stays default-OFF; the 12-binary close +
 the boxed-lifetime root-cause is the banked progress.
 
+#### 9.11 Boxed-from-cons lifetime resolution -- DECIDED: refcount boxed payloads (`Arc<Boxed>`), option (a)
+
+This section closes the residual ~7 binaries (9.10.1): the boxed-payload
+lifetime hole in the hybrid moving-cons / non-moving-`Box`-RAII model. It is the
+C1.5-style design resolution that unblocks shipping the C2 flip default-ON.
+
+##### 9.11.1 The exact hole, stated precisely
+
+The flip's reclamation model (9.5, the "decisive simplification") and the no-op
+cons `Drop` (9.3) both rest on ONE invariant, stated verbatim in
+`reclaim_dead`'s doc (`collector.rs`): *"a cons cell's boxed head is uniquely
+owned by that cell."* The invariant is FALSE under the flip. The boxed payload
+behind a `0b000` word is a single `Box<Boxed>` (`tagged.rs::boxed_alloc` =
+`Box::into_raw(...).expose_provenance()`), freed by exactly one `Term::Drop` ->
+`drop_word` -> `boxed_take` -> `Box::from_raw`. Under the flip three forces
+combine so that the SAME `Box<Boxed>` pointer can be reachable from more than one
+freeing path:
+
+- **Word-copy cons `Clone` (SE-5/9.3.3)** shares the CELL: two `Term`s naming one
+  cons cell share that cell's boxed head word.
+- **The Cheney 16-byte cell copy** (`evacuate` -> `to_space.bump(head_word,
+  tail_word)`, `collector.rs`) duplicates the boxed head WORD into the to-space
+  cell. The from-space copy is then overwritten by the forwarding mark
+  (head = `TAG_MOVED`), so a forwarded cell is safe -- but the window between the
+  copy and the mark, and the generational/major paths where an old-region cell is
+  scanned IN PLACE (`pending_old_cons`) rather than forwarded, leave the same
+  boxed pointer live in two cells with no forwarding mark on either.
+- **`boxed_take` in `into_owned`** (`tagged.rs::into_owned`, the `Tag::Boxed`
+  arm) and **`reclaim_dead`** (`from_word(head_word)` -> `drop`) both FREE the
+  box. Neither consults a reference count, because there is none. So a box freed
+  by one path while a word-copy-shared sibling cell (or an old-region in-place
+  cell, or a register that still holds an un-deep-copied word) still references it
+  is a use-after-free: the GC's next scan reads the freed head word ->
+  `visit_boxed_interior_slots` derefs a wild box -> SIGSEGV, or a corrupted tag ->
+  `classify` panic (9.10.1's measured crashes: compile_forms / inets x2 /
+  phase4_elixir_boot / tprof / dream_erl REPL x2).
+
+Attempt 5 PROVED it is the model, not a reclaimed-young-cell dangle (leaking
+from-space slabs does not fix it) nor a premature `reclaim_dead` drop (disabling
+`reclaim_dead` does not fix it): the hole is that **a non-moving, RAII-freed
+payload cannot have a single well-defined owner when the cells that reference it
+move, word-copy-share, and free in bulk.** This is exactly why C1.5 took
+`HamtMap` interiors off-heap (9.9.2 / `visit_boxed_interior_slots`'s HamtMap
+no-op arm): a structurally-shared payload the moving trace touches in place has
+no single owner. C1.5 fixed it for the one variant where the sharing was
+*cross-process and persistent* (`imbl` nodes shared across ETS / other
+processes); the residual is the same disease in the *intra-process* boxed
+payloads (`Tuple` / `Map` / `Fun` / `Resource` / `BitBinary` / `BigInt` / ...).
+
+##### 9.11.2 The decision: `Arc<Boxed>` (option a), generalised to all boxed variants
+
+**DECIDED: option (a) -- reference-count the boxed payloads.** The boxed-from-cons
+payload's lifetime becomes refcounted: `boxed_alloc` allocates an `Arc<Boxed>`
+(via `Arc::into_raw(...).expose_provenance()`); the boxed arm of `clone_word`
+becomes an `Arc` refcount bump (`Arc::increment_strong_count`) sharing the SAME
+pointer instead of a deep copy; the boxed arm of `drop_word` / `boxed_take` /
+`reclaim_dead` becomes an `Arc` decrement (`Arc::decrement_strong_count`), and the
+payload is freed (and its `Resource::force_close` / `BitBinary` `Arc`-inner
+decrement fires) only at strong-count zero. The 14-variant `Boxed` enum, the
+`0b000` tag, the bit layout, and the projection facade (`view` / `view_mut` /
+`into_owned`) are unchanged; ONLY the heap cell's lifetime discipline changes from
+`Box`-RAII (free-on-first-drop) to `Arc` (free-on-last-drop). This is "option (a)
+generalised": rather than refcounting only the boxes a cons head references
+(which the arena cannot statically distinguish from register-reachable boxes), ALL
+boxed payloads are refcounted -- the minimal uniform rule that is provably sound.
+
+**Why this is sound where today is not (the airtight argument, Miri-validated).**
+The hole is "freed while still referenced." Refcounting removes the premise: a box
+is freed only when the LAST referencing word drops, so no surviving cell / sibling
+/ register can dangle, in ANY ordering. The two soundness sub-questions and their
+answers:
+
+1. **Multiple owners + in-place interior rewrite.** Two cons cells (or a cell + a
+   register) share one `Arc<Boxed::Tuple>`; the Cheney trace rewrites the tuple's
+   interior cons slot in place (`visit_boxed_interior_slots`). Is that sound with
+   refcount > 1? YES, and it is DIFFERENT from the HamtMap case. The sharing here
+   is intra-process: every sharer is reachable from THIS process's rootset and
+   walked in ONE stop-the-world scan; the SE-9 visited-set walks each box exactly
+   once per cycle; and because all sharers point at the SAME `Arc` payload, the
+   single in-place rewrite is observed identically (and correctly) by every
+   sharer. The collector holds the only handle to the process heap this slot
+   (`ProcessHeap` is `Send + !Sync`), so the raw `&mut` into the shared `Arc`'s
+   payload (`boxed_mut`) does not alias a live borrow. The HamtMap case stayed
+   off-heap because its `imbl` nodes are shared ACROSS processes / ETS /
+   persistent_term (via `hamt.clone()` structural sharing that survives
+   `copy_into`), where the trace cannot reach all referrers; `Arc<Boxed>` sharing
+   never crosses a process boundary (see #2), so the trace always reaches every
+   referrer. HamtMap stays off-heap as decided (9.9.2); the `Arc` refcount is its
+   non-moving sibling, not a replacement.
+2. **No cross-boundary `Arc` sharing.** Every process/heap boundary already routes
+   through `copy_into` -> `deep_copy_word` (SE-5 / 9.4), which DEEP-copies boxed
+   payloads (`deep_copy_boxed` allocates a fresh box). The `Arc`-bump-on-`clone`
+   change applies to `clone_word` (intra-process register/cell moves), NOT to
+   `deep_copy_word` (cross-boundary), so a message / ETS / cross-sched copy still
+   produces an independent box in the destination heap -- no `Arc` is ever shared
+   across processes, ETS, or persistent_term. This is the invariant that makes #1
+   hold and that keeps the differential (ADR 0008) byte-identical: two processes
+   never observe each other's boxed identity.
+
+**Prototype evidence (built, Miri-validated, behind the gate -- 9.11.6).** A
+focused standalone prototype models the exact shape: an `Arc`-backed payload, two
+word-copy-shared sibling references, an interior `&mut` rewrite while
+strong-count == 2, then sequential drops freeing at zero. Under
+`cargo +nightly miri run` it is UB-CLEAN (only the known, accepted int-to-ptr
+expose/recover ADVISORY the N3 kernel + slab pool already emit, 4.2 -- not a UB
+error): no UAF, no double-free, no Stacked-Borrows aliasing violation on the
+shared-payload interior rewrite. The NEGATIVE CONTROL -- today's `Box`-without-
+refcount model with the identical sharing pattern -- is a Miri-flagged
+`Undefined Behavior: ... dangling pointer` (the exact SIGSEGV class 9.10.1
+measured), proving the test has teeth and that the refcount is what closes the
+hole. The prototype is throwaway design-validation scratch (it lives outside the
+worktree and is NOT committed); the load-bearing artifact is this decision + the
+in-tree Miri obligations of 9.11.5.
+
+##### 9.11.3 Why not option (b) -- pull boxed into the moving heap
+
+Option (b) (move every `Boxed` into the arena and Cheney-relocate it, OTP's
+literal "everything moves" model, `IS_MOVED_BOXED` / `MOVE_BOXED`,
+`erl_gc.h:36`) is REJECTED for v0.6:
+
+- **Blast radius.** `Tuple(Vec<Term>)`, `HamtMap`, `Binary(Vec<u8>)`,
+  `Map(SortedMap)` are variable-size and do not fit the fixed-16-byte slab the
+  arena is built on (`arena_kernel::Slab`). A moving boxed heap requires a
+  variable-size, word-addressed arena (OTP's `HEAP_TOP` bump over `Eterm` words
+  with per-object headers) -- a ground-up rewrite of the term representation
+  (`Boxed` becomes a header-word + inline payload, not a Rust enum behind a
+  pointer), every BIF that constructs a boxed term, and every `view` deref. This
+  is precisely the "much larger blast radius for a much smaller win" 4.4 deferred,
+  and it would dwarf the cons flip itself.
+- **Perf risk to the ~25x.** A variable-size bump path is slower and more
+  branchy than the fixed-16-byte cons bump, and it puts boxed allocation ON the
+  arena hot path. The measured ~25x is a cons-only win (sieve elements are
+  immediate ints, zero boxes); option (b) cannot improve it and risks regressing
+  the cons bump by complicating the allocator. Option (a) keeps the cons bump
+  byte-identical.
+- **OTP-faithfulness is a wash, leaning (a).** OTP does BOTH: it moves on-heap
+  objects (option b) AND keeps off-heap refc objects non-moving, reclaimed by
+  ABSENCE from the reach-set via `erts_refc_*` in `sweep_off_heap`
+  (`erl_gc.c:2965`, `:3001-3074`). DREAM's `Boxed` payloads are already
+  `Box`/`Arc`-RAII and non-moving -- they are the analogue of OTP's off-heap
+  objects, not its on-heap ones. **Option (a) is OTP's `sweep_off_heap`
+  refcount-the-off-heap-objects model applied uniformly to DREAM's boxed set**,
+  not a divergence: a payload freed when its refcount hits zero is exactly
+  `erts_bin_release` / `erts_refc_dec` semantics. So (a) is genuinely
+  OTP-faithful, simpler, and preserves the perf lever -- it wins all four weighted
+  axes (perf, soundness, OTP-faithfulness/simplicity, Miri-provability).
+
+A future boxed-moving milestone (option b) remains a clean, ADR-gated follow-on if
+a boxed-bound workload ever appears (none on the v0.6 horizon, 4.4 / section 11);
+the `Arc` refcount is forward-compatible with it (the reach-set the trace produces
+is the same oracle a moving boxed pass would use).
+
+##### 9.11.4 The perf argument: the ~25x is preserved (quantified)
+
+The measured ~25x sieve win lives ENTIRELY on the cons hot path: arena-bump cons
+alloc, word-copy cons `Clone`, no-op cons `Drop`, and O(live) Cheney liveness. The
+`Arc<Boxed>` change touches NONE of these -- it is the boxed arms of
+alloc/clone/drop only. Per-axis:
+
+- **Cons alloc / clone / drop:** byte-identical. `cons_alloc` (`region_bump`),
+  `clone_word`'s `TAG_CONS => w`, and `drop_word`'s `TAG_CONS => {}` are
+  untouched. Sieve / ring elements are immediate small ints -> the boxed arms are
+  never hit on the hot path. **Expected impact on the ~25x: zero.**
+- **Boxed alloc:** `Box::new` -> `Arc::new` is a one-time per-box cost (one extra
+  refcount word + one atomic store at birth); negligible and off the cons hot
+  path.
+- **Boxed clone:** `Arc::increment_strong_count` (one atomic inc) REPLACES a deep
+  `clone_boxed` (a full payload deep-copy + alloc). For boxed-heavy code this is
+  FASTER, not slower -- and it is closer to OTP's on-heap sharing (OTP does not
+  deep-copy a tuple on a register move). This is a latent secondary win, not a
+  regression.
+- **Boxed drop / reclaim:** `Arc::decrement_strong_count` (one atomic dec, free at
+  zero) REPLACES `Box::from_raw` + payload drop. Same order of cost; the atomic is
+  paid only on boxed terms, never on the immediate-int cons hot path.
+
+The re-confirm criterion (9.11.5) re-measures sieve/ring/fib to prove the
+headline holds; the analysis says it must, because the change is provably off the
+cons hot path.
+
+##### 9.11.5 The revised chunk sequence to default-ON, and the obligations
+
+The flip is ALREADY BUILT (attempt 5, 9.10.1) with the rootset + escape long-tail
+closed; only the boxed lifetime hole remains. The sequence to default-ON:
+
+- **C3 -- the `Arc<Boxed>` refcount swap (UNSAFE, behind `unsafe-arena`).** In
+  `dreamvm-term::tagged`: `boxed_alloc` -> `Arc::into_raw`; `boxed_take` /
+  `drop_word`'s `TAG_BOXED` arm / `into_owned`'s `Tag::Boxed` arm ->
+  `Arc::decrement_strong_count` (free at zero); `clone_word`'s `TAG_BOXED` arm ->
+  `Arc::increment_strong_count` sharing the same word (NOT `boxed_alloc(clone_boxed(...))`).
+  `boxed_ref` / `boxed_mut` recover via `with_exposed_provenance` exactly as today
+  (the `&mut` is sound under the stop-the-world single-handle contract). `deep_copy_word`
+  / `deep_copy_boxed` (the cross-boundary copy) STAY deep-copies -- they must
+  produce an independent box (9.11.2 #2). `reclaim_dead` keeps firing the hook on
+  dead un-forwarded cells, but the box frees at refcount zero, so a word-copy-shared
+  survivor is safe. **Gating decision: this is a `Boxed`-lifetime change that is
+  NOT cons-hot-path; under `unsafe-arena` it is part of the flip. Default build
+  (flip OFF) keeps `Box`-RAII byte-identical** (the `Arc` arm is `cfg`-gated to
+  `unsafe-arena`, like the cons arms in 9.3). Re-confirm `check-layers` green (no
+  new edges; `Arc` is `std`).
+- **C3 verification = the full ADR-0008 differential GREEN on all ~20 binaries +
+  the criterion re-confirm.** The residual ~7 (compile_forms / inets x2 /
+  phase4_elixir_boot / tprof / dream_erl REPL x2) must pass under the flip; the 12
+  already-green must stay green; the flip-OFF default suite + `just gate` stay
+  byte-identical. The criterion re-confirm: re-run `scripts/perf-throughput.sh`
+  (15 interleaved reps, median wall) -- sieve must still clear ~25x / ADR-0009
+  >=20%, ring flat, fib/factorial no regression (the 9.11.4 prediction; if sieve
+  regresses, the `Arc` somehow reached the cons hot path -- investigate before
+  default-ON).
+- **C4 -- the default flip (once C3's gates are all green).** Flip `unsafe-arena`
+  on by default per ADR 0009 section 7 / 4.5: the collector becomes the canonical
+  cons path; `safe-cons-box` remains the non-collecting safe opt-out. This is the
+  measurement-gated graduation 4.5 / section 11 specify; it lands ONLY when the
+  full differential + Miri + criterion are green.
+
+**Miri obligations (the C3 gating bar, on top of the existing S2/C1.5/C2 cases).**
+`cargo +nightly miri test -p dreamvm-term --features unsafe-arena` and
+`-p dreamvm-gc --features unsafe-arena`:
+
+- **shared-box survives a sibling's drop:** two cons cells share an
+  `Arc<Boxed::Resource>`; one cell is dead (reclaimed), one is rooted; after GC +
+  `reclaim_dead`, assert the `Resource` is NOT closed (strong_count was 2,
+  dropped to 1) and the rooted cell's deref is sound (the prototype's positive
+  case, now in-tree against the real `Boxed`).
+- **last-reference fires the hook exactly once:** the rooted cell then dies; after
+  the next GC, assert `force_close` fired exactly once at strong-count zero (the
+  `Resource` `strong_count() == 1` gate composes with the `Arc`).
+- **interior rewrite on a refcount > 1 box:** two cells share an
+  `Arc<Boxed::Tuple([cons])>`; force a GC that relocates the interior cons; assert
+  BOTH cells see the rewritten to-space interior and neither double-evacuates
+  (the SE-9 visited-set + shared-`Arc` idempotence).
+- **no cross-boundary Arc share:** send a `Boxed::Tuple` to another process, GC the
+  sender to exhaustion, assert the receiver's copy is an INDEPENDENT box (distinct
+  pointer, `deep_copy_word` ran, not an `Arc` share) and intact (extends SE-5's
+  differential to boxed).
+- the existing copy-once / cyclic / deep-spine / dead-cell / no-double-drop cases
+  stay green post-swap.
+
+##### 9.11.6 New sharp edges from the `Arc` swap
+
+**SE-10 (NEW) -- `clone` shares the `Arc`; `copy_into` must NOT.** The single most
+important invariant: `clone_word`'s boxed arm bumps the refcount (intra-process
+share), but `deep_copy_word`'s boxed arm deep-copies (cross-boundary independence).
+Conflating them re-introduces cross-process boxed sharing -> the HamtMap-class
+cross-heap UAF on the next rewrite, and a differential break (two processes
+observing one box). Enforced by the "no cross-boundary Arc share" Miri case
+(9.11.5) and the SE-5 message-send differential extended to a boxed payload.
+
+**SE-11 (NEW) -- `boxed_mut` on a refcount > 1 `Arc` is sound ONLY under the
+stop-the-world single-handle contract.** `Arc::get_mut` returns `None` when shared,
+so the interior rewrite uses the raw `with_exposed_provenance_mut` deref, NOT
+`Arc::get_mut`. This is sound because the collector holds the only handle to the
+process heap this slot (`ProcessHeap` is `Send + !Sync`) and no other thread can
+reach an intra-process `Arc` (cross-boundary always deep-copies, SE-10). Document
+the contract on `boxed_mut`; the interior-rewrite-on-refcount>1 Miri case
+(9.11.5) is the guard. A `debug_assert` that the rewrite runs only inside a
+stop-the-world scan would make a stray mutable deref fail loud.
+
+**SE-12 (NEW) -- `Resource` / `BitBinary` already carry an inner `Arc`; the outer
+`Arc<Boxed>` composes.** `ResourceRef` wraps `Arc<dyn ErasedResource>` and
+`BitBinary` wraps `Arc<[u8]>` (`resource.rs` / `bit_binary.rs`). The new outer
+`Arc<Boxed>` adds a second refcount LAYER: the outer `Arc` controls the `Boxed`
+enum cell, the inner `Arc` controls the resource/binary payload. `force_close`
+fires when the inner `Arc` hits one holder (the existing `strong_count() == 1`
+gate, unchanged); the outer `Arc` reaching zero drops the `Boxed::Resource`, which
+drops the inner `ResourceRef`, which decrements the inner `Arc`. The two layers
+compose without change -- the outer `Arc` is just the new owner of the enum cell
+the inner `Arc` lives inside. Verify with the "last-reference fires the hook
+exactly once" Miri case.
+
 ---
 
 ## 10. The benchmark target and expected delta
@@ -2487,10 +2728,14 @@ this section before any default-flip.
 
 ## 11. Open questions resolved here, deferred elsewhere
 
-- **Move boxed payloads too?** Deferred (section 4.4). No boxed-bound workload
-  on the v0.6 horizon; the hybrid attacks the whole measured residual; a clean
-  seam (the reach-set) is left for a future boxed-moving chunk with its own ADR
-  if a forcing function appears.
+- **Move boxed payloads too?** Deferred (section 4.4 / 9.11.3). No boxed-bound
+  workload on the v0.6 horizon; the hybrid attacks the whole measured residual.
+  The boxed lifetime hole the hybrid exposed (9.10.1) is closed by REFCOUNTING the
+  boxed payloads (`Arc<Boxed>`, 9.11), NOT by moving them -- the OTP
+  `sweep_off_heap` refc model, far smaller blast radius, ~25x preserved. A clean
+  seam (the reach-set the trace produces) is still left for a future boxed-moving
+  chunk with its own ADR if a forcing function appears; the `Arc` refcount is
+  forward-compatible with it.
 - **Generational vs. single-space for cons?** Generational, retained
   (section 2.2). The OTP `heap_sizes[]` policy and `process_info` observability
   depend on the young/old split; the Cheney scan respects it (minor copies
