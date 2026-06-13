@@ -1378,6 +1378,33 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                 }
 
                 // ----------------------------------------------------------
+                // sequential_tracer -- the node-global seq_trace system tracer.
+                //
+                // `seq_trace:set_system_tracer/1` calls
+                // `erlang:system_flag(sequential_tracer, Tracer)`. `Tracer` is a
+                // pid (the tracer process) or `false` to clear it. Returns the
+                // prior tracer pid, or `false` when none was set.
+                //
+                // OTP source: `bif.c::system_flag_2` `am_sequential_tracer` ->
+                // `erts_set_system_seq_tracer` (`erl_trace.c:449`).
+                // ----------------------------------------------------------
+                "sequential_tracer" => {
+                    // Accept a pid (set) or `false` (clear). Tracer modules and
+                    // ports are v0.6-OUT here (single-tenant; the pid tracer is
+                    // what `seq_trace:set_system_tracer/1` installs in practice).
+                    let new_tracer = match value.view() {
+                        ReprView::Pid(p) => Some(p.inner().clone()),
+                        ReprView::Atom(a) if a.atom().as_str() == "false" => None,
+                        _ => return Err(Exception::badarg_no_interner()),
+                    };
+                    let prev = crate::seq_trace::set_system_seq_tracer(new_tracer);
+                    Ok(match prev {
+                        Some(pid) => Term::pid(dreamvm_term::Pid::new(pid)),
+                        None => atom_false(),
+                    })
+                }
+
+                // ----------------------------------------------------------
                 // system_logger -- system-level log sink (iter 57).
                 // ----------------------------------------------------------
                 "system_logger" => {

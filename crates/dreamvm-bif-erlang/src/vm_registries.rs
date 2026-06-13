@@ -173,6 +173,23 @@ pub struct VmRegistries {
     /// Read by `maybe_increment_call_count` with `Ordering::Relaxed` to skip
     /// the write-lock acquisition when no session has call_count tracking.
     pub sessions_with_call_count: AtomicU64,
+
+    /// The node-global sequential-trace system tracer.
+    ///
+    /// Set by `seq_trace:set_system_tracer/1` (which routes through
+    /// `erlang:system_flag(sequential_tracer, Pid)`) and read by
+    /// `seq_trace:get_system_tracer/0` (`erlang:system_info(sequential_tracer)`).
+    /// `None` when no system tracer is active (OTP reports `false` then).
+    ///
+    /// Every `seq_trace` SEND / RECEIVE / PRINT event is delivered to this
+    /// pid (when set and the matching token flag is enabled), mirroring OTP's
+    /// `erts_get_system_seq_tracer()` -- a single VM-global tracer, distinct
+    /// from the per-session `trace` tracers above.
+    ///
+    /// OTP analog: `static ErtsTracer system_seq_tracer` in `erl_trace.c:72`,
+    /// set by `erts_set_system_seq_tracer` and read by
+    /// `erts_get_system_seq_tracer`.
+    pub system_seq_tracer: RwLock<Option<erly_symbols::Pid>>,
 }
 
 impl VmRegistries {
@@ -189,6 +206,7 @@ impl VmRegistries {
             total_us: AtomicU64::new(0),
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
+            system_seq_tracer: RwLock::new(None),
         }
     }
 }

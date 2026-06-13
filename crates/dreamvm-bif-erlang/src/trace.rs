@@ -1778,7 +1778,7 @@ fn trace_now_triple() -> Term {
 ///   - [`trace_flags::TRACE_TS_NOW`]               -> `{MS, S, US}` 3-tuple
 ///   - [`trace_flags::TRACE_TS_MONOTONIC`]         -> `MonotonicTime` integer
 ///   - [`trace_flags::TRACE_TS_STRICT_MONOTONIC`]  -> `{MonotonicTime, Unique}`
-fn timestamp_term(ts_type: u32) -> Option<Term> {
+pub(crate) fn timestamp_term(ts_type: u32) -> Option<Term> {
     match ts_type {
         trace_flags::TRACE_TS_NOW => Some(trace_now_triple()),
         trace_flags::TRACE_TS_MONOTONIC => Some(Term::int(trace_monotonic_ns())),

@@ -897,10 +897,28 @@ fn deliver_send(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<(), Exception> {
-    table
-        .deliver_send(caller.inner(), to, msg, true)
-        .map(|_| ())
-        .map_err(|_| Exception::badarg_no_interner())
+    let delivered = table
+        .deliver_send(caller.inner(), to, msg.clone(), true)
+        .map_err(|_| Exception::badarg_no_interner())?;
+
+    // Seq_trace SEND event for `erlang:send/2,3` (the BIF path; the `!`
+    // operator emits from `op_send` in dreamvm-interp). `deliver_send` already
+    // advanced the sender's token serial, so the token now carries the
+    // post-increment {Lastcnt, Serial} the event reports. Gated on the system
+    // seq tracer + the token's `send` flag inside the emit helper.
+    // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
+    let caller_pid = caller.inner().clone();
+    if let Some(token) = table
+        .get(&caller_pid)
+        .and_then(|p| p.flags.seq_trace_token.clone())
+    {
+        let receiver = match &delivered {
+            Some(target_pid) => Term::pid(Pid::new(target_pid.clone())),
+            None => to.clone(),
+        };
+        crate::seq_trace::emit_seq_trace_send(table, &token, &caller_pid, receiver, msg);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

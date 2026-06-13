@@ -12986,6 +12986,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .map_err(|_| {
                     InterpError::Exception(dreamvm_error::Exception::badarg_no_interner())
                 })?;
+
+            // Seq_trace SEND event: `deliver_send` has already advanced the
+            // sender's token serial (OTP's `seq_trace_update_serial`), so the
+            // sender's token now carries the post-increment {Lastcnt, Serial}
+            // the event reports. Emit AFTER delivery, gated on the system seq
+            // tracer + the token's `send` flag. The receiver term is the
+            // resolved local pid when known, else the original target term
+            // (a remote pid or registered name).
+            // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
+            let caller_pid = caller.inner().clone();
+            let sender_token = ctx
+                .table
+                .get(&caller_pid)
+                .and_then(|p| p.flags.seq_trace_token.clone());
+            if let Some(token) = sender_token {
+                let receiver_term = match &delivered {
+                    Some(target_pid) => Term::pid(dreamvm_term::Pid::new(target_pid.clone())),
+                    None => to_term.clone(),
+                };
+                dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
+                    ctx.table,
+                    &token,
+                    &caller_pid,
+                    receiver_term,
+                    msg_term.clone(),
+                );
+            }
+
             match delivered {
                 Some(target_pid) => {
                     // Local hit: mirror the wake on ctx.wakeups so the
@@ -13154,7 +13182,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
-            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+            // Pop the arrived token BEFORE installing it: the seq_trace RECEIVE
+            // event reports the token's `{Lastcnt, Serial}` exactly as it
+            // arrived (OTP reads the unmutated token fields at
+            // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
+            // rewrites `serial_prev` for the NEXT send. Capture-then-install.
+            let arrived_token = if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
                 proc.mailbox.consume_current();
                 // Seq_trace token propagation: pop the token slot that was
                 // attached to the consumed message and, if non-None, install it
@@ -13166,9 +13199,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (lines 195-198). DREAM mirrors this via
                 // `Process::apply_inbound_seq_trace_token`.
                 let inbound_token = proc.pop_mailbox_token();
+                let arrived = inbound_token.clone();
                 if let Some(token) = inbound_token {
                     proc.apply_inbound_seq_trace_token(token);
                 }
+                arrived
+            } else {
+                None
+            };
+
+            // Seq_trace RECEIVE event: emit using the token AS IT ARRIVED (its
+            // unmutated `{Lastcnt, Serial}` and `Sender`), gated on the token's
+            // `receive` flag. The matched message is in X[0] (LoopRec stored it
+            // there).
+            // OTP: `msg_instrs.tab::remove_message` ->
+            // `seq_trace_output(SEQ_TRACE_TOKEN(c_p), msg, SEQ_TRACE_RECEIVE,
+            //  c_p->common.id, c_p)` -- reading the unmutated token fields.
+            if let Some(token) = arrived_token {
+                let msg = self.process.x_regs[0].clone();
+                dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
+                    ctx.table,
+                    &token,
+                    &caller_erl_pid,
+                    msg,
+                );
             }
             // The receive matched a message: cancel any armed
             // `after`-timer so a later sweep does not resume this

@@ -956,8 +956,9 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
         timestamp: false,
         monotonic_timestamp: false,
         strict_monotonic_timestamp: false,
+        sender: None,
     };
-    token.update_serial_for_send();
+    token.update_serial_for_send(&from);
 
     dream_peer
         .send_term(

@@ -361,6 +361,7 @@ fn write_oracle(
             n if n.starts_with("call_") => "trace_matchspec",
             n if n.starts_with("procs") => "trace_o2_events",
             "dbg_smoke" => "dbg_trace_smoke",
+            "seq_trace_send_recv" => "seq_trace_events",
             _ => "unknown",
         }
     };
@@ -423,8 +424,21 @@ scenarios() ->
      {{"procs_timestamp", fun() -> procs_scenario([timestamp]) end}},
      {{"procs_monotonic_ts", fun() -> procs_scenario([monotonic_timestamp]) end}},
      {{"procs_strict_monotonic_ts", fun() -> procs_scenario([strict_monotonic_timestamp]) end}},
-     {{"dbg_smoke", fun() -> dbg_scenario() end}}
+     {{"dbg_smoke", fun() -> dbg_scenario() end}},
+     {{"seq_trace_send_recv", fun() -> seq_trace_scenario() end}}
     ].
+
+seq_trace_scenario() ->
+    code:ensure_loaded(seq_trace_events),
+    Collector = self(),
+    Tracer = spawn(fun() -> collect([], Collector) end),
+    seq_trace:set_system_tracer(Tracer),
+    Done = make_ref(), Parent = self(),
+    spawn(fun() -> seq_trace_events:run(), Parent ! {{done, Done}} end),
+    receive {{done, Done}} -> ok after 2000 -> ok end,
+    Events = drain(Tracer),
+    seq_trace:set_system_tracer(false),
+    Events.
 
 ms_scenario(MatchSpec) ->
     code:ensure_loaded(trace_matchspec),

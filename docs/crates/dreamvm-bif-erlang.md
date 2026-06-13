@@ -2222,9 +2222,86 @@ introspection surfaces. This is the per-surface check mandated by
 - **`sequential_trace_token` live 5-tuple path.**
   The fixed `[]` path (absent token) is correct. The live 5-tuple
   `{Flags, Label, Serial, Sender, LastCnt}` requires sender Pid from `SeqTraceToken`
-  (layer 7 state). Fix together with the cross-process exec-state snapshot.
+  (layer 7 state) for a non-self pid. `SeqTraceToken` now retains the `sender`
+  field (added with the seq_trace event surface below), so the read is no
+  longer blocked on the missing field -- only on the cross-process exec-state
+  snapshot. Fix together with that snapshot.
 
 - **`process_limit` (262144) and `port_limit` (65536) below OTP 29 defaults.**
   OTP 29.0.1: `process_limit = 1048576`, `port_limit = 524288`. DREAM's values
   reflect actual implementation limits. Low risk for v0.6 single-node; note for
   v0.6 close-out parity check. Backlog: `process_limit / port_limit OTP defaults`.
+
+## v0.6 seq_trace event surface (`src/seq_trace.rs`)
+
+The `seq_trace` *event* emission surface, sequenced after O6's token
+propagation. The token threads through send -> mailbox -> receive (local +
+cross-node) already; this chunk adds the `{seq_trace, ...}` EVENTS a system
+seq tracer receives.
+
+### System-seq-tracer registry
+
+- **Storage:** `VmRegistries::system_seq_tracer: RwLock<Option<Pid>>` -- a
+  node-global tracer pid, distinct from the per-session `trace` tracers.
+- **Set:** `erlang:system_flag(sequential_tracer, Pid | false)` routes to
+  `seq_trace::set_system_seq_tracer` (returns the prior tracer, or `false`).
+  This is what `seq_trace:set_system_tracer/1` calls.
+- **Get:** `erlang:system_info(sequential_tracer)` (handled in
+  `dreamvm-interp::dispatch::runtime_system_info`) returns
+  `{sequential_tracer, Pid | false}` via `seq_trace::get_system_seq_tracer`.
+  This is what `seq_trace:get_system_tracer/0` reads.
+- OTP analog: `erts_set_system_seq_tracer` / `erts_get_system_seq_tracer`
+  (`erl_trace.c:449-490`).
+
+### Event builder
+
+`build_seq_trace_event` builds the OTP-exact message
+`{seq_trace, Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg}
+[, Timestamp]}` (`seq_trace_output_generic`, `erl_trace.c:968`). `Type` is
+`send` / `receive` / `print`; the optional 4th timestamp element rides under
+the token's `timestamp` / `(strict_)monotonic_timestamp` flags (reusing the
+`trace.rs::timestamp_term` builder). `emit_seq_trace_event` gates on the
+system tracer being set + the matching token flag, then delivers via
+`ProcessTable::deliver_external` (wakes a parked tracer).
+
+Public emit helpers (called from `dreamvm-interp` + the send BIF):
+
+- `emit_seq_trace_send` -- from `op_send` (the `!` operator) and the
+  `erlang:send/2,3` BIF body, AFTER `deliver_send` has advanced the serial
+  (OTP's `seq_trace_update_serial`), so the SEND event reports the
+  post-increment `{Lastcnt, Serial}`.
+- `emit_seq_trace_receive` -- from `op_remove_message`, reading the token AS
+  IT ARRIVED (captured before `apply_inbound_seq_trace_token` rewrites the
+  lastcnt), so the RECEIVE event's `{Lastcnt, Serial}` and `Sender` match
+  OTP's unmutated token fields.
+- PRINT events emit inline from `do_seq_trace_print` (the shared body of
+  `seq_trace_print/{1,2}`): advance the serial, then emit with `Receiver = []`
+  (NIL). `print/2` gates on the token label matching `Label`.
+
+### `SeqTraceToken::sender` (in `dreamvm-process`)
+
+`SeqTraceToken` gained a `sender: Option<Pid>` field (`SEQ_TRACE_TOKEN_SENDER`).
+`update_serial_for_send(&sender)` stamps it on every send (OTP sets
+`SENDER = p->common.id` in `seq_trace_update_serial`); `to_dist_term` writes
+it to wire index 3 and `try_from_dist_term` decodes it back. This makes the
+`Sender` slot of the SEND/RECEIVE events faithful, including cross-node (the
+decoded token carries the originating pid).
+
+### Cross-node
+
+Node-agnostic: the SEND event emits on the origin node (`op_send` /
+`bif_send`); the inbound dist token (decoded by `try_from_dist_term`, sender
+included) installs into `mailbox_tokens` and drives the RECEIVE event on the
+destination node through the same `op_remove_message` hook -- no extra
+distribution wiring.
+
+### Differential (ADR 0008)
+
+`seq_trace_send_recv` scenario in the trace oracle
+(`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`, fixture
+`seq_trace_events`). The fixture self-sends + receives + prints with an active
+token, the harness sets the system seq tracer, and the captured three-event
+sequence is asserted message-for-message against OTP 29.0.1 (both halves:
+`cargo xtask gen-trace-oracle` captures OTP, `cargo test -p dreamvm-sched
+--test trace_oracle` checks DREAM). The fixture clears the token flags at the
+end so the token does not leak into post-workload sends.

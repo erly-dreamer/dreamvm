@@ -1041,12 +1041,13 @@ impl ProcessTable {
         //
         // OTP reference: `erts_dsig_send_msg` in `dist.c` -- `send_token` is set
         // when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true.
+        let sender_dream_pid = Pid::new(caller.clone());
         let sender_token: Option<SeqTraceToken> = self
             .processes
             .get_mut(caller)
             .and_then(|p| p.flags.seq_trace_token.as_mut())
             .map(|t| {
-                t.update_serial_for_send();
+                t.update_serial_for_send(&sender_dream_pid);
                 t.clone()
             });
 

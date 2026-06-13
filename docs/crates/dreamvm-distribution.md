@@ -101,9 +101,13 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   (`deliver_external_with_token`). Flag bits and field layout are OTP-exact
   (`erl_process.h:1443-1447` + `1811-1823`). The `_TT`-opcode mechanism is the
   BEAM-faithful carrier; OTP's standalone `DOP_SEQ_TRACE_TOKEN` (op 6) is unused
-  in the modern protocol. The `seq_trace` *event* surface (`{seq_trace, ...}`
-  messages to a system seq tracer) is out of this crate -- it lives in the trace
-  BIF layer and is a distinct unbuilt chunk.
+  in the modern protocol. `try_from_dist_term` decodes the wire `Sender` pid
+  (index 3) into `SeqTraceToken::sender`, so the cross-node RECEIVE *event* on
+  the destination node reports the originating process. The `seq_trace` *event*
+  surface itself (`{seq_trace, ...}` messages to a system seq tracer) is out of
+  this crate -- it LANDED in the trace BIF layer (`dreamvm-bif-erlang`'s
+  `seq_trace.rs` + the `dreamvm-interp` send/receive hooks); the cross-node
+  events fall out of this crate's token plumbing with no extra wiring.
 - Encode-time local-node resolution (v0.5 C4c): a locally-minted pid/port/ref
   (node `nonode@nohost`, the `PidGenerator` boot sentinel) is rewritten to the
   registered node atom + EPMD-assigned creation before erly serialises an

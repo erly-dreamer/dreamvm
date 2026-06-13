@@ -743,6 +743,16 @@ pub struct SeqTraceToken {
     pub monotonic_timestamp: bool,
     /// `strict_monotonic_timestamp` flag: emit strict monotonic timestamps.
     pub strict_monotonic_timestamp: bool,
+
+    /// The token's sender pid (`SEQ_TRACE_TOKEN_SENDER`).
+    ///
+    /// OTP sets this to the sending process's pid on every send
+    /// (`seq_trace_update_serial`: `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`)
+    /// and carries it across the dist wire (index 3 of the 5-tuple). It is the
+    /// `Sender` slot of every `{seq_trace, Label, {Type, Serial, Sender,
+    /// Receiver, Msg}}` event. `None` until the token's first send -- a freshly
+    /// `seq_trace(label, ...)`-set token has no sender until something is sent.
+    pub sender: Option<Pid>,
 }
 
 impl SeqTraceToken {
@@ -762,10 +772,15 @@ impl SeqTraceToken {
     /// the updated state so subsequent sends from the same process continue
     /// incrementing from the same clock.
     ///
+    /// `sender` is the sending process's pid; OTP stamps it into the token's
+    /// `SEQ_TRACE_TOKEN_SENDER` field on every send so the seq_trace SEND /
+    /// RECEIVE events (and the dist-wire `Sender` slot) report the originator.
+    ///
     /// OTP source: `erts/emulator/beam/erl_trace.c:920` `seq_trace_update_serial`.
-    pub fn update_serial_for_send(&mut self) {
+    pub fn update_serial_for_send(&mut self, sender: &Pid) {
         self.serial_prev = self.serial_curr;
         self.serial_curr = self.serial_curr.saturating_add(1);
+        self.sender = Some(sender.clone());
     }
 
     /// Encode the token as the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
@@ -803,11 +818,15 @@ impl SeqTraceToken {
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
             | ts_bits;
+        // Prefer the token's own sender field (stamped at send time by
+        // `update_serial_for_send`); fall back to the caller-supplied pid for
+        // a token that has not yet recorded a sender.
+        let sender = self.sender.clone().unwrap_or_else(|| sender_pid.clone());
         dreamvm_term::Term::tuple(vec![
             dreamvm_term::Term::int(flags),
             dreamvm_term::Term::int(self.label),
             dreamvm_term::Term::int(self.serial_curr),
-            dreamvm_term::Term::pid(sender_pid.clone()),
+            dreamvm_term::Term::pid(sender),
             dreamvm_term::Term::int(self.serial_prev),
         ])
     }
@@ -850,7 +869,13 @@ impl SeqTraceToken {
             ReprView::Int(v) => v,
             _ => return None,
         };
-        // fields[3] is the sender pid -- ignored (see doc).
+        // fields[3] is the sender pid (`SEQ_TRACE_TOKEN_SENDER`): decode it so
+        // the receive event on this node reports the originating process. A
+        // non-pid sender slot (malformed) decodes to `None`.
+        let sender = match fields[3].view() {
+            ReprView::Pid(p) => Some(Pid::new(p.inner().clone())),
+            _ => None,
+        };
         let serial_prev = match fields[4].view() {
             ReprView::Int(v) => v,
             _ => return None,
@@ -871,6 +896,7 @@ impl SeqTraceToken {
             timestamp: ts_field == 0x08,
             strict_monotonic_timestamp: ts_field == 0x10,
             monotonic_timestamp: ts_field == 0x20,
+            sender,
         })
     }
 }

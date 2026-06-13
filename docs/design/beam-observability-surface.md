@@ -46,7 +46,7 @@ backlog entries suggested. Verified against the tree on
 | `erlang:system_profile/2`                 | STUB (config stored, no emission) |
 | `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
 | `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
-| `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | ABSENT (distinct unbuilt chunk -- needs a system-seq-tracer registry + event builder; local AND cross-node alike) |
+| `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | LANDED (system-seq-tracer registry + event builder; local AND cross-node) |
 | `process_info/1,2` (~40 keys real)        | LANDED  |
 | `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
 | `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
@@ -223,15 +223,44 @@ variants), which is exactly what DREAM emits. The earlier "wire
 `DOP_SEQ_TRACE_TOKEN` preceding the payload" framing was imprecise; the
 `_TT`-opcode mechanism is the BEAM-faithful one.
 
-The remaining gap is **`seq_trace` event emission** -- the
-`{seq_trace, Label, {send|receive|print, Serial, From, To, Msg}}`
-messages OTP delivers to a *system seq tracer*
-(`seq_trace:set_system_tracer/1`, `erts_get_system_seq_tracer`). DREAM
-emits no such events today, **local or cross-node** -- the token threads
-through the mailbox correctly, but nothing observes it. This is a
-distinct unbuilt chunk (a system-seq-tracer registry plus the event
-builder); it is not a cross-node-specific gap and was never landed
-locally.
+The **`seq_trace` event emission** surface is now LANDED -- the
+`{seq_trace, Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg}
+[, Timestamp]}` messages OTP delivers to a *system seq tracer*
+(`seq_trace:set_system_tracer/1`, `erts_get_system_seq_tracer`):
+
+- **System-seq-tracer registry.** A node-global tracer pid lives on
+  `VmRegistries::system_seq_tracer`. `seq_trace:set_system_tracer/1`
+  routes through `erlang:system_flag(sequential_tracer, Pid | false)`;
+  `seq_trace:get_system_tracer/0` through
+  `erlang:system_info(sequential_tracer)`. OTP analog:
+  `erts_set_system_seq_tracer` / `erts_get_system_seq_tracer`
+  (`erl_trace.c:449-490`).
+- **Event builder.** When a process with an active token does a SEND
+  (the `!` operator's `op_send` and the `erlang:send/2,3` BIF), a
+  RECEIVE (`op_remove_message`, reading the token as it ARRIVED so the
+  `{Lastcnt, Serial}` and `Sender` match OTP's unmutated fields), or
+  `seq_trace:print/1,2`, DREAM emits the OTP-exact 5-tuple Info
+  `{Type, {Lastcnt, Serial}, Sender, Receiver, Msg}` wrapped as
+  `{seq_trace, Label, Info [, Timestamp]}`, gated on the matching token
+  flag + the system tracer being set. The optional 4th timestamp
+  element rides under the token's `timestamp` /
+  `(strict_)monotonic_timestamp` flags. OTP analog:
+  `seq_trace_output_generic` (`erl_trace.c:968`). The SEND event reads
+  the sender's POST-increment serial (`deliver_send` runs OTP's
+  `seq_trace_update_serial` first); `SeqTraceToken` now retains the
+  `sender` pid (stamped at send time, carried across the dist wire) so
+  the `Sender` slot is faithful.
+- **Cross-node.** Node-agnostic: the local events land where the
+  send/receive happen, and the cross-node case falls out of the O6
+  token plumbing for free -- a remote send emits the SEND event on the
+  origin node (`op_send` / `bif_send`), and the arrived token (decoded
+  by `try_from_dist_term`, sender pid included) drives the RECEIVE event
+  on the destination node through the same `op_remove_message` hook.
+
+Differential: the `seq_trace_send_recv` scenario in the trace oracle
+(`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`, fixture
+`seq_trace_events`) captures the three-event sequence against OTP 29.0.1
+and asserts message-for-message equality.
 
 **Decision: `seq_trace` is v0.6-IN, including cross-node token
 propagation (LANDED, O6).** Sequential tracing whose causality silently
@@ -243,10 +272,11 @@ clustered Phoenix). The cross-node piece is bounded and done: the token
 (`SeqTraceToken::try_from_dist_term` -> `apply_inbound_seq_trace_token`),
 gated by 2-node wire round-trips in both directions (inbound decode +
 outbound encode). The **event-emission** surface (the system seq tracer
-+ `{seq_trace, ...}` messages) is a separate v0.6-IN chunk, sequenced
-after O6 -- it lands the *local* events first (the substrate is
-node-agnostic), then the cross-node events fall out of the already-wired
-token plumbing.
++ `{seq_trace, ...}` messages) LANDED as the chunk sequenced after O6 --
+the *local* events emit where send/receive/print happen (the substrate
+is node-agnostic), and the cross-node events fall out of the already-
+wired token plumbing. See the `seq_trace` event-emission detail in
+section 3 above.
 
 ## 4. `process_info/1,2`, `statistics/1`, `scheduler_wall_time`
 
@@ -456,8 +486,8 @@ the replay harness needs `dreamvm-sched`).
 6. **`seq_trace` cross-node token propagation** (the token 5-tuple rides
    the `_TT` dist opcodes; encode + decode + re-establish). **LANDED
    (O6).** The `seq_trace` *event* emission (system seq tracer +
-   `{seq_trace, ...}` messages, local + cross-node) is a distinct
-   v0.6-IN chunk sequenced after O6.
+   `{seq_trace, ...}` messages, local + cross-node) **LANDED** as the
+   chunk sequenced after O6 -- see section 3.
 7. **Cross-process `process_info` completeness** (`backtrace`,
    `stack_size`, `dictionary`, `catchlevel`, `label`,
    `garbage_collection_info`, live `sequential_trace_token` 5-tuple) --
@@ -705,13 +735,19 @@ real-`.beam`-fixture gate. Dependencies noted.
   `dop_exit_tt_token_installed_on_receiver`) and the outbound encode
   (`dream_emits_seq_trace_token_on_remote_send` -- DREAM builds the wire
   token from a live `SeqTraceToken` and a peer decodes it back to the
-  same fields). *Follow-on (sequenced, not deferred): the `seq_trace`
-  **event** surface -- a system-seq-tracer registry
-  (`seq_trace:set_system_tracer/1`) plus the `{seq_trace, Label,
-  {send|receive|print, ...}}` event builder
-  (`seq_trace_output_generic`, `erl_trace.c:968`). It is node-agnostic:
-  the local events land first, then the cross-node events fall out of
-  the token plumbing this chunk already wired.*
+  same fields). *Follow-on LANDED: the `seq_trace` **event** surface --
+  a system-seq-tracer registry (`seq_trace:set_system_tracer/1` via
+  `erlang:system_flag/info(sequential_tracer)`, stored on
+  `VmRegistries::system_seq_tracer`) plus the OTP-exact `{seq_trace,
+  Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg} [, Timestamp]}`
+  event builder (`seq_trace_output_generic`, `erl_trace.c:968`), emitted
+  from `op_send` / `bif_send` (SEND), `op_remove_message` reading the
+  arrived token (RECEIVE), and `seq_trace_print/{1,2}` (PRINT). It is
+  node-agnostic: local events land where the action happens, cross-node
+  events fall out of this chunk's token plumbing (the decoded token
+  carries the sender pid). `SeqTraceToken` gained a `sender` field so the
+  `Sender` slot is faithful. Differential: the `seq_trace_send_recv`
+  scenario in the O7 trace oracle (fixture `seq_trace_events`).*
 - **O7 -- Trace differential oracle. LANDED.** The systematized ADR-0008
   trace differential. Two halves share one committed oracle
   (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):

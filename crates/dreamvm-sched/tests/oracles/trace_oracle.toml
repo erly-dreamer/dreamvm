@@ -199,3 +199,27 @@ events = [
     "{trace,$pid,call,{dbg_trace_smoke,step,[-3]},traced}",
     "{trace,$pid,return_from,{dbg_trace_smoke,step,1},negative}",
 ]
+
+# ---------------------------------------------------------------------------
+# seq_trace_send_recv -- the seq_trace EVENT surface (distinct from the
+# erlang:trace machinery above). A process with an active token + the
+# send/receive/print flags self-sends `hello`, receives it, and calls
+# seq_trace_print(done). The node-global system seq tracer
+# (seq_trace:set_system_tracer/1) collects the three events. The {Lastcnt,
+# Serial} pairs are the lamport clock: send advances 0->1, the receive reads
+# the arrived token's {0,1}, print advances 1->2.
+#
+# Fixture: seq_trace_events.beam  (calls erlang:seq_trace/2 + seq_trace_print/1
+#   directly; clears the flags at the end so the token does not leak into
+#   post-workload sends).
+# OTP source: erl_trace.c::seq_trace_output_generic (event tuple shape);
+#   bif.c::seq_trace_2 / seq_trace_print_1; seq_trace.erl::set_system_tracer/1.
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "seq_trace_send_recv"
+fixture = "seq_trace_events"
+events = [
+    "{seq_trace,17,{send,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,17,{receive,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,17,{print,{1,2},$pid,[],done}}",
+]

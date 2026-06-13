@@ -583,6 +583,12 @@ static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec
 // trace oracle.
 static TRACE_O2_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_o2_events.beam");
 
+// seq_trace event surface: a single process with an active token + send/receive/
+// print flags self-sends, receives, and prints, so the node-global system seq
+// tracer collects the `{seq_trace, Label, {send|receive|print, ...}}` events.
+// Driven by the `seq_trace_send_recv` scenario in the trace differential oracle.
+static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_events.beam");
+
 // ---------------------------------------------------------------------------
 // gen_event verification probe (v0.6 investigation).
 //
@@ -1014,6 +1020,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Active-mode delivery with background TrapWaiting process.
         "tcp_active_with_trap_waiting" => TCP_ACTIVE_WITH_TRAP_WAITING_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
+        "seq_trace_events" => SEQ_TRACE_EVENTS_BEAM,
         "trace_events" => TRACE_EVENTS_BEAM,
         "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
         "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
@@ -1202,6 +1209,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "recv_marker_test",
         "ring",
         "select_arity_test",
+        "seq_trace_events",
         "sieve",
         "system_monitor_large_heap",
         "system_monitor_long_gc",

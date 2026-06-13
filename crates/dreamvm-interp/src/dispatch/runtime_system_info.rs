@@ -512,6 +512,22 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(creation as i64))
         }
 
+        // `sequential_tracer` -- the node-global seq_trace system tracer.
+        //
+        // `seq_trace:get_system_tracer/0` reads `element(2,
+        // erlang:system_info(sequential_tracer))`, expecting `{sequential_tracer,
+        // Tracer}` where `Tracer` is the tracer pid or `false`.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_sequential_tracer` ->
+        // `erts_get_system_seq_tracer` (`erl_trace.c:476`).
+        "sequential_tracer" => {
+            let val = match dreamvm_bif_erlang::seq_trace::get_system_seq_tracer() {
+                Some(pid) => Term::pid(dreamvm_term::Pid::new(pid)),
+                None => atom("false"),
+            };
+            Some(tuple(vec![atom("sequential_tracer"), val]))
+        }
+
         // ---------------------------------------------------------------------------
         // observer_cli unblock keys (B4 -- Phase 10 observer_cli investigation)
         // ---------------------------------------------------------------------------

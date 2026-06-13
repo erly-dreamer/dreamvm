@@ -419,6 +419,48 @@ fn run_dbg_smoke() -> Vec<String> {
     list_elems(&value).iter().map(render).collect()
 }
 
+// --- seq_trace event scenario (seq_trace_events fixture) --------------------
+
+/// Replay the `seq_trace_send_recv` scenario: a process with an active token +
+/// the send/receive/print flags self-sends, receives, and prints, so the
+/// node-global system seq tracer collects the three `{seq_trace, ...}` events.
+///
+/// Mirrors the xtask escript's `seq_trace_scenario/0`: set the system seq
+/// tracer to a parked collector, run the fixture's `run/0`, drain the tracer.
+fn run_seq_trace() -> Vec<String> {
+    let (mut sched, module) = build_sched("seq_trace_events");
+    let tracer = spawn_parked(&mut sched);
+
+    // Install the parked tracer as the node-global system seq tracer on the
+    // scheduler's OWN VmRegistries Arc -- the one it installs into the
+    // slot-scoped thread-local during `run_one`, so the in-slot
+    // `deliver_external` reads the same tracer back.
+    {
+        let vm = sched.vm_registries();
+        *vm.system_seq_tracer.write().unwrap() = Some(tracer.clone());
+    }
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let tracee = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    drive_until_exit(&mut sched, &tracee);
+
+    let events = render_mailbox(&mut sched, &tracer);
+
+    // Clear the system seq tracer so the scenario stays isolated.
+    {
+        let vm = sched.vm_registries();
+        *vm.system_seq_tracer.write().unwrap() = None;
+    }
+    events
+}
+
 // ---------------------------------------------------------------------------
 // Match-spec term builders (mirror the xtask escript's `scenarios/0`)
 // ---------------------------------------------------------------------------
@@ -478,6 +520,7 @@ fn replay(name: &str) -> Vec<String> {
         "procs_monotonic_ts" => run_procs(trace_flags::TRACE_TS_MONOTONIC),
         "procs_strict_monotonic_ts" => run_procs(trace_flags::TRACE_TS_STRICT_MONOTONIC),
         "dbg_smoke" => run_dbg_smoke(),
+        "seq_trace_send_recv" => run_seq_trace(),
         other => panic!(
             "trace_oracle.toml has scenario `{other}` with no DREAM replay; \
              add a `replay` arm (and an xtask escript clause) for it"
