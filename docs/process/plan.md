@@ -90,28 +90,33 @@ three v0.6 gates are still materially open, and these two items lead:
    OFF; ADR-0014-preserving (the PCB stays by value, one field gains a heap
    box); the default build is byte-identical.
 
-   **S3b (the atomic cons-ownership flip + boxed-trace reclamation) is
-   DEFERRED -- now an indivisible heap-model rewrite, not a primitive swap.**
-   With the slot-stable arena in place the flip has no correctness
-   contradiction left, but two facts keep it a dedicated multi-component
-   chunk rather than this session's work: (a) a **fresh layering seam** --
-   `cons_alloc` (layer-4 `dreamvm-term`) cannot name the layer-6
-   `dreamvm-gc::Region` it must bump, so the flip first has to move `Region`
-   (a `Vec<Slab>`; `Slab`/`ConsPtr` already live in `arena_kernel`) down
-   into `dreamvm-term`, leaving the Cheney scan in `dreamvm-gc`; and (b) the
-   no-op cons `Drop` makes the GC's boxed-payload reclamation pass a
-   *correctness* requirement (it is the only path that today reaches dead
-   list elements' `ResourceDropHook` / Arc decrements), while `gc_minor`/
-   `gc_major` are still a snapshot-`Vec<Term>`-`=:=` filter, not a
-   from-space/to-space `Region` owner -- a ground-up heap-model rewrite. All
-   four (Region layer move, cons primitive swap, heap-model rewrite, boxed
-   reclamation) must land atomically to pass the ADR-0008 differential; a
-   half-flip is an unsound VM. Full analysis +
-   the four-component breakdown in `docs/design/c4-copying-collector.md`
-   section 8.1 ("Remaining scope"). Gates for the eventual flip: the full
-   ADR-0008 differential + ADR-0009 `unsafe-arena` >=20% sieve/ring
-   criterion + Miri (owed by the flip chunk; S3a' is pure plumbing with no
-   allocation-path effect to bench).
+   **S3b C1 (the `Region` layer move) is now LANDED; S3b C2 (the atomic
+   flip) is BLOCKED on a fifth coupled component the model omits.** C1 moved
+   `Region` (+ `region_is_empty_via_ptr`, + the new `region_bump`) down into
+   `dreamvm-term::arena_kernel` (layer 4), leaving the Cheney scan
+   (`evacuate`/`cheney_collect`) in `dreamvm-gc::collector` importing the
+   relocated type. SAFE + INERT (both behind `unsafe-arena`, default OFF;
+   `cons_alloc` does not yet consult the arena), `check-layers` green (no
+   upward `dreamvm-term -> dreamvm-gc` edge -- SE-1 resolved), the default
+   build byte-identical. **C2 is BLOCKED: section 9 omits boxed-interior cons
+   scanning.** A boxed payload (`Tuple`/`SortedMap`/`Fun`/`HamtMap`) can hold
+   cons Terms whose cells are arena-resident (the ubiquitous `{ok, [1,2,3]}`
+   / map-with-list-value shape, reachable only *through* the box). The
+   implemented `cheney_collect`/`evacuate_word` skip boxed words
+   (`ConsWord::Other => word`) -- they never scan *into* a box to evacuate +
+   rewrite its interior cons, so under the flip those interior cons cells are
+   bulk-reclaimed while the still-RAII box dangles: a use-after-free. This is
+   a real fifth coupled component (a boxed-interior scan-and-rewrite, needing
+   new mutable-interior `arena_kernel` primitives + recursion through nested
+   boxed), absent from both the S2 kernel and section 9's enumeration, and
+   its **`HamtMap` (imbl persistent/structurally-shared) case has no sound
+   in-place-rewrite design** (mutating a shared cons word aliases every
+   clone). Per the project discipline (a correct "blocked, here is the
+   precise reason" beats an unsound forced flip), C2 is not landed; the
+   criterion is moot (no sound flip to bench -- benching the unsound path is
+   fabrication). The next attempt must design the boxed-interior trace
+   (including the HamtMap sharing resolution) before the flip. Full analysis
+   in `docs/design/c4-copying-collector.md` section 9.8.
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*

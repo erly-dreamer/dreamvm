@@ -9,7 +9,10 @@ with the flip OFF)**, and **S3a' (the slot-stable-arena prerequisite -- the
 young `Region` is now `Box<Region>` so its address survives a `ProcessTable`
 rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b (the atomic
 cons-ownership flip + boxed-trace reclamation) remains DEFERRED, but the section-8.1
-blocker is now CLEARED**: option B landed and is verified -- a rehash-survival
+blocker is now CLEARED**, and **S3b C1 (the `Region` layer move) is now LANDED
+while S3b C2 (the atomic flip) is BLOCKED on a fifth coupled component the
+section-9 spec omits (boxed-interior cons scanning) -- see section 9.8**:
+option B landed and is verified -- a rehash-survival
 test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
 installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
 deref-checks the pointee via `dreamvm_gc::region_is_empty_via_ptr`); the same
@@ -870,9 +873,19 @@ S3a; findings 2 + 3 remain S3b's coupled work):
   `cargo test --workspace` differential suite unchanged.*
 
 - **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE).
-  DEFERRED -- now an indivisible heap-model rewrite, not a primitive swap (the
-  section-8.1 blocker is cleared by S3a', but the remaining scope is large; see
-  the "Remaining scope" addendum).** The intended scope: on top of S3a', cons
+  C1 (the `Region` layer move) LANDED; C2 (the atomic flip) BLOCKED on a fifth
+  coupled component the section-9 spec omits (boxed-interior cons scanning; see
+  section 9.8).** C1 moved `Region` / `region_is_empty_via_ptr` / the new
+  `region_bump` down into `dreamvm-term::arena_kernel` (layer 4), leaving the
+  Cheney scan in `dreamvm-gc::collector` -- SAFE + INERT, `check-layers` green
+  (SE-1 resolved), byte-identical default build. C2 did not land: the cons
+  trace as built (`cheney_collect`/`evacuate_word`) does not scan *into* boxed
+  payloads (`Tuple`/`SortedMap`/`Fun`/`HamtMap`) to evacuate + rewrite their
+  interior arena-resident cons cells, so a `{ok, [1,2,3]}`-shaped root would be
+  a use-after-free under the flip. That boxed-interior scan is a real fifth
+  component (absent from both the S2 kernel and section 9), and its `HamtMap`
+  (imbl persistent/shared) case has no sound in-place-rewrite design. The
+  intended scope: on top of S3a', cons
   `Drop` no-op / `Clone` word-copy / `cons` arena-alloc (teach `cons_alloc` to
   consult the now-slot-stable `current_arena`) / `copy_into` evacuate,
   `gc_minor`/`gc_major` Cheney scan over the per-process `Region` (S3a's field),
@@ -1190,6 +1203,17 @@ differential**. The reasoning, component by component:
   heads of dead lists are never dropped because only `drop_word`'s spine walk
   reached them (component 4). Any subset is an unsound VM that fails its gate.
   This is the irreducible flag-day section 1.4 describes, now four-wide.
+
+  > **CORRECTION (C2 attempt, 2026-06-13).** The "four components" framing here
+  > is INCOMPLETE: it omits a fifth, equally load-bearing component -- the
+  > **boxed-interior cons scan-and-rewrite** (a boxed root like `{ok, [1,2,3]}`
+  > holds arena-resident cons cells reachable only *through* the box; the trace
+  > as built skips boxed words, so the flip use-after-frees on this ubiquitous
+  > shape). It must land in C2 too, and its `HamtMap` persistent-sharing case
+  > needs its own design decision. C1 landed alone (safe, inert); C2 is BLOCKED
+  > on this fifth component. See **section 9.8** for the full analysis and the
+  > re-sequenced plan (C1.5 designs + builds the boxed-interior trace before
+  > the flip).
 
 So: **C1 = the `Region` layer move (SAFE, INERT, green alone). C2 = the cons
 primitive swap + the heap-model rewrite + the boxed-reclamation pass, atomically,
@@ -1634,6 +1658,103 @@ old (the conservative "survived one minor GC" rule, mirroring
 reclaim) and starts fresh. A major GC's to-space is a fresh old region (both old
 + young from-spaces collapse into it). Getting this backwards (survivors stay
 young) breaks the `minor_gcs` / promotion `process_info` lockstep.
+
+### 9.8 C2 attempt -- BLOCKED on a fifth coupled component (boxed-interior cons scanning)
+
+A focused C2 implementation pass (2026-06-13, on top of the landed C1) verified
+the trace's behaviour on boxed-payload roots before touching the flip, found a
+**use-after-free rooted in a gap this section's four-component model omits**, and
+-- per the project's "do not force an unsound flip; a correct 'blocked, here is
+why' beats a botched flip" discipline -- did NOT land C2. The collector stays
+gated (default OFF; C1 + S3a' + S3a + S2 are the banked, green, isolated
+outcome; the default build is byte-identical). C1 (the `Region` layer move,
+section 9.2) DID land -- it is the safe, inert precursor and resolves SE-1. This
+section records the C2 blocker precisely so the next attempt designs the missing
+component first.
+
+**The gap: the cons trace never scans *into* a boxed payload.** Section 2.2
+step 2 says the collector should "recurse into the payload's contained Terms
+looking for cons pointers ... so their *internal* cons Terms are evacuated and
+rewritten in place inside the still-RAII-owned box." But neither the S2 kernel
+nor section 9's component enumeration (components 1-4) ever built that. As built,
+`evacuate_word` (`collector.rs`) is:
+
+```text
+match classify_word(word) {
+    ConsWord::Cons(from) => { let to = evacuate(from, to_space); to.retag_word() }
+    ConsWord::Other => word,   // <-- boxed words pass through UNTOUCHED
+}
+```
+
+A `0b000` boxed word is `ConsWord::Other`, so the scan returns it verbatim and
+never follows it into the box.
+
+**Why that is a use-after-free under the flip.** A boxed payload can hold cons
+`Term`s whose cells are arena-resident: `Boxed::Tuple(Vec<Term>)`,
+`Boxed::Map`/`SortedMap(Vec<(Term, Term)>)`, `Boxed::Fun(FunClosure{ env:
+Vec<Term> })`, `Boxed::HamtMap(imbl::HashMap<Term, Term>)`. The shape is
+ubiquitous and reachable *only through the box*: a register holding
+`{ok, [1,2,3]}` is one tuple `Term`; the list inside is in no register. Under the
+flip the list's three cons cells live in the process's young `Region`. A GC with
+that tuple as the sole root: `cheney_collect` evacuates the *tuple word*? No --
+the tuple is boxed, so `evacuate_word` returns it unchanged and never reaches the
+list. The list's cells are never evacuated, so from-space `bulk_reclaim` frees
+them while the tuple's interior cons words still address them -- a textbook
+use-after-free on the next read of `element(2, T)`. (With cons `Clone` a word
+copy and `Boxed::Tuple` cloning via `elems.clone()` -> `Term::clone()`, the
+tuple even *shares* the arena cells rather than owning independent copies, so the
+dangle is immediate and shared.)
+
+**Why this is a real fifth component, not a tweak.** Making the flip sound needs
+a **boxed-interior scan-and-rewrite** pass the design names but never specs:
+
+1. A new `arena_kernel` primitive exposing a boxed word's interior `Term` slots
+   as `&mut` (the `Boxed` enum is `pub(crate)` in `dreamvm-term`; `dreamvm-gc`
+   cannot walk it). The GC evacuates each interior cons and rewrites the slot
+   *in place inside the still-RAII box*.
+2. Recursion through nested boxed (tuple-in-tuple, map-value-is-a-tuple) and
+   every Term-bearing variant: `Tuple`, `SortedMap` (keys + values), `Fun`
+   (env), `MatchContext`.
+3. **The `HamtMap` showstopper.** `Boxed::HamtMap(imbl::HashMap)` is a
+   *persistent, structurally-shared* (HAMT/`Arc`) map: an in-place rewrite of an
+   interior cons word would alias every other clone that shares that node --
+   unsound by construction. OTP has no analogue (its maps are on-heap and fully
+   *moved* by the collector). DREAM's hybrid (moving cons, non-moving boxed) has
+   no sound in-place-rewrite for a shared persistent container; the only sound
+   options (force HamtMap keys/values into the non-arena `Box`-RAII cons form, or
+   rebuild the HamtMap during GC, breaking sharing identity + cost) are neither
+   designed nor in scope.
+
+This is a coupled correctness requirement (the same way components 2-4 are): the
+moment cons `Drop` is a no-op and cons cells are arena-owned, a boxed root that
+holds a list MUST have that list traced, or the VM use-after-frees on the most
+common compound shape in any Erlang program. It cannot be deferred to S4 the way
+the boxed *liveness oracle* can.
+
+**What the BLOCKED attempt banked:** C1 (the `Region` layer move -- the safe,
+inert, green precursor, landed on its own), the verification itself (the
+boxed-interior gap, with the exact `evacuate_word` mechanism and the `HamtMap`
+sharing conflict named), and this section. The criterion delta was **not
+measured**: there is no sound flip to bench, and benching the unsound boxed-skip
+path would be fabrication (the same discipline section 8.1 states).
+
+**Re-sequenced plan for the next attempt.** Before C2:
+- **C1.5 (design + build the boxed-interior trace).** Spec the
+  scan-and-rewrite-in-place pass (the new `arena_kernel` mutable-interior
+  primitive, the nested-boxed recursion, every Term-bearing variant), and
+  **resolve the `HamtMap` sharing conflict with its own decision** (most likely:
+  HamtMap keys/values take the non-arena `Box`-RAII cons form, mirroring the
+  ETS/persistent_term off-heap treatment in section 3.3, so they are never
+  arena-resident and never need in-place rewrite -- but that needs verifying
+  against the map BIF surface and the differential). Extend `cheney_collect`'s
+  `ConsWord::Other` arm to dispatch on `TAG_BOXED` and recurse. Add the Miri
+  cases (list-in-tuple survives + is rewritten; list-in-map; nested; the HamtMap
+  resolution) and the `{ok, List}` / map-value-list differential fixtures.
+- **C2 (the four-component flip + the C1.5 boxed-interior trace), atomically.**
+  Only once the boxed-interior trace is built and Miri-green can the flip pass
+  its ADR-0008 differential -- the `{ok, List}` shape is in essentially every
+  fixture, so a flip without it fails the gate immediately (which is the
+  honest, mechanical way this blocker would have surfaced had it been forced).
 
 ---
 
