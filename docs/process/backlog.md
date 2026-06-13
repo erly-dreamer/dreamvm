@@ -1412,10 +1412,18 @@ kernel boot to ready: kernel_sup + code_server + file_server_2 up);
 run it with `cargo bench -p dreamvm --bench cold_start`. The remaining
 perf-rig work that still gates CONTINGENT triggers:
 
-- **Phoenix-under-load load rig** -- blocks the HAMT large-map trigger
-  and the Class-1 (LiveView under load) bar.
-- **Distribution-throughput rig** -- the Class-3 bar class has no
-  harness yet (needs a 2-node harness).
+- **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
+  trigger + the X-register-scale trigger + the Class-1 bar.
+- **Distribution-throughput rig** (Class-3) -- no harness yet (needs a
+  2-node harness); blocks the dist arm of the JIT-Tier-2 evidence + the
+  Class-3 bar.
+
+Both are specified in `docs/design/remaining-perf-rigs.md` (setup,
+workload, measurement, the bar thresholds + triggers each unblocks, and
+the MANDATORY resource-guard discipline -- `systemd-run` `MemoryMax` +
+bounded counts + timeouts, because the dispatch cliff makes heavy runs a
+box-killing runaway risk). The impl chunk builds them from that doc; both
+are standalone release-readiness-walk scripts, not `just preflight`.
 
 ---
 
