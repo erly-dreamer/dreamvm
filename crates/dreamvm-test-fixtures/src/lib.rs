@@ -809,6 +809,21 @@ static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_te
 static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_drain.beam");
 
 // ---------------------------------------------------------------------------
+// R2 sys-chain fidelity fixtures (release-handling design doc §4 R2).
+// A driver drives the relup suspend -> change_code -> resume cycle over a real
+// gen_server, gen_statem, and supervisor on DREAM's interpreter, asserting the
+// exact `sys:get_status/1` 5-element shape (the shape release_handler_1
+// pattern-matches), the running->suspended->running SysState transition, and
+// the behaviour-correct code_change routing (gen_server code_change/3 vs
+// gen_statem code_change/4 vs supervisor:code_change/3).
+// Compiled from sources/r2_sys_*.erl against OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static R2_SYS_CHAIN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_chain_driver.beam");
+static R2_SYS_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_server.beam");
+static R2_SYS_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_statem.beam");
+static R2_SYS_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_supervisor.beam");
+
+// ---------------------------------------------------------------------------
 // C.4 supervisor max_restarts fixture.
 // Exercises the exceeded-intensity path in supervisor.erl:add_restart/1.
 // With intensity=2,period=5: three kills within the window exceed the limit;
@@ -1026,6 +1041,11 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
         // pending_pdict_writes drain fixture (F1 fix).
         "rand_pdict_drain" => RAND_PDICT_DRAIN_BEAM,
+        // R2 sys-chain fidelity fixtures.
+        "r2_sys_chain_driver" => R2_SYS_CHAIN_DRIVER_BEAM,
+        "r2_sys_gen_server" => R2_SYS_GEN_SERVER_BEAM,
+        "r2_sys_gen_statem" => R2_SYS_GEN_STATEM_BEAM,
+        "r2_sys_supervisor" => R2_SYS_SUPERVISOR_BEAM,
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
         // G3 gen_statem code_change/4 fixture.
         "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
@@ -1277,6 +1297,10 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "process_info_cross_stacktrace",
         "purge_live_frame",
         "put_record_test",
+        "r2_sys_chain_driver",
+        "r2_sys_gen_server",
+        "r2_sys_gen_statem",
+        "r2_sys_supervisor",
         "rand_pdict_drain",
         "recv_marker_test",
         "ring",

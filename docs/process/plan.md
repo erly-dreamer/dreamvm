@@ -181,9 +181,18 @@ R-series sequencing:
    instruction coverage -- COMPLETE; `beam_lib:chunks/2` streaming-file
    reads, `beam_lib_chunks_probe.rs`) are now also proven green, so
    **all three hard prerequisites P0-P2 are LANDED**. The downstream
-   R-series gates only on the R2-R7 chunks + the E1 erly-prep
-   (`erly-release`): **R1 (single-node code-swap BIF parity) is now also
-   LANDED.** The two-version current/old model,
+   R-series gates only on the R3-R7 chunks + the E1 erly-prep
+   (`erly-release`): **R1 (single-node code-swap BIF parity) and R2
+   (sys-chain round-trip fidelity) are now also LANDED.** R2 proved the
+   relup suspend -> change_code -> resume cycle on DREAM over real
+   gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns
+   the exact 5-element shape `release_handler_1` matches, the
+   running->suspended->running transition holds, and `sys:change_code/4`
+   dispatches the right-arity code_change per behaviour (gen_server /3,
+   gen_statem /4, supervisor /3) -- differential against C BEAM
+   (`crates/dreamvm/tests/r2_sys_chain_probe.rs`). It also surfaced an
+   orthogonal `unlink + exit(P, kill)` exit-signal mis-routing bug (filed in
+   `backlog.md`, NOT R2 scope). The two-version current/old model,
    `code:soft_purge/1`/`code:purge/1` (real per-process live-frame scan via
    the O4d orchestrator), `code:load_binary/3`/`erlang:finish_loading/1`/
    `code:delete/1`, and `erlang:check_old_code/1` were already correct;

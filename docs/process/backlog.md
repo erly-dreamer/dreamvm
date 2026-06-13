@@ -516,9 +516,9 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 - **`release_handler` / `relup` / `appup` / rolling upgrade.**
   ERLY-OWNED scaffolding (`erly-release`). Architecture + ordered chunk
   sequence decided in
-  `docs/design/release-handling-and-dist-applications.md`. P0-P2 prereqs
-  and R1 (single-node code-swap BIF parity) are LANDED; remaining: E1
-  erly-prep + R2-R7.
+  `docs/design/release-handling-and-dist-applications.md`. P0-P2 prereqs,
+  R1 (single-node code-swap BIF parity), and R2 (sys-chain round-trip
+  fidelity) are LANDED; remaining: E1 erly-prep + R3-R7.
 - **Distributed applications** (failover / takeover). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
   (R5/R6); rides the already-landed global / net_kernel / erpc seams.
@@ -855,20 +855,24 @@ across other clusters. This section names them as a coherent set.
   proven by `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`
   (binary-clean on-disk round-trip + bare `error` for a missing path).
 
-## Behaviour callback dispatch verification
+## Exit-signal / async-unlink fidelity
 
-- **`sys:get_status` shape verification.** `release_handler_1:get_proc_state`
-  pattern-matches `{status, _, {module, _}, [_, State, _, _, _]}`
-  where `State` is `running | suspended`. DREAM's gen_server
-  `system_get_status` reply shape must match exactly.
-- **`gen_statem:system_code_change/4` dispatch.** gen_statem uses
-  `code_change/4` (arity 4), not `/3`. Verify DREAM's sys-chain
-  dispatches `/4` for gen_statem processes vs `/3` for
-  gen_server/gen_event.
-- **`supervisor:code_change/3` upgrade path.** `{update, Mod,
-  supervisor}` low-level instruction calls `supervisor:code_change/3`
-  which calls `Module:init/1` to get new child spec + diffs against
-  current. Live upgrade test needed.
+- **`unlink(P), exit(P, kill)` mis-routes the `killed` signal to the
+  caller.** Surfaced while proving R2 (release-handling sys-chain).
+  A non-trapping process that does `spawn_link(P)`, `unlink(P)`,
+  `exit(P, kill)` then `spawn_link(P2)` dies itself with reason
+  `killed` on DREAM; on C BEAM the caller is unaffected and `P2` is
+  alive. C BEAM's `erlang:unlink/1` removes the caller's half of the
+  link immediately, so a `kill` exit signal arriving back from `P`
+  over the (now-severed) link is discarded; DREAM's async-unlink /
+  exit-signal walk still propagates it to the caller. Likely lives in
+  `dreamvm-process` (`links` / `links_unlinking` + the exit-signal
+  walk in `table.rs`). BEAM-compat divergence; write the failing
+  repro test first (minimal: the four-step spawn/unlink/kill/spawn
+  sequence asserting the caller survives and `P2` is alive), then fix
+  the unlink-before-kill ordering. Cite
+  `erts/emulator/beam/erl_process.c` (link/unlink signal handling) +
+  the OTP async-unlink protocol (`UNLINK_ACK`).
 
 ## Cluster semantics doc
 
