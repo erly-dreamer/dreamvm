@@ -94,7 +94,11 @@ fn local_gen_call_to_file_server_2_round_trips() {
     //     never collide with a table-spawned pid; file_server_2 stays bound to
     //     supervisor_pid (the host's own duplicate registration loses the race
     //     -- see the module doc).
-    SupervisedFileHost::start(
+    // `start` returns the FileDeviceDriver for the `{open, ...}` streaming path;
+    // this test exercises only the whole-file `{read_file, ...}` round-trip
+    // (no device pid), so the driver is unused here. The streaming-device path
+    // is proven end-to-end in `file_open_device_read_line.rs`.
+    let _device_driver = SupervisedFileHost::start(
         supervisor_pid.clone(),
         inbound,
         SubstrateWiring {

@@ -465,52 +465,41 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Application / OTP
 
-- **Chain A remainder (#36) -- `file_server_2` boot, the precise
-  remaining chain.** The host SEAM (ADR 0015), the *install* seam, and
-  the *daemon boot wiring* all landed: the scheduler owns + drives
-  supervised erly hosts each slot (`Scheduler::install_rust_host` +
-  `SchedulerIo::rust_hosts` + the `run_one` `drive_rust_hosts` pass,
-  `dreamvm-rust-process::DriveRustProcess`),
-  `dreamvm_host_runtime::install_file_server_2` boots the file host
-  into a live `Scheduler` (proven by
-  `crates/dreamvm-host-runtime/tests/file_server_2_boot_install.rs`),
-  and the daemon now installs it (`daemon_cmd::install_native_file_server_2`)
-  on a real `dream` run. The daemon install is a **no-collide guard**,
-  not an unconditional install: it resolves `file_server_2` first and
-  installs the native host ONLY when the name is unbound (the bare-VM
-  path with no kernel boot). When `kernel` boots, OTP's `kernel_sup`
-  `{file_server, start_link, []}` child already registers
-  `file_server_2` and is the front door (it serves the full protocol,
-  including `{open, ...}` -> `file_io_server` Pid, which the native host
-  does not yet implement) -- installing the native host there would
-  double-register and regress a working boot. The clean end state (the
-  native host as the sole front door, retiring OTP's `file_server` boot
-  child + the interp's `dispatch_file_bif` intercept together) is a
-  deliberate sequenced swap, NOT a piecemeal chunk; it stays parked
-  until the `{open, ...}` streaming device lands. The concrete next
-  chunks, in order:
-  1. **`{open, Name, Modes}` -> `file_io_server` Pid (the streaming
-     gap).** erly's `FileHost::decode_request` does NOT decode
-     `{open, ...}` (it serves whole-file/stat/dir ops only), so an
-     `{open, ...}` gen_call gets `{noreply, State}` and a caller
-     *hangs*. This is the single blocker for `file:path_consult/2`,
-     `file:open/2` -> Pid, `net_adm:host_file/0`, and `dets`. Needs:
-     (a) erly-side -- a `FileRequest::Open` variant + a `file_io_server`
-     device the host spawns and replies `{ok, IoPid}` (route to the
-     erly agent-pool, NOT a fork); OR (b) a DREAM-side `file_io_server`
-     `RustProcess` device installed alongside the file host. Decide the
-     boundary at the chunk (erly-first per the boundary doctrine). The
-     earlier 2026-06-06 native-BIF `file_io_server` work
-     (`docs/process/file-server-2-investigation.md`, B3 + the
-     `io:get_line` deadlock residue) is prior art for the device
-     protocol. (This lane is in flight: `erly-file-host-core`'s
-     `FileRequest::Open` variant + `device` module are landing in the
-     erly agent-pool.)
-  2. **Un-ignore the gated probes once chunk 1 lands:**
-     `crates/dreamvm/tests/net_adm_host_file_probe.rs` (needs `{open}`
-     + the `HOME` wiring), `crates/dreamvm/tests/file_io_server_probe.rs`,
-     and the env-seed-after-AC probe
-     (`test/daemon/probe_env_seed_after_ac`).
+- **Chain A remainder (#36) -- `file_server_2` native host as the sole
+  front door.** The host SEAM (ADR 0015), the *install* seam, the
+  *daemon boot wiring*, AND the `{open, ...}` streaming-device drive all
+  landed: `dreamvm_host_runtime::install_file_server_2` boots the file
+  host into a live `Scheduler` and installs a `FileDeviceDriver` that
+  gives each `file_io_server` device pid a `ProcessTable` mailbox slot
+  and routes its `io_request` / `file_request`s through
+  `FileHost::handle_device_event` (proven end-to-end on the native host
+  by `crates/dreamvm-host-runtime/tests/file_open_device_read_line.rs`:
+  `{open}` -> device pid -> `get_line` x2 -> `close`). The kernel-boot
+  path serving `file:path_consult/2` -> `file_server_2` -> the
+  `file_io_server` device is green (`net_adm_host_file_probe`,
+  `file_io_server_probe`). The remaining work:
+  1. **erly device `get_until` (the `path_consult` / `consult` /
+     `dets` blocker on the NATIVE host).** The erly `file_io_server`
+     device (`erly-file-host-core::device`) serves `get_line` /
+     `get_chars` / `put_chars` / `setopts` / `getopts` / `position` /
+     `close`, but NOT the `{get_until, Enc, Prompt, Mod, Fun, Args}`
+     io_request that `io:read/2,3` (and thus `file:path_consult/2`,
+     `file:consult/1`, `dets`) drives. Until the erly device gains
+     `get_until` (route to the erly agent-pool, NOT a fork; the
+     tokenizer-apply shape is `file_io_server.erl` `get_chars/8` ->
+     `get_until` `io_lib:Fun`), `net_adm:host_file/0` / `path_consult`
+     work ONLY via the kernel-boot OTP `file_io_server` (which the
+     probes use), never via the bare-VM native host. The native host's
+     `file:open/2` -> `file:read/2` / `file:read_line/1` /
+     `io:get_line/2` path already works (the get_line/get_chars surface).
+  2. **The native host as the sole front door** -- retire OTP's
+     `file_server` boot child + the interp's `dispatch_file_bif`
+     intercept together. A deliberate sequenced swap (the daemon install
+     is a no-collide guard today: it installs the native host ONLY when
+     `file_server_2` is unbound, i.e. the bare-VM path; when `kernel`
+     boots, OTP's `kernel_sup` `{file_server, start_link, []}` is the
+     front door and a double-register would regress boot). Parked until
+     the native device reaches full `file_io_server` parity (chunk 1).
   - NOTE: `file:get_cwd/0`, `file:read_file/1`, etc. are intercepted
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
@@ -695,13 +684,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `io:get_line`/`get_chars`, `-remsh` passthrough) are in; the full
   user_drv/group stack rides the interactive-shell arc in plan.md.
   Largest daily-ops pain.
-
-## Cluster ops + discovery
-
-- **`net_adm:host_file/0`** -- pure Erlang using
-  `file:path_consult/2`, which goes through `file_server_2`.
-  Probe added (`#[ignore]`d with exact cause). Chain A remainder
-  (file_server_2) is the remaining blocker.
 
 ## Daemon lifecycle + systemd
 

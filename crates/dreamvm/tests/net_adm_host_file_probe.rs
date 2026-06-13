@@ -20,71 +20,48 @@
 //!     end.
 //! ```
 //!
-//! DREAM covers:
+//! ## The path under test (Chain-A: `file_server_2` + the `file_io_server` device)
 //!
-//! - `init:get_argument(home)` -- handled by the `init:*` intercept in
-//!   `dreamvm-interp`. Returns `error` when no `-home` flag is supplied and
-//!   when `home` is not a synthesised built-in (it is not, by design: OTP's
-//!   init populates `-home` from the OS environment at emulator boot; DREAM
-//!   leaves this to the daemon / test caller via `InitArgs`).
-//! - `code:root_dir/0` -- covered by the `dispatch_code_bif` intercept.
-//! - `file:path_consult/2` -- **blocked** (see gap below).
+//! `file:path_consult/2` (`lib/kernel/src/file.erl:2314`) calls
+//! `file:path_open/3` -> `gen_server:call(file_server_2, {open, ...})`, which
+//! returns a `file_io_server` **device pid**; `consult_stream/3` then reads it
+//! with `io:read(Fd, '')` (an `{get_until, ...}` io_request). The whole chain
+//! needs `file_server_2` *and* its `{open, ...}` streaming device live in the
+//! scheduler -- which is what the kernel boot brings up (OTP's own
+//! `file_server` + `file_io_server`, the get_until-capable device that the
+//! Chain-A `file_server_2` boot path enables).
 //!
-//! ## Gap: `file:path_consult/2` needs `file_server_2`
+//! This probe boots the kernel (so `file_server_2` is registered by
+//! `kernel_sup` and serves `{open, ...}` -> a device pid), wires `-home` so
+//! `init:get_argument(home)` finds `.hosts.erlang`, and asserts the parsed host
+//! list -- the same end-to-end path a real `dream` daemon takes.
 //!
-//! `file:path_consult/2` is pure OTP Erlang (`lib/kernel/src/file.erl:2314`).
-//! It calls `file:path_open/3`, which calls `gen_server:call(file_server_2,
-//! {open, ...})`. The `file_server_2` process is started by `kernel`'s
-//! supervision tree -- it is NOT part of Chain A (AC proper boot) but is part
-//! of the broader kernel startup that Chain A enables.
-//!
-//! The `dispatch_file_bif` intercept in `dreamvm-interp` explicitly handles
-//! the common `file:*` subset (read_file, write_file, stat, list_dir, etc.)
-//! by delegating to `prim_file:*` BIFs, bypassing the gen_server protocol.
-//! `path_consult` is NOT in that intercept because it involves:
-//! 1. `file_io_server` -- a per-file-descriptor process started by
-//!    `file_server_2` for streaming I/O (the `io:read/2` call in
-//!    `consult_stream/3` sends requests to this process).
-//! 2. `erl_scan` + `erl_parse` -- interpreted Erlang on the read bytes, which
-//!    in turn calls `io:request/2` on the `file_io_server` Pid.
-//!
-//! This falls through to autoloading `file.beam`, which then makes
-//! `gen_server:call(file_server_2, ...)` -- raising `noproc` (or hanging)
-//! because `file_server_2` is not running in the test scheduler.
-//!
-//! ## Status: blocked on `file_server_2` (Chain F / kernel supervision)
-//!
-//! Until `file_server_2` is running in the scheduler under test, this probe
-//! cannot exercise the BEAM-side path end-to-end. The test is `#[ignore]`d
-//! with the exact error so it can be un-ignored when the dependency lands.
-//!
-//! Follow-on backlog item: "net_adm:host_file/0 post-Chain-A re-test" --
-//! un-ignore this test and add the `HOME`-dir wiring to `InitArgs` once
-//! `file_server_2` is started in the test scheduler / boot script.
+//! Previously `#[ignore]`d as "blocked on file_server_2": the kernel boot path
+//! that registers `file_server_2` + serves the `{open, ...}` device is now in
+//! place (the same boot `file_io_server_probe` exercises), so the probe runs.
 //!
 //! ## Skips when the pinned toolchain is not installed
 //!
 //! `mise install` provisions OTP 29.0.1. CI provisions mise; locally a
 //! developer without `mise` sees a "skip" line and the test exits clean.
 
-#[allow(unused_imports)]
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
-#[allow(unused_imports)]
 use std::sync::Arc;
 
-#[allow(unused_imports)]
 use dreamvm_atom_table::AtomTable;
-#[allow(unused_imports)]
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-#[allow(unused_imports)]
-use dreamvm_sched::{EntryPoint, InitArgs, RunResult, Scheduler, SpawnOpts};
-#[allow(unused_imports)]
+use dreamvm_sched::{
+    BootExecutor, EntryPoint, InitArgs, RunResult, Scheduler, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+};
 use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
-// Helpers (same shape as code_root_dir_probe.rs)
+// Helpers (same shape as file_io_server_probe.rs)
 // ---------------------------------------------------------------------------
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -95,18 +72,22 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn otp_ebin_dirs() -> Vec<PathBuf> {
-    let home = match std::env::var_os("HOME") {
-        Some(h) => h,
-        None => return Vec::new(),
-    };
-    let lib_dir = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+fn erlc_path(otp_root: &Path) -> PathBuf {
+    otp_root.join("bin/erlc")
+}
+
+fn otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
+    let lib_dir = otp_root.join("lib");
     let Ok(read) = std::fs::read_dir(&lib_dir) else {
         return Vec::new();
     };
@@ -145,20 +126,52 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
-/// Spin the scheduler until the entry process exits or raises; return the
-/// result.
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
-    for _ in 0..20_000 {
+fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
+    BootScript {
+        name: "net_adm_host_file_probe_kernel_boot".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("application_controller"),
+                module: atom("application_controller"),
+                function: atom("start"),
+                args: vec![packed_kernel],
+            }),
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("logger"),
+                module: atom("logger_server"),
+                function: atom("start_link"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("application"),
+                function: atom("ensure_all_started"),
+                args: vec![EtfTerm::Atom(atom("kernel"))],
+            }),
+        ],
+    }
+}
+
+/// Drive the scheduler until `entry` exits or raises. Generous slot budget for
+/// the full file_server_2 + file_io_server + erl_scan/erl_parse round-trip; a
+/// transient `Drained` is tolerated (processes parked in receive-wait) until a
+/// long consecutive run signals a true deadlock.
+fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+    let mut consecutive_drains = 0;
+    for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Ok(value),
-            RunResult::Exception(pid, exc) if &pid == entry => {
-                return Err(format!("{exc:?}"));
+            RunResult::Exception(pid, exc) if &pid == entry => return Err(format!("{exc:?}")),
+            RunResult::Drained => {
+                consecutive_drains += 1;
+                if consecutive_drains > 10 {
+                    return Err("scheduler drained repeatedly: probe not done (deadlock)".into());
+                }
             }
-            RunResult::Drained => return Err("scheduler drained without entry exiting".into()),
-            _ => {}
+            _ => consecutive_drains = 0,
         }
     }
-    Err("entry process did not reach a terminal state in 20000 slots".into())
+    Err("entry process did not reach a terminal state in 500000 slots".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -167,25 +180,24 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, Strin
 
 /// `net_adm:host_file/0` returns the host list from `~/.hosts.erlang`.
 ///
-/// Ignored until `file_server_2` runs in the test scheduler. The gap is
-/// `file:path_consult/2` -> `file:path_open/3` -> `gen_server:call(file_server_2, ...)`.
-/// Without `file_server_2`, the autoloaded `file.beam` raises `{error, noproc}`
-/// or hangs on the gen_server call.
+/// Boots the kernel so `file_server_2` + the `file_io_server` `{open, ...}`
+/// device serve `file:path_consult/2`, wires `-home` to the scratch dir, and
+/// asserts the parsed host atoms.
 ///
-/// OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.1).
-/// Gap: `lib/kernel/src/file.erl:2314::path_consult/2` -> `file_server_2`.
+/// OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.1);
+/// `lib/kernel/src/file.erl:2314::path_consult/2` -> `file_server_2`.
 #[test]
-#[ignore = "net_adm:host_file/0 blocked on file_server_2: \
-            file:path_consult/2 -> gen_server:call(file_server_2, {open,...}) \
-            raises noproc without a running file_server_2 process. \
-            Un-ignore when file_server_2 is started in the test scheduler."]
 fn net_adm_host_file_returns_host_list() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
     };
-
-    let ebins = otp_ebin_dirs();
+    let erlc = erlc_path(&otp_root);
+    if !erlc.is_file() {
+        eprintln!("SKIP: erlc not found at {}", erlc.display());
+        return;
+    }
+    let ebins = otp_ebin_dirs(&otp_root);
     if ebins.is_empty() {
         eprintln!("SKIP: mise OTP 29.0.1 lib dir not found");
         return;
@@ -196,7 +208,6 @@ fn net_adm_host_file_returns_host_list() {
 
     // Write a .hosts.erlang that net_adm:host_file/0 should parse.
     // OTP format: one quoted atom per line, dot-terminated.
-    // OTP source: net_adm.erl module doc + hosts_erlang.rs parser.
     let hosts_file = dir.join(".hosts.erlang");
     std::fs::write(
         &hosts_file,
@@ -204,35 +215,24 @@ fn net_adm_host_file_returns_host_list() {
     )
     .expect("write .hosts.erlang");
 
-    // Probe module: calls net_adm:host_file/0 and returns the result.
-    // Autoloads net_adm.beam from the OTP code path; net_adm:host_file/0
-    // is pure Erlang (no DREAM-native BIF intercept needed).
+    // Probe module: calls net_adm:host_file/0 (pure Erlang; autoloads
+    // net_adm.beam from the OTP code path).
     compile(
         &erlc,
         &dir,
         "net_adm_host_file_probe",
         "-module(net_adm_host_file_probe).\n\
          -export([run/0]).\n\
-         %% Calls net_adm:host_file/0. Returns the host list on success,\n\
-         %% or {error, Reason} when the file is not found / the file_server_2\n\
-         %% gen_server is not running.\n\
          run() -> net_adm:host_file().\n",
     );
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-
-    // Populate the OTP code path so net_adm.beam, file.beam, etc. autoload.
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
-    // Add the tmpdir so our probe module is found.
     sched.code_path_mut().add_pathz(dir.clone());
 
-    // Wire `-home <dir>` into init:get_argument/1 so net_adm:host_file/0
-    // finds .hosts.erlang via $HOME. OTP's net_adm.erl:
-    //   Home = case init:get_argument(home) of {ok, [[H]]} -> [H]; _ -> [] end
-    // Without this, Home = [] and the search only covers "." and code:root_dir().
-    // With it set to `dir`, the path_consult search includes our tmpdir.
+    // Wire `-home <dir>` so net_adm:host_file/0 finds .hosts.erlang via $HOME.
     let mut init_args = InitArgs::new();
     init_args.flags.insert(
         "home".to_owned(),
@@ -240,7 +240,19 @@ fn net_adm_host_file_returns_host_list() {
     );
     sched.set_init_args(init_args);
 
-    // Load the probe module.
+    // Boot the kernel so file_server_2 (and its {open, ...} streaming device)
+    // is registered and serving before path_consult/2 runs.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app must be on code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    drop(atoms);
+    let script = make_kernel_boot_script(packed_kernel);
+    BootExecutor::new(&mut sched)
+        .run(&script)
+        .expect("kernel boot must succeed before net_adm:host_file probe");
+
+    // Load + spawn the probe module.
     let bytes = std::fs::read(dir.join("net_adm_host_file_probe.beam"))
         .expect("read net_adm_host_file_probe.beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
@@ -262,32 +274,25 @@ fn net_adm_host_file_returns_host_list() {
         SpawnOpts::default(),
     );
 
-    let result = drive(&mut sched, &entry).expect("probe process must exit normally");
+    let result = drive_to_exit(&mut sched, &entry).expect("probe process must exit normally");
 
-    // Green-state contract: a proper list of atoms.
-    //   [{atom, "probe-host1.example.com"}, {atom, "probe-host2.example.com"}]
-    // OTP net_adm:host_file/0 returns the raw `Hosts` list from
-    // file:path_consult/2's `{ok, Hosts, _}` match -- each element is an atom
-    // (the term read from .hosts.erlang, which is a dot-terminated atom).
+    // Green-state contract: a proper list of host atoms.
     fn is_atom_list(term: &Term, expected: &[&str]) -> bool {
-        let mut cur = term;
+        let mut cur = term.clone();
         let mut idx = 0;
         loop {
             match cur.view() {
                 ReprView::Nil => return idx == expected.len(),
-                ReprView::Cons(pair_h, pair_t) => {
-                    let (head, tail) = (pair_h, pair_t);
-                    match head.view() {
-                        ReprView::Atom(a) if idx < expected.len() => {
-                            if a.atom().as_str() != expected[idx] {
-                                return false;
-                            }
-                            idx += 1;
-                            cur = tail;
+                ReprView::Cons(head, tail) => match head.view() {
+                    ReprView::Atom(a) if idx < expected.len() => {
+                        if a.atom().as_str() != expected[idx] {
+                            return false;
                         }
-                        _ => return false,
+                        idx += 1;
+                        cur = tail.clone();
                     }
-                }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -298,8 +303,7 @@ fn net_adm_host_file_returns_host_list() {
             &result,
             &["probe-host1.example.com", "probe-host2.example.com"]
         ),
-        "net_adm:host_file/0 must return a list of host atoms matching .hosts.erlang; \
-         got {result:?}"
+        "net_adm:host_file/0 must return the host atoms from .hosts.erlang; got {result:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

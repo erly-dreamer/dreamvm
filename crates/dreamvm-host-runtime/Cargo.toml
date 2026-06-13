@@ -26,6 +26,10 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-process = { path = "../dreamvm-process" }
+# Chain-A device drive: the FileDeviceDriver reads each file_io_server device
+# pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
+# the tokio drive task. Same-layer (5) / downward, no cycle.
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
 # boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
 # start + install_rust_host). Downward + acyclic (sched does not name
@@ -73,8 +77,6 @@ tempfile = { workspace = true }
 # The C3/boot round-trip tests drive the REAL scheduler. `dreamvm-sched` is now
 # a normal dependency (see `install_file_server_2`), so it is not repeated here.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-# Reading the round-trip reply out of the caller's mailbox (RecvResult).
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # ADR 0015 C7 round-trip test: parse + lower the .beam bytes the code host
 # served and run the loaded module, proving the served bytes are runnable
 # bytecode (the "real .beam" leg). Dev-only; the 8->6 edges are downward and

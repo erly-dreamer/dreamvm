@@ -216,14 +216,52 @@ supervised host's mailbox each slot* -- landed here, closing the Chain-A
   `{read_file, Name}` under the scheduler's own `run_one` (no manual
   `host.drive`), no mocks, real `std::fs` sandbox.
 
-**The open follow-on (Chain-A remainder).** The erly `FileHost` serves the
-direct ops (`read_file` / `get_cwd` / `list_dir` / `write_file` / stat / dir /
-link); it does **not** serve `{open, Name, Modes}` -> a `file_io_server` Pid, so
-a streaming caller (`file:path_consult/2`, `file:open/2` -> Pid,
-`net_adm:host_file/0`, `dets`) decodes to `{noreply, State}` and *hangs*. That
-streaming device + wiring `install_file_server_2` into the daemon/CLI boot are
-the concrete next chunks -- see `docs/process/backlog.md` *Chain A remainder*
-and `docs/process/file-server-2-host-investigation.md`.
+#### C3-device -- the `file_io_server` streaming-device drive: LANDED (2026-06-13)
+
+`install_file_server_2` now also wires the `{open, Name, Modes}` streaming path
+the erly `FileHost` grew (`erly-file-host-core::device`): `{open, ...}` spawns a
+`file_io_server` **device pid** the caller drives with `{io_request, ...}` /
+`{file_request, ...}`. The DREAM gap was that the host mints the device pid via
+`substrate.spawn_local()`, which allocates **no** `ProcessTable` slot, so a
+caller's `{io_request, ...}` to the bare pid was dropped. Two pieces close it
+(`src/file_host.rs`):
+
+- **`DeviceObservingTx`** -- a `NodeSubstrate` wrapper the drive task serves
+  `handle_event` / `handle_device_event` through. It delegates every op to the
+  real `DreamSubstrateTx` but captures each `spawn_local` (a device birth -- the
+  host's own self-pid uses `spawn_local_named`, so an *unnamed* `spawn_local` is
+  always a device) and each `terminate_local` (a death) onto a lifecycle channel.
+- **`FileDeviceDriver`** -- a second `DriveRustProcess` `install_file_server_2`
+  installs alongside the supervisor. Each slot it (1) drains the lifecycle
+  channel and seats a bare `Process` at each new device pid via
+  `ProcessTable::install_migrated` (the device pid came from the same
+  `PidGenerator` the table spawns from, so it is unique + node-valid), so caller
+  `{io_request, ...}` sends land; (2) drains each live device pid's mailbox and
+  ships every message to the tokio drive task, which routes it through
+  `FileHost::handle_device_event` -- serving the request against the open handle
+  and `substrate.send`ing the `{io_reply, ...}` / `{file_reply, ...}` back to the
+  request's `From` (a `HostOp::Send` the scheduler delivers + unparks); (3)
+  forgets device pids the table no longer owns after a `close` / owner-DOWN
+  `terminate_local`.
+
+  Ordering is safe because `open_device` runs `spawn_local` (birth announced)
+  *before* `reply_gen_call` queues the `{ok, DevicePid}` reply: in the slot that
+  drains the reply (unparking the caller), `drive_rust_hosts` runs right after
+  `drain_host_ops` and before `pool.dequeue`, so the slot exists before the
+  unparked caller sends. Proof: `tests/file_open_device_read_line.rs` (`{open}`
+  -> device pid -> `get_line` x2 -> `close`, all real pieces, no mocks).
+
+**The remaining Chain-A follow-on.** The erly device serves `get_line` /
+`get_chars` / `put_chars` / `setopts` / `getopts` / `position` / `close`, but NOT
+the `{get_until, ...}` io_request `io:read/2,3` drives -- so `file:path_consult/2`
+/ `file:consult/1` / `dets` work only via the kernel-boot OTP `file_io_server`
+(green: `net_adm_host_file_probe`, `file_io_server_probe`), not yet via the
+bare-VM native host. The native host's `file:open/2` -> `file:read/2` /
+`file:read_line/1` / `io:get_line/2` path works today. Retiring OTP's
+`file_server` boot child + the interp `dispatch_file_bif` intercept (the native
+host as the sole front door) stays parked until the erly device reaches full
+`file_io_server` parity (`get_until`). See `docs/process/backlog.md`
+*Chain A remainder*.
 
 #### C4 -- real-`.beam` differential: LANDED (with a scope correction)
 
