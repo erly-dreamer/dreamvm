@@ -1497,6 +1497,15 @@ impl Scheduler {
         self.pool.task_count()
     }
 
+    /// Whether `pid` has a runnable BEAM `Task` in this scheduler's pool
+    /// (multi-scheduler M3 test surface). A task-less process (the per-scheduler
+    /// AC / placeholder pid, or any Rust-side process) returns `false`. The
+    /// spawn-placement re-homing oracle uses this to tell migrated children apart
+    /// from the placeholder pids when checking per-scheduler placement coherence.
+    pub fn has_task(&self, pid: &erly_symbols::Pid) -> bool {
+        self.pool.has_task(pid)
+    }
+
     // -----------------------------------------------------------------------
     // Crashdump / introspection snapshot
     // -----------------------------------------------------------------------

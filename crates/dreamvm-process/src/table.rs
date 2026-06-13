@@ -1271,6 +1271,26 @@ impl ProcessTable {
         self.cross_sched.as_ref().map(|outbox| outbox.home)
     }
 
+    /// Resolve `target`'s `0`-based home-scheduler index via the installed
+    /// resolver, or `None` at N=1 / for a remote-node pid (multi-scheduler M3).
+    ///
+    /// Unlike [`Self::home_is_local`] (a yes/no self-ownership predicate), this
+    /// returns the *destination* home index a process belongs on -- which the
+    /// spawn-placement re-homing pass (M3) needs to address the handoff. The
+    /// resolver is the same one [`Self::home_is_local`] and
+    /// [`Self::try_route_cross_sched`] consult (the override-wrapped pure
+    /// `pid.id() % N`), so a freshly-spawned child (no override entry) resolves
+    /// to its pure home. Returns `None` for a remote-node pid (it routes via the
+    /// dist queue, not a sibling) and at N=1 (no outbox -> no sibling to re-home
+    /// to).
+    pub fn resolve_home(&self, target: &ErlPid) -> Option<usize> {
+        let outbox = self.cross_sched.as_ref()?;
+        if target.node() != self.local_node() {
+            return None; // remote-node pid: not a local-scheduler home.
+        }
+        Some((outbox.home_of)(target))
+    }
+
     /// Route `signal` to its target's home scheduler inbox if the target is
     /// owned by a *sibling* scheduler (multi-scheduler R2).
     ///

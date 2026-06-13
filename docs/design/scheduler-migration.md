@@ -1,10 +1,17 @@
 # Cross-table process migration + work-stealing load balancing
 
-**Status: M1 + M2 LANDED (M1: the handoff mechanism + override directory +
-FIFO flush + forward-on-miss; M2: the steal-on-idle trigger + the three
-anti-thrash guards + the wakeup poke -- the multicore runtime now redistributes
-work under imbalance). M3-M5 remain DESIGN.** This is the architecture
-decision for DREAM's
+**Status: M1 + M2 + M3 + M4 LANDED (M1: the handoff mechanism + override
+directory + FIFO flush + forward-on-miss; M2: the steal-on-idle trigger + the
+three anti-thrash guards + the wakeup poke; M3: spawn-placement re-homing -- a
+freshly-spawned child whose pid-id home is a sibling is re-homed there over the
+M1 handoff, the cheapest empty-state migration, WITHOUT publishing an override
+because the destination is the child's pure-resolver home; M4: the deterministic
+fairness oracle over a real `SchedulerSet` -- `fairness_balanced.beam` gates M2's
+redistribution + no-starvation, `fairness_producer_consumer.beam` ships
+`#[ignore]` as the named, reproducible M5 trigger. The multicore runtime now
+redistributes work under imbalance AND places spawn bursts coherently). M5
+remains DESIGN, now with a concrete failing-test trigger (the producer/consumer
+fixture).** This is the architecture decision for DREAM's
 *dynamic* load balancing -- moving a live process from one scheduler's
 tables to another's so an idle core can pull work an over-loaded sibling
 queued. R1-R6 landed the N-thread runtime
@@ -758,42 +765,89 @@ real-thread `steal_on_idle.rs` is the trigger's own integration proof.
 
 - Commit: `feat(sched): steal-on-idle trigger + anti-thrash guards (migration M2)`.
 
-### M3: spawn-placement re-homing (the BEAM-spawn migration)
+### M3: spawn-placement re-homing (the BEAM-spawn migration) -- LANDED
 
 R6 left BEAM-initiated `spawn/1,3` placing the child on the *spawning*
 scheduler (re-homing a fresh child is the same migration, deferred). With
-M1's handoff in place, this becomes a thin policy: a freshly spawned
-child whose `pid.id() % N` resolves to a sibling is migrated to its home
-immediately after `try_spawn` (one handoff, before the child's first
-slot, so no state has accumulated -- the cheapest possible migration).
-This restores R6's home-by-pid-id placement *coherence* for spawn bursts
-without waiting for steal-on-idle to correct the imbalance.
+M1's handoff in place, this is a thin policy: a freshly spawned child
+whose `pid.id() % N` resolves to a sibling is migrated to its home
+immediately after the spawn-intent drain (one handoff, before the child's
+first slot, so no state has accumulated -- the cheapest possible
+migration). This restores R6's home-by-pid-id placement *coherence* for
+spawn bursts without waiting for steal-on-idle to correct the imbalance.
 
-- DoD: a spawn-burst fixture (one process spawning `K` children)
-  distributes the children across schedulers by `pid.id() % N`;
-  `home_is_local` agrees with where each child actually runs (no
-  override entry needed -- the child is migrated *to* its pure-resolver
-  home, so the directory stays empty). N=1 byte-identical.
-- Commit: `feat(sched): spawn-placement re-homing to pid-id home (multi-sched M3)`.
+**Landed shape (as built):**
 
-(M3 is optional-but-scoped: if M2's steal-on-idle proves sufficient for
-the spawn workload at the perf gate, M3 can stay deferred with the same
-trigger. It is sequenced here because it is the smallest consumer of M1's
-handoff and a clean way to exercise the empty-state migration path.)
+- `drain_spawn_intents` (`run_loop/drain.rs`) collects the child pids it
+  freshly enqueues this pass and, after every child has its `Task`, calls
+  `Scheduler::rehome_spawned_child` on each. The re-home resolves the
+  child's home via `ProcessTable::resolve_home` (the M1 override-wrapped
+  pure `pid.id() % N` -- a fresh child has no override, so this is the pure
+  home); when the home is a sibling (not `cross_sched_home()`), it pushes
+  the child there.
+- **No override published.** The re-home reuses the M1 handoff core
+  (`pack_and_route_migration`, factored out of `grant_migration`) with
+  `publish_override = false`: the child moves TO its pure-resolver home, so
+  the pure resolver already routes there -- writing an override would be
+  redundant. The override directory stays EMPTY for spawn placement, so its
+  size tracks only *genuine* (steal / M5-push) migrations and the
+  `is_empty()` fast path stays hot. (M2's steal, by contrast, moves a pid
+  AWAY from its pure home, so it DOES publish the override.)
+- **Inert at N=1 / when paused.** `cross_sched_home()` is `None` at N=1
+  (no sibling), and the re-home is gated on `steal_enabled` (so the
+  deterministic settle-to-fixpoint code does not initiate fresh placement
+  churn). A fresh child owns no port and carries no cooldown stamp, so it is
+  always eligible when sibling-homed.
+- DoD met: `dreamvm-sched/tests/spawn_placement_rehoming.rs` -- the real
+  `fairness_spawn_burst.beam` fixture (one parent spawning `K=32` CPU-bound
+  children) over a real `SchedulerSet` with the production `pid.id() % N`
+  resolver and steal DISABLED (M3-in-isolation; M2 off so a re-homed child
+  is not stolen back). Asserts every child lives on its `pid.id() % N` home
+  (`home_is_local` agrees), the children spread across multiple schedulers,
+  and the override directory stays EMPTY. N=1 byte-identical (the real-
+  `.beam`-fixture suite is unchanged; `cross_sched_home()` is `None`).
+- Commit: folded into the M3+M4 commit `feat(sched): spawn-placement
+  re-homing + fairness oracle (migration M3+M4)`.
 
-### M4: the fairness oracle
+(M3 was optional-but-scoped: it is the smallest consumer of M1's handoff
+and a clean exercise of the empty-state migration path, landed as the
+proactive-placement complement to M2's reactive steal.)
+
+### M4: the fairness oracle -- LANDED
 
 The deterministic redistribution / no-starvation / bounded-migration
-oracle + the two `.beam` fixtures. Sequenced *with* M2 (M2's DoD *is* the
-balanced-fixture half of M4), but the producer/consumer trigger fixture
-and the full oracle harness land as their own commit so the gate is
-explicit and the M5 trigger is a named, committed (ignored) test.
+oracle + the two `.beam` fixtures, over a real `SchedulerSet`. M2's
+real-thread `steal_on_idle.rs` is the trigger's own integration proof; M4
+is the real-`.beam` restatement that makes the multicore load-balance
+VERIFIABLE against committed bytecode (ADR 0008's real-fixture spine).
 
-- DoD: `fairness_balanced.beam` green (gates M2);
-  `fairness_producer_consumer.beam` shipped `#[ignore]` with a backlog
-  entry naming it the M5 gate; the migration-count ceiling + per-process
-  progress assertions wired against a real `SchedulerSet`.
-- Commit: `feat(sched): scheduler fairness oracle + redistribution fixtures (multi-sched M4)`.
+**Landed shape (as built):**
+
+- `dreamvm-sched/tests/fairness_redistribution_oracle.rs` drives a real
+  `SchedulerSet` of `N=4` real schedulers on 4 OS threads. Both fixtures
+  are genuine compiled `.beam` (`spin/1` countdown stays runnable across
+  slots so its `reductions` advance every slot it runs).
+- **`fairness_balanced.beam`** (`balanced_workload_redistributes`, GREEN):
+  `M=24` identical `spin` processes seeded all on scheduler 0, the other
+  `N-1` idle. Asserts (1) redistribution -- the seeded work spreads across
+  more than one scheduler + no loss / no dup; (2) no starvation -- every
+  seeded process's reductions advanced; (3) bounded migrations -- the
+  `Environment::migration_count` (`AtomicU64`) stays under a `K * M`
+  ceiling (`K = 8`). All assertions are over slot / reduction COUNTS, never
+  wall-clock; the threads drive to a quiescence barrier + a bounded settle
+  and the counters are read post-join, so the conclusions are
+  deterministic. This is the M2 redistribution + no-starvation gate.
+- **`fairness_producer_consumer.beam`**
+  (`producer_consumer_starves_under_steal_only`, shipped `#[ignore]`): the
+  topology pull cannot balance -- every sibling `1..N` runs an always-busy
+  consumer (a co-located producer feeds it so its mailbox never drains ->
+  it never blocks -> its scheduler never idles -> never steals), while
+  scheduler 0 holds a CPU-bound backlog. The redistribution assertion FAILS
+  under steal-only (verified: `0` backlog processes move off scheduler 0
+  because no sibling idles to steal them). This is the named, reproducible
+  M5 trigger; when M5 (periodic push-rebalance) lands, un-ignore it -- the
+  push drains the over-full scheduler and it must pass.
+- Commit: `feat(sched): spawn-placement re-homing + fairness oracle (migration M3+M4)`.
 
 ### M5: periodic push-rebalance (deferred, trigger = M4 producer/consumer fixture fails)
 
@@ -802,8 +856,14 @@ producer/consumer fixture demonstrates steal-only starvation. Reuses M1's
 handoff (push direction). On the balance cadence, an over-full scheduler
 pushes its tail toward the shortest sibling.
 
-- Trigger: `fairness_producer_consumer.beam` (M4) fails no-starvation
-  under steal-only -- the documented, reproducible gate.
+- Trigger: `fairness_producer_consumer.beam` (M4,
+  `producer_consumer_starves_under_steal_only`) fails REDISTRIBUTION under
+  steal-only -- the over-full scheduler 0's backlog never moves because no
+  sibling ever idles to steal it (verified: `0` moved off). The documented,
+  reproducible gate. (The starvation the design names manifests as
+  "redistribution never fires" in the all-siblings-busy restatement: a
+  never-idle scheduler never probes a victim, so pull cannot drain the
+  over-full one -- exactly the case the periodic PUSH exists for.)
 - DoD (when built): the producer/consumer fixture un-ignored and green;
   the balance cadence (`~2000 * SLOT_BUDGET` reductions) drives a bounded
   push; no regression on the balanced fixture or the perf gate.
@@ -864,15 +924,19 @@ Migration must hold every R1-R6 invariant *plus* its own. The real-
 
 ## Acceptance
 
-Five chunks (M1-M5), one commit each, `just gate` green per chunk, the
-real-`.beam`-fixture suite N=1 byte-identical throughout. M1 lands the
-handoff (constructed-two-scheduler DoD + loom #1/#6/#override). M2 lands
-steal-on-idle gated by M4's balanced fixture. M3 (optional-scoped) re-
-homes BEAM spawns. M4 lands the fairness oracle and the M5 trigger
-fixture. M5 is deferred with a named, reproducible trigger (the
-producer/consumer fixture's no-starvation failure). The scope doc
-(`docs/crates/dreamvm-sched.md`) "Cross-pool migration" entry + the
-multi-scheduler deferral note update as each chunk lands.
+Five chunks (M1-M5), `just gate` green per chunk, the real-`.beam`-fixture
+suite N=1 byte-identical throughout. M1 landed the handoff
+(constructed-two-scheduler DoD + loom #1/#6/#override). M2 landed
+steal-on-idle. M3 (optional-scoped) + M4 landed together (one commit):
+M3 re-homes BEAM spawns to their pid-id home over the M1 handoff (no
+override, since the destination is the pure home); M4 landed the
+deterministic fairness oracle over a real `SchedulerSet`
+(`fairness_balanced.beam` GREEN gates redistribution + no-starvation +
+bounded migrations; `fairness_producer_consumer.beam` `#[ignore]`d as the
+M5 trigger). M5 is deferred with a named, reproducible trigger (the
+producer/consumer fixture's redistribution failure under steal-only). The
+scope doc (`docs/crates/dreamvm-sched.md`) "Cross-pool migration" entry +
+the multi-scheduler deferral note update as each chunk lands.
 
 ## References
 

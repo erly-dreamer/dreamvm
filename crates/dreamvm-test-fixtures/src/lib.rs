@@ -128,6 +128,12 @@ static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
 static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
+// Multi-scheduler M3 + M4 scheduler-fairness fixtures.
+static FAIRNESS_BALANCED_BEAM: &[u8] = include_bytes!("../fixtures/fairness_balanced.beam");
+static FAIRNESS_PRODUCER_CONSUMER_BEAM: &[u8] =
+    include_bytes!("../fixtures/fairness_producer_consumer.beam");
+static FAIRNESS_SPAWN_BURST_BEAM: &[u8] = include_bytes!("../fixtures/fairness_spawn_burst.beam");
+
 // ---------------------------------------------------------------------------
 // G1 user-written callback modules (compiled from sources/g1_*.erl).
 // OTP 29.0.1, stdlib-8.0.
@@ -874,6 +880,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
+        // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
+        "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
+        "fairness_producer_consumer" => FAIRNESS_PRODUCER_CONSUMER_BEAM,
+        "fairness_spawn_burst" => FAIRNESS_SPAWN_BURST_BEAM,
         // G1 user-written callback modules.
         "g1_counter" => G1_COUNTER_BEAM,
         "g1_crasher" => G1_CRASHER_BEAM,
@@ -1145,6 +1155,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_receive_park_test",
         "exceptions",
         "factorial",
+        "fairness_balanced",
+        "fairness_producer_consumer",
+        "fairness_spawn_burst",
         "fib",
         "file_bif_test",
         "float_arith",

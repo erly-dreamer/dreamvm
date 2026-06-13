@@ -223,9 +223,12 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   FIFO / no-deadlock across real threads; the transport is also loom-proven
   (`dreamvm-resources/tests/loom_cross_sched_inbox.rs`: harness #1 + an R6
   concurrent-drain-vs-routers model). **The cross-table migration HANDOFF
-  MECHANISM (M1) and the steal-on-idle TRIGGER (M2) are both LANDED**, so the
-  multicore runtime now redistributes work under imbalance, not just at placement
-  time. R6 distributes by placement (independent trees across schedulers);
+  MECHANISM (M1), the steal-on-idle TRIGGER (M2), spawn-placement RE-HOMING (M3),
+  and the deterministic fairness ORACLE (M4) are all LANDED**, so the multicore
+  runtime now redistributes work under imbalance AND places spawn bursts
+  coherently, not just at independent-tree placement time (M5, the periodic
+  push-rebalance, remains deferred with a named failing-test trigger). R6
+  distributes by placement (independent trees across schedulers);
   the home resolver is `pid.id() % N` (the production default, `build`) or an
   explicit closure (`build_with_home_of`, for callers that place by an explicit
   policy), now wrapped by the M1 override directory (see below).
@@ -332,6 +335,63 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     No new loom harness: the steal policy is over the deterministic single-owner
     queue, not a lock-free race (the design's loom-DoD division); the M1 transport
     harnesses cover the inbox.
+- **Spawn-placement re-homing (multi-scheduler M3).** The PROACTIVE placement
+  complement to M2's reactive steal: a BEAM-initiated `spawn/1,3` creates its
+  child on the *spawning* scheduler, and M3 re-homes a child whose `pid.id() % N`
+  resolves to a sibling to that home immediately, over the M1 handoff -- the
+  cheapest empty-state migration (the child has run no slot, so its `Process` /
+  `Task` carry no accumulated stack/heap). This restores R6's home-by-pid-id
+  placement coherence for spawn BURSTS without waiting for steal-on-idle.
+  - **Hook:** `drain_spawn_intents` (`run_loop/drain.rs`) collects the child pids
+    it freshly enqueues this pass and, after every child has its `Task`, calls
+    `Scheduler::rehome_spawned_child` on each. The re-home resolves the child's
+    home via `ProcessTable::resolve_home` (the override-wrapped pure `pid.id() % N`;
+    a fresh child has no override, so this is the pure home) and pushes the child
+    there iff the home is a sibling (`!= cross_sched_home()`).
+  - **No override published.** The re-home reuses the M1 handoff core
+    (`pack_and_route_migration`, factored out of `grant_migration`) with
+    `publish_override = false`: the child moves TO its pure-resolver home, so the
+    pure resolver already routes there -- an override entry would be redundant. The
+    override directory therefore stays EMPTY for spawn placement, tracking only
+    GENUINE (steal / M5-push) migrations and keeping the `is_empty()` fast path
+    hot. (M2's steal moves a pid AWAY from its pure home, so it DOES publish.)
+  - **Inert at N=1 / when paused.** `resolve_home` / `cross_sched_home` are `None`
+    at N=1 (no sibling), and the re-home is gated on `steal_enabled` so the
+    deterministic settle-to-fixpoint code initiates no fresh placement churn. A
+    fresh child owns no port and carries no cooldown stamp, so it is always
+    eligible when sibling-homed.
+  - **DoD:** `tests/spawn_placement_rehoming.rs` -- the real `fairness_spawn_burst.beam`
+    fixture (one parent spawning `K=32` CPU-bound children) over a real
+    `SchedulerSet` with the production `pid.id() % N` resolver and steal DISABLED
+    (M3-in-isolation; M2 off so a re-homed child is not stolen back). Asserts every
+    child lives on its `pid.id() % N` home (`home_is_local` agrees), the children
+    spread across multiple schedulers, and the override directory stays EMPTY. N=1
+    byte-identical.
+- **Scheduler fairness oracle (multi-scheduler M4).** The deterministic
+  redistribution / no-starvation / bounded-migration oracle over a real
+  `SchedulerSet`, the real-`.beam` restatement that makes the multicore
+  load-balance VERIFIABLE against committed bytecode (ADR 0008's real-fixture
+  spine; M2's `steal_on_idle.rs` is the trigger's own integration proof).
+  - `tests/fairness_redistribution_oracle.rs` drives `N=4` real schedulers on 4 OS
+    threads; both fixtures are genuine compiled `.beam` (`spin/1` countdown stays
+    runnable across slots so reductions advance every slot it runs). Assertions are
+    over slot / reduction COUNTS (never wall-clock), read post-join after a
+    quiescence barrier + bounded settle -- deterministic in conclusion.
+  - **`fairness_balanced.beam`** (`balanced_workload_redistributes`, GREEN):
+    `M=24` identical `spin` processes seeded all on scheduler 0, the rest idle.
+    Asserts redistribution (work spreads + no loss / no dup), no starvation (every
+    seeded process's reductions advanced), and bounded migrations
+    (`Environment::migration_count` `<= K * M`, `K=8`). The M2 redistribution +
+    no-starvation gate, restated against real bytecode.
+  - **`fairness_producer_consumer.beam`**
+    (`producer_consumer_starves_under_steal_only`, shipped `#[ignore]`): every
+    sibling `1..N` runs an always-busy consumer (a co-located producer feeds it so
+    its mailbox never drains -> it never blocks -> its scheduler never idles ->
+    never steals), while scheduler 0 holds a CPU-bound backlog. Steal-only leaves
+    the backlog stuck on scheduler 0 (verified: `0` moved off), so the
+    redistribution assertion FAILS -- the named, reproducible M5 trigger. When M5
+    (periodic push-rebalance) lands, un-ignore it; the push drains the over-full
+    scheduler and it must pass.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

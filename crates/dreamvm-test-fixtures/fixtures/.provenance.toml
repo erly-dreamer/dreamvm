@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T02:10:32Z"
-git_commit   = "eb237ae90213abebcbde8e8dc46e962395aaea29"
+generated_at = "2026-06-13T03:03:34Z"
+git_commit   = "54efae901323b0d211701e46f90a9ddd5d6893aa"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -48,6 +48,9 @@ ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0b
 ets_foldl_receive_park_test = "8c131af141d9b8db2238c4b3205f942c6b427a0e33294bb178b45eba09e4b325"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
+fairness_balanced = "6ca61b508ecda7064ac35d49ca8e242fb014d2049eb9d2a80c25f681c2f6f44b"
+fairness_producer_consumer = "8a219efa6b705248c1b6fb66ca18fea0550f580b6bec07d1f6dec518710a5a9e"
+fairness_spawn_burst = "da53467c0bacf409aaf05e0497b9c71161475f962e39240f1ca60078bf6897c9"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
 file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae838859"
 file_diff_oracle = "a8e76d9b2043262ae6c3c89610b78b1e04a21bcf53f9713b953ab040e4f59591"

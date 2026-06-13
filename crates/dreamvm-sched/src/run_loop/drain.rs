@@ -695,6 +695,44 @@ impl Scheduler {
             self.requeue_declined_steal(&key);
             return;
         }
+        // Pack + route the handoff to the thief. M2's steal MOVES the pid away
+        // from its pure-resolver home, so the override directory must be published
+        // (`pid -> thief_home`) for sends to find the new owner -- `publish_override
+        // = true`.
+        self.pack_and_route_migration(pid, requester_home, true);
+    }
+
+    /// Pack a process's two records and route the migration handoff to
+    /// `dest_home`, the shared core of M2 steal-grant and M3 spawn-re-home
+    /// (multi-scheduler M1).
+    ///
+    /// Lifts the `Process` (lifecycle) + `Task` (execution) out of this
+    /// scheduler's tables under its `&mut`, packs them into a
+    /// [`MigratableProcess`](crate::MigratableProcess), and routes a
+    /// `CrossSchedSignal::Migrate` onto `dest_home`'s inbox (poking its notify).
+    /// A declined pack (ineligible / no task) restores the run-queue token so the
+    /// process is not stranded.
+    ///
+    /// `publish_override` controls the override directory write:
+    ///
+    /// - **`true` (M2 steal):** the pid moves to a scheduler that is NOT its
+    ///   pure-resolver home, so the directory must record `pid -> dest_home` for
+    ///   `home_of` to route subsequent sends to the new owner. Published BEFORE
+    ///   routing so a racing send forward-on-misses to the thief.
+    /// - **`false` (M3 spawn-placement re-home):** the pid moves TO its
+    ///   pure-resolver home (`dest_home == pid.id() % N`), so the pure resolver
+    ///   already routes there -- an override entry would be redundant. Leaving it
+    ///   unwritten keeps the directory **empty for spawn-placement re-homing**, so
+    ///   the `is_empty()` fast path stays hot and the directory's size tracks only
+    ///   *genuine* (steal / M5-push) migrations, exactly as the design's M3 DoD
+    ///   requires.
+    fn pack_and_route_migration(
+        &mut self,
+        pid: DreamPid,
+        dest_home: usize,
+        publish_override: bool,
+    ) {
+        let key = pid.inner().clone();
         // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
         // None here means the pid is absent (already gone -- nothing to restore) or
         // ineligible (`is_migratable` false: system / trap / mid-introspect). For an
@@ -718,24 +756,26 @@ impl Scheduler {
             process.status,
             dreamvm_process::ProcessStatus::Runnable | dreamvm_process::ProcessStatus::Running
         );
-        // Publish the override BEFORE routing the handoff, so any send that races
-        // the in-flight handoff forwards to the thief (forward-on-miss).
-        self.env.migration_override.set(key.clone(), requester_home);
-        // Pack and route the handoff onto the thief's inbox.
+        // Publish the override BEFORE routing the handoff (M2 only), so any send
+        // that races the in-flight handoff forwards to the new home.
+        if publish_override {
+            self.env.migration_override.set(key.clone(), dest_home);
+        }
+        // Pack and route the handoff onto the destination's inbox.
         let payload = crate::MigratableProcess::new(pid, process, task, runnable);
         let signal = CrossSchedSignal::Migrate(
             dreamvm_resources::cross_sched::MigratePayload::new(Box::new(payload)),
         );
-        // The thief's inbox is reached the same way every cross-sched signal is:
-        // via the outbox `senders[requester_home]`. `route_migration_to` enqueues
-        // directly (the target home is the thief, not the pid's resolved home).
-        self.table.route_migration_to(requester_home, signal);
-        // Wakeup poke: nudge the thief's inbox notify so a parked thief wakes and
-        // drains the handoff within one loop trip instead of the full park
+        // The destination's inbox is reached the same way every cross-sched signal
+        // is: via the outbox `senders[dest_home]`. `route_migration_to` enqueues
+        // directly (the target home is the destination, not the pid's resolved home).
+        self.table.route_migration_to(dest_home, signal);
+        // Wakeup poke: nudge the destination's inbox notify so a parked destination
+        // wakes and drains the handoff within one loop trip instead of the full park
         // interval (M2 wired the poke M1 left a stub). A missed poke costs at most
         // one park interval, never a hang -- the bounded-latency posture.
         if let Some(steal) = &self.steal {
-            steal.notify_home(requester_home);
+            steal.notify_home(dest_home);
         }
     }
 
@@ -2164,6 +2204,13 @@ impl Scheduler {
             })
             .collect();
 
+        // Multi-scheduler M3: the children this drain freshly enqueues onto the
+        // local run queue. After the drain, a child whose pid-id home resolves to
+        // a sibling is re-homed there (spawn-placement re-homing) -- collected here
+        // so the re-home pass runs after every child has its `Task` installed.
+        // Empty (and the re-home pass inert) at N=1.
+        let mut freshly_spawned: Vec<ErlPid> = Vec::new();
+
         for pid in pids_with_intents {
             // Take the intent, clearing it from the process.
             let intent = match self.table.get_mut(&pid) {
@@ -2302,7 +2349,10 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    self.pool.enqueue_front(pid, task, proc_priority);
+                    self.pool.enqueue_front(pid.clone(), task, proc_priority);
+                    // M3: this child is now a candidate for spawn-placement
+                    // re-homing (re-homed below iff its pid-id home is a sibling).
+                    freshly_spawned.push(pid);
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the
@@ -2328,5 +2378,67 @@ impl Scheduler {
                 }
             }
         }
+
+        // Multi-scheduler M3: spawn-placement re-homing. A child created above
+        // lives on THIS scheduler (the spawning one), but home-by-pid-id places
+        // it on `child.id() % N`. If that home is a sibling, re-home the child
+        // there now -- before its first slot, while it carries no accumulated
+        // execution state (the cheapest possible migration: an empty-stack,
+        // empty-heap-delta process). This restores R6's placement coherence for
+        // spawn bursts proactively, complementing M2's reactive steal-on-idle.
+        // Inert at N=1 (`rehome_spawned_child` resolves no sibling home).
+        for child in freshly_spawned {
+            self.rehome_spawned_child(&child);
+        }
+    }
+
+    /// Re-home a freshly-spawned child to its pid-id home if that home is a
+    /// sibling (multi-scheduler M3).
+    ///
+    /// The child was just enqueued onto this (the spawning) scheduler's run queue
+    /// by [`Self::drain_spawn_intents`]. Home-by-pid-id places it on
+    /// `child.id() % N`; when that resolves to a sibling, this pushes the child
+    /// there over the M1 handoff -- the same record-move steal-on-idle (M2) uses,
+    /// but *initiated by the placement policy* rather than an idle thief. Because
+    /// the child has not run a slot yet, its `Process` (empty mailbox / links /
+    /// monitors) and `Task` (interp at the entry IP, empty stacks) are trivially
+    /// small to move; this is the design's "cheapest empty-state migration".
+    ///
+    /// Reuses [`Self::pack_and_route_migration`] with `publish_override = false`:
+    /// it packs both records and routes the `Migrate` handoff to the home's inbox,
+    /// but does NOT write the override directory -- the child moves TO its
+    /// pure-resolver home (`child.id() % N`), so the pure resolver already routes
+    /// there and an override entry would be redundant. This is the design's M3 DoD
+    /// guarantee that the directory "stays empty" for spawn-placement re-homing.
+    /// The child has no port (port ownership is acquired by running `open_port`,
+    /// which it has not) and no cooldown stamp (it has never migrated), so it is
+    /// always eligible -- the re-home proceeds for any sibling-homed child.
+    ///
+    /// No-op when:
+    /// - N=1 (no outbox): `resolve_home` returns `None`.
+    /// - the child's home is THIS scheduler: it already lives where it belongs,
+    ///   so it stays local (the common case when `child.id() % N == my_home`).
+    /// - the child is a remote-node pid (never, for a locally-spawned child) or
+    ///   has already exited before this pass.
+    pub(super) fn rehome_spawned_child(&mut self, child: &ErlPid) {
+        // Steal/migration paused (deterministic settle code): leave placement
+        // as-is rather than initiate fresh migration traffic.
+        if !self.steal_enabled {
+            return;
+        }
+        let Some(my_home) = self.table.cross_sched_home() else {
+            return; // N=1: no sibling to re-home to.
+        };
+        let Some(child_home) = self.table.resolve_home(child) else {
+            return; // remote-node pid (impossible for a local child) -- skip.
+        };
+        if child_home == my_home {
+            return; // already homed here: stays local (the placement-coherent case).
+        }
+        // Sibling-homed: push the child over the M1 handoff to its pid-id home.
+        // `publish_override = false`: the destination IS the child's pure-resolver
+        // home, so the pure `pid.id() % N` resolver already routes there -- no
+        // override entry is needed (the directory stays empty for spawn-placement).
+        self.pack_and_route_migration(DreamPid::new(child.clone()), child_home, false);
     }
 }
