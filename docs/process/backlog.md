@@ -541,7 +541,15 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   sub-design `docs/design/dialyzer-typer-compat.md`: launcher reuses the
   CB-1 `-run` seam; chunks DT-1 launcher -> DT-2 debug_info->Core ->
   DT-3 MVP differential vs prebuilt PLT -> DT-4 PLT-build -> DT-5 typer;
-  DT-6 full-PLT perf deferred), CB-10 `ct_run` (own sub-design), CB-11 asdf/mise
+  DT-6 full-PLT perf deferred), CB-10 `ct_run` (own sub-design
+  `docs/design/ct-run-compat.md`: launcher reuses the multi-`-s` seam
+  with the `ct_run.c` `-config`->`-ct_config` rename pass, no `-boot`;
+  chunks DT-CT-1 launcher -> DT-CT-2 MVP differential vs prebuilt suite
+  (one pass + one fail, summary `{Ok,Failed,{US,AS}}` + exit code) ->
+  DT-CT-3 log/HTML sanity -> DT-CT-4 runtime suite compile (shares the
+  `compile:file` compiler-on-source prereq with typer DT-5 / dialyzer
+  DT-2) -> DT-CT-5 realistic single-node suite; DT-CT-6 distributed CT /
+  hooks / cover deferred), CB-11 asdf/mise
   plugin. `gleam` is external (DREAM provides the targets; smoke after
   CB-0/CB-1/CB-2).
 
