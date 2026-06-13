@@ -1,0 +1,262 @@
+//! `RELEASES` registry reader / writer tests.
+//!
+//! The spine is `tests/fixtures/RELEASES`, a real registry file produced by
+//! OTP 29.0.1 (the `mise.toml` pin) using `release_handler`'s exact
+//! `do_write_release/3` `io:format` spec. See `tests/fixtures/README.md` and
+//! `tests/fixtures/gen_releases.escript`.
+//!
+//! The correctness bar for a `file:consult/1` term file is *term equality*,
+//! not byte equality: we assert the OTP fixture parses to the expected typed
+//! value, that our writer's output re-parses to the same typed value, and that
+//! read -> write -> read is a fixed point. We never assert our writer produces
+//! byte-identical output to OTP's `~tp` formatter -- that is explicitly not the
+//! contract (`src/registry.rs`).
+
+use std::path::Path;
+
+use erly_release::{
+    LibEntry, ReleaseEntry, ReleaseError, ReleaseStatus, ensure_releases, parse_releases,
+    print_releases, read_releases, write_releases, write_releases_atomic,
+};
+
+const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(FIXTURE_DIR).join(name))
+        .unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
+}
+
+/// The two entries the OTP-produced `RELEASES` fixture holds.
+fn expected_entries() -> Vec<ReleaseEntry> {
+    let lib = |name: &str, vsn: &str, dir: &str| LibEntry {
+        lib: erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap(),
+        vsn: vsn.into(),
+        dir: dir.into(),
+    };
+    vec![
+        ReleaseEntry {
+            name: "my_app".into(),
+            vsn: "1.0.0".into(),
+            erts_vsn: "14.0".into(),
+            libs: vec![
+                lib("kernel", "9.0", "lib/kernel-9.0"),
+                lib("stdlib", "5.0", "lib/stdlib-5.0"),
+                lib("my_app", "1.0.0", "lib/my_app-1.0.0"),
+            ],
+            status: ReleaseStatus::Permanent,
+        },
+        ReleaseEntry {
+            name: "my_app".into(),
+            vsn: "1.1.0".into(),
+            erts_vsn: "14.0".into(),
+            libs: vec![
+                lib("kernel", "9.0", "lib/kernel-9.0"),
+                lib("stdlib", "5.0", "lib/stdlib-5.0"),
+                lib("my_app", "1.1.0", "lib/my_app-1.1.0"),
+            ],
+            status: ReleaseStatus::Unpacked,
+        },
+    ]
+}
+
+#[test]
+fn parses_real_otp_fixture() {
+    let entries = parse_releases(&fixture("RELEASES")).expect("OTP RELEASES parses");
+    assert_eq!(entries, expected_entries());
+}
+
+#[test]
+fn parses_empty_registry() {
+    // do_ensure_RELEASES/1 writes the literal "[]. " for a missing file.
+    let entries = parse_releases(&fixture("RELEASES_empty")).expect("empty registry parses");
+    assert!(entries.is_empty());
+}
+
+#[test]
+fn writer_output_reparses_to_same_typed_value() {
+    // Term-equality round-trip: typed -> bytes -> typed is the identity.
+    let entries = expected_entries();
+    let bytes = print_releases(&entries);
+    let reparsed = parse_releases(bytes.as_bytes()).expect("our own output parses");
+    assert_eq!(reparsed, entries);
+}
+
+#[test]
+fn read_write_read_is_a_fixed_point_against_otp_bytes() {
+    // Start from the real OTP file, write it with our writer, read it back:
+    // the typed value is unchanged. This is the read -> write -> read fixed
+    // point that proves we did not lose or mangle any field that OTP produced.
+    let from_otp = parse_releases(&fixture("RELEASES")).expect("OTP parse");
+    let our_bytes = print_releases(&from_otp);
+    let round_tripped = parse_releases(our_bytes.as_bytes()).expect("our reparse");
+    assert_eq!(round_tripped, from_otp);
+}
+
+#[test]
+fn writer_preamble_matches_otp_shape() {
+    // We do not pin byte-for-byte ~tp formatting, but the file framing OTP
+    // requires (the leading `%% coding: utf-8` comment and the trailing `.`)
+    // is structural and we do reproduce it.
+    let bytes = print_releases(&expected_entries());
+    assert!(
+        bytes.starts_with("%% coding: utf-8\n"),
+        "missing OTP coding comment preamble, got: {:?}",
+        &bytes[..bytes.len().min(40)]
+    );
+    assert!(
+        bytes.trim_end().ends_with('.'),
+        "term must be period-terminated"
+    );
+}
+
+#[test]
+fn empty_entries_writer_round_trips() {
+    let bytes = print_releases(&[]);
+    let reparsed = parse_releases(bytes.as_bytes()).expect("empty list parses");
+    assert!(reparsed.is_empty());
+}
+
+#[test]
+fn rejects_non_list_term() {
+    let err = parse_releases(b"{release, \"x\", \"1\", \"14\", [], permanent}.").unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::ReleasesMalformed { .. }),
+        "expected ReleasesMalformed for a bare tuple, got {err:?}"
+    );
+}
+
+#[test]
+fn rejects_wrong_arity_release_tuple() {
+    // 5-tuple (missing erts_vsn) instead of the required 6.
+    let err = parse_releases(b"[{release, \"x\", \"1\", [], permanent}].").unwrap_err();
+    match err {
+        ReleaseError::ReleasesMalformed { detail } => {
+            assert!(detail.contains("6-element"), "detail: {detail}");
+        }
+        other => panic!("expected ReleasesMalformed, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_unknown_status_atom() {
+    let err = parse_releases(b"[{release, \"x\", \"1\", \"14\", [], bogus}].").unwrap_err();
+    match err {
+        ReleaseError::ReleasesMalformed { detail } => {
+            assert!(detail.contains("status"), "detail: {detail}");
+        }
+        other => panic!("expected ReleasesMalformed, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_garbage_bytes_as_source_decode() {
+    let err = parse_releases(b"this is not an erlang term @@@").unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::ReleasesSourceDecode { .. }),
+        "expected ReleasesSourceDecode, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// std::fs edge
+// ---------------------------------------------------------------------------
+
+/// A scratch directory under the crate's target dir, removed on drop. We avoid
+/// /tmp (tmpfs) per the worktree convention and to keep the test hermetic.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> ScratchDir {
+        let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "erly-release-registry-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create scratch dir");
+        ScratchDir(base)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn read_releases_reads_a_written_file() {
+    let dir = ScratchDir::new("rw");
+    let path = dir.path().join("RELEASES");
+    let entries = expected_entries();
+    write_releases(&path, &entries).expect("write");
+    let read_back = read_releases(&path).expect("read");
+    assert_eq!(read_back, entries);
+}
+
+#[test]
+fn read_releases_surfaces_missing_file_as_io_not_found() {
+    let dir = ScratchDir::new("missing");
+    let err = read_releases(&dir.path().join("RELEASES")).unwrap_err();
+    match err {
+        ReleaseError::Io { source } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("expected Io NotFound, got {other:?}"),
+    }
+}
+
+#[test]
+fn ensure_releases_creates_empty_then_is_idempotent() {
+    let dir = ScratchDir::new("ensure");
+    let path = dir.path().join("RELEASES");
+
+    let created = ensure_releases(&path).expect("ensure create");
+    assert!(created, "first ensure should create the file");
+    // Byte-identical to do_ensure_RELEASES/1's "[]. ".
+    assert_eq!(std::fs::read(&path).unwrap(), b"[]. ");
+    assert!(read_releases(&path).expect("read empty").is_empty());
+
+    let created_again = ensure_releases(&path).expect("ensure idempotent");
+    assert!(!created_again, "second ensure must not overwrite");
+}
+
+#[test]
+fn atomic_write_commits_and_leaves_no_temp_files() {
+    let dir = ScratchDir::new("atomic");
+    let entries = expected_entries();
+
+    write_releases_atomic(dir.path(), &entries).expect("atomic write (no prior file)");
+    assert_eq!(
+        read_releases(&dir.path().join("RELEASES")).unwrap(),
+        entries
+    );
+    assert!(
+        !dir.path().join("RELEASES.backup").exists(),
+        "backup must be removed"
+    );
+    assert!(
+        !dir.path().join("RELEASES.change").exists(),
+        "change must be removed"
+    );
+}
+
+#[test]
+fn atomic_write_over_existing_replaces_content() {
+    let dir = ScratchDir::new("atomic-over");
+    // First write: the full two-entry set.
+    write_releases_atomic(dir.path(), &expected_entries()).expect("first atomic write");
+
+    // Second write: a single permanent release (simulating make_permanent
+    // collapsing the registry).
+    let collapsed = vec![expected_entries().remove(0)];
+    write_releases_atomic(dir.path(), &collapsed).expect("second atomic write");
+
+    let read_back = read_releases(&dir.path().join("RELEASES")).unwrap();
+    assert_eq!(read_back, collapsed);
+    assert!(!dir.path().join("RELEASES.backup").exists());
+    assert!(!dir.path().join("RELEASES.change").exists());
+}

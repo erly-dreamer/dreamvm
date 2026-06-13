@@ -22,6 +22,18 @@ slices into the tarball for the boot-script (`.script` /
 `.boot`), upgrade script (`relup`), and runtime config
 (`sys.config`, `vm.args`).
 
+The crate also reads and writes the `$ROOT/releases/RELEASES`
+registry file that `release_handler` maintains -- the
+`file:consult/1`-readable list of `#release{}` records tracking
+which releases are `permanent` / `current` / `unpacked` / `old`.
+This is the host-side I/O `release_handler.beam` bottoms out in
+(named ERLY-OWNED chunk E1 in DREAM's
+`release-handling-and-dist-applications.md`): the registry
+reader/writer plus the master-node atomic backup/rename write.
+The sans-io core (parse / encode / pretty-print) is split from a
+thin synchronous `std::fs` edge, the same split `erly-cookie`
+and `erly-ets-snapshot` use.
+
 This is the sixth and final crate of phase 6 (HCR safety
 primitives). `erly-release` answers "what does this release
 contain?"; diff crates answer "what changed across two releases?"
@@ -135,6 +147,58 @@ differently or feed the bytes elsewhere.
 entries surface as raw byte slices (`sys.config` is an Erlang
 proplist file, `vm.args` is line-based shell-style args; each is a
 separate parser -- see Out of scope / Deferred).
+
+### The `RELEASES` registry surface
+
+Distinct from the tarball walker, the crate reads and writes the
+`$ROOT/releases/RELEASES` registry. The sans-io core operates on
+`&[u8]` / `Term` / typed `ReleaseEntry`; the `std::fs` edge
+operates on a `&Path`:
+
+```text
+// Sans-io core (no I/O).
+pub fn parse_releases(bytes: &[u8]) -> Result<Vec<ReleaseEntry>, ReleaseError>;
+pub fn from_releases_term(term: &erly_etf::Term)
+    -> Result<Vec<ReleaseEntry>, ReleaseError>;
+pub fn releases_to_term(entries: &[ReleaseEntry]) -> erly_etf::Term;
+pub fn print_releases(entries: &[ReleaseEntry]) -> String;
+
+// Thin std::fs edge.
+pub fn read_releases(path: &Path) -> Result<Vec<ReleaseEntry>, ReleaseError>;
+pub fn write_releases(path: &Path, entries: &[ReleaseEntry])
+    -> Result<(), ReleaseError>;
+pub fn write_releases_atomic(dir: &Path, entries: &[ReleaseEntry])
+    -> Result<(), ReleaseError>;
+pub fn ensure_releases(path: &Path) -> Result<bool, ReleaseError>;
+```
+
+The file format is authoritatively OTP's: `release_handler`
+writes it with `do_write_release/3` as a leading
+`%% coding: utf-8` comment plus one period-terminated list term,
+and reads it back with `file:consult/1` (`{ok, [Term]}`). The
+term is a list of `{release, Name, Vsn, ErtsVsn, [{Lib, Vsn,
+Dir}], Status}` 6-tuples, mirroring `-record(release, {name,
+vsn, erts_vsn, libs, status})` (`release_handler.erl:285`).
+`Status` is `permanent | current | unpacked | old | tmp_current`.
+
+`write_releases` is the single-node `do_write_release/3` path (a
+plain overwrite). `write_releases_atomic` reproduces the local
+steps of the master-node `write_releases_m/3`
+(`release_handler.erl:2596`): back up the current `RELEASES`,
+stage the new content in `RELEASES.change`, `rename` it over
+`RELEASES` (the atomic commit on POSIX), then remove the backup;
+a failure before the rename leaves the original untouched and a
+failed rename restores from the backup. The cross-*node* fan-out
+(running these steps at every master via RPC) is
+`release_handler`'s job over the DREAM substrate / `erly-rpc`,
+not this host-side primitive. `ensure_releases` writes the
+literal `"[]. "` for a missing file, matching `do_ensure_RELEASES/1`.
+
+The writer is term-equivalent to OTP's, not byte-identical:
+`erly_erl_term::print_term` is not the canonical OTP `~tp`
+formatter, but its output round-trips through `file:consult/1`
+and through `parse_releases` to the identical typed value, which
+is the correctness bar for a `file:consult` term file.
 
 ### Output shape
 
@@ -322,6 +386,20 @@ pub enum ReleaseError {
     /// `ApplicationDir::app` failed; the typed erly-app-resource error
     /// is preserved.
     AppResource { source: erly_app_resource::AppResourceError },
+    /// A filesystem operation in the RELEASES registry reader/writer
+    /// failed (read_releases, write_releases, write_releases_atomic,
+    /// ensure_releases). The typed io::Error source is preserved so
+    /// callers can inspect the kind (NotFound, PermissionDenied, ...)
+    /// without string-matching.
+    Io { source: io::Error },
+    /// The bytes of a RELEASES file could not be parsed as a single
+    /// file:consult/1 term. The typed erly-erl-term ParseError preserves
+    /// source position and kind.
+    ReleasesSourceDecode { source: erly_erl_term::ParseError },
+    /// The term in a RELEASES file did not match the registry shape: a
+    /// proper list of {release, Name, Vsn, ErtsVsn, [{Lib, Vsn, Dir}],
+    /// Status} 6-tuples (release_handler.erl:285).
+    ReleasesMalformed { detail: String },
 }
 ```
 
@@ -455,6 +533,17 @@ done in-release. See the Output shape and Re-exports sections.
   serialise tarballs); per-axis property tests cover
   `from_rel_term -> rel_to_term -> from_rel_term`
   equality.
+- `RELEASES` registry reader/writer implemented: the sans-io
+  core (`parse_releases` / `from_releases_term` /
+  `releases_to_term` / `print_releases`) and the `std::fs` edge
+  (`read_releases` / `write_releases` / `write_releases_atomic` /
+  `ensure_releases`). Verified against a real OTP-29.0.1-produced
+  `RELEASES` fixture (parse to expected typed value; read ->
+  write -> read fixed point); the atomic write commits and
+  cleans up its temp files; `ensure_releases` is byte-identical
+  to `do_ensure_RELEASES/1`'s `"[]. "`; the three registry error
+  variants (`Io`, `ReleasesSourceDecode`, `ReleasesMalformed`)
+  each have a triggering test.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
   All five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
@@ -467,12 +556,19 @@ format crates ("user-supplied bytes from the user's own
 toolchain; caps fail clean on corrupt input but are not
 tuned to defeat attackers") applies, with one extension:
 **path traversal** (`../` and absolute paths) is explicitly
-rejected at the parser boundary. We never write to disk, so
-the canonical Zip-Slip / Tar-Slip vulnerabilities do not
-apply directly, but a downstream consumer that takes our
-exposed paths and uses them on the filesystem must not be
-surprised by `..`. Rejecting up-front is cheap and prevents
-the foot-gun.
+rejected at the parser boundary for tarball paths. The tarball
+walker never writes to disk, so the canonical Zip-Slip /
+Tar-Slip vulnerabilities do not apply directly, but a downstream
+consumer that takes our exposed paths and uses them on the
+filesystem must not be surprised by `..`. Rejecting up-front is
+cheap and prevents the foot-gun.
+
+The `RELEASES` registry `std::fs` edge does write, but only to
+caller-supplied paths the caller already controls (a node's own
+`$ROOT/releases/`); it is single-tenant host I/O, not a sandbox
+boundary. Parse failures on registry bytes surface as typed
+`Io` / `ReleasesSourceDecode` / `ReleasesMalformed` errors, not
+panics.
 
 Gzip and tar parsing trust the underlying crates (`flate2`,
 `tar`) for low-level bounds checks; their failure modes
@@ -519,6 +615,16 @@ Same-access caveat: a user walking their own release.
   assertions.
 - **`src/walk.rs` inline tests** (5 tests). Path-role classification
   coverage for the canonical tarball walk helper.
+- **`tests/registry.rs`** (15 tests). The `RELEASES` registry
+  reader/writer. Spine fixture is a real OTP-29.0.1-produced
+  `RELEASES` (`tests/fixtures/RELEASES`, generated by
+  `tests/fixtures/gen_releases.escript`): parse to the expected
+  typed value, writer-output-reparses-to-same-value, and the
+  read -> write -> read fixed point against the OTP bytes. Plus
+  the empty-registry (`"[]. "`) path, the three error variants,
+  and the `std::fs` edge (round-trip write/read, missing-file
+  `Io` `NotFound`, idempotent `ensure_releases`, atomic
+  write commit + temp-file cleanup over a scratch dir).
 - **No fuzz target at v0.1.** Input space is bounded by
   `tar` and `flate2`'s parsers, both of which already have
   fuzz coverage upstream. A targeted fuzz over our `from_
@@ -528,12 +634,20 @@ Same-access caveat: a user walking their own release.
 
 ## Runtime stance
 
-Sans-io per ADR 0002 -- but we depend on `flate2` (gzip
-decompression) and `tar` (tar walking), both of which are
-pure-data crates with no I/O of their own. They take `&[u8]`
-in and yield iterators or buffers; that is consistent with
-ADR 0002's "no tokio / async-std at foundation tiers."
-`Send + Sync + 'static` at the public surface (where the
+Sans-io core per ADR 0002 -- the tarball walker depends on
+`flate2` (gzip decompression) and `tar` (tar walking), both of
+which are pure-data crates with no I/O of their own. They take
+`&[u8]` in and yield iterators or buffers; that is consistent
+with ADR 0002's "no tokio / async-std at foundation tiers."
+ADR 0002 bans *async runtimes* at this tier, not synchronous
+`std::fs`; the `RELEASES` registry therefore carries a thin
+synchronous `std::fs` edge (`read_releases` / `write_releases` /
+`write_releases_atomic` / `ensure_releases`) over its sans-io
+core, the same split `erly-cookie` and `erly-ets-snapshot`
+already use -- the sans-io functions (`parse_releases` /
+`releases_to_term` / `print_releases`) stay I/O-free and are the
+ones a non-DREAM consumer composing its own byte source reaches
+for. `Send + Sync + 'static` at the public surface (where the
 `'a` lifetime allows -- `Release<'a>` borrows from the
 input slice and is `Send` if `'a: 'static`). No `unsafe`,
 no panics on user input.

@@ -1,0 +1,11 @@
+%% coding: utf-8
+[{release,"my_app","1.0.0","14.0",
+          [{kernel,"9.0","lib/kernel-9.0"},
+           {stdlib,"5.0","lib/stdlib-5.0"},
+           {my_app,"1.0.0","lib/my_app-1.0.0"}],
+          permanent},
+ {release,"my_app","1.1.0","14.0",
+          [{kernel,"9.0","lib/kernel-9.0"},
+           {stdlib,"5.0","lib/stdlib-5.0"},
+           {my_app,"1.1.0","lib/my_app-1.1.0"}],
+          unpacked}].

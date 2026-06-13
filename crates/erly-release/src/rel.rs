@@ -236,7 +236,7 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
 // ---------------------------------------------------------------------------
 
 /// Return the elements of a `Term::Tuple`, or `None` for any other shape.
-fn as_tuple(term: &Term) -> Option<&[Term]> {
+pub(crate) fn as_tuple(term: &Term) -> Option<&[Term]> {
     match term {
         Term::Tuple(elems) => Some(elems),
         _ => None,
@@ -245,7 +245,7 @@ fn as_tuple(term: &Term) -> Option<&[Term]> {
 
 /// Return the elements of a proper list (`Term::List` with `tail = Nil`, or
 /// `Term::Nil` for the empty list), or `None` for any other shape.
-fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
+pub(crate) fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
     match term {
         Term::Nil => Some(vec![]),
         Term::List { elements, tail } => {

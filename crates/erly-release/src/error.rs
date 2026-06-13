@@ -233,4 +233,45 @@ pub enum ReleaseError {
         #[source]
         source: erly_app_resource::AppResourceError,
     },
+
+    /// A filesystem operation in the `RELEASES` registry reader / writer
+    /// failed (`read_releases`, `write_releases`, `write_releases_atomic`,
+    /// `ensure_releases`).
+    ///
+    /// The typed [`io::Error`] source is preserved so callers can inspect the
+    /// kind (`NotFound`, `PermissionDenied`, ...) without string-matching.
+    #[error("RELEASES file I/O failed: {source}")]
+    Io {
+        /// The typed I/O error from `std::fs`.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The bytes of a `RELEASES` file could not be parsed as a single
+    /// `file:consult/1` term.
+    ///
+    /// OTP's `release_handler` writes `RELEASES` with `do_write_release/3` as
+    /// a leading `%% coding: utf-8` comment plus one period-terminated term;
+    /// it reads it back with `file:consult/1`. This error surfaces when
+    /// `erly_erl_term::parse_term` rejects the bytes.
+    ///
+    /// The typed [`erly_erl_term::ParseError`] is preserved so callers can
+    /// inspect the source position and failure kind.
+    #[error("RELEASES source-text parse failed: {source}")]
+    ReleasesSourceDecode {
+        /// The structured parse error, including source position.
+        source: erly_erl_term::ParseError,
+    },
+
+    /// The term in a `RELEASES` file did not match the registry shape: a
+    /// proper list of `{release, Name, Vsn, ErtsVsn, [{Lib, Vsn, Dir}],
+    /// Status}` 6-tuples.
+    ///
+    /// The shape mirrors `-record(release, {name, vsn, erts_vsn, libs, status})`
+    /// at `release_handler.erl:285`.
+    #[error("malformed RELEASES term: {detail}")]
+    ReleasesMalformed {
+        /// Human-readable description of the structural problem.
+        detail: String,
+    },
 }

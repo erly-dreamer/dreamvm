@@ -26,6 +26,19 @@
 //! - [`from_rel_source_bytes`]: parse `.rel` source bytes directly,
 //!   composing `erly-erl-term`'s source parser with `from_rel_term`.
 //!
+//! ## The `RELEASES` registry
+//!
+//! Separate from the tarball walker, this crate also reads and writes the
+//! `$ROOT/releases/RELEASES` registry file that `release_handler` maintains
+//! (a `file:consult/1`-readable list of `#release{}` records). The sans-io
+//! core ([`parse_releases`] / [`releases_to_term`] / [`print_releases`] over
+//! [`ReleaseEntry`]) is split from the thin `std::fs` edge ([`read_releases`]
+//! / [`write_releases`] / [`write_releases_atomic`] / [`ensure_releases`]),
+//! mirroring how `erly-disk-log` keeps decode logic sans-io. The atomic
+//! writer reproduces the local backup-and-rename steps of OTP's
+//! `release_handler:write_releases_m/3`. See `registry.rs` for the format
+//! authority (`release_handler.erl:285`, `:2596`).
+//!
 //! # Lifetime design
 //!
 //! `Release<'a>` borrows byte slices from the **decompressed** bytes; those
@@ -52,9 +65,14 @@
 //! `.beam` files agree on module attributes. Consistency analysis belongs one
 //! level up in a higher-layer HCR safety analyser or a hypothetical `erly-release-validator`.
 //!
-//! Sans-io per ADR 0002: `flate2` and `tar` are pure-data crates; neither
-//! opens files or sockets. The crate takes `&[u8]` in and gives a typed
-//! `Release<'a>` out. No `unsafe`, no panics on user input.
+//! Sans-io core per ADR 0002: `flate2` and `tar` are pure-data crates; the
+//! tarball walker and the `RELEASES` registry core take `&[u8]` in and give
+//! typed values out, owning no I/O. ADR 0002 bans *async runtimes*
+//! (tokio / async-std / mio) at this tier, not synchronous `std::fs`; the
+//! `RELEASES` registry therefore carries a thin synchronous `std::fs` edge
+//! ([`read_releases`] / [`write_releases`] / [`write_releases_atomic`] /
+//! [`ensure_releases`]) over the sans-io core, the same split `erly-cookie`
+//! and `erly-ets-snapshot` already use. No `unsafe`, no panics on user input.
 //!
 //! Layer 3 per ADR 0001/0009 (depends on `erly-symbols`, `erly-etf`,
 //! `erly-beam-format`, and `erly-appup`, all at layer 1--3).
@@ -65,6 +83,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod registry;
+mod registry_io;
 mod rel;
 mod types;
 mod walk;
@@ -72,6 +92,11 @@ mod walk;
 pub mod error;
 
 pub use error::ReleaseError;
+pub use registry::{
+    LibEntry, ReleaseEntry, ReleaseStatus, from_releases_term, parse_releases, print_releases,
+    releases_to_term,
+};
+pub use registry_io::{ensure_releases, read_releases, write_releases, write_releases_atomic};
 pub use rel::from_rel_term;
 pub use types::{ApplicationDir, RelApplication, RelSpec, RelWarning, Release};
 pub use walk::{decompress_if_gzip, from_tarball_bytes};

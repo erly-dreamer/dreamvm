@@ -49,6 +49,33 @@ the tarball as source text; it never ETF-encodes them.
   `.rel` shape, presence flags). Used by `realfixture.rs` to assert the walker
   produces the expected structure.
 
+## The `RELEASES` registry fixtures (OTP-produced)
+
+Unlike the tarballs, the `RELEASES` registry file is produced directly by
+real OTP, because it does not require a full release build -- it is just a
+term file written with `release_handler`'s exact `io:format` spec.
+
+- `RELEASES` -- a real registry file written by OTP 29.0.1 (the `mise.toml`
+  pin) via the exact `do_write_release/3` spec
+  (`io:format(Fd, "%% ~s~n~tp.~n", [epp:encoding_to_string(utf8), Releases])`,
+  `lib/sasl/src/release_handler.erl`). It holds two `#release{}` records
+  (`permanent` + `unpacked`) with `kernel` / `stdlib` / `my_app` libs. The
+  generator verifies it round-trips through `file:consult/1` (what
+  `release_handler` reads back) before writing.
+
+- `RELEASES_empty` -- the literal `"[]. "` that `do_ensure_RELEASES/1` writes
+  for a missing registry.
+
+- `gen_releases.escript` -- the generator. Re-run with
+  `escript crates/erly-release/tests/fixtures/gen_releases.escript` (writes to
+  `/tmp` then copy in) under the pinned OTP to regenerate.
+
+`tests/registry.rs` reads the `RELEASES` fixture, asserts the typed shape,
+round-trips it (parse -> write -> parse identical), and confirms the writer's
+output re-parses to the same typed value -- the term-equality bar for a
+`file:consult` file (byte-for-byte `~tp` formatting is explicitly not the
+contract; see `registry.rs`).
+
 ## Regeneration
 
 When the OTP toolchain pin in `mise.toml` is bumped, regenerate with:
