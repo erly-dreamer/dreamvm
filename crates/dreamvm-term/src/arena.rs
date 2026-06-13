@@ -45,6 +45,7 @@
 //! ALONE, not a hunt across the codebase for every cross-boundary copy.
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 
 use crate::term::Term;
 
@@ -83,34 +84,105 @@ impl Arena {
 }
 
 thread_local! {
-    /// The arena `Term::cons` allocates into for the duration of a
-    /// [`Term::copy_into`](crate::Term::copy_into) scope. `None` outside any
-    /// such scope (the default RAII pool path).
+    /// The arena `Term::cons` will allocate into once the C4 ownership flip
+    /// (S3b) lands. Holds a type-erased pointer to the running process's young
+    /// `Region` (the GC owns the concrete type; `dreamvm-term` is layer 4 and
+    /// cannot name it, so the pointer is opaque here). Null when no process slot
+    /// is active and outside any [`Term::copy_into`](crate::Term::copy_into)
+    /// scope -- the default RAII pool path.
     ///
-    /// In S1 this is a presence marker only -- `cons_alloc` already routes to
-    /// the thread-local pool, so the value never changes *where* allocation
-    /// lands. It exists so the seam is in place: S3 swaps the marker for a real
-    /// per-process arena pointer and teaches `cons_alloc` to consult it.
-    static CURRENT_ARENA: Cell<bool> = const { Cell::new(false) };
+    /// # Inert with the flip OFF (S3a)
+    ///
+    /// `cons_alloc` does NOT consult this pointer yet (`tagged.rs` routes every
+    /// cons allocation through the thread-local slab pool). So setting it on
+    /// context-in via [`set_current_arena`] is **inert** -- it changes nothing
+    /// observable about where cons cells land. It exists so that WHEN S3b wires
+    /// `Term::cons` to consult it, the running process's arena is already
+    /// installed at every cons site in the interpreter hot path. This is the
+    /// scheduler arena seam `docs/design/c4-copying-collector.md` section 5
+    /// specifies and the S3-BLOCKED analysis (section 8) found was never built.
+    static CURRENT_ARENA: Cell<*mut ()> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// A non-null sentinel used by the [`Term::copy_into`](crate::Term::copy_into)
+/// scope guard when there is no real `Region` to install (the RAII era / a
+/// copy with no scheduler-set arena in scope). It marks "inside a copy-into
+/// scope" for the presence check without pointing at any real arena -- it is
+/// never dereferenced (the flip is OFF; `cons_alloc` ignores the arena).
+#[inline]
+fn copy_into_sentinel() -> *mut () {
+    NonNull::<()>::dangling().as_ptr()
+}
+
+/// Install `arena` as the calling scheduler thread's current process arena.
+///
+/// Called by the scheduler at context-IN (`dreamvm-sched`'s run loop) with the
+/// running process's young `Region` pointer, so that every `Term::cons` during
+/// the slot lands in that process's arena once the S3b flip wires
+/// `cons_alloc` to consult it. Paired with [`clear_current_arena`] at
+/// context-OUT.
+///
+/// # Inert with the flip OFF
+///
+/// In the S3a state the cons path does not read this, so the call is a pure
+/// thread-local write with no behavioural effect -- the seam is in place,
+/// dormant, exactly as the S1 `copy_into` marker is.
+///
+/// # Pointer discipline
+///
+/// `arena` is a type-erased pointer to a `Region` the *caller* owns for the
+/// duration of the slot (it lives on the process's `ProcessHeap`, borrowed
+/// `&mut` exclusively by this scheduler thread -- `ProcessHeap` is `Send +
+/// !Sync`). The thread-local borrows it for the slot; the scheduler MUST
+/// [`clear_current_arena`] before the borrow ends. The pointer is never
+/// dereferenced here (the flip is OFF); S3b adds the deref behind the same
+/// `Send + !Sync` exclusivity.
+#[inline]
+pub fn set_current_arena(arena: *mut ()) {
+    CURRENT_ARENA.with(|c| c.set(arena));
+}
+
+/// Clear the calling scheduler thread's current process arena (context-OUT).
+///
+/// Restores the null / no-arena state so a `Term::cons` outside a process slot
+/// (BIF setup, loader literals, the test harness) sees no arena -- the
+/// no-arena `Box`-RAII fallback the design (section 5) specifies for S3b. In
+/// the S3a state this is inert (nothing reads the arena).
+#[inline]
+pub fn clear_current_arena() {
+    CURRENT_ARENA.with(|c| c.set(std::ptr::null_mut()));
+}
+
+/// The calling thread's current process arena pointer, or null if none is set.
+///
+/// Exposed for the scheduler-seam survival test (S3a) and for S3b's
+/// `cons_alloc` to consult. Returns the exact pointer [`set_current_arena`]
+/// installed (or the copy-into sentinel inside a `copy_into` scope, or null).
+#[inline]
+pub fn current_arena_ptr() -> *mut () {
+    CURRENT_ARENA.with(|c| c.get())
 }
 
 /// RAII guard that marks the calling thread as inside a copy-into scope and
-/// clears it on drop (even on a panic during the copy). Restores the prior
-/// value so nested `copy_into` calls compose correctly.
+/// restores the prior arena on drop (even on a panic during the copy), so
+/// nested `copy_into` calls -- and a `copy_into` nested inside a scheduler slot
+/// -- compose correctly.
 struct CurrentArena {
-    prev: bool,
+    prev: *mut (),
 }
 
 impl CurrentArena {
     /// Enter a copy-into scope targeting `_dest`. Returns a guard that restores
-    /// the prior scope state on drop.
+    /// the prior arena state on drop.
     ///
-    /// `_dest` is unused in S1 (the destination is the thread's one pool); it
-    /// is threaded through so the signature is the S3-ready shape -- when the
-    /// arena carries a real heap, this guard installs its pointer.
+    /// `_dest` is unused in the RAII era (the destination is the thread's one
+    /// pool); it is threaded through so the signature is the S3b-ready shape --
+    /// when `Arena` carries a real heap, this guard installs its `Region`
+    /// pointer instead of the sentinel. For now it installs a non-null sentinel
+    /// so the presence check is satisfied without naming a real arena.
     #[inline]
     fn enter(_dest: &mut Arena) -> CurrentArena {
-        let prev = CURRENT_ARENA.with(|c| c.replace(true));
+        let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));
         CurrentArena { prev }
     }
 }
@@ -217,11 +289,51 @@ mod tests {
             let inner_copy = inner_list.copy_into(&mut inner_arena);
             assert_eq!(inner_copy, inner_list);
             // After the inner scope drops, the outer marker is still set.
-            assert!(CURRENT_ARENA.with(|c| c.get()));
+            assert!(!current_arena_ptr().is_null());
             outer_list.clone()
         };
         // Outside all scopes the marker is clear again.
-        assert!(!CURRENT_ARENA.with(|c| c.get()));
+        assert!(current_arena_ptr().is_null());
         assert_eq!(outer_copy, outer_list);
+    }
+
+    /// The scheduler arena seam (S3a): `set_current_arena` installs a pointer
+    /// that `current_arena_ptr` reads back, and `clear_current_arena` restores
+    /// the no-arena (null) state. This is the context-IN / context-OUT contract
+    /// the scheduler relies on. The pointer is opaque and never dereferenced
+    /// here (the flip is OFF), so a dangling sentinel is a valid stand-in for a
+    /// real `Region` address.
+    #[test]
+    fn set_and_clear_current_arena_round_trips() {
+        // No arena to start.
+        assert!(current_arena_ptr().is_null());
+
+        // Context-IN: install a (stand-in) arena pointer.
+        let fake_arena = NonNull::<()>::dangling().as_ptr();
+        set_current_arena(fake_arena);
+        assert_eq!(current_arena_ptr(), fake_arena);
+
+        // Context-OUT: cleared back to null.
+        clear_current_arena();
+        assert!(current_arena_ptr().is_null());
+    }
+
+    /// A `copy_into` nested inside a scheduler slot restores the slot's arena
+    /// on exit -- the context arena survives a copy-into scope. (Inert with the
+    /// flip OFF, but the save/restore discipline must hold for S3b.)
+    #[test]
+    fn copy_into_restores_scheduler_arena() {
+        let fake_arena = NonNull::<()>::dangling().as_ptr();
+        set_current_arena(fake_arena);
+
+        let list = Term::cons(Term::int(1), Term::nil());
+        let mut dest = Arena::current();
+        let _ = list.copy_into(&mut dest);
+
+        // The copy-into scope restored the scheduler's arena, not null.
+        assert_eq!(current_arena_ptr(), fake_arena);
+
+        clear_current_arena();
+        assert!(current_arena_ptr().is_null());
     }
 }

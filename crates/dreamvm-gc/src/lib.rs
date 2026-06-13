@@ -56,6 +56,22 @@ mod stats;
 #[cfg(feature = "unsafe-arena")]
 pub use collector::{Region, cheney_collect, evacuate};
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
+
+/// Context-OUT: clear the calling scheduler thread's `current_arena` (C4 S3a).
+///
+/// The scheduler calls this when it swaps a process off its slot, after the
+/// dispatcher returns, so a `Term::cons` outside any process slot (BIF setup,
+/// loader literals, the test harness) sees no arena -- the no-arena `Box`-RAII
+/// fallback the design (section 5) specifies for S3b. Paired with
+/// [`ProcessHeap::install_arena`] on context-IN.
+///
+/// Feature-agnostic for callers: with `unsafe-arena` OFF this is a no-op, so the
+/// scheduler wiring is unconditional. Inert until the S3b flip in either case.
+#[inline]
+pub fn exit_arena() {
+    #[cfg(feature = "unsafe-arena")]
+    dreamvm_term::clear_current_arena();
+}
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::{record_gc, totals as gc_totals};
 pub use rootset::Rootset;

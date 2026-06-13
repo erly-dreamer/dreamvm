@@ -58,6 +58,8 @@ use std::time::Instant;
 
 use dreamvm_term::Term;
 
+#[cfg(feature = "unsafe-arena")]
+use crate::collector::Region;
 use crate::hook::ResourceDropHook;
 use crate::rootset::Rootset;
 use crate::stats::GcStats;
@@ -171,6 +173,25 @@ pub struct ProcessHeap {
     ///
     /// OTP default: `u16::MAX`. See `DEFAULT_MAX_MINOR_GCS`.
     max_minor_gcs: u16,
+    /// C4 copying-collector S3a: the per-process young cons [`Region`] -- the
+    /// real arena the design (section 1.3) makes `ProcessHeap` own. The
+    /// scheduler installs a pointer to this region in the `current_arena`
+    /// thread-local on context-IN (`arena_scope`), so that WHEN the S3b flip
+    /// wires `Term::cons` to consult `current_arena`, every cons allocation in
+    /// the process's slot bumps THIS region.
+    ///
+    /// # Inert with the flip OFF (S3a)
+    ///
+    /// In the S3a state the live VM still allocates cons cells via the RAII slab
+    /// pool (`dreamvm-term::cons_pool`); this region is allocated but UNUSED --
+    /// nothing bumps it, the Cheney scan does not run over it, and the snapshot
+    /// `young`/`old` `Vec<Term>` liveness model above is unchanged. The region
+    /// exists only so the scheduler arena seam has a real address to install.
+    /// The S3b flip moves cons ownership into it and routes `gc_minor`/`gc_major`
+    /// through the Cheney scan over it. Behind `unsafe-arena` (default OFF), so
+    /// the default build carries no extra field and is byte-identical.
+    #[cfg(feature = "unsafe-arena")]
+    young_region: Region,
 }
 
 impl ProcessHeap {
@@ -218,6 +239,11 @@ impl ProcessHeap {
             old_limit: initial_young * 2,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+            // S3a: a fresh, empty young cons Region. Allocated but inert with
+            // the flip OFF -- nothing bumps it until S3b. Cheap (an empty
+            // `Vec<Slab>`, zero slabs until first use).
+            #[cfg(feature = "unsafe-arena")]
+            young_region: Region::new(),
         }
     }
 
@@ -231,6 +257,47 @@ impl ProcessHeap {
     /// full major sweep -- equivalent to "always full-sweep" mode.
     pub fn set_max_minor_gcs(&mut self, n: u16) {
         self.max_minor_gcs = n;
+    }
+
+    /// The address of this process's young cons [`Region`], type-erased to
+    /// `*mut ()` for the scheduler arena seam (C4 S3a).
+    ///
+    /// The scheduler calls this on context-IN and passes the result to
+    /// [`dreamvm_term::set_current_arena`] so that every `Term::cons` during the
+    /// process's slot will (once the S3b flip wires `cons_alloc` to consult
+    /// `current_arena`) bump THIS region. Paired with
+    /// [`dreamvm_term::clear_current_arena`] on context-OUT.
+    ///
+    /// # Inert with the flip OFF (S3a)
+    ///
+    /// The returned pointer is NOT dereferenced by anything yet -- the cons path
+    /// ignores `current_arena` until S3b. Installing it is a pure thread-local
+    /// write. The pointer is valid as long as this `ProcessHeap` is not moved;
+    /// the scheduler clears it on context-OUT, well within the region's life.
+    ///
+    /// `*mut ()` rather than `*mut Region` because the consumer
+    /// (`dreamvm-term`, layer 4) cannot name `Region` (layer 6); the type is
+    /// re-derived on the S3b deref side, which lives in `dreamvm-gc`.
+    #[cfg(feature = "unsafe-arena")]
+    pub fn young_region_ptr(&mut self) -> *mut () {
+        (&raw mut self.young_region) as *mut ()
+    }
+
+    /// Context-IN: install this process's young cons `Region` as the calling
+    /// scheduler thread's `current_arena` (C4 S3a). The scheduler calls this
+    /// when it swaps the process onto a slot, before driving the dispatcher, so
+    /// the process's arena is in scope for the whole slot. Paired with
+    /// [`crate::exit_arena`] on context-OUT.
+    ///
+    /// Feature-gated and feature-agnostic for callers: with `unsafe-arena` OFF
+    /// (the default build) the per-process region does not exist and this is a
+    /// no-op, so the scheduler wiring is unconditional and the default build is
+    /// byte-identical. With the feature ON the install is inert until the S3b
+    /// flip teaches `cons_alloc` to consult the arena.
+    #[inline]
+    pub fn install_arena(&mut self) {
+        #[cfg(feature = "unsafe-arena")]
+        dreamvm_term::set_current_arena(self.young_region_ptr());
     }
 
     /// Allocate a term in the young generation.
@@ -1178,5 +1245,94 @@ mod tests {
         };
         assert_eq!(stats.total_kept(), 5);
         assert_eq!(stats.total_dropped(), 5);
+    }
+
+    // ------------------------------------------------------------------
+    // C4 copying-collector S3a -- the scheduler arena seam
+    // ------------------------------------------------------------------
+
+    /// `install_arena` sets the calling thread's `current_arena` to THIS
+    /// process's young `Region` (the exact pointer `young_region_ptr` returns),
+    /// and `exit_arena` clears it. This is the context-IN / context-OUT contract
+    /// the scheduler relies on; with the flip OFF it is inert (`cons_alloc`
+    /// ignores the arena), but the pointer plumbing must be exactly right so the
+    /// S3b flip lands on a correctly-installed arena.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn install_arena_installs_this_process_region_and_exit_clears() {
+        use dreamvm_term::current_arena_ptr;
+
+        // No arena to start.
+        dreamvm_term::clear_current_arena();
+        assert!(current_arena_ptr().is_null());
+
+        let mut heap = ProcessHeap::new();
+        let expected = heap.young_region_ptr();
+
+        // Context-IN: the installed arena is exactly this heap's region.
+        heap.install_arena();
+        assert_eq!(
+            current_arena_ptr(),
+            expected,
+            "install_arena must install this process's own young Region"
+        );
+
+        // Context-OUT: cleared back to the no-arena state.
+        crate::exit_arena();
+        assert!(
+            current_arena_ptr().is_null(),
+            "exit_arena must restore the no-arena (Box-RAII fallback) state"
+        );
+    }
+
+    /// Two processes installing their arenas in sequence (the scheduler running
+    /// one slot after another on the same thread) each see THEIR OWN region --
+    /// the install is per-context, not a global, so cross-process arena
+    /// contamination is impossible.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn install_arena_is_per_process() {
+        use dreamvm_term::current_arena_ptr;
+
+        let mut a = ProcessHeap::new();
+        let mut b = ProcessHeap::new();
+        let ptr_a = a.young_region_ptr();
+        let ptr_b = b.young_region_ptr();
+        assert_ne!(ptr_a, ptr_b, "distinct heaps have distinct regions");
+
+        a.install_arena();
+        assert_eq!(current_arena_ptr(), ptr_a);
+        crate::exit_arena();
+
+        b.install_arena();
+        assert_eq!(current_arena_ptr(), ptr_b);
+        crate::exit_arena();
+    }
+
+    /// With the flip OFF the installed arena is INERT: a `Term::cons` while the
+    /// arena is installed still allocates via the RAII slab pool and the live
+    /// VM is behaviour-identical. The region must remain empty -- nothing bumps
+    /// it until S3b. (This is the byte-identical-live-VM guarantee S3a rests on.)
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn installed_arena_is_inert_with_flip_off() {
+        let mut heap = ProcessHeap::new();
+        heap.install_arena();
+
+        // Allocate a cons spine while the arena is installed.
+        let list = Term::cons(int(1), Term::cons(int(2), Term::nil()));
+
+        // The young Region was NOT bumped: cons still went through the RAII
+        // pool. (We re-borrow the heap after the cons; the region is a field.)
+        crate::exit_arena();
+        assert!(
+            heap.young_region.is_empty(),
+            "with the flip OFF the installed region must stay empty -- cons \
+             still routes through the RAII pool, so the live VM is unchanged"
+        );
+
+        // The list is a normal, valid term (RAII-owned), proving the cons path
+        // is untouched.
+        assert!(matches!(list.view(), ReprView::Cons(..)));
     }
 }

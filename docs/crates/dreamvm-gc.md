@@ -269,6 +269,26 @@ the `ResourceInner` destructor for the leftover allocation.
   graphs, improper lists, 50k-deep iterative spine, multi-slab roll-over,
   dead-cells-never-visited). See `docs/design/c4-copying-collector.md` (S2) and
   ADR 0009.
+- **C4 copying collector, S3a (the scheduler arena seam) LANDED in this
+  crate.** `ProcessHeap` (`heap.rs`) gained a per-process young `Region` field
+  (`young_region`, behind `unsafe-arena`, default OFF) -- the real arena the
+  design (section 1.3) makes `ProcessHeap` own, ALONGSIDE the existing
+  `young`/`old` `Vec<Term>` snapshot-`=:=` liveness model (NOT replacing it --
+  that is S3b). `ProcessHeap::young_region_ptr` type-erases the region's address
+  to `*mut ()` (layer 4 `dreamvm-term` cannot name the layer-6 `Region`);
+  `ProcessHeap::install_arena` + the crate-level `exit_arena` are the
+  context-IN/OUT pair the scheduler calls, forwarding to
+  `dreamvm_term::{set,clear}_current_arena`. **INERT with the flip OFF**: nothing
+  bumps the region, the Cheney scan does not run over it, and `gc_minor`/
+  `gc_major` are unchanged -- the install is a pure thread-local write the cons
+  path ignores until S3b. With the feature OFF the field is absent and
+  `install_arena`/`exit_arena` are no-ops, so the default build is
+  byte-identical. Tests: `install_arena` installs THIS process's region,
+  `exit_arena` clears it, the install is per-process (no cross-process
+  contamination), and an installed arena stays empty while a `Term::cons` still
+  routes through the RAII pool (the inert guarantee). Miri-green under the
+  feature. See `docs/design/c4-copying-collector.md` (S3a); the deref side (cons
+  flip + Cheney over the region + boxed-trace reclamation) is S3b.
 - **`unsafe` raw-pointer copying for the OLD-GEN promotion path.** Still
   open. Engineering reason: safe-Rust `Clone`-based promotion is correct
   today; the cons-arena win above is on the ALLOCATION path, not the

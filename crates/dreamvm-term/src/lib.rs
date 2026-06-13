@@ -45,10 +45,13 @@
 //!
 //! Resources rank with refs. See `term::term_rank` for the full mapping.
 
-/// C4 copying-collector S1 -- the copy-into-arena seam (`Arena` +
-/// `Term::copy_into` + the `current_arena` thread-local). SAFE, RAII-era;
-/// `copy_into` is behaviourally `clone` until the S3 ownership flip. See
-/// `docs/design/c4-copying-collector.md` (S1).
+/// C4 copying-collector S1/S3a -- the copy-into-arena seam (`Arena` +
+/// `Term::copy_into`) and the scheduler arena seam (the type-erased
+/// `current_arena` thread-local + `set_current_arena`/`clear_current_arena`,
+/// the context-IN/OUT hooks the scheduler calls). SAFE, RAII-era; `copy_into`
+/// is behaviourally `clone` and the arena pointer is INERT (`cons_alloc` does
+/// not consult it) until the S3b ownership flip. See
+/// `docs/design/c4-copying-collector.md` (S1, S3a).
 mod arena;
 /// C4 copying-collector S2 -- the raw-cons primitives (`ConsPtr`, the
 /// `TAG_MOVED` forwarding mark, the region-private `Slab`) the Cheney copying
@@ -80,7 +83,7 @@ pub mod resource;
 mod tagged;
 mod term;
 
-pub use arena::Arena;
+pub use arena::{Arena, clear_current_arena, current_arena_ptr, set_current_arena};
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags};

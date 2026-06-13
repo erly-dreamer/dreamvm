@@ -1,13 +1,16 @@
 # C4 cons-cell copying collector -- the GC-spine perf lever
 
-Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), and **S2 (the isolated
+Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), **S2 (the isolated
 Cheney kernel -- `Region` / `evacuate` / the two-cursor scan / `bulk_reclaim`,
-behind `unsafe-arena`, Miri-gated, NOT yet wired) are LANDED**. **S3 (the atomic
-cons-ownership flip) attempt 1 is BLOCKED on an unbuilt precondition -- the
-scheduler `current_arena` context-switch seam (section 5) was never wired, so the
-flip is not a two-crate commit; see "S3 attempt 1: BLOCKED" under section 8 for
-the findings + corrected S3a/S3b sequencing. The collector stays gated (default
-OFF, S2-isolated); no unsound flip was landed.** The enabling representation
+behind `unsafe-arena`, Miri-gated, NOT yet wired)**, and **S3a (the scheduler
+arena seam -- each `ProcessHeap` owns a per-process young `Region`, the scheduler
+sets/clears the `current_arena` thread-local on context-IN/OUT; SAFE + INERT
+with the flip OFF) are LANDED**. **S3b (the atomic cons-ownership flip +
+boxed-trace reclamation) is the next step, now UNBLOCKED by S3a.** The
+S3-attempt-1 findings + the corrected S3a/S3b sequencing are recorded under
+section 8. The collector stays gated (default OFF, S2-isolated); no unsound flip
+has landed -- S3a is behaviour-identical (the per-process `Region` is allocated
+but unused; the RAII cons path is unchanged). The enabling representation
 (N3 step 4, ADR 0013)
 and the allocation substrate (the C4 slab pool, default-on) are both LANDED;
 this doc specifies the collection half -- the whole-VM ownership flip
@@ -746,7 +749,8 @@ primitives + the GC entry points" framing above **understates S3 by an entire
 prerequisite chunk**, and that throwing the flip in its current scope produces an
 unsound VM that fails every S3 gate. The flip was NOT landed; the collector stays
 gated (default OFF, S2-isolated). The findings, so the next attempt sequences the
-missing pieces first:
+missing pieces first (finding 1 -- the scheduler arena seam -- is now BUILT as
+S3a; findings 2 + 3 remain S3b's coupled work):
 
 1. **The `current_arena` seam is never set on context-in.** Section 5's whole
    model rests on the scheduler setting a per-process `current_arena` (a live
@@ -803,24 +807,48 @@ missing pieces first:
 
 **Corrected sequencing (the flip is NOT a single two-crate commit):**
 
-- **S3a -- Scheduler arena seam (SAFE-ish, `dreamvm-sched` + `dreamvm-gc`).**
-  Give `ProcessHeap` a real per-process young `Region` (behind `unsafe-arena`).
-  Wire the scheduler context-switch to set `current_arena` to the running
-  process's `Region` on context-in and clear it on context-out. `Term::cons`
-  consults it; with the flip still OFF this is inert (the marker changes nothing,
-  exactly as S1 is inert). This is the precondition the design's section 5
-  presupposes and that was never built. Crosses the two-crate boundary -- it is
-  the reason S3 is not a `dreamvm-term`+`dreamvm-gc`-only commit.
-- **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE).** Only
-  after S3a: cons `Drop` no-op / `Clone` word-copy / `cons` arena-alloc /
-  `copy_into` evacuate, `gc_minor`/`gc_major` Cheney scan over the `Region`, AND
-  the boxed-payload reclamation the no-op `Drop` strands (the section-2.2.7 boxed
-  pass that fires `ResourceDropHook` for dead boxed heads -- which the current
-  snapshot filter cannot host). This couples what the roadmap split as S3+S4,
-  because the no-op cons `Drop` makes the boxed pass a *correctness* requirement,
-  not a perf follow-on.
+- **S3a -- Scheduler arena seam (SAFE, INERT, `dreamvm-sched` + `dreamvm-gc` +
+  `dreamvm-term`). DONE.** `ProcessHeap` gained a real per-process young
+  `Region` field (behind `unsafe-arena`, `heap.rs`) and a `young_region_ptr` /
+  `install_arena` pair; `dreamvm_gc::exit_arena` is the paired clear. The
+  `dreamvm-term` `current_arena` thread-local (`arena.rs`) was widened from the
+  S1 presence bool to a type-erased `Cell<*mut ()>` with public
+  `set_current_arena` / `clear_current_arena` / `current_arena_ptr` (layer 4
+  cannot name the layer-6 `Region`, so the pointer is opaque; the `copy_into`
+  scope guard now saves/restores the pointer with a non-null sentinel so a
+  `copy_into` nested in a slot composes). The scheduler run loop
+  (`run_loop/mod.rs`) calls `proc.heap.install_arena()` on context-IN (before
+  `ProcessBifCtx` takes the `&mut self.table` borrow) and `dreamvm_gc::exit_arena()`
+  on context-OUT (after the dispatch block releases it), bracketing the slot
+  exactly as `set_current_pid` / `clear_current_pid` do. **INERT with the flip
+  OFF**: `cons_alloc` does not consult `current_arena`, so the live VM allocates
+  cons via the RAII slab pool unchanged and the `Region` stays empty (an explicit
+  `installed_arena_is_inert_with_flip_off` test asserts this); with `unsafe-arena`
+  OFF in the default build, `install_arena`/`exit_arena` are no-ops and the heap
+  carries no extra field, so the default build is byte-identical. This is the
+  precondition the design's section 5 presupposes and that the S3-attempt-1
+  analysis found was never built; it crosses the three-crate boundary, which is
+  why S3 was never a `dreamvm-term`+`dreamvm-gc`-only commit. *Oracle: the
+  arena round-trip + per-process + inert seam tests (Miri-green under the
+  feature) + the full `cargo test --workspace` differential suite unchanged
+  (behaviour-identical).*
+- **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE). NEXT
+  -- now unblocked.** On top of S3a: cons `Drop` no-op / `Clone` word-copy /
+  `cons` arena-alloc (teach `cons_alloc` to consult the now-installed
+  `current_arena` -- the deref side lives in `dreamvm-gc`, which can name
+  `Region`) / `copy_into` evacuate, `gc_minor`/`gc_major` Cheney scan over the
+  per-process `Region` (S3a's field), AND the boxed-payload reclamation the
+  no-op `Drop` strands (the section-2.2.7 boxed pass that fires
+  `ResourceDropHook` for dead boxed heads -- which the current snapshot filter
+  cannot host). This couples what the roadmap split as S3+S4, because the no-op
+  cons `Drop` makes the boxed pass a *correctness* requirement, not a perf
+  follow-on. One sharp edge S3a leaves for S3b: the installed `Region` pointer
+  must stay valid for the slot, so once `cons_alloc` derefs it, the process's
+  `ProcessHeap` must not move between context-IN and context-OUT (the
+  `ProcessTable` entry is pinned for the slot; confirm no slot-time table
+  reallocation moves a live `Process`).
 
-S2 stays the banked, green, isolated outcome until S3a lands the seam.
+S2 + S3a are the banked, green, isolated outcome until S3b lands the flip.
 
 - **S4 -- Boxed liveness via the trace (perf, optional).** Replace the boxed
   `=:=` HashSet with the reach-set the cons trace already produces. Pure perf;

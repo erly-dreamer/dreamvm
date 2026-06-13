@@ -507,6 +507,21 @@ impl Scheduler {
             1,
         );
 
+        // C4 copying-collector S3a -- context-IN: install the running process's
+        // young cons `Region` as this scheduler thread's `current_arena`, so
+        // that every `Term::cons` during the slot bumps the process's arena once
+        // the S3b ownership flip wires `cons_alloc` to consult it (design
+        // section 5; the seam the S3-BLOCKED analysis found was never built).
+        // Set here -- before `proc_ctx` takes the `&mut self.table` borrow --
+        // and cleared on context-OUT after the dispatch block releases it,
+        // bracketing the slot exactly as `set_current_pid`/`clear_current_pid`
+        // do. Inert with the flip OFF (`cons_alloc` ignores the arena; with the
+        // `unsafe-arena` feature OFF in the default build, `install_arena` is a
+        // no-op) -- the live VM is byte-identical.
+        if let Some(proc) = self.table.get_mut(&erl_pid) {
+            proc.heap.install_arena();
+        }
+
         // Drive the process for one slot via the dispatcher.
         // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
         // process table. The block scope ensures `proc_ctx` (and thus the
@@ -648,6 +663,13 @@ impl Scheduler {
                 slot_elapsed,
             )
         };
+        // C4 copying-collector S3a -- context-OUT: clear `current_arena` now the
+        // dispatch block has released its `&mut self.table` borrow. The
+        // process's `Region` pointer must not outlive the slot (the table may
+        // mutate between slots); the no-arena state is the design's `Box`-RAII
+        // fallback for a `Term::cons` outside any process slot. Inert with the
+        // flip OFF / a no-op with the feature OFF.
+        dreamvm_gc::exit_arena();
         for dm in loaded_modules {
             self.register_module(dm);
         }
