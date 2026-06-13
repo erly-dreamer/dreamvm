@@ -236,6 +236,33 @@ impl CodePath {
         read_entry_from_zip(bytes, &entry)
     }
 
+    /// Read an arbitrary file from the primary archive given its virtual path.
+    ///
+    /// Unlike [`CodePath::read_module_bytes`], this serves *any* in-archive
+    /// entry (e.g. a `.app` resource), not just `<module>.beam`. The
+    /// `virtual_path` is the value [`CodePath::where_is_file`] returns for an
+    /// archive-resident file: `<archive_file>/<in_archive_entry>` (for example
+    /// `<escript>/rebar/ebin/rebar.app`). DREAM strips the archive-file prefix
+    /// and reads the remainder from the ZIP central directory.
+    ///
+    /// Returns `None` if there is no primary archive, if `virtual_path` does
+    /// not live under the archive path, or if the entry is absent from the ZIP.
+    ///
+    /// This is the read side of `erl_prim_loader:read_file/1` for the primary
+    /// archive: OTP's `application_controller:prim_consult/1` resolves a `.app`
+    /// via `code:where_is_file/1` then reads it through `erl_prim_loader`, which
+    /// is archive-aware. DREAM routes the archive case here.
+    pub fn read_file_from_primary_archive(&self, virtual_path: &Path) -> Option<Vec<u8>> {
+        let (archive_path, bytes) = self.primary_archive.as_ref()?;
+        let suffix = virtual_path.strip_prefix(archive_path).ok()?;
+        let entry = suffix.to_string_lossy();
+        let entry = entry.trim_start_matches('/');
+        if entry.is_empty() {
+            return None;
+        }
+        read_entry_from_zip(bytes, entry)
+    }
+
     /// The current code path as an ordered slice (front = highest precedence).
     ///
     /// OTP: `code:get_path/0` (`code.erl:1065`).
@@ -888,6 +915,27 @@ mod tests {
         buf
     }
 
+    /// Build an in-memory ZIP from explicit `(entry_path, content)` pairs, so
+    /// tests can place arbitrary resources (e.g. a `.app`) at any path inside
+    /// the archive, not just `<app>/ebin/<module>.beam`.
+    fn make_zip_with_files(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut buf);
+            let mut zip = zip::ZipWriter::new(cursor);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (path, content) in entries {
+                zip.start_file((*path).to_string(), opts)
+                    .expect("start_file");
+                zip.write_all(content).expect("write_all");
+            }
+            zip.finish().expect("finish");
+        }
+        buf
+    }
+
     #[test]
     fn collect_ebin_dirs_from_zip_finds_app_ebin_dirs() {
         let zip_bytes = make_zip_bytes(&[
@@ -945,6 +993,48 @@ mod tests {
             bytes.as_deref(),
             Some(fake_beam as &[u8]),
             "read_module_bytes must return archive bytes"
+        );
+    }
+
+    #[test]
+    fn read_file_from_primary_archive_serves_non_beam_resource() {
+        // An escript archive carries a `.app` resource alongside its `.beam`
+        // modules. `application:load/1` resolves it via `where_is_file` then
+        // reads it through `erl_prim_loader:read_file/1`. The archive case
+        // must serve the bytes the same way module reads do.
+        let app_resource = b"{application,rebar,[{env,[{providers,[a,b]}]}]}.";
+        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", b"BEAM")]);
+        // make_zip_bytes only writes <app>/ebin/<mod>.beam; build a second zip
+        // that also has the .app entry by hand via the same helper shape.
+        let zip_with_app = make_zip_with_files(&[
+            ("rebar/ebin/rebar3.beam", b"BEAM"),
+            ("rebar/ebin/rebar.app", app_resource),
+        ]);
+        let _ = zip_bytes; // keep the simple fixture available for clarity
+
+        let archive_path = PathBuf::from("/fake/escript/rebar3");
+        let mut code_path = CodePath::new();
+        code_path.set_primary_archive(archive_path.clone(), zip_with_app);
+
+        // `where_is_file` resolves the .app to a virtual path under the archive.
+        let resolved = code_path
+            .where_is_file("rebar.app")
+            .expect("where_is_file must resolve the .app inside the primary archive");
+        assert!(resolved.to_string_lossy().contains("rebar.app"));
+
+        // `read_file_from_primary_archive` on that virtual path returns bytes.
+        let bytes = code_path.read_file_from_primary_archive(&resolved);
+        assert_eq!(
+            bytes.as_deref(),
+            Some(app_resource as &[u8]),
+            "read_file_from_primary_archive must return the .app resource bytes"
+        );
+
+        // A path outside the archive yields None (not a virtual entry).
+        assert!(
+            code_path
+                .read_file_from_primary_archive(Path::new("/etc/hosts"))
+                .is_none()
         );
     }
 

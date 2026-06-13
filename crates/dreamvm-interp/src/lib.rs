@@ -2732,6 +2732,39 @@ fn dispatch_erl_prim_loader(
         // Same delegation pattern as read_file_info.
         ("list_dir", 1) => delegate_to_prim_file("list_dir", &[args[0].clone()]),
 
+        // erl_prim_loader:read_file(Filename) -> {ok, Bin} | error
+        //
+        // OTP's `application_controller:prim_consult/1` reads an app's `.app`
+        // resource through `erl_prim_loader:read_file/1` after resolving its
+        // path with `code:where_is_file/1` (`application_controller.erl:1521,
+        // 1533-1534`). For an escript-packaged app (rebar3) the resolved path
+        // is a *virtual* path under the primary archive --
+        // `<escript>/rebar/ebin/rebar.app` -- which has no filesystem entry.
+        // OTP's `erl_prim_loader` is archive-aware and reads it from the open
+        // primary-archive zip; DREAM stores the archive bytes on `CodePath`
+        // (via `set_primary_archive/4`), so we serve the same bytes here.
+        //
+        // Only the primary-archive case is intercepted. A path that does not
+        // live under the registered archive returns `None`, falling through to
+        // OTP's `erl_prim_loader.beam` for real on-disk files (which reads via
+        // `prim_file:read_file/1` -- `erl_prim_loader.erl:721`).
+        //
+        // Without this, `application:load(rebar)` cannot read `rebar.app`,
+        // the `rebar` application's env is never populated, and rebar3's
+        // `{ok, Providers} = application:get_env(rebar, providers)` in
+        // `rebar3:run_aux/2` badmatches `undefined`.
+        ("read_file", 1) => {
+            let path = term_to_path_string(&args[0])?;
+            let virtual_path = std::path::Path::new(&path);
+            let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
+            // `None` (not an archive-resident path) falls through to OTP's
+            // `erl_prim_loader.beam`, which reads real on-disk files.
+            cp_guard
+                .as_deref()
+                .and_then(|cp| cp.read_file_from_primary_archive(virtual_path))
+                .map(|bytes| Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
+        }
+
         // erl_prim_loader:set_primary_archive(File, ArchiveBin, FileInfo, ParserFun)
         //     -> {ok, [EbinDirCharlist...]}
         //

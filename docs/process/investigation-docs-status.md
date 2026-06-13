@@ -29,7 +29,7 @@ authority for open work.
 | `phoenix-feature-investigation.md` | PARTIAL | Telemetry per-span, session cookie, Tracker race: closed. Open: Phoenix Channels raw WS probe, Ecto/DBConnection, `code_change/3` callback. Priority ranking remains valid for the open items. |
 | `ranch-verify-investigation.md` | RESOLVED | B1/B2/B3 closed. Ranch 2.2.0 echo round-trip re-run post Chain-A: PASS end-to-end on DREAM (real ranch lib + committed `ranch_acceptor_model_echo` fixture on the regular gate). No additional BIF gaps. Cowboy follow-on (`decode_packet/3`) remains valid forward-looking context. |
 | `rebar3-cliff-4-investigation.md` | RESOLVED | All cliff-#4 items green. `rebar3_cliff4_post_compile` probe on regular gate. |
-| `rebar3-empirical-investigation.md` | PARTIAL | Five of nine cliff items closed (see [CLOSED] tags). `{ok, rebar3_loaded}` probe is green. Open: `use_stdio`, `inets/httpc`, `rebar3 shell` interactive REPL, `zip` compressed. Use as the current rebar3 cliff map. |
+| `rebar3-empirical-investigation.md` | PARTIAL | `dream escript rebar3 version` runs to completion (`rebar 3.25.1 on Erlang/OTP 29`); `run_aux/2` cliff closed via `erl_prim_loader:read_file/1` primary-archive serving. Open: a PERF cliff (app-load `erl_scan` loop, ~90s), `use_stdio`, `inets/httpc`, `rebar3 shell` interactive REPL, `zip` compressed. Use as the current rebar3 cliff map. |
 | `tracker-noproc-investigation.md` | RESOLVED | Fix A (front-of-queue spawn ordering) applied by "sched: close tracker-noproc race via front-of-queue spawn ordering". `g1b_liveview_mounts_over_https` passes in 3-daemon cluster. |
 | `user-drv-remsh-investigation.md` | RESOLVED | All 4 phases landed (Phase A: dreamvm_user_io; Phase B: sync io_request; Phase C: io:get_line/get_chars; Phase D: -remsh passthrough). `erl -remsh dream@host` target-node role fully functional. |
 
@@ -58,10 +58,14 @@ The two PARTIAL docs carry live open work:
 1. `phoenix-feature-investigation.md` -- Phoenix Channels raw WS probe,
    Ecto/DBConnection, `code_change/3` callback.
 2. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
-   interactive shell, zip compressed mode remain as open cliffs. `dream escript
-   rebar3` now launches rebar3's own code; `erlang:phash/2` landed (clears
-   `dict:store/3` in `init_config/0`), so the next cliff is
-   `{badmatch,undefined}` in `rebar3:run_aux/2`.
+   interactive shell, zip compressed mode remain as open cliffs.
+   `dream escript rebar3 version` now runs to completion (`rebar 3.25.1 on
+   Erlang/OTP 29`): `erlang:phash/2` cleared `init_config/0`, and
+   `erl_prim_loader:read_file/1` serving the primary archive cleared the
+   `{badmatch,undefined}` in `rebar3:run_aux/2` (`application:load(rebar)`
+   now populates the `rebar` env). The next cliff is a PERFORMANCE one --
+   app loading drives an `erl_scan`/`erl_anno` tight loop (~90s for
+   `version`).
 
 The cowboy follow-on (`erlang:decode_packet/3`) noted in the now-RESOLVED
 `ranch-verify-investigation.md` remains valid forward-looking context for a

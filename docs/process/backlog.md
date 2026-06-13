@@ -554,8 +554,13 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   (`code_path.rs` Case 4), `halt/N` first-writer-wins exit code
   (`maybe_arm_halt_drain`), launcher quiet-mode (`QUIET_LAUNCHER`). `rebar3`
   now launches end-to-end; `erlang:phash/2` landed (clears `dict:store/3` in
-  `init_config/0`), so the next cliff is `{badmatch,undefined}` in
-  `rebar3:run_aux/2` (see `rebar3-empirical-investigation.md`). Then -> CB-3
+  `init_config/0`); `erl_prim_loader:read_file/1` now serves the primary
+  archive (clears `application:load(rebar)` -> `application:get_env(rebar,
+  providers)` -> the `{badmatch,undefined}` in `rebar3:run_aux/2`), so
+  `dream escript rebar3 version` runs to completion (`rebar 3.25.1 on
+  Erlang/OTP 29`). Next cliff is a PERF cliff: app-loading drives an
+  `erl_scan`/`erl_anno` tight loop that takes ~90s for `version` (see
+  `rebar3-empirical-investigation.md`). Then -> CB-3
   Elixir release-bundle boot (IO side unblocked;
   unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch

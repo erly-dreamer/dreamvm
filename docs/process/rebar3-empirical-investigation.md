@@ -3,13 +3,15 @@
 <!-- STATUS: PARTIAL -->
 <!-- All items marked [CLOSED] in the "Cliff summary" table are confirmed
      closed: set_primary_archive, file:consult, compile:file/2,
-     beam_lib:chunks + .app write/consult + DAG term_to_binary.
-     The live re-probe {ok, rebar3_loaded} is green.
-     Remaining open: open_port use_stdio (cliff 5), inets/httpc for
-     online dep fetch (cliff 6), io_server Phases B-D for rebar3 shell
-     (cliff 7, Phase C landed but interactive REPL may need more work),
-     zip compressed mode (cliff 9).
-     Verified current for the open items. -->
+     beam_lib:chunks + .app write/consult + DAG term_to_binary, phash/2,
+     and the run_aux/2 {badmatch,undefined} (erl_prim_loader:read_file/1
+     archive serving). `dream escript rebar3 version` runs to completion
+     (rebar 3.25.1 on Erlang/OTP 29).
+     Remaining open: a PERF cliff (app-load erl_scan loop, ~90s for
+     `version`), open_port use_stdio (cliff 5), inets/httpc for online
+     dep fetch (cliff 6), io_server Phases B-D for rebar3 shell (cliff 7,
+     Phase C landed but interactive REPL may need more work), zip
+     compressed mode (cliff 9). Verified current for the open items. -->
 <!-- Groomed: 2026-06-13 -->
 
 **STATUS: PARTIAL (verified current for open items)**
@@ -43,19 +45,55 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
   binaries / maps / pids / the rebar3 dict key shapes (`rebar3`,
   `{default_formatters, []}`). `phash2` is verified non-regressed.
 
-- **NEXT CLIFF: `{badmatch,undefined}` in `rebar3:run_aux/2`.** With `phash/2`
-  landed, rebar3 now clears `init_config/0` and `dict:store/3` end-to-end and
-  reaches `rebar3:run_aux/2`. There it raises `{badmatch,undefined}`; the
-  diagnostic stack is `[{rebar3,run_aux,2},{rebar3,main,1},{escript,run,2},
-  {escript,start,1},...]` (no inner frame -- the failing match is inside
-  `run_aux/2`). Candidate sources, in source order
-  (`apps/rebar/src/rebar3.erl::run_aux/2`): the leading
-  `case code:ensure_loaded(prim_tty) of {module,_}|{error,_}` (a bare
-  `undefined` return would badmatch), or one of the `rebar_state:get/3` /
-  `application:get_env/3` / `rebar_state:current_app/1` results being matched
-  against a non-`undefined` pattern. This is a fresh chunk, not part of the
-  phash work; re-probe with `DIAGNOSTIC=1 dream escript <rebar3> version` and
-  instrument `run_aux/2` to localise the exact match.
+- **`{badmatch,undefined}` in `rebar3:run_aux/2`. [CLOSED 2026-06-13]** With
+  `phash/2` landed, rebar3 cleared `init_config/0` and `dict:store/3`
+  end-to-end and reached `rebar3:run_aux/2`, where it raised
+  `{badmatch,undefined}` (stack `[{rebar3,run_aux,2},{rebar3,main,1},
+  {escript,run,2},{escript,start,1},...]`, no inner frame). The failing match
+  is `{ok, Providers} = application:get_env(rebar, providers)`
+  (`apps/rebar/src/rebar3.erl:182`). `application:get_env/2` returned
+  `undefined` because the `rebar` application's env was never populated.
+
+  ROOT CAUSE -- archive-resident `.app` read gap. `rebar3:start_and_load_apps/1`
+  calls `application:load(rebar)` (`rebar3.erl:409`). OTP's
+  `application_controller:make_appl/1` resolves the `.app` via
+  `code:where_is_file("rebar.app")` then reads it with
+  `erl_prim_loader:read_file/1` (NOT `file:consult`) inside `prim_consult/1`
+  (`application_controller.erl:1517,1521,1533-1534`). For the escript-packaged
+  rebar3, `where_is_file` returns a *virtual* path under the primary archive
+  (`<escript>/rebar/ebin/rebar.app`) -- DREAM already resolved this via the
+  primary-archive scan in `CodePath::where_is_file`. But DREAM's
+  `dispatch_erl_prim_loader` had no `read_file/1` arm, so the virtual path fell
+  through to OTP's `erl_prim_loader.beam`, which tried to `prim_file:read_file`
+  a path with no filesystem entry -> `error` -> `prim_consult` returned
+  `{error, enoent}` -> `make_appl` failed -> `application:load(rebar)` returned
+  `{error,...}` (ignored via `_ =`) -> the `rebar` env was empty ->
+  `get_env(rebar, providers)` returned `undefined` -> badmatch.
+
+  FIX. Added `CodePath::read_file_from_primary_archive/1` (reads an arbitrary
+  in-archive entry, not just `<module>.beam`, from the stored zip bytes) and an
+  `("read_file", 1)` arm in `dispatch_erl_prim_loader` that serves the primary
+  archive for archive-resident virtual paths and returns `None` (fall through
+  to `erl_prim_loader.beam`) for real on-disk files. OTP-faithful: returns
+  `{ok, Bin}` exactly as `erl_prim_loader:read_file/1`
+  (`erts-17.0.1/src/erl_prim_loader.erl:295-298,721`). With the fix,
+  `application:load(rebar)` populates the env, `get_env(rebar, providers)`
+  returns `{ok, [...]}`, and `dream escript rebar3 version` runs to completion:
+  `rebar 3.25.1 on Erlang/OTP 29 Erts 17.0.1` (exit 0). Regression:
+  `crates/dreamvm-code-server/src/code_path.rs::read_file_from_primary_archive_serves_non_beam_resource`
+  (real in-memory zip with a `.app` entry; round-trips `where_is_file` ->
+  `read_file_from_primary_archive`).
+
+- **NEXT CLIFF: app-loading PERFORMANCE (not a crash).** `rebar3 version` now
+  succeeds but takes ~90s. The wall time is spent in an `erl_scan` /
+  `erl_anno:new` / `lists:reverse` / `list_to_atom` tight loop while the
+  application controller loads rebar3's many dependency apps (a single
+  `application:load_application/1` was observed taking ~36s). This is a
+  dispatch/scan throughput cliff, not a missing BIF -- the same loop the
+  documented v0.6 dispatch-loop perf work targets. Re-probe with
+  `DREAM_LOG=dreamvm_interp::dispatch=trace` to confirm the hot loop; the fix
+  belongs in the interpreter dispatch fast-path, not in a new BIF. No
+  correctness gap remains in the `rebar3 version` path.
 
 ---
 
