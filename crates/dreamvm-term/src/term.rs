@@ -1374,21 +1374,24 @@ impl std::fmt::Display for Term {
     ///
     /// ## Pid format
     ///
-    /// `<creation.id.serial>`, where `creation` = the node creation counter
-    /// (channel number), `id` = pid number, `serial` = pid serial.
+    /// `<channel_no.id.serial>`, where `channel_no` is `0` for a local pid
+    /// (`pid_channel_no` -> `ERST_INTERNAL_CHANNEL_NO`, NOT the creation),
+    /// `id` = pid number, `serial` = pid serial. See `display_channel_no`.
     /// OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case
     /// (line ~509): `<channel_no.pid_number.pid_serial>`.
     ///
     /// ## Ref format
     ///
-    /// `#Ref<creation.ids[n-1]...ids[0]>` -- creation first, then ids in
+    /// `#Ref<channel_no.ids[n-1]...ids[0]>` -- channel number first (`0` for a
+    /// local ref, NOT the creation; see `display_channel_no`), then ids in
     /// high-to-low order.
     /// OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case
     /// (line ~498).
     ///
     /// ## Port format
     ///
-    /// `#Port<creation.id>`.
+    /// `#Port<channel_no.id>` -- `channel_no` is `0` for a local port (NOT the
+    /// creation; see `display_channel_no`).
     /// OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case
     /// (line ~521).
     ///
@@ -1430,6 +1433,40 @@ impl std::fmt::Display for Term {
     /// produced by OTP.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         display_term(self, f)
+    }
+}
+
+/// The OTP shell channel number for a pid / port / ref in the **table-free**
+/// `Display` path.
+///
+/// OTP's printer (`erts/emulator/beam/erl_printf_term.c` REF_DEF / PID_DEF /
+/// PORT_DEF) emits `ref_channel_no(wobj)` / `pid_channel_no` / `port_channel_no`
+/// in the leading slot, **not** the term's creation. For an internal (local)
+/// term those macros resolve to `internal_channel_no(x)` ==
+/// `ERST_INTERNAL_CHANNEL_NO` == `0` regardless of the node's creation
+/// (`erl_node_container_utils.h:114`, `erl_node_tables.h:71`). A distributed
+/// node keeps a non-zero creation (`erts_this_node->creation`) yet its own
+/// local terms still print channel `0` -- confirmed against OTP 29.0.1:
+/// `make_ref()` on `name@host` (creation != 0) prints `#Ref<0....>`.
+///
+/// The earlier code printed `creation` here on the false premise
+/// "channel_no == creation"; that diverges from OTP the moment a local term
+/// carries a non-zero creation (any distributed node).
+///
+/// `Term`'s `Display` is a **table-free** trait impl (scope doc: no reachable
+/// `NodeIndexTable`), so it can only recognise the local node via the
+/// `nonode@nohost` sentinel -- which is exactly every term a non-distributed
+/// VM can construct, and the only case Display renders in practice. The dense
+/// node-index for a *remote* term lives in the per-node table and is recovered
+/// by the table-backed `erlang:ref_to_list/1` / `pid_to_list/1` /
+/// `port_to_list/1` BIFs, which are the authoritative user-facing forms; the
+/// table-free fallback for a non-sentinel node is the raw creation (best-effort
+/// debug output, never claimed byte-faithful for remote terms).
+fn display_channel_no(node: &erly_symbols::Atom, creation: u32) -> u32 {
+    if node.as_str() == "nonode@nohost" {
+        0
+    } else {
+        creation
     }
 }
 
@@ -1555,18 +1592,23 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 
         // --- pid ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case (line ~509):
-        // `<channel_no.pid_number.pid_serial>` where channel_no = creation.
+        // `<channel_no.pid_number.pid_serial>` where `channel_no = pid_channel_no(wobj)`
+        // -- `0` for a local pid, NOT the creation. See `display_channel_no`.
         ReprView::Pid(p) => {
             let ip = p.inner();
-            write!(f, "<{}.{}.{}>", ip.creation(), ip.id(), ip.serial())
+            let chan = display_channel_no(ip.node(), ip.creation());
+            write!(f, "<{}.{}.{}>", chan, ip.id(), ip.serial())
         }
 
         // --- ref ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case (line ~498):
-        // `#Ref<channel_no.ids[n-1]...ids[0]>` (creation first, then ids high-to-low).
+        // `#Ref<channel_no.ids[n-1]...ids[0]>` where `channel_no = ref_channel_no(wobj)`
+        // -- `0` for a local ref, NOT the creation -- then ids high-to-low. See
+        // `display_channel_no`.
         ReprView::Ref(r) => {
             let ir = r.inner();
-            write!(f, "#Ref<{}", ir.creation())?;
+            let chan = display_channel_no(ir.node(), ir.creation());
+            write!(f, "#Ref<{chan}")?;
             // ids() returns the significant slice; OTP prints from highest index
             // to lowest (high-to-low order per erl_printf_term.c line 503:
             // `for (i = ref_no_numbers-1; i >= 0; i--)`).
@@ -1578,10 +1620,12 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 
         // --- port ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case (line ~521):
-        // `#Port<channel_no.id>` where channel_no = creation.
+        // `#Port<channel_no.id>` where `channel_no = port_channel_no(wobj)` -- `0`
+        // for a local port, NOT the creation. See `display_channel_no`.
         ReprView::Port(p) => {
             let ip = p.inner();
-            write!(f, "#Port<{}.{}>", ip.creation(), ip.id())
+            let chan = display_channel_no(ip.node(), ip.creation());
+            write!(f, "#Port<{}.{}>", chan, ip.id())
         }
 
         // --- fun ---
@@ -2298,7 +2342,8 @@ mod display_tests {
     }
 
     // --- pid ---
-    // OTP source: erl_printf_term.c PID_DEF: "<creation.id.serial>".
+    // OTP source: erl_printf_term.c PID_DEF: "<channel_no.id.serial>" where
+    // `channel_no = pid_channel_no` -- 0 for a local pid, not the creation.
     #[test]
     fn display_pid_format() {
         let node_atom = "nonode@nohost"
@@ -2306,12 +2351,13 @@ mod display_tests {
             .expect("valid atom");
         let inner = erly_symbols::Pid::new(node_atom, 42, 7, 0);
         let t = Term::from(crate::Pid::new(inner));
-        // creation=0, id=42, serial=7
+        // local node, id=42, serial=7 -> channel 0
         assert_eq!(display(&t), "<0.42.7>");
     }
 
     // --- ref ---
-    // OTP source: erl_printf_term.c REF_DEF: "#Ref<creation.ids[n-1]...ids[0]>".
+    // OTP source: erl_printf_term.c REF_DEF: "#Ref<channel_no.ids[n-1]...ids[0]>"
+    // where `channel_no = ref_channel_no` -- 0 for a local ref, not the creation.
     #[test]
     fn display_ref_format() {
         let node_atom = "nonode@nohost"
@@ -2319,12 +2365,13 @@ mod display_tests {
             .expect("valid atom");
         let inner = erly_symbols::Ref::new(node_atom, 0, &[1, 2, 3]).expect("valid ref");
         let t = Term::from(crate::Ref::new(inner));
-        // creation=0, ids=[1,2,3] printed high-to-low: 3.2.1
+        // local node, ids=[1,2,3] printed high-to-low: 3.2.1 -> channel 0
         assert_eq!(display(&t), "#Ref<0.3.2.1>");
     }
 
     // --- port ---
-    // OTP source: erl_printf_term.c PORT_DEF: "#Port<creation.id>".
+    // OTP source: erl_printf_term.c PORT_DEF: "#Port<channel_no.id>" where
+    // `channel_no = port_channel_no` -- 0 for a local port, not the creation.
     #[test]
     fn display_port_format() {
         let node_atom = "nonode@nohost"
@@ -2332,8 +2379,89 @@ mod display_tests {
             .expect("valid atom");
         let inner = erly_symbols::Port::new(node_atom, 5, 0);
         let t = Term::from(crate::Port::new(inner));
-        // creation=0, id=5
+        // local node, id=5 -> channel 0
         assert_eq!(display(&t), "#Port<0.5>");
+    }
+
+    // --- channel_no is 0 for a LOCAL term regardless of creation ---
+    //
+    // The exact BEAM-compat divergence this fixes: a local ref/pid/port carries
+    // the running node's creation (non-zero once the node distributes:
+    // `erts_this_node->creation`). OTP's printer still emits channel `0` for any
+    // local term -- `ref_channel_no` -> `internal_channel_no` -> the constant
+    // `ERST_INTERNAL_CHANNEL_NO` (== 0), `erl_node_container_utils.h:114` +
+    // `erl_node_tables.h:71`. The earlier code printed `creation` in the channel
+    // slot, so a non-zero-creation local term would diverge.
+    //
+    // Differential vs live OTP 29.0.1 (`make_ref()` on a distributed node with
+    // creation != 0):
+    //   1> R = make_ref().  %% node 'name@host', creation 1781336009
+    //   #Ref<0.584969421.3428581377.228622>   %% channel 0, NOT the creation
+    //
+    // We exercise the rule directly with a non-zero creation on the local
+    // sentinel node, which is what `display_channel_no` keys locality off in the
+    // table-free Display path.
+    #[test]
+    fn display_local_ref_channel_is_zero_despite_nonzero_creation() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        // creation = 5 (non-zero) -- OTP still prints channel 0 for a local ref.
+        let inner = erly_symbols::Ref::new(node_atom, 5, &[1, 2, 3]).expect("valid ref");
+        let t = Term::from(crate::Ref::new(inner));
+        assert_eq!(
+            display(&t),
+            "#Ref<0.3.2.1>",
+            "a local ref prints channel 0, never the creation"
+        );
+    }
+
+    #[test]
+    fn display_local_pid_channel_is_zero_despite_nonzero_creation() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        // creation = 7 (non-zero) -- OTP still prints channel 0 for a local pid.
+        let inner = erly_symbols::Pid::new(node_atom, 42, 7, 7);
+        let t = Term::from(crate::Pid::new(inner));
+        assert_eq!(
+            display(&t),
+            "<0.42.7>",
+            "a local pid prints channel 0, never the creation"
+        );
+    }
+
+    #[test]
+    fn display_local_port_channel_is_zero_despite_nonzero_creation() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        // creation = 9 (non-zero) -- OTP still prints channel 0 for a local port.
+        let inner = erly_symbols::Port::new(node_atom, 5, 9);
+        let t = Term::from(crate::Port::new(inner));
+        assert_eq!(
+            display(&t),
+            "#Port<0.5>",
+            "a local port prints channel 0, never the creation"
+        );
+    }
+
+    // The Display path must stay ASCII-only (the `Inspect.Reference` non-ASCII
+    // discipline): every byte of a ref's printed form is in 0x20..0x7e, so
+    // Elixir's `Inspect.Reference` (`#Ref` -> `IO.iodata_to_binary`) never trips
+    // the > 255 codepoint ArgumentError.
+    #[test]
+    fn display_ref_is_ascii_only() {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        let inner = erly_symbols::Ref::new(node_atom, 0, &[1, 2, 3]).expect("valid ref");
+        let t = Term::from(crate::Ref::new(inner));
+        let s = display(&t);
+        assert!(
+            s.is_ascii(),
+            "reference Display must be ASCII-only, got: {s:?}"
+        );
     }
 
     // --- float ---

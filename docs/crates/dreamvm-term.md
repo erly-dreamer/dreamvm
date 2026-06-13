@@ -171,7 +171,16 @@ identity remains in erly.
     `Eq`/`Ord`/`Hash`/`Display`). `Ref` was always boxed (160-bit ids, as
     OTP boxes refs). The N2 `NodeIndexTable` pack/unpack helpers remain for
     the dense-channel-number / `pid_to_list` fix (they key on the packed
-    word independently of the `Term`'s storage).
+    word independently of the `Term`'s storage). The table-free `Display`
+    prints the OTP channel number `0` for a **local** pid/port/ref (the
+    `nonode@nohost` sentinel), matching OTP's `ref_channel_no` /
+    `pid_channel_no` / `port_channel_no` -> `ERST_INTERNAL_CHANNEL_NO` (==0,
+    NOT the creation; `erl_node_container_utils.h:114`); a non-zero creation
+    on a local term still prints channel `0`. The dense node-index for a
+    *remote* term needs the per-node table and is the authoritative
+    `ref_to_list/1` / `pid_to_list/1` / `port_to_list/1` BIFs' job; the
+    table-free `Display` falls back to the raw creation for a non-sentinel
+    node (best-effort debug, never claimed byte-faithful for remote terms).
   - `Resource(ResourceRef)` -- **boxed** (`Boxed::Resource`); opaque
     resource handle (v0.4 P1). Identity-compared; not ETF-serialisable.
     Ranks with references (rank 2) in the term ordering, matching OTP's
