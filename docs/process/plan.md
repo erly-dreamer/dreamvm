@@ -253,29 +253,39 @@ R-series sequencing:
    pre-existing flaky socket-delivery race, fails ~1/3 on the clean base too). Miri
    collector suite 19/0 UB-clean post-fix.
 
-   **The flip STAYS default-OFF on ONE remaining MEASURED reason, now correctly
-   characterised by C8 (9.11.11): `inets_probe` is a CROSS-PROCESS reclaim-UAF --
-   a process holds (via a live cell's interior) a cons pointer into a YOUNG region
-   that ANOTHER process freed.** C8 FALSIFIED C7's relocation-kernel theory: two
-   new reuse-sensitive Miri tests (`old_to_young_edge_is_rewritten_across_
-   consecutive_minor_gcs`, `inets_shaped_churn_survives_consecutive_minor_gcs_with_
-   reuse`) drive the REAL free+reuse machinery across consecutive minor+major GCs
-   and are UB-CLEAN -- the kernel's `evacuate`/`drain_pending`/`visited`-set/
-   forwarding logic is sound under real reuse. A deterministic poison-on-reclaim
-   repro (`DREAMVM_GC_LEAK_POISON`: leak+poison reclaimed slabs) pins the live
-   crash: `op_select_val`'s `=:=` reads `X(0)` -> a cons pointer to a reclaimed
-   cell (`get_list hd is poison src=X(0)`). The crashing process GC'd **exactly
-   ONCE** with the **full 1024-register root extent**, and BOTH GC-time deep
-   verifiers (`verify_no_dangling_young`, `verify_region_has_no_young_pointers`)
-   stay CLEAN -- so the dangling cell was freed by a DIFFERENT process; the kernel
-   never had it in from-space. A cross-boundary copy/lookup aliased a foreign-
-   region pointer into the receiver instead of deep-copying. **Per the arc's
-   discipline (measured + blocked precisely beats a forced unsound default), C4
-   stays default-OFF.** Next chunk **C9** attacks the cross-process aliasing escape
-   with the banked poison+verifier diagnostics (e.g. a node-wide post-GC poison
-   scan to name the copy/lookup path). C8 also banked sound, byte-identical-flip-OFF
-   diagnostics kept on main: `Slab::drop` poison-on-reclaim, the two GC verifiers,
-   the two Miri kernel-soundness guards. C7 earlier landed two sound, byte-identical-flip-OFF
+   **The flip STAYS default-OFF on ONE remaining MEASURED reason. C9 (9.11.12)
+   REFUTED C8's cross-process theory: `inets_probe` is a SINGLE-PROCESS rootset/
+   relocation UAF -- the dangling cell is in a region the crashing process freed
+   by its OWN GC, not another process's.** C9 built an owner-attributing freed-
+   range registry (`record_owner_ranges` at context-in, `set_freeing_owner` around
+   the GC, `Term::first_foreign_cons`) on top of C8's poison tooling; it
+   deterministically attributed the dangling cons to the crashing pid's OWN
+   freeing GC (`freed by id<<32|serial == self`), and the per-field + old-region
+   missed-root scans find NOTHING in any rooted field immediately post-GC -- so it
+   is neither cross-process nor a simple missed root, but a value that survives a
+   slot-boundary GC dangling in pure recursive list code (`httpd_request` /
+   `http_request:headers/3`, the HTTP header parsers). C9 LANDED a real
+   contributing fix: **the parked HO-BIF (`lists:filtermap`/foldl/sort/...)
+   closure-result is now detached off-heap in `handle_sentinel_with_pending_apply_
+   fun`** (an accumulator surviving across reductions must be heap-independent --
+   the SE-10 / signal-detach / io_reply pattern; OTP's copy-on-cross-boundary).
+   This advanced the deterministic poison repro ~28x (the server-side filtermap
+   leak is closed) and exposed the residual on the CLIENT side
+   (`http_request:headers/3`), confirming a deeper systemic slot-boundary
+   rootset/relocation gap in plain recursion that a surgical boundary fix does not
+   close. Differential under the flip remains **53/54** (`inets_probe` SIGSEGVs;
+   no regression on the other 53). Per the arc's discipline (measured + blocked
+   precisely beats a forced unsound default -- a copying-collector UAF is silent
+   corruption), **C4 stays default-OFF.** Next chunk **C10** attacks the residual
+   pure-recursion slot-boundary rootset/relocation gap (the value freed by the
+   process's own GC yet not found in any rooted field post-GC -- candidate: a
+   word-copy escape into a stale/latent Y slot, or an old->young interior the
+   slot-boundary trace's region scan misses). C9 banked sound, byte-identical-flip-
+   OFF, env-gated (`DREAMVM_GC_LEAK_POISON`) diagnostics kept on main: the owner-
+   attributing freed-range registry + `first_foreign_cons` + `scan_old_for_foreign`
+   missed-root scan + per-`op_select_val` crashing-function attribution. C8 had
+   banked: `Slab::drop` poison-on-reclaim, the two GC verifiers, the two Miri
+   kernel-soundness guards (still UB-clean). C7 earlier landed two sound, byte-identical-flip-OFF
    fixes kept on main: (a) a **dead-`cfg` fix** -- `dreamvm-bif-erlang` /
    `dreamvm-interp` never declared `unsafe-arena`, so their flip-gated escapes
    (incl. `route_send`'s cross-sched detach) compiled DEAD even under the flip; now

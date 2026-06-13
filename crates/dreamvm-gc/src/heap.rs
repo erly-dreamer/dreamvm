@@ -359,6 +359,30 @@ impl ProcessHeap {
         dreamvm_term::set_current_arena(self.young_region_ptr());
     }
 
+    /// C9 cross-process leak diagnostic: register this process's live cons-region
+    /// slab address ranges (young + old) under `owner_id` in the global foreign-
+    /// pointer registry, so a per-op check can tell when a pointer in one
+    /// process's registers addresses ANOTHER process's region. Diagnostic-only;
+    /// the scheduler calls it at context-in under `DREAMVM_GC_LEAK_POISON`.
+    #[cfg(feature = "unsafe-arena")]
+    pub fn record_region_ranges(&self, owner_id: u64) {
+        let mut ranges = self.young_region.slab_ranges();
+        ranges.extend(self.old_region.slab_ranges());
+        dreamvm_term::record_owner_ranges(owner_id, &ranges);
+    }
+
+    /// C9 missed-root finder: scan every cell in this process's OLD region for an
+    /// interior (cons head/tail, or boxed interior) that is a dangling cross-
+    /// process / freed-region pointer relative to `self_id`. Returns
+    /// `Some((owner, freed, addr))` for the first hit. This catches a survivor
+    /// cell whose interior young pointer the trace failed to rewrite -- including
+    /// a BOXED interior the cons-only `verify_region_has_no_young_pointers` misses
+    /// -- even when the cell is no longer reachable from any current root field.
+    #[cfg(feature = "unsafe-arena")]
+    pub fn scan_old_for_foreign(&self, self_id: u64) -> Option<(u64, bool, usize)> {
+        crate::collector::scan_region_for_foreign(&self.old_region, self_id)
+    }
+
     /// Allocate a term in the young generation.
     ///
     /// The term is pushed onto the young-generation `Vec`. If the young
@@ -1652,7 +1676,7 @@ mod tests {
         let mut expected_ns: Vec<i64> = (0..ITERS).filter(|n| n % 3 == 0).rev().collect();
         for n in expected_ns.drain(..) {
             let (h, tl) = cur.as_cons().expect("survivor spine cons intact");
-            assert_churn_intact(&h, n);
+            assert_churn_intact(h, n);
             cur = tl.clone();
         }
         assert!(cur.is_nil(), "survivor spine terminates in nil");

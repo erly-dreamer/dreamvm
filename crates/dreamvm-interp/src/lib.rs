@@ -7598,6 +7598,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         use dreamvm_process::PendingApplyFun;
 
+        // C9 copying-collector flip (the inets_probe UAF): a parked HO-BIF
+        // (lists:filtermap / foldl / sort / merge / ...) runs the user closure
+        // across MANY reduction slots, and the per-slot boundary GC reclaims this
+        // process's young region between each closure invocation. The closure's
+        // result is word-copied here out of `x_regs[0]` (under the flip a cons
+        // `Clone` SHARES the arena cell), then accumulated into the continuation's
+        // `out`/`acc` Vec and threaded across every subsequent slot. The
+        // continuation is a GC root, BUT the trace relocates ITS spine to old --
+        // while this independent word-copy keeps pointing at the now-reclaimed
+        // young cell. The same word-copy-escape the slot-boundary detach
+        // (run_loop 9.10 gap 1) and the signal/io_reply boundaries already close.
+        // Detach the result off-heap (heap-independent Box-RAII) so the
+        // accumulated value survives every collection regardless of which heap
+        // GCs. Idempotent + off the cons hot path (one copy per closure result).
+        #[cfg(feature = "unsafe-arena")]
+        let closure_result = closure_result.copy_into(&mut dreamvm_term::Arena::off_heap());
+
         let pending =
             self.process.pending_apply_fun.pop().expect(
                 "handle_sentinel_with_pending_apply_fun: pending_apply_fun stack was empty",
@@ -13419,6 +13436,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let v = eval_operand(src, self.process)?;
+        #[cfg(feature = "unsafe-arena")]
+        if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+            let self_id = ((self.process.pid.inner().id() as u64) << 32)
+                | self.process.pid.inner().serial() as u64;
+            let func = self
+                .cur_module
+                .function_at_ip(self.process.ip)
+                .map(|f| {
+                    format!(
+                        "{}:{}/{}",
+                        self.cur_module.name.atom().as_str(),
+                        f.name.atom().as_str(),
+                        f.arity
+                    )
+                })
+                .unwrap_or_default();
+            if let Some((owner, freed, addr)) = v.first_foreign_cons(self_id) {
+                eprintln!(
+                    "C9 LEAK: op_select_val in {func} pid {:?} (src={src:?}) holds cons \
+                     {addr:#x} owner=id<<32|serial={owner:#x} freed={freed}",
+                    self.process.pid
+                );
+            } else if v.contains_poison() {
+                eprintln!(
+                    "C9 LEAK: op_select_val in {func} pid {:?} POISONED (src={src:?}) -- \
+                     foreign region already freed",
+                    self.process.pid
+                );
+            }
+        }
         let target = cases
             .iter()
             .find(|(case_val, _)| *case_val == v)

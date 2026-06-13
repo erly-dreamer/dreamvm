@@ -614,6 +614,14 @@ impl Drop for Slab {
         // panics on it loudly with a stable value.
         if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
             const POISON: u64 = 0xC8C8_C8C8_C8C8_C8C3;
+            // C9: record this freed range so a per-op scan can attribute a
+            // dangling pointer into it to the cross-process escape, even after
+            // the owning process exited.
+            #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+            {
+                let (base, end) = self.addr_range();
+                crate::arena::record_freed_range(base, end);
+            }
             for i in 0..self.capacity {
                 // SAFETY: `i < capacity`, in bounds of the live boxed allocation;
                 // raw word writes, no Drop (the cells hold accounted words).

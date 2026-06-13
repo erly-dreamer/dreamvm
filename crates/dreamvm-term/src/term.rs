@@ -487,6 +487,36 @@ impl Term {
         Term(tagged::boxed_alloc(b))
     }
 
+    /// C9 diagnostic only: wrap a raw word for a NON-OWNING scan. The caller MUST
+    /// `mem::forget` the result so its `Drop` never frees a payload owned
+    /// elsewhere -- this only reuses the `first_foreign_cons` walker over a
+    /// borrowed cell word.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    pub fn from_raw_word_for_scan(w: u64) -> Term {
+        Term(w)
+    }
+
+    /// C9 cross-process leak diagnostic (DREAMVM_GC_LEAK_POISON tooling): `true`
+    /// when this term's transitive cons+boxed closure reaches a cell holding the
+    /// `Slab::drop` poison sentinel -- i.e. a dangling pointer into a reclaimed-
+    /// and-leaked (poisoned) region. Walks raw words, never panicking on poison.
+    /// Used at the inter-process delivery boundaries to find the path that leaked
+    /// a foreign-region pointer into a receiver. See
+    /// `docs/design/c4-copying-collector.md` section 9.11.12.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    pub fn contains_poison(&self) -> bool {
+        tagged::contains_poison_word(self)
+    }
+
+    /// C9 cross-process leak diagnostic: the first `(owner, freed, addr)` in this
+    /// term's cons closure that is a dangling cross-process pointer relative to
+    /// `self_id` (a LIVE foreign region or an already-freed one). `None` when
+    /// fully self-owned (live) or off-heap.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    pub fn first_foreign_cons(&self, self_id: u64) -> Option<(u64, bool, usize)> {
+        tagged::first_foreign_cons(self, self_id)
+    }
+
     /// The number of `Term` references that share this term's boxed heap cell --
     /// the count of outer holders.
     ///

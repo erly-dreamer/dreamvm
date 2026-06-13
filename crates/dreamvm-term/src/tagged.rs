@@ -892,6 +892,114 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
     }
 }
 
+/// C9 cross-process leak diagnostic (DREAMVM_GC_LEAK_POISON tooling): walk a
+/// term's transitive cons+boxed closure reading RAW words, and return `true` if
+/// any reachable cons head/tail word is the `Slab::drop` poison sentinel
+/// (`0xC8C8_C8C8_C8C8_C8C3`). Unlike [`view`], this never dereferences a poison
+/// word as a structured cell -- it checks each word BEFORE recursing -- so it can
+/// be called on a possibly-corrupted term without itself panicking. Used at the
+/// inter-process delivery boundaries to pinpoint WHICH path landed a foreign,
+/// already-reclaimed (poisoned + leaked) cons pointer in a receiver.
+///
+/// Cons cells are read via `cons_ref`; boxed interiors (Tuple / Map / Fun /
+/// HamtMap) are walked for their interior `Term` slots. A cycle is impossible in
+/// well-formed BEAM terms; a `seen` set bounds a corrupt graph defensively.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn contains_poison_word(t: &Term) -> bool {
+    const POISON: u64 = 0xC8C8_C8C8_C8C8_C8C3;
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut work: Vec<u64> = vec![t.raw_word()];
+    while let Some(w) = work.pop() {
+        if w == POISON {
+            return true;
+        }
+        match w & TAG_MASK {
+            TAG_CONS => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: `w` is a cons-tagged word; we read its two raw words
+                // and re-check them for poison on the next loop iteration before
+                // any further deref.
+                let cell = unsafe { cons_ref(w) };
+                work.push(cell.head.raw_word());
+                work.push(cell.tail.raw_word());
+            }
+            TAG_BOXED => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: `w` is a boxed-tagged word; borrow its payload and
+                // enqueue interior `Term` slots' raw words.
+                match unsafe { boxed_ref(w) } {
+                    Boxed::Tuple(elems) => work.extend(elems.iter().map(Term::raw_word)),
+                    Boxed::Map(sm) => {
+                        for (k, v) in sm.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
+                    Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    // HamtMap interiors are off-heap Box-RAII; never arena-resident.
+                    _ => {}
+                }
+            }
+            _ => {} // immediate: inert.
+        }
+    }
+    false
+}
+
+/// C9 cross-process leak diagnostic: walk a term's transitive cons closure and
+/// return the first cons cell that is a dangling cross-process pointer relative
+/// to `self_id` -- either a LIVE region owned by another process, or an
+/// already-freed region. Returns `(owner, freed, cons_addr)`. `None` when every
+/// cons is owned by `self_id`'s live region or is off-heap (`Box`-RAII).
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, usize)> {
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut work: Vec<u64> = vec![t.raw_word()];
+    while let Some(w) = work.pop() {
+        match w & TAG_MASK {
+            TAG_CONS => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if let Some((owner, freed)) = crate::arena::addr_foreign_owner(addr, self_id) {
+                    return Some((owner, freed, addr));
+                }
+                // SAFETY: `w` is a cons-tagged word; borrow its cell read-only.
+                let cell = unsafe { cons_ref(w) };
+                work.push(cell.head.raw_word());
+                work.push(cell.tail.raw_word());
+            }
+            TAG_BOXED => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: `w` is a boxed-tagged word; borrow its payload.
+                match unsafe { boxed_ref(w) } {
+                    Boxed::Tuple(elems) => work.extend(elems.iter().map(Term::raw_word)),
+                    Boxed::Map(sm) => {
+                        for (k, v) in sm.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
+                    Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Project a mutably-borrowed `Term` word as a [`ReprViewMut`]. SAFE: the
 /// unsafe deref is internal; the unique borrow is tied to `t`.
 pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {

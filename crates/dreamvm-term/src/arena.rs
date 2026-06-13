@@ -202,6 +202,126 @@ pub fn current_arena_ptr() -> *mut () {
     CURRENT_ARENA.with(|c| c.get())
 }
 
+// ---------------------------------------------------------------------------
+// C9 cross-process foreign-pointer registry (diagnostic only; unsafe-arena).
+// ---------------------------------------------------------------------------
+//
+// A global map of every LIVE process young-region's slab address ranges keyed by
+// owner id, plus the inverse: which ranges have been FREED (and by whom). The
+// scheduler updates it at context-in and at GC/region-free. A per-op check then
+// answers "does this cons pointer in pid P's register address a region owned by a
+// DIFFERENT process (or an already-freed region)?" -- the exact cross-process
+// escape C8 characterised. Diagnostic-only: gated behind `DREAMVM_GC_LEAK_POISON`
+// at the call sites, never on the hot path.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+mod foreign_registry {
+    use std::sync::Mutex;
+
+    /// (owner_id, base, end) for each live region slab.
+    static LIVE: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+    /// (freeing_owner, base, end) for each FREED (poisoned + leaked) region slab.
+    static FREED: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+    /// Replace the recorded ranges for `owner` with `ranges` (called at
+    /// context-in and after a GC re-installs a fresh young region).
+    pub fn set_owner_ranges(owner: u64, ranges: &[(usize, usize)]) {
+        let mut live = LIVE.lock().unwrap();
+        live.retain(|(o, _, _)| *o != owner);
+        live.extend(ranges.iter().map(|(b, e)| (owner, *b, *e)));
+    }
+
+    /// Record a freed (poisoned + leaked) slab range tagged with its freeing owner.
+    pub fn record_freed(owner: u64, base: usize, end: usize) {
+        FREED.lock().unwrap().push((owner, base, end));
+    }
+
+    /// `(owner, freed)` for the region containing `addr`: a real live owner
+    /// (`freed=false`), the freeing owner of a freed range (`freed=true`), or
+    /// `None` (off-heap / not in any registered region).
+    pub fn owner_of(addr: usize) -> Option<(u64, bool)> {
+        if let Some((o, _, _)) = LIVE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, b, e)| addr >= *b && addr < *e)
+        {
+            return Some((*o, false));
+        }
+        if let Some((o, _, _)) = FREED
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, b, e)| addr >= *b && addr < *e)
+        {
+            return Some((*o, true));
+        }
+        None
+    }
+}
+
+/// Sentinel "owner id" reported by [`addr_foreign_owner`] for a pointer into an
+/// already-freed (poisoned + leaked) region whose freeing owner was not tagged.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub const FREED_OWNER: u64 = u64::MAX;
+
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+thread_local! {
+    /// The owner id currently tearing down a region (set by the scheduler around
+    /// GC / process exit), so `record_freed_range` can tag the freed range with
+    /// who freed it. C9 diagnostic only.
+    static FREEING_OWNER: Cell<u64> = const { Cell::new(FREED_OWNER) };
+}
+
+/// C9 diagnostic: mark the owner id whose region is about to be freed.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn set_freeing_owner(owner: u64) {
+    FREEING_OWNER.with(|c| c.set(owner));
+}
+
+/// C9 diagnostic: clear the freeing-owner tag (restore the untagged sentinel).
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn clear_freeing_owner() {
+    FREEING_OWNER.with(|c| c.set(FREED_OWNER));
+}
+
+/// C9 diagnostic: record a freed (poisoned) slab `[base, end)` range, tagged with
+/// the current freeing owner, so a per-op scan can attribute a pointer into it as
+/// a dangling cross-process reference even after the owner exited.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn record_freed_range(base: usize, end: usize) {
+    let owner = FREEING_OWNER.with(|c| c.get());
+    foreign_registry::record_freed(owner, base, end);
+}
+
+/// C9 diagnostic: record the live young-region slab `ranges` owned by process
+/// `owner_id` (called by the scheduler at context-in / post-GC). Replaces any
+/// prior ranges for that owner. See [`addr_foreign_owner`].
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn record_owner_ranges(owner_id: u64, ranges: &[(usize, usize)]) {
+    foreign_registry::set_owner_ranges(owner_id, ranges);
+}
+
+/// C9 diagnostic: classify `addr` against the region registry, relative to
+/// `self_id`. Returns `Some((owner, freed))` when `addr` is a dangling cross-
+/// process pointer -- either a LIVE region owned by a process other than
+/// `self_id` (`freed=false`), or an already-FREED region (`freed=true`, with the
+/// freeing owner's id). `None` when `addr` is owned by `self_id`'s own LIVE
+/// region or is off-heap (`Box`-RAII, in no registered region).
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn addr_foreign_owner(addr: usize, self_id: u64) -> Option<(u64, bool)> {
+    match foreign_registry::owner_of(addr) {
+        // Live region owned by self: fine.
+        Some((o, false)) if o == self_id => None,
+        // Live region owned by another process: a live cross-process pointer.
+        Some((o, false)) => Some((o, false)),
+        // Freed region (by self or another): a dangling pointer either way.
+        Some((o, true)) => Some((o, true)),
+        None => None,
+    }
+}
+
 /// RAII guard that forces every `Term::cons` on the calling thread into the
 /// heap-independent off-heap `Box`-RAII (immortal) form for the guard's scope,
 /// restoring the prior arena on drop.

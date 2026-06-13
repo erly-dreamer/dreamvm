@@ -427,6 +427,33 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
     }
 }
 
+/// C9 missed-root finder: scan every cell in the OLD region for an interior
+/// (cons head/tail, or boxed interior) that is a dangling cross-process /
+/// freed-region pointer relative to `self_id`. Returns `Some((owner, freed,
+/// addr))` for the first hit. Catches a survivor cell whose interior young
+/// pointer the trace failed to rewrite -- including a BOXED interior the
+/// cons-only `verify_region_has_no_young_pointers` misses -- even when the cell
+/// is unreachable from any current root field. Diagnostic-only.
+pub fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64, bool, usize)> {
+    let n = old.len();
+    for i in 0..n {
+        let Some(cell) = old.cell_at(i) else {
+            continue;
+        };
+        // SAFETY: a live old-region cell within the bump extent.
+        let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
+        for w in [h, t] {
+            let term = Term::from_raw_word_for_scan(w);
+            let hit = term.first_foreign_cons(self_id);
+            std::mem::forget(term);
+            if hit.is_some() {
+                return hit;
+            }
+        }
+    }
+    None
+}
+
 /// C8 diagnostic (gated on `DREAMVM_GC_VERIFY`): after a collection completes but
 /// BEFORE the from-space young region is bulk-reclaimed, walk every root's
 /// transitive closure (cons spine + boxed interiors) and assert that NO reachable

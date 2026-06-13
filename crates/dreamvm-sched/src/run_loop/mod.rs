@@ -520,6 +520,15 @@ impl Scheduler {
         // no-op) -- the live VM is byte-identical.
         if let Some(proc) = self.table.get_mut(&erl_pid) {
             proc.heap.install_arena();
+            // C9 cross-process leak diagnostic: register this process's live
+            // region ranges so a per-op foreign-pointer check can attribute a
+            // dangling cons pointer to the producing process. Gated behind the
+            // poison env so the live VM is byte-identical when it is unset.
+            #[cfg(feature = "unsafe-arena")]
+            if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+                let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
+                proc.heap.record_region_ranges(owner);
+            }
         }
 
         // Drive the process for one slot via the dispatcher.
@@ -1509,6 +1518,23 @@ impl Scheduler {
                         // max_heap_size check below (C4 flip; see `gc_peak_cell`).
                         gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());
                         let hook = ForceCloseResourceDropHook;
+                        // C9 diagnostic: tag freed ranges with this process's id
+                        // so a per-op scan can attribute a dangling pointer into
+                        // the reclaimed region to its freeing owner.
+                        #[cfg(feature = "unsafe-arena")]
+                        let _restore_owner = {
+                            if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+                                let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
+                                dreamvm_term::set_freeing_owner(owner);
+                            }
+                            struct Restore;
+                            impl Drop for Restore {
+                                fn drop(&mut self) {
+                                    dreamvm_term::clear_freeing_owner();
+                                }
+                            }
+                            Restore
+                        };
                         let stats = proc_heap.gc_minor_roots(&mut roots, Some(&hook));
                         // Fold this pass into the node-wide aggregate read by
                         // `erlang:statistics(garbage_collection)` -> `{NumGcs,
@@ -1522,6 +1548,81 @@ impl Scheduler {
                 };
                 gc_elapsed = gc_start.elapsed();
                 gc_did_run = should_gc;
+
+                // C9 missed-root finder: after a GC that freed this process's
+                // young region, scan EVERY Term-bearing process field for a cons
+                // pointing into the just-freed region. The rootset verifier only
+                // checks the slots IT rooted, so a field omitted from the rootset
+                // is invisible to it -- this scan checks the full field set and
+                // names the omitted root. Gated behind the poison env.
+                #[cfg(feature = "unsafe-arena")]
+                if should_gc && std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+                    let self_id = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
+                    let report = |field: &str, t: &Term| {
+                        if let Some((o, freed, addr)) = t.first_foreign_cons(self_id) {
+                            eprintln!(
+                                "C9 MISSED-ROOT: pid {erl_pid:?} field `{field}` holds cons \
+                                 {addr:#x} owner={o:#x} freed={freed} AFTER its own GC -- this \
+                                 field was omitted from the GC rootset"
+                            );
+                        }
+                    };
+                    report("caught_stacktrace", &task.interp.caught_stacktrace);
+                    if let Some(exc) = task.interp.exception.as_mut() {
+                        for (n, t) in exc.term_roots_mut().enumerate() {
+                            report(&format!("exception.root[{n}]"), t);
+                        }
+                    }
+                    for (n, (k, v)) in task.interp.pdict.iter().enumerate() {
+                        report(&format!("pdict[{n}].k"), k);
+                        report(&format!("pdict[{n}].v"), v);
+                    }
+                    for (n, m) in proc.mailbox.iter().enumerate() {
+                        report(&format!("mailbox[{n}]"), m);
+                    }
+                    for (rf, slot) in proc.io_reply_waiters.iter() {
+                        if let Ok(g) = slot.lock()
+                            && let Some(t) = g.as_ref()
+                        {
+                            report(&format!("io_reply_waiters[{rf:?}]"), t);
+                        }
+                    }
+                    for (k, v) in proc.io_opts.iter() {
+                        report(&format!("io_opts[{k:?}]"), v);
+                    }
+                    for (n, (k, v)) in proc.pending_pdict_writes.iter().enumerate() {
+                        report(&format!("pending_pdict_writes[{n}].k"), k);
+                        report(&format!("pending_pdict_writes[{n}].v"), v);
+                    }
+                    for (n, paf) in task.interp.pending_apply_fun.iter_mut().enumerate() {
+                        for (m, t) in paf.term_roots_mut().enumerate() {
+                            report(&format!("interp.pending_apply_fun[{n}].root[{m}]"), t);
+                        }
+                    }
+                    for (n, paf) in proc.pending_apply_fun.iter_mut().enumerate() {
+                        for (m, t) in paf.term_roots_mut().enumerate() {
+                            report(&format!("proc.pending_apply_fun[{n}].root[{m}]"), t);
+                        }
+                    }
+                    // Also scan the full X/Y register files (the main GC roots a
+                    // possibly-narrowed extent; a value beyond it is the suspect).
+                    for (n, r) in task.interp.x_regs.iter().enumerate() {
+                        report(&format!("x_regs[{n}]"), r);
+                    }
+                    for (n, r) in task.interp.y_stack.iter().enumerate() {
+                        report(&format!("y_stack[{n}]"), r);
+                    }
+                    // Scan the OLD region directly: a survivor cell whose interior
+                    // the trace failed to rewrite (incl. a boxed interior the
+                    // cons-only verifier misses) even if unreachable from a root.
+                    if let Some((o, freed, addr)) = proc.heap.scan_old_for_foreign(self_id) {
+                        eprintln!(
+                            "C9 MISSED-ROOT: pid {erl_pid:?} OLD-region survivor cell has interior \
+                             cons {addr:#x} owner={o:#x} freed={freed} AFTER its own GC -- a \
+                             missed interior rewrite (boxed interior the cons-only verifier skips)"
+                        );
+                    }
+                }
 
                 // max_heap_size enforcement: after GC, check if the total
                 // live heap (young + old) exceeds the process's limit.
