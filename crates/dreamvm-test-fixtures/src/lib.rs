@@ -587,6 +587,18 @@ static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec
 // trace oracle.
 static TRACE_O2_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_o2_events.beam");
 
+// set_on_link / set_on_first_link trace-flag inheritance: a SOL/SOL1-traced
+// linker links to two parked targets; each target inherits the linker's procs
+// flag + tracer at link time and emits its own register/unregister procs pair
+// (SOL1 -> only the first target). Driven by the SOS/SOL inheritance oracle.
+static TRACE_SOL_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_sol_events.beam");
+
+// set_on_spawn / set_on_first_spawn trace-flag inheritance: a SOS/SOS1-traced
+// parent spawns two children; each inherits the parent's procs flag + tracer at
+// spawn and emits its own register/unregister procs pair (SOS1 -> only the
+// first child). Driven by the SOS/SOL inheritance oracle.
+static TRACE_SOS_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_sos_events.beam");
+
 // seq_trace event surface: a single process with an active token + send/receive/
 // print flags self-sends, receives, and prints, so the node-global system seq
 // tracer collects the `{seq_trace, Label, {send|receive|print, ...}}` events.
@@ -1030,6 +1042,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_events" => TRACE_EVENTS_BEAM,
         "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
         "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
+        "trace_sol_events" => TRACE_SOL_EVENTS_BEAM,
+        "trace_sos_events" => TRACE_SOS_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
@@ -1233,6 +1247,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_events",
         "trace_matchspec",
         "trace_o2_events",
+        "trace_sol_events",
+        "trace_sos_events",
         "trim_test",
         "try_catch_test",
         "unlink_ack_protocol",

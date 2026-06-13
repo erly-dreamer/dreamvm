@@ -1348,6 +1348,39 @@ Gate: `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (differential vs OTP
 `dbg:tpl` flow. The IP-tracer port (remote `:dbg` client attach) is the one
 remaining `:dbg` piece -- a separate port-substrate chunk.
 
+### Landed: `set_on_spawn` / `set_on_link` trace-flag inheritance (observability)
+
+The `set_on_spawn` / `set_on_first_spawn` / `set_on_link` / `set_on_first_link`
+flags were parsed by `flag_from_atom` and stored on the PCB, but the
+*inheritance* they control was not wired. It is now:
+
+- **Spawn path** (`inherit_spawn_trace` in `src/process.rs`, called from every
+  spawn entry point -- `spawn/1,3`, `spawn_link/1,3`, `spawn_opt/2,4`): when a
+  parent traced with `F_TRACE_SOS`/`SOS1` (or `SOL`/`SOL1` when the spawn links)
+  creates a child, the child's PCB inherits `parent.trace_flags & TRACEE_FLAGS`
+  plus the parent's tracer. OTP: `erl_create_process`,
+  `erl_process.c:12684-12718`.
+- **Link path** (`inherit_link_trace`, called from `link/1` after the link is
+  established): when the LINKING process is traced with `F_TRACE_SOL`/`SOL1`,
+  the target inherits the linker's `TRACEE_FLAGS` subset + tracer. Propagation
+  is one-directional from the linker, matching OTP's `sig_enqueue_trace`
+  (`erl_proc_sig_queue.c:602-669`).
+- **`*_first_*` self-clearing.** `set_on_first_spawn` / `set_on_first_link` are
+  one-shot: after the first inheriting spawn / link, `SOS1|SOS` (resp.
+  `SOL1|SOL`) clear on BOTH the child / target (so it does not re-propagate)
+  AND the parent / linker (so only the first child / target inherits).
+
+System-process spawns (`erts_internal:spawn_system_process/3`) intentionally do
+NOT inherit, matching OTP's separate kernel-process create path.
+
+Gate: `dreamvm-sched/tests/trace_sos_oracle.rs` drives the committed
+`trace_sos_events.beam` / `trace_sol_events.beam` fixtures (differential vs OTP
+29.0.1): an inheriting child / target emits its own `register`/`unregister`
+procs events through the inherited tracer; a `*_first_*` parent's SECOND child /
+target emits nothing. The oracle keys on the SET of inheriting tracees, not
+event order (DREAM's scheduler interleaves the independent processes, and OTP
+makes no inter-process trace-event ordering guarantee).
+
 ### Landed: `erl_debugger` stubs (OTP 28+)
 
 `erts_internal:breakpoint/4` and `erts_internal:notify_breakpoint_hit/3`

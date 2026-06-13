@@ -1061,6 +1061,117 @@ fn maybe_emit_spawn_trace(
     );
 }
 
+/// Propagate `set_on_spawn` / `set_on_first_spawn` (and, when `link`, the
+/// `set_on_link` / `set_on_first_link`) trace flags + tracer from a parent to a
+/// freshly-spawned child.
+///
+/// When a parent is traced with `F_TRACE_SOS`/`SOS1` (or `SOL`/`SOL1` and the
+/// spawn links), the child inherits the parent's `TRACEE_FLAGS` subset of trace
+/// flags and the parent's tracer. The `*_first_*` variants are one-shot: after
+/// the first inheriting spawn/link, `SOS1|SOS` (resp. `SOL1|SOL`) clear on BOTH
+/// the child (so it does not re-propagate) and the parent (so only the first
+/// child inherits).
+///
+/// DREAM stores effective trace flags + tracer once on the PCB (the union the
+/// session-resolution layer reads at emit time), so this is a single-ref port
+/// of OTP's per-`ErtsTracerRef` loop.
+///
+/// OTP source: `erl_process.c:12684-12718` (`erl_create_process`) -- the
+/// `ERTS_IS_P_TRACED_FL(parent, F_TRACE_SOS|F_TRACE_SOS1) || (SPO_LINK && ...)`
+/// gate, `c_ref->flags = p_ref->flags & TRACEE_FLAGS`, the tracer copy, and the
+/// `SOS1`/`SOL1` self-clearing on both child and parent. For the link path the
+/// same shape lives in `erl_proc_sig_queue.c:602-669` (`sig_enqueue_trace`).
+fn inherit_spawn_trace(table: &mut ProcessTable, parent: &ErlPid, child: &ErlPid, link: bool) {
+    use dreamvm_trace::flags::{TRACE_SOL, TRACE_SOL1, TRACE_SOS, TRACE_SOS1, TRACEE_FLAGS};
+
+    let (parent_flags, parent_tracer) = crate::trace::process_trace_pair(table, parent);
+    if parent_flags == 0 {
+        return;
+    }
+
+    let sos = parent_flags & (TRACE_SOS | TRACE_SOS1) != 0;
+    let sol = link && parent_flags & (TRACE_SOL | TRACE_SOL1) != 0;
+    if !sos && !sol {
+        return;
+    }
+
+    // The child inherits the tracee subset of the parent's flags + the tracer.
+    // OTP: `c_ref->flags = p_ref->flags & TRACEE_FLAGS`.
+    let mut child_flags = parent_flags & TRACEE_FLAGS;
+
+    // One-shot clearing for the `*_first_*` variants: the inheriting spawn/link
+    // is the last one, so SOS1|SOS (resp. SOL1|SOL) clear on both sides.
+    let mut parent_clear = 0u32;
+    if parent_flags & TRACE_SOS1 != 0 {
+        child_flags &= !(TRACE_SOS1 | TRACE_SOS);
+        parent_clear |= TRACE_SOS1 | TRACE_SOS;
+    }
+    if sol && parent_flags & TRACE_SOL1 != 0 {
+        child_flags &= !(TRACE_SOL1 | TRACE_SOL);
+        parent_clear |= TRACE_SOL1 | TRACE_SOL;
+    }
+
+    if let Some(child_proc) = table.get_mut(child) {
+        child_proc.flags.trace_flags |= child_flags;
+        if child_proc.flags.tracer.is_none() {
+            child_proc.flags.tracer = parent_tracer;
+        }
+    }
+
+    if parent_clear != 0
+        && let Some(parent_proc) = table.get_mut(parent)
+    {
+        parent_proc.flags.trace_flags &= !parent_clear;
+        if parent_proc.flags.trace_flags == 0 {
+            parent_proc.flags.tracer = None;
+        }
+    }
+}
+
+/// Propagate `set_on_link` / `set_on_first_link` trace flags + tracer when a
+/// traced `linker` explicitly links to `target` via `link/1`.
+///
+/// If the linker is traced with `F_TRACE_SOL`/`SOL1`, the target inherits the
+/// linker's `TRACEE_FLAGS` subset + tracer. `SOL1` is one-shot: it (and `SOL`)
+/// clear on both the target and the linker after the first inheriting link, so
+/// only the first linked process inherits and the target does not re-propagate.
+///
+/// OTP source: `erl_proc_sig_queue.c:602-669` (`sig_enqueue_trace`,
+/// `ERTS_SIG_Q_OP_LINK`): `ti->flags_on = ref->flags & TRACEE_FLAGS`, the
+/// tracer copy, and the `flags_off = F_TRACE_SOL1|F_TRACE_SOL` + `ref->flags &=
+/// ~(...)` self-clearing on both receiver and sender for the `*_first_*` case.
+fn inherit_link_trace(table: &mut ProcessTable, linker: &ErlPid, target: &ErlPid) {
+    use dreamvm_trace::flags::{TRACE_SOL, TRACE_SOL1, TRACEE_FLAGS};
+
+    let (linker_flags, linker_tracer) = crate::trace::process_trace_pair(table, linker);
+    if linker_flags & (TRACE_SOL | TRACE_SOL1) == 0 {
+        return;
+    }
+
+    let mut target_flags = linker_flags & TRACEE_FLAGS;
+    let mut linker_clear = 0u32;
+    if linker_flags & TRACE_SOL1 != 0 {
+        target_flags &= !(TRACE_SOL1 | TRACE_SOL);
+        linker_clear |= TRACE_SOL1 | TRACE_SOL;
+    }
+
+    if let Some(target_proc) = table.get_mut(target) {
+        target_proc.flags.trace_flags |= target_flags;
+        if target_proc.flags.tracer.is_none() {
+            target_proc.flags.tracer = linker_tracer;
+        }
+    }
+
+    if linker_clear != 0
+        && let Some(linker_proc) = table.get_mut(linker)
+    {
+        linker_proc.flags.trace_flags &= !linker_clear;
+        if linker_proc.flags.trace_flags == 0 {
+            linker_proc.flags.tracer = None;
+        }
+    }
+}
+
 /// Emit a `{trace, Pid, What, Data}` procs sub-event on `pid` if it has
 /// `TRACE_PROCS` set and a tracer resolved.
 ///
@@ -1168,6 +1279,13 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     };
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
+    }
+
+    // set_on_spawn / set_on_first_spawn: propagate parent trace flags + tracer.
+    // No link here, so set_on_link does not apply (`link = false`).
+    {
+        let caller_erl = caller.inner().clone();
+        inherit_spawn_trace(table, &caller_erl, &child_erl, false);
     }
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
@@ -1311,6 +1429,10 @@ fn bif_spawn_link_1(
         });
     }
 
+    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
+    // spawn links): propagate parent trace flags + tracer to the child.
+    inherit_spawn_trace(table, &caller_erl, &child_erl, true);
+
     Ok(child_pid_term)
 }
 
@@ -1376,6 +1498,11 @@ fn spawn_mfa(
             args: spawn_args.clone(),
         });
     }
+
+    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
+    // this spawn links): propagate the parent's trace flags + tracer to the
+    // child. OTP: `erl_create_process` in erl_process.c:12684.
+    inherit_spawn_trace(table, parent_pid, &erl_pid, link);
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
     // OTP: `trace_proc_spawn` in erl_trace.c:1384.
@@ -1642,6 +1769,10 @@ fn bif_spawn_opt_4(
 
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
 
+    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
+    // the `link` option is present): propagate parent trace flags + tracer.
+    inherit_spawn_trace(table, &caller_erl, &child_erl, do_link);
+
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
     maybe_emit_spawn_trace(
         table,
@@ -1851,6 +1982,10 @@ fn bif_spawn_opt_2(
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
+
+    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
+    // the `link` option is present): propagate parent trace flags + tracer.
+    inherit_spawn_trace(table, &caller_erl, &child_erl, do_link);
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
     // For fun/closure spawns, use the closure atom names; args are the env.
@@ -2071,6 +2206,13 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
 
     // Live target: establish bidirectional link.
     table.link(&caller_erl, &target_erl);
+
+    // set_on_link / set_on_first_link: if the LINKING process (the caller) is
+    // traced with SOL/SOL1, the target inherits the caller's trace flags +
+    // tracer. The propagation is one-directional from the linker, matching
+    // OTP's `sig_enqueue_trace` (`erl_proc_sig_queue.c:602`) where `c_p` is the
+    // signal sender (the linker) and `rp` is the receiver (the target).
+    inherit_link_trace(table, &caller_erl, &target_erl);
 
     // procs trace events for the link (observability O2):
     //   - `link` fires on the LINKING process (the caller), Data = other pid

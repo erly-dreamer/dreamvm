@@ -96,7 +96,7 @@ OTP 29; both APIs coexist. DREAM already implements both
 | `garbage_collection` | `F_TRACE_GC`           | LANDED (minor+major) | IN |
 | `running`            | `F_TRACE_SCHED`        | LANDED (`in`/`out` at slot boundaries -- O2) | IN |
 | `exiting`            | `F_TRACE_SCHED_EXIT`   | LANDED (`in_exiting`/`out_exiting` -- O2) | IN |
-| `set_on_spawn` / `set_on_first_spawn` / `set_on_link` / `set_on_first_link` | `F_TRACE_SOS/SOS1/SOL/SOL1` | parsed; inheritance partial | IN (needed by `:dbg`'s `sos`/`sol` and `spawn`-heavy traces) |
+| `set_on_spawn` / `set_on_first_spawn` / `set_on_link` / `set_on_first_link` | `F_TRACE_SOS/SOS1/SOL/SOL1` | LANDED (spawn + link inheritance: child/target inherits the parent/linker's `TRACEE_FLAGS` subset + tracer; the `*_first_*` variants self-clear `SOS1\|SOS` / `SOL1\|SOL` on both sides after the first spawn/link -- driven by the SOS/SOL inheritance oracle) | IN (needed by `:dbg`'s `sos`/`sol` and `spawn`-heavy traces) |
 | `arity`              | `F_TRACE_ARITY_ONLY`   | LANDED      | IN        |
 | `timestamp` / `monotonic_timestamp` / `strict_monotonic_timestamp` | `F_NOW_TS` / `F_MON_TS` / `F_STRICT_MON_TS` | LANDED (the 5-tuple `{trace_ts, ...}` form -- O2) | IN (`:dbg`'s default `[timestamp]`) |
 | `running_procs` / `running_ports` | `F_TRACE_SCHED_PROCS/PORTS` | ABSENT | CONTINGENT (port scheduling; ports are minimal in DREAM) |
@@ -481,9 +481,13 @@ the replay harness needs `dreamvm-sched`).
    events at slot schedule boundaries). **LANDED (O2).**
 4. **`procs` event completeness** (`link`/`unlink`/`getting_linked`/
    `getting_unlinked`/`register`/`unregister` beyond the landed
-   spawn/exit). **LANDED (O2).** The `set_on_*` inheritance flags are
-   the one remaining O2 sub-item (a spawn-path flag-propagation chunk
-   with no new event shapes; sequenced, not deferred).
+   spawn/exit). **LANDED (O2).** The `set_on_*` inheritance flags
+   (`set_on_spawn` / `set_on_first_spawn` / `set_on_link` /
+   `set_on_first_link`) are now also **LANDED** -- the spawn-path and
+   link-path flag-propagation chunk (no new event shapes; the child /
+   target inherits the parent / linker's `TRACEE_FLAGS` subset + tracer,
+   the `*_first_*` variants self-clearing on both sides after the first
+   spawn / link). Driven by the SOS/SOL inheritance differential oracle.
 5. **`system_monitor/2` full surface**: `long_message_queue` (LANDED,
    O3); `busy_port`/`busy_dist_port` (option + message shape LANDED, O3;
    trigger waits on a port busy-queue mechanism); `large_heap` (still
@@ -615,12 +619,16 @@ real-`.beam`-fixture gate. Dependencies noted.
   `trace_o2_events.beam` fixture and asserts the procs sequence + the
   three timestamp forms (by tuple ARITY 4-vs-5 + monotonic ordering, per
   section 7 -- never clock values) + the scheduler in/out shape, all
-  probed against OTP 29.0.1. *Follow-on (sequenced, not deferred):
-  `set_on_*` flag inheritance at spawn/link time (a distinct flag-
-  propagation mechanism, not an event shape) and the `{silent}`
-  match-spec action's interaction with these events. The `silent` PCB
-  flag + toggle already landed in O1; the remaining `set_on_*` wiring is
-  a small spawn-path chunk with no new event shapes.*
+  probed against OTP 29.0.1. *Follow-on: `set_on_*` flag inheritance at
+  spawn/link time (a distinct flag-propagation mechanism, not an event
+  shape) is now **LANDED** -- the child / target inherits the parent /
+  linker's `TRACEE_FLAGS` subset + tracer at spawn / link, and the
+  `*_first_*` variants self-clear `SOS1|SOS` / `SOL1|SOL` on both sides
+  after the first spawn / link. Gate:
+  `dreamvm-sched/tests/trace_sos_oracle.rs` drives the committed
+  `trace_sos_events.beam` / `trace_sol_events.beam` fixtures, probed
+  against OTP 29.0.1. The `{silent}` match-spec action's interaction with
+  these events: the `silent` PCB flag + toggle already landed in O1.*
 - **O3 -- `system_monitor/2` completion. LANDED (the unblocked trio).**
   - **`long_message_queue` (OTP 29) -- LANDED, fixture-tested.** An
     edge-triggered mailbox-length watermark. The `{long_message_queue,
