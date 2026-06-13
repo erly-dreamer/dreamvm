@@ -329,10 +329,13 @@ remaining work items.
   `dreamvm-bif-jiffy`. The sweep hypothesis ("json:decode non-ASCII
   may block on bit-level repr") was probed: the `json` module itself
   is correct; any failure would manifest as a bit-syntax interpreter
-  gap, not a jiffy BIF gap. Add a json-module `.beam` fixture
-  exercising non-ASCII decode when a bit-syntax correctness sweep
-  is scoped. Classification: **CONTINGENT** on bit-level binary repr
-  completing.
+  gap, not a jiffy BIF gap. The bit-level binary repr it was CONTINGENT
+  on has landed (bit-binary chunks 1-5; see
+  `docs/design/bit-level-binary-representation.md` Status header).
+  **Residual:** commit a json-module `.beam` differential fixture
+  exercising non-ASCII decode (multibyte UTF-8, emoji, `\uXXXX`) against
+  OTP 29 to nail the sweep down -- the only open thread of the
+  bit-binary arc.
 
 ### Stdlib coverage gaps (2026-06-12)
 
@@ -359,8 +362,12 @@ OPEN gaps:
   tied to the magic-ref repr (see the ETS compiled-MS magic-ref item).
 - **`erts_internal:spawn_request/4`** -- deferred; promote when a real
   consumer (`peer`/`erpc`/proc_lib) fails an acceptance test.
-- **`binary:decode_hex/1` + `encode_hex/1,2`** -- CONTINGENT on bit-level
-  binary repr (closes with bit-binary chunk 4).
+- **`binary:decode_hex/1` + `encode_hex/1,2`** -- CLOSED by the
+  bit-binary arc. Pure-Erlang in `stdlib/src/binary.erl` over the
+  `<<Acc/binary-unit:4, N:4>>` bit-syntax construct mechanism; that
+  mechanism is proven end-to-end by `bitstring_badarg.erl` and
+  `binary:encode_hex` is already used by the file_diff_oracle harness.
+  See `docs/design/bit-level-binary-representation.md` Status header.
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
 - **`zlib:deflateParams/3` mid-stream continuity** -- true in-stream

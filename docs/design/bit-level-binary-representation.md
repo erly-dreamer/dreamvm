@@ -1,10 +1,36 @@
 # Bit-level binary / sub-binary representation
 
+> **Status (bit-binary chunks 1-5 landed).** The representation, the
+> match/construct interp wiring, the type-test/size BIFs, and the ETF
+> `BIT_BINARY_EXT` round-trip + sub-byte consumer audit have all shipped
+> as discrete commits (`feat(term): Repr::BitBinary variant`,
+> `feat(interp): binary match/builder produce sub-byte BitBinary`,
+> `feat(bif-erlang): bit_size/byte_size/is_bitstring correct for sub-byte`,
+> `feat(etf): BIT_BINARY_EXT round-trip`). The landed concrete shape is
+> `Boxed::BitBinary(BitBinary)` projected through `ReprView`/`ReprOwned`
+> (the `Arc<Boxed>` term model); the `Repr::BitBinary` names used below
+> are the conceptual variant names the code's own doc-comments still use.
+> `BitExtractError::Unaligned` and `BuildError::Unaligned` are deleted; no
+> `bs_*` path can reach `UnsupportedInstruction` on a valid bit-syntax
+> input. Fixtures `bin_match_bits`, `bin_construct_bits`,
+> `bitstring_predicates`, `bitstring_badarg` are differential-oracle
+> green. `binary:encode_hex/decode_hex` (pure-Erlang over the
+> `<<Acc/binary-unit:4, N:4>>` construct mechanism) is closed -- the
+> mechanism is proven by `bitstring_badarg.erl`. **Sole residual:** a
+> committed `json:decode` non-ASCII differential fixture (probed clean in
+> isolation; never committed). Chunk 6 (zero-copy send / refc) remains a
+> tracked perf follow-on. The migration sequence in Section 5 is retained
+> as the as-built record.
+>
+> This document originally designed (and now records) the `Repr`
+> representation, match-state, and GC/refc integration that let DREAM
+> represent **non-byte-aligned bitstrings**.
+
 This document designs the `Repr` representation, match-state, and
 GC/refc integration needed to let DREAM represent **non-byte-aligned
 bitstrings** -- bitstrings whose length (or whose sub-binary offset) is
-not a whole number of bytes. Today every such value surfaces as
-`InterpError::UnsupportedInstruction`. Removing that floor unblocks a
+not a whole number of bytes. Before this work every such value surfaced
+as `InterpError::UnsupportedInstruction`. Removing that floor unblocked a
 named cluster of v0.6 items (see Section 1.3).
 
 This is a substrate prerequisite, not an opcode-by-opcode bug. The
