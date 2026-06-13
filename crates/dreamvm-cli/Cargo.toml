@@ -39,11 +39,22 @@ dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
+# Chain A: the native `file_server_2` host (ADR 0015 C3). The daemon installs a
+# live `SupervisedFileHost` ONLY on the bare-VM path -- when OTP's own
+# `kernel_sup` `{file_server, start_link, []}` child has NOT registered
+# `file_server_2` (no kernel boot) -- so a real `dream` run that uses
+# `file_server_2` without booting kernel still has a live server. Layer 8,
+# downward from the CLI at layer 9.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # Reading sys.config / .app / vm.args files at boot: the sans-io parsers whose
 # parsed structs B2's seeders + CliOverrides::from_vm_args consume. The CLI only
 # reads bytes + calls B2; the mapping logic stays in dreamvm-config.
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
+# Chain A: `FileRoot` (the sandbox root) + `FileHostConfig` (read/write gate)
+# the native `file_server_2` host is constructed with. Re-exported by
+# dreamvm-host-runtime but named directly here to build the install args.
+erly-file-host-core = { workspace = true }
 # Cookie fallback: read ~/.erlang.cookie (or mint one via ensure_default) when
 # no cookie is configured via --cookie / DREAM_COOKIE / dream.toml.
 erly-cookie = { workspace = true }

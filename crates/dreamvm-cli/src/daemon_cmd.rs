@@ -1571,6 +1571,15 @@ async fn run_node(
     // Tracked in backlog as task #101 (blocked on eval substrate / Chain C).
     read_erlang_startup_file(&mut scheduler);
 
+    // Chain A: ensure a live `file_server_2` exists. When OTP's `kernel` booted
+    // (a `.boot` script or `ensure_all_started(kernel)`), `kernel_sup`'s
+    // `{file_server, start_link, []}` child already registered `file_server_2`
+    // and is the front door -- installing the native host under the same name
+    // would double-register and destabilise a working boot. So we install the
+    // native `SupervisedFileHost` ONLY on the bare-VM path, where nothing
+    // registered the name. See `install_native_file_server_2`.
+    install_native_file_server_2(&mut scheduler);
+
     // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
     // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,
     // which runs the orderly drain. tokio's kernel-level handler stays
@@ -3165,6 +3174,108 @@ fn run_start_apps(
         daemon_note!("dreamvm daemon: started application {app}");
     }
     Ok(())
+}
+
+/// Install a live native `file_server_2` host (ADR 0015 C3) iff OTP's own
+/// `file_server` is NOT already serving it.
+///
+/// # The reconciliation (coexist via no-collide guard)
+///
+/// `file_server_2` has TWO possible providers in a DREAM daemon:
+///
+/// 1. **OTP's `file_server`** -- when `kernel` boots (a `--boot` script or the
+///    synthetic `application_controller` + `ensure_all_started(kernel)` path),
+///    `kernel_sup`'s `{file_server, start_link, []}` child
+///    (`lib/kernel/src/kernel.erl`) registers `file_server_2` and serves the
+///    full gen_server protocol -- including `{open, Name, Modes}` ->
+///    `file_io_server` Pid, which the native host does NOT yet implement. This
+///    is the front door on every kernel-booting run (proven by
+///    `crates/dreamvm/tests/file_io_server_probe.rs`).
+///
+/// 2. **The native `SupervisedFileHost`** -- erly's Rust `FileHost` over the
+///    `NodeSubstrate`-over-`ProcessTable` seam. Serves the whole-file / stat /
+///    dir surface; the streaming `{open, ...}` device is a separate erly-side
+///    lane.
+///
+/// Installing the native host under `file_server_2` while OTP's `file_server`
+/// already holds the name would `HostOp::Register` a duplicate (the supervisor
+/// pid loses to OTP's already-bound name) AND, worse, give callers a server
+/// that hangs on `{open, ...}` -- a regression on a working boot. So this
+/// helper is a **no-collide guard**: it resolves `file_server_2` first and only
+/// installs the native host when the name is unbound (the bare-VM path: a
+/// `dream` run with no kernel boot, e.g. a minimal app or a `--start` of an app
+/// that uses `file_server_2` without pulling in `kernel`).
+///
+/// The clean end state -- the native host as the sole front door, retiring both
+/// OTP's `file_server` boot child and the interp's `dispatch_file_bif`
+/// intercept together -- is a deliberate, sequenced swap tracked in the Chain A
+/// backlog, not this chunk (it would regress the working `prim_file` and
+/// `file_io_server` paths if done piecemeal). This guard is the smallest safe
+/// wiring that gives a real bare-VM `dream` run a live `file_server_2`.
+///
+/// # Why this point in boot
+///
+/// Called after `run_start_apps` (kernel/AC boot is complete) and
+/// `run_erl_shim_flags`, so any `kernel_sup` `file_server` registration has
+/// already drained into the `ProcessTable` and `whereis_name` sees it. It runs
+/// inside the boot-SIGTERM-watchdog window (before the orderly-drain handoff),
+/// which is correct: a SIGTERM here exits immediately, the boot-phase semantics.
+///
+/// # Root + write surface
+///
+/// The native host is rooted at `/` and write-enabled (`read_only: false`) so
+/// it matches OTP's `file_server`, which is NOT sandboxed and serves writes.
+/// `FileRoot` strips a leading `/` and resolves relative to root, so root `/`
+/// gives the full-filesystem view a BEAM `file_server_2` provides.
+fn install_native_file_server_2(scheduler: &mut Scheduler) {
+    use dreamvm_host_runtime::install_file_server_2;
+    use dreamvm_term::AtomIndex;
+    use erly_file_host_core::{FileHostConfig, FileRoot};
+    use erly_symbols::Atom;
+
+    let name = match Atom::from_utf8(b"file_server_2") {
+        Ok(a) => a,
+        // `from_utf8` of a static ASCII byte string only fails on an exhausted
+        // atom table; if that happens the node is already in deep trouble and
+        // the file host is the least of its problems -- skip silently.
+        Err(_) => return,
+    };
+    let name_index = AtomIndex::pack(name, 0, 0);
+
+    // No-collide guard: if OTP's kernel_sup file_server (or any process)
+    // already holds `file_server_2`, it is the front door -- do not install.
+    if scheduler
+        .process_table()
+        .whereis_name(&name_index)
+        .is_some()
+    {
+        tracing::info!(
+            "file_server_2 already registered (OTP file_server or a prior \
+             install); native host not installed"
+        );
+        return;
+    }
+
+    // Bare-VM path: nothing registered file_server_2. Install the native host
+    // so a `dream` run that reaches it (without booting kernel) has a live
+    // server instead of a `noproc`.
+    let runtime = tokio::runtime::Handle::current();
+    let supervisor_pid = install_file_server_2(
+        scheduler,
+        FileRoot::new(std::path::PathBuf::from("/")),
+        FileHostConfig { read_only: false },
+        &runtime,
+    );
+
+    // Drain the HostOp::Register so the name resolves on the very next caller
+    // (run_start_apps' BootExecutor has already returned, so nothing else will
+    // pump a slot before the serve loop starts).
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed native file_server_2 host (bare-VM path; \
+         supervisor {supervisor_pid:?})"
+    );
 }
 
 /// Extract the `sync_nodes_*` configuration from the effective `sys.config`

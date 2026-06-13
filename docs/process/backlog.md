@@ -487,17 +487,28 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 ## Application / OTP
 
 - **Chain A remainder (#36) -- `file_server_2` boot, the precise
-  remaining chain.** The host SEAM (ADR 0015) and the *install* seam
-  both landed: the scheduler now owns + drives supervised erly hosts
-  each slot (`Scheduler::install_rust_host` +
+  remaining chain.** The host SEAM (ADR 0015), the *install* seam, and
+  the *daemon boot wiring* all landed: the scheduler owns + drives
+  supervised erly hosts each slot (`Scheduler::install_rust_host` +
   `SchedulerIo::rust_hosts` + the `run_one` `drive_rust_hosts` pass,
-  `dreamvm-rust-process::DriveRustProcess`), and
+  `dreamvm-rust-process::DriveRustProcess`),
   `dreamvm_host_runtime::install_file_server_2` boots the file host
-  into a live `Scheduler` so a `gen_server:call(file_server_2, Req)`
-  is served under the normal run loop (proven by
-  `crates/dreamvm-host-runtime/tests/file_server_2_boot_install.rs`).
-  The reproduced pre-fix block was a `noproc` -- the name was never
-  registered because nothing installed the host. The concrete next
+  into a live `Scheduler` (proven by
+  `crates/dreamvm-host-runtime/tests/file_server_2_boot_install.rs`),
+  and the daemon now installs it (`daemon_cmd::install_native_file_server_2`)
+  on a real `dream` run. The daemon install is a **no-collide guard**,
+  not an unconditional install: it resolves `file_server_2` first and
+  installs the native host ONLY when the name is unbound (the bare-VM
+  path with no kernel boot). When `kernel` boots, OTP's `kernel_sup`
+  `{file_server, start_link, []}` child already registers
+  `file_server_2` and is the front door (it serves the full protocol,
+  including `{open, ...}` -> `file_io_server` Pid, which the native host
+  does not yet implement) -- installing the native host there would
+  double-register and regress a working boot. The clean end state (the
+  native host as the sole front door, retiring OTP's `file_server` boot
+  child + the interp's `dispatch_file_bif` intercept together) is a
+  deliberate sequenced swap, NOT a piecemeal chunk; it stays parked
+  until the `{open, ...}` streaming device lands. The concrete next
   chunks, in order:
   1. **`{open, Name, Modes}` -> `file_io_server` Pid (the streaming
      gap).** erly's `FileHost::decode_request` does NOT decode
@@ -513,12 +524,10 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
      earlier 2026-06-06 native-BIF `file_io_server` work
      (`docs/process/file-server-2-investigation.md`, B3 + the
      `io:get_line` deadlock residue) is prior art for the device
-     protocol.
-  2. **Wire `install_file_server_2` into the daemon/CLI boot path**
-     (`dreamvm-cli` / the node coordinator) so a real `dream` run has a
-     live `file_server_2`, sandboxed at the node's `$ROOT` (or cwd).
-     Today only tests install it; production boot does not.
-  3. **Un-ignore the gated probes once 1+2 land:**
+     protocol. (This lane is in flight: `erly-file-host-core`'s
+     `FileRequest::Open` variant + `device` module are landing in the
+     erly agent-pool.)
+  2. **Un-ignore the gated probes once chunk 1 lands:**
      `crates/dreamvm/tests/net_adm_host_file_probe.rs` (needs `{open}`
      + the `HOME` wiring), `crates/dreamvm/tests/file_io_server_probe.rs`,
      and the env-seed-after-AC probe
