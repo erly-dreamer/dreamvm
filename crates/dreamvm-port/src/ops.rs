@@ -46,6 +46,10 @@ fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
 
+fn system_limit() -> Exception {
+    Exception::system_limit_no_interner()
+}
+
 // ---------------------------------------------------------------------------
 // Message-shape builders
 // ---------------------------------------------------------------------------
@@ -104,10 +108,12 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 /// Returns `Term::port(...)` on success.
 ///
 /// Raises `error:badarg` on invalid arguments or if the OS process cannot be
-/// spawned.
+/// spawned, and `error:system_limit` when the `+Q` port-table limit is reached.
 ///
 /// OTP: `erlang:open_port(PortName, PortSettings)` --
-/// `erts/preloaded/src/erlang.erl` line 7960.
+/// `erts/preloaded/src/erlang.erl` line 7960. The `system_limit` path mirrors
+/// `erts/emulator/beam/io.c::erts_open_driver`, which returns `SYSTEM_LIMIT`
+/// (`io.c:670`) when `create_port` cannot allocate a port-table slot.
 pub fn open_port(
     port_name: Term,
     opts: Term,
@@ -115,6 +121,12 @@ pub fn open_port(
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
 ) -> Result<Term, Exception> {
+    // Enforce the `+Q` cap before opening anything (OS spawn or IP tracer):
+    // a full port table raises `error:system_limit`, matching OTP and bounding
+    // unbounded port creation (the production OOM lever on the port axis).
+    if table.at_port_limit() {
+        return Err(system_limit());
+    }
     // `dbg:trace_port(ip, {PortNo, QueueSize})` opens its tracer via
     // `open_port({spawn, "trace_ip_drv PortNo QueueSize Flags"}, [eof])`
     // (`lib/runtime_tools/src/dbg.erl:1322-1342`). Recognise that driver form
@@ -1359,6 +1371,61 @@ mod tests {
             .expect("normal spawn must still work");
         assert!(matches!(port_term.view(), ReprView::Port(_)));
         assert_eq!(table.len(), 1, "shell port is an OS-backed port");
+    }
+
+    /// At the `+Q` cap, `open_port` raises `error:system_limit` instead of
+    /// opening another port -- the hard cap as a correctness bound that also
+    /// bounds unbounded port creation. Mirrors OTP: a full port table makes
+    /// `create_port` return NULL and `erts_open_driver` returns `SYSTEM_LIMIT`
+    /// (`io.c:670`), which `erlang:open_port/2` raises as `error:system_limit`.
+    /// Live OTP 29.0.1 probe (`+Q 1024`, then open past the cap):
+    /// `{caught, error, system_limit}`.
+    #[test]
+    fn open_port_at_port_limit_raises_system_limit() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        // Lower the cap to 1 (the analogue of `+Q 1`), then fill it.
+        table.set_max_ports(1);
+        let _first = make_cat_port(&mut table, &handle);
+        assert_eq!(table.len(), 1, "first port fills the single slot");
+
+        // The second open must raise error:system_limit, not badarg.
+        let port_name = Term::tuple(vec![
+            atom_term("spawn_executable"),
+            Term::binary(b"/bin/cat".to_vec()),
+        ]);
+        let err = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
+            .expect_err("open past the +Q cap must fail");
+        let want = Term::atom(atom("system_limit"));
+        assert_eq!(
+            err.value, want,
+            "open_port at the port limit must raise error:system_limit, got {err:?}"
+        );
+        assert_eq!(table.len(), 1, "the rejected open must not add a port");
+    }
+
+    /// IP-tracer opens are counted against the same `+Q` cap as OS ports: OTP
+    /// holds spawn drivers and the IP tracer in one `erts_port` table, so a
+    /// tracer open at the cap also raises `system_limit`.
+    #[test]
+    fn open_port_ip_tracer_at_port_limit_raises_system_limit() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        table.set_max_ports(1);
+        let _first = make_cat_port(&mut table, &handle);
+
+        let port_name = Term::tuple(vec![
+            atom_term("spawn"),
+            Term::binary(b"trace_ip_drv 0 200 2".to_vec()),
+        ]);
+        let opts = Term::cons(atom_term("eof"), Term::nil());
+        let err = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect_err("IP-tracer open past the +Q cap must fail");
+        assert_eq!(
+            err.value,
+            Term::atom(atom("system_limit")),
+            "IP-tracer open at the port limit must raise error:system_limit, got {err:?}"
+        );
     }
 
     #[test]

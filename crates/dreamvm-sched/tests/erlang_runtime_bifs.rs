@@ -103,6 +103,43 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
+/// `drive_caller` that first lowers the scheduler's `+P` process limit to
+/// `max_processes`. Used by the process-cap differential test: spawning past
+/// the lowered limit must raise `error:system_limit` in the caller, matching
+/// OTP's `+P` enforcement (`erl_process.c::create_process`).
+fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32) -> Term {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    sched.process_table_mut().set_max_processes(max_processes);
+
+    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..50_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exception(pid, err) if pid == entry => {
+                panic!("entry raised: {err:?}")
+            }
+            RunResult::Drained => panic!("scheduler drained with no exit"),
+            _ => {}
+        }
+    }
+    panic!("entry did not reach a terminal state in 50000 slots")
+}
+
 /// The `erlang` module atom as a spawn argument.
 fn erlang_atom() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("atom"))
@@ -2824,5 +2861,143 @@ fn pdict_via_higher_order_bif_apply_fun() {
          must be [1, undefined]"
     );
     assert!(undefined_seen, "erased key b must read as 'undefined'");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// process_limit / port_limit -- OTP-default reporting + `system_limit` cap
+// ---------------------------------------------------------------------------
+//
+// Gate 1 (the v0.6 "no known incompatibilities" gate) flagged a
+// process_limit/port_limit mismatch + a production OOM risk (unbounded
+// process/port creation with no cap). These tests are the differential proof
+// that the gap is closed, against the mise-pinned OTP 29.0.1:
+//
+//   erlang:system_info(process_limit) -> 1048576  (ERTS_DEFAULT_MAX_PROCESSES = 1<<20)
+//   erlang:system_info(port_limit)    ->  524288  (sys_max_files baseline on this host)
+//
+// and spawning past a lowered `+P` cap raises error:system_limit -- the hard
+// cap as a correctness bound (resilience.md) that also bounds the OOM lever.
+//
+// Live OTP 29.0.1 probe (the oracle for these values):
+//   $ erl -noshell -eval \
+//       'io:format("~p ~p~n",[erlang:system_info(process_limit),
+//                             erlang:system_info(port_limit)]),halt().'
+//   1048576 524288
+//   $ erl +P 1024 -noshell -eval '... spawn past cap ...'  -> error:system_limit
+
+/// `erlang:system_info(process_limit)` reports OTP's default
+/// `ERTS_DEFAULT_MAX_PROCESSES` (1048576), and `system_info(port_limit)`
+/// reports DREAM's `PortTable::DEFAULT_MAX_PORTS` (524288, the `sys_max_files`
+/// baseline OTP probes at on this host) -- driven end-to-end through the
+/// call_ext dispatch path, not the helper in isolation.
+#[test]
+fn process_and_port_limit_report_otp_defaults() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("proc-port-limit-defaults");
+
+    compile(
+        &erlc,
+        &dir,
+        "limit_defaults",
+        "-module(limit_defaults).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {erlang:system_info(process_limit), erlang:system_info(port_limit)}.\n",
+    );
+
+    let value = drive_caller(&dir, "limit_defaults");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected {{ProcessLimit, PortLimit}}, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    // process_limit: OTP ERTS_DEFAULT_MAX_PROCESSES = 1 << 20.
+    match elems[0].view() {
+        ReprView::Int(n) => assert_eq!(
+            n, 1_048_576,
+            "process_limit must be OTP default 1048576 (ERTS_DEFAULT_MAX_PROCESSES)"
+        ),
+        other => panic!("process_limit must be an integer, got {other:?}"),
+    }
+
+    // port_limit: DREAM DEFAULT_MAX_PORTS = 524288 (OTP sys_max_files baseline).
+    match elems[1].view() {
+        ReprView::Int(n) => assert_eq!(
+            n, 524_288,
+            "port_limit must be 524288 (OTP sys_max_files baseline on this host)"
+        ),
+        other => panic!("port_limit must be an integer, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Spawning past a lowered `+P` cap raises `error:system_limit` in the caller,
+/// matching OTP. The fixture spawns in a loop inside a `try`; once the
+/// process-table fills, the next `spawn/1` raises `system_limit`, which the
+/// fixture catches and returns as the atom `system_limit`. This is the hard
+/// cap as a correctness bound: unbounded process creation can no longer drive
+/// the VM into OOM -- it terminates the offending spawn cleanly instead.
+///
+/// Live OTP 29.0.1 differential: `erl +P 1024` + spawn-past-cap raises
+/// `{system_limit, _Stack}` (caught as `error:system_limit`).
+#[test]
+fn spawn_past_process_limit_raises_system_limit() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("spawn-cap-system-limit");
+
+    // `spawn/1` of a parked fun in a loop, wrapped in try/catch. Once the table
+    // is full the next spawn raises error:system_limit; we report the class+
+    // reason atom so the assertion below is exact. The recursion is bounded by
+    // the cap (the scheduler lowers max_processes below the loop length).
+    compile(
+        &erlc,
+        &dir,
+        "spawn_cap",
+        "-module(spawn_cap).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             try loop() of\n\
+                 _ -> no_limit\n\
+             catch\n\
+                 Class:Reason -> {Class, Reason}\n\
+             end.\n\
+         loop() ->\n\
+             spawn(fun() -> receive _ -> ok end end),\n\
+             loop().\n",
+    );
+
+    // Lower the process limit well below the 50_000-slot drive budget so the
+    // cap is hit quickly. The root process + spawned children count toward it.
+    let value = drive_caller_with_max_processes(&dir, "spawn_cap", 64);
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected {{Class, Reason}} from the caught spawn cap, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "expected a {{Class, Reason}} 2-tuple");
+
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "error",
+            "spawn at the +P cap must raise class 'error'"
+        ),
+        other => panic!("class must be an atom, got {other:?}"),
+    }
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "system_limit",
+            "spawn at the +P cap must raise reason 'system_limit' (OTP parity)"
+        ),
+        other => panic!("reason must be the atom 'system_limit', got {other:?}"),
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

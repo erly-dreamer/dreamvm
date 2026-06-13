@@ -192,12 +192,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   5-tuple requires the sender Pid from `SeqTraceToken` (layer 7 state).
   Full implementation deferred until cross-process execution state is
   reachable at layer 6. OTP source: `erl_bif_info.c:2161`.
-- **`process_limit` and `port_limit` mismatch with OTP 29.0.1 defaults.**
-  OTP 29.0.1 probe: `process_limit = 1048576`, `port_limit = 524288`.
-  DREAM reports 262144 and 65536 respectively (reflecting DREAM's actual
-  implementation limits). If these values gate external code (e.g. tools
-  that scale pools to `process_limit / 2`), align DREAM's constants to
-  OTP's defaults. Low risk at v0.6 single-node; note for v0.6 close-out.
 - **`process_flag(error_handler)` already wired**, but module-loaded
   dispatch fallback still needs more empirical coverage of Elixir's
   `Kernel.ErrorHandler` path.

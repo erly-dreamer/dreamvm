@@ -91,8 +91,10 @@ pub struct PortTable {
     /// with `ulimit -n = 524288`, OTP probes at 524288, so `DEFAULT_MAX_PORTS`
     /// mirrors that value.
     ///
-    /// `system_info(port_limit)` reads this field directly so that `+Q` wiring
-    /// and future enforcement share a single source of truth.
+    /// `system_info(port_limit)` reads this field directly, and the BEAM-facing
+    /// open path consults [`Self::at_port_limit`] before opening, so `+Q`
+    /// wiring, reporting, and the `system_limit` cap share a single source of
+    /// truth.
     max_ports: u32,
 }
 
@@ -130,6 +132,26 @@ impl PortTable {
     /// is safe -- the limit takes effect on the next open attempt.
     pub fn set_max_ports(&mut self, limit: u32) {
         self.max_ports = limit;
+    }
+
+    /// Total number of ports occupying a slot in the table: OS spawn ports plus
+    /// IP-tracer ports. Both share the `PortIdGenerator` and both count against
+    /// `max_ports`, mirroring OTP's single `erts_port` table that holds spawn
+    /// drivers and the IP tracer alike (`erts/emulator/beam/io.c`).
+    fn occupied_slots(&self) -> usize {
+        self.ports.len() + self.ip_tracers.len()
+    }
+
+    /// `true` when a new port would exceed the configured `+Q` limit.
+    ///
+    /// The BEAM-facing open path (`ops::open_port`) consults this before
+    /// spawning the OS child / binding the tracer listener and raises
+    /// `error:system_limit` when it returns `true`.
+    ///
+    /// OTP: a full port table makes `create_port` return NULL, and
+    /// `erts_open_driver` returns `SYSTEM_LIMIT` (`io.c:670`).
+    pub fn at_port_limit(&self) -> bool {
+        self.occupied_slots() >= self.max_ports as usize
     }
 
     /// Return the shared port-data wakeup notify.
