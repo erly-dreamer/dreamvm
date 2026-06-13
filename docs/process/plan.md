@@ -269,18 +269,32 @@ R-series sequencing:
    closure-result is now detached off-heap in `handle_sentinel_with_pending_apply_
    fun`** (an accumulator surviving across reductions must be heap-independent --
    the SE-10 / signal-detach / io_reply pattern; OTP's copy-on-cross-boundary).
-   This advanced the deterministic poison repro ~28x (the server-side filtermap
-   leak is closed) and exposed the residual on the CLIENT side
-   (`http_request:headers/3`), confirming a deeper systemic slot-boundary
-   rootset/relocation gap in plain recursion that a surgical boundary fix does not
-   close. Differential under the flip remains **53/54** (`inets_probe` SIGSEGVs;
-   no regression on the other 53). Per the arc's discipline (measured + blocked
-   precisely beats a forced unsound default -- a copying-collector UAF is silent
-   corruption), **C4 stays default-OFF.** Next chunk **C10** attacks the residual
-   pure-recursion slot-boundary rootset/relocation gap (the value freed by the
-   process's own GC yet not found in any rooted field post-GC -- candidate: a
-   word-copy escape into a stale/latent Y slot, or an old->young interior the
-   slot-boundary trace's region scan misses). C9 banked sound, byte-identical-flip-
+   This closed the server-side filtermap leak. **C10 (`docs/design/c4-copying-
+   collector.md` section 9.11.13) then EXACTLY localised the residual with a
+   cheap per-op producer trace and CORRECTED the diagnosis: the consumer is
+   `op_select_val` on X(3) in `http_request:headers/3`; the producer is a
+   `GetList`/`Return` chain inside a `lists:filtermap(fun(H) ->
+   httpd_custom:customize_headers(...) end, Headers)` closure customising HTTP
+   request headers (`httpd_request` -> `httpd_custom`, the
+   `APPLY_FUN_RETURN_SENTINEL` frame proves the HO-BIF). It is NOT a missing root
+   (a complete-rootset reachability oracle -- x_regs/y_stack/pdict/mailbox/
+   caught_stacktrace/exception/both pending_apply_fun/pending_pdict_writes/io_opts
+   -- reaches EVERY live young cell at pid 50's SOLE GC; the collection frees zero
+   live cells and bulk-reclaims the young slab after promoting survivors) and NOT
+   cross-process. It is a STALE PRE-RELOCATION pointer: an alias to a cell that
+   WAS relocated, held by something the complete rootset does not reach -- a
+   Rust-side capture across the slot boundary, or an UNREWRITTEN boxed interior
+   the cons-only `verify_region_has_no_young_pointers` region scan cannot see.**
+   Differential under the flip remains **53/54** (`inets_probe`; no regression on
+   the other 53). Per the arc's discipline (measured + blocked precisely beats a
+   forced unsound default -- a copying-collector UAF is silent corruption), **C4
+   stays default-OFF.** Next chunk **C11** adds (a) a BOXED-interior region
+   verifier (walk every old-region survivor's boxed interiors for a young-from-
+   space pointer -- the exact tool that would have fired here) and (b) a
+   node-wide Rust-capture poison scan (socket-delivery registry / inet_async_inbox
+   / spawned-task closures / io-server reply cells). The C10 per-op trace tooling
+   reproduces the exact op chain in one `DREAMVM_GC_LEAK_POISON` run. C9 banked
+   sound, byte-identical-flip-
    OFF, env-gated (`DREAMVM_GC_LEAK_POISON`) diagnostics kept on main: the owner-
    attributing freed-range registry + `first_foreign_cons` + `scan_old_for_foreign`
    missed-root scan + per-`op_select_val` crashing-function attribution. C8 had
@@ -298,7 +312,7 @@ R-series sequencing:
    (9.11.8a): sieve N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**.
    ADR-0009's >=20% met with huge headroom. Full record in
    `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8 +
-   9.11.8a + 9.11.9 + 9.11.10 + 9.11.11.
+   9.11.8a + 9.11.9 + 9.11.10 + 9.11.11 + 9.11.12 + 9.11.13.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

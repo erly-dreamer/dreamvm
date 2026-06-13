@@ -51,20 +51,28 @@ proved the relocation KERNEL sound under real free+reuse (two Miri reuse guards
 UB-clean, falsifying C7) and re-characterised `inets_probe` as a cross-process
 reclaim-UAF -- but C9 (section 9.11.12) FALSIFIED the cross-process claim too:
 with an owner-attributing freed-range registry the dangling cell is freed by the
-crashing process's OWN GC. It is a SINGLE-process slot-boundary rootset/relocation
-UAF in PURE recursive list code (`http_request:headers/3`).** C9 LANDED one real
-contributing fix (the parked HO-BIF closure-result is detached off-heap in
-`handle_sentinel_with_pending_apply_fun` -- the copy-on-cross-boundary discipline),
-which closed the server-side filtermap leak and advanced the deterministic poison
-repro ~28x, exposing the client-side residual. The **perf lever is real and
+crashing process's OWN GC. C9 LANDED one real contributing fix (the parked HO-BIF
+closure-result is detached off-heap in `handle_sentinel_with_pending_apply_fun`),
+closing the server-side filtermap leak. **C10 (section 9.11.13) then pinned the
+residual EXACTLY with a per-op producer trace: the consumer is `op_select_val` on
+X(3) in `http_request:headers/3`; the producer is a `GetList`/`Return` chain
+inside a `lists:filtermap` closure customising HTTP request headers
+(`httpd_request` -> `httpd_custom`). It is NOT a missing root (a complete-rootset
+oracle reaches every live young cell at pid 50's sole GC) and NOT cross-process --
+it is a STALE PRE-RELOCATION pointer surviving the collection in a holder the
+complete rootset does not reach: a Rust-side capture, or an UNREWRITTEN boxed
+interior the cons-only region verifier cannot see. The C11 entry adds a
+boxed-interior region verifier + a node-wide Rust-capture poison scan.** The
+**perf lever is real and
 reproduces decisively**: a fresh release OFF-vs-ON measurement (byte-identical
 output verified by `cmp`) shows sieve N=2000 240ms->10ms (~24x) and sieve N=10000
 **23901ms->88ms (~270x)** -- the structural-`=:=` GC-spine O(N^2) blowup the
 collector removes. ADR-0009's >=20% is met with huge headroom. **`inets_probe`
-(a single-process slot-boundary rootset/relocation UAF in pure recursion, C9's
-residual; the C10 entry) is the SOLE remaining gate before C4 default-ON; per the
-arc's discipline -- a copying-collector UAF is silent corruption -- the flip
-STAYS default-OFF until it is closed.**
+(a single-process stale-pre-relocation-alias UAF -- C10 localised it to a
+`lists:filtermap` header-customisation closure, an unrewritten boxed interior or
+a Rust-side capture; the C11 entry) is the SOLE remaining gate before C4
+default-ON; per the arc's discipline -- a copying-collector UAF is silent
+corruption -- the flip STAYS default-OFF until it is closed.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3287,6 +3295,112 @@ escape is fixed; the residual is precisely localised. `cargo test --workspace`
 (flip-OFF) GREEN + byte-identical; `cargo test -p dreamvm-gc --features
 unsafe-arena` 38/0; differential under the flip 53/54 (only `inets_probe`);
 `just gate` green; flip-clippy clean.
+
+##### 9.11.13 C10 -- the residual EXACTLY localised by a per-op producer trace: the consumer is `op_select_val` on X(3) in `http_request:headers/3`; the producer is a `GetList`/`Return` chain inside a `lists:filtermap` closure (`httpd_request` customising request headers via `httpd_custom`); the dangling value is a STALE PRE-RELOCATION pointer, NOT a missing root and NOT cross-process. Flip STAYS default-OFF.
+
+A focused C10 pass (2026-06-13) built the C9-prescribed CHEAP per-op
+producer-side trace (a one-shot register poison-scan + an owner/region
+classification of the surviving poison-holder cell + a complete-rootset
+reachability oracle), drove it against the deterministic `DREAMVM_GC_LEAK_POISON`
+repro, and pinned the EXACT op chain and the precise nature of the residual. The
+honest conclusion REFRAMES C9's "missing root in pure recursion" hypothesis:
+**it is NEITHER a missing root NOR cross-process NOR a producer-side escape the
+rootset/off-heap-detach discipline can cover. It is a stale PRE-RELOCATION
+pointer that survives the slot-boundary collection in a holder the COMPLETE
+rootset does not reach -- a Rust-side capture or an unrewritten boxed interior.**
+
+**The exact op chain (measured, deterministic).**
+- **Consumer:** `op_select_val` on `src=Register(X(3))` in
+  `http_request:headers/3` -- `X(3)` holds a cons word into pid 50's
+  freed-and-poisoned young slab (`classify(0xC8C8..C3)` panic). `X(3)` is the
+  TAIL produced by the immediately-preceding `GetList { src: X(0), hd: X(2),
+  tl: X(3) }` at ip=42 -- so `X(0)` is a list whose tail dangles.
+- **Producer:** `X(0)` becomes the dangling list at a `Return` (ip=17 in
+  `httpd_custom`) whose call chain is
+  `proc_lib -> gen_server -> gen_server -> httpd_request_handler ->
+  httpd_request(APPLY_FUN_RETURN_SENTINEL) -> httpd_custom`. The
+  `APPLY_FUN_RETURN_SENTINEL` frame proves the closure body (`httpd_custom`)
+  runs inside a higher-order BIF: `lists:filtermap(fun(H) ->
+  httpd_custom:customize_headers(Customize, request_header, H) end, Headers)`
+  (`inets-9.7/src/http_server/httpd_request.erl:210`).
+- **The surviving poison-holder cell is ITSELF in pid 50's freed-and-poisoned
+  young slab** (owner `id<<32|serial == self`, `freed=true`) -- so the entire
+  spine X(0) reaches lives in the reclaimed slab.
+
+**What the diagnostic ESTABLISHED (the three decisive measurements).**
+1. **Single-process, single GC.** pid 50 performs EXACTLY ONE slot-boundary
+   minor GC for the whole inets run (roots=1076 = full 1024 X-regs + Y + pdict +
+   mailbox + ...). The crash cell is freed by that one collection; it is the
+   crashing process's OWN GC. Refutes any remaining cross-process theory.
+2. **NOT a missing root.** A complete-rootset reachability oracle (walk the cons
+   + boxed closure of EVERY field the live GC roots -- x_regs, y_stack, pdict,
+   caught_stacktrace, mailbox, exception, both `pending_apply_fun` copies,
+   `pending_pdict_writes`, `io_opts`) over pid 50's young region at that GC
+   reports **every live young cell is reachable** (`young - reachable == {}`).
+   So the collection frees ZERO live cells; it bulk-reclaims the young SLAB
+   after promoting all survivors to old. (An EARLIER, INCOMPLETE oracle that
+   omitted `io_opts`/`pending_pdict_writes` mis-reported 24 "doomed" cells --
+   CORRECTED here: those cells are reached via `io_opts`/`pending_pdict_writes`,
+   both already in the rootset.)
+3. **A stale PRE-RELOCATION alias.** The poison-holder addresses a cell that WAS
+   relocated (it was live + rooted, promoted to old) but whose PRE-relocation
+   young-slab address is still held by some alias the trace did not rewrite. The
+   whole young slab is poisoned on bulk-reclaim, so that stale alias reads
+   poison. The alias is NOT in the complete rootset (else the trace would have
+   rewritten it) -- it is a NON-root holder (a Rust-side capture across the slot
+   boundary) OR an UNREWRITTEN boxed interior (the cons-only
+   `verify_region_has_no_young_pointers` region scan does not walk boxed
+   interiors, so it stays clean even when a boxed payload's interior cons points
+   at the freed slab).
+
+**Why this is a layer below C9.** C9 inferred "a value freed by the process's own
+GC yet not found in any rooted field, in pure recursion." C10's per-op trace shows
+the path is NOT pure recursion -- it is the `lists:filtermap` HO-BIF closure
+customising HTTP request headers -- and the value is NOT freed-while-live (the
+complete rootset reaches it) but is a STALE alias to a relocated cell. The two
+remaining candidates, in priority order for C11:
+- **(a) An unrewritten BOXED interior.** A boxed payload (Arc `Tuple`/`Map`/`Fun`)
+  reachable from the rootset whose interior cons points into the young from-space,
+  where the trace's `visit_boxed_interior_slots` walk did NOT rewrite that
+  interior on this collection -- e.g. a box reached AFTER it was inserted into the
+  `Scan::visited` set by a different edge, so the SE-9 "already visited -> skip
+  interior" short-circuit skipped the interior rewrite. Today
+  `evacuate_word`'s boxed arm inserts the box addr into `visited` and enqueues it
+  the FIRST time; a SECOND arrival skips. If the first arrival's `drain_pending`
+  walk had not yet rewritten the interior when a second edge re-derived a stale
+  word, a pre-relocation interior could persist. The cons-only region verifier
+  cannot see this; **C11 must add a BOXED-interior region verifier** (walk every
+  old-region survivor's boxed interiors for a young-from-space pointer) -- the
+  exact tool that would have fired here.
+- **(b) A Rust-side capture across the slot boundary.** A `Term` captured by value
+  into a node-wide Rust structure NOT in the rootset (the active-mode
+  socket-delivery registry's `socket_term`/buffered messages, an `inet_async_inbox`
+  completion, a spawned-tokio-task closure, an io-server reply cell) that aliases
+  pid 50's young arena instead of being deep-copied off-heap. The audited
+  boundary copies (message-send, ETS insert/lookup, persistent_term store/get,
+  spawn-arg detach, timer detach, trap-result detach, signal detach) each
+  deep-copy correctly in isolation; the exact capturing path was not isolated this
+  pass (the holder scan over all processes' registers/y/pdict/mailbox came back
+  empty, consistent with a NON-process Rust holder).
+
+**The C10 instrumentation (used + removed; not banked).** The per-op X(0)/X(3)
+poison capture, the call-chain dump at the producing `Return`, the
+`poison_holder_cell` + region-classification, the complete-rootset reachability
+oracle, and the cross-process holder hunt were all `DREAMVM_GC_LEAK_POISON`-gated
+throwaway probes. They were REMOVED after pinning the diagnosis (they are not
+banked -- the C8/C9 diagnostics already on main reproduce the crash
+deterministically, and C11 starts from this precise localisation + the prescribed
+boxed-interior verifier). No flip-OFF change; the tree returns to the C9 baseline.
+
+**Outcome:** flip STAYS default-OFF on the precisely-measured, single-process,
+stale-pre-relocation-alias UAF (silent corruption; a forced default-ON would be
+unsound -- the arc's discipline: measured + blocked precisely beats a forced
+unsound default). The C4 relocation kernel remains Miri-proven sound under real
+free+reuse. `cargo test --workspace` (flip-OFF) GREEN + byte-identical to the C9
+baseline; differential under the flip 53/54 (only `inets_probe`, unchanged -- no
+regression); `just gate` green. **C11 entry:** add the boxed-interior region
+verifier (candidate a) and the node-wide Rust-capture poison scan (candidate b);
+the per-op trace tooling above reproduces the exact op chain in one gated run.
 
 ---
 
