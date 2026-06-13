@@ -324,6 +324,14 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
             return std::process::ExitCode::from(code);
         }
     };
+    // CB-0: surface any `-boot <value>` so the boot-script executor
+    // (`run_boot_script`) drives it. A NAMED value (`-boot no_dot_erlang`, as
+    // passed by the `erlc`/`escript` launchers) resolves to its `.boot` file
+    // via OTP's get_boot/2 search. The token stays in `erl_flags` so
+    // `init:get_argument(boot)` still answers it the way OTP does (erlexec
+    // leaves `-boot` in the init args). The last `-boot` wins -- OTP runs a
+    // single boot script.
+    let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     let args = DaemonArgs {
         config: None,
         name: None,
@@ -333,7 +341,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         vm_args: None,
         sys_config: Vec::new(),
         boot_app: Vec::new(),
-        boot: None,
+        boot,
         start: Vec::new(),
         listen_port: None,
         epmd_address: None,
@@ -1963,20 +1971,24 @@ fn configure_code_path(
     let mut entries: Vec<PathBuf> = path.get_path().to_vec();
 
     // Interactive-shell mode boots the real OTP user_drv/group/shell
-    // stack, so kernel + stdlib must be loadable. When no configured
-    // source put an OTP tree on the path, discover one (DREAM_OTP_ROOT,
-    // else query the `erl` on PATH for code:root_dir()) so a bare
-    // `dream erl` opens a REPL without -pa plumbing. Discovered OTP
-    // ebins go AFTER user-supplied dirs, matching erl's "-pa prepends
-    // to the standard path" semantics.
-    if args.shell && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
+    // stack, so kernel + stdlib must be loadable. A named `-boot` (CB-0:
+    // e.g. the `erlc` launcher's `-boot no_dot_erlang`) likewise needs the
+    // OTP stdlib/compiler ebins -- the boot script primLoads kernel/stdlib
+    // and `erl_compile`/`compile` resolve on-demand from the same tree.
+    // When no configured source put an OTP tree on the path, discover one
+    // (DREAM_OTP_ROOT, else query the `erl` on PATH for code:root_dir()) so
+    // `dream erl` / `erlc` work without -pa plumbing. Discovered OTP ebins
+    // go AFTER user-supplied dirs, matching erl's "-pa prepends to the
+    // standard path" semantics.
+    let needs_otp_libs = args.shell || args.boot.is_some();
+    if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
         match discover_otp_lib_ebins() {
             Some((root, ebins)) => {
                 // Only reachable in shell mode (`args.shell` gate above);
                 // tracing keeps the REPL tty clean, `DREAM_LOG=info` recovers it.
                 tracing::info!(
                     root = %root.display(),
-                    "interactive shell: using OTP libs from discovered install"
+                    "using OTP libs from discovered install"
                 );
                 for ebin in ebins {
                     if !entries.contains(&ebin) {
@@ -1986,7 +1998,10 @@ fn configure_code_path(
             }
             None => {
                 eprintln!(
-                    "dreamvm daemon: interactive shell: no OTP installation found                      (kernel is not on the code path, DREAM_OTP_ROOT is unset, and                      no working `erl` is on PATH); the shell cannot start.                      Set DREAM_OTP_ROOT to an OTP install root or pass -pa paths."
+                    "dreamvm daemon: no OTP installation found (kernel is not on \
+                     the code path, DREAM_OTP_ROOT is unset, and no working `erl` \
+                     is on PATH). Set DREAM_OTP_ROOT to an OTP install root or pass \
+                     -pa paths."
                 );
             }
         }
@@ -2098,6 +2113,88 @@ fn which_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+/// Return the value of the last `-boot <value>` flag in the token stream, or
+/// `None` when no `-boot` appears. Scanning stops at `-extra`: tokens after it
+/// are plain arguments, not flags (`init.erl::parse_boot_args/1`). The last
+/// occurrence wins, matching OTP's single-boot-script rule.
+fn extract_boot_flag(tokens: &[String]) -> Option<String> {
+    let mut value = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-extra" => break,
+            "-boot" => {
+                value = tokens.get(i + 1).cloned();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    value
+}
+
+/// CB-0: resolve a `-boot` value to a concrete `.boot` file path, mirroring
+/// OTP's `init.erl::get_boot/2` resolution so a *named* boot
+/// (`-boot start_clean`, `-boot no_dot_erlang`) finds the `.boot` file in the
+/// install layout the way the real emulator does. The Class-A launchers
+/// (`erlc`, `escript`, `dialyzer`, `typer`) all pass `-boot` by basename and
+/// rely on this.
+///
+/// OTP reference (`erts/preloaded/src/init.erl::get_boot/2`):
+///
+/// ```erlang
+/// BootFile = case BootFile0 of
+///     "$ROOT/" ++ BootFile1 -> Root ++ "/bin/" ++ BootFile1 ++ ".boot";
+///     _ -> BootFile0 ++ ".boot"
+/// end,
+/// case get_boot(BootFile) of                 % try as-given (+ ".boot")
+///     {ok, CmdList} -> CmdList;
+///     not_found ->                            % fall back to $ROOT/bin
+///         BootF = Root ++ "/bin/" ++ BootFile,
+///         ...
+/// ```
+///
+/// So the resolution order for a value `V` is:
+///   1. `$ROOT/`-prefixed: rewrite to `<root>/bin/<rest>.boot`.
+///   2. `<V>.boot` relative to the current working directory (the as-given
+///      case -- an explicit relative/absolute name).
+///   3. `<root>/bin/<V>.boot` (the named-boot fallback OTP ships
+///      `start`/`start_clean`/`no_dot_erlang`/`start_sasl` under).
+///
+/// `root` is the OTP install root (`discover_otp_root`: `DREAM_OTP_ROOT` or the
+/// `erl` on PATH answering `code:root_dir()`); resolution that needs `$ROOT`
+/// returns `None` when no root is discoverable.
+///
+/// An explicit existing `.boot` path (`--boot /path/to/start.boot`) short-
+/// circuits at step 2 unchanged, preserving the prior `--boot FILE` behaviour.
+fn resolve_boot_value(value: &str) -> Option<PathBuf> {
+    // Case 1: explicit "$ROOT/<rest>" -> <root>/bin/<rest>.boot.
+    if let Some(rest) = value.strip_prefix("$ROOT/") {
+        let root = discover_otp_root()?;
+        let candidate = root.join("bin").join(format!("{rest}.boot"));
+        return candidate.is_file().then_some(candidate);
+    }
+
+    // Case 2: as-given. Append ".boot" unless the value already carries it,
+    // and accept it if it exists relative to the CWD (or as an absolute path).
+    let as_given = if value.ends_with(".boot") {
+        PathBuf::from(value)
+    } else {
+        PathBuf::from(format!("{value}.boot"))
+    };
+    if as_given.is_file() {
+        return Some(as_given);
+    }
+
+    // Case 3: named-boot fallback under <root>/bin. OTP appends ".boot" to the
+    // (already-".boot"-stripped) name; we strip a trailing ".boot" first so a
+    // value of either form resolves identically.
+    let base = value.strip_suffix(".boot").unwrap_or(value);
+    let root = discover_otp_root()?;
+    let candidate = root.join("bin").join(format!("{base}.boot"));
+    candidate.is_file().then_some(candidate)
 }
 
 /// Plumb the parsed `--vm-args` file + inline `-flag value` tokens into the
@@ -2277,22 +2374,17 @@ fn configure_init_args(
 /// | `-run M F A1 A2 ...`   | `Apply(M, F, [A1, A2, ...])` (args as strings)    |
 /// | `-noshell`             | No-op here (already in InitArgs; daemon has no    |
 /// |                        | interactive shell to suppress).                    |
-/// | `-eval Expr`           | Gap: requires the Erlang expression evaluator     |
-/// |                        | (`erl_eval:exprs/2`) which needs the OTP kernel   |
-/// |                        | to be fully booted. A `tracing::warn!` is emitted |
-/// |                        | so the operator sees the flag was received.        |
+/// | `-eval Expr`           | `Apply(erl_eval, eval_str, [ExprBinary])`         |
 ///
-/// ## `-eval` gap
+/// ## `-eval`
 ///
-/// OTP's implementation of `-eval` in `init.erl::start_it/1` calls
-/// `erl_scan:string/1` + `erl_parse:parse_exprs/1` + `erl_eval:exprs/2` on
-/// the expression. DREAM cannot implement this purely in Rust at the CLI
-/// layer: it needs the Erlang expression evaluator (`erl_eval.beam`) to be
-/// loaded and the scheduler to be running (it is an `Apply` instruction over
-/// Erlang BIFs). The gap: `-eval` is accepted, stored in `init_args` (so
-/// `init:get_argument(eval)` answers correctly), and warned. A future
-/// iteration can dispatch it as `Apply(init, eval_shim, [Expr])` once a
-/// suitable shim is in place.
+/// `-eval Expr` is dispatched as `Apply(erl_eval, eval_str, [ExprBinary])`.
+/// `erl_eval:eval_str/1` is the OTP stdlib function that runs the full
+/// scan+parse+eval pipeline (`erl_scan:string/1`, `erl_parse:parse_exprs/1`,
+/// `erl_eval:exprs/2`), so DREAM does not reimplement the evaluator: it
+/// requires `erl_eval.beam` (stdlib) on the auto-load path, the same as OTP.
+/// `-eval` is also recorded in `init_args` so `init:get_argument(eval)`
+/// answers correctly. See `run_erl_shim_inner` for the dispatch.
 ///
 /// ## Requires `otp-interp-boot`
 ///
@@ -2962,7 +3054,7 @@ fn run_boot_script(
     use dreamvm_code_server::parse_boot_script;
     use dreamvm_sched::BootExecutor;
 
-    let Some(path) = &args.boot else {
+    let Some(raw) = &args.boot else {
         daemon_enote!(
             "dreamvm daemon: no --boot supplied; \
              continuing with lazy-load-only flow (apps must be started over the wire)"
@@ -2970,10 +3062,41 @@ fn run_boot_script(
         return Ok(());
     };
 
-    let bytes = std::fs::read(path)
-        .map_err(|e| DaemonError::usage(format!("cannot read --boot {}: {e}", path.display())))?;
+    // CB-0: resolve the value the way OTP's init.erl::get_boot/2 does. An
+    // existing `.boot` file is used verbatim; a *named* boot
+    // (`no_dot_erlang`/`start_clean`/...) resolves to `$ROOT/bin/<name>.boot`.
+    let path: PathBuf = if raw.is_file() {
+        raw.clone()
+    } else {
+        let value = raw.to_string_lossy();
+        resolve_boot_value(&value).ok_or_else(|| {
+            DaemonError::usage(format!(
+                "cannot resolve -boot {value}: no such .boot file and no \
+                 $ROOT/bin/{value}.boot found (set DREAM_OTP_ROOT or ensure an \
+                 OTP install is on PATH)"
+            ))
+        })?
+    };
+
+    let bytes = std::fs::read(&path)
+        .map_err(|e| DaemonError::usage(format!("cannot read -boot {}: {e}", path.display())))?;
     let script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
+
+    // CB-1: seed the `erl_prim_loader` loader config before the script runs.
+    // In C BEAM the emulator starts `erl_prim_loader` (efile mode) *before*
+    // `init`, so by the time the boot script reaches `code_server:init/3` the
+    // call `erl_prim_loader:get_loader_config/0` -- a `persistent_term:get(
+    // erl_prim_loader)` -- answers `{efile, undefined}`. DREAM does its own
+    // module loading and never starts `erl_prim_loader`, so without this seed
+    // `code_server:init/3` crashes with `badarg` at `get_loader_config/0` and
+    // the boot wedges. Seeding the persistent_term to the normal efile value
+    // (`prim_init/0` sets `primary_archive = undefined`) is the faithful
+    // bridge: `get_cwd/0` then routes through `prim_file:get_cwd/0`, which
+    // DREAM implements. Reference: `erts/preloaded/src/erl_prim_loader.erl`
+    // (`start_efile/1` -> `set_loader_config({efile, undefined})`,
+    // `get_loader_config/0`).
+    seed_prim_loader_config(scheduler);
 
     daemon_note!(
         "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0012)",
@@ -2986,6 +3109,27 @@ fn run_boot_script(
 
     daemon_note!("dreamvm daemon: .boot script complete");
     Ok(())
+}
+
+/// Seed `persistent_term:put(erl_prim_loader, {efile, undefined})` so the OTP
+/// `code_server`/`init` boot path finds the loader config the C emulator would
+/// have set before `init` ran. See the call site in [`run_boot_script`] for
+/// the rationale and OTP reference.
+fn seed_prim_loader_config(scheduler: &mut Scheduler) {
+    use dreamvm_term::Term;
+
+    let intern = |s: &str| {
+        scheduler
+            .atom_table()
+            .intern(s)
+            .expect("atom table cap exceeded interning erl_prim_loader config atom")
+    };
+    let key = Term::atom_indexed(intern("erl_prim_loader"));
+    let value = Term::tuple(vec![
+        Term::atom_indexed(intern("efile")),
+        Term::atom_indexed(intern("undefined")),
+    ]);
+    scheduler.persistent_term_table().put(key, value);
 }
 
 /// Phase 6.0: auto-start the apps in the resolved `start_apps` list via
@@ -5572,6 +5716,87 @@ mod tests {
         ];
         let text = erl_flags_to_vm_args_text(&tokens);
         assert_eq!(text, "-name n@h\n-setcookie c\n-proto_dist inet_tls\n");
+    }
+
+    // -- CB-0: -boot flag extraction --
+
+    fn toks(s: &[&str]) -> Vec<String> {
+        s.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn extract_boot_flag_finds_named_boot() {
+        // The shape the erlc launcher emits: `-boot no_dot_erlang ... -extra`.
+        let flags = toks(&[
+            "-noinput",
+            "-mode",
+            "minimal",
+            "-boot",
+            "no_dot_erlang",
+            "-s",
+            "erl_compile",
+            "compile_cmdline",
+            "-extra",
+            "foo.erl",
+        ]);
+        assert_eq!(extract_boot_flag(&flags), Some("no_dot_erlang".to_string()));
+    }
+
+    #[test]
+    fn extract_boot_flag_absent_is_none() {
+        assert_eq!(extract_boot_flag(&toks(&["-noshell", "-pa", "ebin"])), None);
+    }
+
+    #[test]
+    fn extract_boot_flag_last_wins() {
+        // OTP runs a single boot script; the last -boot wins.
+        let flags = toks(&["-boot", "start", "-boot", "start_clean"]);
+        assert_eq!(extract_boot_flag(&flags), Some("start_clean".to_string()));
+    }
+
+    #[test]
+    fn extract_boot_flag_ignores_boot_after_extra() {
+        // Tokens after -extra are plain args, not flags (init.erl
+        // parse_boot_args/1). A `-boot` there is a user argument.
+        let flags = toks(&["-extra", "-boot", "not_a_real_boot"]);
+        assert_eq!(extract_boot_flag(&flags), None);
+    }
+
+    // -- CB-0: -boot value resolution (init.erl::get_boot/2) --
+
+    #[test]
+    fn resolve_boot_value_explicit_existing_path_with_dot_boot() {
+        // An explicit `.boot` file on disk resolves to itself (the prior
+        // `--boot FILE` behaviour, preserved). Uses an absolute path so the
+        // test needs neither a CWD change nor DREAM_OTP_ROOT.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let boot = tmp.path().join("custom.boot");
+        std::fs::write(&boot, b"").unwrap();
+        let resolved = resolve_boot_value(boot.to_str().unwrap());
+        assert_eq!(resolved.as_deref(), Some(boot.as_path()));
+    }
+
+    #[test]
+    fn resolve_boot_value_appends_dot_boot_to_absolute_name() {
+        // A name without `.boot`: the resolver appends it (init.erl's
+        // `BootFile0 ++ ".boot"`). Absolute so it hits step 2 deterministically.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let boot = tmp.path().join("start_clean.boot");
+        std::fs::write(&boot, b"").unwrap();
+        let name = tmp.path().join("start_clean");
+        let resolved = resolve_boot_value(name.to_str().unwrap());
+        assert_eq!(resolved.as_deref(), Some(boot.as_path()));
+    }
+
+    #[test]
+    fn resolve_boot_value_missing_unrooted_name_is_none() {
+        // A bare name with no matching file and no discoverable $ROOT yields
+        // None (the caller turns this into a usage error). The name is chosen
+        // not to exist relative to any plausible CWD.
+        assert_eq!(
+            resolve_boot_value("dreamvm_cb0_definitely_missing_boot_xyz"),
+            None
+        );
     }
 
     #[test]

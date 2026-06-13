@@ -521,15 +521,24 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 > binary (native multi-call `dream` + basename symlinks / ERLY-OWNED host
 > / OTP-`.beam`-consumed launcher), and sequences chunks CB-0..CB-11.
 > Verified already-done (retired from this list): `-eval`/`-s`/`-run`
-> dispatch (`run_erl_shim_inner` dispatches `erl_eval:eval_str` -- the
-> in-code "Gap" doc-comment at `daemon_cmd.rs:2280` is stale),
-> `-args_file` expansion, multi-`-config` last-wins, release-layout
-> discovery.
+> dispatch (`run_erl_shim_inner` dispatches `erl_eval:eval_str`; the stale
+> in-code "Gap" doc-comment has been corrected), `-args_file` expansion,
+> multi-`-config` last-wins, release-layout discovery.
 
 Chunk sequence (priority by tooling unblock; full DoD in the design):
 
-- **P0 build/run loop:** CB-0 named-boot resolver (`-boot
-  start_clean`/`no_dot_erlang`; shared prereq) -> CB-1 `erlc` ->
+- **P0 build/run loop:** ~~CB-0 named-boot resolver~~ **DONE** (`-boot
+  start_clean`/`no_dot_erlang` resolve via `init.erl::get_boot/2`'s search;
+  `resolve_boot_value` + `extract_boot_flag` in `daemon_cmd.rs`). CB-1
+  `erlc` launcher **DONE** (`main.rs::erlc_erl_flags` + `dream erlc`
+  subcommand; boot runs to completion + dispatches `erl_compile:
+  compile_cmdline`), **but full `.erl` -> `.beam` is BLOCKED on a kernel-IO
+  gap**: `erl_compile:compile_cmdline1/1`'s worker calls
+  `whereis(standard_error)` + `group_leader(StdError, self())`, and DREAM's
+  kernel boot does not register the `standard_error` IO process, so
+  `group_leader(undefined, _)` raises `badarg` before any output is
+  written. Remaining CB-1 work = the `user`/`standard_error`/`user_drv`
+  process-tree surface (overlaps CB-3 Elixir's IO needs). Then ->
   CB-2 `escript` (unblocks `rebar3`) -> CB-3 Elixir release-bundle boot
   (unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch

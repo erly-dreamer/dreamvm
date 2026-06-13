@@ -699,3 +699,98 @@ fn erl_symlink_bare_invocation_opens_shell() {
         "expected `2` from a bare `erl` symlink invocation after `1+1.\\n`; got:\n{dump}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// CB-0: named-boot resolver + CB-1 erlc launcher (differential against OTP)
+// ---------------------------------------------------------------------------
+
+/// CB-0 differential proof: `dream erlc <file>` makes the named-boot resolver
+/// resolve `-boot no_dot_erlang` to `$ROOT/bin/no_dot_erlang.boot` (OTP's
+/// `init.erl::get_boot/2` search) and the OTP boot script runs to completion
+/// on DREAM. The launcher (CB-1) consumes OTP's own `erl_compile.beam`
+/// (ADR 0012) -- it does not reimplement the compiler.
+///
+/// ## What this asserts (CB-0, the chunk that is DONE)
+///
+/// The combined output contains `.boot script complete`: the resolver found
+/// the named boot file and the `BootExecutor` walked all 21 instructions
+/// (prim_load + kernelProcess + apply), including starting `code_server` /
+/// `kernel_sup`, without wedging. Two faithful fixes made this reachable:
+///   1. the boot driver now treats a kernelProcess returning `ignore` as a
+///      benign skip (OTP `init.erl::new_kernelpid/3` matches `{_Name,ignore}`;
+///      `heart:start/0` returns `ignore` when `-heart` is unset);
+///   2. the `erl_prim_loader` loader config is seeded
+///      (`persistent_term:put(erl_prim_loader, {efile, undefined})`) the way
+///      the C emulator does before `init`, so `code_server:init/3`'s
+///      `erl_prim_loader:get_loader_config/0` answers instead of `badarg`.
+///
+/// ## What this does NOT yet assert (CB-1, BLOCKED)
+///
+/// A produced `.beam` on disk. After the boot completes, `erl_compile:
+/// compile_cmdline1/1` spawns the compile worker, which calls
+/// `whereis(standard_error)` + `group_leader(StdError, self())`. DREAM's
+/// kernel boot does not register the `standard_error` IO process, so
+/// `group_leader(undefined, _)` raises `badarg` and the compile aborts before
+/// writing output. That is a kernel-IO-process-tree substrate gap (the
+/// `user`/`standard_error`/`user_drv` surface), tracked separately -- not part
+/// of CB-0/CB-1's launcher+resolver scope. When the IO tree lands, this test
+/// gets a follow-up assertion that the `.beam` is produced and loads.
+#[test]
+fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_erlc_resolves_named_boot_and_runs_boot_script requires \
+             mise-pinned OTP 29.0.1 (run `mise install` to provision it)"
+        );
+        return;
+    };
+    // The named boot file must exist in the install layout the resolver
+    // searches; if it does not, the OTP install is malformed for this test.
+    assert!(
+        otp_root.join("bin/no_dot_erlang.boot").is_file(),
+        "OTP install at {} is missing bin/no_dot_erlang.boot",
+        otp_root.display()
+    );
+
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.is_file(), "missing test binary: {}", bin.display());
+
+    // A real .erl source fixture in a scratch dir inside the worktree.
+    let scratch = tempfile::TempDir::new().unwrap();
+    let src = scratch.path().join("cb_probe.erl");
+    std::fs::write(
+        &src,
+        b"-module(cb_probe).\n-export([answer/0]).\nanswer() -> 42.\n",
+    )
+    .unwrap();
+
+    let child = Command::new(&bin)
+        .arg("erlc")
+        .arg(&src)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .current_dir(scratch.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn dream erlc");
+
+    let out = child.wait_with_output().expect("erlc did not exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // CB-0 proof: the named boot resolved and the boot script ran to the end.
+    assert!(
+        combined.contains(".boot script complete"),
+        "expected the no_dot_erlang boot script to complete (CB-0); got:\n{combined}"
+    );
+    // CB-0 proof: the compiler entry point was actually reached (the boot
+    // dispatched `erl_compile:compile_cmdline`), not skipped.
+    assert!(
+        combined.contains("erl_compile"),
+        "expected the boot to dispatch erl_compile:compile_cmdline; got:\n{combined}"
+    );
+}

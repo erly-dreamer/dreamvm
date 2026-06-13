@@ -35,7 +35,59 @@ use std::process::ExitCode;
 ///
 /// `iex`, `elixir`, and `mix` also use `erl` under the hood (Elixir's boot
 /// scripts invoke `erl` directly), so they share the same dispatch path.
+///
+/// `erlc` is NOT in this set: it is a *launcher* that prepends a fixed flag
+/// prefix (`-mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
+/// -extra`) rather than passing argv straight through. It dispatches via
+/// [`erlc_erl_flags`] -> [`daemon_cmd::run_as_erl`] in `main`.
 const OTP_SHIM_NAMES: &[&str] = &["erl", "iex", "elixir", "mix"];
+
+/// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
+/// OTP's own `erl_compile.beam` rather than reimplementing the compiler
+/// (ADR 0012).
+///
+/// Mirrors `erts/etc/common/erlc.c`, which is a thin C front-end that execs
+/// the emulator with a fixed prefix and the user's `erlc` args after `-extra`:
+///
+/// ```c
+/// PUSH("+sbtu"); PUSH("+A0");
+/// PUSH2("+P", "65536"); PUSH2("+Q", "1024");
+/// PUSH("-noinput");
+/// PUSH2("-mode", "minimal");
+/// PUSH2("-boot", "no_dot_erlang");
+/// PUSH3("-s", "erl_compile", "compile_cmdline");
+/// PUSH("-extra");
+/// /* ... then every erlc arg (source files, -o/-I/-D/-W, +term) ... */
+/// ```
+///
+/// DREAM drops the scheduler/memory `+`-tuning flags (`+sbtu`/`+A0`/`+P`/`+Q`
+/// and the `+S1` single-scheduler unshift) -- those are emulator-internal
+/// performance knobs the C BEAM passes for `make -j`-style parallel builds,
+/// not part of the compile *contract*. `-mode minimal -boot no_dot_erlang -s
+/// erl_compile compile_cmdline` is the load-bearing prefix: it boots the
+/// compiler entry point with no `.erlang` evaluation, and everything after
+/// `-extra` reaches `init:get_plain_arguments/0`, which `erl_compile:
+/// compile_cmdline/0` reads.
+///
+/// `-noinput` (not `-noshell`): `erlc.c` pushes `-noinput`, which suppresses
+/// both the shell and stdin -- a batch compile takes no terminal input.
+///
+/// Reference: `erts/etc/common/erlc.c:307-311`.
+fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut flags = vec![
+        "-noinput".to_string(),
+        "-mode".to_string(),
+        "minimal".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+        "-s".to_string(),
+        "erl_compile".to_string(),
+        "compile_cmdline".to_string(),
+        "-extra".to_string(),
+    ];
+    flags.extend(user_args);
+    flags
+}
 
 /// Extract the basename (no path, no extension) from an argv[0] string.
 fn argv0_basename(argv0: &str) -> &str {
@@ -178,6 +230,19 @@ enum Command {
     /// the real `user_drv` / `prim_tty` stack. See Phase 2 of
     /// `docs/design/interactive-erl-shell.md`.
     Erl(daemon_cmd::DaemonArgs),
+    /// Compile Erlang source with OTP's `erl_compile` (CB-1).
+    ///
+    /// A faithful `erlc`: boots the emulator with `-mode minimal -boot
+    /// no_dot_erlang -s erl_compile compile_cmdline` and forwards the compile
+    /// args (source files, `-o`/`-I`/`-D`/`-W`, `+term`). Per ADR 0012, DREAM
+    /// runs OTP's own `erl_compile.beam` -- it does not reimplement the
+    /// compiler. Equivalent to invoking the `erlc` symlink to `dream`.
+    Erlc {
+        /// The `erlc` arguments, forwarded verbatim after `-extra` (e.g.
+        /// `-o out/ foo.erl`, `-I include/ -DDEBUG bar.erl`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -217,6 +282,18 @@ fn main() -> ExitCode {
     //
     // This is the minimal-surgery path: the OTP-flag machinery already exists
     // in `daemon_cmd`; we just expose it at the top level when `erl`-invoked.
+    // CB-1: `erlc` launcher. When the binary is invoked as `erlc` (a symlink
+    // to `dream`, or `dream erlc ...`), assemble OTP's erlc flag prefix and
+    // route the user's compile args through the same `run_as_erl` path the
+    // other shims use. Per ADR 0012 DREAM consumes OTP's `erl_compile.beam` --
+    // it does not reimplement the compiler.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "erlc"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(erlc_erl_flags(user_args));
+    }
+
     if is_otp_shim_invocation() {
         // Recursion guard for interactive-shell OTP discovery: when a
         // shell-mode dreamvm queries the `erl` on PATH for
@@ -259,6 +336,7 @@ fn main() -> ExitCode {
             args.shell = true;
             daemon_cmd::run(args)
         }
+        Command::Erlc { args } => daemon_cmd::run_as_erl(erlc_erl_flags(args)),
     }
 }
 
@@ -968,6 +1046,65 @@ mod unit_tests {
     #[test]
     fn is_not_otp_shim_name_dreamvm() {
         assert!(!OTP_SHIM_NAMES.contains(&"dreamvm"));
+    }
+
+    #[test]
+    fn erlc_is_not_a_passthrough_shim_name() {
+        // `erlc` dispatches via a dedicated launcher (`erlc_erl_flags`), not
+        // the pass-through `OTP_SHIM_NAMES` set -- it prepends a flag prefix.
+        assert!(!OTP_SHIM_NAMES.contains(&"erlc"));
+    }
+
+    // -- CB-1: erlc launcher flag assembly --
+
+    #[test]
+    fn erlc_erl_flags_carries_otp_prefix_then_user_args() {
+        // Mirrors erlc.c:307-311: the load-bearing prefix is
+        // `-mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
+        // -extra`, with the user's compile args after `-extra`.
+        let flags = erlc_erl_flags(vec!["-o".into(), "out/".into(), "foo.erl".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-mode",
+                "minimal",
+                "-boot",
+                "no_dot_erlang",
+                "-s",
+                "erl_compile",
+                "compile_cmdline",
+                "-extra",
+                "-o",
+                "out/",
+                "foo.erl",
+            ]
+        );
+    }
+
+    #[test]
+    fn erlc_erl_flags_boots_no_dot_erlang() {
+        // The named boot (resolved by CB-0's get_boot/2 search) must be
+        // `no_dot_erlang` -- erlc never evaluates `.erlang`.
+        let flags = erlc_erl_flags(vec!["foo.erl".into()]);
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn erlc_erl_flags_user_args_after_extra_unmangled() {
+        // Everything after `-extra` reaches init:get_plain_arguments/0
+        // verbatim, including `+term` and hyphenated flags.
+        let flags = erlc_erl_flags(vec!["+debug_info".into(), "-I".into(), "inc/".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["+debug_info", "-I", "inc/"]);
+    }
+
+    #[test]
+    fn erlc_erl_flags_empty_user_args() {
+        // Bare `erlc` (no source) still assembles the full prefix.
+        let flags = erlc_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
     }
 
     // -- arg parser (pre-existing tests) --

@@ -97,6 +97,12 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
     %% Sanity-check the apply returned a runnable pid; OTP's
     %% `init.erl::start_in_kernel/5` does the same shape match (it expects
     %% the started kernel process to either be a pid or `{ok, Pid}`-shaped).
+    %% `ignore` is also valid: OTP's `init.erl::new_kernelpid/3` matches
+    %% `{_Name, ignore}` and simply does not record the process (a
+    %% kernelProcess may decline to start -- `heart:start/0` returns `ignore`
+    %% when `-heart` is not set). Without this clause the no_dot_erlang /
+    %% start_clean boot scripts (which list `heart` as a kernelProcess) fail
+    %% with `{bad_return, ignore}`.
     %% Registration is the started MFA's own responsibility (gen_server's
     %% `{local, Name}` start arg, etc.) -- OTP's `start_in_kernel` does NOT
     %% double-register, and an explicit `register/2` here would race with
@@ -118,6 +124,7 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
         {ok, P} when is_pid(P) -> unlink(P), ok;
         {ok, P, _Info} when is_pid(P) -> unlink(P), ok;
         P when is_pid(P) -> unlink(P), ok;
+        ignore -> ok;
         Other ->
             exit({boot_failed,
                   {kernel_process, Server, Mod, Fun, Arity,

@@ -121,11 +121,22 @@ with a fixed flag prefix and the user args after `-extra`, plus the OTP
 module on the code path. **DREAM does not write a Rust `erlc`.** It runs
 OTP's `erl_compile.beam`.
 
-- **`erlc`** -> native dispatch. Basename `erlc` (or `dream erlc`)
-  assembles `erl -mode minimal -boot no_dot_erlang -s erl_compile
-  compile_cmdline -extra <args>` and routes through the existing
-  `run_as_erl` machinery. Requires `erl_compile.beam` + `compile.beam`
-  loadable (stdlib/compiler apps on the code path).
+- **`erlc`** -> native dispatch. **DONE (launcher); CB-1 full-compile
+  BLOCKED on the kernel IO process tree.** Basename `erlc` (or
+  `dream erlc`) assembles `-noinput -mode minimal -boot no_dot_erlang
+  -s erl_compile compile_cmdline -extra <args>` (`main.rs::erlc_erl_flags`,
+  verified against `erlc.c:307-311`) and routes through the existing
+  `run_as_erl` machinery, consuming OTP's own `erl_compile.beam`
+  (ADR 0012). With CB-0 + two faithful substrate fixes (see below) the
+  `no_dot_erlang` boot script now runs to completion and dispatches
+  `erl_compile:compile_cmdline`. The remaining blocker is a kernel-IO gap:
+  `erl_compile:compile_cmdline1/1` spawns a worker that calls
+  `whereis(standard_error)` + `group_leader(StdError, self())`, and DREAM's
+  kernel boot does not register the `standard_error` IO process, so
+  `group_leader(undefined, _)` raises `badarg` before any `.beam` is
+  written. This is the `user`/`standard_error`/`user_drv` process-tree
+  surface -- a substrate gap outside the erlc launcher's scope, tracked as
+  CB-1's remaining work.
 - **`escript`** -> native dispatch: `erl -noshell ... -run escript start
   -extra <args>`. The `escript:*` BIF surface (backlog 292-296) must be
   verified first; `escript.beam` must be loadable.
@@ -143,10 +154,35 @@ OTP's `erl_compile.beam`.
   loop.
 
 The unblocking dependency shared by all of Class A is the **named-boot
-resolver**: `-boot no_dot_erlang` / `-boot start_clean` must resolve the
-`.boot` file from `$ROOT/bin` (or the configured boot dir) the way OTP's
-`erlexec` does. This is one chunk that unblocks erlc, escript, dialyzer,
-typer, ct_run, *and* `gleam` (which passes `-boot start_clean`).
+resolver** (**CB-0, DONE**): `-boot no_dot_erlang` / `-boot start_clean`
+resolve the `.boot` file the way OTP's emulator does. NB the resolution is
+*not* in `erlexec` (it passes `-boot <name>` through verbatim) -- it is in
+`init.erl::get_boot/2`: try `<value>.boot` as-given (relative to CWD), then
+fall back to `$ROOT/bin/<name>.boot`, with a `$ROOT/`-prefix rewrite case.
+DREAM mirrors this in `daemon_cmd.rs::resolve_boot_value`, with `$ROOT`
+discovered via `discover_otp_root` (`DREAM_OTP_ROOT` or the `erl` on PATH's
+`code:root_dir()`). `run_as_erl` lifts `-boot <value>` out of the flag
+stream (`extract_boot_flag`) so `run_boot_script` drives it. This one chunk
+unblocks erlc, escript, dialyzer, typer, ct_run, *and* `gleam` (which passes
+`-boot start_clean`).
+
+Two faithful substrate fixes landed alongside CB-0 because the
+`no_dot_erlang` boot script exercises code paths a synthetic DREAM boot
+never had:
+
+1. **Boot driver accepts a kernelProcess returning `ignore`.** OTP's
+   `init.erl::new_kernelpid/3` matches `{_Name, ignore}` and simply does
+   not record the process; `heart:start/0` returns `ignore` when `-heart`
+   is unset. DREAM's `dreamvm_boot_driver.erl` previously treated any
+   non-pid return as `{bad_return, _}`. Fixed (a new `ignore -> ok` clause).
+2. **`erl_prim_loader` loader config is seeded.** The C emulator starts
+   `erl_prim_loader` (efile mode) before `init`, so `code_server:init/3`'s
+   `erl_prim_loader:get_loader_config/0` (a `persistent_term:get(
+   erl_prim_loader)`) answers. DREAM does its own module loading and never
+   starts `erl_prim_loader`, so `run_boot_script` now seeds
+   `persistent_term:put(erl_prim_loader, {efile, undefined})` (the value
+   `prim_init/0` sets) before driving the script. `get_cwd/0` then routes
+   through `prim_file:get_cwd/0`, which DREAM implements.
 
 ### Class B: protocol endpoints (ERLY-OWNED)
 
@@ -256,15 +292,23 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 
 **P0 -- build/run loop (unblocks the BEAM-developer first-day flow).**
 
-1. **CB-1 `erlc` basename + launcher.** Add `erlc` to `OTP_SHIM_NAMES`;
-   assemble `-mode minimal -boot no_dot_erlang -s erl_compile
-   compile_cmdline -extra`. *Prereq:* CB-0 (named-boot resolver).
-   *Unblocks:* compiling `.erl` -> `.beam` without a system OTP; `rebar3`
+1. **CB-1 `erlc` basename + launcher.** **DONE (launcher);
+   full-compile BLOCKED on the kernel IO process tree.** `erlc` dispatches
+   via `main.rs::erlc_erl_flags` (a dedicated launcher, NOT a member of the
+   pass-through `OTP_SHIM_NAMES` -- it prepends the prefix) and `dream erlc
+   <args>` as a clap subcommand; both assemble `-noinput -mode minimal
+   -boot no_dot_erlang -s erl_compile compile_cmdline -extra <args>` and run
+   it through `run_as_erl`. The boot now runs to completion and reaches
+   `erl_compile:compile_cmdline`; producing a `.beam` is blocked on
+   `standard_error` not being a registered IO process (see Class A above).
+   *Prereq:* CB-0 (named-boot resolver, done). *Unblocks (once the IO gap
+   closes):* compiling `.erl` -> `.beam` without a system OTP; `rebar3`
    compile step; `mix` Erlang-source compile.
-2. **CB-0 named-boot resolver.** Resolve `-boot start_clean` /
-   `-boot no_dot_erlang` from `$ROOT/bin` (or boot dir) to the `.boot`
-   file. *Unblocks:* CB-1, CB-2, and `gleam` (passes `-boot start_clean`).
-   Listed after CB-1 in numbering but **lands first** (shared prereq).
+2. **CB-0 named-boot resolver.** **DONE.** Resolve `-boot start_clean` /
+   `-boot no_dot_erlang` via `init.erl::get_boot/2`'s search (as-given
+   `.boot` then `$ROOT/bin/<name>.boot`). *Unblocks:* CB-1, CB-2, and
+   `gleam` (passes `-boot start_clean`). Listed after CB-1 in numbering but
+   **landed first** (shared prereq).
 3. **CB-2 `escript` basename + launcher.** `-noshell -run escript start
    -extra`. *Prereq:* CB-0 + `escript:*` BIF-surface verification
    (backlog 292-296). *Unblocks:* `rebar3` (it IS an escript), Gleam's
