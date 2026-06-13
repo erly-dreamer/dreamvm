@@ -207,12 +207,6 @@ remaining work items.
 
 ## BIF surface gap-fill (erlang module)
 
-- **Three stale interp comments lie about pdict dispatch**
-  (post-registration): `dreamvm-interp/src/lib.rs:7002-7007` ("/0
-  forms have no BIF-table entries"), `:8637-8642` (+ ~9441 mirror),
-  `:10674-10680` ("stubs return `undefined`" -- they panicked, now
-  they raise misroute). Comment-only resync; fold into the
-  dynamic-apply pdict wiring chunk (same files).
 - **Fabricated-shape sweep for NIF-surface BIFs -- `prim_file` paths
   only (remainder).** The bug class: a shipped NIF-surface BIF whose
   contract was invented (return shape or argument acceptance diverges
@@ -232,8 +226,6 @@ remaining work items.
   etc.) still needs the same return-shape + arg-acceptance pin against
   `erts/preloaded/src/prim_file.erl` + `efile_*` driver returns. See
   the test-discipline stewardship note (2026-06-11).
-- `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
-  return wrong values silently if dispatched outside Bif1 override).
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
