@@ -17,6 +17,11 @@ dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 # replaced NIF from an unrecognised one (clear load-failure error). The native
 # kernels themselves dispatch through the aggregate BifTable.
 dreamvm-bif-password = { path = "../dreamvm-bif-password" }
+# v0.6 os_mon interception (`try_intercept_os_mon`): the set of os_mon modules
+# DREAM serves natively (OS_MON_MODULES = cpu_sup/memsup) lives in
+# dreamvm-bif-os-mon (L6); interp (L7) consumes it to route those MFAs to the
+# native /proc backend through the aggregate BifTable.
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 # ssl:filter_cipher_suites/2 HO dispatch: the SslHoBifTable routes
 # ssl:filter_cipher_suites/2 through apply_fun (synchronous, no trap).
 # Same layer (7); dreamvm-bif-ssl does not depend on dreamvm-interp -- no cycle.

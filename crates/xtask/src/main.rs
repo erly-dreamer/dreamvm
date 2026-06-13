@@ -472,6 +472,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Argon2id + bcrypt + scrypt with PHC/$2b$ output format.
         // Layer 6: pure BIF computation, no async, no I/O beyond OS entropy.
         ("dreamvm-bif-password", 6),
+        // v0.6 observability: native-Rust /proc backend for OTP os_mon
+        // (cpu_sup/memsup). Layer 6: BIF surface over std::fs /proc reads --
+        // no async, no block_on (the same posture OTP takes reading /proc).
+        ("dreamvm-bif-os-mon", 6),
         // v0.6 observability O8: the runtime_tools BIF crate. Wraps the
         // ERLY-OWNED profiling collectors (erly-fprof/-eprof/-msacc/-cprof
         // /-cover). Layer 6: BIF surface, downward deps on the erly collectors

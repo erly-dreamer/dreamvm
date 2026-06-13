@@ -8191,6 +8191,58 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ))))
     }
 
+    /// Intercept the OTP os_mon public-API MFAs (`cpu_sup:*` / `memsup:*`) and
+    /// route them to the native-Rust `/proc` backend (`dreamvm-bif-os-mon`),
+    /// ahead of the generic BIF-table path -- the same posture as
+    /// `try_intercept_password_nif`.
+    ///
+    /// DREAM ships no os_mon port executables, so the os_mon gen_servers cannot
+    /// collect OS facts the OTP way; this serves the public API natively from
+    /// the host `/proc`. The readers are fast, bounded kernel reads
+    /// (synchronous `std::fs`, never a Trap).
+    ///
+    /// A recognised module with an unrecognised function returns `None` so the
+    /// generic dispatch path continues (e.g. `cpu_sup:util/1` before O-4 lands
+    /// reaches the normal `.beam`/`undef` path). Unlike the password intercept
+    /// there is no fail-loud branch: os_mon's modules are pure Erlang and the
+    /// remaining MFAs are backed by later chunks.
+    fn try_intercept_os_mon(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if !dreamvm_bif_os_mon::OS_MON_MODULES.contains(&module_name) {
+            return None;
+        }
+        let bif_table = self.bif_table;
+        // Recognised native MFA -> route to the /proc backend (synchronous;
+        // /proc reads never Trap). Unrecognised function -> fall through.
+        let bif_ref = bif_table.lookup(module_name, func_name, dest_arity)?;
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(match bif_table.dispatch(bif_ref, &args) {
+            Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("os_mon /proc-reader BIFs are synchronous, never trap")
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                unreachable!("os_mon BIFs are not HO BIFs")
+            }
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
     fn try_intercept_file(
         &mut self,
         module_name: &str,
@@ -10243,6 +10295,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_password_nif(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) =
+            self.try_intercept_os_mon(module_name, func_name, dest_arity, dest.arity, false)
+        {
+            return res;
         } else if let Some(res) = self.try_intercept_application_controller(
             module_name,
             func_name,
@@ -11137,6 +11193,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_password_nif(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_os_mon(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else if let Some(res) = self.try_intercept_application_controller(

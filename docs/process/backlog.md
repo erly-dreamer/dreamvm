@@ -309,16 +309,25 @@ Per `docs/stewardship/scope-and-completeness.md`:
   DREAM; would undef on any call.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
-- `os_mon` application (`cpu_sup`, `memsup`, `disksup`). The real
-  consumers are `phoenix_live_dashboard` (OS Data page) + Prometheus/PromEx
-  VM exporters: `memsup:get_system_memory_data/0`, `cpu_sup:avg1..15/0` +
-  `util/0,1` + `nprocs/0`, `disksup:get_disk_data/0`. OTP spawns C port
-  programs / `sh`+`df`; DREAM has no C-NIF ABI and ships no port
-  executables. DECIDED: native-Rust `/proc`+`statvfs` backend behind an
-  MFA-level intercept (the `code:*`/`prim_file:*`/password-NIF pattern),
-  new crate `dreamvm-bif-os-mon` (layer 6). Full design + OTP source
-  citations + ordered chunk sequence (O-1..O-6) in
-  `docs/design/os-mon.md`.
+- `os_mon` remaining surface (O-4..O-6). The `dreamvm-bif-os-mon` crate
+  (layer 6) + the `try_intercept_os_mon` MFA intercept landed O-1..O-3:
+  `cpu_sup:avg1..15/0` + `nprocs/0` (over `/proc/loadavg`) and
+  `memsup:get_system_memory_data/0` + `get_memory_data/0` +
+  `get_os_wordsize/0` (over `/proc/meminfo`) -- the LiveDashboard /
+  PromEx memory + load unblock. Remaining:
+  - **O-4** `cpu_sup:util/0,1` -- the per-client `/proc/stat` delta
+    (`cpu_util_diff`/`cpu_util_rel` port; per-pid snapshot map; the
+    `[]`/`[detailed]`/`[per_cpu]`/`[detailed,per_cpu]` option combos).
+  - **O-5** `disksup:get_disk_data/0` + `get_disk_info/0,1` -- `statvfs`
+    + `/proc/mounts`, local mounts only (network FS types skipped; the
+    hung-NFS caveat in `docs/design/os-mon.md` Decision 3).
+  - **O-6** the `:os_mon` application no-op (so
+    `application:ensure_all_started(:os_mon)` succeeds) + the
+    LiveDashboard `os_mon_callback/0` acceptance smoke that asserts every
+    field is the real (non-dummy) shape end-to-end.
+  Full design + OTP source citations + chunk specs in
+  `docs/design/os-mon.md`; per-crate scope in
+  `docs/crates/dreamvm-bif-os-mon.md`.
 - `ets:tab2file/2` write side -- **ERLY-OWNED disk_log halt-log writer**
   (`:cover`, dialyzer PLT, operator warm-cache scripts). `file2tab/1` now
   reads the OTP-faithful `disk_log` halt-log format via `erly-ets-snapshot`

@@ -67,6 +67,10 @@ members = [
     # BIF interception wiring (community-NIF MFA dispatch) is a follow-up chunk
     # in dreamvm-interp (layer 7); this crate (layer 6) provides the primitives.
     "crates/dreamvm-bif-password",
+    # v0.6 observability: native-Rust /proc backend for OTP os_mon
+    # (cpu_sup/memsup load + memory metrics). Layer 6: BIF surface over
+    # std::fs /proc reads. LiveDashboard + Prometheus VM-metrics unblock.
+    "crates/dreamvm-bif-os-mon",
     # v0.6 observability O8: shared trace primitives (layer 5). The F_TRACE_*
     # flag types, per-MFA match-spec storage + session registries, and the
     # trace-message timestamp builders, extracted out of the dreamvm-process /

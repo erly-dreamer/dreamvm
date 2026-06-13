@@ -130,6 +130,14 @@ Status key:
 | `error_logger` | partial | `error_logger:get_format_depth/0`, `limit_term/1` implemented natively in `dreamvm-logging`. Real OTP `error_logger.beam` auto-loaded for the remaining surface. `standard_error_sup` cascade under `nouser` mode is cosmetic (see `prim_tty` entry). |
 | `telemetry` | unimplemented | No native BIFs; not intercepted by the VM dispatch loop. Phoenix telemetry events are silently dropped. Fix requires `apply_fun` trap+resume substrate (see backlog). |
 
+### Observability / OS metrics (os_mon)
+
+| Module | Status | Notes |
+| ------ | ------ | ----- |
+| `cpu_sup` | partial | `cpu_sup:avg1/0`, `avg5/0`, `avg15/0`, `nprocs/0` intercepted as native BIFs (`dreamvm-bif-os-mon`) that read `/proc/loadavg` directly: `avgN = round(LoadN * 256)` (`cpu_sup.erl::sunify/1`), `nprocs = ` the loadavg `/`-denominator. DREAM ships no os_mon port executable, so the gen_server's port path is bypassed; the values match what the gen_server would have returned on Linux. `cpu_sup:util/0,1` (the per-client `/proc/stat` delta) is not yet implemented (pending os-mon O-4). |
+| `memsup` | partial | `memsup:get_system_memory_data/0` (the `[{atom(), bytes}]` proplist over `/proc/meminfo` per `?EXT_MEM_MAP`), `memsup:get_memory_data/0` (`{Total, Allocated, undefined}`; system-only shape), and `memsup:get_os_wordsize/0` intercepted as native BIFs (`dreamvm-bif-os-mon`). Sizes in bytes (kB * 1024, matching `memsup.c`'s procfs `pagesize = 1024`). `cached_memory` folds `Cached + SReclaimable`. `get_memory_data/0`'s `Worst` is always `undefined` (the largest-process scan is not wired; the LiveDashboard memory page does not use it). This is the LiveDashboard / PromEx memory unblock. |
+| `disksup` | unimplemented | No native BIFs yet. `disksup:get_disk_data/0` / `get_disk_info/0,1` (`statvfs` + `/proc/mounts`, local mounts) pending os-mon O-5. |
+
 ### Code management
 
 | Module | Status | Notes |

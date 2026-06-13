@@ -1,0 +1,22 @@
+[package]
+name = "dreamvm-bif-os-mon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Native-Rust /proc backend for OTP os_mon (cpu_sup/memsup load + memory metrics)"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+# erly-symbols + inventory are required by the `#[bif]` macro expansion (ADR
+# 0003): the generated panic atom (`Atom::from_utf8`) and the
+# `inventory::submit!` registration reference them by absolute path. The
+# reference is macro-generated, so a plain source grep will not surface it.
+erly-symbols = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

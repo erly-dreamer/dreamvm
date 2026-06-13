@@ -237,6 +237,20 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- cpu_sup:* + memsup:* (v0.6 observability os_mon backend). The
+    // native-Rust /proc readers are registered here so the interp's
+    // `try_intercept_os_mon` routes the os_mon public-API MFAs to them; the
+    // os_mon gen_servers need not boot. LiveDashboard + Prometheus unblock. ---
+    table.extend(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
     // Populate the resolver-only index so that BifTable::resolve_bif
     // (called at IR-lowering time) returns Some(BifRef) for every
     // PROCESS_BIF_REGISTRY MFA.

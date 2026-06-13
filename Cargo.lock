@@ -1046,6 +1046,7 @@ dependencies = [
  "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
+ "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
  "dreamvm-bif-ssl",
  "dreamvm-code-server",
@@ -1322,6 +1323,18 @@ dependencies = [
  "inventory",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-bif-os-mon"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+ "erly-symbols",
+ "inventory",
 ]
 
 [[package]]
@@ -1633,6 +1646,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
+ "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
  "dreamvm-bif-ssl",
  "dreamvm-bif-traits",
