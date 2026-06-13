@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T12:36:30Z"
-git_commit   = "9580bb32106b09357b7c6df78abc381eb87fc546"
+generated_at = "2026-06-13T16:45:32Z"
+git_commit   = "943280c6441ee769d75ec9442fb3b060587f236b"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -37,6 +37,7 @@ cfg_reload_driver = "9686b68dee120eb4adac070cb6ec6fa130a5eb3dc157569a82e7d8b9912
 cfg_reload_driver_v2 = "0a753eabc275eb77cd796b2c79217701b98f9fe8f3d5ea38480b0c7a15c8817e"
 compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
+conv_bif_oracle = "91a2faa94386f526b4ba41d1353743565b49a330e2984f346e2a76c7d94b31f8"
 cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
 ct_util_probe = "3eff3dab3a47e5651dad31e21e12855b27ac65746e2dcb7e47b1537f16b97032"

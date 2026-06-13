@@ -79,6 +79,10 @@ use std::path::PathBuf;
 
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
+// Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
+// conversion BIFs end-to-end and asserts the dense local channel number (0)
+// and round-trip identity against OTP 29.0.1.
+static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 // Phase 3 iter 11 reproduction: cross-module try-catch over apply/3.
 // `cross_module_try_caller` wraps `apply/3` of `cross_module_try_callee:F/0`
@@ -932,6 +936,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
         "arith" => ARITH_BEAM,
         "compare" => COMPARE_BEAM,
+        "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
@@ -1219,6 +1224,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cfg_reload_driver_v2",
         "compare",
         "cons_ops_test",
+        "conv_bif_oracle",
         "cross_module_try_callee",
         "cross_module_try_caller",
         "ct_util_probe",

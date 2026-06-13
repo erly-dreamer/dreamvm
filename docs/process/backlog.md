@@ -1072,16 +1072,6 @@ direction already settled.
   `erl -name` peer doing `exit({global,Name},R)`/`exit(Alias,R)`/
   `demonitor` into a DREAM daemon; needs the `TEST_ERL_SNAME`-gated
   harness shape.
-- **Dense channel-number index space -- verify the conversion BIFs read
-  the node-index table.** OTP's remote-node channel number is the dense
-  `atom_val(sysname)` (0..MAX_ATOM_INDEX, 0=local). ADR 0013 chunk N2
-  gave `dreamvm-term` the OTP-faithful node-index table (the in-VM node
-  index *is* the node atom's `AtomIndex` index). Confirm the
-  `ref_to_list/1`/`pid_to_list/1`/`port_to_list/1` output and
-  `list_to_ref/1`/`list_to_port/1` parsing now read the dense index off
-  the table rather than re-deriving the old `(shard_id<<20)|local` packed
-  form; spot-check against a 2-node `ref_to_list` differential. See
-  ADR 0013 section 2.
 - **interp HO-BIF trap-resume substrate.** A `.beam` fun passed to a
   native HO BIF (`lists:sort/2`, `filtermap/2`) parking on `receive`
   trips the `apply_fun` fault instead of trap-resuming. The substrate
