@@ -52,113 +52,74 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**The substrate-buildout session has landed. Four substrate programs
-are DONE or near-done; the single biggest remaining perf lever (the
-narrow-`Term` tagged-word flip, N3 step 4) is the headline next item.**
-A large multi-lane session cleared the substrate decomposition + most
-of the substrate programs the perf numbers pointed at (git log is the
-record):
+**The two keystones of v0.6: build the C4 copying collector, and boot
+`file_server_2` through the kernel supervisor (Chain-A AC boot).** The
+substrate arcs (narrow `Term`, multi-scheduler runtime, the
+NodeSubstrate seam, the observability surface) substantially landed; the
+v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`) is the
+authoritative inventory of what is done vs what remains. Two of the
+three v0.6 gates are still materially open, and these two items lead:
 
-- **Narrow-`Term` (ADR 0013): N0-N3 step 3 LANDED.** N0 (shrink-the-
-  enum: box rare large `Repr` variants), N1 (constructor-wrapping
-  pre-pass isolating the rep to `term.rs`), N2 (dense node-index table
-  + immediate pid/port packing), and N3 steps 1-3 (golden-vector oracle
-  + `ReprView`/`ReprViewMut`/`ReprOwned` projection API + migration of
-  every `Repr`-match site onto the projection) are all in.
-  **N3 step 4 -- the tagged-word flip (the unsafe kernel that takes
-  `Term` 56 -> 8 bytes) -- is the headline IN FLIGHT / next item.** It
-  is one commit on one crate (`dreamvm-term`), gated by the frozen
-  golden-vector + property + `.beam` differential oracles per the
-  `docs/design/narrow-term-n3-playbook.md`. This is the deepest single
-  perf lever the session set up.
-- **Multi-scheduler runtime (ADR 0014): R1-R6 COMPLETE.** The
-  decomposition (chunks 1-8: `Arc<Environment>` + `SchedulerId`) plus
-  the full N-thread runtime landed: R1 (pid-home routing +
-  `CrossSchedSignal`), R2 (per-scheduler MPSC inbox + slot-boundary
-  drain), R3 (work-stealing deque backing), R4 (`fcalls`
-  carry-forward), R5 (shared halt cell + runtime scheduler count), R6
-  (N-scheduler thread spawn + work-stealing). See
-  `docs/design/multi-scheduler-runtime.md` (Status: COMPLETE).
-- **NodeSubstrate-over-ProcessTable (ADR 0015): C1-C8 LANDED.** The
-  Chain-A keystone seam (C1 `DreamSubstrateTx` + `HostOp`, C2 scheduler
-  drain, C3 `SupervisedFileHost` drive, C4 real-`.beam` file
-  differential, C5 erly-conformance hook + the C5 pidgen-collision gap
-  closed by C6, C7 code host, C8 io/group_leader host). The file
-  surface is CLOSED (OTP-faithful `file:*`); the Tier-1
-  pure-`'$gen_call'` hosts (code, io) are wired.
-- **BEAM observability surface (ADR 0016): O1-O4c LANDED.** O1
-  (trace match-spec evaluation), O2 (trace timestamps + scheduler/proc
-  events), O3 (`system_monitor` busy_port/busy_dist_port/
-  long_message_queue), O4a-O4c (the cross-process `process_info`
-  introspection-signal substrate + the snapshot keys: dictionary,
-  stack_size, catchlevel, label, backtrace, current_function/location,
-  garbage_collection_info).
-- ADRs 0013 (narrow Term, Accepted), 0014 (multi-scheduler, Accepted),
-  0015 (NodeSubstrate seam), 0016 (observability surface), 0017 (JIT
-  Tier 2 -- DEFER, substrate-first) are all written and decided.
+1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
+   The cons-cell slab pool (allocation half) is in; the *collection*
+   half -- the Cheney copying collector -- is DESIGN-only, not built. It
+   is the single highest-leverage perf lever: it attacks the worst
+   failing workload (sieve), enabled by the narrow `Term`. Gated by
+   ADR 0008 differential + ADR 0009 `unsafe-arena` >=20% criterion
+   evidence + Miri. The ownership flip (RAII cons -> GC-owned young heap)
+   is a flag-day for the cons variant; no other Term-rep chunk runs
+   concurrent with it.
+2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
+   NodeSubstrate host seam is built and the file *surface* is closed;
+   the remaining structural gate is booting `file_server_2` *through*
+   the kernel supervisor. It un-ignores `net_adm:host_file` / `xmerl` /
+   `dets` / the `peer` end-to-end test / `Config.Provider` / `RELEASES`
+   and unblocks the largest slice of the application/OTP IN-backlog.
 
-**The perf bar remains ADJUDICATED + EXACT (unchanged this session).**
-`scripts/perf-throughput.sh` (DREAM-vs-`erl` wall-clock, in-process
-erl timer so ratios are exact) + `scripts/perf-spawn-rss.sh`
-(peak-RSS-at-N-idle-procs) give the C-BEAM-relative verdict on time and
-memory. The pre-substrate baseline: **4 of 5 compute workloads FAIL the
-1.5x bar** (factorial 0.68x PASS; gen_server 17.5x, ring 98x, fib 125x,
-sieve 1513x FAIL); per-proc memory **248 kB vs C BEAM 2.4 kB (~103x)**.
-The root cause the whole substrate program targets: **`Term` was a
-56-byte boxed enum** (explains fib's boxed-Int clones, sieve's
-Box-per-cons, and the per-proc word bloat). The dispatch wins (A1-A3)
-+ memory wins (`Task.module`->Arc, young-heap-grow-on-demand) + the
-multi-scheduler `Arc<Environment>` already landed; **the narrow-Term
-flip (N3 step 4) is the lever that closes the representation cost.**
+These two unblock the most downstream work; the rest of the v0.6 close
+(perf-bar levers, the IN BIF/OTP surface drain, the perf rigs, the
+push) is queued in `backlog.md` and sequenced in the readiness audit's
+"to declare v0.6 done" checklist.
 
 ## Remaining / next (forward-looking)
 
-The substrate programs above are not yet fully closed; these are the
-named follow-ons. Detail lives in `backlog.md`; this is the *Now*-
-adjacent slice.
+The *Now*-adjacent slice behind the two keystones; full detail in
+`backlog.md` + the readiness audit.
 
-1. **N3 step 4 -- the tagged-word `Term` flip (perf headline).** The
-   single biggest remaining perf lever. One commit, `dreamvm-term`
-   only, oracle-gated per the N3 playbook. No other `Term`-touching
-   chunk may run concurrent with it (ADR 0013). After it lands, N4
-   (bignum/float boxing perf guard) + N5 (magic refs) follow.
-2. **Post-substrate perf re-measurement.** Re-run
-   `scripts/perf-throughput.sh` + `scripts/perf-spawn-rss.sh` under the
-   multi-scheduler daemon (NOT single-shot `dream run`) after N3 step 4
-   lands. This is the gate that decides whether any JIT Tier 2 trigger
-   fires (ADR 0017: re-measure, then Tier 2 only if a workload still
-   misses 1.5x AND the residual is dispatch-attributable).
-3. **Observability O4d-O4e + O5-O8.** O4d (`soft_purge` /
-   `check_process_code` via the introspection-signal frame scan -- the
-   audit false-negative fix; unblocks Phoenix rolling-reload purge
-   safety), O4e (remaining cross-process snapshot keys), then O5
-   (IP-tracer port + `:dbg` smoke), O7 (trace differential oracle), O8
-   (`dreamvm-trace` crate extraction). **O6 (`seq_trace` cross-node
-   token propagation) LANDED** -- the token rides the dist `_TT`
-   opcodes, gated by 2-node wire round-trips in both directions. The
-   `seq_trace` *event* surface (system seq tracer + `{seq_trace, ...}`
-   messages, local + cross-node) remains a distinct unbuilt chunk.
-4. **NodeSubstrate C9-C12 (cluster hosts).** **C9 erpc is the next and
-   needs an ATOMIC erly+DREAM landing -- see the flagged backlog item.**
-   Then C10 (global -- forces the `SubstrateQuery` request/reply escape
-   hatch), C11 (net_kernel -- nodeup/nodedown `SubstrateEvent`), C12
-   (supervisor + gen_server -- the convergence payoff).
-5. **`erlang:garbage_collect/0` deferred-GC bug.** The BIF sets the
-   flag and the slot reaps frame-rooted heap before GC runs; depends on
-   completing preemption wiring (`erlang:yield/0` is a no-op stub).
-   `system_monitor_large_heap_fires` is `#[ignore]`'d for it.
-6. **Cross-table scheduler migration (R-series follow-on).** R6 spawns
-   N threads + steals work but does not migrate a running process
-   between scheduler tables mid-flight; the `Stealer` seam is in place,
-   the migration-FIFO-flush loom harness is owed.
+1. **Close the dispatch arc (A-series + N4) and re-measure fib.** Either
+   it clears the 1.5x bar (unlikely alone) or it arms the ADR-0017
+   Tier-2 trigger with the residual proven pure-dispatch -- the decision
+   point ADR 0017 pre-specifies. Re-run `scripts/perf-throughput.sh` +
+   `scripts/perf-spawn-rss.sh` under the multi-scheduler daemon.
+2. **Scheduler/spawn + mailbox/messaging levers** for ring (~95x) and
+   gen_server (~19x); fix the closure-spawn-child scheduling bug
+   (`unlink_ack_protocol_passes`); land cross-table mid-flight migration
+   + the remaining per-seam loom harnesses (ADR 0014 DoD).
+3. **GC reduction-cost model (K3)** and the `garbage_collect/0`
+   deferred-GC bug (gated on preemption wiring;
+   `system_monitor_large_heap_fires` is `#[ignore]`'d for it).
+4. **Narrow-`Term` N4 + N5** (bignum/float boxing perf guard; magic
+   refs). Term-rep chunks serialize.
+5. **Drain the v0.6-IN BIF/OTP-surface backlog**, prioritizing the known
+   incompatibilities Gate 1 must surface (`process_limit`/`port_limit`
+   defaults, `BangOpResult::Badsig` drop, `erlang:send/2` for ports,
+   `Inspect.Reference` non-ASCII, the dispatch-shim `catch_unwind` /
+   hard-`assert!` resilience gaps, ETF Port encoding), then the larger
+   surfaces (`release_handler`/relup, distributed applications, `re:`
+   PCRE2, password hashing, mTLS residuals).
+6. **Build the missing perf rigs** (Phoenix-under-load, distribution
+   throughput, cold-start) and adjudicate the remaining bar classes.
+7. **Push both mains** (DREAM + erly), respecting the erly/DREAM
+   atomic-landing discipline for any trait-shape commit.
 
 ## Last completed
 
-**The substrate-buildout session, 2026-06-12.** N0-N3 step 3 (narrow
-`Term`), R1-R6 (multi-scheduler runtime, COMPLETE), C1-C8
-(NodeSubstrate-over-ProcessTable seam), O1-O4c (observability surface),
-and ADRs 0013-0017. Git log is the authoritative list; the design-doc
-status sections carry the per-chunk landed-state.
+**The substrate-buildout session.** The narrow-`Term` tagged-word flip,
+the N-thread multi-scheduler runtime, the NodeSubstrate-over-ProcessTable
+seam, and the BEAM observability surface substantially landed, plus the
+cons-cell slab pool (C4 allocation half) and ADRs 0013-0017. Git log is
+the authoritative list; the design-doc status sections and
+`docs/process/v0.6-readiness-audit.md` carry the per-arc landed-state.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -178,17 +139,15 @@ status sections carry the per-chunk landed-state.
 Surface when a chunk reaches them. Detail in `backlog.md`.
 (Dispatch/worktree landmines live in `orchestration.md`.)
 
-- **Bit-level binary repr LANDED (chunks 1-5).** `Repr::BitBinary` +
-  match + construct + the `bit_size`/`byte_size`/`is_bitstring` BIFs +
-  ETF `BIT_BINARY_EXT` round-trip are all in; 9 `bs_*` opcodes
-  unblocked. Residual: the `Inspect.Reference` non-ASCII codepath +
-  `json:decode` non-ASCII may still want a bit-syntax correctness
-  sweep (probed clean in isolation; see backlog). `uri_string`
-  unblocked separately via `erlang:split_binary/2`.
-- **N3 step 4 is the `Term`-rep exclusion window.** No other
-  `Term`-touching chunk may run concurrent with the tagged-word flip
-  (ADR 0013 / the N3 playbook). Bit-binary, native-record, and
-  magic-ref (N5) work all serialize around it.
+- **Bit-syntax non-ASCII correctness sweep.** The `Inspect.Reference`
+  non-ASCII codepath + `json:decode` non-ASCII still want a bit-syntax
+  correctness sweep against the `Repr::BitBinary` interpreter (probed
+  clean in isolation; see backlog).
+- **C4 collector flag-day is the `Term`-rep exclusion window.** No other
+  `Term`-touching chunk may run concurrent with the C4 cons-variant
+  ownership flip (the RAII-cons -> GC-owned young-heap flag-day). The
+  remaining Term-rep work (N4 bignum/float guard, N5 magic refs,
+  native-record) serializes around it (ADR 0013 / the N3 playbook).
 - **`apply_fun` external-fun trap path** still falls back to
   synchronous in the multi-item `ets:foldl/foldr` case. Single-item
   works via the `BifReturn::ApplyFunCall` substrate; multi-item
@@ -198,18 +157,15 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   and real OTP AC boots. The next hard gate is `file_server_2`
   booting via the kernel supervisor. Unblocks io_server Pid-device,
   dets, net_adm:host_file, xmerl, and several more.
-- **Multi-scheduler substrate R1-R6 COMPLETE.** The N-thread runtime
-  landed (decomposition chunks 1-8 + R1-R6): `Arc<Environment>`, the
-  cross-scheduler MPSC inbox, work-stealing deque, `fcalls`
-  carry-forward, shared halt cell, N-thread spawn. Residual landmine:
-  cross-table process migration mid-flight is NOT wired (the `Stealer`
-  seam is in place; the migration-FIFO-flush loom harness is owed), and
-  the per-scheduler loom harnesses on each seam are still being filled
-  in per ADR 0014's DoD. See `docs/design/multi-scheduler-runtime.md`.
-- **Phase 1b pty test race.** The multi_thread runtime landed for one
-  path; the second still hangs on the dev-container pty's
+- **Multi-scheduler residuals.** Cross-table process migration
+  mid-flight is NOT wired (the `Stealer` seam is in place; the
+  migration-FIFO-flush loom harness is owed), and the per-seam loom
+  harnesses named in ADR 0014's DoD still owe coverage. Ports pin to
+  their owner scheduler until migration lands. See
+  `docs/design/multi-scheduler-runtime.md`.
+- **Phase 1b pty test race.** One path hangs on the dev-container pty's
   master-to-slave forwarding limit. `#[ignore]`'d; un-ignore once the
-  substrate change is confirmed sound under the new runtime.
+  substrate change is confirmed sound under the multi_thread runtime.
 - **`Inspect.Reference` format divergence.** DREAM's `ref_to_list`
   emits literal node-name codepoints vs OTP's numeric channel.
   ASCII-only "happens to work"; non-ASCII node names hit
@@ -227,60 +183,13 @@ durable destinations: scope docs, backlog, memory, ADRs.)
 
 Genuinely-undecided items only. Decided-but-not-done is
 `backlog.md`; per-crate questions live in each crate's scope-doc
-*Open questions* section.
+*Open questions* section. Resolved questions are removed -- the
+decision's durable home is its ADR + the design / scope doc, not a
+"DECIDED" record left in place here.
 
-- **DECIDED (2026-06-12).** `erly-file-host` host-loop shape vs
-  DREAM's trap/resume convention. The two conventions do **not**
-  conflict -- they meet at two different boundaries. The erly
-  `FileHost` host loop (`host.mailbox().recv().await` +
-  `handle_event`, ADR-0034 substrate-generic) runs inside a tokio
-  task supervised by a DREAM `RustProcess`, exactly the proven
-  `dreamvm-host-runtime` pg-host pattern (this is the "second host
-  consumer" that the host-runtime *Generic host-trait adapter
-  (Option B)* deferred entry named as its forcing function). The
-  trap/resume model lives on the **caller** side: a BEAM process
-  doing `gen_server:call(file_server_2, ...)` parks on the reply,
-  not on the host loop. The adapter lives in `dreamvm-host-runtime`
-  (generalised from pg-only to a small host-supervision substrate).
-  Full seam in `docs/crates/dreamvm-host-runtime.md` *Deferred ->
-  decided* + `docs/crates/dreamvm-bif-file.md` *Open questions*;
-  backlog reframed under File I/O. **Not** an open question; it is
-  queued Chain-A implementation work.
-- **DECIDED (ADR 0017).** JIT Tier 2 go/no-go is settled: **DEFER,
-  substrate-first.** The perf bar is MEASURED (4/5 workloads FAIL;
-  `docs/process/perf-throughput-2026-06-12.md`) and the three converging
-  analyses (ADR 0013) pin the root cause to the 56-byte boxed `Term`,
-  which the substrate program (narrow-Term N0-N5, multi-scheduler ADR
-  0014, dispatch-loop A1-A5) targets directly. The decisive external
-  evidence: C BEAM's own JIT (BeamAsm) is a load-time template/copy-patch
-  JIT that buys only ~2x over the OTP interpreter (OTP's own figure),
-  while DREAM's gap is 17x-1500x -- so the gap is an interpreter
-  representation cost, not a missing JIT, and a template JIT cannot close
-  it. Tier 2 + the `dreamvm-types` lattice stay CONTINGENT; the bar is
-  RE-MEASURED under the multi-scheduler daemon after the substrate wins
-  land, and Tier 2 triggers only if a workload still misses 1.5x *and*
-  the residual is dispatch-attributable. The perf bar gets a framing note
-  (the oracle is BeamAsm-C-BEAM; the path is the interpreter). Full
-  reasoning + trigger + Tier 2 definition in ADR 0017; recorded in
-  `docs/crates/dreamvm-jit-cranelift.md` + `dreamvm-types.md`. **Not an
-  open question.**
-- **DECIDED (ADR 0013).** The narrow `Term` representation, the
-  foundation-tier unsafe posture, *and* the `os:putenv`/`os:unsetenv`
-  forbid-unsafe blocker are all settled by ADR 0013 (Accepted,
-  2026-06-12). The rep is a low-bit tagged `u64` (not NaN-boxing) with
-  immediate small int / atom / nil / local pid / port; the unsafe is a
-  canonical audited kernel in `dreamvm-term` (amends ADR 0009), and the
-  same `forbid`->`deny` + audited-wrapper posture is sanctioned for the
-  BIF-tier OS wrappers -- unblocking `os:putenv/2` + `os:unsetenv/1`.
-  Roadmap chunks N0-N5 live in the ADR + `backlog.md`'s Term-
-  representation section. (Implementation is queued work, not an open
-  question.)
-- **DECIDED (ADR 0013).** Id-word table keying to retire the ref-
-  normalize helpers: ADR 0013 §2 derives `creation` from the node-index
-  table rather than storing it per value, so the timer/monitor/alias
-  tables key on id-words alone (the OTP posture) and the three
-  `normalize_*_for_lookup` shims collapse -- folded into chunk N2's
-  node-index work.
+(None open. The recent narrow-`Term`, JIT-Tier-2, NodeSubstrate-seam,
+multi-scheduler, and observability decisions are settled in ADRs
+0013-0017 and the design docs they cite.)
 
 ## North star (post-v0.6)
 

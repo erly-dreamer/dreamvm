@@ -59,6 +59,14 @@ that item, not a second plan stream.
 - **Worktree-relative paths.** Briefs say explicitly: work inside
   your worktree directory; do not use absolute paths into the main
   checkout. Absolute paths are how agent work bleeds into main.
+- **Delete-on-completion, never tombstone.** A brief instructs the
+  agent to **remove** the chunk's `backlog.md` entry when it lands and
+  to record completion in the commit message plus the design / scope /
+  crate doc. A brief must never say "mark the backlog entry LANDED";
+  that habit rewrites finished work back into a forward-looking file as
+  history. The same rule binds the orchestrator at integration: the
+  landed entry is deleted, not flipped to DONE. See the rule at the top
+  of `backlog.md`.
 
 ## Supervising dispatched work
 

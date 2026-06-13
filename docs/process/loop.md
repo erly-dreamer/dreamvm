@@ -24,11 +24,14 @@ loop is short by design.
    (see step 6 routing table).
 7. **Commit.** Work and plan update together.
 8. **Repeat.** Return to step 2. If the *Now* item is complete,
-   update `plan.md` (move the chunk to *Last completed*) and pull
-   the next item -- from *Up next*, or the top-ranked item in
-   `backlog.md` that fits the moment -- into *Now*. If the session
-   has run long or your understanding has faded, return to step 1
-   and re-ground before continuing.
+   update `plan.md` (move the chunk to *Last completed*), **delete the
+   landed work's `backlog.md` entry** (record completion in the commit
+   message + the design / scope / crate doc; never leave a "LANDED" /
+   "DONE" tombstone in `backlog.md`), and pull the next item -- from
+   *Up next*, or the top-ranked item in `backlog.md` that fits the
+   moment -- into *Now*. If the session has run long or your
+   understanding has faded, return to step 1 and re-ground before
+   continuing.
 9. **Anti-coast: when the backlog thins, refill it.** If *Now*,
    *Up next*, and every regular entry in `backlog.md` are all
    resolved or explicitly CONTINGENT / OUT, **do not declare
