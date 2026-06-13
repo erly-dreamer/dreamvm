@@ -213,6 +213,105 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
     Vec::new()
 }
 
+/// DT-1: assemble the `erl_flags` vector for a `dialyzer` invocation, consuming
+/// OTP's own `dialyzer.beam` (and the ~25 modules of the `dialyzer` app) rather
+/// than reimplementing the analyzer (ADR 0012).
+///
+/// Mirrors `erts/etc/common/dialyzer.c`, the thin C front-end that execs the
+/// emulator with a fixed prefix and the user's dialyzer args after `-extra`:
+///
+/// ```c
+/// PUSH("+B");
+/// PUSH2("-boot", "$ROOT/no_dot_erlang");
+/// PUSH3("-run", "dialyzer", "plain_cl");
+/// PUSH("-extra");
+/// /* ... every arg except `--shell` ... */
+/// if (!need_shell) UNSHIFT("-noinput");   /* `--shell` sets need_shell=1 */
+/// ```
+///
+/// Reference: `erts/etc/common/dialyzer.c:254-274`.
+///
+/// The load-bearing prefix DREAM reproduces:
+///
+/// - `-boot no_dot_erlang`: boot with no `.erlang` evaluation. The bare basename
+///   resolves to `$ROOT/bin/no_dot_erlang.boot` via the named-boot fallback
+///   (CB-0), identical to the `$ROOT/no_dot_erlang` the C front-end passes.
+/// - `-run dialyzer plain_cl`: invoke `dialyzer:plain_cl/0`, the entry point
+///   "to be used ONLY by the dialyzer C program" (`dialyzer.erl:457`). It reads
+///   the post-`-extra` argv via `init:get_plain_arguments/0`, parses it
+///   (`dialyzer_cl_parse`), runs the analysis, and `cl_halt`s with the fixed
+///   return code (0 clean / 2 discrepancies / 1 internal -- `dialyzer.hrl:33-35`).
+/// - `-noinput` unless `--shell`: dialyzer is non-interactive (it reads no
+///   terminal input), so `-noinput` is prepended exactly as `dialyzer.c:272-274`
+///   does. The `--shell` flag, which opts into an interactive session, is
+///   dropped from the args (it is an emulator-level directive, not a dialyzer
+///   option) and suppresses the `-noinput` prepend.
+///
+/// DREAM drops only `+B` (the C emulator's BREAK/signal-handling knob -- not part
+/// of the dialyzer *contract*; the DREAM daemon owns Ctrl-C handling directly),
+/// matching the `erlc`/`escript` launchers.
+fn dialyzer_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    tool_run_erl_flags("dialyzer", "plain_cl", user_args)
+}
+
+/// DT-1: assemble the `erl_flags` vector for a `typer` invocation, consuming
+/// OTP's own `typer.beam` / `typer_core.beam` (folded into the `dialyzer` app in
+/// OTP 29) rather than reimplementing the type annotator (ADR 0012).
+///
+/// Mirrors `erts/etc/common/typer.c`, structurally identical to `dialyzer.c`
+/// but invoking `typer:start/0`:
+///
+/// ```c
+/// PUSH("+B");
+/// PUSH2("-boot", "$ROOT/no_dot_erlang");
+/// PUSH3("-run", "typer", "start");
+/// PUSH("-extra");
+/// /* ... every arg except `--shell` ... */
+/// if (!need_shell) UNSHIFT("-noinput");
+/// ```
+///
+/// Reference: `erts/etc/common/typer.c:181-200`.
+///
+/// `typer:start/0` (`typer.erl:54-60`) reads `init:get_plain_arguments/0`, runs
+/// `typer_core`, and `halt(0)`s. typer analyzes `.erl` *source* (its per-file
+/// path is `dialyzer_utils:get_core_from_src/2`), so it pulls the full
+/// source-compile surface -- the DT-5 differential is what proves that path.
+/// The launcher itself is identical in shape to dialyzer's.
+fn typer_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    tool_run_erl_flags("typer", "start", user_args)
+}
+
+/// Shared assembler for the dialyzer/typer launchers: both C front-ends
+/// (`dialyzer.c` / `typer.c`) build the identical argv shape
+/// `[-noinput?] -boot no_dot_erlang -run <module> <function> -extra <args>`,
+/// where `-noinput` is prepended unless the user passed `--shell` (which is
+/// itself dropped from the forwarded args).
+///
+/// Reference: `erts/etc/common/dialyzer.c:254-274`,
+/// `erts/etc/common/typer.c:181-200`.
+fn tool_run_erl_flags(module: &str, function: &str, user_args: Vec<String>) -> Vec<String> {
+    // `--shell` opts into an interactive session: it is consumed here (not
+    // forwarded to the tool) and suppresses the `-noinput` prepend, matching
+    // the `need_shell` branch in both C front-ends.
+    let want_shell = user_args.iter().any(|a| a == "--shell");
+    let forwarded: Vec<String> = user_args.into_iter().filter(|a| a != "--shell").collect();
+
+    let mut flags = Vec::new();
+    if !want_shell {
+        flags.push("-noinput".to_string());
+    }
+    flags.extend([
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+        "-run".to_string(),
+        module.to_string(),
+        function.to_string(),
+        "-extra".to_string(),
+    ]);
+    flags.extend(forwarded);
+    flags
+}
+
 /// Extract the basename (no path, no extension) from an argv[0] string.
 fn argv0_basename(argv0: &str) -> &str {
     // Strip any directory prefix.
@@ -382,6 +481,35 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run the discrepancy analyzer with OTP's `dialyzer` (DT-1).
+    ///
+    /// A faithful `dialyzer`: boots the emulator with `-noinput -boot
+    /// no_dot_erlang -run dialyzer plain_cl` and forwards the dialyzer args
+    /// (`--plt`, `--build_plt`, `--apps`, source/`.beam` files, ...) after
+    /// `-extra`. Per ADR 0012, DREAM runs OTP's own `dialyzer.beam` -- it does
+    /// not reimplement the analyzer. The exit code is dialyzer's contract
+    /// (0 clean / 2 discrepancies / 1 internal). Equivalent to invoking the
+    /// `dialyzer` symlink to `dream`.
+    Dialyzer {
+        /// The dialyzer arguments, forwarded verbatim after `-extra`. `--shell`
+        /// is consumed (opts into an interactive session, suppressing
+        /// `-noinput`), matching `erts/etc/common/dialyzer.c`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Annotate Erlang source with inferred specs via OTP's `typer` (DT-1).
+    ///
+    /// A faithful `typer`: boots the emulator with `-noinput -boot
+    /// no_dot_erlang -run typer start` and forwards the typer args (source
+    /// files, `--plt`, `--show`/`--annotate`, ...) after `-extra`. Per ADR 0012,
+    /// DREAM runs OTP's own `typer.beam` -- it does not reimplement the
+    /// annotator. Equivalent to invoking the `typer` symlink to `dream`.
+    Typer {
+        /// The typer arguments, forwarded verbatim after `-extra`. `--shell` is
+        /// consumed (suppresses `-noinput`), matching `erts/etc/common/typer.c`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -446,6 +574,26 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl(escript_erl_flags(user_args));
     }
 
+    // DT-1: `dialyzer` launcher. When invoked as `dialyzer` (a symlink to
+    // `dream`, or `dream dialyzer ...`), assemble OTP's dialyzer flag prefix
+    // (`-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra <args>`) and
+    // route the user's args through `run_as_erl`. Per ADR 0012 DREAM consumes
+    // OTP's own `dialyzer.beam` -- it does not reimplement the analyzer.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "dialyzer"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(dialyzer_erl_flags(user_args));
+    }
+
+    // DT-1: `typer` launcher. Same shape as dialyzer, invoking `typer:start/0`.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "typer"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(typer_erl_flags(user_args));
+    }
+
     if is_otp_shim_invocation() {
         // Recursion guard for interactive-shell OTP discovery: when a
         // shell-mode dreamvm queries the `erl` on PATH for
@@ -490,6 +638,8 @@ fn main() -> ExitCode {
         }
         Command::Erlc { args } => daemon_cmd::run_as_erl(erlc_erl_flags(args)),
         Command::Escript { args } => daemon_cmd::run_as_erl(escript_erl_flags(args)),
+        Command::Dialyzer { args } => daemon_cmd::run_as_erl(dialyzer_erl_flags(args)),
+        Command::Typer { args } => daemon_cmd::run_as_erl(typer_erl_flags(args)),
     }
 }
 
@@ -1351,6 +1501,103 @@ mod unit_tests {
         // An unreadable/missing script is non-fatal here -- escript:start/0
         // reports it with OTP's own diagnostic downstream.
         assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_empty());
+    }
+
+    // -- DT-1: dialyzer / typer launcher flag assembly --
+
+    #[test]
+    fn dialyzer_is_not_a_passthrough_shim_name() {
+        // `dialyzer`, like `erlc`/`escript`, is a dedicated launcher (prepends a
+        // flag prefix), not a member of the pass-through `OTP_SHIM_NAMES` set.
+        assert!(!OTP_SHIM_NAMES.contains(&"dialyzer"));
+    }
+
+    #[test]
+    fn typer_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"typer"));
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_carries_otp_prefix_then_user_args() {
+        // Mirrors dialyzer.c:254-274: `-noinput -boot no_dot_erlang -run
+        // dialyzer plain_cl -extra <args>`, with the user's args after `-extra`.
+        let flags =
+            dialyzer_erl_flags(vec!["--plt".into(), "dt.plt".into(), "subject.beam".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "dialyzer",
+                "plain_cl",
+                "-extra",
+                "--plt",
+                "dt.plt",
+                "subject.beam",
+            ]
+        );
+    }
+
+    #[test]
+    fn typer_erl_flags_carries_otp_prefix_then_user_args() {
+        // Mirrors typer.c:181-200: same shape as dialyzer but `-run typer start`.
+        let flags = typer_erl_flags(vec!["mod.erl".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "typer",
+                "start",
+                "-extra",
+                "mod.erl",
+            ]
+        );
+    }
+
+    #[test]
+    fn dialyzer_shell_flag_drops_noinput_and_is_consumed() {
+        // `--shell` opts into an interactive session: `-noinput` is suppressed
+        // and the flag itself is NOT forwarded to dialyzer (dialyzer.c:263-274).
+        let flags = dialyzer_erl_flags(vec!["--shell".into(), "subject.beam".into()]);
+        assert!(!flags.contains(&"-noinput".to_string()));
+        assert!(!flags.contains(&"--shell".to_string()));
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["subject.beam"]);
+    }
+
+    #[test]
+    fn typer_shell_flag_drops_noinput_and_is_consumed() {
+        let flags = typer_erl_flags(vec!["--shell".into(), "mod.erl".into()]);
+        assert!(!flags.contains(&"-noinput".to_string()));
+        assert!(!flags.contains(&"--shell".to_string()));
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_boots_no_dot_erlang() {
+        let flags = dialyzer_erl_flags(vec!["subject.beam".into()]);
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_user_args_after_extra_unmangled() {
+        // Hyphenated dialyzer options reach init:get_plain_arguments/0 verbatim.
+        let flags =
+            dialyzer_erl_flags(vec!["--build_plt".into(), "--apps".into(), "stdlib".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["--build_plt", "--apps", "stdlib"]);
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_empty_user_args() {
+        // Bare `dialyzer` (no args) assembles the prefix and stops at `-extra`.
+        let flags = dialyzer_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
     }
 
     // -- arg parser (pre-existing tests) --

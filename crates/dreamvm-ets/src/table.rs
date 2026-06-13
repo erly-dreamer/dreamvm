@@ -1405,6 +1405,25 @@ impl Table {
     ///
     /// OTP source: `erl_db.c::ets_info_1` which calls `info_common` and
     /// per-backend `db_info_hash` / `db_info_tree`.
+    /// Estimate the table's memory footprint in heap *words* for
+    /// `ets:info(T, memory)`.
+    ///
+    /// OTP returns the exact word count of the table's internal structures,
+    /// which is implementation-specific. DREAM's term representation differs, so
+    /// this is a deterministic estimate: a fixed per-table overhead plus a
+    /// per-object term. It exists so consumers that only need an *integer* (the
+    /// common case -- e.g. `digraph:info/1` sums three `ets:info(_,memory)`
+    /// values) work, without claiming byte-for-byte parity with C BEAM.
+    fn estimated_memory_words(&self, nitems: u64) -> u64 {
+        // OTP's empty-set base is ~300 words; each object costs roughly its
+        // term size plus bucket overhead. A flat per-object estimate keeps the
+        // value monotonic in table size, which is all any integer consumer
+        // relies on.
+        const BASE_WORDS: u64 = 300;
+        const PER_OBJECT_WORDS: u64 = 6;
+        BASE_WORDS + nitems * PER_OBJECT_WORDS
+    }
+
     pub(crate) fn info_items(&self) -> Vec<(&'static str, Term)> {
         let nitems = self.item_count();
         let type_atom = match self.options.table_type {
@@ -1424,12 +1443,38 @@ impl Table {
         // unnamed table reports `undefined` (it does not retain its new/2 name).
         // OTP source: `erl_db.c::ets_info_2` `am_name` case.
         let name_term = self.name.clone().unwrap_or_else(|| atom_term("undefined"));
+        // `ets:info(T, heir)` -- the heir pid or `none` (erl_db.c am_heir case).
+        let heir_term = match &self.options.heir {
+            HeirConfig::None => atom_term("none"),
+            HeirConfig::Pid { pid, .. } => pid_term(pid.clone()),
+        };
+        // `ets:info(T, owner)` -- the owning process pid.
+        let owner_term = pid_term(self.owner.clone());
+        // `ets:info(T, id)` -- the numeric table identifier.
+        let id_term = Term::int(self.id as i64);
+        // `ets:info(T, node)` -- the node the table lives on.
+        let node_term = Term::atom(self.owner.node().clone());
+        // `ets:info(T, memory)` -- the table's memory footprint in *words*.
+        // OTP returns the actual heap-word count, which is intrinsically
+        // implementation-specific (the OTP docs flag `memory` as such). DREAM's
+        // term layout differs from C BEAM, so an exact match is impossible by
+        // construction; we report a deterministic word-count estimate (a fixed
+        // per-table overhead plus an object-proportional term) so consumers
+        // that only need an integer (e.g. `digraph:info/1`'s
+        // `ets:info(VT,memory) + ...` sum) behave correctly. This is an
+        // additive divergence, documented, not a silent one.
+        let memory_words = self.estimated_memory_words(nitems);
         vec![
             ("name", name_term),
             ("size", Term::int(nitems as i64)),
             ("type", atom_term(type_atom)),
             ("protection", atom_term(prot_atom)),
             ("keypos", Term::int(self.options.keypos as i64)),
+            ("memory", Term::int(memory_words as i64)),
+            ("owner", owner_term),
+            ("heir", heir_term),
+            ("id", id_term),
+            ("node", node_term),
             (
                 "named_table",
                 atom_term(if self.options.named_table {

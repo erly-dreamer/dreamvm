@@ -8970,6 +8970,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.dispatch_runtime_bif_for_apply(module_name, func_name, arity, args)
     }
 
+    /// Complete an `ets:give_away/3` dispatch by delivering its
+    /// `{'ETS-TRANSFER', ...}` message to the new owner's mailbox and replacing
+    /// the BIF result with `true`.
+    ///
+    /// The ETS registry (layer 7) cannot reach a mailbox, so `give_away`'s shim
+    /// returns the transfer message as its value. OTP `ets:give_away/3` instead
+    /// returns `true` and *sends* `{'ETS-TRANSFER', Tid, FromPid, GiftData}` to
+    /// the new owner (`erts/emulator/beam/erl_db.c::ets_give_away_3`). This
+    /// helper bridges the gap at the interp layer (which holds the process
+    /// table): it delivers `message` to `new_owner` (the 2nd give_away arg),
+    /// wakes the recipient, and yields `true`. Without it, a `true = ets:
+    /// give_away(...)` match fails and the recipient's `receive {'ETS-TRANSFER',
+    /// ...}` hangs (the exact dialyzer_codeserver:give_away/2 failure).
+    ///
+    /// `args` is the give_away argv (`[Tid, NewOwnerPid, GiftData]`); `message`
+    /// is the value the ETS dispatch produced (the transfer tuple). A
+    /// non-pid 2nd arg cannot occur here (the shim already raised badarg), so a
+    /// failed send is dropped silently as OTP does for a dead recipient.
+    fn deliver_ets_give_away_transfer(&mut self, args: &[Term], message: Term) -> Term {
+        let caller = self.process.pid.inner().clone();
+        if let Some(new_owner) = args.get(1)
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+            && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, message, false)
+        {
+            ctx.wakeups.push(target);
+        }
+        Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true atom"))
+    }
+
     /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
     /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
     /// `erts_internal:*` forms that back them.
@@ -9813,6 +9842,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .dispatch(ets_idx, &caller_erl, &expanded_args, ets)
                 {
                     Ok(result) => {
+                        // `ets:give_away/3` must deliver the transfer message
+                        // and return `true` (the shim returns the message).
+                        let result = if target_fun_name == "give_away" {
+                            self.deliver_ets_give_away_transfer(&expanded_args, result)
+                        } else {
+                            result
+                        };
                         self.process.x_regs[0] = result;
                         if is_tail {
                             Some(self.tail_return_step())
@@ -11173,6 +11209,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         ets,
                                     ) {
                                         Ok(result) => {
+                                            let result = if func_name == "give_away" {
+                                                self.deliver_ets_give_away_transfer(&args, result)
+                                            } else {
+                                                result
+                                            };
                                             self.process.x_regs[0] = result;
                                             let scaled = scan_cost
                                                 .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -12163,6 +12204,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         ets,
                                     ) {
                                         Ok(result) => {
+                                            let result = if func_name == "give_away" {
+                                                self.deliver_ets_give_away_transfer(&args, result)
+                                            } else {
+                                                result
+                                            };
                                             self.process.x_regs[0] = result;
                                             // Tail: pop same as Return.
                                             // Sentinel-aware (see the

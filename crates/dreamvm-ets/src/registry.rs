@@ -388,6 +388,32 @@ impl EtsRegistry {
         new_owner: ErlPid,
         gift_data: Term,
     ) -> Result<Term, EtsError> {
+        self.give_away_with_transfer(tid, caller, new_owner, gift_data)
+            .map(|(_recipient, msg)| msg)
+    }
+
+    /// `ets:give_away/3` -- transfer ownership and surface the transfer message
+    /// for the *caller* to deliver to the new owner's mailbox.
+    ///
+    /// OTP's `ets:give_away/3` returns `true` and sends
+    /// `{'ETS-TRANSFER', Tid, FromPid, GiftData}` to the new owner
+    /// (`erts/emulator/beam/erl_db.c::ets_give_away_3`). The registry (layer 7)
+    /// cannot reach a mailbox, so it returns `(new_owner, message)` and the
+    /// interp intercept (which holds the process table) performs the send and
+    /// returns `true`. This mirrors the owner-exit heir-delivery pattern
+    /// (`handle_owner_exit` returns `(heir, message)` pairs for the scheduler
+    /// to deliver). The plain [`Self::give_away`] wrapper is retained for the
+    /// registry unit tests, which assert on the message shape directly.
+    ///
+    /// Returns `AccessDenied` if `caller` is not the current owner (OTP raises
+    /// `badarg`), matching the access check the other owner-only ops use.
+    pub fn give_away_with_transfer(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        new_owner: ErlPid,
+        gift_data: Term,
+    ) -> Result<(ErlPid, Term), EtsError> {
         let arc = self.resolve(tid)?;
         let id = {
             let t = arc.read().unwrap();
@@ -402,7 +428,7 @@ impl EtsRegistry {
             t.owner = new_owner.clone();
         }
         let msg = ets_transfer_msg(id, caller.clone(), gift_data);
-        Ok(msg)
+        Ok((new_owner, msg))
     }
 
     // -----------------------------------------------------------------------

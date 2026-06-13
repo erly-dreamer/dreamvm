@@ -565,10 +565,17 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
 - **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
   `run_erl`/`to_erl` (both CONTINGENT), CB-9 `dialyzer`/`typer` (own
   sub-design `docs/design/dialyzer-typer-compat.md`: launcher reuses the
-  CB-1 `-run` seam; chunks DT-1 launcher -> DT-2 debug_info->Core (DONE:
-  `dialyzer_debug_info_probe.rs`, differential vs OTP 29.0.1) -> DT-3 MVP
-  differential vs prebuilt PLT -> DT-4 PLT-build -> DT-5 typer; DT-6
-  full-PLT perf deferred), CB-10 `ct_run` (own sub-design
+  CB-1 `-run` seam; chunks DT-1 launcher (DONE: `dialyzer`/`typer` native
+  launchers, `main.rs::dialyzer_erl_flags`/`typer_erl_flags`) -> DT-2
+  debug_info->Core (DONE: `dialyzer_debug_info_probe.rs`) -> DT-3 MVP
+  differential vs prebuilt PLT (DONE: `dream_dialyzer_diff.rs`, byte-exact
+  vs OTP 29.0.1 under `--no_indentation`; closed the `erlang:phash/2`,
+  `ets:give_away/3`-delivery, and `ets:info(_,memory|owner|heir|id|node)`
+  gaps en route) -> DT-3a default-indent warning byte-exactness (residual:
+  the `pp_spec`/`sig` indent path falls back on DREAM) -> DT-4 PLT-build
+  on DREAM (write path + staleness) -> DT-5 typer source mode
+  (`compile:noenv_file`); DT-6 full-PLT perf deferred), CB-10 `ct_run`
+  (own sub-design
   `docs/design/ct-run-compat.md`: launcher reuses the multi-`-s` seam
   with the `ct_run.c` `-config`->`-ct_config` rename pass, no `-boot`;
   chunks DT-CT-1 launcher -> DT-CT-2 MVP differential vs prebuilt suite

@@ -223,7 +223,7 @@ impl Hasher {
 /// OTP's `v` is a C `byte`, so the reconstructed value is truncated to 8
 /// bits (`& 0xFF`); reproducing that truncation is what makes unicode atoms
 /// hash exactly (verified against `'café'` -> 432201 on OTP-28).
-fn atom_hash(name: &[u8]) -> u32 {
+pub(crate) fn atom_hash(name: &[u8]) -> u32 {
     let mut h: u32 = 0;
     let mut i = 0;
     let n = name.len();
@@ -432,7 +432,7 @@ fn is_byte(t: &Term) -> bool {
 }
 
 /// Compute the full 32-bit `make_hash2` of `term`. BEAM-exact.
-fn make_hash2(term: &Term) -> u32 {
+pub(crate) fn make_hash2(term: &Term) -> u32 {
     let mut h = Hasher::new();
     // The map fold accumulator lives outside the per-term `hash`; OTP keeps
     // it in `hash_xor_pairs`. We thread it through the loop explicitly.

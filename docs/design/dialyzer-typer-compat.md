@@ -239,10 +239,38 @@ pure-Erlang paths* that only a real run flushes out:
   workers vs the 262k process limit).
 - **GAP-4 (latent): `digraph` named-ETS-table naming under repeated
   `digraph:new/0`.** Auto-loads; needs a one-shot smoke that repeated
-  callgraph creation does not collide named tables. Low risk.
+  callgraph creation does not collide named tables. Low risk. -- Not hit
+  in DT-3 (a single-module analysis creates the callgraph once); the
+  DT-3 run did exercise `digraph_utils:subgraph` (see GAP-7 below).
+- **GAP-5: `erlang:phash/2` (legacy `make_hash`) was unimplemented.
+  -- CLOSED (DT-3).** Found by the DT-3 run: `dict` (which
+  `dialyzer_dep` builds via `cerl_trees:fold`) hashes keys with
+  `erlang:phash(Key, MaxN)` (`dict.erl:676,848`), and DREAM had only
+  `phash2`. Implemented BEAM-exact (`dreamvm-bif-erlang/src/phash.rs`,
+  pinned by `tests/phash_oracle.rs`). The empirical investigation's BIF
+  map did not flag this -- a real run was required to surface it.
+- **GAP-6: `ets:give_away/3` did not deliver the transfer message.
+  -- CLOSED (DT-3).** It returned the `{'ETS-TRANSFER',...}` tuple as
+  its value (instead of `true`) and never sent it, so
+  `dialyzer_codeserver:give_away/2`'s `true = ets:give_away(...)` raised
+  `{badmatch, ...}`. Fixed in `dreamvm-ets` (registry
+  `give_away_with_transfer`) + `dreamvm-interp`
+  (`deliver_ets_give_away_transfer` delivers via the process table and
+  returns `true`).
+- **GAP-7: `ets:info(T, memory|owner|heir|id|node)` returned
+  `undefined`. -- CLOSED (DT-3).** `digraph:info/1` sums
+  `ets:info(VT,memory) + ets:info(ET,memory) + ets:info(NT,memory)`
+  (`digraph.erl:243-244`); the missing `memory` key made that
+  `undefined + undefined` -> `badarith` inside `digraph_utils:subgraph`.
+  Added the missing keys to `Table::info_items` (`memory` is a
+  deterministic word estimate -- intrinsically implementation-specific;
+  the rest faithful).
 
 The investigation's "Blocker 1/3" and the iplt `term_to_binary`
-uncertainty are **retired** -- closed in code, verified above.
+uncertainty are **retired** -- closed in code, verified above. GAP-5/6/7
+are the *new* gaps a real DT-3 run flushed out that no static BIF audit
+predicted -- the dividend of running the analyzer end-to-end rather than
+inventorying its call graph.
 
 ## 3. The launcher decision
 
@@ -283,13 +311,21 @@ behind it.
 **Prereqs (not owned here):** CB-0 named-boot resolver; the `-run` halt
 path (done). `gleam`/`rebar3` smoke is unrelated.
 
-**DT-1 -- launcher + boot, no analysis (gate: process starts + halts).**
-Add `dialyzer`/`typer` to `OTP_SHIM_NAMES`; assemble the two flag
-prefixes; route through `run_as_erl`. *Gate:* `dialyzer --help` and
-`dialyzer --version` run on DREAM and `halt(0)` with C-BEAM-identical
-stdout (these paths touch no analysis, no PLT -- they flush the launcher
-+ arg parsing + `init:get_plain_arguments` + exit-code wiring). `typer
---help` likewise (`typer.erl:215`).
+**DT-1 -- launcher + boot. -- DONE.**
+`dialyzer` and `typer` are native launchers in `dreamvm-cli`
+(`main.rs::dialyzer_erl_flags` / `typer_erl_flags`, sharing
+`tool_run_erl_flags`), mirroring the CB-1 `erlc` / CB-2 `escript` seam:
+a dedicated basename dispatch (`dialyzer`/`typer` symlink to `dream`) +
+`dream dialyzer` / `dream typer` subcommands, both routing through
+`daemon_cmd::run_as_erl`. The assembled prefix is
+`-noinput -boot no_dot_erlang -run <dialyzer plain_cl | typer start>
+-extra <args>` (`-noinput` dropped when `--shell` is passed, which is
+itself consumed -- matching `dialyzer.c:263-274` / `typer.c:192-200`).
+Flag-assembly unit tests live in `main.rs` (`dialyzer_erl_flags_*`,
+`typer_erl_flags_*`). The end-to-end proof is DT-3 below: `dialyzer
+plain_cl` boots, prints the version, parses argv via
+`init:get_plain_arguments/0`, runs the analysis, and `cl_halt`s with the
+contract exit code -- all on DREAM consuming OTP's own `dialyzer.beam`.
 
 **DT-2 -- debug_info chunk -> Core (gate: GAP-1 closed). -- DONE.**
 Proven `beam_lib:chunks(F, [debug_info])` ->
@@ -303,23 +339,65 @@ locked verbatim; it also covers the `[abstract_code]` chunk shape. No
 compiler-app (GAP-2) gap surfaced on this path -- CB-1 had already
 brought the `compile:noenv_forms` slice up.
 
-**DT-3 -- MVP differential: analyze against a prebuilt PLT (gate:
-warnings + exit code match OTP).** *Oracle (ADR 0008):*
-1. With **C-BEAM** OTP 29.0.1, build a small classic PLT over a 2-3
-   module app: `dialyzer --build_plt --output_plt fixtures/dt.plt -r
-   <app/ebin>` (committed as a fixture; small).
-2. Author a module with a **known type error** (e.g. a function spec'd
-   `-> integer()` that returns an atom, or a guaranteed-fail pattern).
-3. Run `dialyzer --plt fixtures/dt.plt <mod>.beam` on **C BEAM** ->
-   capture stdout (the discrepancy text) + exit code (`2` =
-   `?RET_DISCREPANCIES`). This is the oracle.
-4. Run the same on **DREAM** -> assert byte-identical warning text and
-   identical exit code.
-*Gate:* DREAM's dialyzer output and exit code match C BEAM's on both a
-clean module (exit `0`, "done (passed successfully)") and the
-known-error module (exit `2`, matching discrepancy text). This is the
-MVP -- it proves the analyzer runs end-to-end on DREAM consuming the
-prebuilt PLT, without DREAM having to *build* the PLT.
+**DT-3 -- MVP differential: analyze against a prebuilt PLT. -- DONE
+(under `--no_indentation`; default-indent wrapping is a documented
+residual).** The differential lives in
+`crates/dreamvm-cli/tests/dream_dialyzer_diff.rs` (`#[ignore]`d: a full
+classic-PLT analysis on DREAM's interpreter takes minutes -- run on
+demand with `--ignored --nocapture`). It compiles a clean module and a
+known-discrepancy module with OTP's `erlc +debug_info`, builds a small
+classic PLT (`--build_plt --apps erts`) on C BEAM, then runs **both** C
+BEAM dialyzer (the oracle) and `dream dialyzer` on the identical inputs
+and asserts byte-equality + exit codes:
+
+- clean module -> exit `0`, `done (passed successfully)` -- matches OTP;
+- discrepancy module -> exit `2` (`?RET_DISCREPANCIES`) with the warning
+  `Invalid type specification for function dt_bad:f/0. The success
+  typing is dt_bad:f() -> {'tuple','here'} But the spec is dt_bad:f() ->
+  integer() The return types do not overlap` -- byte-identical to OTP.
+
+This proves the analyzer runs end-to-end on DREAM consuming the prebuilt
+PLT: the launcher + boot + arg parse, the PLT read (`dialyzer_cplt`
+`binary_to_term` + the `erlang:md5` implementation-md5 check), DT-2's
+debug_info -> Core, and the analysis modules (`dialyzer_dep`,
+`dialyzer_succ_typings`, `dialyzer_codeserver`, `digraph_utils`, ...).
+
+*Three substrate gaps surfaced and were fixed* (all bounded, BEAM-exact,
+verified against OTP source):
+
+1. **`erlang:phash/2` was unimplemented** (`dict`'s slot hash, pulled by
+   `dialyzer_dep` via `cerl_trees:fold`). Implemented as a BEAM-exact
+   port of OTP's legacy `make_hash` (`erl_term_hashing.c:165-420`) in
+   `dreamvm-bif-erlang/src/phash.rs`, reusing the `atom_hash` hashpjw the
+   `phash2` module already carries. Pinned to OTP 29.0.1 by
+   `tests/phash_oracle.rs`.
+2. **`ets:give_away/3` returned the transfer message and never delivered
+   it** (so `true = ets:give_away(...)` in `dialyzer_codeserver:give_away/2`
+   raised `{badmatch, {'ETS-TRANSFER',...}}` and the recipient hung). The
+   registry now exposes `give_away_with_transfer` returning
+   `(new_owner, message)`; an interp intercept
+   (`deliver_ets_give_away_transfer`) delivers the message via
+   `ProcessTable::deliver_send` and returns `true`, mirroring the
+   owner-exit heir-delivery pattern.
+3. **`ets:info(T, memory | owner | heir | id | node)` returned
+   `undefined`** (so `digraph:info/1`'s `ets:info(_,memory) + ...` raised
+   `badarith`). Added the missing keys to `Table::info_items`; `memory`
+   is a deterministic word-count estimate (intrinsically
+   implementation-specific per the OTP docs -- an additive, documented
+   divergence), the rest are faithful.
+
+**Residual (cosmetic, tracked here):** under dialyzer's *default*
+indentation (`indent_opt = true`), OTP wraps the success-typing signature
+across lines via `dialyzer.erl:sig/2`'s pretty path. On DREAM that path
+falls into its own `catch _:_ -> Src` fallback and emits the unwrapped
+single-line form, so the default-mode warning text differs by line-
+wrapping only. The *analysis result, the type content, and the exit codes
+are identical*; `--no_indentation` makes the text byte-exact on both VMs.
+The fallback's trigger is not `erl_scan`/`erl_parse`/`erl_pp`/`re:run`
+(each verified working in isolation on DREAM via `escript` probes) -- it
+is somewhere in dialyzer's `pp_spec`/`sig` indent path on the *real*
+inferred `Src`. Chasing it to byte-exact default-mode output is a
+bounded follow-up (DT-3a).
 
 **DT-4 -- PLT build on DREAM (gate: DREAM-built PLT == C-BEAM-built
 PLT for the same app, and analysis with it matches).** Build the same
@@ -345,11 +423,30 @@ MVP (DT-3) is green and a real consumer needs a full PLT.
 
 ### MVP vs deferred (explicit)
 
-- **MVP (close CB-9's headline value):** DT-1 + DT-2 + DT-3 -- run
+- **MVP (close CB-9's headline value): DONE.** DT-1 + DT-2 + DT-3 -- run
   dialyzer on DREAM against a **prebuilt** classic PLT and match C BEAM's
   warnings + exit codes on a small app with a known type error. This is
-  the smallest end-to-end proof that dialyzer works as a drop-in.
-- **Next:** DT-4 (PLT build on DREAM) + DT-5 (typer source mode).
+  the smallest end-to-end proof that dialyzer works as a drop-in, and it
+  is green (byte-exact under `--no_indentation`; see DT-3's residual).
+- **Next:** DT-3a (byte-exact default-indentation warning text -- chase
+  the `pp_spec`/`sig` indent-path fallback), DT-4 (PLT build on DREAM)
+  + DT-5 (typer source mode).
+  - **DT-4 (PLT build on DREAM)** now needs: building a classic PLT *on
+    DREAM* (`--build_plt`), exercising `term_to_binary([compressed])` +
+    `beam_lib:all_chunks` + the `erlang:md5` write path + the
+    `spawn_monitor` subproc fan-out, then asserting an analysis with the
+    DREAM-built PLT matches DT-3's oracle. The read path (DT-3) already
+    works; the write path is unexercised. Note the PLT-staleness check
+    over an erts-sized PLT is the current cost driver (each `ets:info` +
+    `beam_lib:all_chunks` + `md5` per cached module) -- a bigger PLT
+    inflates the up-to-date check, so DT-4/DT-6 should watch that.
+  - **DT-5 (typer source mode)** now needs: the `typer` launcher (DONE,
+    DT-1) plus the full `compile:noenv_file` (source -> Core) surface
+    that typer pulls via `dialyzer_utils:get_core_from_src/2`. CB-1
+    (`dream erlc` compiling end-to-end) is strong evidence it holds; the
+    typer differential (`typer <mod>.erl` -> emitted `-spec`s) is the
+    gate that proves it on the analysis path. No typer-specific substrate
+    gap is known yet -- it is unexercised, not blocked.
 - **Deferred (large, own gate):** DT-6 -- full-stdlib PLT build *perf*
   and the incremental PLT mode. These are scale/soak items, not
   correctness blockers, and have no internal consumer until a real
