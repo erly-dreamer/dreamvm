@@ -94,8 +94,23 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## GC + reduction model (K3 cluster)
 
-- **GC reduction-cost charging.** OTP charges reductions for GC
-  work; DREAM does not. Scheduler-fairness divergence.
+The reduction-charging fidelity arc (target, gaps, ordered chunks,
+observable-vs-latitude split) is decided in
+`docs/design/reduction-cost-model.md`. The entries below are the
+remaining work items.
+
+- **GC reduction-cost charging (Chunk 1, observable must-fix).** OTP
+  charges `gc_cost(live, resize)` reductions for GC work
+  (`erl_gc.c:219`); DREAM's slot-boundary GC charges zero. Add
+  `GcStats.reduction_cost` + charge it at the scheduler GC site;
+  un-ignore `gc_reduction_count_oracle.rs` + tighten
+  `gc_accounting_oracle.rs`. See the design doc.
+- **Size-proportional BIF costs (Chunk 2, observable must-fix).**
+  `length/1`, `++`/`append`, `setelement`, `list_to_binary`, etc.
+  charge a flat 1-3 regardless of input size; OTP charges
+  proportionally and traps. The `#[bif(cost = "len(argN)/D")]` DSL
+  exists but no production BIF uses it. See the design doc (and the
+  `crypto:hash` proportional-cost item below folds into this chunk).
 - **Allocation-pressure GC trigger -- `need` parameter + inline
   allocate-path trigger.** Best landed with GC reduction charging; not
   required for correctness because the young generation is a
@@ -1383,7 +1398,8 @@ says it does. "We might need this someday" is not a trigger.
   implementation is in; measure against the bar when the perf
   sweep runs.
 - **Proportional reduction costs** for `crypto:hash` on large
-  inputs.
+  inputs -- folds into the size-proportional BIF cost chunk (K3,
+  `docs/design/reduction-cost-model.md` Chunk 2).
 - **Streaming / mmap `.beam` load path.** Trigger: load time in
   benchmarks.
 - **`SelectVal` Box<[...]>** vs Vec. Trigger: criterion data.
