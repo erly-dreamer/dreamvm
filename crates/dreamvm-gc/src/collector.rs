@@ -427,11 +427,243 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
     }
 }
 
+/// C8 diagnostic (gated on `DREAMVM_GC_VERIFY`): after a collection completes but
+/// BEFORE the from-space young region is bulk-reclaimed, walk every root's
+/// transitive closure (cons spine + boxed interiors) and assert that NO reachable
+/// word points into `young_from` (the about-to-be-freed young region) and that no
+/// reachable cons/boxed word carries a reserved primary tag. A violation is a
+/// dangling pointer the trace failed to rewrite -- the exact `inets_probe`
+/// silent-corruption class (a later read of the reused slab is the `0b100`
+/// reserved-tag panic). Printing the path AT THE GC pinpoints the source instead
+/// of the symptom. No-op unless the env var is set; never compiled out (cheap
+/// guard), so it ships as a latent diagnostic.
+pub fn verify_no_dangling_young<'a>(
+    roots: impl IntoIterator<Item = &'a Term>,
+    young_from: &Region,
+) {
+    if std::env::var_os("DREAMVM_GC_VERIFY").is_none() {
+        return;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut work: Vec<u64> = roots.into_iter().map(slot_word).collect();
+    while let Some(w) = work.pop() {
+        match w & 0b111 {
+            0b001 => {
+                // Cons: must NOT address the freed young region.
+                let addr = (w & !0b111) as usize;
+                assert!(
+                    !young_from.owns_addr(addr),
+                    "DANGLING young cons pointer survived the collection: {w:#x} \
+                     addresses freed young from-space (the inets_probe UAF source)"
+                );
+                if !seen.insert(addr) {
+                    continue;
+                }
+                let p = match classify_word(w) {
+                    ConsWord::Cons(p) => p,
+                    _ => continue,
+                };
+                // SAFETY: a live (relocated) cons cell; read its words.
+                let (h, t) = unsafe { (p.head_word(), p.tail_word()) };
+                work.push(h);
+                work.push(t);
+            }
+            0b000 => {
+                // Boxed: must not address freed young (boxes are off-arena, but a
+                // CORRUPT box word could); recurse into its interior slots.
+                let addr = (w & !0b111) as usize;
+                assert!(
+                    !young_from.owns_addr(addr),
+                    "DANGLING young boxed pointer survived the collection: {w:#x}"
+                );
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: a live boxed word uniquely owned by the collector here.
+                unsafe {
+                    visit_boxed_interior_slots(w, &mut |slot| work.push(slot_word(slot)));
+                }
+            }
+            0b010 | 0b110 => {} // small int / nil-special: inert.
+            other => panic!(
+                "RESERVED primary tag {other:#b} reachable from a root after collection: \
+                 {w:#x} -- corruption already present in the live graph"
+            ),
+        }
+    }
+}
+
+/// C8 diagnostic (DREAMVM_GC_VERIFY-gated): after a minor scan, every cell in
+/// `to_space` (old) must have had its interior young pointers rewritten. Scan the
+/// whole region; if any cell's head/tail still addresses `young_from`, the cell
+/// was reachable at runtime from a root the rootset MISSED (the trace never
+/// visited it). This is the missing-root finder the root-walk verifier cannot be.
+pub fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Region) {
+    if std::env::var_os("DREAMVM_GC_VERIFY").is_none() {
+        return;
+    }
+    let n = to_space.len();
+    for i in 0..n {
+        let cell = match to_space.cell_at(i) {
+            Some(c) => c,
+            None => continue,
+        };
+        // SAFETY: a live to-space cell within the bump extent.
+        let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
+        for (which, w) in [("head", h), ("tail", t)] {
+            if w & 0b111 == 0b001 {
+                let addr = (w & !0b111) as usize;
+                assert!(
+                    !young_from.owns_addr(addr),
+                    "to-space cell #{i} {which} word {w:#x} still points into the freed \
+                     young region -- the cell was reachable from a MISSED root (the trace \
+                     never visited it to rewrite its interior). This is the inets_probe UAF."
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dreamvm_term::arena_kernel::{from_word, into_word, slot_word};
     use dreamvm_term::{ReprView, Term};
+
+    // -- C8: the reuse-sensitive minor-GC kernel reproduction --------------------
+    //
+    // C7 (design section 9.11.10) localised the sole remaining `inets_probe`
+    // failure under the flip to a RELOCATION-KERNEL bug that manifests only on
+    // real free+reuse of young slab memory across CONSECUTIVE minor GCs: the deep
+    // root verifier is clean (every gathered root is fully relocated) and the
+    // consumer scrutinee never points into a reclaimed-but-FORGOTTEN range, yet
+    // the crash reproduces once freed young memory is REUSED. That is the
+    // signature of a stale pointer the kernel LEAVES BEHIND in a NON-root location
+    // it owns (an old cell scanned in place, or a boxed interior), which then
+    // dangles into the freed young from-space.
+    //
+    // The faithful reproduction is a sequence of minor GCs (`cheney_collect_regions`
+    // with `from_regions = [&young]`, `to_space = old`), each followed by the live
+    // `gc_minor_arena` free+reuse cycle: `young.bulk_reclaim()` then a FRESH young
+    // `Region`. The dangerous intergenerational edge is OLD -> YOUNG: an old cell
+    // (a survivor of a prior GC, living in `to_space`) whose tail points at a cell
+    // allocated into the NEW young region. The next minor GC must scan that old
+    // cell IN PLACE, evacuate its young child into old, and rewrite the old cell's
+    // tail to the promoted address -- otherwise the old cell's tail dangles into
+    // the freed young from-space. Miri flags the dangling deref directly (it
+    // tracks the freed allocation's provenance; literal address reuse is not
+    // required for Miri to catch the UAF -- on real hardware the SAME bug only
+    // crashes once the freed slab is reallocated, which is the `inets_probe`
+    // observation).
+
+    /// Build a one-cell list `[v | tail_word]` in `region`, returning its tagged
+    /// cons word. The unit a reuse test prepends with.
+    fn cons_in(v: i64, tail_word: u64, region: &mut Region) -> u64 {
+        region.bump(into_word(Term::int(v)), tail_word).retag_word()
+    }
+
+    /// The from-space predicate for a minor GC: only `young`'s cells relocate.
+    fn young_only(young: &Region) -> impl Fn(usize) -> bool {
+        let ranges = young.slab_ranges();
+        move |addr: usize| ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
+    }
+
+    #[test]
+    fn old_to_young_edge_is_rewritten_across_consecutive_minor_gcs() {
+        // The minimal `inets_probe`-shaped reproduction: a long-lived OLD cell
+        // that points into a freshly-allocated YOUNG region, collected across two
+        // consecutive minor GCs with the real free+reuse cycle in between. The old
+        // cell's interior young pointer MUST be promoted and rewritten each pass;
+        // if the kernel leaves it pointing into the about-to-be-freed young
+        // from-space, the post-GC deref of the old cell is a use-after-free Miri
+        // catches.
+        let mut young = Region::new();
+        let mut old = Region::new();
+
+        // --- GC #1: seed `old` with a survivor that will later gain a young edge.
+        // Build a young list [10, 20] and promote it (root it) into `old`.
+        let tail = cons_in(20, into_word(Term::nil()), &mut young);
+        let head = cons_in(10, tail, &mut young);
+        let mut root = unsafe { from_word(head) };
+        {
+            let from = young_only(&young);
+            let scan_start = old.len();
+            cheney_collect_with_start([&mut root], from, &mut old, scan_start);
+        }
+        reclaim_dead(&young, None);
+        let freed = std::mem::replace(&mut young, Region::new());
+        freed.bulk_reclaim(); // young from-space #1 is gone.
+
+        // `root` now addresses the promoted head cell, living in `old`. Grab a
+        // ConsPtr to that promoted old head so we can attach a young edge to it.
+        let old_head_word = slot_word(&root);
+        assert_eq!(old_head_word & 0b111, 0b001, "promoted root is a cons word");
+        let old_head = match classify_word(old_head_word) {
+            ConsWord::Cons(p) => p,
+            _ => panic!("promoted root must be a cons"),
+        };
+
+        // --- Between GCs: build a NEW young cell and make the OLD survivor point
+        // at it (the old -> young intergenerational edge). Real workloads create
+        // this via setelement / ETS / message receive into long-lived state; here
+        // we patch the old cell's tail directly to the young cell, the same shape.
+        let young_child = cons_in(99, into_word(Term::nil()), &mut young);
+        // SAFETY: `old_head` is the live promoted old cell; overwrite its tail to
+        // point at the new young cell (raw word, no Drop -- the old tail was an
+        // immediate nil-ish promoted word).
+        let old_tail_before = unsafe { old_head.tail_word() };
+        unsafe {
+            old_head.set_tail_word(young_child);
+        }
+        // The old tail before the patch addressed the promoted [20] cell; restore
+        // semantics is not needed -- we only need the old -> young edge live now.
+        let _ = old_tail_before;
+
+        // --- GC #2: the second minor GC. `old` is non-empty (scan_start > 0); the
+        // old survivor holds an edge into the fresh young region. The kernel must
+        // scan the old cell in place, promote `young_child`, and rewrite the old
+        // cell's tail. The root keeps the old survivor reachable.
+        {
+            let from = young_only(&young);
+            let scan_start = old.len();
+            cheney_collect_with_start([&mut root], from, &mut old, scan_start);
+        }
+        reclaim_dead(&young, None);
+        let freed2 = std::mem::replace(&mut young, Region::new());
+        freed2.bulk_reclaim(); // young from-space #2 is gone.
+
+        // --- The assertion that catches the UAF: walk the old survivor's tail.
+        // After GC #2 it MUST point into `old` (the promoted young_child), NOT into
+        // the freed young from-space. Dereferencing it proves no dangling pointer.
+        let head_after = match classify_word(slot_word(&root)) {
+            ConsWord::Cons(p) => p,
+            _ => panic!("root still a cons after GC #2"),
+        };
+        // SAFETY: the old survivor is live in `old`; read its head + tail.
+        let (h, t) = unsafe { (head_after.head_word(), head_after.tail_word()) };
+        assert_eq!(unsafe { from_word(h) }.as_int(), Some(10), "head intact");
+        std::mem::forget(unsafe { from_word(h) });
+        // The tail must be a cons word into the LIVE old region (the promoted
+        // young_child), and its head must read back as 99. This deref is the UAF
+        // tripwire: if the kernel left the edge pointing into freed young, Miri
+        // reports a use-after-free here.
+        match classify_word(t) {
+            ConsWord::Cons(child) => {
+                assert!(
+                    old.owns_addr(child.addr()),
+                    "the old survivor's young edge must be promoted into live old, \
+                     not left dangling into the freed young from-space"
+                );
+                let cw = unsafe { child.head_word() };
+                assert_eq!(unsafe { from_word(cw) }.as_int(), Some(99), "child intact");
+                std::mem::forget(unsafe { from_word(cw) });
+            }
+            other => panic!("the old -> young edge must remain a cons, got {other:?}"),
+        }
+
+        std::mem::forget(root);
+        old.bulk_reclaim();
+    }
 
     // The S2 kernel is tested in isolation against hand-built cons graphs the
     // collector owns end-to-end. From-space cells are built directly in a

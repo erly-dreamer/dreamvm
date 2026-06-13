@@ -571,6 +571,17 @@ impl ProcessHeap {
             &mut self.old_region,
         );
 
+        // C8 diagnostic: before reclaiming from-space, assert no root's closure
+        // still points into the young region the scan just relocated out of
+        // (DREAMVM_GC_VERIFY-gated; the inets_probe dangling-pointer tripwire).
+        crate::collector::verify_no_dangling_young(roots.iter(), &self.young_region);
+        // Stronger check: scan the ENTIRE old (to-space) region for any cell whose
+        // head/tail still points into the freed young region. This catches a cell
+        // reachable at runtime from a root the rootset MISSED (the trace never
+        // visited it, so its interior young pointer was never rewritten) -- which
+        // the root-walk above cannot see.
+        crate::collector::verify_region_has_no_young_pointers(&self.old_region, &self.young_region);
+
         // Dead young cells' boxed heads -> the drop hook (SE-4, strictly after
         // the scan). Then discard from-space wholesale.
         crate::collector::reclaim_dead(&self.young_region, hook);
@@ -745,6 +756,11 @@ impl ProcessHeap {
             &from_regions,
             &mut to_space,
         );
+
+        // C8 diagnostic: assert no root closure points into EITHER freed
+        // from-space (young or the pre-swap old) after the major scan.
+        crate::collector::verify_no_dangling_young(roots.iter(), &self.young_region);
+        crate::collector::verify_no_dangling_young(roots.iter(), &self.old_region);
 
         // Dead cells in BOTH from-spaces fire the drop hook (SE-4, post-scan).
         crate::collector::reclaim_dead(&self.young_region, hook);
@@ -1514,6 +1530,137 @@ mod tests {
     // ------------------------------------------------------------------
     // Stats helpers
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // C8: the reuse-sensitive minor-GC reproduction (design section 9.11.10)
+    // ------------------------------------------------------------------
+    //
+    // C7 localised the sole `inets_probe` flip failure to a relocation-kernel bug
+    // that manifests only on free+reuse of young slab memory across CONSECUTIVE
+    // minor GCs (not a missed root / un-detached escape -- the deep root verifier
+    // is clean). The faithful reproduction drives the REAL `ProcessHeap` free+reuse
+    // cycle (`gc_minor_arena`: scan young -> promote to old -> `bulk_reclaim` young
+    // -> install a FRESH young region) repeatedly, with the `inets`-shaped churn:
+    // many small boxed allocations (tuples with arena-interior lists -- the
+    // `http_request` record shape) accumulating long-lived survivors in old while
+    // each new young region reuses the freed slab memory. Miri tracks the freed
+    // allocations' provenance, so it flags any dangling deref the kernel leaves --
+    // literal address reuse is not required for Miri to catch the UAF (on real
+    // hardware the SAME kernel bug only crashes once a freed slab is reallocated,
+    // which is the `inets_probe` observation).
+
+    /// Build the `inets`-shaped churn term for iteration `n`: a boxed tuple
+    /// `{n, [n, n+1, n+2]}` whose interior list is arena-resident (the
+    /// `http_request`-record analogue: a small tuple wrapping a short list, the
+    /// dominant `inets` young-allocation shape). With the arena installed, the
+    /// list cells bump the young `Region`.
+    #[cfg(feature = "unsafe-arena")]
+    fn churn_term(n: i64) -> Term {
+        let list = Term::cons(
+            int(n),
+            Term::cons(int(n + 1), Term::cons(int(n + 2), Term::nil())),
+        );
+        Term::tuple(vec![int(n), list])
+    }
+
+    /// Assert the churn term `{n, [n, n+1, n+2]}` is structurally intact -- the
+    /// deref that trips Miri if any interior cons dangles into freed young memory.
+    #[cfg(feature = "unsafe-arena")]
+    fn assert_churn_intact(t: &Term, n: i64) {
+        let elems = t.as_tuple().expect("churn term is a tuple");
+        assert_eq!(elems[0].as_int(), Some(n), "tuple tag intact");
+        let mut cur = elems[1].clone();
+        for expect in [n, n + 1, n + 2] {
+            let (h, tl) = cur.as_cons().expect("interior list cons intact");
+            assert_eq!(h.as_int(), Some(expect), "interior list element intact");
+            cur = tl.clone();
+        }
+        assert!(cur.is_nil(), "interior list terminates in nil");
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn inets_shaped_churn_survives_consecutive_minor_gcs_with_reuse() {
+        // The reproduction. A long-lived survivor accumulates in old while many
+        // short-lived young allocations churn through consecutive minor GCs, each
+        // freeing and reusing young slab memory. Every surviving term's interior
+        // arena cons must be relocated and rewritten each pass; a kernel that
+        // leaves any interior pointer dangling into the freed young from-space is
+        // caught by Miri's deref of the survivor below.
+        let mut heap = ProcessHeap::new();
+        // Force minor GCs to stay minor for a long run (no early major escalation),
+        // then exercise a major at the end too.
+        heap.set_max_minor_gcs(1000);
+        heap.install_arena();
+
+        // The long-lived survivor: a list whose cells are arena-resident and whose
+        // every element is itself a boxed churn term. It is kept rooted across
+        // EVERY GC, so it is promoted to old on the first GC and then must be
+        // correctly RE-SCANNED in place (old, holding interior pointers) on every
+        // subsequent GC -- the path C7 implicated.
+        let mut survivor = Term::nil();
+
+        // The transient root slot (the `x_regs[0]` analogue): rebuilt each
+        // iteration with a fresh churn term, most of which die immediately.
+        let mut transient = Term::nil();
+
+        const ITERS: i64 = 12;
+        for n in 0..ITERS {
+            // Build this iteration's churn into young.
+            transient = churn_term(n);
+            // Every third iteration, prepend the churn onto the long-lived
+            // survivor (so old accumulates interior-bearing survivors that must be
+            // re-scanned, and the survivor's spine mixes old + freshly-young
+            // cells -- the old->young edge the kernel must promote).
+            if n % 3 == 0 {
+                survivor = Term::cons(transient.clone(), survivor.clone());
+            }
+
+            // The GC point: root the survivor + the transient (the real rootset
+            // shape -- a long-lived accumulator plus the live register). The arena
+            // must be cleared while we borrow the heap field, then re-installed by
+            // the GC itself.
+            crate::exit_arena();
+            {
+                let mut roots = Rootset::with_capacity(2);
+                roots.push(&mut survivor);
+                roots.push(&mut transient);
+                heap.gc_minor_roots(&mut roots, None);
+            }
+            // After each GC the survivor + transient must be intact (deref tripwire).
+            assert_churn_intact(&transient, n);
+            // Re-install for the next iteration's allocations (gc_minor_arena
+            // already re-installed, but exit_arena above cleared a borrow window;
+            // gc_minor_arena's install stands -- assert it).
+        }
+
+        // A final MAJOR GC over the accumulated old survivors + the live young:
+        // both from-spaces are reclaimed and reused. The survivor (every third
+        // churn) must still be fully intact afterward.
+        crate::exit_arena();
+        {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut survivor);
+            roots.push(&mut transient);
+            heap.gc_major_roots(&mut roots, None);
+        }
+
+        // Walk the entire survivor spine: each element is a churn term that must
+        // be structurally intact. This is the deep deref that catches any dangling
+        // interior pointer the consecutive collections left behind.
+        let mut cur = survivor.clone();
+        let mut expected_ns: Vec<i64> = (0..ITERS).filter(|n| n % 3 == 0).rev().collect();
+        for n in expected_ns.drain(..) {
+            let (h, tl) = cur.as_cons().expect("survivor spine cons intact");
+            assert_churn_intact(&h, n);
+            cur = tl.clone();
+        }
+        assert!(cur.is_nil(), "survivor spine terminates in nil");
+
+        crate::exit_arena();
+        std::mem::forget(survivor);
+        std::mem::forget(transient);
+    }
 
     #[test]
     fn gc_stats_total_helpers() {

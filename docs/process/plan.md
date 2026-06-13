@@ -254,19 +254,28 @@ R-series sequencing:
    collector suite 19/0 UB-clean post-fix.
 
    **The flip STAYS default-OFF on ONE remaining MEASURED reason, now correctly
-   characterised by C7 (9.11.10): `inets_probe` is NOT a producer-side escape --
-   it is a deeper, memory-REUSE-dependent collector relocation bug.** C7's traces
-   proved it: the post-Cheney DEEP root verifier never fires (roots are fully
-   relocated; rootset complete), the DEEP `op_select_val` scrutinee check against
-   reclaimed-but-forgotten ranges never fires (the consumer holds no language-level
-   dangling pointer), and the crash exists ONLY with real free+reuse (full `forget`
-   masks it). The bug is in the relocation kernel itself (`evacuate` /
-   `drain_pending` boxed-interior rewrite / the address-keyed `visited` set),
-   manifesting under reuse across consecutive MINOR GCs -- NOT a missing
-   root/escape. **Per the arc's discipline ("a genuine collector relocation bug ->
-   do NOT force default-ON; keep default-OFF"), C4 stays default-OFF.** Next chunk
-   **C8** must attack the relocation kernel with a Miri-driven reuse-sensitive
-   reproduction, not the rootset. C7 also landed two sound, byte-identical-flip-OFF
+   characterised by C8 (9.11.11): `inets_probe` is a CROSS-PROCESS reclaim-UAF --
+   a process holds (via a live cell's interior) a cons pointer into a YOUNG region
+   that ANOTHER process freed.** C8 FALSIFIED C7's relocation-kernel theory: two
+   new reuse-sensitive Miri tests (`old_to_young_edge_is_rewritten_across_
+   consecutive_minor_gcs`, `inets_shaped_churn_survives_consecutive_minor_gcs_with_
+   reuse`) drive the REAL free+reuse machinery across consecutive minor+major GCs
+   and are UB-CLEAN -- the kernel's `evacuate`/`drain_pending`/`visited`-set/
+   forwarding logic is sound under real reuse. A deterministic poison-on-reclaim
+   repro (`DREAMVM_GC_LEAK_POISON`: leak+poison reclaimed slabs) pins the live
+   crash: `op_select_val`'s `=:=` reads `X(0)` -> a cons pointer to a reclaimed
+   cell (`get_list hd is poison src=X(0)`). The crashing process GC'd **exactly
+   ONCE** with the **full 1024-register root extent**, and BOTH GC-time deep
+   verifiers (`verify_no_dangling_young`, `verify_region_has_no_young_pointers`)
+   stay CLEAN -- so the dangling cell was freed by a DIFFERENT process; the kernel
+   never had it in from-space. A cross-boundary copy/lookup aliased a foreign-
+   region pointer into the receiver instead of deep-copying. **Per the arc's
+   discipline (measured + blocked precisely beats a forced unsound default), C4
+   stays default-OFF.** Next chunk **C9** attacks the cross-process aliasing escape
+   with the banked poison+verifier diagnostics (e.g. a node-wide post-GC poison
+   scan to name the copy/lookup path). C8 also banked sound, byte-identical-flip-OFF
+   diagnostics kept on main: `Slab::drop` poison-on-reclaim, the two GC verifiers,
+   the two Miri kernel-soundness guards. C7 earlier landed two sound, byte-identical-flip-OFF
    fixes kept on main: (a) a **dead-`cfg` fix** -- `dreamvm-bif-erlang` /
    `dreamvm-interp` never declared `unsafe-arena`, so their flip-gated escapes
    (incl. `route_send`'s cross-sched detach) compiled DEAD even under the flip; now
@@ -279,7 +288,7 @@ R-series sequencing:
    (9.11.8a): sieve N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**.
    ADR-0009's >=20% met with huge headroom. Full record in
    `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8 +
-   9.11.8a + 9.11.9 + 9.11.10.
+   9.11.8a + 9.11.9 + 9.11.10 + 9.11.11.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

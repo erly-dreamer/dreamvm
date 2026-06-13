@@ -3115,6 +3115,90 @@ EPMD-orphan environmental flake -- passes 2/2 on isolated re-run). `just gate`
 green. Under-flip `inets_probe` remains the SOLE blocker, now correctly
 characterised as a relocation-kernel bug (C8), not an escape.
 
+##### 9.11.11 C8 -- the kernel-reuse theory is FALSIFIED; `inets_probe` is a CROSS-PROCESS reclaim-UAF (a missing root whose target is ANOTHER process's freed region). Flip STAYS default-OFF; diagnostics banked.
+
+A focused C8 pass (2026-06-13) built the C7-prescribed Miri reuse-sensitive
+reproductions of the relocation kernel, then -- when they all came back UB-CLEAN
+-- pivoted to a deterministic poison-on-reclaim reproduction against the live
+`inets_probe` workload and traced the dangling read to its exact register chain.
+The honest conclusion REFRAMES C7: **the remaining `inets_probe` failure is NOT a
+relocation-kernel bug (the kernel's `evacuate` / `drain_pending` / `visited`-set /
+forwarding logic is sound under real free+reuse, proven by Miri). It is a
+CROSS-PROCESS reclaim use-after-free: a process holds (transitively, via a live
+cell's interior) a cons pointer into a YOUNG region that a DIFFERENT process
+freed.** Per the arc's discipline the flip STAYS default-OFF on this precisely
+measured reason.
+
+**The Miri kernel repros (all UB-CLEAN -- the kernel is sound).** Two new
+reuse-sensitive Miri tests, both failing-test-first candidates, both PASS clean
+under `cargo +nightly miri test --features unsafe-arena -Zmiri-ignore-leaks`:
+- `collector::tests::old_to_young_edge_is_rewritten_across_consecutive_minor_gcs`
+  -- a long-lived OLD cell with an OLD->YOUNG interior edge, collected across two
+  consecutive minor GCs with the real `bulk_reclaim`-then-fresh-young free+reuse
+  cycle in between. The old cell's young interior is correctly promoted +
+  rewritten each pass; no dangling deref.
+- `heap::tests::inets_shaped_churn_survives_consecutive_minor_gcs_with_reuse` --
+  the `http_request`-shaped churn (boxed tuples wrapping arena lists) accumulating
+  long-lived survivors in old while many short-lived young allocations churn
+  through consecutive minor GCs + a final major, driven through the REAL
+  `ProcessHeap::gc_minor_arena`/`gc_major_arena` free+reuse machinery. Every
+  survivor's interior is intact post-GC. Miri tracks freed allocations' provenance,
+  so it would flag any dangling interior the kernel left -- it does not. **This
+  falsifies C7's "address-keyed `visited` set / forwarding-word-in-reused-memory"
+  theory for the single-process kernel.**
+
+**The deterministic live reproduction (poison-on-reclaim).** A `DREAMVM_GC_LEAK_POISON`
+toggle (`Slab::drop`) overwrites every reclaimed cell with the sentinel
+`0xC8C8_C8C8_C8C8_C8C3` (a `0b011` reserved tag) and LEAKS the slab instead of
+freeing -- so any stale pointer into reclaimed young reads the SAME poison word
+every run (no reallocator nondeterminism). Under it `inets_probe` crashes
+DETERMINISTICALLY at `op_select_val`'s `=:=` -> `classify(0xC8C8...C3)`. An
+`op_get_list` diagnostic then caught the source: `get_list hd is poison src=X(0)
+src_word=0x7f..b31` -- i.e. **register X(0) holds a VALID cons word pointing at a
+cell C whose memory is reclaimed**; the read pulls poison into the destination.
+
+**Why it is CROSS-PROCESS (the decisive evidence).** Two GC-time deep verifiers
+were added (`collector::verify_no_dangling_young` -- walk every root's transitive
+cons+boxed closure and assert no pointer addresses the about-to-be-freed young,
+panicking on any reserved tag; `collector::verify_region_has_no_young_pointers` --
+scan the whole to-space/old region for un-rewritten young interiors). Under
+`DREAMVM_GC_VERIFY` **neither verifier ever fires** -- at every GC the gathered
+rootset is complete and fully relocated and no old cell retains a young interior,
+exactly matching C7's "deep root verifier clean." Yet the crash reproduces. The
+resolution: the crashing process (`pid 50`) GC'd **exactly ONCE** (logged
+`x_root_extent=1024`, the full register file -- C6's conservative rooting is
+active and correct), so the cell C it dangles on was NOT freed by `pid 50`'s own
+collection. **C lives in some OTHER process's young region, freed by THAT
+process's GC, while `pid 50` (transitively, via a live cell's interior) still
+points at it.** A current-process verifier cannot see this (it checks only the
+GC-ing process's own young), and the kernel is innocent (it never had C in its
+from-space). The leak is a cross-process aliasing escape: a `Term` reached `pid
+50`'s heap carrying a pointer into another process's collectable region, i.e. a
+cross-boundary copy that aliased instead of deep-copying into the receiver, OR a
+process reading another process's region via the ambient `current_arena`. The
+audited copy paths (message send `push_with_token` -> `for_region(receiver)`,
+ETS `copy_into(current)`, signal `detach_terms`, spawn-arg detach, io_reply
+off-heap, timer detach) each deep-copy correctly in isolation; the exact
+mis-targeting path was not isolated this pass and is the C9 entry.
+
+**Landed (sound, byte-identical flip-OFF, kept as banked diagnostics).** The
+investigation infrastructure ships gated/inert so C9 starts from a deterministic
+repro, not a cold hunt:
+- `Slab::drop` poison-on-reclaim under `DREAMVM_GC_LEAK_POISON` (leak + poison;
+  off under flip-OFF and when the env var is unset -- byte-identical default).
+- `collector::verify_no_dangling_young` + `verify_region_has_no_young_pointers`,
+  called from `gc_minor_arena`/`gc_major_arena` under `DREAMVM_GC_VERIFY` (no-op
+  unless set; the root-closure + region integrity checks).
+- The two reuse-sensitive Miri tests above (permanent kernel-soundness guards).
+
+**Outcome:** flip STAYS default-OFF on the precisely-measured cross-process
+reclaim-UAF. The C4 relocation kernel is now Miri-proven sound under real
+free+reuse (the C7 theory falsified). `cargo test --workspace` (flip-OFF) GREEN +
+byte-identical; `cargo test -p dreamvm-gc --features unsafe-arena` 38/0; `just
+gate` green. C9 attacks the cross-process aliasing escape with the banked
+poison+verifier diagnostics (find the copy/lookup path that lands a foreign-region
+pointer in a receiver, e.g. via a node-wide post-GC poison scan).
+
 ---
 
 ## 10. The benchmark target and expected delta

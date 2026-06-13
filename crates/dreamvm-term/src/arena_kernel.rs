@@ -604,6 +604,27 @@ impl Drop for Slab {
     /// drops). `bump`'s unbumped placeholder cells hold inert nil words; the
     /// bumped cells hold collector-accounted words. Either way, no `Term::Drop`.
     fn drop(&mut self) {
+        // C8 diagnostic (DREAMVM_GC_LEAK_POISON): instead of freeing, overwrite
+        // every cell's words with a recognizable POISON sentinel and LEAK the
+        // backing allocation. A stale pointer into this reclaimed slab then reads
+        // the poison DETERMINISTICALLY (not whatever the reallocator handed back),
+        // so a dangling-read crash surfaces the SAME poison word every run -- the
+        // signature that pinpoints a missed root / non-root holder. The poison
+        // word `0xC8C8C8C8C8C8C8C3` carries a `0b011` reserved tag so `classify`
+        // panics on it loudly with a stable value.
+        if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+            const POISON: u64 = 0xC8C8_C8C8_C8C8_C8C3;
+            for i in 0..self.capacity {
+                // SAFETY: `i < capacity`, in bounds of the live boxed allocation;
+                // raw word writes, no Drop (the cells hold accounted words).
+                unsafe {
+                    let cell = self.base.add(i);
+                    core::ptr::addr_of_mut!((*cell).head).write(Term::from_raw_word(POISON));
+                    core::ptr::addr_of_mut!((*cell).tail).write(Term::from_raw_word(POISON));
+                }
+            }
+            return; // leak: the allocation is intentionally not freed.
+        }
         // SAFETY: `base` came from `Box::into_raw` of a `Box<[ConsCell]>` of
         // `capacity` cells in `with_capacity`, reconstructed here exactly once.
         // We free the raw byte buffer WITHOUT running each `ConsCell`'s field
