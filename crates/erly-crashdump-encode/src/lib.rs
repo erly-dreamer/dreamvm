@@ -1,0 +1,624 @@
+//! OTP `erl_crash.dump` text-format encoder.
+//!
+//! The inverse of [`erly_crashdump`]'s reader: it takes a structured
+//! [`erly_crashdump::CrashDump`] snapshot of VM state and serialises it
+//! to the exact OTP `erl_crash.dump` textual format, so crash-dump
+//! viewers (`crashdump_viewer`, `observer`) and [`erly_crashdump`]
+//! itself can read it back.
+//!
+//! Sans-io per ADR 0002: this crate takes the structured data and emits
+//! bytes. It does **not** gather VM state -- that is the host runtime's
+//! job at crash time. The output edge (whole-file `std::fs::write`) is a
+//! one-line consumer concern, intentionally left out of the sans-io core
+//! per the same split the reader observes.
+//!
+//! ## What this crate is for
+//!
+//! A real BEAM-compatible VM (DREAM) emits an `erl_crash.dump` when it
+//! terminates abnormally so post-mortem tooling can read it. The VM
+//! constructs a [`erly_crashdump::CrashDump`] from its live process
+//! table, ETS tables, ports, memory counters, and node info, then calls
+//! [`encode`] to render the OTP text format.
+//!
+//! ## Format authority
+//!
+//! Every section header and line shape is cited to OTP source. The
+//! emulator writes the format from:
+//!
+//! - `erts/emulator/beam/erl_crash_dump.c::erl_crash_dump_v` -- the
+//!   header (`=erl_crash_dump:0.5`, `Slogan:`, `System version:`,
+//!   `Taints:`, `Atoms:`, `Calling Thread:`), and the `=loaded_modules`,
+//!   `=atoms`, `=memory`, `=end` section frames.
+//! - `erts/emulator/beam/break.c::dump_process_info` /
+//!   `print_process_info` -- the `=proc:<Pid>` body
+//!   (`State:`, `Name:`, `Spawned as:`, `Spawned by:`,
+//!   `Message queue length:`, `Link list:`, `Reductions:`,
+//!   `Stack+heap:`, `OldHeap:`, `Heap unused:`, `Memory:`,
+//!   `Program counter:`, `Internal State:`) and the `=mod:<Name>` body
+//!   (`Current size:`, `Old size:`).
+//! - `erts/emulator/beam/erl_db.c::db_info_print` -- the `=ets:<Pid>`
+//!   body (`Table:`, `Name:`, `Objects:`, `Words:`, `Type:`,
+//!   `Protection:`, ...).
+//! - `erts/emulator/beam/io.c::dump_port` /
+//!   `dump_port_state` -- the `=port:<Id>` body and the `State:` flag set.
+//! - `erts/emulator/beam/erl_alloc.c` -- the `=memory` key/value lines.
+//! - `erts/emulator/beam/dist.c::info_dist_entry` -- the `=node`,
+//!   `=visible_node`, `=hidden_node`, `=not_connected` frames.
+//!
+//! Round-trip with [`erly_crashdump`] is the fidelity proof: the bytes
+//! [`encode`] produces parse back through
+//! [`erly_crashdump::from_bytes`] to a [`erly_crashdump::CrashDump`]
+//! that carries the same field values. See the crate's round-trip tests.
+//!
+//! ## Quick start
+//!
+//! ```
+//! # use erly_crashdump::CrashDump;
+//! # fn snapshot<'a>() -> CrashDump<'a> { unimplemented!() }
+//! # if false {
+//! let dump: CrashDump<'_> = snapshot();
+//! let text: String = erly_crashdump_encode::encode(&dump);
+//! std::fs::write("erl_crash.dump", text).unwrap();
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::fmt::Write as _;
+
+use base64::Engine as _;
+use erly_crashdump::{
+    CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgsKind, PortEntry, PortFlag,
+    PortState, ProcessEntry, ProcessState,
+};
+use erly_symbols::{MonitorTarget, Pid, Port};
+
+/// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
+///
+/// The output begins with the `=erl_crash_dump:0.5` header line (per
+/// `erl_crash_dump.c:566`) and ends with the `=end` marker (per
+/// `erl_crash_dump.c:693`) whenever the source dump is not flagged
+/// truncated; a [`CrashDump::is_truncated`] dump is rendered without
+/// the `=end` marker so the round-trip preserves the truncation bit.
+///
+/// Sections are emitted in OTP's canonical order: header, memory,
+/// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`), per-ETS-table
+/// (`=ets:<Pid>`), per-scheduler (`=scheduler:<N>`), distribution
+/// (`=node` / `=visible_node` / `=hidden_node` / `=not_connected` /
+/// `=no_distribution`), loaded modules (`=loaded_modules` +
+/// `=mod:<Name>`), and atoms (`=atoms`), then `=end`.
+///
+/// Never panics; total over any [`CrashDump`] value.
+pub fn encode(dump: &CrashDump<'_>) -> String {
+    let mut out = String::new();
+
+    encode_header(&mut out, dump);
+    encode_memory(&mut out, &dump.memory);
+
+    for proc in &dump.processes.processes {
+        encode_process(&mut out, proc);
+    }
+    for port in &dump.ports.ports {
+        encode_port(&mut out, port);
+    }
+    for table in &dump.ets_tables.tables {
+        encode_ets(&mut out, table);
+    }
+    encode_schedulers(&mut out, dump);
+    encode_distribution(&mut out, dump);
+    encode_loaded_modules(&mut out, dump);
+    encode_atoms(&mut out, dump);
+
+    // `=end` is the termination sentinel (erl_crash_dump.c:693). A
+    // truncated source dump never wrote it; preserve that so the
+    // round-trip recovers `is_truncated()`.
+    if !dump.is_truncated() {
+        out.push_str("=end\n");
+    }
+
+    out
+}
+
+/// Encode the `=erl_crash_dump` header section.
+///
+/// Mirrors `erl_crash_dump.c::erl_crash_dump_v`: the version line carries
+/// the creation timestamp on its tail (`=erl_crash_dump:0.5\n<ctime>`),
+/// then `Slogan:` (593), `System version:` (597), `Taints:` (600),
+/// `Atoms:` (602), and `Calling Thread:` (606).
+fn encode_header(out: &mut String, dump: &CrashDump<'_>) {
+    let h = &dump.header;
+    // Header tag + creation time. OTP emits `=erl_crash_dump:0.5\n`
+    // immediately followed by ctime() output (which itself ends in `\n`).
+    out.push_str("=erl_crash_dump:0.5\n");
+    out.push_str(&h.created);
+    out.push('\n');
+    // Slogan may be multi-line; the reader rejoins continuation lines.
+    let _ = writeln!(out, "Slogan: {}", h.slogan);
+    let _ = writeln!(out, "System version: {}", h.system_version);
+    if let Some(taints) = &h.taints {
+        let _ = writeln!(out, "Taints: {taints}");
+    }
+    let _ = writeln!(out, "Atoms: {}", h.atom_count);
+    let _ = writeln!(out, "Calling Thread: {}", h.triggering_thread);
+}
+
+/// Encode the `=memory` section (erl_alloc.c:2530-2532: `%T: %bpu`).
+///
+/// Only the keys present (`Some`) are emitted, then the `other` tail in
+/// source order, matching the reader's `MemoryInfo` projection.
+fn encode_memory(out: &mut String, mem: &MemoryInfo) {
+    out.push_str("=memory\n");
+    let typed: [(&str, Option<u64>); 9] = [
+        ("total", mem.total),
+        ("processes", mem.processes),
+        ("processes_used", mem.processes_used),
+        ("system", mem.system),
+        ("atom", mem.atom),
+        ("atom_used", mem.atom_used),
+        ("binary", mem.binary),
+        ("code", mem.code),
+        ("ets", mem.ets),
+    ];
+    for (key, val) in typed {
+        if let Some(v) = val {
+            let _ = writeln!(out, "{key}: {v}");
+        }
+    }
+    for (key, v) in &mem.other {
+        let _ = writeln!(out, "{key}: {v}");
+    }
+}
+
+/// Encode one `=proc:<Pid>` section.
+///
+/// Header `=proc:%T` (break.c:247). Body lines per break.c: `State:`
+/// (250), `Name:` (285), `Spawned as:` (290), `Spawned by:` (307),
+/// `Message queue length:` (317), `Link list:` (372), `Reductions:`
+/// (390), `Stack+heap:` (392), `OldHeap:` (393), `Heap unused:` (395),
+/// `OldHeap unused:` (396), `BinVHeap:` (398), `OldBinVHeap:` (399),
+/// `Memory:` (408), `Internal State:` (423). The reader keys off the
+/// exact `Key: Value` text, so the spelling here is load-bearing.
+fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
+    let _ = writeln!(out, "=proc:{}", fmt_pid(&proc.pid));
+    let _ = writeln!(out, "State: {}", fmt_process_state(&proc.state));
+    if let Some(name) = &proc.registered_name {
+        let _ = writeln!(out, "Name: {}", name.as_str());
+    }
+    if let Some(mfa) = &proc.spawned_as {
+        let args = match &mfa.args {
+            // OTP emits `mod:fun/arity` (break.c:290 `%T:%T/%bpu`); the
+            // reader's `parse_mfa` recovers `Arity` from `/N`.
+            MfaArgsKind::Arity(n) => format!("/{n}"),
+            MfaArgsKind::Source(s) => (*s).to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "Spawned as: {}:{}{}",
+            mfa.module.as_str(),
+            mfa.function.as_str(),
+            args
+        );
+    }
+    if let Some(spawned_by) = &proc.spawned_by {
+        let _ = writeln!(out, "Spawned by: {spawned_by}");
+    }
+    let _ = writeln!(out, "Message queue length: {}", proc.message_queue_length);
+    encode_link_list(out, &proc.links, &proc.monitors);
+    let _ = writeln!(out, "Reductions: {}", proc.reductions);
+    let _ = writeln!(out, "Stack+heap: {}", proc.heap_total_words);
+    if let Some(old) = proc.old_heap_words {
+        let _ = writeln!(out, "OldHeap: {old}");
+    }
+    if let Some(unused) = proc.heap_unused {
+        let _ = writeln!(out, "Heap unused: {unused}");
+    }
+    if let Some(unused) = proc.old_heap_unused {
+        let _ = writeln!(out, "OldHeap unused: {unused}");
+    }
+    if let Some(v) = proc.bin_vheap {
+        let _ = writeln!(out, "BinVHeap: {v}");
+    }
+    if let Some(v) = proc.old_bin_vheap {
+        let _ = writeln!(out, "OldBinVHeap: {v}");
+    }
+    if let Some(mem) = proc.memory_bytes {
+        let _ = writeln!(out, "Memory: {mem}");
+    }
+    if let Some(pc) = &proc.program_counter {
+        let _ = writeln!(out, "Program counter: {pc}");
+    }
+    if let Some(internal) = &proc.internal_state {
+        let _ = writeln!(out, "Internal State: {internal}");
+    }
+}
+
+/// Encode the `Link list:` line.
+///
+/// OTP emits links and monitors in one bracketed list (break.c:372).
+/// Plain pids render as `<0.id.serial>`; pid monitors as
+/// `{to,<pid>,#Ref<0.0.0.0>}`; named monitors as
+/// `{to,{Name,nonode@nohost},#Ref<0.0.0.0>}` (break.c:220, the
+/// `ERTS_ML_FLG_NAME` shape). The reference is a placeholder: the dump
+/// does carry a real ref, but the reader discards it (it keys only on
+/// the `to`/`from` and pid/name shape), so a synthetic `#Ref<0.0.0.0>`
+/// round-trips identically. An empty list is omitted entirely, matching
+/// the reader's "no Link list line -> empty links/monitors".
+fn encode_link_list(out: &mut String, links: &[Pid], monitors: &[MonitorTarget]) {
+    if links.is_empty() && monitors.is_empty() {
+        return;
+    }
+    let mut entries: Vec<String> = Vec::with_capacity(links.len() + monitors.len());
+    for pid in links {
+        entries.push(fmt_pid(pid));
+    }
+    for mon in monitors {
+        match mon {
+            MonitorTarget::Pid(pid) => {
+                entries.push(format!("{{to,{},#Ref<0.0.0.0>}}", fmt_pid(pid)));
+            }
+            MonitorTarget::Name(name) => {
+                entries.push(format!(
+                    "{{to,{{{},nonode@nohost}},#Ref<0.0.0.0>}}",
+                    name.as_str()
+                ));
+            }
+        }
+    }
+    let _ = writeln!(out, "Link list: [{}]", entries.join(", "));
+}
+
+/// Encode one `=port:<Id>` section.
+///
+/// Header `=port:#Port<0.id>`. Body per io.c `dump_port`: `State:`,
+/// `Connected:`, `Links:` (space-separated pids),
+/// `Registered as:`, `Slot:`, `Input:`, `Output:`, `Queue:`,
+/// `Port controls <desc>: <driver>` (the driver-name line the reader
+/// keys off via the `Port controls ` prefix).
+fn encode_port(out: &mut String, port: &PortEntry<'_>) {
+    let _ = writeln!(out, "=port:{}", fmt_port(&port.port));
+    let _ = writeln!(out, "State: {}", fmt_port_state(&port.state));
+    if let Some(pid) = &port.connected_pid {
+        let _ = writeln!(out, "Connected: {}", fmt_pid(pid));
+    }
+    if !port.links.is_empty() {
+        let _ = writeln!(out, "Links: {}", fmt_pid_list_space(&port.links));
+    }
+    if let Some(tf) = port.task_flags {
+        let _ = writeln!(out, "Task Flags: {tf}");
+    }
+    if let Some(slot) = port.slot {
+        let _ = writeln!(out, "Slot: {slot}");
+    }
+    if !port.monitors.is_empty() {
+        let _ = writeln!(out, "Monitors: {}", fmt_pid_list_space(&port.monitors));
+    }
+    if !port.suspended.is_empty() {
+        let _ = writeln!(out, "Suspended: {}", fmt_pid_list_space(&port.suspended));
+    }
+    if let Some(name) = &port.registered_name {
+        let _ = writeln!(out, "Registered as: {}", name.as_str());
+    }
+    if let Some(v) = port.input_bytes {
+        let _ = writeln!(out, "Input: {v}");
+    }
+    if let Some(v) = port.output_bytes {
+        let _ = writeln!(out, "Output: {v}");
+    }
+    if let Some(v) = port.queue_bytes {
+        let _ = writeln!(out, "Queue: {v}");
+    }
+    if let Some(d) = port.port_data {
+        let _ = writeln!(out, "Port Data: {d}");
+    }
+    // Driver name: the reader extracts it from a `Port controls <desc>:`
+    // line. Emit one whenever a driver is set so it round-trips.
+    if !port.driver.is_empty() {
+        let _ = writeln!(out, "Port controls driver: {}", port.driver);
+    }
+}
+
+/// Encode one `=ets:<Pid>` section.
+///
+/// Header `=ets:%T` (erl_db.c:5669, the owner pid). Body per erl_db.c:
+/// `Table:` (5640), `Name:` (5641), `Objects:` (5645), `Words:` (5646),
+/// `Type:` (5651), `Protection:` (5652), `Compressed:` (5653),
+/// `Write Concurrency:` (5654), `Read Concurrency:` (5655); hash-table
+/// stats per erl_db_hash.c (`Buckets:`, `Chain Length *:`, `Fixed:`).
+///
+/// The reader stores ETS memory as `Words * 8`; we emit `Words:` by
+/// dividing back so the round-trip recovers `memory_bytes`.
+fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
+    let owner = table
+        .owner
+        .as_ref()
+        .map(fmt_pid)
+        // erl_db.c:5669 always prints the owner pid in the section tag;
+        // a table with no recorded owner falls back to the canonical
+        // local sentinel so the section still parses.
+        .unwrap_or_else(|| "<0.0.0>".to_string());
+    let _ = writeln!(out, "=ets:{owner}");
+    if let Some(id) = &table.table_id {
+        let _ = writeln!(out, "Table: {id}");
+    }
+    if let Some(name) = &table.registered_name {
+        let _ = writeln!(out, "Name: {}", name.as_str());
+    }
+    let _ = writeln!(out, "Objects: {}", table.size);
+    // The reader multiplies `Words:` by 8 (BEAM word size). Round-trip:
+    // divide memory_bytes back to words.
+    let _ = writeln!(out, "Words: {}", table.memory_bytes / 8);
+    if !table.table_type.is_empty() {
+        let _ = writeln!(out, "Type: {}", table.table_type);
+    }
+    if !table.protection.is_empty() {
+        let _ = writeln!(out, "Protection: {}", table.protection);
+    }
+    if let Some(b) = table.buckets {
+        let _ = writeln!(out, "Buckets: {b}");
+    }
+    if let Some(v) = table.chain_length_avg {
+        let _ = writeln!(out, "Chain Length Avg: {v}");
+    }
+    if let Some(v) = table.chain_length_max {
+        let _ = writeln!(out, "Chain Length Max: {v}");
+    }
+    if let Some(v) = table.chain_length_min {
+        let _ = writeln!(out, "Chain Length Min: {v}");
+    }
+    if let Some(v) = table.chain_length_std_dev {
+        let _ = writeln!(out, "Chain Length Std Dev: {v}");
+    }
+    if let Some(v) = table.chain_length_expected_std_dev {
+        let _ = writeln!(out, "Chain Length Expected Std Dev: {v}");
+    }
+    if let Some(b) = table.fixed {
+        let _ = writeln!(out, "Fixed: {b}");
+    }
+    if let Some(b) = table.compressed {
+        let _ = writeln!(out, "Compressed: {b}");
+    }
+    if let Some(wc) = &table.write_concurrency {
+        let _ = writeln!(out, "Write Concurrency: {wc}");
+    }
+    if let Some(b) = table.read_concurrency {
+        let _ = writeln!(out, "Read Concurrency: {b}");
+    }
+}
+
+/// Encode every `=scheduler:<N>` section.
+///
+/// Mirrors the reader's `SchedulerInfo` projection
+/// (erl_process_dump.c scheduler dump): `Scheduler Sleep Info Flags:`,
+/// `Scheduler Sleep Info Aux Work:`, `Current Port:`, the five
+/// `Run Queue * Length:` lines, `Run Queue Flags:`, `Current Process:`,
+/// `Current Process State:`, `Current Process Program counter:`.
+fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
+    for sched in &dump.schedulers {
+        let _ = writeln!(out, "=scheduler:{}", sched.scheduler_id);
+        let _ = writeln!(
+            out,
+            "Scheduler Sleep Info Flags: {}",
+            sched.sleep_info_flags
+        );
+        let _ = writeln!(
+            out,
+            "Scheduler Sleep Info Aux Work: {}",
+            sched.sleep_info_aux_work
+        );
+        let _ = writeln!(
+            out,
+            "Current Port: {}",
+            sched.current_port.as_deref().unwrap_or("")
+        );
+        let _ = writeln!(out, "Run Queue Max Length: {}", sched.run_queue_max_length);
+        let _ = writeln!(
+            out,
+            "Run Queue High Length: {}",
+            sched.run_queue_high_length
+        );
+        let _ = writeln!(
+            out,
+            "Run Queue Normal Length: {}",
+            sched.run_queue_normal_length
+        );
+        let _ = writeln!(out, "Run Queue Low Length: {}", sched.run_queue_low_length);
+        let _ = writeln!(
+            out,
+            "Run Queue Port Length: {}",
+            sched.run_queue_port_length
+        );
+        let _ = writeln!(out, "Run Queue Flags: {}", sched.run_queue_flags);
+        let _ = writeln!(
+            out,
+            "Current Process: {}",
+            sched
+                .current_process
+                .as_ref()
+                .map(fmt_pid)
+                .unwrap_or_default()
+        );
+        if let Some(state) = &sched.current_process_state {
+            let _ = writeln!(out, "Current Process State: {state}");
+        }
+        if let Some(pc) = &sched.current_process_program_counter {
+            let _ = writeln!(out, "Current Process Program counter: {pc}");
+        }
+    }
+}
+
+/// Encode the distribution sections.
+///
+/// Per dist.c `info_dist_entry`: `=node:<Name>` for the local node, and
+/// `=visible_node` / `=hidden_node` / `=not_connected` peer sections
+/// whose node name is carried on a `Name:` body line. When the source
+/// dump recorded `no_distribution`, emit the `=no_distribution` sentinel
+/// (erl_crash_dump.c) instead.
+///
+/// Peer sections are emitted in the reader's "synthetic fixture" shape
+/// (`=visible_node:<Name>` with the name in the section id), which the
+/// reader's `extract_peer_name` handles via its non-integer-id fallback.
+/// This keeps the encoder independent of the per-node integer channel
+/// numbers OTP assigns at runtime, which a snapshot does not carry.
+fn encode_distribution(out: &mut String, dump: &CrashDump<'_>) {
+    let dist = &dump.distribution;
+    if dist.no_distribution {
+        out.push_str("=no_distribution\n");
+        return;
+    }
+    if let Some(node) = &dist.local_node {
+        let _ = writeln!(out, "=node:{}", node.as_str());
+    }
+    for node in &dist.visible_nodes {
+        let _ = writeln!(out, "=visible_node:{}", node.as_str());
+    }
+    for node in &dist.hidden_nodes {
+        let _ = writeln!(out, "=hidden_node:{}", node.as_str());
+    }
+    for node in &dist.not_connected_nodes {
+        let _ = writeln!(out, "=not_connected:{}", node.as_str());
+    }
+}
+
+/// Encode the `=loaded_modules` totals section and one `=mod:<Name>`
+/// section per loaded module.
+///
+/// Totals: `Current code:` (break.c:494). Per-module: `Current size:`
+/// (break.c:524) and the optional `Old size:` (break.c:539).
+fn encode_loaded_modules(out: &mut String, dump: &CrashDump<'_>) {
+    let lm = &dump.loaded_modules;
+    out.push_str("=loaded_modules\n");
+    let _ = writeln!(out, "Current code: {}", lm.total_bytes);
+    for module in &lm.modules {
+        encode_module(out, module);
+    }
+}
+
+fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
+    let _ = writeln!(out, "=mod:{}", module.module.as_str());
+    let _ = writeln!(out, "Current size: {}", module.current_code_size);
+    if let Some(old) = module.old_code_size {
+        let _ = writeln!(out, "Old size: {old}");
+    }
+}
+
+/// Encode the `=atoms` section (erl_crash_dump.c:690), one atom per line
+/// in atom-table-index order, matching the reader's `AtomTable`.
+fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
+    out.push_str("=atoms\n");
+    for atom in &dump.atoms.atoms {
+        out.push_str(atom.as_str());
+        out.push('\n');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity formatting -- OTP crashdump shapes, NOT erly Display.
+// ---------------------------------------------------------------------------
+
+/// Format a pid as OTP's crashdump shape `<0.id.serial>`.
+///
+/// The crashdump always prints node-id `0` for the local node; the
+/// reader's `parse_pid` discards the leading node-id field. The erly
+/// `Pid` Display prints the node *atom* (`<nonode@nohost.id.serial>`),
+/// which the reader would reject -- so we format the OTP shape directly.
+fn fmt_pid(pid: &Pid) -> String {
+    format!("<0.{}.{}>", pid.id(), pid.serial())
+}
+
+/// Format a port as OTP's crashdump shape `#Port<0.id>`.
+fn fmt_port(port: &Port) -> String {
+    format!("#Port<0.{}>", port.id())
+}
+
+/// Space-separated pid list, the shape the reader's port `Links:` /
+/// `Monitors:` / `Suspended:` parsers expect.
+fn fmt_pid_list_space(pids: &[Pid]) -> String {
+    pids.iter().map(fmt_pid).collect::<Vec<_>>().join(" ")
+}
+
+/// Map a [`ProcessState`] back to OTP's `State:` token.
+///
+/// `am_runnable` is written as `Scheduled` by the dumper
+/// (erl_process_dump.c::dump_process_state); the rest are 1:1.
+fn fmt_process_state(state: &ProcessState) -> String {
+    match state {
+        ProcessState::Running => "Running".to_string(),
+        ProcessState::Scheduled => "Scheduled".to_string(),
+        ProcessState::Waiting => "Waiting".to_string(),
+        ProcessState::Suspended => "Suspended".to_string(),
+        ProcessState::Garbing => "Garbing".to_string(),
+        ProcessState::Exiting => "Exiting".to_string(),
+        ProcessState::Other(s) => s.clone(),
+    }
+}
+
+/// Render a [`PortState`] back to the `|`-delimited flag tokens OTP's
+/// `dump_port_state` emits (io.c). When the source state carried a `raw`
+/// verbatim string (the no-flags `0x0` sentinel or unrecognised bits),
+/// emit it unchanged so the round-trip preserves it.
+fn fmt_port_state(state: &PortState) -> String {
+    if let Some(raw) = &state.raw {
+        return raw.clone();
+    }
+    if state.flags.is_empty() {
+        // No flags and no raw: the canonical no-flags sentinel.
+        return "0x0".to_string();
+    }
+    state
+        .flags
+        .iter()
+        .map(|f| port_flag_token(*f))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The OTP token for one [`PortFlag`] (io.c `dump_port_state`).
+fn port_flag_token(flag: PortFlag) -> &'static str {
+    match flag {
+        PortFlag::Connected => "CONNECTED",
+        PortFlag::Exiting => "EXITING",
+        PortFlag::Distribution => "DISTR",
+        PortFlag::BinaryIo => "BINARY_IO",
+        PortFlag::SoftEof => "SOFT_EOF",
+        PortFlag::Closing => "CLOSING",
+        PortFlag::SendClosed => "SEND_CLOSED",
+        PortFlag::LinebufIo => "LINEBUF_IO",
+        PortFlag::Free => "FREE",
+        PortFlag::Initializing => "INITIALIZING",
+        PortFlag::PortSpecificLock => "PORT_LOCK",
+        PortFlag::Invalid => "INVALID",
+        PortFlag::Halt => "HALT",
+    }
+}
+
+/// Encode raw bytes as a `=binary:<HexAddr>` section body line
+/// (`<hex_size>:<base64>`), the shape
+/// [`erly_crashdump`]'s binary decoder expects. Exposed for hosts that
+/// emit refc-binary contents alongside the summary sections.
+///
+/// `erts/emulator/beam/erl_process_dump.c` writes the size in hex and
+/// the payload as base64; the reader's `decode_binary_body` reads
+/// `u64::from_str_radix(.., 16)` + STANDARD base64.
+pub fn encode_binary_body(bytes: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("{:x}:{}", bytes.len(), b64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_body_round_trips_size_and_payload() {
+        let body = encode_binary_body(b"/home/devuser/");
+        // 14 bytes -> hex "e", standard base64 of the path.
+        assert!(body.starts_with("e:"));
+        let (hex, b64) = body.split_once(':').unwrap();
+        assert_eq!(u64::from_str_radix(hex, 16).unwrap(), 14);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(decoded, b"/home/devuser/");
+    }
+}

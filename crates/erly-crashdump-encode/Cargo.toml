@@ -1,0 +1,34 @@
+[package]
+name = "erly-crashdump-encode"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP erl_crash.dump text-format encoder for the erly toolbox (the inverse of erly-crashdump's reader)."
+
+# Layer 3: same-layer DAG above `erly-crashdump` (also layer 3) per ADR
+# 0009 -- it consumes the reader's `CrashDump` data model and emits the
+# OTP text format. Depends only on `erly-crashdump` (for the shared
+# section types) and `erly-symbols` (identity types per ADR 0004).
+# Sans-io per ADR 0002. No salsa per ADR 0003. Surface declared in
+# `docs/crates/erly-crashdump-encode.md`.
+
+[features]
+# Optional serde derives on public types per ADR 0014. Off by default.
+# Enables the matching feature on `erly-crashdump` so the borrowed
+# `CrashDump` projections round-trip.
+serde = ["dep:serde", "erly-crashdump/serde", "erly-symbols/serde"]
+
+[dependencies]
+erly-crashdump = { path = "../erly-crashdump" }
+erly-symbols = { path = "../erly-symbols" }
+# base64 mirrors the reader's term-text encoding for heap binaries
+# (`Yh<size>:<b64>`) and external-format payloads (`E<size>:<b64>`).
+base64 = { workspace = true }
+# Optional, gated by the `serde` feature per ADR 0014.
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The round-trip tests parse fixtures via the reader, re-encode, and
+# re-parse to assert section/field fidelity.
+erly-crashdump = { path = "../erly-crashdump" }

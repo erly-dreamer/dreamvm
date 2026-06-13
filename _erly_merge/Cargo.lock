@@ -1084,6 +1084,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-crashdump-encode"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "erly-crashdump",
+ "erly-symbols",
+ "serde",
+]
+
+[[package]]
 name = "erly-dets"
 version = "0.0.0"
 dependencies = [

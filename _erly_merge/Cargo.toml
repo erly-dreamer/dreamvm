@@ -94,6 +94,7 @@ members = [
     "crates/erly-persistent-term-blocking",
     "crates/erly-persistent-term-tokio",
     "crates/erly-crashdump",
+    "crates/erly-crashdump-encode",
     "crates/erly-core-erlang",
     "crates/erly-gleam-cache",
     "crates/erly-project",

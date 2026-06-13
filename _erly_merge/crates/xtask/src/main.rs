@@ -2540,6 +2540,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-elixir-spec", 3),
         ("erly-core-erlang", 3),
         ("erly-crashdump", 3),
+        // Same-layer DAG above erly-crashdump per ADR 0009: the encoder
+        // consumes the reader's CrashDump data model and emits OTP text.
+        ("erly-crashdump-encode", 3),
         ("erly-trace-events", 3),
         ("erly-types-stdlib", 3),
         ("erly-mnesia", 3),

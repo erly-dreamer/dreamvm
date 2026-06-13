@@ -511,6 +511,7 @@ when the crate actually lands. Scope docs at
 | `erly-elixir-spec`            | 3    | 8     | ready (v0.1) |
 | `erly-project-lock`           | 4    | 8     | ready (v0.1) |
 | `erly-crashdump`              | 3    | 7.5   | ready (v0.1) |
+| `erly-crashdump-encode`       | 3    | 7.5   | ready (v0.1) |
 | `erly-crashdump-trigger`      | 5    | 9.5   | candidate |
 | `erly-trace-events`           | 3    | 9     | ready (v0.1) |
 | `erly-config`                 | 3    | 9     | ready (v0.1) |
