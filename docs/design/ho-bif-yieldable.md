@@ -2,7 +2,9 @@
 
 ## Status
 
-Design. Implements the plan.md landmine "multi-item apply_fun
+LANDED (all ten BIFs converted to trap+resume; differential oracle at 40
+vectors; three latent interp bugs fixed). This doc is the implemented
+spec. Implements the plan.md landmine "multi-item apply_fun
 trap+resume" and the backlog entry **"Native HO BIFs yieldable on long
 inputs"** (`docs/process/backlog.md`, ## Stdlib BIFs). No users / no
 backcompat constraints (pre-1.0).

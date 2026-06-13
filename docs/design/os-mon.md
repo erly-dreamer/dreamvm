@@ -1,6 +1,6 @@
 # os_mon: native-Rust cpu_sup / memsup / disksup backend
 
-Status: design (DECIDED) -- implementation pending
+Status: O-1..O-5 LANDED (cpu_sup avg/util/nprocs, memsup, disksup native /proc backend + intercept); O-6 (the :os_mon app no-op + LiveDashboard acceptance smoke) pending
 Milestone: v0.6 (observability; Phoenix LiveDashboard + Prometheus VM metrics)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:
