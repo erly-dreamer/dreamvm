@@ -197,6 +197,9 @@ erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
 # ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
 # dreamvm-node-substrate runs DreamSubstrateTx against it as a dev-dependency.
 erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-conformance" }
+# ETS snapshot reader: parses OTP's disk_log halt-log .ets format (sans-io +
+# std::fs). Consumed by dreamvm-ets file2tab/1 for OTP-faithful round-trips.
+erly-ets-snapshot = { path = "../erly/crates/erly-ets-snapshot" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 # v0.4 C3: pg client-side BIFs (dreamvm-bif-pg).
 erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }

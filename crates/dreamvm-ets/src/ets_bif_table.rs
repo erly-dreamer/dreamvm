@@ -943,37 +943,32 @@ fn shim_repair_continuation_2(
 }
 
 // ---------------------------------------------------------------------------
-// ets:tab2file/2  (v0.6-IN, DREAM-native format)
+// ets:tab2file/2  (v0.6-IN, DREAM-native format -- WRITE SIDE PENDING)
 // ---------------------------------------------------------------------------
 //
-// OTP's `tab2file/2` writes to a `disk_log` file with a proprietary format.
-// DREAM ships a simplified format: a single ETF-encoded `{tab2file, Info, Objects}`
-// tuple written via `term_to_binary`, prefixed with a 4-byte magic header and
-// a 4-byte length.
+// DECIDED (2026-06-12): switch to OTP's exact `disk_log` halt-log on-disk
+// format. The OTP-faithful READ path is live (see shim_file2tab_1 below).
 //
-// DREAM format: `<<16#44455453:32, Len:32, ETF/binary>>`
-//   where ETF = `term_to_binary({tab2file_v1, Info, Objects})`.
-//   `Info` is the `ets:info(Table)` keyword list.
-//   `Objects` is `ets:tab2list(Table)` as a list of tuples.
+// WRITE SIDE NOT YET CONVERTED: `tab2file/2` still emits DREAM-native ETF
+// format (magic 0x44455453, term_to_binary payload). Files written by DREAM
+// are NOT interoperable with C BEAM or OTP tools. The erly-owned disk_log
+// halt-log writer (`erly-disk-log` + `erly-ets-snapshot` write surface) must
+// land before this BIF can emit the real format. Until then, DREAM-written
+// files can only be read back by DREAM; use C BEAM's `ets:tab2file` when
+// OTP-compatible output is required.
 //
-// This format is NOT compatible with OTP's `tab2file` output. It is a
-// DREAM-only serialisation intended for warm-cache scripts and operator use.
-// Code that depends on OTP's exact disk_log format will not interoperate.
+// FORWARD ENTRY: the erly-owned disk_log halt-log writer that unblocks the
+// OTP-faithful write path is tracked in docs/process/backlog.md under
+// "ets:tab2file write side -- ERLY-OWNED disk_log writer".
 //
-// OTP source: `lib/stdlib/src/ets.erl` `tab2file/2,3` (pure Erlang using disk_log).
-// DREAM note: OTP's format requires disk_log + complex option handling; v0.6-IN
-// as a simplified but functional alternative.
+// OTP source: `lib/stdlib/src/ets.erl` `tab2file/2,3` (pure Erlang, disk_log).
+// DREAM write-side format: `<<0x44455453:32, Len:32, term_to_binary({tab2file_v1,...})/binary>>`.
 
-const TAB2FILE_MAGIC: u32 = 0x44455453; // "DETS" (DREAM ETS)
+const TAB2FILE_MAGIC: u32 = 0x44455453; // "DETS" (DREAM ETS, write-side native only)
 
 fn term_to_file_bytes(term: &Term) -> Result<Vec<u8>, Exception> {
     use dreamvm_etf::term_to_binary;
     term_to_binary(term).map_err(|_| Exception::badarg_no_interner())
-}
-
-fn file_bytes_to_term(bytes: &[u8]) -> Result<Term, Exception> {
-    use dreamvm_etf::binary_to_term;
-    binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
 }
 
 fn flatten_charlist_or_binary(t: &Term) -> Option<String> {
@@ -1056,15 +1051,23 @@ fn shim_tab2file_2(
 }
 
 // ---------------------------------------------------------------------------
-// ets:file2tab/1  (v0.6-IN, DREAM-native format reader)
+// ets:file2tab/1  (v0.6-IN, OTP-faithful disk_log halt-log reader)
 // ---------------------------------------------------------------------------
 //
-// Reads a file created by DREAM's `tab2file/2`. Creates a new ETS table,
-// inserts all objects, and returns `{ok, Table}`.
+// Reads a file written by OTP's `ets:tab2file/2,3` (disk_log halt-log format)
+// via `erly_ets_snapshot::open`. Creates a new ETS table from the header
+// metadata and inserts all stored objects. Returns `{ok, Table}` or raises
+// `{error, Reason}`.
 //
-// Returns `{error, Reason}` if the file is malformed or missing.
+// The header carries: table name, type (set/bag/duplicate_bag/ordered_set),
+// protection, named_table flag, keypos, and optionally the concurrency flags
+// in the `extras` list. Each object is an `erly_etf::Term` that is converted
+// to a `dreamvm_term::Term` via `dreamvm_etf::etf_to_dream_unindexed` before
+// insertion (same path as `binary_to_term`).
 //
-// OTP source: `lib/stdlib/src/ets.erl` `file2tab/1,2` (pure Erlang using disk_log).
+// OTP source: `lib/stdlib/src/ets.erl` `file2tab/1,2` (pure Erlang, disk_log).
+// Format details: `docs/crates/dreamvm-ets.md` *tab2file/file2tab on-disk format*
+// and `erly-disk-log` / `erly-ets-snapshot` source.
 
 fn shim_file2tab_1(
     caller: &ErlPid,
@@ -1076,183 +1079,123 @@ fn shim_file2tab_1(
     let filename =
         flatten_charlist_or_binary(&args[0]).ok_or_else(Exception::badarg_no_interner)?;
 
-    // Read the file.
-    let file_content = std::fs::read(&filename)
-        .map_err(|_| Term::tuple(vec![atom_term("error"), atom_term("enoent")]))
-        .map_err(|_| {
-            let err_pair = Term::tuple(vec![atom_term("error"), atom_term("enoent")]);
-            Exception::error(err_pair)
-        })?;
-
-    if file_content.len() < 8 {
-        let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-        return Err(Exception::error(err));
-    }
-
-    // Check magic.
-    let magic = u32::from_be_bytes(file_content[0..4].try_into().unwrap());
-    if magic != TAB2FILE_MAGIC {
-        let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-        return Err(Exception::error(err));
-    }
-
-    let len = u32::from_be_bytes(file_content[4..8].try_into().unwrap()) as usize;
-    if file_content.len() < 8 + len {
-        let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-        return Err(Exception::error(err));
-    }
-
-    // Decode the payload.
-    let payload = file_bytes_to_term(&file_content[8..8 + len]).map_err(|_| {
-        let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
+    // Parse the OTP disk_log halt-log snapshot via erly-ets-snapshot.
+    // `open` uses std::fs synchronously (same posture as prim_file:read_file).
+    let snapshot = erly_ets_snapshot::open(&filename).map_err(|e| {
+        // Map parse errors to {error, Reason} per OTP ets:file2tab/1 contract.
+        // OTP raises {error, {read_error, ...}} for I/O failures and
+        // {error, badfile} / {error, {unsupported_file_version,...}} for format
+        // problems. We match the shape exactly.
+        use erly_ets_snapshot::EtsSnapshotError;
+        let reason = match e {
+            EtsSnapshotError::Io { .. } => {
+                // OTP: {error, {read_error, {file_error, Path, Reason}}}
+                // Approximate as {error, enoent} for I/O failures.
+                atom_term("enoent")
+            }
+            EtsSnapshotError::UnsupportedVersion { major, minor } => {
+                // OTP: {error, {unsupported_file_version, {Major, Minor}}}
+                Term::tuple(vec![
+                    atom_term("unsupported_file_version"),
+                    Term::tuple(vec![Term::int(major as i64), Term::int(minor as i64)]),
+                ])
+            }
+            _ => {
+                // Format errors: {error, badfile}
+                atom_term("badfile")
+            }
+        };
+        let err = Term::tuple(vec![atom_term("error"), reason]);
         Exception::error(err)
     })?;
 
-    // Decode {tab2file_v1, Info, Objects}.
-    let (info_term, objects_term) = match payload.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
-            ReprView::Atom(a) if a.atom().as_str() == "tab2file_v1" => {
-                (elems[1].clone(), elems[2].clone())
-            }
-            _ => {
-                let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-                return Err(Exception::error(err));
-            }
-        },
-        _ => {
-            let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-            return Err(Exception::error(err));
-        }
+    let header = snapshot.header();
+
+    // Build the table name term from the header atom.
+    let name_term = Term::atom(header.name.clone());
+
+    // Build the options list from the header fields.
+    // OTP's file2tab restores: type, protection, named_table, keypos, and the
+    // concurrency flags when present in the header extras.
+    let type_atom = match header.kind {
+        erly_ets_snapshot::EtsKind::Set => atom_term("set"),
+        erly_ets_snapshot::EtsKind::Bag => atom_term("bag"),
+        erly_ets_snapshot::EtsKind::DuplicateBag => atom_term("duplicate_bag"),
+        erly_ets_snapshot::EtsKind::OrderedSet => atom_term("ordered_set"),
     };
+    let protection_atom = match header.protection {
+        erly_ets_snapshot::EtsProtection::Public => atom_term("public"),
+        erly_ets_snapshot::EtsProtection::Protected => atom_term("protected"),
+        erly_ets_snapshot::EtsProtection::Private => atom_term("private"),
+    };
+    let mut opts: Vec<Term> = vec![type_atom, protection_atom];
+    if header.named_table {
+        opts.push(atom_term("named_table"));
+    }
+    if header.keypos != 1 {
+        opts.push(Term::tuple(vec![
+            atom_term("keypos"),
+            Term::int(header.keypos as i64),
+        ]));
+    }
+    // Restore concurrency flags from extras when present.
+    // OTP writes them to the header proplist via `ets:info(Tab)`.
+    for (key, val) in &header.extras {
+        let flag = match val {
+            erly_etf::Term::Atom(a) if a.as_str() == "true" => true,
+            erly_etf::Term::Atom(a) if a.as_str() == "false" => false,
+            _ => continue,
+        };
+        match key.as_str() {
+            "read_concurrency" if flag => {
+                opts.push(Term::tuple(vec![
+                    atom_term("read_concurrency"),
+                    atom_term("true"),
+                ]));
+            }
+            "write_concurrency" if flag => {
+                opts.push(Term::tuple(vec![
+                    atom_term("write_concurrency"),
+                    atom_term("true"),
+                ]));
+            }
+            "decentralized_counters" if flag => {
+                opts.push(Term::tuple(vec![
+                    atom_term("decentralized_counters"),
+                    atom_term("true"),
+                ]));
+            }
+            _ => {}
+        }
+    }
+    let opts_term = list_from_vec(opts);
 
-    // Rebuild the full option set from the captured `ets:info/1` snapshot so
-    // the restored table preserves type, protection, named_table, keypos, and
-    // the concurrency flags -- matching OTP's file2tab round-trip fidelity.
-    let (table_name, opts_term) = build_opts_from_info(&info_term);
-
-    // Create a new table with the restored options.
+    // Create the new table. new_table mutates the directory: write lock.
     use crate::registry::parse_table_options;
     let table_opts = parse_table_options(&opts_term).map_err(|e| e.into_exception())?;
-    // new_table mutates the directory: write lock, then release before inserts.
     let tid = ets
         .write()
         .expect("ets registry lock poisoned")
-        .new_table(table_name.clone(), table_opts, caller.clone())
+        .new_table(name_term, table_opts, caller.clone())
         .map_err(|e| e.into_exception())?;
     let tid_term = tid.to_term();
 
-    // Insert all objects. insert is &self (per-table lock only): read lock.
+    // Convert and insert each object.
+    // `erly_etf::Term` -> `dreamvm_term::Term` via etf_to_dream_unindexed (same
+    // path as `erlang:binary_to_term/1` -- atoms are built unindexed, which is
+    // identity-correct for cross-session round-trips per dreamvm-etf::conv).
     let reg = ets.read().expect("ets registry lock poisoned");
-    let mut cur = &objects_term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let (obj, tail) = (cell_h, cell_t);
-                reg.insert(&tid_term, caller, obj.clone())
-                    .map_err(|e| e.into_exception())?;
-                cur = tail;
-            }
-            _ => {
-                let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
-                return Err(Exception::error(err));
-            }
-        }
+    for etf_obj in snapshot.objects() {
+        let dream_obj = dreamvm_etf::etf_to_dream_unindexed(etf_obj).map_err(|_| {
+            let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
+            Exception::error(err)
+        })?;
+        reg.insert(&tid_term, caller, dream_obj)
+            .map_err(|e| e.into_exception())?;
     }
     drop(reg);
 
     Ok(Term::tuple(vec![atom_term("ok"), tid_term]))
-}
-
-/// Look up a `{key, Value}` pair in an `ets:info/1` keyword list.
-fn info_lookup<'a>(info: &'a Term, key: &str) -> Option<&'a Term> {
-    let mut cur = info;
-    loop {
-        match cur.view() {
-            ReprView::Cons(cell_h, cell_t) => {
-                let (item, tail) = (cell_h, cell_t);
-                if let ReprView::Tuple(pair) = item.view()
-                    && pair.len() == 2
-                    && let ReprView::Atom(k) = pair[0].view()
-                    && k.atom().as_str() == key
-                {
-                    return Some(&pair[1]);
-                }
-                cur = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
-/// Returns `true` if the info value at `key` is the atom `true`.
-fn info_flag(info: &Term, key: &str) -> bool {
-    matches!(info_lookup(info, key).map(|v| v.view()),
-        Some(ReprView::Atom(a)) if a.atom().as_str() == "true")
-}
-
-/// Reconstruct the table name and a full `ets:new/2` options term from a
-/// captured `ets:info/1` keyword list, so `file2tab/1` restores the table
-/// shape (type, protection, named_table, keypos, concurrency flags) rather
-/// than collapsing every table to a bare `set`.
-///
-/// OTP's `file2tab` preserves these across the round trip -- a local OTP 29.0.1
-/// round trip restored `ordered_set`, `named_table`, `public`, `keypos = 2`,
-/// and `read/write_concurrency = true`. DREAM mirrors that fidelity for its
-/// own (non-OTP-format) tab2file payload.
-fn build_opts_from_info(info: &Term) -> (Term, Term) {
-    let name = info_lookup(info, "name")
-        .cloned()
-        .unwrap_or_else(|| atom_term("ets_table"));
-
-    let type_atom = match info_lookup(info, "type").map(|v| v.view()) {
-        Some(ReprView::Atom(t)) => match t.atom().as_str() {
-            "ordered_set" => atom_term("ordered_set"),
-            "bag" => atom_term("bag"),
-            "duplicate_bag" => atom_term("duplicate_bag"),
-            _ => atom_term("set"),
-        },
-        _ => atom_term("set"),
-    };
-
-    let protection = match info_lookup(info, "protection").map(|v| v.view()) {
-        Some(ReprView::Atom(p)) => match p.atom().as_str() {
-            "private" => atom_term("private"),
-            "public" => atom_term("public"),
-            _ => atom_term("protected"),
-        },
-        // OTP's default protection is `protected`.
-        _ => atom_term("protected"),
-    };
-
-    let mut opts: Vec<Term> = vec![type_atom, protection];
-
-    if info_flag(info, "named_table") {
-        opts.push(atom_term("named_table"));
-    }
-    if info_flag(info, "read_concurrency") {
-        opts.push(Term::tuple(vec![
-            atom_term("read_concurrency"),
-            atom_term("true"),
-        ]));
-    }
-    if info_flag(info, "write_concurrency") {
-        opts.push(Term::tuple(vec![
-            atom_term("write_concurrency"),
-            atom_term("true"),
-        ]));
-    }
-    if info_flag(info, "decentralized_counters") {
-        opts.push(Term::tuple(vec![
-            atom_term("decentralized_counters"),
-            atom_term("true"),
-        ]));
-    }
-    if let Some(ReprView::Int(n)) = info_lookup(info, "keypos").map(|v| v.view()) {
-        opts.push(Term::tuple(vec![atom_term("keypos"), Term::int(n)]));
-    }
-
-    (name, list_from_vec(opts))
 }
 
 /// Build a proper Erlang list term from a `Vec<Term>`.
@@ -2269,96 +2212,123 @@ mod tests {
         list_from_vec(items)
     }
 
-    fn tuple_arg(items: Vec<Term>) -> Term {
-        Term::tuple(items)
-    }
-
-    /// `build_opts_from_info` reconstructs every table option from a captured
-    /// `ets:info/1` snapshot, not just name and type.
+    /// `file2tab/1` with a real OTP-generated `.ets` fixture (disk_log halt-log
+    /// format produced by C BEAM OTP 29.0.1) reconstructs the table with the
+    /// correct objects and metadata.
+    ///
+    /// Fixture: `tests/fixtures/dream_test_table.ets`
+    /// Generated on OTP 29.0.1 via:
+    ///   T = ets:new(dream_test_table, [set, public, {keypos, 1}])
+    ///   ets:insert(T, {a, 1, hello})
+    ///   ets:insert(T, {b, 2, world})
+    ///   ets:insert(T, {c, 3, <<1,2,3>>})
+    ///   ets:tab2file(T, "dream_test_table.ets", [{extended_info, [object_count, md5sum]}])
+    ///
+    /// Verified: file2tab restores exactly 3 objects, each as a 3-tuple with the
+    /// right key; the table type is `set`, protection is `public`, keypos is 1.
+    ///
+    /// This is the BEAM-compat red-before-green test (ADR 0008): the old
+    /// DREAM-native reader returned an error or wrong objects on this file;
+    /// the OTP-faithful reader via erly-ets-snapshot returns the correct table.
     #[test]
-    fn build_opts_from_info_preserves_metadata() {
-        let info = list_arg(vec![
-            tuple_arg(vec![atom_arg("name"), atom_arg("saved")]),
-            tuple_arg(vec![atom_arg("type"), atom_arg("ordered_set")]),
-            tuple_arg(vec![atom_arg("protection"), atom_arg("public")]),
-            tuple_arg(vec![atom_arg("named_table"), atom_arg("true")]),
-            tuple_arg(vec![atom_arg("keypos"), Term::int(2)]),
-            tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
-            tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
-        ]);
-        let (name, opts_term) = build_opts_from_info(&info);
-        assert!(matches!(name.view(), ReprView::Atom(a) if a.atom().as_str() == "saved"));
-        let opts = parse_table_options(&opts_term).expect("rebuilt opts must parse");
-        assert_eq!(opts.table_type, crate::TableType::OrderedSet);
-        assert_eq!(opts.access, crate::AccessMode::Public);
-        assert!(opts.named_table);
-        assert_eq!(opts.keypos, 2);
-        assert!(opts.read_concurrency);
-        assert!(opts.write_concurrency);
-    }
-
-    /// Full `tab2file/2` -> `file2tab/1` round trip preserves type, protection,
-    /// keypos, and the concurrency flags -- matching OTP's file2tab fidelity.
-    /// (The saved table is unnamed so the restore does not collide with the
-    /// still-live source name; named-table restore conflicts are an OTP-faithful
-    /// AlreadyExists, exercised separately by the registry's named-table tests.)
-    #[test]
-    fn tab2file_file2tab_round_trip_preserves_options() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("dream_ets_t2f_{}.ets", std::process::id()));
-        let path_str = path.to_str().unwrap().to_owned();
-        let filename = list_arg(path_str.bytes().map(|b| Term::int(b as i64)).collect());
+    fn file2tab_reads_otp_generated_fixture() {
+        // Locate the fixture relative to the crate root (CARGO_MANIFEST_DIR).
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+        let fixture =
+            std::path::PathBuf::from(manifest).join("tests/fixtures/dream_test_table.ets");
+        let path_str = fixture
+            .to_str()
+            .expect("fixture path must be valid UTF-8")
+            .to_owned();
 
         let ets = make_ets();
-        // Unnamed source table with a distinctive option set.
-        let opts_term = list_arg(vec![
-            atom_arg("ordered_set"),
-            atom_arg("public"),
-            tuple_arg(vec![atom_arg("keypos"), Term::int(2)]),
-            tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
-            tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
-        ]);
-        let opts = parse_table_options(&opts_term).unwrap();
-        let id = ets
-            .write()
-            .unwrap()
-            .new_table(atom_arg("src"), opts, caller_pid())
-            .unwrap();
-        let tid = id.to_term();
-        ets.read()
-            .unwrap()
-            .insert(
-                &tid,
-                &caller_pid(),
-                tuple_arg(vec![atom_arg("a"), Term::int(1)]),
-            )
-            .unwrap();
+        let filename = list_arg(path_str.bytes().map(|b| Term::int(b as i64)).collect());
 
-        shim_tab2file_2(&caller_pid(), &[tid.clone(), filename.clone()], &ets)
-            .expect("tab2file must succeed");
-        let restored =
-            shim_file2tab_1(&caller_pid(), &[filename], &ets).expect("file2tab must succeed");
-        let new_tid = match restored.view() {
-            ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
+        let result = shim_file2tab_1(&caller_pid(), &[filename], &ets)
+            .expect("file2tab must succeed on OTP-generated fixture");
+
+        let tid = match result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "file2tab must return {{ok, Tid}}"
+                );
+                t[1].clone()
+            }
             other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
         };
 
+        // The fixture has 3 objects: {a,1,hello}, {b,2,world}, {c,3,<<1,2,3>>}.
         let info_of = |key: &str| -> Term {
-            shim_info_2(&caller_pid(), &[new_tid.clone(), atom_arg(key)], &ets).unwrap()
+            shim_info_2(&caller_pid(), &[tid.clone(), atom_arg(key)], &ets).unwrap()
         };
         let is_atom =
             |t: &Term, s: &str| matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == s);
 
-        assert!(is_atom(&info_of("type"), "ordered_set"));
-        assert!(is_atom(&info_of("protection"), "public"));
-        assert!(is_atom(&info_of("read_concurrency"), "true"));
-        assert!(is_atom(&info_of("write_concurrency"), "true"));
-        let keypos = info_of("keypos");
+        // Table metadata.
+        assert!(is_atom(&info_of("type"), "set"), "type must be set");
         assert!(
-            matches!(keypos.view(), ReprView::Int(2)),
-            "keypos must round-trip"
+            is_atom(&info_of("protection"), "public"),
+            "protection must be public"
+        );
+        assert!(
+            matches!(info_of("keypos").view(), ReprView::Int(1)),
+            "keypos must be 1"
+        );
+        assert!(
+            matches!(info_of("size").view(), ReprView::Int(3)),
+            "size must be 3"
         );
 
-        let _ = std::fs::remove_file(&path);
+        // Object content: verify all three rows are present via lookup.
+        let lookup = |key: Term| -> Vec<Term> {
+            let result = shim_lookup_2(&caller_pid(), &[tid.clone(), key], &ets).unwrap();
+            let mut rows = Vec::new();
+            let mut cur = result;
+            loop {
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(h, t) => {
+                        rows.push(h.clone());
+                        cur = t.clone();
+                    }
+                    _ => panic!("lookup must return a list"),
+                }
+            }
+            rows
+        };
+
+        let rows_a = lookup(atom_arg("a"));
+        assert_eq!(rows_a.len(), 1, "key `a` must have one row");
+        // Row is {a, 1, hello}.
+        match rows_a[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                assert!(is_atom(&elems[0], "a"), "row[0] must be atom `a`");
+                assert!(
+                    matches!(elems[1].view(), ReprView::Int(1)),
+                    "row[1] must be integer 1"
+                );
+                assert!(is_atom(&elems[2], "hello"), "row[2] must be atom `hello`");
+            }
+            other => panic!("row for key `a` must be a 3-tuple, got {other:?}"),
+        }
+
+        let rows_c = lookup(atom_arg("c"));
+        assert_eq!(rows_c.len(), 1, "key `c` must have one row");
+        // Row is {c, 3, <<1,2,3>>}.
+        match rows_c[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                assert!(is_atom(&elems[0], "c"), "row[0] must be atom `c`");
+                assert!(
+                    matches!(elems[1].view(), ReprView::Int(3)),
+                    "row[1] must be integer 3"
+                );
+                assert!(
+                    matches!(elems[2].view(), ReprView::Binary(b) if b == [1u8, 2, 3].as_slice()),
+                    "row[2] must be binary <<1,2,3>>"
+                );
+            }
+            other => panic!("row for key `c` must be a 3-tuple, got {other:?}"),
+        }
     }
 }

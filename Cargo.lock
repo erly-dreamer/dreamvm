@@ -1570,6 +1570,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-etf",
+ "erly-ets-snapshot",
  "erly-symbols",
  "num-bigint",
  "num-traits",
@@ -2162,6 +2163,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-disk-log"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "md-5",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-epmd"
 version = "0.0.0"
 
@@ -2264,6 +2274,17 @@ version = "0.0.0"
 dependencies = [
  "erly-symbols",
  "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-ets-snapshot"
+version = "0.0.0"
+dependencies = [
+ "erly-disk-log",
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
  "thiserror",
 ]
 

@@ -311,20 +311,17 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without
   `:os_mon`, Prometheus VM metrics are missing/crash. Dependency:
   `open_port({spawn_executable, ...})` + `erlang:memory`.
-- `ets:tab2file/2` + `ets:file2tab/1` -- standard ETS persistence
-  (`:cover`, dialyzer PLT, operator warm-cache scripts). **DECIDED
-  (2026-06-12): switch to OTP's exact `disk_log` on-disk format** so files
-  round-trip with C BEAM (BEAM-compat is non-negotiable; the DREAM-native
-  format has zero users, so nothing to preserve). Read side is already in
-  erly (`erly-ets-snapshot` over `erly-disk-log` parses the real `.ets`
-  format) and is sans-io `std::fs` -- consumable **now**, no Chain A
-  dependency; land it first and retire the native reader. Write side needs
-  an **erly-owned** `disk_log` halt-log writer (both erly crates are
-  read-only today; the framing is fully specified by the read parser, so a
-  bounded small crate) -- also whole-file `std::fs`, **not** Chain-A-blocked.
-  Until the writer lands, `tab2file/2` may keep the native format behind a
-  loud divergence note; the decided direction is OTP-faithful both ways, no
-  dual-format pre-1.0. Full rationale + OTP source cites in
+- `ets:tab2file/2` write side -- **ERLY-OWNED disk_log halt-log writer**
+  (`:cover`, dialyzer PLT, operator warm-cache scripts). `file2tab/1` now
+  reads the OTP-faithful `disk_log` halt-log format via `erly-ets-snapshot`
+  (landed). `tab2file/2` still emits the DREAM-native ETF format; making it
+  interoperable with C BEAM requires an erly-owned `disk_log` halt-log writer
+  (`erly-disk-log` + `erly-ets-snapshot` write surface). The framing is fully
+  specified by the existing read parser, so the writer is a bounded small crate.
+  Output is whole-file `std::fs` -- not Chain-A-blocked. Until the writer lands,
+  `tab2file/2` keeps the native format behind a loud divergence note in
+  `shim_tab2file_2`; the native format is removed when the writer arrives
+  (no dual-format pre-1.0). Full rationale + OTP source cites in
   `docs/crates/dreamvm-ets.md` (*tab2file/file2tab on-disk format -- DECIDED*).
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
   `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
