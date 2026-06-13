@@ -207,9 +207,18 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let entry = tuple(vec![int(1), int(active), int(total)]);
             Some(Term::cons(entry, Term::nil()))
         }
-        // `undefined` -- microstate accounting not implemented.
-        // OTP returns `undefined` when msacc is disabled (which is the default).
-        "microstate_accounting" => Some(atom("undefined")),
+        // microstate accounting: per-scheduler thread-state timing.
+        //
+        // Returns `undefined` when msacc is disabled (OTP's default), else a
+        // list of one `#{type=>scheduler, id=>Id, counters=>#{State=>Ns,...}}`
+        // map per scheduler that has accumulated time. The flag is toggled by
+        // `erlang:system_flag(microstate_accounting, true|false|reset)`; the
+        // scheduler slot loop accumulates the counters (see
+        // `dreamvm_bif_erlang::msacc` for the faithful state subset).
+        //
+        // OTP source: `erl_bif_info.c::statistics_1` (`am_microstate_accounting`)
+        // -> `erts_msacc_gather`.
+        "microstate_accounting" => Some(dreamvm_bif_erlang::msacc::statistics_result()),
 
         // `{N1, N2, ...}` -- run queue lengths as a TUPLE (one element per run queue).
         //

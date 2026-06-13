@@ -190,6 +190,39 @@ pub struct VmRegistries {
     /// set by `erts_set_system_seq_tracer` and read by
     /// `erts_get_system_seq_tracer`.
     pub system_seq_tracer: RwLock<Option<erly_symbols::Pid>>,
+
+    // -----------------------------------------------------------------------
+    // Microstate accounting (msacc) -- per-scheduler thread-state timing
+    // -----------------------------------------------------------------------
+    //
+    // OTP's `erl_msacc.c` accumulates per-thread time in the state the thread
+    // is currently running (`emulator`, `gc`, `sleep`, ...), gated on the
+    // VM-global `microstate_accounting` flag. `erlang:statistics(microstate_
+    // accounting)` gathers each thread's counters into the result list; the
+    // flag is toggled by `erlang:system_flag(microstate_accounting, true |
+    // false | reset)`.
+    //
+    // DREAM mirrors this with a VM-global enable flag plus a per-scheduler-id
+    // counter map. Each scheduler accumulates its slot-state nanoseconds into a
+    // thread-local accumulator while a slot runs (zero atomics on the hot path)
+    // and flushes the accumulator into this shared map at slot end -- but only
+    // when `msacc_enabled` is set, so the disabled default costs exactly one
+    // `Relaxed` bool load per slot and never touches the lock (OTP's zero-cost-
+    // when-disabled contract).
+    //
+    // OTP source: `erts/emulator/beam/erl_msacc.c` (gather + reset),
+    // `erts/emulator/beam/bif.c::system_flag_2` (the enable/reset switch).
+    /// Whether microstate accounting is currently enabled. `false` by default
+    /// (OTP's disabled default); toggled by `system_flag(microstate_accounting,
+    /// true | false)`. When `false`, `statistics(microstate_accounting)`
+    /// returns `undefined` and the scheduler slot loop does not accumulate.
+    pub msacc_enabled: AtomicBool,
+    /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
+    /// A scheduler flushes its slot-state nanoseconds here at slot end while
+    /// `msacc_enabled` is set. Read by `statistics(microstate_accounting)` to
+    /// build the `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns}}]` list,
+    /// and cleared on `system_flag(microstate_accounting, reset)` and on enable.
+    pub msacc_counters: std::sync::Mutex<HashMap<u32, crate::msacc::MsaccCounters>>,
 }
 
 impl VmRegistries {
@@ -207,6 +240,8 @@ impl VmRegistries {
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
+            msacc_enabled: AtomicBool::new(false),
+            msacc_counters: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }

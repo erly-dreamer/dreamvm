@@ -114,6 +114,33 @@ fn process_count_list() -> Term {
     Term::cons(key, Term::nil())
 }
 
+/// Collect a proper-list `Term` into a Vec of its elements.
+fn collect_list(list: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = list.clone();
+    loop {
+        match cur.view() {
+            ReprView::Cons(head, tail) => {
+                out.push(head.clone());
+                cur = tail.clone();
+            }
+            ReprView::Nil => break,
+            other => panic!("improper list element: {other:?}"),
+        }
+    }
+    out
+}
+
+/// Look up an atom `key` in a map `Term` (small `SortedMap` or large HAMT).
+fn map_lookup(map: &Term, key: &str) -> Option<Term> {
+    let want = Term::atom(erly_symbols::Atom::from_utf8(key.as_bytes()).expect("atom"));
+    match map.view() {
+        ReprView::Map(sm) => sm.iter().find(|(k, _)| *k == want).map(|(_, v)| v.clone()),
+        ReprView::HamtMap(h) => h.get(&want).cloned(),
+        other => panic!("expected a map, got {other:?}"),
+    }
+}
+
 /// `erlang:module_loaded/1` returns `true` for a registered module and
 /// `false` for an unknown one. Exercised through the call_ext dispatch
 /// path -- the same path the OTP init primLoad loop uses.
@@ -1166,6 +1193,151 @@ fn erlang_statistics_other_keys_return_without_raising() {
             other => panic!("expected EXIT, got {other:?}"),
         },
         other => panic!("unknown key must produce EXIT tuple, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Microstate accounting (msacc) end-to-end through the interp dispatch path.
+///
+/// Differential SHAPE oracle (ADR 0008): the time *values* are wall-clock-
+/// dependent, so the oracle pins the structure, the state keys, and the
+/// enable/disable semantics -- not exact nanosecond counts (the same strategy
+/// `scheduler_wall_time` uses: enabled accumulates, disabled is `undefined`).
+///
+/// OTP 29.0.1: `erlang:statistics(microstate_accounting)` returns `undefined`
+/// when disabled, and a list of `#{type=>scheduler, id=>Id, counters=>#{...}}`
+/// maps when enabled (`erts/emulator/beam/erl_msacc.c::erts_msacc_gather_stats`).
+/// `erlang:system_flag(microstate_accounting, true|false|reset)` toggles it and
+/// returns the prior enabled boolean.
+///
+/// DREAM accounts the faithful subset (`aux`, `emulator`, `gc`, `other`,
+/// `sleep`); `check_io` / `port` are omitted (no DREAM thread analogue), which
+/// the stock `msacc` library tolerates (it folds over whatever counter keys are
+/// present). See `dreamvm_bif_erlang::msacc`.
+#[test]
+fn erlang_microstate_accounting_enable_gather_disable() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("msacc");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_msacc",
+        "-module(erlang_runtime_msacc).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Disabled = erlang:statistics(microstate_accounting),\n\
+             Prior = erlang:system_flag(microstate_accounting, true),\n\
+             _ = burn(50000, 0),\n\
+             Enabled = erlang:statistics(microstate_accounting),\n\
+             WasEnabled = erlang:system_flag(microstate_accounting, false),\n\
+             OffAgain = erlang:statistics(microstate_accounting),\n\
+             {Disabled, Prior, Enabled, WasEnabled, OffAgain}.\n\
+         burn(0, Acc) -> Acc;\n\
+         burn(N, Acc) -> burn(N - 1, Acc + N).\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_msacc");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected 5-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 5, "expected 5-tuple");
+
+    // 1. Disabled (default) -> undefined.
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "msacc must be undefined when disabled (the default)"
+        ),
+        other => panic!("disabled msacc must be undefined atom, got {other:?}"),
+    }
+    // 2. system_flag(.., true) returns the prior enabled boolean (false).
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "false",
+            "prior msacc state must be false"
+        ),
+        other => panic!("system_flag prior must be a boolean atom, got {other:?}"),
+    }
+    // 3. Enabled -> a non-empty list of #{type, id, counters} maps.
+    let entries = collect_list(&elems[2]);
+    assert!(
+        !entries.is_empty(),
+        "enabled msacc must report at least one scheduler entry, got {:?}",
+        elems[2]
+    );
+    for entry in &entries {
+        let ty = map_lookup(entry, "type").expect("type key");
+        assert!(
+            matches!(ty.view(), ReprView::Atom(a) if a.atom().as_str() == "scheduler"),
+            "type must be the atom scheduler, got {ty:?}"
+        );
+        let id = map_lookup(entry, "id").expect("id key");
+        assert!(
+            matches!(id.view(), ReprView::Int(n) if n >= 1),
+            "id must be a positive scheduler integer, got {id:?}"
+        );
+        let counters = map_lookup(entry, "counters").expect("counters key");
+        // The accounted state keys are present and integer-valued.
+        for state in ["aux", "emulator", "gc", "other", "sleep"] {
+            let v = map_lookup(&counters, state)
+                .unwrap_or_else(|| panic!("counters missing state {state}"));
+            assert!(
+                matches!(v.view(), ReprView::Int(n) if n >= 0),
+                "counter {state} must be a non-negative integer, got {v:?}"
+            );
+        }
+        // Omitted states are absent (faithful subset, not fabricated).
+        assert!(
+            map_lookup(&counters, "check_io").is_none(),
+            "check_io must be omitted (no DREAM poll-thread analogue)"
+        );
+        assert!(
+            map_lookup(&counters, "port").is_none(),
+            "port must be omitted (no DREAM port-thread analogue)"
+        );
+    }
+    // The enabled gather must show some emulator time accumulated by `burn`.
+    let total_emulator: i64 = entries
+        .iter()
+        .map(|e| {
+            let counters = map_lookup(e, "counters").expect("counters");
+            match map_lookup(&counters, "emulator") {
+                Some(t) => match t.view() {
+                    ReprView::Int(n) => n,
+                    _ => 0,
+                },
+                None => 0,
+            }
+        })
+        .sum();
+    assert!(
+        total_emulator > 0,
+        "enabled msacc must accumulate non-zero emulator time after a workload"
+    );
+    // 4. system_flag(.., false) returns the prior enabled boolean (true).
+    match elems[3].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "true",
+            "prior state must be true after enabling"
+        ),
+        other => panic!("system_flag prior must be a boolean atom, got {other:?}"),
+    }
+    // 5. After disabling -> undefined again.
+    match elems[4].view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "msacc must be undefined after disabling"
+        ),
+        other => panic!("disabled msacc must be undefined atom, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

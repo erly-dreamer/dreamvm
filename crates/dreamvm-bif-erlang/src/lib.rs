@@ -57,6 +57,7 @@ mod int_fast;
 pub(crate) mod io_format;
 pub mod lifecycle;
 mod math_mod;
+pub mod msacc;
 mod numeric;
 mod phash2;
 mod prim_buffer;

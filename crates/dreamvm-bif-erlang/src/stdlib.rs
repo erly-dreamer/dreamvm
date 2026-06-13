@@ -1324,36 +1324,37 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                 }
 
                 // ----------------------------------------------------------
-                // microstate_accounting -- per-thread msacc counters.
+                // microstate_accounting -- per-scheduler msacc counters.
                 //
                 // OTP: conditional on `ERTS_ENABLE_MSACC`; values are
-                // `true`, `false`, or `reset`. Returns the previous state
-                // as a boolean. DREAM has no msacc counters; prior state
-                // starts as `false`.
+                // `true`, `false`, or `reset`. Returns the previous enabled
+                // state as a boolean. Enabling and `reset` both clear the
+                // accumulated counters (`erl_msacc.c::erts_msacc_set_status` /
+                // `reset_msacc`).
                 //
-                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
-                // line 5216-5238 (`am_microstate_accounting` branch, inside
+                // DREAM accounts per-scheduler thread-state time at the slot
+                // boundary (see `crate::msacc`); the flag + counters live on
+                // the per-VM `VmRegistries`. The scheduler slot loop reads the
+                // flag (one `Relaxed` load) and only accumulates when enabled,
+                // so the disabled default is zero-cost (OTP's contract).
+                //
+                // OTP reference: erts/emulator/beam/bif.c::system_flag_2
+                // (`am_microstate_accounting` branch, inside
                 // `#ifdef ERTS_ENABLE_MSACC`).
                 // ----------------------------------------------------------
                 "microstate_accounting" => {
-                    static MICROSTATE_ACCOUNTING: OnceLock<Mutex<bool>> = OnceLock::new();
-                    // Valid values: true | false | reset.
+                    // Valid values: true | false | reset. `reset` -> None
+                    // (leave the enable flag, clear the counters).
                     let new_state = match value.view() {
                         ReprView::Atom(a) => match a.atom().as_str() {
                             "true" => Some(true),
                             "false" => Some(false),
-                            "reset" => None, // reset keeps the current enabled state
+                            "reset" => None,
                             _ => return Err(Exception::badarg_no_interner()),
                         },
                         _ => return Err(Exception::badarg_no_interner()),
                     };
-                    let cell = MICROSTATE_ACCOUNTING.get_or_init(|| Mutex::new(false));
-                    let mut guard = cell.lock().expect("microstate_accounting lock poisoned");
-                    let prev = *guard;
-                    if let Some(s) = new_state {
-                        *guard = s;
-                    }
-                    // STUB: no actual counters; prior state returned as boolean.
+                    let prev = crate::msacc::set_enabled(new_state);
                     Ok(bool_term(prev))
                 }
 

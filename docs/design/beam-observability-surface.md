@@ -52,7 +52,7 @@ backlog entries suggested. Verified against the tree on
 | `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
 | `statistics(garbage_collection)` -> `{NumGcs, WordsReclaimed, 0}` | LANDED (node-wide aggregate in `dreamvm-gc::node_accounting`, recorded at the scheduler GC trigger; words == reclaimed `Term` cells, 1 word each under NaN-boxed packing -- O-obs) |
 | `statistics(io)` -> `{{input, In}, {output, Out}}` | LANDED (node-wide port byte counters in `dreamvm-port::io_accounting`, recorded at the port write/drain chokepoints; exact for port-driver traffic, `inet`/`file` BIFs bypass the port layer -- O-obs) |
-| `statistics(microstate_accounting)` | STUB (returns `undefined`, OTP's disabled-default; msacc thread-state machinery not built) |
+| `statistics(microstate_accounting)` + `system_flag(microstate_accounting, true\|false\|reset)` | LANDED (faithful subset: per-scheduler thread-state timing instrumented at the run-loop slot phases; states `aux`/`emulator`/`gc`/`other`/`sleep`; `check_io`/`port` omitted -- no DREAM thread analogue; disabled-default zero-cost; counters in ns matching `perf_counter_unit`; `dreamvm-bif-erlang::msacc` + `dreamvm-sched` run_loop) |
 | Trace timestamp flags (`timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp` -> `{trace_ts, ...}` 5-tuple) | LANDED (O2) |
 | `procs` event completeness (`register`/`unregister`/`link`/`unlink`/`getting_(un)linked`) | LANDED (O2) |
 | `TRACE_SCHED` (`running`) `in`/`out` events | LANDED (O2) |
@@ -312,12 +312,34 @@ so it is sequenced as its own chunk and the keys land behind it.
 tuples today; they need GC-aggregate and port-IO byte counters
 respectively. v0.6-IN (observer's "IO" and "GC" panes read them);
 small once the GC counter surface exists (it pairs with
-`garbage_collection_info` above). `microstate_accounting` and the
-multi-scheduler `statistics` keys (`run_queue_lengths` per scheduler,
-`scheduler_wall_time` per scheduler) are **DEFER-to-multi-scheduler**:
-DREAM's single-element lists are *truthful* for one run queue and grow
-naturally to one-per-scheduler when the ADR-0014 pool lands. Not a
-fix-now divergence (backlog WS-10).
+`garbage_collection_info` above). The multi-scheduler `statistics` keys
+(`run_queue_lengths` per scheduler, `scheduler_wall_time` per scheduler)
+are **DEFER-to-multi-scheduler**: DREAM's single-element lists are
+*truthful* for one run queue and grow naturally to one-per-scheduler when
+the ADR-0014 pool lands. Not a fix-now divergence (backlog WS-10).
+
+`microstate_accounting` was originally on the same DEFER-to-multi-scheduler
+line, but the ADR-0014 R1-R6 + M2 work landed real scheduler threads, so it
+is now **LANDED as a faithful subset** (see the surface table above). The
+run-loop slot-state machine (`Scheduler::run_one`) is instrumented to
+accumulate per-scheduler per-state nanoseconds -- `emulator` (the dispatch
+span), `gc` (the GC sweep span), `aux` (the per-slot drains), `sleep` (the
+idle park), and `other` (the run-loop remainder) -- gated on
+`system_flag(microstate_accounting, true)` (zero-cost when disabled: one
+`Relaxed` bool load per slot, no lock, no accumulation -- OTP's contract).
+`statistics(microstate_accounting)` returns the OTP-shaped
+`[#{type=>scheduler, id=>Id, counters=>#{State=>Ns,...}}]` list (or
+`undefined` when disabled). OTP's two remaining default states `check_io`
+and `port` are **omitted, not fabricated**: DREAM runs no dedicated pollset
+or port-scheduler thread, so a counter for them would misrepresent a thread
+that does not exist (BEAM-compat: flag loud, never fabricate). The stock
+`msacc` library folds over whatever counter keys are present, so the subset
+is consumed correctly. When DREAM grows those threads the states join the
+set. Counters are nanoseconds, matching DREAM's advertised
+`perf_counter_unit` (`1_000_000_000`), so `msacc:stats/2` normalizes them
+correctly. Home: `dreamvm-bif-erlang::msacc` (the state model + enable/reset
++ result builder) and the `dreamvm-sched` run-loop slot-phase
+instrumentation.
 
 ## 5. `sys:get_state/2`, `sys:get_status/1`
 
@@ -519,9 +541,12 @@ the replay harness needs `dreamvm-sched`).
   consumer drives time mode.
 - **`running_procs`/`running_ports`** scheduler events -- DREAM's port
   surface is minimal; promote if a port-scheduler-aware tool needs them.
-- **`statistics(microstate_accounting)` + per-scheduler `statistics`
-  keys** -- DEFER-to-multi-scheduler (ADR 0014); single-element lists
-  are truthful at N=1.
+- **Per-scheduler `statistics` keys** (`run_queue_lengths` /
+  `scheduler_wall_time` per scheduler) -- DEFER-to-multi-scheduler (ADR
+  0014); single-element lists are truthful at N=1.
+  `statistics(microstate_accounting)` is **no longer here -- it LANDED**
+  (faithful subset) once R1-R6 + M2 made real scheduler threads available;
+  see the surface table + section 4.
 - **`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover`** -- ERLY-OWNED
   collectors wrapped by `dreamvm-bif-runtime-tools`; land per consumer.
 

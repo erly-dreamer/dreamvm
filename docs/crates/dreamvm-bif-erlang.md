@@ -1059,7 +1059,9 @@ Keys implemented:
 - `total_run_queue_lengths` / `total_run_queue_lengths_all` -> 1.
 - `scheduler_wall_time` / `scheduler_wall_time_all` -> `undefined` (not
   enabled; OTP returns `undefined` by default too).
-- `microstate_accounting` -> `undefined` (not implemented).
+- `microstate_accounting` -> `undefined` when disabled (the default), else
+  the OTP-shaped `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns,...}}]`
+  list. See the `msacc` section below.
 
 Delta tracking uses per-key `AtomicI64` process-globals in the
 `stats_last_call` module; thread-safe under single-scheduler model.
@@ -1069,6 +1071,41 @@ Unrecognised keys raise `badarg` (BEAM-compat: OTP `statistics_1` in
 
 Test coverage: `erlang_statistics_wall_clock_runtime_reductions_shapes`,
 `erlang_statistics_other_keys_return_without_raising`.
+
+### Microstate accounting (`msacc`)
+
+`src/msacc.rs` owns the msacc state model, the enable/reset switch, and the
+`statistics(microstate_accounting)` result builder; the per-scheduler
+slot-state timing is instrumented in `dreamvm-sched`'s run-loop. The flag +
+the per-scheduler-id counter map live on `VmRegistries` (the shared per-VM
+state), alongside the `scheduler_wall_time` accumulators.
+
+- `system_flag(microstate_accounting, true | false | reset)` toggles the
+  per-VM enable flag and returns the prior enabled boolean; enabling and
+  `reset` both clear the accumulated counters (OTP allocates fresh zeroed
+  per-thread records on enable -- `erl_msacc.c`).
+- `statistics(microstate_accounting)` returns `undefined` when disabled (the
+  default) or `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns,...}}]` when
+  enabled, sorted by scheduler id.
+
+DREAM accounts a **faithful subset** of OTP's 7 default states: `aux`,
+`emulator`, `gc`, `other`, `sleep`. The `check_io` and `port` states are
+**omitted, not fabricated** -- DREAM runs no dedicated pollset or
+port-scheduler thread, so a counter for them would misrepresent a thread that
+does not exist (BEAM-compat: flag loud, never fabricate). The stock `msacc`
+library folds over whatever counter keys are present, so the subset is
+consumed correctly. Counters are nanoseconds, matching DREAM's advertised
+`perf_counter_unit` (`1_000_000_000`).
+
+Disabled is **zero-cost**: the scheduler reads the enable flag with one
+`Relaxed` load per slot/park and accumulates nothing when clear (OTP's
+contract). See `docs/design/beam-observability-surface.md` section 4 for the
+full state-mapping rationale and the omitted-state justification.
+
+Test coverage: `msacc::tests::*` (unit: enable/disable/reset, the shape, the
+omitted states), `erlang_microstate_accounting_enable_gather_disable`
+(end-to-end through the interp dispatch path, differential SHAPE oracle vs
+OTP 29.0.1).
 
 ### `erlang:system_info/1` new keys (v0.6)
 

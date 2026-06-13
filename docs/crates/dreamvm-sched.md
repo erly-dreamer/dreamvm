@@ -490,6 +490,24 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   `drain_host_ops` doc-comment as the single place the multi-scheduler
   series widens.
 
+- **Microstate accounting (msacc) slot-state instrumentation (observability).**
+  `Scheduler::run_one` accumulates per-scheduler per-state nanoseconds into a
+  `dreamvm_bif_erlang::msacc::SlotAccumulator` field (`msacc_acc`) buffered
+  across one run-loop cycle, then flushes into the shared per-VM registry at
+  the next cycle boundary (charging the unattributed remainder to `other`).
+  The states map onto the slot phases: `aux` = the pre-dispatch drains span,
+  `emulator` = the `Dispatcher::run` span (`slot_elapsed`), `gc` = the GC sweep
+  span (`gc_elapsed`), `sleep` = the `park_until_next_timer` / `park_for_io`
+  span, `other` = the cycle remainder. Gated on
+  `dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)` -- the
+  scheduler reads its own `Arc<VmRegistries>` directly (the run-loop boundary is
+  outside the per-slot `set_current_vm` window, same as `wall_time_enabled`).
+  **Disabled is byte-identical to pre-msacc:** one `Relaxed` bool load per slot
+  and park, no accumulation, no lock. The BIF surface (the enable/reset switch +
+  the `statistics(microstate_accounting)` result builder + the OTP state-mapping
+  rationale) lives in `dreamvm-bif-erlang::msacc`; this crate owns only the
+  slot-phase timing. See `docs/design/beam-observability-surface.md` section 4.
+
 ### Out of scope
 
 #### Out of domain

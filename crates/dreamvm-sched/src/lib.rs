@@ -451,6 +451,24 @@ pub struct Scheduler {
     /// [`Self::set_steal_enabled`]; while paused, the idle arm just parks. Pausing
     /// does not tear down the installed `steal` state, so it can be resumed.
     steal_enabled: bool,
+
+    /// Per-scheduler microstate-accounting accumulator (observability: msacc).
+    ///
+    /// Buckets this scheduler's slot-state nanoseconds (`emulator` / `gc` /
+    /// `aux` / `sleep`) across one run-loop cycle, then flushes into the shared
+    /// per-VM registry at the next cycle boundary (charging the unaccounted
+    /// remainder to `other`). Only touched when
+    /// `dreamvm_bif_erlang::msacc::is_enabled()` -- the disabled default reads
+    /// one `Relaxed` bool per slot and never records, matching OTP's
+    /// zero-cost-when-disabled contract. See `dreamvm_bif_erlang::msacc`.
+    msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator,
+
+    /// The `Instant` at which the current msacc cycle started, or `None` when
+    /// no cycle is open (msacc disabled, or the prior cycle was just flushed).
+    /// The cycle's total wall span (`now - cycle_start`) attributes the
+    /// `other` remainder at flush. Reset whenever msacc is found disabled so a
+    /// re-enable starts a fresh cycle.
+    msacc_cycle_start: Option<std::time::Instant>,
 }
 
 impl Scheduler {
@@ -595,6 +613,8 @@ impl Scheduler {
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
             steal_enabled: true,
+            msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
+            msacc_cycle_start: None,
         }
     }
 
@@ -648,6 +668,8 @@ impl Scheduler {
             // (it needs every sibling's stealers + notifies first).
             steal: None,
             steal_enabled: true,
+            msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
+            msacc_cycle_start: None,
         }
     }
 

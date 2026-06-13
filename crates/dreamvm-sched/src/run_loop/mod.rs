@@ -164,6 +164,32 @@ impl Scheduler {
         // A plain increment on this scheduler's own thread; no atomics.
         self.slot_clock = self.slot_clock.wrapping_add(1);
 
+        // Microstate accounting (msacc): open / roll the per-scheduler timing
+        // cycle. When enabled, the prior cycle's accumulated slot-state
+        // nanoseconds (recorded across the last run_one + any park) are flushed
+        // into the shared registry here, with the unaccounted remainder charged
+        // to `other` from the full cycle wall span. Then a fresh cycle opens.
+        // Disabled is one `Relaxed` bool load with no further work -- OTP's
+        // zero-cost-when-disabled contract. The `aux` span (the pre-dispatch
+        // drains) is timed from `msacc_aux_start` below.
+        let msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
+        let msacc_aux_start = if msacc_on {
+            let now = std::time::Instant::now();
+            if let Some(start) = self.msacc_cycle_start.take() {
+                let total_ns = now.duration_since(start).as_nanos() as u64;
+                let sched_id = self.id.get();
+                self.msacc_acc
+                    .flush_cycle(&self.env.vm_registries, sched_id, total_ns);
+            }
+            self.msacc_cycle_start = Some(now);
+            Some(now)
+        } else {
+            // Drop any half-open cycle so a re-enable starts clean rather than
+            // attributing a huge `other` span across the disabled gap.
+            self.msacc_cycle_start = None;
+            None
+        };
+
         // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
         // published a halt and this scheduler has no local halt activity of its
         // own yet, arm a drain from the shared code so this scheduler also winds
@@ -294,6 +320,18 @@ impl Scheduler {
         // `remove_task` can still inject one, so the skip loop is kept as a
         // fallback.  Skipping a ghost pid is OTP-faithful: a dead pid in the
         // run queue is a no-op for scheduling.
+        // msacc: the pre-dispatch region above (timer expiry + the signal /
+        // async-io / dist / host / cross-scheduler inbox drains + the wedge
+        // scan) is the scheduler's `aux` bookkeeping. Record its span before
+        // the dequeue; any return below (Drained / HaltRequested when the queue
+        // is empty, or a dispatched slot) carries this `aux` charge into the
+        // cycle flushed at the next run_one entry.
+        if let Some(aux_start) = msacc_aux_start {
+            let aux_ns = aux_start.elapsed().as_nanos() as u64;
+            self.msacc_acc
+                .record(dreamvm_bif_erlang::msacc::MsaccState::Aux, aux_ns);
+        }
+
         let (erl_pid, task) = loop {
             let candidate = match self.pool.dequeue() {
                 Some(pid) => pid,
@@ -583,6 +621,16 @@ impl Scheduler {
         };
         for dm in loaded_modules {
             self.register_module(dm);
+        }
+
+        // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
+        // bracketed by `slot_start`/`slot_start.elapsed()` above) is time
+        // running BEAM code -- the `emulator` state.
+        if msacc_on {
+            self.msacc_acc.record(
+                dreamvm_bif_erlang::msacc::MsaccState::Emulator,
+                slot_elapsed.as_nanos() as u64,
+            );
         }
 
         // Accumulate per-process reduction counter (multi-sched R4: overshoot
@@ -1300,6 +1348,18 @@ impl Scheduler {
             if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                 task.interp.y_stack.truncate(y_gc_extent);
             }
+
+            // msacc: the GC sweep span (`gc_elapsed`, the `gc_minor`/`gc_major`
+            // pass bracketed by `gc_start`/`gc_start.elapsed()` above) is the
+            // `gc` state. Only charged when a collection actually ran this slot.
+            // Recorded inside this block while `gc_did_run` / `gc_elapsed` are
+            // in scope.
+            if msacc_on && gc_did_run {
+                self.msacc_acc.record(
+                    dreamvm_bif_erlang::msacc::MsaccState::Gc,
+                    gc_elapsed.as_nanos() as u64,
+                );
+            }
         }
 
         // Drain spawn intents: create Tasks for all newly-spawned processes.
@@ -1796,6 +1856,27 @@ impl Scheduler {
         let Some(deadline) = self.table.next_timer_deadline() else {
             return false;
         };
+        // msacc: time the park as `sleep` (the scheduler idle, waiting for the
+        // next timer). The actual sleep happens in `do_park_until_next_timer`;
+        // its elapsed span is recorded into the open cycle's accumulator, which
+        // the next run_one flush attributes. Off when msacc is disabled.
+        let msacc_sleep_start = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
+            .then(std::time::Instant::now);
+        let parked = self.do_park_until_next_timer(deadline);
+        if let Some(start) = msacc_sleep_start {
+            self.msacc_acc.record(
+                dreamvm_bif_erlang::msacc::MsaccState::Sleep,
+                start.elapsed().as_nanos() as u64,
+            );
+        }
+        parked
+    }
+
+    /// The actual park body for [`park_until_next_timer`]: sleep until
+    /// `deadline` (bounded), waking early on port data. Split out so the msacc
+    /// `sleep` span can be timed around it without threading a guard through
+    /// the early returns.
+    fn do_park_until_next_timer(&mut self, deadline: u64) -> bool {
         let now = dreamvm_timer::now_ms();
         if deadline > now {
             // Bounded sleep until the nearest deadline. Cap the per-iteration
@@ -1858,6 +1939,26 @@ impl Scheduler {
     /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
     /// no notify) still exits the park and re-checks the pool for liveness.
     pub(crate) fn park_for_io(&mut self, max_wait_ms: u64) {
+        // msacc: time this park as `sleep` (the scheduler idle, blocked on port
+        // data / a cross-scheduler poke). The span is recorded into the open
+        // cycle's accumulator; the next run_one flush attributes it. Off when
+        // msacc is disabled.
+        let msacc_sleep_start = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
+            .then(std::time::Instant::now);
+        self.do_park_for_io(max_wait_ms);
+        if let Some(start) = msacc_sleep_start {
+            self.msacc_acc.record(
+                dreamvm_bif_erlang::msacc::MsaccState::Sleep,
+                start.elapsed().as_nanos() as u64,
+            );
+        }
+    }
+
+    /// The actual park body for [`park_for_io`]: block up to `max_wait_ms`,
+    /// waking early on port data or a cross-scheduler poke. Split out so the
+    /// msacc `sleep` span can be timed around it without threading a guard
+    /// through the early return.
+    fn do_park_for_io(&mut self, max_wait_ms: u64) {
         // Multi-scheduler R6: an idle sibling parks here waiting for a
         // cross-scheduler signal (a send/link/monitor/exit from a process on
         // another scheduler routed onto this scheduler's inbox). Wake on the
