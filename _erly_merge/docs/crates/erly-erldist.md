@@ -263,7 +263,16 @@ post-handshake state machine.
     real OTP nodes emit when neither atom cache nor fragments
     are negotiated, per `external.c:407-411`.
   - `[131, 'E', ...]` / `[131, 'F', ...]` -- canonical
-    `DIST_FRAG_HEADER` / `DIST_FRAG_CONT` shapes. Consumed by
+    `DIST_FRAG_HEADER` / `DIST_FRAG_CONT` shapes. The
+    `DIST_FRAG_HEADER('E')` tag *replaces* the
+    `[131, 'D']` (VERSION_MAGIC + `DIST_HEADER`) prefix of a
+    non-fragmented frame -- the `'E'` and `'D'` branches are
+    mutually exclusive (`external.c:456` vs `:458`), so the
+    `NumberOfAtomCacheRefs` byte follows the 8-byte FragmentId
+    DIRECTLY (`external.c:440-460`; `erl_ext_dist.md`
+    §Fragments START table). There is NO nested `131 'D'`
+    inside a fragment; emitting one makes C BEAM reject the
+    frame as a "corrupted distribution header". Consumed by
     the in-`feed_bytes` reassembler when `DFLAG_FRAGMENTS`
     was negotiated; routed through `DistEvent::FragmentFrame`
     otherwise (safety-valve path -- see
@@ -1036,8 +1045,8 @@ bytes; no `unwrap` outside tests.
   declared a body shorter than the minimum (e.g. a control
   tuple needs at least one byte for the distribution-header tag
   plus the ETF version magic), a malformed fragment frame
-  (fewer than 16 bytes after the tag, missing VERSION_MAGIC +
-  DIST_HEADER prefix on the reassembled body), and fragment
+  (fewer than 16 bytes after the tag, or an empty reassembled
+  body missing its `NumberOfAtomCacheRefs` byte), and fragment
   *ordering* violations: a `DIST_FRAG_CONT` whose `frag_id`
   does not match the descending counter the `DIST_FRAG_HEADER`
   established, an orphan `DIST_FRAG_CONT` with no prior header,

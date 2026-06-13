@@ -480,11 +480,16 @@ impl Connection {
                     // DFLAG_FRAGMENTS is negotiated: reassemble rather than skip.
                     //
                     // Fragment frame body layout (after the 4-byte length prefix):
-                    //   FRAG_HEADER ('E'): VERSION_MAGIC(1) + 'E'(1) + seq_id(8) + frag_id(8) + dist_hdr_body
+                    //   FRAG_HEADER ('E'): VERSION_MAGIC(1) + 'E'(1) + seq_id(8) + frag_id(8) + atom_cache_hdr..ctrl..payload
                     //   FRAG_CONT   ('F'): VERSION_MAGIC(1) + 'F'(1) + seq_id(8) + frag_id(8) + payload_bytes
                     //
+                    // The FRAG_HEADER tag replaces the `[131, 'D']` prefix of a
+                    // non-fragmented frame: its body[18..] starts directly at
+                    // `NumberOfAtomCacheRefs` (external.c:440-460, 978-995).
                     // body[0] = VERSION_MAGIC, body[1] = tag, body[2..10] = seq_id,
-                    // body[10..18] = frag_id, body[18..] = useful bytes.
+                    // body[10..18] = frag_id, body[18..] = useful bytes
+                    // (atom-cache header + ctrl + payload for the header frame;
+                    // raw continuation payload for each cont frame).
                     const FRAG_ID_END: usize = 18;
 
                     // Resolve the action this fragment frame implies, surfacing
@@ -750,20 +755,57 @@ impl Connection {
     /// Split `body` (assembled atom-cache-path distribution frame body, without
     /// the 4-byte length prefix) into length-prefixed fragment frames.
     ///
-    /// Wire format per `erts/doc/guides/erl_ext_dist.md` §Fragments:
+    /// `body` arrives prefixed with the non-fragmented distribution-header tag
+    /// from `encode_dist_header`: `[VERSION_MAGIC(131), DIST_HEADER('D'=68),
+    /// NumberOfAtomCacheRefs, ...]`. In OTP's fragmented framing the START
+    /// fragment's `DIST_FRAG_HEADER('E')` tag *replaces* both the `VERSION_MAGIC`
+    /// and the `DIST_HEADER('D')` tag -- the `'E'` and `'D'` branches are
+    /// mutually exclusive (`external.c:456` vs `:458`), and the
+    /// `NumberOfAtomCacheRefs` byte follows the 8-byte FragmentId DIRECTLY
+    /// (`external.c:440-460`). So we strip the leading 2-byte `[131, 'D']`
+    /// prefix off `body` before chunking; emitting it verbatim would nest a
+    /// spurious `131 'D'` after the frag header, which C BEAM rejects as a
+    /// "corrupted distribution header" (`erts_kill_dist_connection`).
     ///
-    /// FRAG_HEADER (`'E'`): `len(4) + VERSION_MAGIC + 'E' + seq_id(8BE) + frag_id=N(8BE) + body[0..chunk]`
-    /// FRAG_CONT (`'F'`):   `len(4) + VERSION_MAGIC + 'F' + seq_id(8BE) + frag_id(8BE)   + body[chunk..]`
+    /// Wire format per `erts/doc/guides/erl_ext_dist.md` §Fragments (the
+    /// "Distribution Header for fragmented messages" tables):
+    ///
+    /// FRAG_HEADER (`'E'`): `len(4) + VERSION_MAGIC + 'E' + seq_id(8BE) + frag_id=N(8BE) + payload[0..chunk]`
+    /// FRAG_CONT (`'F'`):   `len(4) + VERSION_MAGIC + 'F' + seq_id(8BE) + frag_id(8BE)   + payload[chunk..]`
+    ///
+    /// where `payload` is `body` minus its `[131, 'D']` prefix -- i.e. the
+    /// atom-cache header (`NumberOfAtomCacheRefs`, flags, refs), the control
+    /// term, and the message term. The atom-cache header and control term must
+    /// fit entirely in the START fragment (`erl_ext_dist.md` §Fragments: "The
+    /// entire atom cache and control message has to be part of the starting
+    /// fragment."); only the message payload may straddle fragment boundaries.
+    /// Our 64 KiB `FRAGMENT_SIZE` always satisfies this for realistic control
+    /// tuples.
     ///
     /// `frag_id` starts at N (total fragment count) and counts down to 1.
     /// `seq_id` is taken from `self.seq_id_counter` (monotonically incrementing).
     ///
-    /// OTP reference: `erts/emulator/beam/external.c:465-479`
-    /// (`erts_encode_ext_dist_header_fragment`); the FRAG_HEADER shape is at
-    /// `external.c:440-461`.
+    /// OTP reference: `erts/emulator/beam/external.c:440-460`
+    /// (`erts_encode_ext_dist_header_setup` -- the START frag header replacing
+    /// the dist-header tag) and `external.c:465-479`
+    /// (`erts_encode_ext_dist_header_fragment` -- the continuation header).
+    /// Header size: `dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE (1+1+8+8)`.
     fn encode_fragmented(&mut self, body: Vec<u8>) -> Result<Vec<Vec<u8>>, DistError> {
-        // VERSION_MAGIC(1) + tag(1) + seq_id(8) + frag_id(8) = 18 bytes overhead per fragment.
+        // VERSION_MAGIC(1) + tag(1) + seq_id(8) + frag_id(8) = 18 bytes overhead
+        // per fragment (dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE).
         const FRAG_HDR_OVERHEAD: usize = 18;
+
+        // Strip the non-fragmented `[VERSION_MAGIC, DIST_HEADER]` prefix: the
+        // FRAG_HEADER tag carries the version magic and replaces the dist-header
+        // tag (external.c:456-460). What remains -- the atom-cache header
+        // onward -- is what each fragment frame carries as its payload.
+        debug_assert!(
+            body.len() >= 2 && body[0] == ETF_VERSION && body[1] == TAG_DIST_HEADER,
+            "encode_fragmented expects an atom-cache-path body prefixed with \
+             [VERSION_MAGIC, DIST_HEADER]; caller (send) guarantees this on the \
+             atom-cache path",
+        );
+        let payload = &body[2..];
 
         let seq_id = self.seq_id_counter;
         self.seq_id_counter = self.seq_id_counter.wrapping_add(1);
@@ -771,13 +813,13 @@ impl Connection {
             self.seq_id_counter = 1;
         }
 
-        let n_frags = body.len().div_ceil(FRAGMENT_SIZE);
+        let n_frags = payload.len().div_ceil(FRAGMENT_SIZE);
         let n_frags_u64 =
-            u64::try_from(n_frags).map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+            u64::try_from(n_frags).map_err(|_| DistError::FrameTooLarge { len: payload.len() })?;
 
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(n_frags);
 
-        for (idx, chunk) in body.chunks(FRAGMENT_SIZE).enumerate() {
+        for (idx, chunk) in payload.chunks(FRAGMENT_SIZE).enumerate() {
             let is_first = idx == 0;
             let frag_id = n_frags_u64 - idx as u64; // N, N-1, ..., 1
             let tag = if is_first {
@@ -805,32 +847,40 @@ impl Connection {
 
     /// Decode a fully-reassembled fragmented message body.
     ///
-    /// `body` is the concatenation of the FRAG_HEADER's distribution-header
-    /// body (atom-cache header + ctrl bytes + first payload bytes) followed by
-    /// all FRAG_CONT continuation bytes.
+    /// `body` is the concatenation of the FRAG_HEADER frame's payload (the
+    /// atom-cache header `NumberOfAtomCacheRefs` onward + control term + first
+    /// chunk of the message term) followed by every FRAG_CONT frame's raw
+    /// payload bytes.
     ///
-    /// Structurally identical to a `'D'` frame body, decoded the same way.
+    /// Per OTP's fragmented framing the `DIST_FRAG_HEADER('E')` tag *replaces*
+    /// the `VERSION_MAGIC` + `DIST_HEADER('D')` prefix of a non-fragmented
+    /// frame: the `NumberOfAtomCacheRefs` byte follows the 8-byte FragmentId
+    /// directly (`external.c:440-460`, decoded at `external.c:978-995` where the
+    /// frag-header parse does `ep += 16` past seq/frag, `ep += 2` past
+    /// magic/tag, then reads `no_atoms`). So the reassembled body starts
+    /// DIRECTLY at the `NumberOfAtomCacheRefs` byte -- there is NO leading
+    /// `[131, 'D']` to skip. This is the receive-side mirror of
+    /// `encode_fragmented` stripping that prefix on send.
+    ///
+    /// `parse_dist_header_body` already expects bytes starting at the N byte,
+    /// so the reassembled body is fed to it as-is.
     ///
     /// OTP reference: `erts/doc/guides/erl_ext_dist.md` §Fragments -- "The
     /// starting distribution header is very similar to a non-fragmented
-    /// distribution header."
+    /// distribution header" (the difference being the `'E'`/seq/frag header in
+    /// place of the `'D'` tag); `external.c:961-995` (the frag-header /
+    /// frag-cont decode paths).
     fn decode_reassembled(&mut self, body: Vec<u8>) -> Result<DistEvent, DistError> {
-        // The reassembled body starts with the encoded distribution header
-        // from `encode_dist_header`, which emits `[VERSION_MAGIC(131), 'D'(68), N, ...]`.
-        //
-        // `parse_dist_header_body` expects the bytes AFTER the 'D' tag, i.e.
-        // starting at the N byte. Skip the 2-byte prefix.
-        if body.len() < 2 {
+        // The reassembled body starts at the `NumberOfAtomCacheRefs` (N) byte:
+        // the FRAG_HEADER tag already stood in for the `[VERSION_MAGIC,
+        // DIST_HEADER]` prefix on the wire, and `encode_fragmented` strips that
+        // prefix on send. `parse_dist_header_body` expects exactly these bytes.
+        if body.is_empty() {
             return Err(DistError::BadFraming {
-                reason: "reassembled fragment body is too short (missing dist-header prefix)",
+                reason: "reassembled fragment body is empty (missing NumberOfAtomCacheRefs byte)",
             });
         }
-        if body[0] != ETF_VERSION || body[1] != TAG_DIST_HEADER {
-            return Err(DistError::BadFraming {
-                reason: "reassembled fragment body does not start with VERSION_MAGIC + DIST_HEADER",
-            });
-        }
-        let hdr_body = &body[2..];
+        let hdr_body = &body[..];
 
         let (payload_start, attab) = parse_dist_header_body(hdr_body, self.atom_cache.as_mut())?;
 

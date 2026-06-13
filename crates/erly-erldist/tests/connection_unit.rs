@@ -5058,6 +5058,212 @@ fn fragments_in_correct_descending_order_reassemble() {
 }
 
 // ---------------------------------------------------------------------------
+// OTP fragmented-message wire-format conformance (BEAM-compat, ADR 0008)
+//
+// These pin the exact START / continuation frame layout against C BEAM's
+// fragmented distribution header (erl_ext_dist.md §"Distribution Header for
+// fragmented messages"; external.c:448-461 erts_encode_ext_dist_header_setup).
+//
+// The defect these guard against: encode_fragmented used to prepend
+// [131, 'E', seq(8), frag(8)] to a body that encode_dist_header had ALREADY
+// prefixed with [131, 'D', N, ...], producing `131 'E' seq frag | 131 'D' N`
+// on the wire -- a spurious nested 131 'D'. C BEAM reads the 18-byte frag
+// header, expects NumberOfAtomCacheRefs, hits the stray 131, and kills the
+// channel ("got a corrupted distribution header"). erly's own decoder was
+// symmetrically wrong (it required/skipped the 131 'D'), so erly<->erly frag
+// round-trips passed while erly<->C-BEAM was broken both directions -- a
+// silent BEAM divergence. The round-trip tests above could not catch it;
+// only an absolute wire-byte assertion does.
+//
+// Mirrors the dreamvm-side regression test
+// dreamvm-distribution/tests/dist_fragmentation_wire_format.rs
+// (first_fragment_matches_otp_wire_format / continuation_fragments_are_bare_frag_cont).
+// ---------------------------------------------------------------------------
+
+/// The START fragment frame must be exactly
+/// `[131, 'E'(69), SequenceId(8), FragmentId(8), NumberOfAtomCacheRefs, ...]`
+/// with NO `131, 'D'` after the 18-byte frag header.
+///
+/// OTP: erl_ext_dist.md §Fragments START table
+/// `| 131 | 69 | SequenceId(8) | FragmentId(8) | NumberOfAtomCacheRefs | ...`;
+/// external.c:448-456 puts NumberOfAtomCacheRefs directly after the FragmentId,
+/// with DIST_FRAG_HEADER('E') *replacing* DIST_HEADER('D') (external.c:456 vs
+/// :458, mutually exclusive).
+#[test]
+fn first_fragment_matches_otp_wire_format() {
+    use erly_erldist::FRAGMENT_SIZE;
+
+    const VERSION_MAGIC: u8 = 131;
+    const DIST_HEADER: u8 = b'D'; // 68
+    const DIST_FRAG_HEADER: u8 = b'E'; // 69
+    // dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE (1 + 1 + 8 + 8).
+    const FRAG_HDR_OVERHEAD: usize = 18;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let payload = Term::Binary(vec![0x5au8; FRAGMENT_SIZE + 4096]);
+    let msg = DistMessage::SendSender {
+        from,
+        to,
+        message: payload,
+        trace_token: None,
+    };
+
+    let mut conn = make_connection_via_handshake();
+    assert!(
+        conn.negotiated_flags().contains(DFlag::Fragments),
+        "precondition: Fragments must be negotiated"
+    );
+    let wire = conn.send(msg).expect("encode large message");
+
+    // First length-prefixed frame.
+    assert!(wire.len() > 4, "wire output too short");
+    let len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+    assert!(wire.len() >= 4 + len, "first frame truncated");
+    let body = &wire[4..4 + len];
+
+    assert_eq!(
+        body[0], VERSION_MAGIC,
+        "frame[0] must be VERSION_MAGIC(131)"
+    );
+    assert_eq!(
+        body[1], DIST_FRAG_HEADER,
+        "frame[1] must be DIST_FRAG_HEADER('E'=69)"
+    );
+
+    // The byte immediately after the 18-byte frag header is
+    // NumberOfAtomCacheRefs (external.c:448-449), NOT a second VERSION_MAGIC.
+    let after_hdr = &body[FRAG_HDR_OVERHEAD..];
+    assert_ne!(
+        after_hdr[0], VERSION_MAGIC,
+        "spurious VERSION_MAGIC(131) after FRAG_HEADER -- the [131,'D'] dist-header \
+         prefix was nested inside the fragment instead of being replaced by the \
+         FRAG_HEADER tag. C BEAM rejects this as a corrupted distribution header."
+    );
+    assert_ne!(
+        after_hdr[1], DIST_HEADER,
+        "DIST_HEADER('D') nested inside the FRAG_HEADER fragment body"
+    );
+
+    // The atom-cache path with at least the SendSender control-tuple atoms
+    // present yields NumberOfAtomCacheRefs > 0; in any case it is a small count,
+    // never 131, which is the load-bearing assertion above.
+}
+
+/// The first fragment must be a FRAG_HEADER('E'); every subsequent fragment
+/// must be a bare FRAG_CONT('F') (`[131, 'F', seq(8), frag(8)]` + raw payload,
+/// no atom-cache section).
+///
+/// OTP: erl_ext_dist.md §Fragments continuation table `| 131 | 70 |
+/// SequenceId(8) | FragmentId(8) |`; external.c:465-479
+/// erts_encode_ext_dist_header_fragment.
+#[test]
+fn continuation_fragments_are_bare_frag_cont() {
+    use erly_erldist::FRAGMENT_SIZE;
+
+    const VERSION_MAGIC: u8 = 131;
+    const DIST_FRAG_HEADER: u8 = b'E'; // 69
+    const DIST_FRAG_CONT: u8 = b'F'; // 70
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    // 2*FRAGMENT_SIZE+ payload guarantees >= 3 fragments (1 header, >= 2 cont).
+    let payload = Term::Binary(vec![0x5au8; 2 * FRAGMENT_SIZE + 100]);
+    let msg = DistMessage::SendSender {
+        from,
+        to,
+        message: payload,
+        trace_token: None,
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let wire = conn.send(msg).expect("encode large message");
+
+    let mut tags = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= wire.len() {
+        let len =
+            u32::from_be_bytes([wire[off], wire[off + 1], wire[off + 2], wire[off + 3]]) as usize;
+        let body = &wire[off + 4..off + 4 + len];
+        assert_eq!(body[0], VERSION_MAGIC, "each fragment starts with 131");
+        tags.push(body[1]);
+        off += 4 + len;
+    }
+    assert_eq!(
+        off,
+        wire.len(),
+        "frames must exactly consume the byte stream"
+    );
+
+    assert!(
+        tags.len() >= 3,
+        "2*FRAGMENT_SIZE+ payload must split into >= 3 fragments, got {}",
+        tags.len()
+    );
+    assert_eq!(tags[0], DIST_FRAG_HEADER, "first fragment is FRAG_HEADER");
+    for (i, t) in tags.iter().enumerate().skip(1) {
+        assert_eq!(
+            *t, DIST_FRAG_CONT,
+            "continuation fragment {i} must be DIST_FRAG_CONT('F')"
+        );
+    }
+}
+
+/// Full encode -> decode identity for a >64 KiB term over the corrected
+/// fragmented wire format: the fixed encoder's output reassembles back to the
+/// original message (now that both sides agree on the OTP layout with no nested
+/// `131 'D'`). Complements the absolute wire-byte assertions above with the
+/// behavioural round-trip on a payload comfortably past the 64 KiB threshold.
+#[test]
+fn fragment_round_trip_identity_over_64kib() {
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    // Past 64 KiB, the exact regime that drops a real C BEAM connection
+    // (perf-dist-throughput.sh bisected the boundary at >= 65536).
+    let big_bin = Term::Binary(vec![0xC7u8; 4 * FRAGMENT_SIZE + 123]);
+    let msg = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: big_bin.clone(),
+        trace_token: None,
+    };
+
+    let mut send_conn = make_connection_via_handshake();
+    let wire = send_conn.send(msg).expect("encode >64KiB message");
+
+    let mut recv_conn = make_connection_via_handshake();
+    let events = recv_conn.feed_bytes(&wire);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one reassembled event: {events:?}"
+    );
+    match &events[0] {
+        DistEvent::Message(m) => match m.as_ref() {
+            DistMessage::SendSender {
+                from: mf,
+                to: mt,
+                message: mp,
+                trace_token: None,
+            } => {
+                assert_eq!(mf, &from);
+                assert_eq!(mt, &to);
+                assert_eq!(mp, &big_bin, "payload must round-trip byte-for-byte");
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        },
+        other => panic!("expected Message, got {other:?}"),
+    }
+    assert!(
+        !recv_conn.is_failed(),
+        "round-trip must not fail the channel"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tests: under-tested DistError variants
 //
 // These exercise the connection-level error variants that the rest of the

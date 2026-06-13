@@ -614,6 +614,44 @@ lives in our code (or "N/A: documented only").
   source-reading at commit message time is the safety net that
   caught the misread before it shipped.
 
+### DIST_FRAG_HEADER('E') REPLACES the `131 'D'` dist-header tag -- it does not wrap it
+
+- **Audit:** building the START fragment of a `DFLAG_FRAGMENTS`
+  message? The atom-cache header (`NumberOfAtomCacheRefs`, flags,
+  refs) must follow the 8-byte FragmentId DIRECTLY. Do NOT prepend
+  the FragmentId to a body that already carries a `[131, 'D', N,
+  ...]` dist-header prefix -- the `'E'` tag *is* the dist-header
+  tag for this frame.
+- **What bit us:** `erts_encode_ext_dist_header_setup`
+  (`external.c:450-460`) writes `[VERSION_MAGIC, DIST_FRAG_HEADER,
+  from(8)=seq, fragments(8)=frag, dist_hdr_flags, atom_cache_size,
+  ...]` when `fragments > 1`, and `[VERSION_MAGIC, DIST_HEADER,
+  dist_hdr_flags, atom_cache_size, ...]` otherwise -- the `'E'`
+  (456) and `'D'` (458) writes are mutually exclusive at byte index
+  1. The decoder confirms it (`external.c:978-995`): for a
+  `DIST_FRAG_HEADER` it does `ep += 16` (past seq+frag), `ep += 2`
+  (past magic+tag), then reads `no_atoms` -- so the
+  `NumberOfAtomCacheRefs` byte sits at wire index 18, exactly where
+  a non-fragmented `'D'` frame's `N` byte would be after its own
+  2-byte prefix. The trap: it is tempting to treat the frag header
+  as an *envelope* around a normal dist-header body and emit
+  `131 'E' seq frag | 131 'D' N ...`. C BEAM reads the 18-byte frag
+  header, expects `NumberOfAtomCacheRefs`, hits the stray `131`,
+  logs "got a corrupted distribution header" and calls
+  `erts_kill_dist_connection`. Worse, a symmetric decoder that
+  *requires* the nested `131 'D'` makes self-round-trips pass while
+  every exchange with C BEAM is silently broken -- the divergence
+  hides until you test against a real node.
+- **Mitigation:**
+  `crates/erly-erldist/src/connection.rs::encode_fragmented` strips
+  the leading `[131, 'D']` before chunking and `decode_reassembled`
+  treats the reassembled body as starting at `NumberOfAtomCacheRefs`
+  (no prefix to skip). Pinned by
+  `connection_unit.rs::first_fragment_matches_otp_wire_format`
+  (absolute wire bytes) and
+  `erly-erldist-blocking/tests/realotp.rs::connect_and_rpc_call_large_fragmented_arg`
+  (a >64 KiB rpc:call a real OTP-29 node must accept).
+
 ### `EXIT_TT` / `EXIT2_TT` insert TraceToken BEFORE Reason -- the other six `_TT` opcodes append it
 
 - **Audit:** decoding or encoding a `_TT` opcode? The default

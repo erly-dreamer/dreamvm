@@ -355,6 +355,166 @@ fn connect_and_rpc_call_returns_node_name() {
     }
 }
 
+/// Real-OTP fragmentation differential (BEAM-compat, ADR 0008).
+///
+/// Sends `rpc:call(erlang, byte_size, [<<N bytes>>])` where the binary argument
+/// is large enough to push the outbound `$gen_call` REG_SEND past the 64 KiB
+/// dist fragment threshold (`ERTS_DIST_FRAGMENT_SIZE`, `dist.h`). erly
+/// negotiates `DFLAG_FRAGMENTS` by default, so the message is split into a
+/// `DIST_FRAG_HEADER('E')` start fragment + `DIST_FRAG_CONT('F')`
+/// continuations. The integer reply arriving (equal to the binary size) proves
+/// a real OTP-29 node ACCEPTED and DECODED erly's fragmented frames -- the
+/// exact path that previously dropped the connection with "got a corrupted
+/// distribution header" because `encode_fragmented` nested a spurious
+/// `131 'D'` after the frag header.
+///
+/// This is the strongest available proof of the wire-format fix: the
+/// constructed-input wire-byte assertions in `erly-erldist`'s
+/// `connection_unit.rs` pin the bytes, and this pins that C BEAM accepts them.
+#[test]
+fn connect_and_rpc_call_large_fragmented_arg() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+
+    let epmd_port = free_port();
+    let dist_port = free_port();
+
+    let _epmd = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    let node_name = "fragtarget@127.0.0.1";
+    let cookie = "erly_testcookie";
+
+    let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
+        Some(c) => c,
+        None => return,
+    };
+    let _node_guard = OtpNodeGuard { child: erl_child };
+
+    let node_short = node_name.split('@').next().expect("split node name");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if !wait_for_node_registered(epmd_port, node_short, deadline) {
+        panic!("OTP node {node_name} did not register with epmd in 10 s");
+    }
+
+    let local_node = NodeName::parse("erly@127.0.0.1").expect("valid node name");
+    let local = HandshakeIdentity::new(
+        local_node.clone(),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse(node_name).expect("valid node name");
+
+    let opts = ConnectOptions {
+        epmd: erly_epmd_blocking::ConnectOptions {
+            port: epmd_port,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        },
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    // 256 KiB binary: comfortably past 64 KiB, forcing several continuation
+    // fragments (the 256 KiB regime the perf rig confirmed drops a real peer
+    // pre-fix).
+    let big_len: usize = 256 * 1024;
+
+    let mut ok = false;
+    for attempt in 1..=5 {
+        match try_large_fragmented_rpc(&local, &peer, cookie, &opts, &local_node, big_len) {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(reason) if attempt == 5 => {
+                panic!(
+                    "5 attempts at a >64KiB fragmented rpc:call failed; \
+                     last failure: {reason}"
+                );
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(ok, "fragmented rpc:call phase did not succeed");
+}
+
+/// One attempt: connect, send `rpc:call(erlang, byte_size, [<<big>>])` whose
+/// encoded REG_SEND exceeds the fragment threshold, and confirm OTP replies
+/// with the integer size (proving it decoded the fragmented frames). Returns
+/// `Err` on the transient rex-startup race so the caller can retry.
+fn try_large_fragmented_rpc(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    opts: &ConnectOptions,
+    local_node: &NodeName,
+    big_len: usize,
+) -> Result<(), String> {
+    let mut conn = connect(local, peer, cookie, opts).map_err(|e| format!("connect: {e}"))?;
+    let local_caller = LocalCaller::try_from_raw(local_node.clone(), 1).expect("nonzero literal");
+    let mut rpc = Rpc::new(local_caller, false);
+
+    let erlang_atom = "erlang".parse::<erly_symbols::Atom>().expect("atom");
+    let byte_size_atom = "byte_size".parse::<erly_symbols::Atom>().expect("atom");
+    let big_bin = erly_etf::Term::Binary(vec![0x5au8; big_len]);
+    let args = erly_etf::Term::List {
+        elements: vec![big_bin],
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    let (pending_id, rpc_msg) = rpc.call(erlang_atom, byte_size_atom, args);
+
+    conn.send(rpc_msg).map_err(|e| format!("send: {e}"))?;
+
+    let attempt_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let timeout = attempt_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if timeout.is_zero() {
+            return Err(format!(
+                "timeout; pending status = {:?}",
+                rpc.poll(pending_id)
+            ));
+        }
+        let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
+        for event in &events {
+            rpc.on_event(event);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => {
+                let got = match &reply {
+                    erly_etf::Term::Integer(v) if *v >= 0 => *v as usize,
+                    erly_etf::Term::SmallInteger(v) => *v as usize,
+                    other => panic!("expected integer byte_size reply, got: {other:?}"),
+                };
+                assert_eq!(
+                    got, big_len,
+                    "erlang:byte_size/1 over the dist link must return the \
+                     full binary length, proving OTP reassembled every fragment"
+                );
+                return Ok(());
+            }
+            Status::Pending => {}
+            Status::Unknown => {
+                return Err("connection closed before reply (rex race / frag reject)".to_owned());
+            }
+        }
+    }
+}
+
 /// One `health_check` attempt against the booted node: connect, probe, return
 /// the observed round-trip duration. Returns `Err(reason)` on transient
 /// failures (connection closed before the reply during the rex-startup race)
