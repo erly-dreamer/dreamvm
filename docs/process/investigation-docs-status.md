@@ -17,7 +17,7 @@ authority for open work.
 | `ct-run-empirical-investigation.md` | SUPERSEDED | Successor: `docs/design/ct-run-compat.md` (CB-10). Blockers B1-B7 confirmed closed in code. |
 | `dets-readiness-investigation.md` | RESOLVED | All B1-B10 closed. Probe `dets_open_insert_lookup_close` on regular gate. Disc-backed dets gated on Chain-A remainder (backlog). |
 | `dialyzer-empirical-investigation.md` | SUPERSEDED | Successor: `docs/design/dialyzer-typer-compat.md` (CB-9). Blockers 1 (`os:type/0`) and 3 (`unique_integer/1`) confirmed closed in code. Doc retains value as the BIF dependency map. |
-| `escript-verify-investigation.md` | PARTIAL | B1 (`get_plain_arguments`) + B2 (`ensure_modules_loaded`) confirmed closed. B3a/B3b likely closed via Phase B/C. rebar3 escript archive path is green; direct `escript:start/1` source-mode probe not re-run. |
+| `escript-verify-investigation.md` | RESOLVED | CB-2 closed escript end-to-end. `dream escript` runs all three script kinds (source/beam/archive incl. `-escript main`) matching OTP-29 stdout + exit code (`tests/dream_escript_run.rs`). One residual documented: run-past-halt (drain design, exit code is faithful via first-writer-wins). |
 | `file-server-2-host-investigation.md` | RESOLVED | NodeSubstrate seam built (ADR 0015 C1-C6). Chain-A P0 proven. Remaining work (file_io_server `{open}` decode path) in backlog Chain-A remainder. |
 | `file-server-2-investigation.md` | RESOLVED | B1-B5 all closed. Chain-A fully landed (prim_file/prim_buffer on_load, file_server_2 supervised host, file_io_server Pid IoDevice). `file_io_server_probe` on regular gate. |
 | `gc-pause-investigation.md` | RESOLVED | Fix 1 (HashSet root-set) applied by "perf(gc): replace O(N*R) is_live scan with HashSet root-set". Fix 2/3 remain deferred pending realistic workload evidence per ADR 0009. |
@@ -37,12 +37,13 @@ authority for open work.
 
 ## Summary counts
 
-- RESOLVED: 11 (ct-run B1-B7 counted as superseded below; these are the
-  fully-closed-in-code docs where a probe passes on the gate)
+- RESOLVED: 12 (ct-run B1-B7 counted as superseded below; these are the
+  fully-closed-in-code docs where a probe passes on the gate; now incl.
+  escript-verify via CB-2)
 - SUPERSEDED: 2 (ct-run-empirical, dialyzer-empirical -- live design doc
   owns the forward work)
-- PARTIAL: 3 (escript-verify, phoenix-feature, rebar3-empirical -- open
-  items documented in each)
+- PARTIAL: 2 (phoenix-feature, rebar3-empirical -- open items documented in
+  each)
 - RESOLVED (no probe, residuals tracked): 2 (gc-pause Fix 2/3 deferred;
   mnesia disc schema not yet probed post Chain-A)
 
@@ -52,14 +53,15 @@ Total: 18 docs.
 
 ## Docs that are genuinely still current (open work items)
 
-The three PARTIAL docs carry live open work:
+The two PARTIAL docs carry live open work:
 
-1. `escript-verify-investigation.md` -- direct `escript:start/1`
-   source-mode probe not yet re-run post B1-B3 landing.
-2. `phoenix-feature-investigation.md` -- Phoenix Channels raw WS probe,
+1. `phoenix-feature-investigation.md` -- Phoenix Channels raw WS probe,
    Ecto/DBConnection, `code_change/3` callback.
-3. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
-   interactive shell, zip compressed mode remain as open cliffs.
+2. `rebar3-empirical-investigation.md` -- `use_stdio`, inets/httpc,
+   interactive shell, zip compressed mode remain as open cliffs. NEW (CB-2
+   live re-probe): `dream escript rebar3` now launches rebar3's own code; the
+   next cliff is `erlang:phash/2` undefined (`dict:store/3` ->
+   `dict:get_slot/2`, from `rebar_state:new/1`).
 
 The cowboy follow-on (`erlang:decode_packet/3`) noted in the now-RESOLVED
 `ranch-verify-investigation.md` remains valid forward-looking context for a

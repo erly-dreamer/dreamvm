@@ -85,9 +85,30 @@ use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 /// dist serve loop, and the accept-join helper.
 static SHELL_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Read the process-wide shell-mode flag (see [`SHELL_MODE`]).
-fn shell_mode() -> bool {
+/// Process-wide flag: this run is an OTP-tool launcher (`escript`, `erlc`)
+/// where stdout is a strict program-output contract.
+///
+/// OTP's `escript`/`erlc` emit nothing to stdout but the program's own output
+/// (escript) or write a `.beam` to disk (erlc) -- they print no VM banner and
+/// no progress lines. DREAM's daemon progress notes (`dreamvm daemon: ...`)
+/// would otherwise pollute that stdout, breaking any caller that captures an
+/// escript's output (rebar3, gleam, mix shell-outs). When set, the note macros
+/// are demoted exactly like shell mode: `daemon_note!`/`daemon_enote!` route to
+/// `tracing::info!` (off by default; recoverable via `DREAM_LOG=info`).
+///
+/// Set by [`run_as_erl`] for every launcher invocation; never set for the
+/// long-lived `daemon` subcommand, whose operator-facing progress lines are
+/// scraped by the integration tests.
+static QUIET_LAUNCHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether daemon progress notes should be suppressed (demoted to `tracing`).
+///
+/// True in interactive shell mode (`dream erl`) and in OTP-tool launcher mode
+/// (`escript`/`erlc`): both are contexts where OTP itself prints none of the
+/// `dreamvm daemon: ...` lines and stdout belongs to the program.
+fn notes_quiet() -> bool {
     SHELL_MODE.load(std::sync::atomic::Ordering::Relaxed)
+        || QUIET_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Operator-facing daemon progress line on stdout.
@@ -97,7 +118,7 @@ fn shell_mode() -> bool {
 /// default `dream erl` boot prints nothing OTP's `erl` would not print.
 macro_rules! daemon_note {
     ($($arg:tt)*) => {
-        if shell_mode() {
+        if notes_quiet() {
             tracing::info!($($arg)*);
         } else {
             println!($($arg)*);
@@ -112,7 +133,7 @@ macro_rules! daemon_note {
 /// Genuine error and warning paths stay loud `eprintln!` in both modes.
 macro_rules! daemon_enote {
     ($($arg:tt)*) => {
-        if shell_mode() {
+        if notes_quiet() {
             tracing::info!($($arg)*);
         } else {
             eprintln!($($arg)*);
@@ -313,6 +334,15 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
 /// precedence in `init:get_argument(user)` honours), and `mix` is an
 /// `elixir` escript.
 pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
+    // OTP-tool launcher: suppress the DREAM banner + daemon progress notes.
+    // `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix` all reach the VM through this
+    // entry, and none of them print the `dreamvm daemon: ...` lines OTP itself
+    // would never emit -- stdout belongs to the program (escript output, an
+    // `-eval` result, the interactive shell). The notes are recoverable via
+    // `DREAM_LOG=info`. The long-lived `daemon` subcommand does NOT call
+    // `run_as_erl`, so its operator-facing progress lines (scraped by the
+    // integration tests) are unaffected.
+    QUIET_LAUNCHER.store(true, std::sync::atomic::Ordering::Relaxed);
     // Expand any -args_file tokens before the shell decision: a -noshell (or any
     // other shell-suppressor) inside a command-line-referenced args file must be
     // visible to erl_shim_wants_shell. OTP does this in erlexec.c::initial_argv_massage
@@ -2354,6 +2384,29 @@ fn configure_init_args(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "dream".to_owned());
         pairs.insert(0, ("-progname".to_string(), vec![progname]));
+    }
+
+    // Synthesise `-home <$HOME>` when the operator has not already supplied it.
+    // OTP's erlexec always injects `-home` from the `HOME` environment variable
+    // before any user flags (`erts/etc/common/erlexec.c::setup`, the
+    // `add_Eargs("-home")` / `get_home()` block). Tools read it back via
+    // `init:get_argument(home)`: rebar3's `rebar_dir:home_dir/0` does
+    // `{ok, [[Home]]} = init:get_argument(home)` (a hard match), so without the
+    // flag the call `badmatch`es on `error` and rebar3 aborts during
+    // `init_config/0`. `filename:basedir/2` and `c:erlangrc/0` read it too.
+    // Absent `HOME`, OTP leaves `home` unset; we mirror that by injecting
+    // nothing rather than a sentinel.
+    let home_already_set = pairs
+        .iter()
+        .any(|(name, _)| name == "-home" || name == "home");
+    if !home_already_set && let Some(home) = std::env::var_os("HOME") {
+        pairs.insert(
+            1,
+            (
+                "-home".to_string(),
+                vec![home.to_string_lossy().into_owned()],
+            ),
+        );
     }
 
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)

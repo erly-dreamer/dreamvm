@@ -349,6 +349,21 @@ impl CodePath {
                 return Some(dir.join(&filename));
             }
         }
+        // Case 4: primary-archive ROOT. `escript:create/2` lays a simple
+        // archive out with the `.beam` at the ZIP root (no `<app>/ebin/`
+        // dir), so `enumerate_archive_ebin_dirs` adds no virtual code-path
+        // entry and the per-dir loop above never tries it. OTP resolves an
+        // escript archive's main module from the archive root via
+        // `erl_prim_loader`; mirror that with a root lookup (suffix empty ->
+        // `<module>.beam`). The per-dir loop wins first for the rebar3-style
+        // `<app>/ebin/` layout, so this only fires for root-level modules.
+        if let Some((archive_path, _)) = &self.primary_archive
+            && self
+                .read_from_primary_archive(archive_path, module.as_str())
+                .is_some()
+        {
+            return Some(archive_path.join(&filename));
+        }
         None
     }
 
@@ -380,6 +395,13 @@ impl CodePath {
             if let Some(bytes) = self.read_from_primary_archive(dir, module.as_str()) {
                 return Some(bytes);
             }
+        }
+        // Case 4: primary-archive ROOT (flat `escript:create/2` archive). See
+        // the matching note in `which`.
+        if let Some((archive_path, _)) = &self.primary_archive
+            && let Some(bytes) = self.read_from_primary_archive(archive_path, module.as_str())
+        {
+            return Some(bytes);
         }
         None
     }

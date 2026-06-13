@@ -22,6 +22,22 @@ forward-looking work. The io_server Phase C input BIFs (io:get_line etc.)
 have landed, which may have partially closed cliff 7; a fresh `rebar3
 shell` probe would confirm. Use this doc as the current rebar3 cliff map.
 
+**CB-2 live re-probe (2026-06-13).** `dream escript ~/.local/bin/rebar3
+version` now launches rebar3 *end-to-end into its own code*: the escript
+archive boot (`escript:start/0` -> `set_primary_archive/4` -> `escript:run/2`
+-> `rebar3:main/1` -> `rebar3:run/1` -> `rebar3:init_config/0`) runs, with two
+erlexec-injected-flag gaps closed along the way (`-home` injection unblocked
+`rebar_dir:home_dir/0`'s `{ok,[[Home]]} = init:get_argument(home)` hard match).
+The **next cliff is a BIF gap, not an escript/launcher gap**:
+
+- **`erlang:phash/2` undefined.** `rebar_state:new/1` builds a `dict`;
+  `dict:store/3` -> `dict:get_slot/2` -> `erlang:phash(Key, Slots)`. DREAM has
+  `erlang:phash2/{1,2}` but not the legacy `erlang:phash/2`. Stack:
+  `[{erlang,phash,2},{dict,get_slot,2},{dict,store,3},{lists,foldl,3},
+  {rebar_state,new,1},{rebar3,init_config,0},...]`. Fixing it requires
+  reproducing C BEAM's legacy `phash` algorithm exactly (dict/sets bucket
+  placement must match), so it is its own chunk under the BIF-surface cluster.
+
 ---
 
 ## Cliff #3: compile:file/2 -- investigation and resolution (2026-06-06)

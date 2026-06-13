@@ -90,7 +90,7 @@ below is cited to the actual `dreamvm-cli` source.
 | `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
 | EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
 | `erlc` | **DONE (compiles end-to-end)** | `dream erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
-| `escript` | **MISSING** as a binary | IO side unblocked (shared `standard_error`/`user` bring-up); `escript:*` BIF surface partly auto-loads but there is no `escript` launcher/basename. |
+| `escript` | **DONE (all three script kinds run)** | `dream escript`/basename launcher (`main.rs::escript_erl_flags` + `parse_shebang_args`) runs OTP's own `escript.beam` (ADR 0012). Source, precompiled-`.beam`, and archive (basename + `-escript main`) kinds all match OTP-29 on stdout + exit code (`tests/dream_escript_run.rs`). |
 | `epmd` (daemon) | **MISSING** | client only; no daemon. Decision open (see 2a). |
 | `heart` | **MISSING** | flag stubbed; the external binary is never provided. |
 | `run_erl` / `to_erl` | **MISSING** | no detached-console support. |
@@ -153,11 +153,60 @@ OTP's `erl_compile.beam`.
      final assembly pass. Now accepted-and-validated (no output change --
      DREAM's encoder is already deterministic), with OTP's `deterministic &&
      local` mutual-exclusion enforced (`external.c::parse_t2b_opts`).
-- **`escript`** -> native dispatch: `erl -noshell ... -run escript start
-  -extra <args>`. **IO side now unblocked** (the `standard_error`/`user`
-  bring-up above is shared; escript writes errors to `standard_error`). The
-  `escript:*` BIF surface (backlog) must still be verified and an `escript`
-  launcher/basename added; `escript.beam` must be loadable.
+- **`escript`** -> native dispatch. **DONE (all three script kinds run).**
+  Basename `escript` (or `dream escript`) assembles `-noshell -boot
+  no_dot_erlang [%%!-row args] -run escript start -extra <script> <args>`
+  (`main.rs::escript_erl_flags`, verified against `escript.c::main` +
+  `append_shebang_args`) and routes through `run_as_erl`, consuming OTP's own
+  `escript.beam` (ADR 0012). The shared kernel-IO bring-up (CB-1) supplies
+  `standard_error`/`user`. `dream escript foo` produces stdout + an exit code
+  identical to OTP-29's `escript` across all four classified forms (differential
+  test: `crates/dreamvm-cli/tests/dream_escript_run.rs`):
+  - **source** (`escript.erl::interpret/4` via `erl_eval`),
+  - **beam** (`code:load_binary/3`),
+  - **archive, basename module** (`set_primary_archive/4`),
+  - **archive, `-escript main <M>`** (the `%%!`-row splice ->
+    `init:get_argument(escript)` -> `parse_archive/2`'s `{ok,[["main",M]]}`).
+
+  Three substrate fixes landed on top of the launcher to make the path
+  OTP-faithful:
+  1. **`%%!` shebang-arg splice** (`main.rs::parse_shebang_args`). The C
+     front-end (`escript.c::append_shebang_args`) splices the `%%!` row's args
+     before `-run escript start`; without it an archive escript that names its
+     module via `-escript main <M>` falls back to the script basename and fails
+     `undefined function <basename>:main/1`. DREAM reads the row line-by-line
+     from raw bytes (an archive escript is binary after its text header, so a
+     UTF-8 `read_to_string` would silently drop the row).
+  2. **Primary-archive ROOT module resolution** (`code_path.rs::which` /
+     `read_module_bytes` Case 4). `escript:create/2` lays a simple archive out
+     with the `.beam` at the ZIP root (no `<app>/ebin/`), so
+     `enumerate_archive_ebin_dirs` adds no virtual code-path entry. A root-level
+     lookup mirrors `erl_prim_loader`'s primary-archive resolution. The
+     rebar3-style `<app>/ebin/` layout still wins first.
+  3. **`halt/N` first-writer-wins exit code** (`dreamvm-interp`
+     `maybe_arm_halt_drain`). DREAM's drain-to-quiescence design lets the
+     *calling* process run on past its own `halt` until the run queue quiesces,
+     so a script `main` that does `halt(7)` then returns would have its 7
+     clobbered by escript's trailing `my_halt(0)` in `escript:run/2`. Honouring
+     first-writer-wins on the per-process halt arming (the VM-global `halt_cell`
+     was already first-writer-wins) makes the observable exit code match OTP.
+     Residual: the run-past-halt itself (a script that prints after `halt`)
+     remains a documented drain-design divergence -- see
+     `docs/process/escript-verify-investigation.md`.
+
+  And one shared launcher fix: **OTP-tool launcher quiet mode**
+  (`daemon_cmd.rs::QUIET_LAUNCHER` / `notes_quiet`). `escript`/`erlc`/`erl`
+  reach the VM via `run_as_erl`; the `dreamvm daemon: ...` progress notes (and
+  the DREAM banner) are demoted to `tracing` so stdout carries only the
+  program's output -- the escript stdout contract every downstream tool
+  (rebar3, gleam, mix shell-outs) depends on. Recoverable via `DREAM_LOG=info`.
+
+  **rebar3 headline**: `dream escript rebar3 version` now launches rebar3's own
+  code end-to-end (escript archive boot -> `rebar3:main/1` -> `init_config/0`),
+  surfacing the next *non-escript* cliff: `erlang:phash/2` is undefined
+  (`dict:store/3` -> `dict:get_slot/2` -> `erlang:phash(Key, N)`, hit from
+  `rebar_state:new/1`). `phash2` exists; the legacy `phash/2` does not. This is
+  a BIF gap, not an escript-launcher gap -- tracked separately.
 - **`dialyzer`** / **`typer`** -> native dispatch
   (`-run dialyzer plain_cl` / `-run typer start`), but the *apps* behind
   them (`dialyzer`, `hipe`-free PLT machinery, `compiler`, `syntax_tools`)
@@ -329,10 +378,17 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    `.boot` then `$ROOT/bin/<name>.boot`). *Unblocks:* CB-1, CB-2, and
    `gleam` (passes `-boot start_clean`). Listed after CB-1 in numbering but
    **landed first** (shared prereq).
-3. **CB-2 `escript` basename + launcher.** `-noshell -run escript start
-   -extra`. *Prereq:* CB-0 + `escript:*` BIF-surface verification
-   (backlog 292-296). *Unblocks:* `rebar3` (it IS an escript), Gleam's
-   escript shell-outs, any escript-packaged tool.
+3. **CB-2 `escript` basename + launcher.** **DONE (all three script kinds
+   run).** `escript` dispatches via `main.rs::escript_erl_flags` (a dedicated
+   launcher with the `%%!`-row splice, NOT a pass-through `OTP_SHIM_NAMES`
+   member) and `dream escript <args>` as a clap subcommand; both assemble
+   `-noshell -boot no_dot_erlang [%%!-args] -run escript start -extra <script>
+   <args>` and run it through `run_as_erl`, consuming OTP's `escript.beam`
+   (ADR 0012). Source / beam / archive (basename + `-escript main`) all match
+   OTP-29 stdout + exit code (`tests/dream_escript_run.rs`). *Unblocks:*
+   `rebar3` (it IS an escript -- now launches end-to-end into rebar3's own
+   code, next cliff is the `erlang:phash/2` BIF gap), Gleam's escript
+   shell-outs, any escript-packaged tool.
 4. **CB-3 Elixir release-bundle boot.** `-s elixir start_iex` dispatch +
    `elixir.beam`/`eex.beam`/`mix.beam`/`logger` on the code path;
    basename-aware dispatch so bare `iex` opens IEx (not erl REPL).

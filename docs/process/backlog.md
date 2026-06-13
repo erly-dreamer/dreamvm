@@ -287,11 +287,22 @@ remaining work items.
   Chain A). Re-test once Chain A AC lands.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
   ERLY-OWNED cluster).
-- **`escript` BIF surface verification.** rebar3 is an OTP escript;
-  `escript:script_name/0` auto-loads but the full BIF surface
-  (`escript:foldl/3`, `escript:run/2`, `escript:create/2`) is untested.
-  Verify against the compat matrix before unblocking rebar3's startup
-  path. See `docs/process/rebar3-empirical-investigation.md`.
+- **`erlang:phash/2` (legacy hash BIF).** rebar3's next cliff after the
+  CB-2 escript launcher: `rebar_state:new/1` -> `dict:store/3` ->
+  `dict:get_slot/2` -> `erlang:phash(Key, Slots)`. DREAM has
+  `erlang:phash2/{1,2}` but not the legacy `erlang:phash/2`. Must reproduce
+  C BEAM's legacy `phash` algorithm exactly -- `dict`/`sets` bucket
+  placement depends on the precise hash, so a differential oracle against
+  OTP is required. OTP source: `erts/emulator/beam/utils.c::make_hash`.
+  See `docs/process/rebar3-empirical-investigation.md` (CB-2 re-probe).
+- **escript run-past-halt (drain-design divergence).** A script `main` that
+  prints *after* `erlang:halt(N)` emits that output under DREAM where OTP
+  (immediate halt) would not -- DREAM's flush-drain lets the calling process
+  run to quiescence. CB-2 made the *exit code* faithful (first-writer-wins on
+  the halt arming); the stdout-after-halt gap remains. Closing it means
+  terminating the calling process at the halt site, which touches the shell
+  `q().` path and `init:stop` -- a bounded but cross-cutting scheduler change.
+  See `docs/process/escript-verify-investigation.md` (residual section).
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
@@ -542,9 +553,17 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   follow-up (see "user_drv + group full stack" below); (2) `term_to_binary/2`
   accepts the OTP-26+ `deterministic`/`local` options (the `beam_asm`
   literal-table pass uses `[{minor_version,2},deterministic]`). Then ->
-  CB-2 `escript` (IO side now unblocked; needs the launcher + `escript:*`
-  BIF surface; unblocks `rebar3`) -> CB-3 Elixir release-bundle boot (IO
-  side unblocked; unblocks `iex -S mix` / `mix test` / `mix release`).
+  ~~CB-2 `escript`~~ **DONE (all three script kinds run)**: `dream escript`
+  + the `escript` basename run OTP's `escript.beam` on source / beam /
+  archive (basename + `-escript main`) scripts, matching OTP-29 stdout +
+  exit code (`tests/dream_escript_run.rs`). Launcher
+  `main.rs::escript_erl_flags` + `parse_shebang_args` (the `%%!`-row splice);
+  substrate fixes: primary-archive ROOT module resolution
+  (`code_path.rs` Case 4), `halt/N` first-writer-wins exit code
+  (`maybe_arm_halt_drain`), launcher quiet-mode (`QUIET_LAUNCHER`). `rebar3`
+  now launches end-to-end; next cliff is the `erlang:phash/2` BIF gap (own
+  entry above). Then -> CB-3 Elixir release-bundle boot (IO side unblocked;
+  unblocks `iex -S mix` / `mix test` / `mix release`).
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table -> CB-5 `epmd` daemon (ERLY-OWNED
   `erly-epmd-host-*`; ship our own, not client-only) -> CB-6 `erl_call`

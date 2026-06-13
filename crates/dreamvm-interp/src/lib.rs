@@ -4665,7 +4665,24 @@ fn maybe_arm_halt_drain(
         // Integer status + flush=true: arm the drain so pending io flushes.
         Ok(dreamvm_bif_erlang::HaltAction::ExitCode(code)) => {
             let req = ctx.halt_request.as_deref_mut()?;
-            *req = Some(code);
+            // First-writer-wins on the exit code. OTP's `halt` never returns to
+            // its caller, so a second `halt(N2)` after a first `halt(N1)` is
+            // unreachable in C BEAM -- the first commit decides the exit code.
+            // DREAM's drain-to-quiescence design lets the *calling* process run
+            // on past its own `halt` until the run queue quiesces, so a caller
+            // can reach a second `halt` (e.g. `escript:run/2` does
+            // `Module:main(Args), my_halt(0)`: a script `main` that calls
+            // `halt(7)` then returns would otherwise have its 7 overwritten by
+            // escript's trailing `halt(0)`). Honouring first-writer-wins here
+            // makes the observable exit code match OTP. The VM-global
+            // `halt_cell` (run loop) is already first-writer-wins for the
+            // cross-scheduler case; this is the same rule at the per-process
+            // arming site. See the residual note in
+            // `docs/process/escript-verify-investigation.md` on the
+            // run-past-halt divergence the drain design still carries.
+            if req.is_none() {
+                *req = Some(code);
+            }
             Some(Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
             )))

@@ -1,34 +1,62 @@
 # escript verification probe
 
-<!-- STATUS: PARTIAL -->
-<!-- B1 (init:get_plain_arguments/0) -- CLOSED: "rebar3 empirical" records this
-     as landed ("init:get_plain_arguments/0 wired") before the rebar3 re-probe.
-     B2 (code:ensure_modules_loaded/1) -- CLOSED: commit "interp: intercept
-     code:ensure_modules_loaded/1 (escript B2)".
-     B3a (file:position/2) -- status unclear from git log; likely closed as part
-     of the file_io_server work.
-     B3b (io:get_line Pid path) -- CLOSED: Phase C io BIFs landed ("bif:
-     io:get_line/{1,2} + io:get_chars/{2,3} -- Phase C input BIFs").
-     rebar3 escript archive startup (the live probe in rebar3-empirical) is GREEN.
-     Direct escript source-mode execution is PARTIAL (no live probe exists). -->
+<!-- STATUS: RESOLVED -->
+<!-- CB-2 closed escript end-to-end. `dream escript` (+ the `escript` basename)
+     runs all three script kinds -- source, precompiled-beam, archive (basename
+     + `-escript main`) -- with stdout + exit code matching OTP-29.0.1. B1/B2/B3
+     were already closed; CB-2 added the launcher + three substrate fixes
+     (%%!-row splice, primary-archive ROOT module resolution, halt first-writer-
+     wins) + launcher quiet mode. Covered by the differential test
+     crates/dreamvm-cli/tests/dream_escript_run.rs. ONE residual divergence is
+     documented below (run-past-halt) -- it is a drain-design property, not an
+     escript bug, and does not affect the exit-code contract. -->
 <!-- Groomed: 2026-06-13 -->
 
-**STATUS: PARTIAL**
+**STATUS: RESOLVED**
 
-The named blockers B1 and B2 are confirmed closed in code. B3a/B3b are
-likely resolved as part of the file_io_server chain (Phase B/C). The
-rebar3 live re-probe in `docs/process/rebar3-empirical-investigation.md`
-confirms that the escript *archive* startup path (`set_primary_archive`)
-is green -- the more important path for ecosystem tooling. A direct probe
-of `escript:start/1` against a source-mode script has not been
-re-executed since B1-B3 landed; that gap remains. The open work on escript
-proper is tracked in the backlog under "compat-binary tree" items.
+CB-2 closed escript end-to-end. `dream escript <file>` (and the `escript`
+basename symlinked to `dream`) runs OTP's own `escript.beam` (ADR 0012) and
+matches OTP-29.0.1's `escript` on **stdout and exit code** across all three
+classified script kinds:
+
+| Kind | Path | Differential proof |
+|------|------|--------------------|
+| source | `escript:interpret/4` (`erl_eval`) | `dream_escript_runs_source_script_like_otp` |
+| beam | `code:load_binary/3` | `dream_escript_runs_beam_script_like_otp` |
+| archive, basename module | `set_primary_archive/4` + ROOT lookup | `dream_escript_runs_archive_script_basename_like_otp` |
+| archive, `-escript main M` | `%%!` splice -> `init:get_argument(escript)` | `dream_escript_runs_archive_script_escript_main_like_otp` |
+
+`escript:script_name/0` resolves identically
+(`dream_escript_script_name_resolves_like_otp`).
+
+The launcher is `main.rs::escript_erl_flags` + `parse_shebang_args`; the
+substrate fixes and the launcher quiet-mode are detailed in
+`docs/design/compat-binary-tree.md` (the `escript` Class-A entry). The B1-B3
+blockers below were already closed before CB-2; they are kept as the
+archaeological record of what the path needed.
+
+## Residual divergence: run-past-halt (drain design, NOT an escript bug)
+
+DREAM's `erlang:halt/N` (flush=true, the default) arms a *drain* that surfaces
+the exit at run-queue quiescence rather than terminating the calling process
+on the spot -- a deliberate design that lets still-runnable processes (e.g. the
+shell printing `ok` after `q().`) flush their output before the VM exits. A
+consequence: the *calling* process keeps executing past its own `halt` until
+quiescence. A script whose `main` prints **after** `halt(N)` will emit that
+output under DREAM where OTP (immediate halt) would not. CB-2 made the
+**exit code** faithful via first-writer-wins on the halt arming
+(`maybe_arm_halt_drain`), so a `halt(7)` is not clobbered by escript's trailing
+`my_halt(0)`. The stdout-after-halt divergence is the remaining gap; closing it
+requires terminating the calling process at the halt site (a broad scheduler
+change touching the shell `q().` path and `init:stop`), out of CB-2 scope.
+Tracked as a follow-on under the compat-binary / halt-semantics cluster.
 
 ---
 
-**Date**: 2026-06-06
+**Date**: 2026-06-06 (B1-B3 analysis); 2026-06-13 (CB-2 resolution)
 **Branch**: main (agent worktree)
-**Verdict**: FAIL -- escript end-to-end does not pass under DREAM
+**Verdict (2026-06-06)**: FAIL -- escript end-to-end does not pass under DREAM
+**Verdict (2026-06-13)**: PASS -- CB-2 closed it; see the table above
 
 ---
 

@@ -36,10 +36,12 @@ use std::process::ExitCode;
 /// `iex`, `elixir`, and `mix` also use `erl` under the hood (Elixir's boot
 /// scripts invoke `erl` directly), so they share the same dispatch path.
 ///
-/// `erlc` is NOT in this set: it is a *launcher* that prepends a fixed flag
-/// prefix (`-mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
-/// -extra`) rather than passing argv straight through. It dispatches via
-/// [`erlc_erl_flags`] -> [`daemon_cmd::run_as_erl`] in `main`.
+/// `erlc` and `escript` are NOT in this set: each is a *launcher* that prepends
+/// a fixed flag prefix rather than passing argv straight through. `erlc`
+/// prepends `-mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
+/// -extra` ([`erlc_erl_flags`]); `escript` prepends `-noshell -boot
+/// no_dot_erlang -run escript start -extra` ([`escript_erl_flags`]). Both
+/// dispatch via their flag-assembler -> [`daemon_cmd::run_as_erl`] in `main`.
 const OTP_SHIM_NAMES: &[&str] = &["erl", "iex", "elixir", "mix"];
 
 /// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
@@ -87,6 +89,128 @@ fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     ];
     flags.extend(user_args);
     flags
+}
+
+/// CB-2: assemble the `erl_flags` vector for an `escript` invocation, consuming
+/// OTP's own `escript.beam` rather than reimplementing the escript runtime
+/// (ADR 0012).
+///
+/// Mirrors `erts/etc/common/escript.c`, the thin C front-end that execs the
+/// emulator with a fixed prefix and the script name + user args after `-extra`:
+///
+/// ```c
+/// PUSH(emulator);
+/// PUSH("+B");
+/// PUSH("-noshell");
+/// PUSH2("-boot", "$ROOT/no_dot_erlang");
+/// append_shebang_args(scriptname);          /* the %%! emu_args row */
+/// PUSH3("-run", "escript", "start");
+/// /* ... any options before the script name, leading hyphens stripped ... */
+/// PUSH("-extra");
+/// PUSH(scriptname);
+/// /* ... then every arg following the script name ... */
+/// ```
+///
+/// Reference: `erts/etc/common/escript.c:511-545`.
+///
+/// DREAM faithfully reproduces the load-bearing prefix:
+///
+/// - `-noshell`: escript is non-interactive but DOES read stdin (a script may
+///   read from `standard_io`), so it is `-noshell`, *not* `-noinput` (contrast
+///   `erlc`, which is `-noinput`). `escript.c:515` pushes `-noshell`.
+/// - `-boot no_dot_erlang`: boot the emulator with no `.erlang` evaluation. The
+///   C front-end passes `$ROOT/no_dot_erlang`; DREAM passes the bare basename
+///   because `resolve_boot_value` already resolves `no_dot_erlang` to
+///   `$ROOT/bin/no_dot_erlang.boot` via the named-boot fallback (CB-0). Passing
+///   the bare name avoids depending on a discoverable `$ROOT` when the script is
+///   run from a non-release CWD; the resolution result is identical.
+/// - `-run escript start`: invoke `escript:start/0`, the runtime entry point.
+///   `start/0` reads `init:get_plain_arguments/0` to recover `[File | Args]`
+///   from the `-extra` tail (`escript.erl:413-425`), classifies the script
+///   (source / precompiled-`.beam` / archive), loads it, and calls
+///   `Module:main(Args)`.
+/// - everything after `-extra` is the script name followed by the user's args,
+///   reaching `init:get_plain_arguments/0` verbatim.
+///
+/// The `%%!` shebang-arg splice IS load-bearing and is reproduced: the args on
+/// the `%%!` row land *before* `-run escript start`, so they reach the emulator
+/// and `init`. Crucially, `-escript main <Module>` on the `%%!` row is how an
+/// *archive* escript names its main module: `escript.erl::parse_archive/2` reads
+/// `init:get_argument(escript)` for `{ok, [["main", M]]}` and falls back to the
+/// script basename otherwise (`lib/stdlib/src/escript.erl:704-716`). Without the
+/// splice, `init` never sees that flag and an archive whose module name differs
+/// from the script basename fails with `undefined function <basename>:main/1`.
+/// The splice also carries any emulator flags a script sets (`+S3`, `-pa ...`).
+///
+/// DREAM drops only `+B` (the C emulator's BREAK/signal-handling knob -- not
+/// part of the escript *contract*; it governs Ctrl-C/Ctrl-G handling, which the
+/// DREAM daemon owns directly).
+fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut flags = vec![
+        "-noshell".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+    ];
+    // Splice the `%%!` row's args (if any) before `-run escript start`, matching
+    // `escript.c::append_shebang_args`. The script path is the first user arg.
+    if let Some(script_path) = user_args.first() {
+        flags.extend(parse_shebang_args(std::path::Path::new(script_path)));
+    }
+    flags.extend([
+        "-run".to_string(),
+        "escript".to_string(),
+        "start".to_string(),
+        "-extra".to_string(),
+    ]);
+    flags.extend(user_args);
+    flags
+}
+
+/// Parse the `%%!` emu-args row of an escript and return its whitespace-split
+/// tokens, mirroring `escript.c::append_shebang_args`.
+///
+/// OTP's C front-end reads the script's first line (the `#!` shebang), then
+/// checks line 2 and line 3 for a leading `%%!`. The first such line found has
+/// everything after the `%%!` split on spaces, each token pushed as an arg
+/// before `-run escript start` (so the tokens reach the emulator + `init`).
+/// A script with no `%%!` row yields no extra args.
+///
+/// Failure to open or read the script is non-fatal here (returns no args): the
+/// downstream `escript:start/0` will report the missing/unreadable file with
+/// OTP's own diagnostic, so a duplicate hard error in the launcher would only
+/// diverge from OTP. Reference: `erts/etc/common/escript.c::append_shebang_args`.
+///
+/// The header is read line-by-line from raw bytes rather than via
+/// `read_to_string`: an *archive* escript is a binary ZIP after its text
+/// header, so a UTF-8 decode of the whole file would fail and silently drop the
+/// `%%!` row -- exactly the `-escript main <Module>` line archives depend on.
+/// Only the first three lines are inspected (shebang + the two candidate `%%!`
+/// rows), so the binary body is never decoded.
+fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(script_path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    // The `%%!` row is line 2 or line 3 (after the `#!` shebang on line 1).
+    for line_no in 0..3 {
+        let mut buf = Vec::new();
+        // read_until stops at the newline; a binary body with no newline yields
+        // the rest of the chunk, which we simply fail to decode and skip.
+        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+            break; // EOF
+        }
+        if line_no == 0 {
+            continue; // line 1 is the `#!` shebang
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            break; // hit the binary body; no `%%!` row present
+        };
+        if let Some(args) = line.trim_end().strip_prefix("%%!") {
+            return args.split_whitespace().map(String::from).collect();
+        }
+    }
+    Vec::new()
 }
 
 /// Extract the basename (no path, no extension) from an argv[0] string.
@@ -243,6 +367,21 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run an escript with OTP's `escript` runtime (CB-2).
+    ///
+    /// A faithful `escript`: boots the emulator with `-noshell -boot
+    /// no_dot_erlang -run escript start` and forwards the script path and its
+    /// arguments after `-extra`. Per ADR 0012, DREAM runs OTP's own
+    /// `escript.beam` -- it does not reimplement the escript runtime. Handles
+    /// all three script kinds (source `.erl`-style, precompiled `.beam`,
+    /// archive). Equivalent to invoking the `escript` symlink to `dream`.
+    Escript {
+        /// The escript path followed by its arguments, forwarded verbatim after
+        /// `-extra` (e.g. `hello.escript foo bar`). The first token is the
+        /// script; `escript:start/0` reads the rest as `Module:main(Args)`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -294,6 +433,19 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl(erlc_erl_flags(user_args));
     }
 
+    // CB-2: `escript` launcher. When invoked as `escript` (a symlink to
+    // `dream`, or `dream escript ...`), assemble OTP's escript flag prefix
+    // (`-noshell -boot no_dot_erlang -run escript start -extra <script> ...`)
+    // and route the script name + user args through `run_as_erl`. Per ADR 0012
+    // DREAM consumes OTP's own `escript.beam` -- it does not reimplement the
+    // escript runtime.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "escript"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(escript_erl_flags(user_args));
+    }
+
     if is_otp_shim_invocation() {
         // Recursion guard for interactive-shell OTP discovery: when a
         // shell-mode dreamvm queries the `erl` on PATH for
@@ -337,6 +489,7 @@ fn main() -> ExitCode {
             daemon_cmd::run(args)
         }
         Command::Erlc { args } => daemon_cmd::run_as_erl(erlc_erl_flags(args)),
+        Command::Escript { args } => daemon_cmd::run_as_erl(escript_erl_flags(args)),
     }
 }
 
@@ -1105,6 +1258,99 @@ mod unit_tests {
         // Bare `erlc` (no source) still assembles the full prefix.
         let flags = erlc_erl_flags(vec![]);
         assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    // -- CB-2: escript launcher flag assembly --
+
+    #[test]
+    fn escript_is_not_a_passthrough_shim_name() {
+        // `escript`, like `erlc`, is a dedicated launcher (prepends a prefix),
+        // not a member of the pass-through `OTP_SHIM_NAMES` set.
+        assert!(!OTP_SHIM_NAMES.contains(&"escript"));
+    }
+
+    #[test]
+    fn escript_erl_flags_carries_otp_prefix_then_script_and_args() {
+        // Mirrors escript.c: `-noshell -boot no_dot_erlang -run escript start
+        // -extra <script> <args>`. The script path here does not exist, so the
+        // `%%!`-row splice contributes nothing (the common case for a script
+        // with no emu_args row).
+        let flags = escript_erl_flags(vec![
+            "/no/such/hello.escript".into(),
+            "alpha".into(),
+            "beta".into(),
+        ]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "escript",
+                "start",
+                "-extra",
+                "/no/such/hello.escript",
+                "alpha",
+                "beta",
+            ]
+        );
+    }
+
+    #[test]
+    fn escript_erl_flags_boots_no_dot_erlang_not_noinput() {
+        // escript is `-noshell` (a script may read stdin), NOT `-noinput`, and
+        // boots `no_dot_erlang` (no `.erlang` eval).
+        let flags = escript_erl_flags(vec!["/no/such/x.escript".into()]);
+        assert!(flags.contains(&"-noshell".to_string()));
+        assert!(!flags.contains(&"-noinput".to_string()));
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn escript_erl_flags_empty_user_args() {
+        // Bare `escript` (no script) assembles the prefix and stops at `-extra`.
+        let flags = escript_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    #[test]
+    fn parse_shebang_args_extracts_emu_args_row() {
+        // The `%%!` row on line 2 (after the shebang) is split on whitespace and
+        // returned verbatim -- this is how an archive escript names its main
+        // module via `-escript main <Module>`.
+        let dir = std::env::temp_dir().join(format!("dream-shebang-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("a.escript");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env escript\n%%!-escript main real_main +S3\nmain(_) -> ok.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_shebang_args(&script),
+            vec!["-escript", "main", "real_main", "+S3"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_shebang_args_none_when_no_emu_row() {
+        // A script with no `%%!` row contributes no extra args.
+        let dir = std::env::temp_dir().join(format!("dream-shebang-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("b.escript");
+        std::fs::write(&script, "#!/usr/bin/env escript\nmain(_) -> ok.\n").unwrap();
+        assert!(parse_shebang_args(&script).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_shebang_args_missing_file_is_empty_not_panic() {
+        // An unreadable/missing script is non-fatal here -- escript:start/0
+        // reports it with OTP's own diagnostic downstream.
+        assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_empty());
     }
 
     // -- arg parser (pre-existing tests) --
