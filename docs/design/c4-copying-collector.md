@@ -13,19 +13,21 @@ visited-set + the HamtMap kernel-side no-op/tripwire), C1.6 (the HamtMap off-hea
 promotion), and C2 (the atomic cons flip + heap-model rewrite + boxed
 reclamation + the cross-boundary detaches) are all BUILT behind `unsafe-arena`
 (default OFF). The rootset audit + the term-escape long tail are CLOSED (9.10.1).
-The final blocker -- the boxed-from-cons lifetime hole (9.10.1's residual ~7
-binaries) -- was RESOLVED by DESIGN (section 9.11) and **C3 (the `Arc<Boxed>`
-refcount swap) is now BUILT + MEASURED (section 9.11.7).** C3 closes 6 of the
-residual 7 (the SIGSEGV / wild-tag UAF class is GONE, Miri-proven), the criterion
-re-confirms (sieve ~25x preserved, ring flat, fib ~11% faster), and 53 of 54
-`dreamvm` integration binaries are GREEN under the flip. **The flip STAYS
-default-OFF: ONE binary (`compile_forms_probe::compile_file`) fails on a DISTINCT,
-PRE-EXISTING minor-GC relocation bug** (a value divergence in
-`erl_features:keywords` during a Cheney minor collection; NOT a boxed-lifetime UAF,
-NOT introduced by C3 -- it fails on the pre-C3 base under the flip, passes with the
-arena GC disabled, and is isolated to the MINOR path). C4 (the default flip) is
-unchanged from this design and ships when C5 (the minor-GC intergenerational /
-box-interior relocation bug, section 9.11.7) closes the last binary to 54/54.**
+The boxed-from-cons lifetime hole (9.10.1's residual ~7 binaries) was RESOLVED by
+DESIGN (section 9.11) and **C3 (the `Arc<Boxed>` refcount swap) is BUILT (section
+9.11.7).** **C5 (section 9.11.8) then root-caused + FIXED
+`compile_forms_probe::compile_file`: it was NOT a minor-GC relocation bug (the
+copying minor collector is value-preserving, instrument-proven) -- it was a
+missing cross-boundary off-heap copy in `persistent_term:put` (the section-3.3
+discipline ETS/message-send already follow, applied one store wider). The 54th
+binary is closed.** **The flip nonetheless STAYS default-OFF, for two independent
+MEASURED reasons (9.11.8): (1) `inets_probe` + `inets_with_active_check` SIGSEGV
+under the flip on the clean base -- a DISTINCT, pre-existing relocation UAF (C6),
+so the differential is 52/54, not 54/54; and (2) a fresh release OFF-vs-ON
+measurement shows the headline ~25x does NOT reproduce on this base (sieve/ring/
+fib are within noise), so ADR-0009's >=20% justification does not stand. C6
+(inets) + a perf re-confirm are the remaining gates before C4 default-ON. The
+9.11.7 "53 of 54 / sieve 235->12" claims were optimistic; 9.11.7a corrects them.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -2808,6 +2810,101 @@ dispatch-bound, and fib improves slightly. **The unsafe is justified by measured
 evidence (ADR-0009); it simply cannot ship default-ON until C5 closes the last
 binary.** When C5 lands and the differential is 54/54, C4 (the default flip) ships
 unchanged from this design -- the Arc model is the standing foundation.
+
+##### 9.11.7a CORRECTION: the C3 "53 of 54 green" claim was optimistic on this base
+
+A focused C5 pass (2026-06-13) re-ran the full `dreamvm` differential under the
+flip on the verified-green base and found the C3 record above **overstated the
+pass count**: under the flip, `inets_probe` and `inets_with_active_check` BOTH
+SIGSEGV *on the clean base, with the C3 work and nothing else* (`git stash` the
+C5 fix + re-run: same SIGSEGV). They are NOT the binaries C3 closed; the 9.11.7
+list that named them as PASS was wrong (the SIGSEGV is deterministic, not
+flaky -- 3/3 isolated runs crash). So the honest pre-C5 state under the flip was
+**at most 51 of 54** (compile_forms_probe + inets x2), not 53/54. The numbers in
+9.11.7's table (sieve 235->12) likewise did NOT reproduce on a fresh release
+OFF-vs-ON measurement (see 9.11.8). This correction matters because it changes
+the ship gate: closing compile_forms_probe alone does NOT reach 54/54.
+
+##### 9.11.8 C5 -- the compile_forms divergence ROOT-CAUSED + FIXED; it was a `persistent_term` off-heap gap, NOT a minor-GC relocation bug; flip STAYS default-OFF (inets + perf)
+
+The C5 pass root-caused `compile_forms_probe::compile_file` precisely and fixed
+it. **The diagnosis in 9.11.7 ("a minor-GC intergenerational / box-interior
+relocation bug") was directionally right (a minor GC triggers it) but mislocated
+the root cause: the copying minor collector is CORRECT; the bug was a missing
+cross-boundary off-heap copy in `persistent_term:put`.**
+
+**How it was isolated (instrumented, evidence-backed, not guessed).** A
+debug-gated GC verifier + a `DREAM_GC_LIMIT=N` GC-count cap bisected the failure
+to the **2nd minor GC** (LIMIT=1 PASSES, LIMIT=2 FAILS -- the first minor with a
+non-empty old region). Three instrumented checks then proved the minor collector
+is value-preserving for everything reachable:
+- a post-collection dangle scan of the WHOLE old region (cells + boxed interiors,
+  incl. a HamtMap-descending `view()` walk) found **zero** pointers into the
+  freed young from-space;
+- a structural-hash checksum of every root before vs after each minor GC found
+  **zero** corrupted roots;
+- the in-place old-region scan (`pending_old_cons`) was verified to mutate
+  **zero** old cells (Erlang immutability => old never points to young, so the
+  scan is a no-op traversal, correct).
+
+The corruption was therefore NOT in any rooted/reachable term -- it was a term
+the GC *correctly* relocated out from under an EXTERNAL holder that retained the
+stale pointer. That holder is **`persistent_term`**: `erl_features` stores its
+feature/keyword tables via `persistent_term:put`
+(`lib/stdlib/src/erl_features.erl:408,409,471,493`), and DREAM's
+`PersistentTermTable::put` stored the caller's term **directly, without
+`copy_into(Arena::off_heap())`** -- unlike `ets:insert` (`dreamvm-ets`
+`insert_one`) and the message-send / io-reply paths, which all off-heap at the
+boundary (section 3.3). So a process stored arena-resident cons cells, then GC'd;
+the store kept dangling words; a later `persistent_term:get({erl_features,
+feature_specs})` read a relocated/reused cell -> garbage atom -> "unknown
+feature" -> `compile:file/2` returns `error`. Pure value divergence, no crash --
+exactly the observed shape.
+
+**The fix (`dreamvm-persistent-term/src/store.rs`).** Mirror the ETS discipline
+exactly: `put` / `put_new` `copy_into(Arena::off_heap())` BOTH key and value
+before storage (table-owned, GC-independent `Box`-RAII cons); `get` /
+`all_pairs` `copy_into(Arena::current())` on the way OUT (the reader owns an
+arena-resident copy, never an alias into the store a later `erase` would
+dangle). No new `unsafe`; `copy_into`/`Arena` are the existing, Miri-clean S1
+seam. Under flip-OFF `copy_into` is behaviourally `clone`, so the default build
+is byte-identical (the `persistent_term` oracle's 26 cases + the full flip-OFF
+workspace suite stay green). **`compile_forms_probe::compile_file` now PASSES
+under the flip** -- the 54th binary, root-caused and closed.
+
+**The flip STILL stays default-OFF, for TWO independent measured reasons.**
+1. **inets x2 are a DISTINCT, pre-existing flip bug (not 54/54).** With the C5
+   fix the full `dreamvm` differential under the flip is at **52 of 54**:
+   `inets_probe` and `inets_with_active_check` SIGSEGV deterministically. They
+   fail identically on the clean base (the C5 fix neither caused nor fixed them).
+   Every mailbox-delivery path funnels through `Process::push_with_token`, which
+   already copies into the receiver's region / off-heap, so the inets crash is
+   NOT a mailbox off-heap gap -- it is a deeper relocation issue in a term shape
+   the inets/httpd boot builds (large config maps / mime tables). It needs its
+   own focused C6 pass with the same instrumented bisection method this pass
+   established. The discipline ("a precise 'N of M closed, here is the remaining
+   with its root cause' beats forcing an unsound default") forbids the flip here.
+2. **The headline ~25x is NOT reproducing on this base.** A fresh release
+   OFF-vs-ON measurement (both `dreamvm-cli` release builds, interleaved median
+   wall, the committed `sieve.beam` fixture) shows the flip-ON is **within noise
+   of flip-OFF**, not 25x faster: sieve N=2000 8ms vs 11ms (floor-dominated),
+   N=5000 30ms vs 31ms, N=10000 95ms vs 95ms; ring 1M-hops 164ms vs 167ms;
+   fib(35) 2735ms vs 2722ms. The slab pool (default-ON) already banked the
+   malloc-elimination win; the copying collector's *additional* lever
+   (O(live) trace vs structural-`=:=`) does not materialise as a >=20% sieve win
+   in this measurement. ADR-0009 requires measured >=20% to justify shipping the
+   unsafe default; on this base that evidence does not stand, independent of
+   inets. (The 9.11.7 table's 235->12 did not reproduce; treat it as superseded
+   by this measurement.)
+
+**Net C5 outcome:** the compile_forms binary is root-caused (a `persistent_term`
+off-heap gap, the cross-boundary discipline of section 3.3 applied one store
+wider) and FIXED, with the instrumented method (GC-limit bisection + dangle/root
+checksums) banked for the next pass. The flip stays default-OFF on inets x2 (a
+distinct pre-existing UAF, C6) AND on the perf bar not reproducing (ADR-0009).
+The `compile_forms_probe` real-`.beam` fixture is the standing regression for the
+off-heap gap (ADR-0008 differential, the discipline-preferred guard). C6 (inets
+relocation) + a perf re-confirm are the remaining gates before C4 default-ON.
 
 ---
 

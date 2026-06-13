@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Arena, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Term heap-word estimator
@@ -199,7 +199,19 @@ impl PersistentTermTable {
     }
 
     /// Insert or replace `key -> value`. Returns the previous value if any.
+    ///
+    /// The key and value are deep-copied into the heap-independent, table-owned
+    /// `Box`-RAII cons form (`Arena::off_heap`) BEFORE storage -- exactly as
+    /// `ets:insert` does (`dreamvm-ets`, design section 3.3). persistent_term is
+    /// off-heap w.r.t. any process's collectable arena: a process GC must never
+    /// relocate or reclaim a stored cons cell out from under the table. Without
+    /// this, a process that stores an arena-resident term and then GCs leaves the
+    /// store pointing at a bulk-reclaimed young cell -- a use-after-free / value
+    /// divergence (the `erl_features:keywords` failure the compiler hit). Under
+    /// flip-OFF `copy_into` is behaviourally `clone`, so this is inert there.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
+        let key = key.copy_into(&mut Arena::off_heap());
+        let value = value.copy_into(&mut Arena::off_heap());
         self.write().insert(key, value)
     }
 
@@ -217,6 +229,11 @@ impl PersistentTermTable {
     /// insert-if-absent decision is race-free vs concurrent `put/2`/`erase/1`.
     pub fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
         use std::collections::hash_map::Entry;
+        // Off-heap before storage (see `put` -- same table-owned discipline).
+        // The `=:=` compare against the incoming `value` is value-based, so
+        // off-heaping first does not change the present-with-same-value branch.
+        let key = key.copy_into(&mut Arena::off_heap());
+        let value = value.copy_into(&mut Arena::off_heap());
         let mut guard = self.write();
         match guard.entry(key) {
             Entry::Vacant(e) => {
@@ -233,9 +250,16 @@ impl PersistentTermTable {
         }
     }
 
-    /// Look up `key`, returning a deep copy of the stored value or `None`.
+    /// Look up `key`, returning a copy of the stored value into the looking-up
+    /// process's arena, or `None`.
+    ///
+    /// The copy-OUT mirrors `ets:lookup` (design section 3.3): the reader owns
+    /// an arena-resident copy it can GC as its own, and never holds a pointer
+    /// into the table-owned store (which a later `erase` would dangle). Under
+    /// flip-OFF `copy_into(current)` is behaviourally `clone`.
     pub fn get(&self, key: &Term) -> Option<Term> {
-        self.read().get(key).cloned()
+        let mut arena = Arena::current();
+        self.read().get(key).map(|v| v.copy_into(&mut arena))
     }
 
     /// Remove the entry for `key`. Returns `true` if it was present.
@@ -282,9 +306,12 @@ impl PersistentTermTable {
 
     /// Return all `(key, value)` pairs as deep copies.
     pub fn all_pairs(&self) -> Vec<(Term, Term)> {
+        // Copy OUT into the reader's arena (see `get`): the returned terms are
+        // the reader's to own/GC, never aliases into the table-owned store.
+        let mut arena = Arena::current();
         self.read()
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.copy_into(&mut arena), v.copy_into(&mut arena)))
             .collect()
     }
 }

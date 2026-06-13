@@ -215,24 +215,42 @@ R-series sequencing:
    `term.boxed_strong_count() == 1` (outer, the new safe facade) AND
    `resource_ref.strong_count() == 1` (inner) -- `1`/inner-only under flip-OFF,
    preserving pre-flip behaviour. **The four C3 Miri obligations + the existing
-   collector/arena suites are UB-clean.** The full ADR-0008 differential under the
-   flip is **53 of 54 GREEN** -- inets x2, phase4_elixir_boot, tprof, and the
-   dream_erl REPL pair now PASS (the SIGSEGV/wild-tag UAF class is GONE). The
-   criterion re-confirms the lever is intact: **sieve N=2000 235ms->12ms (~25x
-   compute-subtracted), ring 1M-hops flat (169->169), fib(35) ~11% faster
-   (3211->2851, no regression).** The one failure --
-   `compile_forms_probe::compile_file` (the full OTP `compile:file/2` inside
-   DREAM) -- is a DISTINCT bug: a VALUE divergence in `erl_features:keywords`
-   ("unknown feature") during a Cheney **minor** collection. Root-caused
-   precisely: it FAILS on the pre-C3 base under the flip (not introduced by C3,
-   the same binary 9.10.1 flagged as a deterministic divergence), PASSES with the
-   arena GC disabled (it is a relocation bug, not an alloc-path or non-GC
-   difference), and STILL fails with major GC disabled (isolated to the MINOR
-   path -- the in-place old-region scan for old->young pointers / the box-interior
-   walk during a minor collection). **Next: C5 -- the minor-GC
-   intergenerational/box-interior relocation bug; when it closes the differential
-   to 54/54, C4 (the default flip) ships unchanged from the design.** Full record
-   in `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7.
+   collector/arena suites are UB-clean.**
+
+   **C5 (the `compile_forms_probe::compile_file` divergence) is ROOT-CAUSED +
+   FIXED (`docs/design/c4-copying-collector.md` section 9.11.8).** The 9.11.7
+   diagnosis ("a minor-GC intergenerational/box-interior relocation bug") was
+   directionally right (a minor GC triggers it) but mislocated the cause: the
+   copying minor collector is value-preserving (instrument-proven -- a GC-limit
+   bisection pinned it to the 2nd minor GC, and post-GC dangle scans + per-root
+   structural-hash checksums found zero corrupted reachable terms). The real bug
+   was a **missing cross-boundary off-heap copy in `persistent_term:put`**:
+   `erl_features` stores its keyword/feature tables in `persistent_term`, and
+   DREAM's store kept the caller's arena-resident cons cells without
+   `copy_into(Arena::off_heap())` (unlike ETS / message-send, which off-heap at
+   the boundary, section 3.3). A process GC then relocated the cells out from
+   under the store -> dangling read -> "unknown feature". Fix: `put`/`put_new`
+   off-heap key+value on store; `get`/`all_pairs` copy into the reader's arena on
+   the way out (the exact ETS idiom). `compile_forms_probe` now PASSES under the
+   flip; flip-OFF is byte-identical (persistent_term oracle + full flip-OFF
+   workspace green); `just gate` green.
+
+   **The flip STILL stays default-OFF, for two INDEPENDENT measured reasons
+   (9.11.8). (1) inets x2 are a distinct, pre-existing flip UAF.** With the C5 fix
+   the full `dreamvm` differential under the flip is **52 of 54**: `inets_probe`
+   + `inets_with_active_check` SIGSEGV deterministically, AND fail identically on
+   the clean base (the C5 fix neither caused nor fixed them; the 9.11.7 claim that
+   C3 closed inets was wrong -- see 9.11.7a). Every mailbox path funnels through
+   `push_with_token` (which already off-heaps), so inets is a deeper relocation
+   bug in an httpd-boot term shape -- its own C6 pass. **(2) The headline ~25x is
+   NOT reproducing on this base.** A fresh release OFF-vs-ON measurement shows the
+   flip within noise of OFF (sieve N=2000 8/11ms floor-dominated, N=10000 95/95ms;
+   ring 164/167ms; fib(35) 2735/2722ms) -- the slab pool already banked the win;
+   ADR-0009's >=20% justification does not stand here. **Next: C6 (inets
+   relocation UAF, same instrumented bisection method) + a perf re-confirm; when
+   the differential is 54/54 AND the >=20% lever re-measures, C4 (the default
+   flip) ships unchanged from the design.** Full record in
+   `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate
