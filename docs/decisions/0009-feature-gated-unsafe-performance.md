@@ -259,6 +259,27 @@ applies to each:
    forwarding property tests (the ADR-0013-section-4 "enter the unsafe
    with measured evidence" discipline produces the isolated-kernel
    benchmark before S3 ships).
+
+   **S3 (the ownership flip) attempt 1 BLOCKED (2026-06-13); the flip was
+   NOT landed -- correctness over the perf win, the collector stays gated
+   default OFF.** A focused S3 pass found the design's "swap three cons
+   primitives + the GC entry points" framing understated S3 by a whole
+   prerequisite: the `current_arena` context-switch seam
+   (`c4-copying-collector.md` section 5) was never wired into
+   `dreamvm-sched` (the S1 thread-local is set only inside `copy_into`
+   scopes), so the global cons-`Drop`-no-op flip would leak every
+   hot-path interp cons cell (owned by no `Region`) and strand boxed-
+   payload `ResourceDropHook` closes + Arc decrements (cons `Drop` is the
+   only path that reaches a list's boxed heads). The flip is therefore
+   NOT a two-crate `dreamvm-term`+`dreamvm-gc` commit: it needs S3a (the
+   scheduler arena seam, `dreamvm-sched`+`dreamvm-gc`) first, then S3b
+   (the cons flip AND the boxed-trace reclamation together -- the no-op
+   `Drop` makes the boxed pass a correctness requirement, coupling
+   roadmap S3+S4). Full findings + the S3a/S3b sequencing in
+   `c4-copying-collector.md` section 8 ("S3 attempt 1: BLOCKED"). The
+   >=20% sieve/ring criterion measurement is therefore still pending S3a;
+   no perf delta was measured this pass (the flip the win depends on did
+   not land).
 2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
    instruction-pointer walking.
 3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-

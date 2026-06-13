@@ -2,8 +2,13 @@
 
 Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), and **S2 (the isolated
 Cheney kernel -- `Region` / `evacuate` / the two-cursor scan / `bulk_reclaim`,
-behind `unsafe-arena`, Miri-gated, NOT yet wired) are LANDED**; S3 (the atomic
-cons-ownership flip) is next. The enabling representation (N3 step 4, ADR 0013)
+behind `unsafe-arena`, Miri-gated, NOT yet wired) are LANDED**. **S3 (the atomic
+cons-ownership flip) attempt 1 is BLOCKED on an unbuilt precondition -- the
+scheduler `current_arena` context-switch seam (section 5) was never wired, so the
+flip is not a two-crate commit; see "S3 attempt 1: BLOCKED" under section 8 for
+the findings + corrected S3a/S3b sequencing. The collector stays gated (default
+OFF, S2-isolated); no unsound flip was landed.** The enabling representation
+(N3 step 4, ADR 0013)
 and the allocation substrate (the C4 slab pool, default-on) are both LANDED;
 this doc specifies the collection half -- the whole-VM ownership flip
 from RAII-owned cons cells to a GC-owned young heap with a real reachability
@@ -733,6 +738,89 @@ intermediate state is green and shippable.
   irreducible flag-day for the cons variant; S0-S2 shrank it to "swap the three
   cons primitives + the GC entry points." *Oracle: the full ADR-0008
   differential pass -- the gating bar for the whole collector.*
+
+#### S3 attempt 1: BLOCKED on an unbuilt precondition (the scheduler arena seam)
+
+A focused S3 implementation pass (2026-06-13) found that the "swap three cons
+primitives + the GC entry points" framing above **understates S3 by an entire
+prerequisite chunk**, and that throwing the flip in its current scope produces an
+unsound VM that fails every S3 gate. The flip was NOT landed; the collector stays
+gated (default OFF, S2-isolated). The findings, so the next attempt sequences the
+missing pieces first:
+
+1. **The `current_arena` seam is never set on context-in.** Section 5's whole
+   model rests on the scheduler setting a per-process `current_arena` (a live
+   `*mut Region` / `*mut ProcessHeap`) when it swaps a process onto a slot, so
+   that every `Term::cons` during that slot bumps the running process's young
+   arena. As built, the S1 `current_arena` thread-local
+   (`dreamvm-term/src/arena.rs`) is a **presence marker set ONLY inside a
+   `copy_into` scope** (the 3 cross-boundary sites: message send, ETS insert,
+   ETS lookup). There is **no `enter_arena` / context-switch hook in
+   `dreamvm-sched`** -- grep confirms `CURRENT_ARENA` is touched only by
+   `CurrentArena::enter` from `copy_into`. So during normal interpreter
+   execution (the entire sieve/ring hot path), `Term::cons` has **no arena**, and
+   the design's no-arena fallback (`Box`-RAII) would catch every hot-path cons
+   allocation. Consequence: with cons `Drop` made a global no-op, those
+   pool/`Box` cons cells are owned by no `Region`, so the Cheney scan never
+   reclaims them (it scans `Region`s) AND RAII no longer frees them -> an
+   unbounded leak of exactly the hot-path cells the collector exists to manage.
+   The perf win evaporates while correctness breaks. **This seam (the scheduler
+   setting a real per-process arena on context-in, and `ProcessHeap` owning that
+   `Region`) is a prerequisite chunk that must land BEFORE the flip; it lives in
+   `dreamvm-sched` + `dreamvm-gc`, NOT in the two-crate `dreamvm-term` +
+   `dreamvm-gc` flip surface.**
+
+2. **A global cons-`Drop`-no-op breaks boxed-payload reclamation.** Cons `Drop`
+   (`tagged::drop_word`) is the ONLY path that reaches a list's boxed heads to
+   drop them: it walks the spine and `drop(head)`s each element. Today a register
+   overwrite (`process.x_regs[i] = arg.clone()`, millions/sec) drops the old
+   `Term`, and for a list of boxed terms (`[<<bin>>, make_ref(), Resource]`) the
+   spine walk fires each boxed head's `Drop` -- Arc decrements, and the
+   `ForceCloseResourceDropHook` close (socket/fd/NIF-resource destructor) when it
+   is the last holder. Make cons `Drop` a no-op and **nothing reaches those boxed
+   heads at the point the list dies**: the cons cell no-ops, and the boxed head's
+   `Drop` is never run. Boxed liveness "stays structural this cut" (section 4.4,
+   step 2.2.7) presumes the GC's boxed pass fires the hook for dead boxed terms
+   -- but the *current* boxed liveness lives in the `young: Vec<Term>`
+   **snapshot-filter** `gc_minor` (it filters CLONES of roots by `=:=`), a model
+   that is incompatible with cons `Clone`-as-word-copy (the snapshot push
+   `proc_heap.alloc(slot.clone())` would share cells with live roots rather than
+   own independent copies). Reconciling boxed-RAII reclamation with no-op-cons-
+   `Drop` requires the boxed-liveness-via-the-trace work (**S4**) and a boxed
+   ownership model the GC sweeps -- it is NOT a "this cut, structural" freebie on
+   top of the existing snapshot filter.
+
+3. **`ProcessHeap` is a snapshot filter, not an arena heap.** The design (section
+   1.3) assumes `ProcessHeap` already "is the per-process arena owner" and S3 just
+   routes `gc_minor`/`gc_major` "through the Cheney scan over the cons regions."
+   In reality `ProcessHeap.young`/`old` are `Vec<Term>` holding **deep clones of
+   root terms** (`run_loop/mod.rs` pushes `slot.clone()` per root, then `gc_minor`
+   keeps the ones `=:=` a root). The canonical terms (and their cons cells) live
+   in `x_regs`/`y_stack`/`pdict`/`mailbox` and are RAII-pool-owned. Turning
+   `ProcessHeap` into a real from-space/to-space `Region` owner is a ground-up
+   rewrite of the heap model, not a routing change -- and it is the same
+   prerequisite as (1).
+
+**Corrected sequencing (the flip is NOT a single two-crate commit):**
+
+- **S3a -- Scheduler arena seam (SAFE-ish, `dreamvm-sched` + `dreamvm-gc`).**
+  Give `ProcessHeap` a real per-process young `Region` (behind `unsafe-arena`).
+  Wire the scheduler context-switch to set `current_arena` to the running
+  process's `Region` on context-in and clear it on context-out. `Term::cons`
+  consults it; with the flip still OFF this is inert (the marker changes nothing,
+  exactly as S1 is inert). This is the precondition the design's section 5
+  presupposes and that was never built. Crosses the two-crate boundary -- it is
+  the reason S3 is not a `dreamvm-term`+`dreamvm-gc`-only commit.
+- **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE).** Only
+  after S3a: cons `Drop` no-op / `Clone` word-copy / `cons` arena-alloc /
+  `copy_into` evacuate, `gc_minor`/`gc_major` Cheney scan over the `Region`, AND
+  the boxed-payload reclamation the no-op `Drop` strands (the section-2.2.7 boxed
+  pass that fires `ResourceDropHook` for dead boxed heads -- which the current
+  snapshot filter cannot host). This couples what the roadmap split as S3+S4,
+  because the no-op cons `Drop` makes the boxed pass a *correctness* requirement,
+  not a perf follow-on.
+
+S2 stays the banked, green, isolated outcome until S3a lands the seam.
 
 - **S4 -- Boxed liveness via the trace (perf, optional).** Replace the boxed
   `=:=` HashSet with the reach-set the cons trace already produces. Pure perf;

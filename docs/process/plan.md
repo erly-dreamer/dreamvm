@@ -73,18 +73,32 @@ three v0.6 gates are still materially open, and these two items lead:
    deep / multi-slab / dead-cells / cyclic, all GREEN); with the feature
    OFF the live VM is behaviour-identical.
 
-   **S3 is next: the atomic cons-ownership flip.** In one commit: cons
-   `Drop` -> no-op, cons `Clone` -> word copy, `Term::cons` ->
-   current-arena alloc (with the `Box`-RAII fallback for no-arena
-   contexts), `copy_into`'s body -> a real `evacuate`-based arena copy,
-   and `ProcessHeap::gc_minor`/`gc_major` -> the Cheney scan over the
-   cons regions (boxed liveness stays structural `=:=` this cut). This is
-   the irreducible flag-day for the cons variant; S0-S2 shrank it to
-   "swap the three cons primitives + the GC entry points." Gated by the
-   full ADR-0008 differential pass + ADR-0009 `unsafe-arena` >=20%
-   sieve/ring criterion evidence (the S2 isolated-kernel benchmark feeds
-   the measured residual) + Miri. The flip is a flag-day for the cons
-   variant; no other Term-rep chunk runs concurrent with it.
+   **S3 (the atomic cons-ownership flip) attempt 1 is BLOCKED on an
+   unbuilt precondition; the flip was NOT landed (correctness over the
+   perf win). The collector stays gated (default OFF, S2-isolated).** A
+   focused S3 pass (2026-06-13) found the design's "swap three cons
+   primitives + the GC entry points" framing understates S3 by a whole
+   prerequisite chunk: section 5's `current_arena` seam (the scheduler
+   setting a per-process arena on context-in so `Term::cons` bumps the
+   running process's `Region`) **was never wired** -- the S1
+   `current_arena` thread-local is set ONLY inside `copy_into` scopes (3
+   cross-boundary sites), never at a `dreamvm-sched` context-switch. So
+   throwing the global cons-`Drop`-no-op flip now would (a) leak every
+   hot-path interp cons cell (owned by no `Region` -> the Cheney scan
+   never reclaims it AND RAII no longer frees it), and (b) break boxed-
+   payload reclamation -- cons `Drop` is the only path that reaches a
+   list's boxed heads, so a no-op `Drop` strands `ResourceDropHook`
+   closes (sockets/fds) + Arc decrements at every register overwrite.
+   And `ProcessHeap` is a `Vec<Term>` snapshot-`=:=`-filter, not the
+   arena owner the design (section 1.3) assumes. **Corrected sequencing:
+   S3a = the scheduler arena seam (`dreamvm-sched` + `dreamvm-gc`, the
+   precondition -- so S3 is NOT a two-crate commit); S3b = the cons flip
+   AND the boxed-trace reclamation together (the no-op `Drop` makes the
+   boxed pass a correctness requirement, coupling roadmap S3+S4).** Full
+   findings + the S3a/S3b breakdown in
+   `docs/design/c4-copying-collector.md` (section 8, "S3 attempt 1:
+   BLOCKED"). Gates remain the full ADR-0008 differential + ADR-0009
+   `unsafe-arena` >=20% sieve/ring criterion + Miri once S3a unblocks.
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*
