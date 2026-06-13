@@ -1878,6 +1878,7 @@ dependencies = [
  "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
+ "dreamvm-rust-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",

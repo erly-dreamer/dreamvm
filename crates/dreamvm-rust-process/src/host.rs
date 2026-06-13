@@ -71,6 +71,58 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
     }
 }
 
+/// Object-safe drive surface for a [`RustProcessHost`], erasing the concrete
+/// `RustProcess` type `T`.
+///
+/// [`RustProcessHost<T>`] is parameterised on the impl type, so a scheduler
+/// that owns a heterogeneous set of supervised hosts (the `file_server_2`
+/// file host, the global name server, an io device, ...) cannot store them in
+/// one collection by their concrete types. This trait is the `dyn`-safe view:
+/// the scheduler holds `Box<dyn DriveRustProcess>` and calls [`Self::drive`]
+/// once per slot to flush each host's mailbox through `handle_message`.
+///
+/// The mailbox forwarding is the missing half of the ADR 0015 host seam: a
+/// DREAM caller's `gen_server:call(file_server_2, Req)` enqueues a
+/// `'$gen_call'` envelope into the supervised host's `ProcessTable` mailbox,
+/// and this drive call is what hands that envelope to the host (the
+/// `SupervisedFileHost` forwards it to its tokio drive task). Without a
+/// per-slot driver the envelope sits in the mailbox forever and the caller
+/// hangs -- which is why nothing booted `file_server_2` end-to-end before this
+/// seam landed.
+pub trait DriveRustProcess: Send {
+    /// The canonical PID of the supervised process.
+    fn pid(&self) -> &ErlPid;
+
+    /// Flush all pending mailbox messages through the process's
+    /// `handle_message` (see [`RustProcessHost::drive`]).
+    ///
+    /// Any reply terms a host returns inline are discarded: supervised erly
+    /// hosts reply via the `HostOp::Reply` channel the scheduler drains
+    /// separately, never via an inline `handle_message` return. Returning
+    /// `&mut self` keeps the trait object-safe while letting the impl mutate
+    /// its own state.
+    fn drive(&mut self, table: &mut ProcessTable);
+
+    /// Returns `true` if the wrapped resource has been closed (the process
+    /// exited). The scheduler reaps closed hosts from its drive registry.
+    fn is_closed(&self) -> bool;
+}
+
+impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
+    fn pid(&self) -> &ErlPid {
+        RustProcessHost::pid(self)
+    }
+
+    fn drive(&mut self, table: &mut ProcessTable) {
+        // Discard inline replies: supervised hosts reply over HostOp::Reply.
+        let _ = RustProcessHost::drive(self, table);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.is_resource_closed()
+    }
+}
+
 impl<T: RustProcess> RustProcessHost<T> {
     /// Construct a host for a process that has already been registered in
     /// the process table.

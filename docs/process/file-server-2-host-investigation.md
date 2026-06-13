@@ -1,5 +1,37 @@
 # `file_server_2` host seam -- investigation (2026-06-12)
 
+## UPDATE (2026-06-13): the seam + the install path landed
+
+The `NodeSubstrate`-over-`ProcessTable` seam this doc called for was built
+(ADR 0015 C1-C12; `SupervisedFileHost` + the round-trip test). This session
+closed the *remaining* integration gap below it: **nothing drove the supervised
+host's mailbox under the scheduler run loop**, so a real boot still raised
+`noproc` (reproduced via `net_adm_host_file_probe` un-ignored). What landed:
+
+- `dreamvm-rust-process::DriveRustProcess` -- an object-safe drive surface
+  erasing `RustProcessHost<T>` so the scheduler can hold a heterogeneous host
+  set.
+- `dreamvm-sched`: `SchedulerIo::rust_hosts: Vec<Box<dyn DriveRustProcess>>`,
+  `Scheduler::install_rust_host`, and a `run_one` `drive_rust_hosts` pass
+  (alongside `drain_host_ops`) that flushes each host's mailbox each slot and
+  reaps exited hosts. No-op when no host is installed (byte-identical at N=1).
+- `dreamvm-host-runtime::install_file_server_2` -- the new -> `spawn_rust_process`
+  -> `start` -> `install_rust_host` convenience (the one production
+  host-runtime(8) -> sched(7) downward edge).
+- Proof: `crates/dreamvm-host-runtime/tests/file_server_2_boot_install.rs` --
+  a `gen_server:call`-shaped `{read_file, Name}` served under the scheduler's
+  *own* `run_one` (no manual `host.drive`), no mocks, real `std::fs` sandbox.
+
+**The remaining Chain-A chain** (now the sharpened backlog entry): (1) the
+`{open, Name, Modes}` -> `file_io_server` Pid streaming path (erly's host does
+not decode `{open}`, so a streaming caller HANGS -- this gates
+`net_adm:host_file`, `file:path_consult/2`, `dets`); (2) wire
+`install_file_server_2` into the daemon/CLI boot so production runs have a live
+`file_server_2`; (3) un-ignore the gated probes. See `docs/process/backlog.md`
+*Application / OTP -> Chain A remainder*.
+
+---
+
 ## Verdict
 
 **Investigation exit taken.** The `SupervisedFileHost` adapter cannot be

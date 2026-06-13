@@ -75,7 +75,9 @@ use std::sync::mpsc::Sender as StdSender;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
@@ -199,6 +201,80 @@ impl SupervisedFileHost {
             inbound.rx, host_op_tx, pid_gen, atom_table, root, config,
         ));
     }
+}
+
+/// Boot `file_server_2` into a live [`Scheduler`] end-to-end (ADR 0015 host seam).
+///
+/// Performs the full `SupervisedFileHost::new` -> `spawn_rust_process` ->
+/// [`SupervisedFileHost::start`] -> `Scheduler::install_rust_host` sequence so a
+/// booted scheduler has a `file_server_2` that actually serves
+/// `gen_server:call(file_server_2, Req)` under the normal `run_one` loop. The
+/// scheduler drives the supervisor's mailbox each slot (its `drive_rust_hosts`
+/// pass), forwarding each inbound `'$gen_call'` envelope to the drive task,
+/// which serves the request against `root` and replies via the `HostOp::Reply`
+/// channel the scheduler drains.
+///
+/// This closes the Chain-A `file_server_2` gate at the boot level: before it,
+/// the host adapter existed and round-tripped in a hand-driven test, but nothing
+/// wired it into a scheduler's per-slot drive, so OTP code reaching
+/// `file_server_2` raised `noproc` (the name was never registered).
+///
+/// # The `dreamvm-sched` edge
+///
+/// This is the one production `dreamvm-host-runtime` (layer 8) ->
+/// `dreamvm-sched` (layer 7) edge: a *downward*, acyclic edge (the scheduler
+/// does not name host-runtime). The crate's other host adapters stay
+/// scheduler-agnostic (they only push onto the `HostOp` channel); this install
+/// helper is the deliberate exception because booting a host fundamentally needs
+/// the `Scheduler` it installs into.
+///
+/// `root` is the sandbox the host serves files from; `config` gates writes
+/// (`FileHostConfig::default()` is read-only). `runtime` is the tokio handle the
+/// drive task runs on -- it must outlive the scheduler and be multi-threaded so
+/// the host task makes progress concurrently with the synchronous `run_one`
+/// driver.
+///
+/// Returns the supervisor pid `file_server_2` is registered to. The caller must
+/// run at least one scheduler slot after this for the `HostOp::Register` to
+/// drain and the name to resolve via `whereis_name`.
+///
+/// # Request surface (and the open follow-on)
+///
+/// The erly `FileHost` serves the direct `file_server_2` ops -- `read_file`,
+/// `read_file_info`, `read_link_info`, `read_link`, `list_dir`, `get_cwd`,
+/// `write_file`, `delete`, `rename`, `make_dir`, `del_dir`, the link ops. It
+/// does **not** yet serve `{open, Name, Modes}` (the `file_io_server` Pid-device
+/// streaming path): an `{open, ...}` request decodes to no `FileRequest`, and
+/// OTP's `gen_server` default returns `{noreply, State}` -- so a caller that
+/// needs streaming I/O (`file:path_consult/2`, `file:open/2` -> Pid) would hang.
+/// That is a separate, larger arc tracked in the Chain-A backlog entry.
+pub fn install_file_server_2(
+    sched: &mut Scheduler,
+    root: FileRoot,
+    config: FileHostConfig,
+    runtime: &Handle,
+) -> ErlPid {
+    let (supervised, inbound) = SupervisedFileHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedFileHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // Push-only host: answers reads from the Tx snapshot (ADR 0015 C10).
+            query_tx: None,
+        },
+        root,
+        config,
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    supervisor_pid
 }
 
 impl Drop for SupervisedFileHost {

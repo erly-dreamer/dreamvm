@@ -983,6 +983,42 @@ impl Scheduler {
     }
 
     // -----------------------------------------------------------------------
+    // drive_rust_hosts -- supervised erly host mailbox forwarding (ADR 0015)
+    // -----------------------------------------------------------------------
+
+    /// Drive every installed supervised host's mailbox once, then reap any host
+    /// whose process has exited.
+    ///
+    /// This is the scheduler-side half of the ADR 0015 host seam that lets a
+    /// `gen_server:call(file_server_2, Req)` complete under the normal run
+    /// loop. A DREAM caller's call enqueues a `'$gen_call'` envelope into the
+    /// host's `ProcessTable` mailbox (via name resolution + `ProcessTable::send`);
+    /// `DriveRustProcess::drive` flushes that mailbox through the host's
+    /// `handle_message`, which forwards the envelope to the host's tokio drive
+    /// task. The task serves the request and pushes a `HostOp::Reply`, which the
+    /// adjacent `drain_host_ops` delivers into the caller's mailbox. Without
+    /// this drive the envelope would sit in the host mailbox forever and the
+    /// caller would hang -- the exact reason `file_server_2` never booted
+    /// end-to-end before the host registry landed.
+    ///
+    /// Ordered alongside `drain_host_ops` in the `run_one` prologue. Empty for
+    /// every scheduler that installs no host, so this is a no-op there.
+    pub(super) fn drive_rust_hosts(&mut self) {
+        if self.io.rust_hosts.is_empty() {
+            return;
+        }
+        // Sibling-field borrow split: the hosts vec and the table are distinct
+        // fields, so driving each host with `&mut self.table` is sound.
+        for host in &mut self.io.rust_hosts {
+            host.drive(&mut self.table);
+        }
+        // Reap exited hosts (their RustProcess resource is closed). Dropping the
+        // boxed host fires the file/io host's inbound-channel close, ending the
+        // tokio drive task -- the lifecycle tie the host's Drop documents.
+        self.io.rust_hosts.retain(|host| !host.is_closed());
+    }
+
+    // -----------------------------------------------------------------------
     // drain_substrate_queries -- authoritative-read hatch (ADR 0015 C10)
     // -----------------------------------------------------------------------
 

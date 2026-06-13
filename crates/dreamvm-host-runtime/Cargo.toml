@@ -26,6 +26,14 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-process = { path = "../dreamvm-process" }
+# The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
+# boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
+# start + install_rust_host). Downward + acyclic (sched does not name
+# host-runtime) -- verified by `cargo xtask check-layers`. Every other host
+# adapter stays scheduler-agnostic (push-only over the HostOp channel); the
+# install helper is the deliberate exception, since booting a host needs the
+# Scheduler it installs into.
+dreamvm-sched = { path = "../dreamvm-sched" }
 # The host scope server being adapted, plus the erly types its API speaks
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
 erly-pg-host-tokio = { workspace = true }
@@ -62,14 +70,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # C3 round-trip test: a real on-disk sandbox root for the file_server_2 host
 # (no mocking; the host runs std::fs against a TempDir).
 tempfile = { workspace = true }
-# C3 round-trip test: drives the REAL scheduler `drain_host_ops` (C2) so the
-# HostOp::Reply lands in the caller's mailbox + unparks it end-to-end. A
-# dev-dependency only (exempt from check-layers per ADR 0001; the 8->7 edge is
-# downward regardless). Production never edges host-runtime -> sched: the
-# scheduler drains the HostOp channel, the consumer-side edge.
-# (dreamvm-process / dreamvm-term / dreamvm-rust-process / erly-symbols are
-# already normal deps; only sched + its BifTable input are added here.)
-dreamvm-sched = { path = "../dreamvm-sched" }
+# The C3/boot round-trip tests drive the REAL scheduler. `dreamvm-sched` is now
+# a normal dependency (see `install_file_server_2`), so it is not repeated here.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Reading the round-trip reply out of the caller's mailbox (RecvResult).
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }

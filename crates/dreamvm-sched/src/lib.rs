@@ -1122,6 +1122,23 @@ impl Scheduler {
         self.io.host_op_tx.clone()
     }
 
+    /// Install a supervised erly host so the scheduler drives its mailbox each
+    /// slot (ADR 0015 host seam).
+    ///
+    /// `host` is the `RustProcessHost<T>` returned by `spawn_rust_process`,
+    /// erased to [`dreamvm_rust_process::DriveRustProcess`]. After this call,
+    /// every `run_one` flushes the host's `ProcessTable` mailbox through its
+    /// `handle_message` (forwarding any queued `'$gen_call'` envelope to the
+    /// host's drive task) and reaps the host once its process exits.
+    ///
+    /// This is the generic seam; the `file_server_2`-specific wiring (build the
+    /// `SupervisedFileHost`, `spawn_rust_process` it, register the name, start
+    /// the drive task, then `install_rust_host`) lives in `dreamvm-host-runtime`
+    /// (layer 8), which knows both the host adapter and the `Scheduler`.
+    pub fn install_rust_host(&mut self, host: Box<dyn dreamvm_rust_process::DriveRustProcess>) {
+        self.io.rust_hosts.push(host);
+    }
+
     /// Clone this scheduler's authoritative-read query sender (ADR 0015 C10).
     ///
     /// The request/reply mirror of [`Self::host_op_sender`]: a host needing an
@@ -4354,6 +4371,70 @@ mod tests {
         assert!(
             matches!(result, RunResult::Drained),
             "empty HostOp channel must not perturb the Drained outcome; got {result:?}"
+        );
+    }
+
+    /// An installed supervised host (ADR 0015 host seam) has its `ProcessTable`
+    /// mailbox flushed through `handle_message` once per `run_one`.
+    ///
+    /// This is the generic seam the `file_server_2` boot relies on: without the
+    /// per-slot `drive_rust_hosts`, a `'$gen_call'` envelope a caller enqueued
+    /// into a host's mailbox would sit there forever. The concrete file host is
+    /// proven end-to-end in `crates/dreamvm/tests/file_server_2_boot_probe.rs`;
+    /// this asserts the scheduler-level wiring with a minimal recording host.
+    #[test]
+    fn installed_rust_host_mailbox_is_driven_each_slot() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+        /// Records how many messages it has been handed.
+        struct Recorder {
+            seen: Arc<AtomicUsize>,
+        }
+        impl RustProcess for Recorder {
+            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        // Keep a `Mutex<()>` only to prove `Box<dyn DriveRustProcess>` is `Send`
+        // (the trait bound the scheduler relies on for N>1).
+        let _send_marker: Mutex<()> = Mutex::new(());
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (host_pid, host) = spawn_rust_process(
+            Recorder {
+                seen: Arc::clone(&seen),
+            },
+            SpawnOpts::default(),
+            sched.process_table_mut(),
+        );
+        sched.install_rust_host(Box::new(host));
+
+        // Enqueue two messages into the host's mailbox (what a caller's send
+        // does after resolving the host's registered name).
+        assert!(
+            sched
+                .process_table_mut()
+                .send(&host_pid, dreamvm_term::Term::int(1))
+        );
+        assert!(
+            sched
+                .process_table_mut()
+                .send(&host_pid, dreamvm_term::Term::int(2))
+        );
+
+        let _ = sched.run_one();
+
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            2,
+            "drive_rust_hosts must flush all queued mailbox messages through handle_message"
         );
     }
 

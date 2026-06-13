@@ -275,6 +275,16 @@ impl Scheduler {
         // check -- same slot-boundary contract as drain_dist_inbox above.
         self.drain_host_ops();
 
+        // Drive each installed supervised erly host (ADR 0015 host seam): flush
+        // its ProcessTable mailbox so a `gen_server:call(file_server_2, Req)`
+        // envelope is forwarded to the host (which serves it on its tokio drive
+        // task and pushes a HostOp::Reply the *next* drain_host_ops delivers).
+        // Ordered right after drain_host_ops so a reply produced last slot is
+        // already in the caller's mailbox before this slot forwards new calls.
+        // No-op (early return) when no host is installed, so byte-identical at
+        // N=1 for every non-host scheduler.
+        self.drive_rust_hosts();
+
         // Drain the authoritative-read query channel (ADR 0015 C10): answer
         // each host `is_process_alive` / `whereis` query against the
         // ProcessTable and reply over its one-shot. The request/reply mirror of

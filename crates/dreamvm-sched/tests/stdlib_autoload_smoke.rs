@@ -529,18 +529,13 @@ fn sets_smoke() {
 /// `xmerl` smoke: `xmerl_scan:string/1` on a minimal XML fragment.
 ///
 /// xmerl auto-loads many helper modules (`xmerl_scan`, `xmerl_lib`, etc.).
-/// `xmerl_scan` calls `file:get_cwd/0` early in its initialisation, which
-/// routes to `gen_server:call(file_server_2, get_cwd)`. The `file_server_2`
-/// gen_server is not started in a bare scheduler test (it is a supervised
-/// kernel process that requires the full OTP kernel/stdlib app chain).
-///
-/// Root cause: Chain F (file_server_2 registered process) must be running
-/// for any module that uses `file:*` functions. The test scheduler has no
-/// `file_server_2`. Backlog: `file_server_2` registered process.
-///
-/// Unignore when `file_server_2` is started in the test scheduler.
+/// `xmerl_scan` calls `file:get_cwd/0` early in its initialisation. In OTP
+/// that routes to `gen_server:call(file_server_2, get_cwd)`, but DREAM's
+/// `dispatch_file_bif` intercept short-circuits `file:get_cwd/0` to the native
+/// `prim_file:get_cwd/0` BIF, so it never reaches `file_server_2`. With that
+/// intercept in place the dependency this test's old `#[ignore]` named is gone,
+/// and the xmerl autoload + scan path runs to completion in a bare scheduler.
 #[test]
-#[ignore = "xmerl_scan calls file:get_cwd/0 which needs file_server_2 (Chain F not in test sched)"]
 fn xmerl_smoke() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");

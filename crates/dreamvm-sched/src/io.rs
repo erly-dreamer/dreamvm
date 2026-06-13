@@ -25,6 +25,7 @@ use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_rust_process::DriveRustProcess;
 
 use crate::NoprocReply;
 
@@ -194,6 +195,22 @@ pub struct SchedulerIo {
     /// postpone the halt forever (OTP guarantees the halt via force-kill in
     /// `shutdown_pids`).
     pub halt_drain: Option<HaltDrain>,
+
+    /// Supervised erly hosts the scheduler drives each slot (ADR 0015 host seam).
+    ///
+    /// Each entry is a `RustProcessHost<T>` erased to [`DriveRustProcess`]: the
+    /// `file_server_2` file host, the global name server, an io device, and so
+    /// on. `run_one` calls `drive` on each one (ordered alongside
+    /// `drain_host_ops`) so a `'$gen_call'` envelope a DREAM caller enqueued
+    /// into the host's `ProcessTable` mailbox is forwarded to the host -- the
+    /// missing half that lets `file_server_2` actually serve calls under the
+    /// scheduler's normal run loop, not just in a hand-driven integration test.
+    ///
+    /// Empty for every scheduler that installs no host (every current test but
+    /// the host-seam ones), so the per-slot drive is a no-op and behaviour is
+    /// byte-identical. Closed hosts (the process exited) are reaped from the
+    /// vector by `run_one`.
+    pub rust_hosts: Vec<Box<dyn DriveRustProcess>>,
 }
 
 /// An `init:stop`-requested halt draining toward quiescence.
@@ -227,6 +244,7 @@ impl SchedulerIo {
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             halt_drain: None,
+            rust_hosts: Vec::new(),
         }
     }
 }

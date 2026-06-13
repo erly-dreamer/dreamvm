@@ -68,7 +68,7 @@ pub use command::{HostCommand, HostEvent, PgOutbound};
 // spawn requests onto.
 pub use erpc_host::{ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost};
 pub use error::HostRuntimeError;
-pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost};
+pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2};
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost};
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
 pub use io_host::{IoHostInbound, SupervisedIoHost};

@@ -187,12 +187,43 @@ inputs bundled as a `SubstrateWiring { host_op_tx, pid_gen, atom_table }` (the
 GC drop hook) drops the inbound sender, so the drive loop's `recv().await`
 returns `None` and the task ends -- the same lifecycle tie as `SupervisedPgHost`.
 
-**No `dreamvm-sched` runtime dep.** As with the pg bridge, the scheduler
-*drains* the `HostOp` channel (consumer-side edge); `dreamvm-host-runtime`
-never names `dreamvm-sched` as a runtime dep. The C3 round-trip test
-(`tests/file_server_2_roundtrip.rs`) does take `dreamvm-sched` as a
-**dev-dependency** to drive the real `drain_host_ops` end-to-end (dev-deps are
-exempt from `check-layers`; the 8->7 edge is downward regardless).
+#### C3-install -- booting the host into a live `Scheduler`: LANDED (2026-06-13)
+
+C3 built the host adapter and proved it with a hand-driven `host.drive` in the
+round-trip test. The missing integration half -- *the scheduler driving the
+supervised host's mailbox each slot* -- landed here, closing the Chain-A
+`file_server_2` boot gate at the runtime level:
+
+- **`dreamvm-rust-process::DriveRustProcess`** -- an object-safe drive surface
+  (`pid` / `drive(&mut ProcessTable)` / `is_closed`) erasing
+  `RustProcessHost<T>`, so the scheduler can hold a heterogeneous set of hosts
+  (file / global / io / ...) in one collection.
+- **`dreamvm-sched`** -- `SchedulerIo::rust_hosts: Vec<Box<dyn DriveRustProcess>>`,
+  `Scheduler::install_rust_host`, and a `run_one` `drive_rust_hosts` pass
+  (ordered alongside `drain_host_ops`) that flushes each installed host's
+  mailbox through `handle_message` and reaps exited hosts. Early-returns when no
+  host is installed, so behaviour is byte-identical at N=1 for every non-host
+  scheduler.
+- **`install_file_server_2`** (`src/file_host.rs`) -- the new ->
+  `spawn_rust_process` -> `start` -> `install_rust_host` convenience that boots
+  the file host into a `Scheduler`. This is the **one production
+  `dreamvm-host-runtime`(8) -> `dreamvm-sched`(7) edge**: downward and acyclic
+  (sched does not name host-runtime), verified by `check-layers`. Every other
+  host adapter stays scheduler-agnostic (push-only over the `HostOp` channel);
+  this install helper is the deliberate exception, since *booting* a host needs
+  the `Scheduler` it installs into. Proof:
+  `tests/file_server_2_boot_install.rs` serves a `gen_server:call`-shaped
+  `{read_file, Name}` under the scheduler's own `run_one` (no manual
+  `host.drive`), no mocks, real `std::fs` sandbox.
+
+**The open follow-on (Chain-A remainder).** The erly `FileHost` serves the
+direct ops (`read_file` / `get_cwd` / `list_dir` / `write_file` / stat / dir /
+link); it does **not** serve `{open, Name, Modes}` -> a `file_io_server` Pid, so
+a streaming caller (`file:path_consult/2`, `file:open/2` -> Pid,
+`net_adm:host_file/0`, `dets`) decodes to `{noreply, State}` and *hangs*. That
+streaming device + wiring `install_file_server_2` into the daemon/CLI boot are
+the concrete next chunks -- see `docs/process/backlog.md` *Chain A remainder*
+and `docs/process/file-server-2-host-investigation.md`.
 
 #### C4 -- real-`.beam` differential: LANDED (with a scope correction)
 

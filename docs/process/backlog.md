@@ -486,16 +486,47 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Application / OTP
 
-- **Chain A remainder (#36) -- OTP `application_controller` proper
-  boot.** Remaining for true AC boot parity:
-  - The env-seed-after-AC probe (`test/daemon/probe_env_seed_after_ac`)
-    is `#[ignore]`d; un-ignore once `file_server_2` runs in test
-    harnesses (the probe exercises the seed-after-boot ordering
-    which requires a running AC environment).
-  - `file_server_2` full boot via AC (Chain A prerequisite for
-    many downstream items). Host-seam design DECIDED:
-    `docs/design/node-substrate-over-process-table.md` + ADR 0015
-    (the `NodeSubstrate`-over-`ProcessTable` keystone the host registers on).
+- **Chain A remainder (#36) -- `file_server_2` boot, the precise
+  remaining chain.** The host SEAM (ADR 0015) and the *install* seam
+  both landed: the scheduler now owns + drives supervised erly hosts
+  each slot (`Scheduler::install_rust_host` +
+  `SchedulerIo::rust_hosts` + the `run_one` `drive_rust_hosts` pass,
+  `dreamvm-rust-process::DriveRustProcess`), and
+  `dreamvm_host_runtime::install_file_server_2` boots the file host
+  into a live `Scheduler` so a `gen_server:call(file_server_2, Req)`
+  is served under the normal run loop (proven by
+  `crates/dreamvm-host-runtime/tests/file_server_2_boot_install.rs`).
+  The reproduced pre-fix block was a `noproc` -- the name was never
+  registered because nothing installed the host. The concrete next
+  chunks, in order:
+  1. **`{open, Name, Modes}` -> `file_io_server` Pid (the streaming
+     gap).** erly's `FileHost::decode_request` does NOT decode
+     `{open, ...}` (it serves whole-file/stat/dir ops only), so an
+     `{open, ...}` gen_call gets `{noreply, State}` and a caller
+     *hangs*. This is the single blocker for `file:path_consult/2`,
+     `file:open/2` -> Pid, `net_adm:host_file/0`, and `dets`. Needs:
+     (a) erly-side -- a `FileRequest::Open` variant + a `file_io_server`
+     device the host spawns and replies `{ok, IoPid}` (route to the
+     erly agent-pool, NOT a fork); OR (b) a DREAM-side `file_io_server`
+     `RustProcess` device installed alongside the file host. Decide the
+     boundary at the chunk (erly-first per the boundary doctrine). The
+     earlier 2026-06-06 native-BIF `file_io_server` work
+     (`docs/process/file-server-2-investigation.md`, B3 + the
+     `io:get_line` deadlock residue) is prior art for the device
+     protocol.
+  2. **Wire `install_file_server_2` into the daemon/CLI boot path**
+     (`dreamvm-cli` / the node coordinator) so a real `dream` run has a
+     live `file_server_2`, sandboxed at the node's `$ROOT` (or cwd).
+     Today only tests install it; production boot does not.
+  3. **Un-ignore the gated probes once 1+2 land:**
+     `crates/dreamvm/tests/net_adm_host_file_probe.rs` (needs `{open}`
+     + the `HOME` wiring), `crates/dreamvm/tests/file_io_server_probe.rs`,
+     and the env-seed-after-AC probe
+     (`test/daemon/probe_env_seed_after_ac`).
+  - NOTE: `file:get_cwd/0`, `file:read_file/1`, etc. are intercepted
+    natively by `dispatch_file_bif` and never reach `file_server_2`, so
+    the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
+    passes WITHOUT the host (its stale `#[ignore]` was removed).
 - **`global` module** auto-loads and runs through interp unchanged.
   Remaining blockers for full single-node smoke: Chain A AC proper
   boot needed for auto-start through kernel supervisor. Multi-node

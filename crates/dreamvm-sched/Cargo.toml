@@ -51,6 +51,14 @@ dreamvm-timer = { path = "../dreamvm-timer" }
 # NOT name dreamvm-sched), so the same-layer DAG stays acyclic -- verified by
 # `cargo xtask check-layers`.
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+# ADR 0015 host seam: the scheduler owns + drives the supervised erly hosts
+# (file_server_2 file host, global name server, io device, ...) as
+# `Box<dyn DriveRustProcess>` so a `gen_server:call(<host>, Req)` envelope in
+# the host's mailbox is forwarded to the host each slot. Same layer (7);
+# downward-only edge (dreamvm-rust-process depends on process/mailbox/gc, all
+# below 7, and does NOT name dreamvm-sched), so the same-layer DAG stays
+# acyclic -- verified by `cargo xtask check-layers`.
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
 # directives into DREAM Terms before spawning. Now unconditional (ADR 0012:
 # the OTP path is the only path; the otp-interp-boot feature gate is gone).
