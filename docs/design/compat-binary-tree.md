@@ -389,11 +389,13 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    <args>` and run it through `run_as_erl`, consuming OTP's `escript.beam`
    (ADR 0012). Source / beam / archive (basename + `-escript main`) all match
    OTP-29 stdout + exit code (`tests/dream_escript_run.rs`). *Unblocks:*
-   `rebar3` (it IS an escript -- now launches end-to-end into rebar3's own
-   code; `erlang:phash/2` landed, next cliff is `{badmatch,undefined}` in
-   `rebar3:run_aux/2`), Gleam's escript shell-outs, any escript-packaged tool.
-4. **CB-3 Elixir release-bundle boot.** **LAUNCHER DONE; BOOT REACHABLE BUT
-   PERF-BLOCKED.** `elixir`/`iex` are now dedicated launchers
+   `rebar3` (it IS an escript -- now runs to completion: `rebar 3.25.1 on
+   Erlang/OTP 29 Erts 17.0.1`, exit 0, ~12s wall post-O(1)-call-win vs ~90s
+   prior; C BEAM is 0.15s; see POST-O(1)-WIN note in
+   `docs/process/rebar3-empirical-investigation.md`), Gleam's escript
+   shell-outs, any escript-packaged tool.
+4. **CB-3 Elixir release-bundle boot.** **LAUNCHER DONE; ELIXIR BOOTS
+   (IO.puts completes); THROUGHPUT-CONSTRAINED (11s vs 0.2s C BEAM).** `elixir`/`iex` are now dedicated launchers
    (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through
    `OTP_SHIM_NAMES` members. `elixir` assembles `-noshell -boot no_dot_erlang
    -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
@@ -422,11 +424,29 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    `#[ignore]`d-with-reason and flips green once the dispatch loop is fast
    enough to boot Elixir within budget.
 
-   **Concrete next step for CB-3:** lift the dispatch loop (the headline v0.6
-   perf lever -- same root as the sieve/ring/gen_server throughput work). No
-   launcher, code-path, or BIF gap remains on the Elixir boot path that the
-   smoke surfaced; the wall is throughput. After that: un-ignore the DoD test,
-   then add the `mix` launcher (`elixir -S mix`) and the `iex -S mix` flow.
+   **POST-O(1)-WIN RE-PROBE (2026-06-13, 4G / 120s cap, release build):**
+   `dream elixir -e 'IO.puts(:ok)'` **COMPLETES** -- "ok" printed, exit 0,
+   wall time 11.2s. This is a correctness milestone: Elixir boots end-to-end
+   on DREAM. C BEAM does the equivalent `elixir -e 'IO.puts(:ok)'` in ~0.2s;
+   DREAM is ~56x slower. The OOM at 3G / 2s is gone; the residual wall is
+   pure throughput. The DoD test (`dream_elixir_io_puts_matches_system`)
+   remains `#[ignore]`d pending the throughput lift -- it needs <30s to flip.
+
+   Memory: 4G virtual cap is not hit; peak RSS under 400MB for the 11s run.
+
+   **Concrete next step for CB-3:** lift the intra-module interpreter
+   throughput (the headline v0.6 perf lever). Profiling evidence (see
+   `docs/process/rebar3-empirical-investigation.md` POST-O(1)-WIN section):
+   - Raw intra-module throughput: fib(35) 3.1s DREAM vs 0.15s C BEAM (~20x).
+   - Hot path: `erl_scan`/`erl_parse` during Elixir app loading (identical to
+     rebar3's `.app` parse path). Largest single gap: 0.75s in `erl_scan` with
+     no cross-module dispatch events.
+   - Sub-levers: (1) cons-spine clone O(n) elimination (`term_to_vec` takes
+     `&Term` and clones; should take `Term` by move); (2) `eval_operand`
+     bounds-check elision for the hot register-read path.
+   No launcher, code-path, or BIF gap remains; the wall is throughput only.
+   After that: un-ignore the DoD test, then add the `mix` launcher
+   (`elixir -S mix`) and the `iex -S mix` flow.
    *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6 acceptance
    first-day flow).
 

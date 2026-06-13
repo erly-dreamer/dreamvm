@@ -7,11 +7,12 @@
      and the run_aux/2 {badmatch,undefined} (erl_prim_loader:read_file/1
      archive serving). `dream escript rebar3 version` runs to completion
      (rebar 3.25.1 on Erlang/OTP 29).
-     Remaining open: a PERF cliff (app-load erl_scan loop, ~90s for
-     `version`), open_port use_stdio (cliff 5), inets/httpc for online
-     dep fetch (cliff 6), io_server Phases B-D for rebar3 shell (cliff 7,
-     Phase C landed but interactive REPL may need more work), zip
-     compressed mode (cliff 9). Verified current for the open items. -->
+     Remaining open: a PERF cliff (intra-module opcode throughput +
+     cons-spine clone cost, now ~12s for `version` post-O(1)-call-win),
+     open_port use_stdio (cliff 5), inets/httpc for online dep fetch
+     (cliff 6), io_server Phases B-D for rebar3 shell (cliff 7, Phase C
+     landed but interactive REPL may need more work), zip compressed mode
+     (cliff 9). Verified current for the open items. -->
 <!-- Groomed: 2026-06-13 -->
 
 **STATUS: PARTIAL (verified current for open items)**
@@ -94,6 +95,79 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
   `DREAM_LOG=dreamvm_interp::dispatch=trace` to confirm the hot loop; the fix
   belongs in the interpreter dispatch fast-path, not in a new BIF. No
   correctness gap remains in the `rebar3 version` path.
+
+- **POST-O(1)-WIN RE-PROBE (2026-06-13).** The O(1) cross-module call-resolution
+  win (per-call O(n) function scan -> per-module lazy cache) dropped `rebar3
+  version` from ~90s to ~12s (~7.5x speedup, measured 3 runs: 12.2s / 12.0s /
+  12.1s). C BEAM does the same command in 0.15s. The 12s remaining is ~80x slower
+  than C BEAM.
+
+  **Dispatch trace analysis (15,903 cross-module dispatch events over 11.6s):**
+
+  Top cross-module calls by module:
+  - `erl_anno` [user_module]: 2,504 calls, attributed 4.8s of inter-call time
+  - `providers` [user_module]: 1,722 calls, attributed 3.3s
+  - `proplists` [user_module]: 494 calls, 0.9s
+  - `lists` [user_module]: misc, 0.6s
+
+  However, direct measurement of `erl_anno:new/1` execution time (dispatch
+  event -> next event) shows p50=3µs, p90=15µs per call. The attributed
+  seconds are inter-call gaps that include INTRA-MODULE work before the next
+  logged dispatch event, not dispatch overhead itself.
+
+  The largest single gap is 0.75s INSIDE `erl_scan` (ip=416 returns to
+  `erl_parse:parse_term/1`) -- 750ms of intra-module bytecode execution without
+  a single cross-module dispatch event. Multiple 60-80ms gaps follow
+  `erl_anno:location/1` returns into `erl_parse` at ip=7623 (the scanner
+  annotation loop). `erl_parse.beam` is 687KB; `erl_scan.beam` is 110KB.
+  These are the hot modules during `application:load/1`'s `.app` file parsing.
+
+  **Identified bottlenecks (priority order):**
+
+  1. **Intra-module opcode throughput (the primary bottleneck).** fib(35)
+     (pure intra-module, no cross-module calls) takes 3.1s on DREAM vs 0.15s
+     C BEAM (~20x slower on raw compute). The dispatch loop's `match` on
+     `Instruction` variants, `eval_operand` bounds checks, and per-opcode
+     `Term::clone()` all contribute. The `dispatch_instr` match has 457 arms.
+
+  2. **Cons-spine clone cost.** `Term::clone()` for a list (`TAG_CONS`)
+     rebuilds the entire cons spine (O(n) allocation): `clone_word` at
+     `tagged.rs:715-731` walks the spine collecting heads and calls `cons_alloc`
+     per element. `lists:reverse/1` (1,649 cross-module calls) and
+     `term_to_vec` (called by most list BIFs, including `lists:reverse` itself
+     at `construction.rs:18`: `let mut cur: Term = list.clone()`) each trigger
+     a full spine clone. Under the default slab-pool cons allocator this is
+     fast per-cell but still O(n) allocations.
+
+  3. **`erl_scan`/`erl_parse` are the hot workload.** rebar3 loads ~32+
+     dependency `.app` files; each goes through
+     `erl_prim_loader:read_file/1` -> `prim_consult` -> `erl_scan:string/1`
+     -> `erl_parse:parse_term/1`. This chain runs entirely in DREAM's
+     interpreter; C BEAM runs it in native code. The ~80x gap is the raw
+     interpreter throughput gap, not a missing optimization in the dispatch
+     table.
+
+  **NEXT DOMINANT LEVER: intra-module interpreter throughput.** The call
+  resolution win addressed the per-callsite overhead for cross-module calls;
+  the next 10x must come from the intra-module opcode loop itself. Two concrete
+  sub-levers:
+
+  - **Eval_operand elision.** `eval_operand` clones the `Term` and does a
+    bounds check on every register read. For immediates (small integers, atoms
+    -- the common case in `erl_scan`/`erl_anno`), `Term::clone()` is a word
+    copy, but the bounds check is still a branch. An `unsafe` fast path
+    gated behind ADR 0009 (>=20% criterion gate) could eliminate the check for
+    known-valid IPs.
+
+  - **Cons-clone O(n) elimination.** `term_to_vec` immediately clones the
+    list (`list.clone()`) then destructs it. Passing the list by destructuring
+    (iterating `into_repr_owned` without cloning) would eliminate the O(n)
+    allocation. Backlog: `term_to_vec` should take `Term` by value (move), not
+    `&Term` (clone). Similarly `lists:reverse` could avoid rebuilding the spine
+    on the clone by operating on a raw iterator.
+
+  See backlog entry: "interp: intra-module throughput (cons-clone + eval_operand
+  fast path)" for the sequencing.
 
 ---
 

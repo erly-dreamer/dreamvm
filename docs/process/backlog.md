@@ -631,9 +631,18 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   win grows with module size. The unconditional per-call `target_module` /
   `target_function` `AtomIndex` clones were also deferred off the dispatched
   fast path. Behaviour identical (BEAM-compat; all interp + cross-module
-  oracle suites green). Complementary to the fib-targeted `Term`-rep /
-  `cur_module`-Arc levers (`dispatch-loop-profile-2026-06-12.md`); the boot
-  cliff is not fully closed (memory + Term-rep remain), so this entry stays.
+  oracle suites green). **Re-measured post-win (2026-06-13):** rebar3 version
+  90s -> 12s (~7.5x), Elixir `IO.puts(:ok)` COMPLETES (was OOM at 3G; now
+  11.2s). Both still ~60-80x behind C BEAM. **Next dominant lever: intra-module
+  opcode throughput.** Profiled: (1) cons-spine clone O(n) -- `term_to_vec`
+  clones the list before destructuring (`construction.rs:18`: `list.clone()`);
+  fix: take `Term` by move. (2) `eval_operand` bounds check per register read.
+  fib(35) baseline: DREAM 3.1s / C BEAM 0.15s (~20x raw compute gap). The hot
+  workload is `erl_scan`/`erl_parse` during `.app` file parsing (687KB
+  `erl_parse.beam`); largest single intra-module gap: 0.75s in `erl_scan`
+  between two cross-module dispatch events. See
+  `docs/process/rebar3-empirical-investigation.md` POST-O(1)-WIN section for
+  full profile.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity
