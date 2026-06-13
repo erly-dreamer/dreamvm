@@ -1,5 +1,23 @@
 # Phoenix.Tracker.Shard noproc Race -- Investigation Findings
 
+<!-- STATUS: RESOLVED -->
+<!-- Fix A (DREAM-side name-registration ordering guarantee) was applied by
+     commit "sched: close tracker-noproc race via front-of-queue spawn
+     ordering". The acceptance test g1b_liveview_mounts_over_https passes
+     without relying on the retry budget as the load-bearing mechanism. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+Fix A (front-of-queue spawn ordering) was applied by commit "sched: close
+tracker-noproc race via front-of-queue spawn ordering". The
+`g1b_liveview_mounts_over_https` acceptance test passes in the 3-daemon
+cluster. The retry loop in `cluster.rs` remains as a belt-and-suspenders
+guard but is no longer the load-bearing mechanism. Investigation body is
+preserved as archaeology explaining the race mechanism.
+
+---
+
 Backlog entry: "Cluster ops" section, `Phoenix.Tracker.Shard noproc race in 3-daemon cluster`
   (#tr-1 / #tr-2).
 

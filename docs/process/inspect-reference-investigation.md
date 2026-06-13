@@ -1,5 +1,29 @@
 # Inspect.Reference ArgumentError -- investigation brief
 
+<!-- STATUS: RESOLVED -->
+<!-- Production trigger (prim_tty cascade -> logger crash translator ->
+     Inspect.Reference) closed by prim_tty intercept (referenced in doc as
+     "07cae2d"). The ref_to_list format divergence (channel_no ordering) was
+     fixed by commits "bif(#76): ref_to_list -- align with Elixir
+     Inspect.Reference shape" and "bif: fix ref_to_list / pid_to_list /
+     port_to_list to emit numeric channel_no". The latent codepoint-overflow
+     for non-ASCII node names is a residual BEAM-compat item tracked in the
+     backlog. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (production trigger + format divergence both closed)**
+
+The production trigger was closed by the prim_tty cascade silence commit
+(documented below as "07cae2d"). The underlying `ref_to_list` format
+divergence (literal node name vs OTP's numeric channel_no, and ID ordering)
+was subsequently fixed by commits "bif(#76): ref_to_list -- align with
+Elixir Inspect.Reference shape" and "bif: fix ref_to_list / pid_to_list /
+port_to_list to emit numeric channel_no". The remaining non-ASCII codepoint
+overflow is a low-priority BEAM-compat residual in the backlog. No active
+open work on this investigation.
+
+---
+
 **Date**: 2026-06-05  
 **Status**: Production trigger eliminated by prim_tty fix; `ref_to_list` format divergence is v0.6-IN (no known incompatibilities goal); promote to a real backlog item.  
 **Origin**: Backlog *Known issues (latent)*; task #129 (formerly #34 follow-on).

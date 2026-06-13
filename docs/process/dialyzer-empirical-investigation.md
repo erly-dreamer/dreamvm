@@ -1,5 +1,34 @@
 # Dialyzer empirical investigation
 
+<!-- STATUS: SUPERSEDED -->
+<!-- Successor: docs/design/dialyzer-typer-compat.md (CB-9 sub-design) -->
+<!-- Named blockers: os:type/0 (Blocker 1) was closed by commit "bif: os:cmd/{1,2}
+     + os:type/0 + os:getpid/0 (BL-STDLIB-07)"; erlang:unique_integer/1 (Blocker 3)
+     was closed by "v0.5 B4: counters:* + erlang time/unique_integer BIFs for
+     Phoenix LiveView". The successor design doc re-verifies readiness and carries
+     the launcher decision and chunk sequence. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: SUPERSEDED by `docs/design/dialyzer-typer-compat.md`**
+
+The compat sub-design (`docs/design/dialyzer-typer-compat.md`) is the
+current authority for dialyzer/typer work. That doc explicitly names this
+investigation as the authoritative dependency *map* (preserved below) while
+itself carrying the launcher decision, the re-verified substrate readiness,
+and the gated chunk sequence. Two of the three concrete blockers in the
+"Cliff summary" are now closed in code:
+
+- Blocker 1 (`os:type/0`): closed -- "bif: os:cmd/{1,2} + os:type/0 +
+  os:getpid/0 (BL-STDLIB-07)".
+- Blocker 3 (`erlang:unique_integer/1`): closed -- "v0.5 B4:
+  counters:* + erlang time/unique_integer BIFs for Phoenix LiveView".
+
+Remaining work is tracked in the successor design doc and the backlog.
+Read this file as the dependency map; do not use its "Cliff summary" as
+a current work queue.
+
+---
+
 Static analysis only. No attempt to run dialyzer on DREAM. All findings
 are sourced directly from `~/github/erlang/otp/lib/dialyzer/src/` and
 cross-referenced against DREAM's current BIF surface.

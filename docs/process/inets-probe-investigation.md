@@ -1,5 +1,24 @@
 # `inets` app boot probe investigation
 
+<!-- STATUS: RESOLVED -->
+<!-- The full inets probe (start + httpd listen + httpc round-trip) is GREEN.
+     Chain-A (file_server_2) landed first. All B1-B4 fixes documented in
+     Session 4 are confirmed. Acceptance test inets_boot_httpd_httpc_roundtrip
+     is on the regular gate (not #[ignore]). A 403 Forbidden response is the
+     expected correct result for GET / on /tmp as document root. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+The full inets probe passes. All identified blockers are fixed:
+`file_server_2` (Chain-A), `erlang:alias/0,1` intercept, `gen_tcp:connect/4`,
+and `prim_file:open/2` directory check. The `inets_boot_httpd_httpc_roundtrip`
+acceptance test is on the regular gate. Deferred: `pubkey_os_cacerts` failure
+(HTTPS only, not on the HTTP probe path). The investigation body below is
+preserved as engineering archaeology.
+
+---
+
 Date: 2026-06-06
 
 ## Background

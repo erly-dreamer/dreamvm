@@ -1,5 +1,22 @@
 # gen_event verification investigation
 
+<!-- STATUS: RESOLVED -->
+<!-- All 9 gen_event scenarios (start, add_handler, which_handlers, notify,
+     sync_notify, call, swap_handler, delete_handler, stop) passed at the
+     time of writing. The probe is on the regular gate (not #[ignore]). No
+     open blockers were identified. Verified current as of 2026-06-06. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+All nine gen_event lifecycle scenarios pass. The probe `gen_event_probe.rs`
+is on the regular gate. No DREAM bugs were found at the gen_event layer;
+the one issue encountered was a probe design mistake (OTP `swap_handler`
+init-args convention), documented below. This investigation is complete
+and requires no follow-on work.
+
+---
+
 **Date**: 2026-06-06  
 **Branch**: worktree-agent-a556d6bd237cd5a9a  
 **OTP reference**: OTP 29.0.1 (`~/github/erlang/otp/lib/stdlib/src/gen_event.erl`)

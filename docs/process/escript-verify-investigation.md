@@ -1,5 +1,31 @@
 # escript verification probe
 
+<!-- STATUS: PARTIAL -->
+<!-- B1 (init:get_plain_arguments/0) -- CLOSED: "rebar3 empirical" records this
+     as landed ("init:get_plain_arguments/0 wired") before the rebar3 re-probe.
+     B2 (code:ensure_modules_loaded/1) -- CLOSED: commit "interp: intercept
+     code:ensure_modules_loaded/1 (escript B2)".
+     B3a (file:position/2) -- status unclear from git log; likely closed as part
+     of the file_io_server work.
+     B3b (io:get_line Pid path) -- CLOSED: Phase C io BIFs landed ("bif:
+     io:get_line/{1,2} + io:get_chars/{2,3} -- Phase C input BIFs").
+     rebar3 escript archive startup (the live probe in rebar3-empirical) is GREEN.
+     Direct escript source-mode execution is PARTIAL (no live probe exists). -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: PARTIAL**
+
+The named blockers B1 and B2 are confirmed closed in code. B3a/B3b are
+likely resolved as part of the file_io_server chain (Phase B/C). The
+rebar3 live re-probe in `docs/process/rebar3-empirical-investigation.md`
+confirms that the escript *archive* startup path (`set_primary_archive`)
+is green -- the more important path for ecosystem tooling. A direct probe
+of `escript:start/1` against a source-mode script has not been
+re-executed since B1-B3 landed; that gap remains. The open work on escript
+proper is tracked in the backlog under "compat-binary tree" items.
+
+---
+
 **Date**: 2026-06-06
 **Branch**: main (agent worktree)
 **Verdict**: FAIL -- escript end-to-end does not pass under DREAM

@@ -1,5 +1,24 @@
 # GC pause investigation -- 2026-06-06
 
+<!-- STATUS: RESOLVED (Fix 1) -->
+<!-- Fix 1 (HashSet root-set) was applied by commit "perf(gc): replace O(N*R)
+     is_live scan with HashSet root-set". The gc_minor/10k/50pct and
+     gc_major/10k/100pct benches should now be within budget. Fix 2
+     (eliminate intermediate Vec) and Fix 3 (unsafe-arena, ADR 0009 gated)
+     remain deferred pending criterion evidence on realistic workloads. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (Fix 1 landed; Fix 2/3 deferred)**
+
+The dominant O(N*R) liveness scan was replaced with an O(N+R) HashSet
+lookup by commit "perf(gc): replace O(N*R) is_live scan with HashSet
+root-set". Fix 2 (intermediate Vec elimination) and Fix 3 (unsafe-arena
+under ADR 0009 gate) remain deferred until a realistic workload benchmark
+crosses the >20% threshold. The cost analysis and fix options below are
+preserved as the engineering record.
+
+---
+
 Investigating the 10k-term GC pause regression identified in
 `docs/process/perf-bar-baseline-2026-06-06.md`. Root cause identified and
 fix path prescribed.

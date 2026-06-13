@@ -1,5 +1,22 @@
 # rebar3 cliff #4 investigation (2026-06-07)
 
+<!-- STATUS: RESOLVED -->
+<!-- All three cliff-#4 sub-items (beam_lib:chunks/2, .app write+consult,
+     DAG term_to_binary compressed) were confirmed green in the original probe
+     session. Commit "docs(rebar3): cliff-4 investigation -- beam_lib:chunks,
+     .app write/consult, DAG term_to_binary all green" records this.
+     The probe rebar3_cliff4_post_compile passes on the regular gate. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+All cliff-#4 items are green. The `rebar3_cliff4_post_compile` probe in
+`crates/dreamvm/tests/rebar3_cliff4_probe.rs` passes on the regular gate.
+Cliff 5 (`use_stdio` in `open_port`) and beyond are tracked in the backlog
+and in `docs/process/rebar3-empirical-investigation.md`.
+
+---
+
 ## Scope
 
 Cliff #3 (`compile:file/2`) closed 2026-06-06. This investigation maps the

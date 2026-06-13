@@ -1,5 +1,27 @@
 # mnesia smoke investigation
 
+<!-- STATUS: RESOLVED (ram schema path) -->
+<!-- B1/B1r/B1r2 (setelement/3, caller_y_top, HO BIF tail-call frame) all
+     confirmed fixed. The probe passes: start + create_table + write txn +
+     read txn with schema_location=ram. Commit "probe(mnesia): full green
+     smoke -- start + create_table + write + read".
+     B2/B3 (disc_copies/disc_only_copies via file_server_2 / dets) remain
+     open; gated on Chain-A. Chain-A has since landed (file_server_2 +
+     file_io_server), making disc storage paths now potentially unblocked
+     but not yet probed. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (ram schema path)**
+
+The ram-schema smoke (B1/B1r/B1r2 all fixed) passes on the regular gate.
+Commit "probe(mnesia): full green smoke -- start + create_table + write +
+read" confirmed this. Chain-A has since landed, which unblocks disc storage
+paths (B2/B3) in principle -- but disc smoke probes have not been run since
+Chain-A landed. Track disc-schema mnesia coverage in the backlog; the
+investigation body below is preserved as engineering record.
+
+---
+
 Empirical smoke run of mnesia against DREAM. Objective: document how far DREAM
 gets with a minimal mnesia session and what blocks.
 

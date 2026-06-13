@@ -1,5 +1,22 @@
 # dets readiness investigation
 
+<!-- STATUS: RESOLVED -->
+<!-- All blockers B1-B10 listed in this doc are confirmed closed. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+All blockers B1-B10 documented below were fixed during the original
+investigation session (2026-06-06). The final blocker (B10:
+`op_apply_last` tail-call frame bug) was root-caused and fixed in the
+same session. The probe `dets_open_insert_lookup_close` now passes on
+the regular gate (not `#[ignore]`). dets open/insert/lookup/close with
+a ram-backed table works end-to-end under DREAM. Disc-backed dets
+(B3 file_io_server streaming) is tracked in the Chain A remainder in
+`docs/process/backlog.md`.
+
+---
+
 Date: 2026-06-06 (initial); updated 2026-06-06 (re-probe after B2 + new blockers)
 
 ## Summary

@@ -1,5 +1,31 @@
 # observer_cli investigation
 
+<!-- STATUS: RESOLVED (B1-B4) -->
+<!-- All four concrete blockers were fixed:
+     B1 (io:rows/0 undef): CLOSED by the io_server Phase work; or see
+        acceptance tests "observer_cli BIF-surface acceptance tests (B1-B4)".
+     B2 (system_info tuple-key dispatch + missing atom keys): CLOSED by
+        commit "bif(erlang): system_info tuple-key dispatch + observer_cli
+        atom keys (B3+B4)".
+     B3 (ets:info/2 NoSuchTable -> undefined): CLOSED in the same batch.
+     B4 (recon --pa path): operational via --pa flag; no blocker.
+     Acceptance tests committed in dreamvm-sched/tests/observer_cli_bif_surface.rs,
+     all 5 tests green on just preflight.
+     Blocker 5 (scheduler_wall_time always undefined) remains; it is a
+     known non-crash gap documented in the backlog. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (B1-B4)**
+
+All four crash blockers are confirmed fixed. The five-test suite in
+`crates/dreamvm-sched/tests/observer_cli_bif_surface.rs` is on the
+regular gate. The `scheduler_wall_time` gap (always `undefined`) is a
+known non-crash gap tracked in the backlog. The full observer_cli TUI
+has not been smoke-tested end-to-end, but all BIF surface gaps that
+caused crashes are closed.
+
+---
+
 **Date:** 2026-06-06
 **Branch:** worktree-agent-a8464a3d0b754b0b4
 

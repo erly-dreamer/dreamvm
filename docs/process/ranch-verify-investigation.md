@@ -1,5 +1,28 @@
 # Ranch 2.2.0 verification probe
 
+<!-- STATUS: PARTIAL -->
+<!-- B1 (prim_tty on_load / kernel supervisor): CLOSED -- prim_file/prim_buffer
+     on_load short-circuits landed; kernel supervisor boots.
+     B2 (file_server_2 not running): CLOSED -- Chain-A fully landed.
+     B3 (erpc:call not wired): CLOSED -- commit "feat(host-runtime): erpc host
+     + HostOp::SpawnReply requester widening (ADR 0015 C9)".
+     However, a live ranch echo round-trip probe under DREAM has not been
+     executed since these fixes landed. The "FAIL" verdict at the bottom
+     predates Chain-A; the underlying blockers are gone. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: PARTIAL (all named blockers closed; live probe not re-run)**
+
+B1 (prim_tty cascade), B2 (file_server_2), and B3 (erpc:call) are all
+confirmed closed in code. The ranch echo round-trip probe has not been
+re-run since Chain-A and the erpc host landed. The BIF surface analysis
+("What passes today") remains accurate. A fresh live probe would confirm
+the end-to-end path; that is the logical next step. The cowboy follow-on
+plan (especially `erlang:decode_packet/3`) remains valid forward-looking
+context.
+
+---
+
 Static investigation of ranch 2.2.0 against DREAM's current BIF surface.
 Goal: surface the first failure mode, rank the concrete blockers, and
 plan the Cowboy follow-on. No live DREAM run attempted -- static analysis

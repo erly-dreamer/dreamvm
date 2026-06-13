@@ -1,5 +1,29 @@
 # rebar3 empirical investigation
 
+<!-- STATUS: PARTIAL -->
+<!-- All items marked [CLOSED] in the "Cliff summary" table are confirmed
+     closed: set_primary_archive, file:consult, compile:file/2,
+     beam_lib:chunks + .app write/consult + DAG term_to_binary.
+     The live re-probe {ok, rebar3_loaded} is green.
+     Remaining open: open_port use_stdio (cliff 5), inets/httpc for
+     online dep fetch (cliff 6), io_server Phases B-D for rebar3 shell
+     (cliff 7, Phase C landed but interactive REPL may need more work),
+     zip compressed mode (cliff 9).
+     Verified current for the open items. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: PARTIAL (verified current for open items)**
+
+Five of nine cliff items are confirmed closed (see [CLOSED] tags in the
+"Cliff summary" table). The `{ok, rebar3_loaded}` live probe is green.
+The open items -- `open_port use_stdio`, `inets/httpc` online fetch,
+interactive `rebar3 shell` REPL, `zip` compressed mode -- remain accurate
+forward-looking work. The io_server Phase C input BIFs (io:get_line etc.)
+have landed, which may have partially closed cliff 7; a fresh `rebar3
+shell` probe would confirm. Use this doc as the current rebar3 cliff map.
+
+---
+
 ## Cliff #3: compile:file/2 -- investigation and resolution (2026-06-06)
 
 Both `compile:forms/2` and `compile:file/2` are now green.  Two bugs were

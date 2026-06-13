@@ -1,5 +1,27 @@
 # `file_server_2` host seam -- investigation (2026-06-12)
 
+<!-- STATUS: RESOLVED -->
+<!-- The NodeSubstrate-over-ProcessTable seam this doc identified as missing
+     was built (ADR 0015 C1-C6, see the UPDATE section below). Chain-A P0
+     is proven by test "prove Chain-A P0 -- get_supervised_procs/0 enumerates
+     file_server_2". The remaining Chain-A work (file_io_server streaming
+     open path, daemon boot wire-up) is tracked in backlog.md Chain-A
+     remainder. The investigation's diagnosis section is preserved as
+     archaeology explaining WHY the substrate seam was the right fix. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (investigation exit taken; substrate built)**
+
+The `NodeSubstrate` gap this doc identified was the correct diagnosis.
+ADR 0015 built the seam (C1-C12: `DreamSubstrateTx`, `DriveRustProcess`,
+`SchedulerIo::rust_hosts`, `install_file_server_2`, and the supervised
+host boot path). Chain-A P0 is proven. See the UPDATE section at the top
+of this file body for the landing summary. The remaining open items
+(file_io_server `{open}` decode, daemon boot wiring) are in `backlog.md`
+"Application / OTP -> Chain A remainder".
+
+---
+
 ## UPDATE (2026-06-13): the seam + the install path landed
 
 The `NodeSubstrate`-over-`ProcessTable` seam this doc called for was built

@@ -1,5 +1,26 @@
 # Common Test `ct_run` empirical investigation
 
+<!-- STATUS: SUPERSEDED -->
+<!-- Successor: docs/design/ct-run-compat.md (CB-10 sub-design) -->
+<!-- Several blockers listed below are now closed in code: B1 os:timestamp/0,
+     B2 init:script_id/0, B3 code:objfile_extension/0, B4 io:format with
+     prim_file fd, B5-B7 file:consult/1, file:copy/2,3,
+     application_controller:get_env guard. Residue items and the full
+     chunk sequence live in the successor design doc. The archaeology of
+     the blocker chain is preserved below. -->
+
+**STATUS: SUPERSEDED by `docs/design/ct-run-compat.md`**
+
+The compat sub-design (`docs/design/ct-run-compat.md`) is the current
+authority for ct_run/common_test work sequencing and launcher decisions.
+Several blockers documented below were resolved before that doc was written
+(B1-B7 all confirmed landed). The remaining open work (file_io_server
+streaming path, full `ct:run_test/1` integration) is tracked in the
+successor design doc. Read this file as archaeology; do not use its
+"Recommended fix order" as a work queue.
+
+---
+
 Produced against OTP `29.0.1` (pinned in `mise.toml`). All `.beam` opcode
 analysis run against `/home/devuser/.local/share/mise/installs/erlang/29.0.1`.
 All OTP source citations are against `~/github/erlang/otp`.

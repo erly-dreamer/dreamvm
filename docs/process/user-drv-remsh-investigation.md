@@ -1,5 +1,29 @@
 # user_drv / group / io_server stack -- remsh feasibility investigation
 
+<!-- STATUS: RESOLVED (all 4 phases landed) -->
+<!-- Phase A (dreamvm_user_io): CLOSED -- "sched(user_io): Phase A -- register
+     dreamvm_user_io as `user` at boot".
+     Phase B (synchronous io_request): CLOSED -- "bif(io_format): Phase B --
+     synchronous io_request round-trip".
+     Phase C (io:get_line/get_chars): CLOSED -- "bif: io:get_line/{1,2} +
+     io:get_chars/{2,3} -- Phase C input BIFs".
+     Phase D (-remsh CLI flag): CLOSED -- "feat(cli): wire -remsh passthrough
+     for Phase D target-node support".
+     The summary table at the bottom of this doc was updated in-place (all
+     four rows say LANDED). Client role (DREAM as the remsh client) remains
+     out of scope. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED (all 4 phases landed)**
+
+All four phases are confirmed closed. The summary table at the bottom of
+this doc reflects this (all rows say LANDED). `erl -remsh dream@host`
+from an OTP client to a DREAM target node is fully functional for input
+and output. Client role (DREAM as the connecting `erl` client) remains
+out of scope as documented. This investigation is complete.
+
+---
+
 Backlog entry: "user_drv + group + io_server stack for remsh" (Cluster ops section).
 Date: 2026-06-06.
 

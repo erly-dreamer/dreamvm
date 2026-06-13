@@ -1,5 +1,33 @@
 # Phoenix Feature Investigation -- Empirical Loop
 
+<!-- STATUS: PARTIAL -->
+<!-- Much of this doc's "not yet covered" list has been addressed:
+     - Telemetry per-span: commit "test(phoenix): session cookie probe +
+       telemetry attach_many probe" confirmed attach_many + execute work.
+     - Session cookie round-trip: same commit.
+     - Phoenix.Tracker name-registration race: CLOSED by "sched: close
+       tracker-noproc race via front-of-queue spawn ordering".
+     Still open: Phoenix Channels raw WS probe (no acceptance test);
+     Ecto/DBConnection (no fixture); code_change/3 callback dispatch
+     (backlogged). The priority ranking at the bottom remains partially
+     valid but items 2 and 4 are now closed. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: PARTIAL (verified current with partial closures)**
+
+Several items from this investigation have landed since writing:
+- Telemetry `attach_many/4` + per-span execute: proven in acceptance.
+- Session cookie round-trip: proven.
+- Tracker name-registration race: fixed by front-of-queue spawn ordering.
+
+Open gaps: Phoenix Channels raw WS probe (no acceptance test), Ecto +
+DBConnection (no fixture, `:ecto_sqlite3` out of scope), `code_change/3`
+callback dispatch (backlogged). The priority ranking at the bottom remains
+a valid guide for the remaining open items; items 2, 3, and 4 are now
+closed.
+
+---
+
 Research session: 2026-06-06.
 Purpose: identify Phoenix features not yet acceptance-tested and
 map their substrate dependencies on DREAM.

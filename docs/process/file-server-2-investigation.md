@@ -1,5 +1,34 @@
 # `file_server_2` boot investigation
 
+<!-- STATUS: RESOLVED -->
+<!-- B1 (prim_file on_load short-circuit): CLOSED -- "interp+sched: wire
+     init:run_on_load_handlers/0; assert file_server_2 registered after kernel
+     boot" and subsequent ADR 0015 Chain-A commits.
+     B2 (file_server_2 boots via kernel_sup): CLOSED -- "feat(host-runtime):
+     file_server_2 kernel-boot wiring + real-.beam differential (ADR 0015 C4)"
+     and "feat(cli): install live file_server_2 host in daemon boot (Chain-A)".
+     B3 (file_io_server Pid-based IoDevice): CLOSED -- "feat(host-runtime):
+     DREAM device-drive for the file_io_server device (Chain-A)".
+     B4 (try_intercept_file cleanup): subsumed by B3 landing.
+     B5 (init:run_on_load_handlers): CLOSED -- wired in same commit as B1.
+     The Residue 2 (io:get_line deadlock) was later fixed by Phase B/C
+     io_server BIFs. -->
+<!-- Groomed: 2026-06-13 -->
+
+**STATUS: RESOLVED**
+
+All five blockers (B1-B5) documented below are confirmed closed in code.
+Chain-A is fully landed: `prim_file`/`prim_buffer` on_load short-circuits,
+`file_server_2` registers under kernel_sup via the supervised host, and
+the `file_io_server` Pid-based IoDevice path works (proven by the
+`file_io_server_probe` test on the gate). The `io:get_line` deadlock
+residue was closed by the Phase B/C io_server BIFs. Remaining Chain-A
+work (file_io_server streaming `{open}` decode for net_adm/dets) is in
+`backlog.md` "Application / OTP -> Chain A remainder". The investigation
+body below is preserved as archaeology.
+
+---
+
 Date: 2026-06-06
 
 ## Background
