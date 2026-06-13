@@ -1380,13 +1380,29 @@ list with per-entry engineering reasons. Notable deferred groups:
 
 ## v0.6 Chain B keystone: `erlang:trace/3` substrate (trace.rs)
 
-The BEAM observability keystone. Landed in `src/trace.rs`.
+The BEAM observability keystone. The BIF surface + the `VmRegistries`-coupled
+emit helpers live in `src/trace.rs`.
+
+> **O8 extraction note.** The *shared, container-independent* trace primitives
+> were extracted from `trace.rs` into the new `dreamvm-trace` crate (L5):
+> the `F_TRACE_*` flag types (`dreamvm-trace::flags`), the per-MFA match-spec
+> storage + session registries (`MatchSpecValue`, `MfaKey`, `TraceRegistry`,
+> `SessionMap`, `TraceSessionHandle`, `SESSION_DEFAULT` -> `dreamvm-trace::
+> registry`), and the message builders (`timestamp_term`,
+> `finish_trace_message`, `CallTraceDecision`, `SystemMonitorSnapshot` ->
+> `dreamvm-trace::message`). `trace.rs` now depends on `dreamvm-trace` for
+> those types and keeps the BIF surface + the `emit_*_event` family +
+> `maybe_increment_call_count` + the `get_system_monitor_snapshot()` reader
+> (they walk the per-VM `VmRegistries`/`SessionMap`, so they stay in the L6
+> BIF crate). Behaviour is identical -- a mechanical re-home. See
+> `docs/crates/dreamvm-trace.md` + observability O8.
 
 ### What landed
 
 **(a) Trace flags on Process PCB.** `ProcessFlags::trace_flags: u32` and
 `ProcessFlags::tracer: Option<ErlPid>` added to `dreamvm-process`. Flag constants
-in `dreamvm_process::trace_flags` module, mirroring `erl_process.h::F_TRACE_*`.
+in the `dreamvm-trace::flags` module (moved out of `dreamvm-process` by O8),
+mirroring `erl_process.h::F_TRACE_*`.
 
 **(b) `trace/3` body.** `erts_internal:trace/3` (session-less) and the
 upgraded `erts_internal:trace/4` (session-scoped OTP 27+, session arg discarded).

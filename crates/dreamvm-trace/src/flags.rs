@@ -1,8 +1,10 @@
 //! Per-process trace flag constants.
 //!
 //! Mirrors OTP's `F_TRACE_*` bitmask constants from `erl_process.h`.
-//! These are stored in `ProcessFlags::trace_flags` (a `u32`) and tested
-//! by the interpreter's call-event hook.
+//! These are stored in `dreamvm_process::ProcessFlags::trace_flags` (a `u32`)
+//! and tested by the interpreter's call-event hook. Extracted from
+//! `dreamvm-process/src/trace_flags.rs` into `dreamvm-trace` (observability
+//! O8) so the flag types share a home with the registry + message builders.
 //!
 //! OTP source: `erts/emulator/beam/erl_process.h` lines 1731-1762.
 //!

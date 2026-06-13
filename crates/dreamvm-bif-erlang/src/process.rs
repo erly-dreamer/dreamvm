@@ -1034,7 +1034,7 @@ fn maybe_emit_spawn_trace(
     args: Term,
 ) {
     use crate::trace::{emit_spawn_event, process_trace_pair};
-    use dreamvm_process::trace_flags::TRACE_PROCS;
+    use dreamvm_trace::flags::TRACE_PROCS;
 
     let (tf, tracer) = process_trace_pair(table, parent);
     if tf & TRACE_PROCS == 0 {
@@ -1073,7 +1073,7 @@ fn maybe_emit_spawn_trace(
 /// F_TRACE_PROCS)` gate before the send.
 fn maybe_emit_proc_event(table: &mut ProcessTable, pid: &ErlPid, what: &str, data: Term) {
     use crate::trace::{emit_proc_event, process_trace_pair};
-    use dreamvm_process::trace_flags::TRACE_PROCS;
+    use dreamvm_trace::flags::TRACE_PROCS;
 
     let (tf, tracer) = process_trace_pair(table, pid);
     if tf & TRACE_PROCS == 0 {

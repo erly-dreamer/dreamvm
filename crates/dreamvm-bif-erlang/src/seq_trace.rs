@@ -461,7 +461,7 @@ pub fn get_system_seq_tracer() -> Option<ErlPid> {
 /// `SeqTraceToken::to_dist_term` encodes. Returns `0` when no TS flag is set
 /// (the event stays the 3-element `{seq_trace, Label, Info}` shape).
 fn token_ts_type(token: &SeqTraceToken) -> u32 {
-    use dreamvm_process::trace_flags;
+    use dreamvm_trace::flags as trace_flags;
     if token.timestamp {
         trace_flags::TRACE_TS_NOW
     } else if token.strict_monotonic_timestamp {
@@ -503,7 +503,7 @@ fn build_seq_trace_event(
         msg,
     ]);
     let mut elems = vec![atom("seq_trace"), Term::int(token.label), info];
-    if let Some(ts) = crate::trace::timestamp_term(token_ts_type(token)) {
+    if let Some(ts) = dreamvm_trace::message::timestamp_term(token_ts_type(token)) {
         elems.push(ts);
     }
     Term::tuple(elems)

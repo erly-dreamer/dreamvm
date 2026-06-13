@@ -117,11 +117,10 @@ fn maybe_emit_call_trace(
     arity: u32,
     args: &[Term],
     trace_ctx: TraceCallerContext<'_>,
-) -> dreamvm_bif_erlang::trace::CallTraceDecision {
-    use dreamvm_bif_erlang::trace::{
-        CallTraceDecision, call_trace_active, emit_call_event_ms_silent,
-    };
-    use dreamvm_process::trace_flags::{TRACE_ARITY_ONLY, TRACE_CALLS};
+) -> dreamvm_trace::message::CallTraceDecision {
+    use dreamvm_bif_erlang::trace::{call_trace_active, emit_call_event_ms_silent};
+    use dreamvm_trace::flags::{TRACE_ARITY_ONLY, TRACE_CALLS};
+    use dreamvm_trace::message::CallTraceDecision;
 
     // NOTE: `maybe_increment_call_count` is called by the caller (at the
     // dispatch site in op_call_ext) BEFORE this function, unconditionally.
@@ -142,7 +141,7 @@ fn maybe_emit_call_trace(
     // it; while set, no message fires. The match spec still runs so a
     // `{silent, false}` action can clear it again -- handled below after the
     // (suppressed) emit, which delivers nothing while silent.
-    let already_silent = trace_flags & dreamvm_process::trace_flags::TRACE_SILENT != 0;
+    let already_silent = trace_flags & dreamvm_trace::flags::TRACE_SILENT != 0;
     if !call_trace_active(trace_flags, module, function, arity) {
         return CallTraceDecision::suppress();
     }
@@ -225,9 +224,9 @@ fn maybe_emit_call_trace(
         && let Some(proc) = table.get_mut(current_pid)
     {
         if silent {
-            proc.flags.trace_flags |= dreamvm_process::trace_flags::TRACE_SILENT;
+            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_SILENT;
         } else {
-            proc.flags.trace_flags &= !dreamvm_process::trace_flags::TRACE_SILENT;
+            proc.flags.trace_flags &= !dreamvm_trace::flags::TRACE_SILENT;
         }
     }
 
@@ -7291,7 +7290,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
                     use dreamvm_bif_erlang::trace::emit_return_from_event;
-                    use dreamvm_process::trace_flags::TRACE_SILENT;
+                    use dreamvm_trace::flags::TRACE_SILENT;
                     let cur_pid = self.process.pid.inner().clone();
                     let silent = ctx
                         .table
@@ -7323,7 +7322,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
                     use dreamvm_bif_erlang::trace::{emit_return_to_event, process_trace_pair};
-                    use dreamvm_process::trace_flags::TRACE_RETURN_TO;
+                    use dreamvm_trace::flags::TRACE_RETURN_TO;
 
                     let cur_pid = self.process.pid.inner().clone();
                     let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
@@ -12890,7 +12889,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
             use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
-            use dreamvm_process::trace_flags::TRACE_SEND;
+            use dreamvm_trace::flags::TRACE_SEND;
 
             let cur_pid = self.process.pid.inner().clone();
             let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
@@ -13169,7 +13168,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the mailbox and does not require a second table lookup.
             if self.process.trace_flags != 0 {
                 use dreamvm_bif_erlang::trace::{emit_recv_event, process_trace_pair};
-                use dreamvm_process::trace_flags::TRACE_RECEIVE;
+                use dreamvm_trace::flags::TRACE_RECEIVE;
 
                 let (tf, tracer) = process_trace_pair(ctx.table, &caller_erl_pid);
                 if tf & TRACE_RECEIVE != 0
@@ -25028,7 +25027,7 @@ mod tests {
     /// rather than a silent behavioural break.
     #[test]
     fn process_impl_trace_flags_writable() {
-        use dreamvm_process::trace_flags::TRACE_CALLS;
+        use dreamvm_trace::flags::TRACE_CALLS;
 
         let mut proc = Process::new(test_pid());
         assert_eq!(proc.trace_flags, 0, "starts at zero");

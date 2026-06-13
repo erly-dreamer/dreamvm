@@ -45,6 +45,9 @@ dreamvm-process = { path = "../dreamvm-process" }
 # caller. Downward edge (L7 -> L5).
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
+# dreamvm-trace (layer 5): the F_TRACE_* flag constants the call/send/receive
+# dispatch hooks test. Downward edge (L7 -> L5).
+dreamvm-trace = { path = "../dreamvm-trace" }
 erly-symbols = { workspace = true }
 # file:consult/1 dispatch: parse Erlang source text terms (same surface as
 # file:consult produces) + convert erly_etf::Term -> dreamvm_term::Term.

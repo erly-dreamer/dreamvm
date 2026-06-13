@@ -57,12 +57,14 @@ backlog entries suggested. Verified against the tree on
 | `TRACE_SCHED_EXIT` (`exiting`) `in_exiting`/`out_exiting` events | LANDED (O2) |
 | Trace differential oracle (`xtask gen-trace-oracle` + committed `trace_oracle.toml` + the consolidated `trace_oracle.rs` differential + `check-trace-oracle` provenance gate) | LANDED (O7) |
 
-Trace logic today lives across `dreamvm-bif-erlang/src/trace.rs`
-(BIF surface + emit helpers + registries), `dreamvm-bif-erlang/src/
-seq_trace.rs`, `dreamvm-process/src/trace_flags.rs` (the `F_TRACE_*`
-constants), and ~10 emit dispatch sites in `dreamvm-interp/src/lib.rs`
-+ `dreamvm-sched/src/run_loop/`. There is no `dreamvm-trace` crate yet
-(section 6 decides whether to extract one).
+Trace logic lives across the new `dreamvm-trace` crate (L5 -- the shared
+flag types + match-spec storage + session registries + timestamp/message
+builders, extracted by O8), `dreamvm-bif-erlang/src/trace.rs` (the BIF
+surface + the `VmRegistries`-coupled emit helpers, now depending on
+`dreamvm-trace`), `dreamvm-bif-erlang/src/seq_trace.rs`, and ~10 emit
+dispatch sites in `dreamvm-interp/src/lib.rs` +
+`dreamvm-sched/src/run_loop/`. The `F_TRACE_*` constants moved out of
+`dreamvm-process/src/trace_flags.rs` into `dreamvm-trace::flags` (O8).
 
 So v0.6 observability is **closing gaps in a working surface, not a
 greenfield build.** The roadmap (section 8) is sized accordingly.
@@ -391,16 +393,17 @@ flag types, emit helpers, the IP-tracer port resource, per-MFA match-
 spec storage, and the `call_time`/`call_count` accumulators.
 
 **Decision: extract `dreamvm-trace` when the match-spec evaluation +
-IP-tracer port land (roadmap O2/O5), not before.** Today the trace
-surface is small enough to live in `dreamvm-bif-erlang/src/trace.rs` +
-`dreamvm-process/src/trace_flags.rs`; extracting now would be a single-
-user abstraction (a costume, per `simplicity.md`). The extraction earns
-its place when (a) the match-spec evaluator is shared between ETS and
-trace and needs a neutral home, and (b) the IP-tracer port resource +
-`erly-trace-events` codec need a crate that both `dreamvm-bif-erlang`
-and `dreamvm-port` depend on. At that point the extraction is
-mechanical and the dep edges are clean. Sequenced in the roadmap, not
-deferred indefinitely.
+IP-tracer port land (roadmap O2/O5), not before. LANDED (O8).** Today the
+extraction is done: the *container-independent* primitives (flag types,
+per-MFA match-spec storage + session registries, timestamp/message builders,
+`CallTraceDecision`, `SystemMonitorSnapshot`) live in a `dreamvm-trace` crate
+at **layer 5**; the `VmRegistries`-coupled glue (the `emit_*` family, the
+fast-path counters, the `system_monitor` reader) and the BIF surface stay in
+`dreamvm-bif-erlang` (L6) and depend on it. The IP-tracer port resource is a
+later port-substrate chunk; when it lands it joins `dreamvm-trace` if it needs
+only the shared types, or `dreamvm-port` if it needs the port substrate -- the
+crate now exists to receive it. See O8 in section 9 + `docs/crates/
+dreamvm-trace.md` for the final layout and the DAG justification.
 
 ## 7. Differential-oracle strategy (ADR 0008) for trace output
 
@@ -790,13 +793,51 @@ real-`.beam`-fixture gate. Dependencies noted.
   `replay` arm in the test): a new event shape -- e.g. the O6 `seq_trace`
   cross-node token, when its fixture lands -- is an additive clause, not a
   structural change.
-- **O8 -- `dreamvm-trace` crate extraction + `dreamvm-bif-runtime-tools`.**
-  Extract trace flag types + emit helpers + IP-tracer port + match-spec
-  storage + accumulators into `dreamvm-trace` (now that O1/O5 give it
-  real shared content). Stand up `dreamvm-bif-runtime-tools` wrapping
-  the ERLY-OWNED `erly-fprof`/`-eprof`/`-msacc`/`-cprof`/`-cover`
-  collectors. Per ADR 0005, scope docs land before dependents.
-  *Lands last; mechanical once O1/O5 give the crate a reason to exist.*
+- **O8 -- `dreamvm-trace` crate extraction + `dreamvm-bif-runtime-tools`.
+  LANDED.** The shared, *container-independent* trace primitives are extracted
+  into a new `dreamvm-trace` crate at **layer 5** (deps: `dreamvm-term` L4 +
+  `erly-symbols` only, so it sits below every trace consumer without a cycle):
+  - **`flags`** -- the `F_TRACE_*` / timestamp-type bitmask constants + the
+    flag-name <-> bitmask helpers, moved out of `dreamvm-process/src/
+    trace_flags.rs`. `dreamvm-process` stores the trace-flag word as a bare
+    `u32` on the PCB and never consumed the constants, so the move left it with
+    no new edge.
+  - **`registry`** -- the per-MFA match-spec storage (`MatchSpecValue`,
+    `MfaKey`, `TraceRegistry`) + the per-session map (`SessionMap`) + the
+    opaque session handle (`TraceSessionHandle`) + `SESSION_DEFAULT`, moved out
+    of `dreamvm-bif-erlang/src/trace.rs`. The `call_count` accumulators live on
+    `TraceRegistry`.
+  - **`message`** -- the timestamp builders (`timestamp_term` +
+    `finish_trace_message`, the `{trace, ...}` -> `{trace_ts, ...}` chokepoint),
+    the per-call match-spec verdict (`CallTraceDecision`), and the
+    `SystemMonitorSnapshot` value type.
+
+  The `VmRegistries`-coupled glue stays in `dreamvm-bif-erlang` (L6): the
+  `emit_*_event` family (they walk the per-VM `SessionMap`),
+  `maybe_increment_call_count`, the `get_system_monitor_snapshot()` reader, and
+  the `erlang:trace*` BIF surface itself (ADR 0003 -- the BIF surface depends on
+  `dreamvm-trace` for the types). `dreamvm-bif-erlang`, `dreamvm-interp`, and
+  `dreamvm-sched` all depend downward on `dreamvm-trace`; `cargo xtask
+  check-layers` is green. Behaviour is identical (a mechanical re-home): the
+  O7 trace oracle + the per-chunk trace tests stay green by construction.
+
+  The **O7 trace oracle did NOT migrate** -- it stays in
+  `dreamvm-sched/tests/oracles/trace_oracle.toml` + `trace_oracle.rs` because
+  the replay harness needs `dreamvm-sched` (L7) to drive a real scheduler;
+  `dreamvm-trace` is L5 and cannot host a sched-driven replay. The design's
+  "can migrate when `dreamvm-trace` lands" note assumed the oracle was pure
+  data, but the replay is sched-bound, so the sched/tests home remains correct.
+
+  **`dreamvm-bif-runtime-tools` -- skeleton.** Stood up at layer 6 with its
+  scope doc + layer-map slot + the `dreamvm-trace` (L5) dependency edge. The
+  ERLY-OWNED collectors (`erly-fprof`/`-eprof`/`-msacc`/`-cprof`/`-cover`) all
+  exist in the erly workspace, but they are *format analyzers* (`probe` /
+  `parse` / `iter_events` over OTP profiling artifacts), not live VM-hooked
+  collectors. Wiring them needs the v0.6-CONTINGENT `call_time` accumulator + a
+  `runtime_tools` MFA-dispatch consumer, neither of which exists yet -- so per
+  the no-fabrication discipline the crate documents what it will wrap rather
+  than inventing a BIF surface with no live pipeline behind it. See
+  `docs/crates/dreamvm-trace.md` + `docs/crates/dreamvm-bif-runtime-tools.md`.
 
 `sys:get_state/get_status` shape verification (IN item 10) is a small
 test chunk that can land anytime (no dependency); fold it into O7's

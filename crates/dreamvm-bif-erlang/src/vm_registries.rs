@@ -59,7 +59,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 
-use crate::trace::SessionMap;
+use dreamvm_trace::registry::SessionMap;
 
 /// Cookie store: VM-wide default + per-node overrides.
 ///

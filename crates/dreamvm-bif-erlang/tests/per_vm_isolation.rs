@@ -21,8 +21,8 @@ use dreamvm_bif_erlang::{
     VmRegistries, clear_current_vm,
     lifecycle::{get_default_cookie, seed_default_cookie, seed_live_node, seed_node_alive},
     set_current_vm,
-    trace::{MatchSpecValue, MfaKey, SESSION_DEFAULT},
 };
+use dreamvm_trace::registry::{MatchSpecValue, MfaKey, SESSION_DEFAULT};
 
 #[test]
 fn cookie_store_isolates_per_vm() {

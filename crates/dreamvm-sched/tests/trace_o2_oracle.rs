@@ -48,9 +48,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_process::{SpawnOpts, trace_flags};
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_trace::flags as trace_flags;
 
 // ---------------------------------------------------------------------------
 // Harness

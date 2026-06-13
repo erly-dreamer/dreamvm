@@ -40,7 +40,7 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
 pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reason: Term) {
     use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
-    use dreamvm_process::trace_flags::TRACE_PROCS;
+    use dreamvm_trace::flags::TRACE_PROCS;
 
     let (tf, tracer) = process_trace_pair(table, pid);
     if tf & TRACE_PROCS == 0 {
@@ -83,7 +83,7 @@ pub(super) fn sched_trace_hook(
     ip: usize,
 ) -> Option<(ErlPid, bool, Term)> {
     use dreamvm_bif_erlang::trace::process_trace_pair;
-    use dreamvm_process::trace_flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
+    use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
     let (tf, tracer) = process_trace_pair(table, pid);
     let running = tf & TRACE_SCHED != 0;
@@ -229,7 +229,7 @@ pub(super) fn emit_gc_monitor_messages(
     table: &mut ProcessTable,
     subject_pid: &ErlPid,
     atom_table: &AtomTable,
-    snap: &dreamvm_bif_erlang::trace::SystemMonitorSnapshot,
+    snap: &dreamvm_trace::message::SystemMonitorSnapshot,
     young_words: usize,
     old_words: usize,
     gc_elapsed: std::time::Duration,

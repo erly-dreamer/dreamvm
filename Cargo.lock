@@ -1195,6 +1195,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-timer",
+ "dreamvm-trace",
  "erly-beam-format",
  "erly-etf",
  "erly-io-lib",
@@ -1358,6 +1359,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-bif-runtime-tools"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-trace",
 ]
 
 [[package]]
@@ -1631,6 +1639,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
+ "dreamvm-trace",
  "erly-erl-term",
  "erly-symbols",
  "imbl",
@@ -1870,6 +1879,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-timer",
+ "dreamvm-trace",
  "erly-app-resource",
  "erly-etf",
  "erly-symbols",
@@ -1925,6 +1935,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-timer"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-term",
+ "erly-symbols",
+]
+
+[[package]]
+name = "dreamvm-trace"
 version = "0.4.0"
 dependencies = [
  "dreamvm-term",

@@ -1,0 +1,16 @@
+[package]
+name = "dreamvm-bif-runtime-tools"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "runtime_tools BIF surface (skeleton): the home for the profiling collectors (:fprof / :eprof / :msacc / :cprof / :cover) that wrap the ERLY-OWNED erly-fprof/-eprof/-msacc/-cprof/-cover analyzers. v0.6-CONTINGENT -- wired when a consumer drives profiling (observability O8)"
+
+[dependencies]
+# Layer 5: the shared trace types the profiling collectors will key off
+# (per-MFA call_count / call_time accumulators live in dreamvm-trace's
+# TraceRegistry). Downward edge (L6 -> L5).
+dreamvm-trace = { path = "../dreamvm-trace" }
+
+[lints]
+workspace = true

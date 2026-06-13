@@ -8,7 +8,7 @@
 //!
 //! (a) **Trace flags on Process PCB** -- `trace_flags: u32` and `tracer: Option<ErlPid>`
 //!     are in `dreamvm_process::ProcessFlags` (added in the Chain B PCB commit).
-//!     Flag constants live in `dreamvm_process::trace_flags`.
+//!     Flag constants live in `dreamvm_trace::flags`.
 //!
 //! (b) **`trace/3` body** -- `bif_erts_internal_trace_3` (session-less legacy form,
 //!     per the OTP 29 `erlang:trace/3` -> `erts_internal:trace/3` forwarding path).
@@ -65,224 +65,18 @@
 //! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c` +
 //! `erts/emulator/nifs/common/erl_tracer_nif.c` (the trace-vs-trace_ts shape).
 
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use dreamvm_error::Exception;
-use dreamvm_process::{
-    ProcessTable,
-    trace_flags::{self, TRACE_CALLS},
-};
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
+use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
+use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
+use dreamvm_trace::registry::{
+    MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry, TraceSessionHandle,
+};
 use erly_symbols::{Atom, Pid as ErlPid};
-
-// ---------------------------------------------------------------------------
-// Trace registry -- per-VM mutable state
-// ---------------------------------------------------------------------------
-
-/// The `MatchSpec` value stored per MFA.
-///
-/// DREAM stores a simplified version:
-///   - `Enable` = `trace_pattern(MFA, true, ...)` -- trace all calls.
-///   - `Disable` = `trace_pattern(MFA, false, ...)` -- disable tracing.
-///   - `MatchSpec(Term)` = full match-spec list (stored for read-back, not
-///     evaluated at v0.6 Chain B; treated as `Enable`).
-#[derive(Debug, Clone)]
-pub enum MatchSpecValue {
-    /// All calls to this MFA are traced.
-    Enable,
-    /// Call tracing disabled for this MFA.
-    Disable,
-    /// Full match-spec stored for read-back; treated as `Enable` for emission.
-    MatchSpec(Term),
-}
-
-/// A key into the trace pattern table.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MfaKey {
-    /// Erlang module name string.
-    pub module: String,
-    /// Erlang function name string.
-    pub function: String,
-    /// Arity, or `u32::MAX` for a wildcard.
-    pub arity: u32,
-}
-
-/// The global per-VM trace registry.
-#[derive(Debug, Default)]
-pub struct TraceRegistry {
-    /// Per-MFA call trace patterns.
-    pub patterns: HashMap<MfaKey, MatchSpecValue>,
-    /// New-process trace flags (for `trace(new, true, FlagList)`).
-    pub new_process_flags: u32,
-    /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.
-    pub new_process_tracer: Option<ErlPid>,
-    /// The session-level tracer, set at `trace:session_create(Name, Tracer, [])`
-    /// (OTP 27+). When `erts_internal:trace/4` is called on a session whose
-    /// flag list carries no explicit `{tracer, Pid}`, this is the tracer the
-    /// events route to.
-    ///
-    /// `None` for the default session (the legacy `erlang:trace/3` path, where
-    /// the tracer defaults to the calling process). `:dbg` / `:recon` /
-    /// `:redbug` all create a session with a dedicated tracer process and then
-    /// call `trace:process(Session, Pid, true, [call])` with no `{tracer,_}` in
-    /// the flag list, relying on this session tracer to route events to that
-    /// dedicated process rather than to the API caller.
-    ///
-    /// OTP analog: the `tracer` field on `ErtsTraceSession`
-    /// (`erts/emulator/beam/erl_trace.h`), seeded by
-    /// `erts_internal:trace_session_create/3`.
-    pub session_tracer: Option<ErlPid>,
-    /// MFAs for which call-count tracking is enabled.
-    ///
-    /// Set by `trace_pattern(MFA, MatchSpec, [call_count])`. Cleared when
-    /// `trace_pattern(MFA, false, [call_count])` or `trace_pattern(MFA, false, [])`
-    /// disables the pattern.
-    ///
-    /// OTP: `ERTS_PAT_META_FLAGS` + `erts_smp_atomic_t call_count` per-function
-    /// on the BEAM code pointer's `ErtsCodeInfo`. DREAM stores a registry-level
-    /// set to avoid embedding counters in the code layout.
-    pub call_count_enabled: HashSet<MfaKey>,
-    /// Per-MFA call-count accumulators.
-    ///
-    /// Incremented in `emit_call_event` when the MFA is in `call_count_enabled`.
-    /// Reset to 0 when `trace_pattern(MFA, restart, [call_count])` is called.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_bif_trace.c:call_count_get_and_reset`.
-    pub call_counts: HashMap<MfaKey, u64>,
-    /// Per-process tracee membership for this session.
-    ///
-    /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that
-    /// was registered with this session via `erlang:trace/3` or
-    /// `erts_internal:trace/4`.  The `flags_mask` mirrors what was stored on
-    /// the process PCB at registration time (so we can re-check TRACE_CALLS
-    /// without re-reading the PCB during call dispatch).
-    ///
-    /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`
-    /// (`erts/emulator/beam/erl_ptab.h`), which chains one ref per session for
-    /// each traced process.
-    pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
-}
-
-impl TraceRegistry {
-    /// Whether a call to `(module, function, arity)` should be traced.
-    pub fn is_call_traced(&self, module: &str, function: &str, arity: u32) -> bool {
-        let key = MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity,
-        };
-        match self.patterns.get(&key) {
-            Some(MatchSpecValue::Enable) | Some(MatchSpecValue::MatchSpec(_)) => true,
-            Some(MatchSpecValue::Disable) | None => false,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Session ID + session map
-// ---------------------------------------------------------------------------
-
-/// Session ID for the legacy (session-less) `erlang:trace/3` path.
-///
-/// OTP uses an implicit `erts_trace_session_0` as the default session for the
-/// pre-27 `erlang:trace/3` API. DREAM uses session ID 0 as the same sentinel.
-pub const SESSION_DEFAULT: u64 = 0;
-
-/// Opaque trace session handle stored as an Erlang resource term.
-///
-/// Allocated by `erts_internal:trace_session_create/3` and freed by
-/// `erts_internal:trace_session_destroy/1`. The `id` is the key into
-/// [`SessionMap`] on the per-VM [`crate::vm_registries::VmRegistries`].
-///
-/// Promoted from the stub in `erts_internal.rs` (task #79/stub) to a real
-/// type here in `trace.rs` so that the trace/4 and trace_pattern/4 dispatch
-/// paths can downcast to it and route to the correct per-session registry.
-///
-/// OTP analog: `ErtsTraceSession` in `erl_trace.h`.
-pub struct TraceSessionHandle {
-    /// Per-VM-unique session identifier. 0 is reserved for the default session.
-    pub id: u64,
-}
-
-impl ErasedResource for TraceSessionHandle {
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn force_close(&self) {}
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Per-VM map from session ID to its independent trace registry.
-///
-/// Session 0 (`SESSION_DEFAULT`) is the legacy path used by
-/// `erlang:trace/3` and `erlang:trace_pattern/3`.  IDs >= 1 are allocated
-/// by `session_create` and freed by `session_destroy`.
-///
-/// `get_or_default_mut` lazily inserts an empty `TraceRegistry` for any
-/// session that has not been written to yet, matching OTP's semantics where
-/// the default session always exists and custom sessions exist from
-/// `session_create` until `session_destroy`.
-///
-/// OTP analog: the `erts_trace_session_list` linked list rooted at
-/// `erts_trace_session_0` in `erl_trace.c`.
-#[derive(Debug, Default)]
-pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
-
-impl SessionMap {
-    /// Borrow the registry for `session_id`, inserting a default entry
-    /// if absent (lazy init for the default session and for newly-created
-    /// sessions whose first write arrives before any explicit initialisation).
-    pub fn get_or_default_mut(&mut self, session_id: u64) -> &mut TraceRegistry {
-        self.0.entry(session_id).or_default()
-    }
-
-    /// Borrow the registry for `session_id` immutably; returns `None` if
-    /// the session has not been written to (i.e. has no state).
-    ///
-    /// For the default session (`SESSION_DEFAULT`), we lazily return a
-    /// static default rather than `None` so legacy read paths always
-    /// succeed without prior writes.
-    pub fn get(&self, session_id: u64) -> Option<&TraceRegistry> {
-        self.0.get(&session_id)
-    }
-
-    /// Remove the registry for `session_id` (called by `session_destroy`).
-    ///
-    /// The default session (0) cannot be destroyed; a destroy call on it
-    /// is silently ignored, matching OTP's protection of `erts_trace_session_0`.
-    pub fn destroy(&mut self, session_id: u64) {
-        if session_id != SESSION_DEFAULT {
-            self.0.remove(&session_id);
-        }
-    }
-
-    /// Read the `new_process_flags` + `new_process_tracer` for `session_id`.
-    ///
-    /// Returns `(0, None)` when the session has no state yet (same as a
-    /// fresh `TraceRegistry`).
-    pub fn new_process_trace(&self, session_id: u64) -> (u32, Option<ErlPid>) {
-        match self.0.get(&session_id) {
-            Some(reg) => (reg.new_process_flags, reg.new_process_tracer.clone()),
-            None => (0, None),
-        }
-    }
-
-    /// The session-level tracer for `session_id`, set at `session_create`
-    /// time. `None` when the session has no state yet or was created without
-    /// a tracer (the legacy default-session path).
-    pub fn session_tracer(&self, session_id: u64) -> Option<ErlPid> {
-        self.0
-            .get(&session_id)
-            .and_then(|r| r.session_tracer.clone())
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Monotonic session ID allocator
@@ -1484,73 +1278,6 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
     }
 }
 
-/// Parsed snapshot of the active system_monitor settings.
-///
-/// Read by the scheduler after each GC (for `large_heap` and `long_gc`) and
-/// after each dispatch slot (for `long_schedule`). The thresholds are parsed
-/// once from the raw `Term` options list, avoiding per-event list traversal.
-///
-/// OTP: `erts_system_monitor_long_gc`, `erts_system_monitor_large_heap`,
-/// `erts_system_monitor_long_schedule` are the global scalars read by the
-/// GC and scheduler paths in `erl_gc.c` and `beam_common.c`.
-#[derive(Debug, Clone, Default)]
-pub struct SystemMonitorSnapshot {
-    /// Monitor destination PID. `None` when no system monitor is configured.
-    pub pid: Option<ErlPid>,
-    /// `{large_heap, N}` threshold in words. `0` means not configured.
-    ///
-    /// OTP: `erts_system_monitor_large_heap` (`erl_process.c:434`).
-    pub large_heap: usize,
-    /// `{long_gc, N}` threshold in milliseconds. `0` means not configured.
-    ///
-    /// OTP: `erts_system_monitor_long_gc` (`erl_process.c:432`).
-    pub long_gc_ms: u64,
-    /// `{long_schedule, N}` threshold in milliseconds. `0` means not configured.
-    ///
-    /// OTP: `erts_system_monitor_long_schedule` (`erl_process.c:433`).
-    pub long_schedule_ms: u64,
-
-    /// `{long_message_queue, {Off, On}}` high (enable) watermark in messages.
-    ///
-    /// `0` means `long_message_queue` is not configured. When configured this is
-    /// the `On` element of the `{Off, On}` tuple: a process whose mailbox length
-    /// reaches or exceeds this value (while armed-HIGH) fires
-    /// `{monitor, Pid, long_message_queue, true}`.
-    ///
-    /// OTP: `erts_system_monitor_long_msgq_on` (`erl_process.c:435`).
-    pub long_msgq_on: usize,
-
-    /// `{long_message_queue, {Off, On}}` low (disable) watermark in messages.
-    ///
-    /// Only meaningful when `long_msgq_on > 0`. This is the `Off` element of the
-    /// `{Off, On}` tuple: a process whose mailbox length falls to or below this
-    /// value (while armed-LOW) fires `{monitor, Pid, long_message_queue, false}`.
-    ///
-    /// OTP: `erts_system_monitor_long_msgq_off` (`erl_process.c:438`).
-    pub long_msgq_off: usize,
-
-    /// `busy_port` boolean flag.
-    ///
-    /// When set, a process suspended trying to send to a busy port fires
-    /// `{monitor, SusPid, busy_port, Port}`. DREAM has no port output-queue
-    /// back-pressure (no busy-queue watermark, no send-suspension), so the
-    /// trigger condition never arises today; the flag is parsed and round-tripped
-    /// for BEAM-compat of the option surface and the emit helper is wired for the
-    /// future port-back-pressure mechanism (`dreamvm-sched`'s
-    /// `build_busy_port_monitor_msg`).
-    ///
-    /// OTP: `system_monitor.flags.busy_port` (`erl_bif_trace.c:166`).
-    pub busy_port: bool,
-
-    /// `busy_dist_port` boolean flag.
-    ///
-    /// The distribution-port equivalent of [`Self::busy_port`]; same DREAM
-    /// no-trigger rationale.
-    ///
-    /// OTP: `system_monitor.flags.busy_dist_port` (`erl_bif_trace.c:167`).
-    pub busy_dist_port: bool,
-}
-
 /// Read and parse the active system monitor settings into a typed snapshot.
 ///
 /// Called from `dreamvm-sched` at GC trigger time and after each dispatch
@@ -1727,95 +1454,6 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 // Trace timestamps (observability O2)
 // ---------------------------------------------------------------------------
 
-/// Monotonic unique-integer source for the `strict_monotonic_timestamp` form.
-///
-/// OTP pairs the monotonic time with a strictly-increasing unique integer so
-/// two strict-monotonic timestamps taken at the same `monotonic_time` native
-/// value are still totally ordered (`erts_raw_make_unique_monotonic_integer_value`,
-/// `erl_trace.c:228`). DREAM mirrors that with a process-wide monotonic counter;
-/// the exact value is unspecified by OTP (only its strict monotonicity is), so a
-/// simple atomic suffices.
-static STRICT_MONO_UNIQUE: AtomicU64 = AtomicU64::new(1);
-
-/// Current monotonic time in native units (nanoseconds), backed by a process-
-/// wide `Instant` epoch captured on first use.
-///
-/// DREAM's native time unit is nanosecond (1e9 Hz, matching OTP on a 64-bit
-/// host); `monotonic_timestamp` therefore reports nanoseconds, exactly as
-/// `erlang:monotonic_time/0` does. Backed by `Instant` so it is strictly non-
-/// decreasing across calls (`erl_time_sup.c`; the time-warp guarantee).
-fn trace_monotonic_ns() -> i64 {
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as i64
-}
-
-/// Current wall-clock as the `{MegaSecs, Secs, MicroSecs}` triple `timestamp`
-/// (the `erlang:now/0` shape).
-///
-/// OTP source: `erl_trace.c:207` (`write_timestamp`, NOW case) builds
-/// `TUPLE3(ms, s, us)`; the components come from `erts_get_now_cpu`.
-fn trace_now_triple() -> Term {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
-    let mega = us / 1_000_000_000_000;
-    let rest = us % 1_000_000_000_000;
-    let secs = rest / 1_000_000;
-    let micros = rest % 1_000_000;
-    Term::tuple(vec![Term::int(mega), Term::int(secs), Term::int(micros)])
-}
-
-/// Build the timestamp term for a given timestamp-type bit, or `None` when
-/// `ts_type == 0` (no timestamp flag set).
-///
-/// The three forms (OTP `erl_trace.c:200-237` `write_timestamp` /
-/// `erl_tracer_nif.c:214-235`):
-///   - [`trace_flags::TRACE_TS_NOW`]               -> `{MS, S, US}` 3-tuple
-///   - [`trace_flags::TRACE_TS_MONOTONIC`]         -> `MonotonicTime` integer
-///   - [`trace_flags::TRACE_TS_STRICT_MONOTONIC`]  -> `{MonotonicTime, Unique}`
-pub(crate) fn timestamp_term(ts_type: u32) -> Option<Term> {
-    match ts_type {
-        trace_flags::TRACE_TS_NOW => Some(trace_now_triple()),
-        trace_flags::TRACE_TS_MONOTONIC => Some(Term::int(trace_monotonic_ns())),
-        trace_flags::TRACE_TS_STRICT_MONOTONIC => {
-            let mono = trace_monotonic_ns();
-            let unique = STRICT_MONO_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64;
-            Some(Term::tuple(vec![Term::int(mono), Term::int(unique)]))
-        }
-        _ => None,
-    }
-}
-
-/// Finish a trace message: given the base tuple elements (leading atom `trace`
-/// at index 0) and the tracee's `ts_type`, append the timestamp and flip the
-/// head atom to `trace_ts` when a timestamp flag is set, then box into a tuple.
-///
-/// This is the single chokepoint every emit helper routes through so the
-/// `{trace, ...}` vs `{trace_ts, ..., Timestamp}` distinction is applied
-/// uniformly. The timestamp is always the LAST element and the head atom flips
-/// only when a timestamp is present -- matching the default tracer NIF
-/// (`erl_tracer_nif.c:214-235`: append `ts`, then `if (tt[0] == atom_trace)
-/// tt[0] = atom_trace_ts`).
-fn finish_trace_message(mut elems: Vec<Term>, ts_type: u32) -> Term {
-    if let Some(ts) = timestamp_term(ts_type) {
-        // Flip the leading `trace` atom to `trace_ts`. `seq_trace` events keep
-        // their own head atom, but no emit helper here builds those, so a plain
-        // `trace`-only check is sufficient and mirrors the NIF guard.
-        if let ReprView::Atom(a) = elems[0].view()
-            && a.atom().as_str() == "trace"
-        {
-            elems[0] = atom_named("trace_ts");
-        }
-        elems.push(ts);
-    }
-    Term::tuple(elems)
-}
-
 /// Read the timestamp-type bits from a tracee's PCB `trace_flags`.
 ///
 /// Returns `0` (no timestamp) when the process is absent from the table. Every
@@ -1944,47 +1582,6 @@ pub fn emit_call_event(
             CallTraceDecision::emit()
         },
     );
-}
-
-/// The decision a trace match-spec yields for one traced call: whether to emit
-/// the `call` message, what (if anything) to append as the `match_spec_result`
-/// element, and the return-trace / silent actions.
-///
-/// Mirrors OTP's `erts_match_set_run_trace` outputs (`erl_trace.c:1266`): a
-/// `pam_result` term plus the `return_flags` bitmask. DREAM packages them into
-/// this struct so the L6 trace layer can act on the L7 ETS evaluator's verdict
-/// without depending on `dreamvm-ets` (which sits ABOVE this crate).
-#[derive(Debug, Clone, Default)]
-pub struct CallTraceDecision {
-    /// `true` when the trace `call` message should be emitted (OTP:
-    /// `pam_result != am_false`). `false` suppresses the message for this
-    /// session.
-    pub emit: bool,
-    /// Term to append to the trace tuple as `match_spec_result` (the
-    /// `{message, X}` PAM action). `None` for the plain `true` / no-op case.
-    pub message: Option<Term>,
-    /// `{return_trace}` requested -- the caller should arm a `return_from`
-    /// trace on this call's return frame.
-    pub return_trace: bool,
-    /// `{exception_trace}` requested -- arm `return_from` + `exception_from`.
-    pub exception_trace: bool,
-    /// `{silent, Bool}` requested -- toggle `F_TRACE_SILENT` on the tracee.
-    pub silent: Option<bool>,
-}
-
-impl CallTraceDecision {
-    /// The plain "emit unchanged" decision (no match-spec / `true` result).
-    pub fn emit() -> Self {
-        Self {
-            emit: true,
-            ..Default::default()
-        }
-    }
-
-    /// The "suppress" decision (`pam_result == am_false` or head mismatch).
-    pub fn suppress() -> Self {
-        Self::default()
-    }
 }
 
 /// `emit_call_event` with a match-spec evaluator callback.
@@ -2708,8 +2305,8 @@ fn registry_mfa_trace_active(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_process::trace_flags::{TRACE_RECEIVE, TRACE_SEND};
     use dreamvm_term::{ReprView, Term};
+    use dreamvm_trace::flags::{TRACE_RECEIVE, TRACE_SEND};
 
     fn nil() -> Term {
         Term::nil()

@@ -917,7 +917,7 @@ impl Scheduler {
             // surface GC results after the block.
             let (gc_tracer, heap_before_gc) = {
                 use dreamvm_bif_erlang::trace::process_trace_pair;
-                use dreamvm_process::trace_flags::TRACE_GC;
+                use dreamvm_trace::flags::TRACE_GC;
                 let (tf, tracer) = process_trace_pair(&self.table, &erl_pid);
                 let tracer = if tf & TRACE_GC != 0 { tracer } else { None };
                 let heap_before = self

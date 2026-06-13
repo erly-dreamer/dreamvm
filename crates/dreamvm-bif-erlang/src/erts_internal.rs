@@ -1396,8 +1396,9 @@ pub fn bif_erts_internal_trace_info_3(
     // Resolve the session ID.  `any` is the session_info probe; treat it as
     // SESSION_DEFAULT for query purposes (no session-specific info available).
     let session_id = match session.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "any" => crate::trace::SESSION_DEFAULT,
-        _ => crate::trace::session_id_from_term(&session).unwrap_or(crate::trace::SESSION_DEFAULT),
+        ReprView::Atom(a) if a.atom().as_str() == "any" => dreamvm_trace::registry::SESSION_DEFAULT,
+        _ => crate::trace::session_id_from_term(&session)
+            .unwrap_or(dreamvm_trace::registry::SESSION_DEFAULT),
     };
 
     crate::trace::trace_info_body(Some(table), &target, &item, session_id)

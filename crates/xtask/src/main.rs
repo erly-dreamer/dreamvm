@@ -448,6 +448,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Timer wheel: deps dreamvm-term (L4) + erly-symbols only. Consumed by
         // dreamvm-process (L6), which owns the per-node wheel.
         ("dreamvm-timer", 5),
+        // v0.6 observability O8: shared trace primitives. Deps dreamvm-term (L4)
+        // + erly-symbols only -- the container-independent core (F_TRACE_* flag
+        // types, per-MFA match-spec storage + session registries, trace-message
+        // timestamp builders). Consumed by dreamvm-bif-erlang (L6), dreamvm-interp
+        // (L7), and dreamvm-sched (L7); the VmRegistries-coupled emit helpers +
+        // BIF surface stay in dreamvm-bif-erlang. Pinned at L5 by its dep set, so
+        // it sits below every trace consumer without a cycle.
+        ("dreamvm-trace", 5),
         // Layer 6: IR + BIF surface; v0.2 process model + GC; v0.3 BIF crates.
         ("dreamvm-ir", 6),
         ("dreamvm-bif-erlang", 6),
@@ -464,6 +472,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Argon2id + bcrypt + scrypt with PHC/$2b$ output format.
         // Layer 6: pure BIF computation, no async, no I/O beyond OS entropy.
         ("dreamvm-bif-password", 6),
+        // v0.6 observability O8: the runtime_tools BIF crate. Wraps the
+        // ERLY-OWNED profiling collectors (erly-fprof/-eprof/-msacc/-cprof
+        // /-cover). Layer 6: BIF surface, downward deps on the erly collectors
+        // + dreamvm-trace (L5) for the shared trace types.
+        ("dreamvm-bif-runtime-tools", 6),
         // Layer 7: interpreter + top-level library facade; v0.2 scheduler; v0.3 ETS + code-server + port.
         ("dreamvm-interp", 7),
         ("dreamvm", 7),

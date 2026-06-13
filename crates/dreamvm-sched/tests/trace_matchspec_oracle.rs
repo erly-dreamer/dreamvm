@@ -53,11 +53,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_erlang::trace::{MatchSpecValue, MfaKey};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -157,7 +157,7 @@ fn run_scenario(ms_term: Term) -> Vec<Term> {
             .process_table_mut()
             .get_mut(&tracee_pid)
             .expect("tracee exists");
-        proc.flags.trace_flags |= dreamvm_process::trace_flags::TRACE_CALLS;
+        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
         proc.flags.tracer = Some(tracer_pid.clone());
     }
     // Register the tracee in the default session's tracees map so the session
@@ -168,10 +168,7 @@ fn run_scenario(ms_term: Term) -> Vec<Term> {
         let reg = map.get_or_default_mut(0);
         reg.tracees.insert(
             tracee_pid.clone(),
-            (
-                dreamvm_process::trace_flags::TRACE_CALLS,
-                tracer_pid.clone(),
-            ),
+            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
         );
     }
 

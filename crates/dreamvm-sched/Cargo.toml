@@ -13,6 +13,10 @@ erly-app-resource = { workspace = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
+# dreamvm-trace (layer 5): the F_TRACE_* flag constants the scheduler-event
+# (running/exiting) + gc trace hooks test, and the SystemMonitorSnapshot type.
+# Downward edge (L7 -> L5).
+dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
