@@ -42,8 +42,10 @@
 //! no timestamp option was given, OTP still uses the default NOW form. So the
 //! emitter always appends a timestamp, defaulting to `TRACE_TS_NOW`.
 
-use dreamvm_process::{ProcessTable, trace_flags};
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_trace::flags as trace_flags;
+use dreamvm_trace::message::timestamp_term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
 /// Intern a named atom term.
@@ -92,11 +94,10 @@ fn options_request(options: &Term, activity: &str) -> bool {
 /// Build the timestamp term for a profile message. Always present (the profile
 /// tuple has a dedicated timestamp slot), defaulting to the NOW form.
 fn profile_timestamp(ts_type: u32) -> Term {
-    crate::trace::timestamp_term(ts_type).unwrap_or_else(|| {
+    timestamp_term(ts_type).unwrap_or_else(|| {
         // `ts_type` is always one of the three valid forms here, so this branch
         // is unreachable in practice; fall back to NOW defensively.
-        crate::trace::timestamp_term(trace_flags::TRACE_TS_NOW)
-            .expect("NOW timestamp form is always buildable")
+        timestamp_term(trace_flags::TRACE_TS_NOW).expect("NOW timestamp form is always buildable")
     })
 }
 
