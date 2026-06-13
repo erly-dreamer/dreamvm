@@ -98,8 +98,18 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
     timeout, so skipped pre-timeout messages are reconsidered (`timeout`).
   - `Mailbox::peek_all`: snapshot the queue in arrival order without disturbing
     receive state (`process_info(Pid, messages)`).
+  - `Mailbox::iter`: borrowing read-only iterator over queued messages in
+    arrival order (no clone, no save-pointer touch). The scheduler's
+    `max_heap_size` fold sums `Term::heap_word_size` over it (M1); OTP walks the
+    on-heap message queue the same way (`erl_gc.c:616-625`).
 - BEAM save-pointer optimisation: shipped at v0.2 (cheap, correct, required
   for BEAM-faithful selective receive across multiple `try_receive` calls).
+- **The mailbox is and stays cap-free.** `push` always succeeds at the
+  data-structure level. The `max_message_queue_len` hard cap (mailbox OOM
+  resilience, `docs/design/mailbox-oom-resilience.md`) is *policy* owned by
+  `dreamvm-sched` -- it terminates the owning *process* at a slot boundary, it
+  never makes a `push` fail or mutates the queue. This mirrors OTP's separation:
+  `erl_message.c` enqueues unconditionally; the GC / scheduler own the kill.
 
 ## Out of scope
 
@@ -130,11 +140,13 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   lock-free MPSC) is not needed until multi-scheduler. The wakeup interface
   (`EnqueueResult::WakeRecipient` signalling to `dreamvm-process`): the hint
   comes from `dreamvm-process`; the signal lands with B1's ProcessState CAS.
-- **Per-mailbox capacity limits / back-pressure.** v0.6-IN (BEAM-compat --
-  standard BEAM `max_heap_size` per-process). Engineering reason: capacity
-  policy depends on the scheduler's credit model. The untyped shape delivers
-  unbounded mailboxes; the bound lands with the policy that defines what
-  "overloaded" means.
+- **Per-mailbox capacity limits / back-pressure.** LANDED -- as scheduler
+  *policy*, not as a mailbox feature. The faithful `max_heap_size` on-heap-msgq
+  fold (M1) and the additive `max_message_queue_len` hard cap (M2/M3) live in
+  `dreamvm-sched`; the mailbox stays a cap-free FIFO (see Scope). The cap
+  terminates the owning process with `{message_queue_overflow, N}`; it never
+  drops, reorders, or refuses a message. Design + OTP citations:
+  `docs/design/mailbox-oom-resilience.md`.
 
 ## Definition of done
 

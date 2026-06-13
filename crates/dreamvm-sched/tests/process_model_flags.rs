@@ -336,3 +336,36 @@ fn max_heap_size_monitor_down_reason_is_killed() {
     let result = run_fixture("max_heap_size_monitor_down");
     assert_pass(&result, "max_heap_size_monitor_down");
 }
+
+/// M1 (the load-bearing BEAM-compat gate): the ON-HEAP message queue is folded
+/// into `max_heap_size` by each message's structural word-size, NOT by a
+/// 1-word-per-message placeholder.
+///
+/// A victim whose own live heap is tiny is flooded by an external sender with
+/// large terms while parked in a non-matching selective receive. OTP folds
+/// every on-heap-mode message's full word-size into `total_heap_size` at GC
+/// (`erl_gc.c:616-625`), so the victim blows past its `max_heap_size` and is
+/// killed with reason `killed` (`erl_gc.c:1174-1177`).
+///
+/// Differentially verified against OTP 29.0.1 (the same victim/flood shape):
+/// the on-heap victim is killed (`killed`), the off-heap sibling survives. With
+/// the OLD `mailbox.len()` undercount the victim would have survived in DREAM
+/// -- a silent divergence from C BEAM. This fixture pins the fix: DREAM now
+/// kills it, matching OTP.
+#[test]
+fn max_heap_size_on_heap_mailbox_flood_is_killed() {
+    let result = run_fixture("max_heap_size_mailbox_flood");
+    assert_pass(&result, "max_heap_size_mailbox_flood");
+}
+
+/// M1 negative gate: an `off_heap` mailbox is NOT counted by `max_heap_size`,
+/// faithfully matching OTP. The IDENTICAL flood that kills the on-heap victim
+/// above leaves the off-heap victim alive -- off-heap messages are allocated in
+/// their own fragments and never folded into `total_heap_size`
+/// (`erl_message.c:667-686`). DREAM's M1 fold branches on the off-heap flag and
+/// contributes zero. A kill here would be a compat bug.
+#[test]
+fn max_heap_size_off_heap_mailbox_flood_survives() {
+    let result = run_fixture("max_heap_size_offheap_mailbox");
+    assert_pass(&result, "max_heap_size_offheap_mailbox");
+}

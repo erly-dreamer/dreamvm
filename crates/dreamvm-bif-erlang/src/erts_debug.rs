@@ -34,8 +34,6 @@ use std::sync::OnceLock;
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-use num_bigint::BigInt as NumBigInt;
-use num_traits::Signed;
 
 use dreamvm_bif_macro::bif;
 
@@ -67,62 +65,15 @@ fn atom_str(s: &'static [u8]) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// Internal sizing helpers (shared by flat_size/1, size/1, size_shared/1)
+// Sizing
 // ---------------------------------------------------------------------------
-
-fn term_word_size(t: &Term) -> i64 {
-    match t.view() {
-        ReprView::Int(_) => 1,
-        ReprView::BigInt(b) => bigint_word_size(b),
-        ReprView::Float(_) => 2, // boxed float = header + 64-bit double
-        ReprView::Atom(_) => 1,
-        ReprView::Nil => 1,
-        ReprView::Pid(_) => 1,
-        ReprView::Port(_) => 1,
-        ReprView::Ref(_) => 1,
-        ReprView::Fun(_) => 4, // header + module + index + env_ptr (rough)
-        ReprView::Tuple(elems) => {
-            // Header + arity + body sizes.
-            let body: i64 = elems.iter().map(term_word_size).sum();
-            2 + body
-        }
-        ReprView::Cons(cell_h, cell_t) => {
-            // 2 words for the cons cell, plus the contents flat-sized.
-            2 + term_word_size(cell_h) + term_word_size(cell_t)
-        }
-        ReprView::Map(sm) => {
-            // Header + flatmap arity + keys arity + body sizes.
-            let body: i64 = sm
-                .as_slice()
-                .iter()
-                .map(|(k, v)| term_word_size(k) + term_word_size(v))
-                .sum();
-            4 + body
-        }
-        ReprView::HamtMap(hm) => {
-            let body: i64 = hm
-                .iter()
-                .map(|(k, v)| term_word_size(k) + term_word_size(v))
-                .sum();
-            4 + body
-        }
-        ReprView::Binary(b) => {
-            // Header + data words.
-            4 + (b.len() as i64).saturating_add(7) / 8
-        }
-        ReprView::Resource(_) => 3,
-        // BEAM-internal transient terms (in-progress bs_match contexts,
-        // NON_VALUE sentinel). Not user-observable from the runtime; treat
-        // as 1 word for the calc.
-        _ => 1,
-    }
-}
-
-/// Words to encode a bignum: rough approximation of BEAM's layout.
-fn bigint_word_size(b: &NumBigInt) -> i64 {
-    let bits = b.abs().bits().max(1);
-    3 + (bits as i64).saturating_add(63) / 64
-}
+//
+// The structural term word-size walk is `Term::heap_word_size` in
+// `dreamvm-term` (the canonical home -- the same walk the scheduler's
+// `max_heap_size` mailbox fold uses, mirroring OTP's `size_object` /
+// `erts_msg_attached_data_size`). `flat_size/1`, `size/1`, and `size_shared/1`
+// all delegate to it: DREAM does not share term subtrees structurally, so the
+// three OTP variants collapse to the same flat walk.
 
 // ---------------------------------------------------------------------------
 // flat_size/1, size/1
@@ -133,7 +84,7 @@ fn bigint_word_size(b: &NumBigInt) -> i64 {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_flat_size_1`.
 #[bif(module = "erts_debug", name = "flat_size", arity = 1, cost = 1)]
 pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term::int(term_word_size(&term)))
+    Ok(Term::int(term.heap_word_size() as i64))
 }
 
 /// `erts_debug:size/1(Term)` -- size in heap words accounting for sharing.
@@ -145,7 +96,7 @@ pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_1`.
 #[bif(module = "erts_debug", name = "size", arity = 1, cost = 1)]
 pub fn bif_erts_debug_size_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term::int(term_word_size(&term)))
+    Ok(Term::int(term.heap_word_size() as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +132,7 @@ pub fn bif_erts_debug_same_2(a: Term, b: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_shared_1`.
 #[bif(module = "erts_debug", name = "size_shared", arity = 1, cost = 1)]
 pub fn bif_erts_debug_size_shared_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term::int(term_word_size(&term)))
+    Ok(Term::int(term.heap_word_size() as i64))
 }
 
 /// `erts_debug:copy_shared/2(Term, CopyLiterals)` -- copy a term, sharing

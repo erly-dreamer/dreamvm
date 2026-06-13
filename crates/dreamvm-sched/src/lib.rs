@@ -749,6 +749,31 @@ impl Scheduler {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Set the DREAM-only mailbox hard cap (`[resilience]
+    /// max_message_queue_len`).
+    ///
+    /// `0` means OFF / unbounded (the default). A non-zero `N` arms the
+    /// additive cap: a process whose mailbox length reaches `N` is terminated
+    /// with `{message_queue_overflow, N}` at its next scheduler slot boundary.
+    /// The boot path calls this from the resolved `SchedulerConfig`; with the
+    /// default (`None` -> `0`) the mailbox path stays byte-for-byte C BEAM.
+    ///
+    /// Takes `&self` (interior mutability via `AtomicU64`), like
+    /// [`set_dist_buf_busy_limit`].
+    pub fn set_max_message_queue_len(&self, cap: u64) {
+        self.env
+            .max_message_queue_len
+            .store(cap, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Return the configured mailbox hard cap (`0` = OFF). Companion getter for
+    /// [`set_max_message_queue_len`].
+    pub fn max_message_queue_len(&self) -> u64 {
+        self.env
+            .max_message_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Set the code-loading mode for this scheduler (task #109).
     ///
     /// The daemon calls this from `run_node` after `Scheduler::with_node`,

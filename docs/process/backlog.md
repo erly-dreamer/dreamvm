@@ -788,13 +788,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Rust-substrate OOM safety
 
-- **Mailbox OOM axis (faithful `max_heap_size` msgq accounting +
-  additive cap).** DESIGNED in `docs/design/mailbox-oom-resilience.md`.
-  M1 fixes the 1-word-per-message `max_heap_size` undercount (BEAM-compat
-  fix), M2/M3 add a default-OFF `max_message_queue_len` cap that kills the
-  owning process with `{message_queue_overflow, N}` (never drops/reorders),
-  M4 docs. The additive cap is the only backstop an `off_heap` mailbox has
-  (OTP gives it none). Implementation pending.
 - **`std::alloc::set_alloc_error_hook`** -- feature-gated `oom-hook`
   infrastructure is in place; stabilise once Rust
   `alloc_error_hook` (#51245) ships stable.

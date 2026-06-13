@@ -297,6 +297,17 @@ impl Mailbox {
         self.save_ptr = 0;
     }
 
+    /// Borrowing iterator over the queued messages in arrival order.
+    ///
+    /// Does NOT consume the messages, clone them, or touch the save pointer.
+    /// Intended for read-only accounting that must not allocate -- chiefly the
+    /// scheduler's `max_heap_size` fold, which sums each on-heap message's
+    /// `Term::heap_word_size` (OTP `erl_gc.c:616-625` walks the message queue
+    /// the same way, summing `erts_msg_attached_data_size` per message).
+    pub fn iter(&self) -> impl Iterator<Item = &Term> {
+        self.queue.iter()
+    }
+
     /// Return a snapshot of all messages in the mailbox (arrival order).
     ///
     /// Does NOT consume the messages or advance the save pointer. Intended
@@ -692,5 +703,52 @@ mod tests {
         let mb = Mailbox::default();
         assert!(mb.is_empty());
         assert_eq!(mb.save_ptr(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // iter(): borrowing read-only accounting accessor (M1)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn iter_yields_messages_in_arrival_order_without_consuming() {
+        let mut mb = Mailbox::new();
+        mb.push(int(10));
+        mb.push(int(20));
+        mb.push(int(30));
+
+        let seen: Vec<i64> = mb
+            .iter()
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
+                _ => panic!("unexpected variant"),
+            })
+            .collect();
+        assert_eq!(seen, vec![10, 20, 30], "iter() preserves arrival order");
+        // iter() is non-consuming and does not touch the save pointer.
+        assert_eq!(mb.len(), 3, "iter() must not consume messages");
+        assert_eq!(mb.save_ptr(), 0, "iter() must not move the save pointer");
+    }
+
+    #[test]
+    fn iter_word_size_sum_grows_with_message_structure() {
+        // The M1 max_heap_size fold sums Term::heap_word_size over iter().
+        // A mailbox of larger terms must sum to more words than one of
+        // immediates -- this is exactly the undercount the placeholder hid.
+        let mut small = Mailbox::new();
+        small.push(int(1));
+        small.push(int(2));
+        let small_words: u64 = small.iter().map(|t| t.heap_word_size()).sum();
+
+        let mut big = Mailbox::new();
+        big.push(Term::tuple(vec![int(1), int(2), int(3), int(4)]));
+        big.push(Term::tuple(vec![int(5), int(6), int(7), int(8)]));
+        let big_words: u64 = big.iter().map(|t| t.heap_word_size()).sum();
+
+        assert_eq!(small.len(), big.len(), "same message count");
+        assert!(
+            big_words > small_words,
+            "word-size fold must weight larger terms more ({big_words} > {small_words}); \
+             the old len()-based placeholder counted both as 2 words"
+        );
     }
 }

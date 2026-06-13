@@ -1366,6 +1366,19 @@ async fn run_node(
     // `ModuleNotLoaded` auto-load hook respects Embedded mode (no disk search).
     scheduler.set_boot_mode(config.boot.boot_mode);
 
+    // M3: wire the DREAM-only mailbox hard cap (`[resilience]
+    // max_message_queue_len`). `None` -> `0` (OFF / unbounded), the default,
+    // which keeps the mailbox path byte-for-byte C BEAM. A non-zero value arms
+    // the additive cap enforced at the O3 slot-boundary check.
+    if let Some(cap) = config.scheduler.max_message_queue_len {
+        scheduler.set_max_message_queue_len(cap);
+        tracing::info!(
+            max_message_queue_len = cap,
+            "[resilience] mailbox hard cap armed; processes exceeding it are \
+             terminated with {{message_queue_overflow, N}}"
+        );
+    }
+
     // Cgroup v2 memory-limit awareness: read the container memory limit and
     // apply advisory scaled defaults for max_processes and atom_table_size.
     // This only takes effect when the operator has NOT explicitly set `+P` or

@@ -475,6 +475,28 @@ pub struct SchedulerConfig {
     /// compatibility. `None` means the operator did not set it; the effective
     /// value is `Unbound` (tokio does not pin threads to cores).
     pub scheduler_bind_type: Option<SchedulerBindType>,
+
+    /// `[resilience] max_message_queue_len` -- DREAM-only hard cap on a
+    /// process's mailbox length.
+    ///
+    /// `None` (the default, and the `0` sentinel) means OFF / unbounded: the
+    /// mailbox path is byte-for-byte the C BEAM path, so a conforming program
+    /// observes BEAM semantics unchanged. This is the *only* provably-additive
+    /// default (Hyrum's Law: any non-zero default changes the observable
+    /// semantics for some legitimate burst-and-drain workload).
+    ///
+    /// `Some(N)` (N > 0) arms the additive resilience bound: when a process's
+    /// mailbox length reaches `N`, the owning process is terminated with the
+    /// trappable exit reason `{message_queue_overflow, N}` at its next
+    /// scheduler slot boundary (see `dreamvm-sched`'s O3-colocated check).
+    /// Messages are never dropped or reordered -- the whole mailbox is
+    /// reclaimed by the normal exit cascade, exactly as a `max_heap_size` kill
+    /// reclaims it.
+    ///
+    /// There is no OTP `+`-flag analogue (OTP has no mailbox cap of any kind),
+    /// so this is a DREAM-only `dream.toml` knob, not a `vm.args` passthrough.
+    /// See `docs/design/mailbox-oom-resilience.md`.
+    pub max_message_queue_len: Option<u64>,
 }
 
 /// Distribution knobs.
@@ -949,6 +971,8 @@ pub struct DreamToml {
     pub crashdump: CrashdumpTable,
     /// `[scheduler]` table.
     pub scheduler: SchedulerTable,
+    /// `[resilience]` table.
+    pub resilience: ResilienceTable,
     /// `[dist]` table.
     pub dist: DistTable,
     /// `[cluster]` table.
@@ -1089,6 +1113,25 @@ pub struct SchedulerTable {
     pub max_processes: Option<u64>,
     /// `max_ets_tables = 65536`.
     pub max_ets_tables: Option<u32>,
+}
+
+/// `[resilience]` table: DREAM-only hard caps that bound runtime growth
+/// surfaces OTP leaves unbounded.
+///
+/// ```toml
+/// [resilience]
+/// # Kill a process whose mailbox reaches this many messages. 0 / absent =
+/// # OFF (unbounded -- the C BEAM default). DREAM-only; OTP has no analogue.
+/// max_message_queue_len = 100000
+/// ```
+///
+/// See `docs/design/mailbox-oom-resilience.md`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ResilienceTable {
+    /// `max_message_queue_len = N`. Hard cap on a process's mailbox length.
+    /// `0` and absent both mean OFF (unbounded); any `N > 0` arms the cap.
+    pub max_message_queue_len: Option<u64>,
 }
 
 /// `[dist]` table.
@@ -1636,6 +1679,15 @@ pub fn resolve(
             .scheduler_bind_type
             .clone()
             .or(defaults.scheduler.scheduler_bind_type),
+        // DREAM-only mailbox hard cap. File rung only (no CLI/env/vm.args
+        // analogue -- OTP has no such flag). The `0` sentinel normalises to
+        // None (OFF) so `max_message_queue_len = 0` and an absent key are
+        // indistinguishable, matching the documented contract.
+        max_message_queue_len: file
+            .resilience
+            .max_message_queue_len
+            .filter(|&n| n > 0)
+            .or(defaults.scheduler.max_message_queue_len),
     };
 
     // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
@@ -2884,6 +2936,47 @@ mod tests {
             &flags,
         );
         assert_eq!(cfg.scheduler.max_processes, Some(524_288));
+    }
+
+    // -- M2: [resilience] max_message_queue_len round-trip ---------------------
+
+    #[test]
+    fn resilience_max_message_queue_len_absent_resolves_none() {
+        // No [resilience] section: the cap defaults OFF (None).
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_message_queue_len, None);
+    }
+
+    #[test]
+    fn resilience_max_message_queue_len_zero_normalises_to_none() {
+        // The `0` sentinel means OFF, indistinguishable from an absent key.
+        let file = DreamToml::parse("[resilience]\nmax_message_queue_len = 0\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_message_queue_len, None);
+    }
+
+    #[test]
+    fn resilience_max_message_queue_len_positive_resolves_some() {
+        // A non-zero value arms the cap.
+        let file =
+            DreamToml::parse("[resilience]\nmax_message_queue_len = 100000\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_message_queue_len, Some(100_000));
     }
 
     // -- RELEASE_VSN / RELEASE_ROOT / RELEASE_TMP / RELEASE_PROG (#102) --------

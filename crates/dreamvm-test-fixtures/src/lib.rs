@@ -580,6 +580,25 @@ static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_siz
 static MAX_HEAP_SIZE_MONITOR_DOWN_BEAM: &[u8] =
     include_bytes!("../fixtures/max_heap_size_monitor_down.beam");
 
+/// M1: on-heap mailbox flood folds into max_heap_size by word-size -> killed.
+/// OTP `erl_gc.c:616-625` (msgq fold) + `:1174-1177` (kill, reason `killed`).
+static MAX_HEAP_SIZE_MAILBOX_FLOOD_BEAM: &[u8] =
+    include_bytes!("../fixtures/max_heap_size_mailbox_flood.beam");
+
+/// M1 negative gate: off_heap mailbox is NOT counted by max_heap_size; the
+/// same flood survives. OTP `erl_message.c:667-686` (off-heap, never folded).
+static MAX_HEAP_SIZE_OFFHEAP_MAILBOX_BEAM: &[u8] =
+    include_bytes!("../fixtures/max_heap_size_offheap_mailbox.beam");
+
+/// M3: additive max_message_queue_len cap. Cap armed -> consumer dies with
+/// `{message_queue_overflow, N}`; cap off -> drains in FIFO order (== C BEAM).
+static MAILBOX_CAP_OVERFLOW_BEAM: &[u8] = include_bytes!("../fixtures/mailbox_cap_overflow.beam");
+
+/// M3: with the cap armed but mailbox kept under it, FIFO + selective-receive
+/// semantics are untouched (the cap is a kill backstop, not a mailbox mutation).
+static MAILBOX_CAP_FIFO_INTACT_BEAM: &[u8] =
+    include_bytes!("../fixtures/mailbox_cap_fifo_intact.beam");
+
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
@@ -986,6 +1005,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
+        "max_heap_size_mailbox_flood" => MAX_HEAP_SIZE_MAILBOX_FLOOD_BEAM,
+        "max_heap_size_offheap_mailbox" => MAX_HEAP_SIZE_OFFHEAP_MAILBOX_BEAM,
+        "mailbox_cap_overflow" => MAILBOX_CAP_OVERFLOW_BEAM,
+        "mailbox_cap_fifo_intact" => MAILBOX_CAP_FIFO_INTACT_BEAM,
         // v0.6 observability: statistics(gc|io) + system_profile shape probe.
         "statistics_profile_probe" => STATISTICS_PROFILE_PROBE_BEAM,
         // v0.6 system_monitor production hooks.
@@ -1212,9 +1235,13 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_large_iteration",
         "map_ops_test",
         "maps_fold_throw_probe",
+        "mailbox_cap_fifo_intact",
+        "mailbox_cap_overflow",
         "maps_iterator_fun",
         "max_heap_size_flag",
+        "max_heap_size_mailbox_flood",
         "max_heap_size_monitor_down",
+        "max_heap_size_offheap_mailbox",
         "nested_ho_bif_test",
         "on_load_fail",
         "on_load_ok",

@@ -398,6 +398,25 @@ pub struct Environment {
     /// use `Ordering::Relaxed`; see module-level doc for ordering rationale.
     pub dist_buf_busy_limit: AtomicU64,
 
+    /// DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
+    ///
+    /// `0` (the default) means OFF / unbounded: the mailbox path is byte-for-
+    /// byte C BEAM, so a conforming program observes BEAM semantics unchanged.
+    /// A non-zero `N` arms the additive cap: a process whose mailbox length
+    /// reaches `N` is terminated with `{message_queue_overflow, N}` at its next
+    /// scheduler slot boundary (the O3-colocated check in `run_loop`). Messages
+    /// are never dropped or reordered.
+    ///
+    /// VM-wide rather than per-process: there is no per-process override in
+    /// v0.6 scope (deferred in the design -- a `process_flag` C BEAM rejects
+    /// with `badarg` would be non-additive), so a per-process field that every
+    /// process shares unchanged would be a costume. The single-tenant
+    /// operator sets one policy; this atomic is its single source of truth.
+    ///
+    /// `AtomicU64` for `Arc<Environment>` readiness; `Ordering::Relaxed` per
+    /// the module-level rationale. See `docs/design/mailbox-oom-resilience.md`.
+    pub max_message_queue_len: AtomicU64,
+
     /// VM-global halt trigger (multi-scheduler R5 / decomposition H7).
     ///
     /// Set by whichever scheduler observes a halt request (`init:stop`,
@@ -496,6 +515,7 @@ impl Environment {
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
+            max_message_queue_len: AtomicU64::new(0),
             halt_cell: SharedHaltCell::new(),
             // R5: single-scheduler at v0.6. The R6 flip sets this to `+S`.
             scheduler_count: AtomicU32::new(1),

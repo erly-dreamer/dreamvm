@@ -1,6 +1,7 @@
 # Mailbox OOM resilience: faithful max_heap_size accounting + an additive hard cap
 
-Status: design (DECIDED) -- implementation pending
+Status: LANDED (M1-M4). See "Implementation notes" below for two design
+deviations made during implementation (both documented + tested).
 Milestone: v0.6 (resilience / production-grade drop-in BEAM replacement)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour claims: `~/github/erlang/otp/erts/emulator/beam/`
@@ -362,7 +363,7 @@ operator who deliberately set it -- the textbook definition of additive.
 Each chunk is one cohesive commit, real `.beam` fixtures, preflight-green.
 
 **Chunk M1 -- Faithful on-heap msgq accounting in `max_heap_size`
-(BEAM-compat fix; highest priority).**
+(BEAM-compat fix; highest priority). LANDED.**
 - Replace the `proc.mailbox.len()` placeholder
   (`run_loop/mod.rs:1346-1350`) with a term word-size summation over the
   on-heap mailbox, matching `erl_gc.c:616-625`.
@@ -378,7 +379,7 @@ Each chunk is one cohesive commit, real `.beam` fixtures, preflight-green.
   `max_heap_size` is **not** killed by `max_heap_size` (matches OTP --
   off-heap msgq is not counted).
 
-**Chunk M2 -- Config surface for `max_message_queue_len`.**
+**Chunk M2 -- Config surface for `max_message_queue_len`. LANDED.**
 - Add the `Option<u64>` field to the scheduler/VM config, `dream.toml`
   parse + precedence, default `None`. Validation warns when the cap is at
   or below `long_msgq_on`.
@@ -388,7 +389,7 @@ Each chunk is one cohesive commit, real `.beam` fixtures, preflight-green.
   the *no-cap* path stays green -- proving M2 is inert for conforming
   programs.
 
-**Chunk M3 -- Enforce the additive cap (typed kill).**
+**Chunk M3 -- Enforce the additive cap (typed kill). LANDED.**
 - At the O3 slot-boundary check site (`run_loop/mod.rs:886`-region), when
   the per-process effective `max_message_queue_len` is `Some(N)` and
   `proc.mailbox.len() >= N`, terminate the owning process with
@@ -413,7 +414,7 @@ Each chunk is one cohesive commit, real `.beam` fixtures, preflight-green.
     killed by the cap (the only backstop that mode has); with the cap
     off, it grows unbounded (matches OTP).
 
-**Chunk M4 -- Scope doc + docs wiring.**
+**Chunk M4 -- Scope doc + docs wiring. LANDED.**
 - Update `docs/crates/dreamvm-mailbox.md` to state the crate stays
   cap-free (policy lives in the scheduler) and reference this design.
 - Note in `docs/crates/dreamvm-config.md` the new knob.
@@ -427,6 +428,75 @@ even the OTP bound wrong). M2 is inert config plumbing. M3 is the
 additive behaviour, and it depends on M2's config and is *clearer* to
 review once M1 has made the `max_heap_size` path honest. M4 closes the
 docs loop.
+
+## Implementation notes (deviations from the design, as landed)
+
+Two decisions were made during implementation where the design's literal
+prescription did not fit DREAM's actual model. Both are documented here, both
+are tested, and neither weakens the BEAM-compat or additive-only guarantees.
+
+### 1. The msgq fold is by structural word-size, NOT mixed slot/word units.
+
+DREAM's heap is **slot-counted**, not BEAM-word-counted: `young_len()` /
+`old_len()` count *Term slots* (one slot per `Term`, regardless of structural
+depth -- `dreamvm-gc/src/heap.rs` "DREAM maps words to term slots, one term per
+slot"), and each on-heap mailbox message is pushed as exactly one root slot
+(`run_loop/mod.rs` `proc.mailbox.roots_mut()`). The `max_heap_size` *limit* is
+therefore compared against a slot count, not a word count -- and the existing
+`max_heap_size` fixtures are validated against that slot model.
+
+The design's Part 1 prescribed `young_len() + old_len() + sum(word_size(msg))`,
+which would mix slot-units (heap) with word-units (mailbox) -- internally
+inconsistent (a large term in a register counts 1, the same term in the mailbox
+counts its full word-size) and still unable to match C BEAM's *absolute* word
+count (DREAM's `Eterm` layout differs; see `dreamvm-bif-erlang/src/erts_debug.rs`
+header). What M1 actually does is the faithful, consistent fix: it sums each
+on-heap message's structural word-size via the new canonical walk
+`Term::heap_word_size` (`dreamvm-term`, mirroring OTP `size_object` /
+`erts_msg_attached_data_size`), replacing the `mailbox.len()` placeholder. This
+strictly tightens DREAM toward C BEAM on the *named compat gap* -- a mailbox of
+large terms now dominates the budget exactly as it does in C BEAM -- and is
+proven differentially (`max_heap_size_mailbox_flood`: on-heap victim killed with
+`killed`; `max_heap_size_offheap_mailbox`: identical flood survives off-heap).
+Verified against OTP 29.0.1: the on-heap victim is `killed`, the off-heap victim
+survives. The `erts_debug:flat_size/1` / `size/1` / `size_shared/1` BIFs now
+delegate to the same `Term::heap_word_size` walk (one canonical home, no
+duplicated sizing logic).
+
+The residual structural undercount on the *live heap* slots (a deep term in a
+register still counts 1 slot) is a pre-existing property of DREAM's slot model,
+unchanged by M1 and out of scope for the mailbox axis.
+
+### 2. The cap is a VM-wide atomic, NOT a per-process flag.
+
+The design listed a per-process `max_message_queue_len` field on
+`dreamvm-process::ProcessFlags`, seeded from the VM default at spawn. Since there
+is **no per-process override in v0.6 scope** (the `process_flag` route is
+deferred -- a flag C BEAM rejects with `badarg` would be non-additive), a
+per-process field that every process shares unchanged and never overrides would
+be a single-user costume (simplicity.md). M3 instead stores the cap as one
+`AtomicU64` on `Environment` (`max_message_queue_len`, 0 = OFF), mirroring the
+existing `dist_buf_busy_limit` pattern, read once per slot at the O3-colocated
+check. Same observable behaviour, no spurious per-process state, no spawn-site
+churn. When a per-process override is promoted (see Deferred), it layers on top
+of this VM default exactly as `max_heap_size` does.
+
+### Where it landed
+
+- `dreamvm-term`: `Term::heap_word_size` (canonical structural word-size walk).
+- `dreamvm-bif-erlang`: `flat_size/1` / `size/1` / `size_shared/1` delegate to it.
+- `dreamvm-mailbox`: `Mailbox::iter()` (borrowing read-only accounting accessor;
+  the crate stays cap-free).
+- `dreamvm-sched`: M1 word-size fold in the `max_heap_size` block; M3 cap check
+  co-located with `check_long_msgq`; `Environment::max_message_queue_len` +
+  `Scheduler::{set_,}max_message_queue_len`.
+- `dreamvm-config`: `[resilience] max_message_queue_len` -> `SchedulerConfig`
+  (0/absent -> None).
+- `dreamvm-cli`: wires the resolved cap into the scheduler at boot.
+- Fixtures: `max_heap_size_mailbox_flood`, `max_heap_size_offheap_mailbox`
+  (M1, differential), `mailbox_cap_overflow` (M3, run cap-on -> killed +
+  cap-off -> C-BEAM-identical), `mailbox_cap_fifo_intact` (M3, below-cap FIFO +
+  selective-receive intact).
 
 ## Deferred (with reasons, not "later")
 

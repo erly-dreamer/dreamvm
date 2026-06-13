@@ -541,6 +541,25 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   the `statistics(microstate_accounting)` result builder + the OTP state-mapping
   rationale) lives in `dreamvm-bif-erlang::msacc`; this crate owns only the
   slot-phase timing. See `docs/design/beam-observability-surface.md` section 4.
+- **Mailbox OOM resilience policy (M1-M3).** This crate owns the two mailbox
+  growth bounds; the `dreamvm-mailbox` FIFO stays cap-free (OTP's
+  `erl_message.c`-enqueue / `erl_gc.c`-kill separation).
+  - **M1 (BEAM-compat):** the `max_heap_size` block in `run_one` folds the
+    ON-HEAP message queue into the limit by each message's structural
+    word-size (`Term::heap_word_size` summed over `Mailbox::iter`), matching
+    OTP `erl_gc.c:616-625` -- not the old 1-word-per-message placeholder. Kill
+    reason stays the OTP atom `killed`. `off_heap` mailboxes contribute zero
+    (faithfully matching OTP -- no `max_heap_size` backstop;
+    `erl_message.c:667-686`).
+  - **M3 (additive cap):** the `max_message_queue_len` hard cap
+    (`Environment::max_message_queue_len`, set via
+    `Scheduler::set_max_message_queue_len`; 0 = OFF, the default) is checked at
+    the O3-colocated slot boundary (next to `check_long_msgq`). On breach the
+    owning process is terminated with the trappable `{message_queue_overflow,
+    N}` via the normal exit cascade -- never dropping or reordering a message.
+    Default OFF keeps the mailbox path byte-for-byte C BEAM. See
+    `docs/design/mailbox-oom-resilience.md` (incl. the two implementation
+    deviations: structural-word-size fold + VM-wide atomic vs per-process flag).
 
 ### Out of scope
 

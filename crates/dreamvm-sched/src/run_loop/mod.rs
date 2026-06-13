@@ -931,6 +931,73 @@ impl Scheduler {
             }
         }
 
+        // M3: DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
+        //
+        // The additive resilience bound, enforced at the SAME slot boundary the
+        // O3 `long_message_queue` warning fires from -- so an operator who wired
+        // `system_monitor` sees the queue cross the watermark (the `true` edge
+        // above) BEFORE the cap kill, never after. The cap is the backstop under
+        // that warning, not a replacement for it.
+        //
+        // Default OFF (cap == 0): this block is a single Relaxed load and a
+        // branch, then bails -- the mailbox path stays byte-for-byte C BEAM, so
+        // a conforming program never observes the cap (proven by the cap-off
+        // differential fixture). When armed (cap > 0) and the process that just
+        // ran has a mailbox length >= cap, terminate the OWNING process with the
+        // trappable reason `{message_queue_overflow, N}` via the normal exit
+        // cascade. Messages are NEVER dropped or reordered: the whole mailbox is
+        // reclaimed as part of teardown, exactly as a `max_heap_size` kill
+        // reclaims it. The flooding sender is not penalised (it did nothing
+        // wrong at the language level; back-pressure is an application concern
+        // OTP also leaves to the application).
+        //
+        // A DREAM-specific reason (not OTP's `killed`) keeps the cap honest in a
+        // crash report: reusing `killed` would be indistinguishable from a real
+        // `max_heap_size` breach. See `docs/design/mailbox-oom-resilience.md`.
+        let cap = self
+            .env
+            .max_message_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mailbox_over_cap = cap > 0
+            && self.table.get(&erl_pid).is_some_and(|proc| {
+                (proc.mailbox.len() as u64) >= cap
+                    && !matches!(proc.status, ProcessStatus::Exiting(_))
+            });
+        if mailbox_over_cap {
+            let mq_len = self
+                .table
+                .get(&erl_pid)
+                .map(|p| p.mailbox.len())
+                .unwrap_or(0);
+            tracing::warn!(
+                pid = %erl_pid,
+                mailbox_len = mq_len,
+                cap = cap,
+                "mailbox hard cap (max_message_queue_len) breached; terminating \
+                 process with {{message_queue_overflow, N}}"
+            );
+            let overflow_atom = self
+                .env
+                .atom_table
+                .intern("message_queue_overflow")
+                .expect("atom table cap");
+            let reason = Term::tuple(vec![
+                Term::atom_indexed(overflow_atom),
+                Term::int(cap as i64),
+            ]);
+            self.pool.remove_task(&erl_pid);
+            self.close_owned_ports(&erl_pid);
+            self.cleanup_owned_ets_tables(&erl_pid);
+            let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
+            maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
+            self.table
+                .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
+            if let Some(node_reason) = node_down {
+                return RunResult::NodeTerminated(node_reason);
+            }
+            return RunResult::Exited(erl_pid, ExitReason::Abnormal(reason), Term::from(0i64));
+        }
+
         // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
         // request, ARM a drain rather than surfacing it immediately. OTP's
         // `init:stop/0` is asynchronous; the halt sits behind init's orderly
@@ -1334,19 +1401,32 @@ impl Scheduler {
                 // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
                 // is set; OTP callers kill the process on a non-zero return.
                 //
-                // The check runs after every GC, not just full sweeps, so
-                // `on_heap` mailbox length also counts (OTP counts message
-                // queue words in `total_heap_size`; DREAM approximates with
-                // mailbox len * 1 word each -- a conservative undercount that
-                // is safe: if the heap itself exceeds the limit without messages
-                // the process is still killed).
+                // The check runs after every GC, not just full sweeps, so the
+                // `on_heap` mailbox content also counts. OTP folds every
+                // on-heap-mode message's full word-size into `total_heap_size`
+                // (`erl_gc.c:616-625` -- the `FS_ON_HEAP_MSGQ` guard sums
+                // `erts_msg_attached_data_size(mp)` per message), so a mailbox
+                // of large terms consumes the same heap budget the live data
+                // does. M1 (compat fix): sum each on-heap message's structural
+                // word-size via `Term::heap_word_size` (the canonical walk that
+                // mirrors `size_object`), NOT `mailbox.len()` -- the old
+                // 1-word-per-message placeholder undercounted a queue of large
+                // terms and let it blow past C BEAM's kill point silently.
+                // `off_heap` messages are allocated in their own fragments and
+                // never folded into `total_heap_size` (`erl_message.c:667-686`),
+                // so they contribute zero -- faithfully matching OTP, where an
+                // `off_heap` mailbox has no `max_heap_size` backstop at all.
                 if let Some(limit) = proc.flags.max_heap_size {
                     let heap_words = proc.heap.young_len() + proc.heap.old_len();
-                    // Count on-heap mailbox messages toward the limit.
-                    let mailbox_words = if !proc.flags.message_queue_data_off_heap {
-                        proc.mailbox.len()
-                    } else {
+                    // Count on-heap mailbox messages toward the limit by their
+                    // structural word-size (off-heap msgq is uncounted).
+                    let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
                         0
+                    } else {
+                        proc.mailbox
+                            .iter()
+                            .map(|m| m.heap_word_size() as usize)
+                            .sum()
                     };
                     let total = heap_words + mailbox_words;
                     if total > limit {

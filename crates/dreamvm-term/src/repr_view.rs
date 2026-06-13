@@ -269,6 +269,74 @@ impl Term {
             ReprOwned::MatchContext(c) => Term::from_boxed(Boxed::MatchContext(c)),
         }
     }
+
+    /// Structural size of this term in BEAM heap words, counting every
+    /// sub-term as if not shared (the "flat" size).
+    ///
+    /// This is the canonical term-size walk. It mirrors OTP's
+    /// `size_object` / `erts_debug_flat_size` (`erts/emulator/beam/erl_debug.c`)
+    /// and the per-message accumulation `erts_msg_attached_data_size` folds
+    /// into the GC need at `erl_gc.c:616-625`. DREAM's in-memory layout is not
+    /// byte-identical to BEAM's `Eterm` word layout, so the absolute counts
+    /// are an approximation; the contract is a finite, non-negative,
+    /// run-stable word count that grows monotonically with structural size --
+    /// the property every BEAM consumer (`erts_debug:flat_size/1`, the
+    /// `max_heap_size` mailbox fold) actually relies on.
+    ///
+    /// Word budget per arm:
+    /// - immediates (Int / Atom / Nil / Pid / Port / Ref): 1 word.
+    /// - Float: 2 (boxed header + 64-bit double).
+    /// - BigInt: 3 + ceil(bits / 64).
+    /// - Fun: 4 (header + module + index + env ptr; approximate).
+    /// - Tuple of N: 2 (header + arity) + sum of element sizes.
+    /// - Cons: 2 (cell) + head size + tail size.
+    /// - Map (flat or HAMT): 4 + sum of {key, value} sizes per entry.
+    /// - Binary / BitBinary: 4 (header) + ceil(bytes / 8) data words.
+    /// - Resource: 3.
+    /// - transient internal terms (NonValue, MatchContext): 1.
+    pub fn heap_word_size(&self) -> u64 {
+        match self.view() {
+            ReprView::Int(_) => 1,
+            ReprView::Atom(_) => 1,
+            ReprView::Nil => 1,
+            ReprView::Pid(_) => 1,
+            ReprView::Port(_) => 1,
+            ReprView::Ref(_) => 1,
+            ReprView::Float(_) => 2,
+            ReprView::BigInt(b) => {
+                use num_traits::Signed;
+                let bits = b.abs().bits().max(1);
+                3 + bits.div_ceil(64)
+            }
+            ReprView::Fun(_) => 4,
+            ReprView::Tuple(elems) => {
+                let body: u64 = elems.iter().map(Term::heap_word_size).sum();
+                2 + body
+            }
+            ReprView::Cons(head, tail) => 2 + head.heap_word_size() + tail.heap_word_size(),
+            ReprView::Map(sm) => {
+                let body: u64 = sm
+                    .as_slice()
+                    .iter()
+                    .map(|(k, v)| k.heap_word_size() + v.heap_word_size())
+                    .sum();
+                4 + body
+            }
+            ReprView::HamtMap(hm) => {
+                let body: u64 = hm
+                    .iter()
+                    .map(|(k, v)| k.heap_word_size() + v.heap_word_size())
+                    .sum();
+                4 + body
+            }
+            ReprView::Binary(b) => 4 + (b.len() as u64).div_ceil(8),
+            ReprView::BitBinary(bb) => 4 + bb.bit_len().div_ceil(64),
+            ReprView::Resource(_) => 3,
+            // Internal transient terms (in-progress bs_match contexts, the
+            // NON_VALUE sentinel): not user-observable; 1 word for the calc.
+            ReprView::NonValue | ReprView::MatchContext(_) => 1,
+        }
+    }
 }
 
 #[cfg(test)]

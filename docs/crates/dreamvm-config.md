@@ -87,6 +87,13 @@ remain supported for OTP-release compatibility and are parsed here too.
   OTP 26+ reference: `erts/lib_src/common/erl_misc_utils.c`.
 
 - `dream.toml` parser -> `VmConfig` (via the `toml` crate).
+- **`[resilience] max_message_queue_len` (DREAM-only mailbox hard cap).**
+  `ResilienceTable` parses it; the resolver normalises `0`/absent -> `None`
+  (OFF) and any `N > 0` -> `Some(N)` onto `SchedulerConfig.max_message_queue_len`.
+  File rung only (no CLI/env/vm.args analogue -- OTP has no mailbox cap). Default
+  OFF keeps the mailbox path byte-for-byte C BEAM; the daemon wires the resolved
+  value into the scheduler at boot. Design + OTP citations:
+  `docs/design/mailbox-oom-resilience.md`.
 - Precedence resolution, highest wins: CLI flags > environment variables >
   `dream.toml` > built-in defaults. One documented merge order; each field
   resolves independently.
