@@ -92,6 +92,66 @@ jobs:
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}
 
+  # ADR 0009 section 7: every crate that ships a feature-gated unsafe path is
+  # tested in BOTH configurations. `dreamvm-term/unsafe-cons-arena` (the C4
+  # cons-cell slab pool) is the first landed applicant; this job builds + tests
+  # the FEATURE-ON config and runs Miri on the unsafe kernel. The default
+  # (safe Box) leg is already covered by the `preflight` job above.
+  unsafe-cons-arena:
+    name: unsafe-cons-arena (dreamvm-term)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      - name: Install mise and pinned toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Miri ships with nightly; install the component for the kernel soundness
+      # gate (ADR 0009 section 6 + ADR 0013).
+      - name: Install Rust nightly + miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+
+      # Feature-on leg: clippy -D warnings + the full crate test suite with the
+      # pool path selected.
+      - name: clippy + test (unsafe-cons-arena)
+        run: |
+          cargo clippy -p dreamvm-term --all-targets --features unsafe-cons-arena -- -D warnings
+          cargo test -p dreamvm-term --features unsafe-cons-arena
+        working-directory: ${{ github.workspace }}
+
+      # Miri soundness gate on the cons-pool unsafe kernel (default permissive-
+      # provenance mode, matching the N3 tagged-word kernel's posture). Scoped
+      # to the kernel + integration tests; the proptest suite is too slow under
+      # Miri and is covered on the native target.
+      - name: miri (cons-pool kernel)
+        run: |
+          cargo +nightly miri test -p dreamvm-term \
+            --features unsafe-cons-arena cons_pool
+        working-directory: ${{ github.workspace }}
+
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
   # TLS dist and assert cluster-formation + crash-handling. GATED: runs on the
   # nightly schedule and on manual dispatch only -- it spawns OS-process daemons

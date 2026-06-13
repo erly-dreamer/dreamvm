@@ -6,6 +6,16 @@ publish.workspace = true
 license.workspace = true
 description = "The Term(Repr) newtype and in-VM identity wrappers (AtomIndex, Pid, Ref, Port, BifRef) -- DREAM's foundational data model"
 
+[features]
+default = []
+# ADR 0009 perf gate (C4, the sieve lever): allocate cons cells from a
+# thread-local slab pool with a free-list instead of one global-allocator Box
+# per cell. Default OFF -- the safe Box path in `tagged.rs` is canonical until
+# the >=20% sieve benchmark evidence justifies flipping the default. Identical
+# observable behaviour on both paths (RAII Drop semantics preserved); the
+# difference is allocator traffic only. See `docs/design/c4-cons-arena.md`.
+unsafe-cons-arena = []
+
 [dependencies]
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }

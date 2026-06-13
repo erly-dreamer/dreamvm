@@ -56,6 +56,27 @@ identity remains in erly.
   `mem::forget` ownership dance) and `Clone` (immediate word-copy; boxed
   deep-clone; iterative cons rebuild) delegate to the kernel.
 
+  **The cons-cell slab pool (`cons_pool.rs`, C4 -- the sieve lever).** A
+  SECOND audited `#[allow(unsafe_code)]` module, gated behind the
+  `unsafe-cons-arena` Cargo feature (default OFF, ADR 0009 perf gate). It
+  swaps the per-cons `Box::new`/`Box::from_raw` round-trip in
+  `tagged::cons_alloc`/`cons_take` for a thread-local slab pool with an
+  intrusive free-list: one global-allocator call per 4096-cell slab instead
+  of one per cell. The RAII contract is byte-identical (a cell frees exactly
+  when its owning `Term` drops; the head/tail drop on the same iterative
+  spine walk); only WHERE the 16 bytes go changes. Ownership is decided by
+  the cell ADDRESS against the local pool's slab ranges (no lock, no
+  syscall, the entire single-process single-thread sieve case); a genuine
+  cross-thread drop routes through a process-global slab registry to the
+  owner's `Mutex`-guarded remote-free stack (`#[cold]`). Measured **51.7%
+  faster (2.07x) on sieve N=2000**, clearing the ADR-0009 >=20% gate. The
+  safe `Box` path stays canonical (default) until CI runs both matrix legs
+  green and the default-flip decision lands. Miri-gated (the same default
+  permissive-provenance posture as `tagged.rs`; no new provenance hazard).
+  The full OTP copying collector (arena owns cons memory, RAII off,
+  reachability trace) is the deferred follow-on. See
+  `docs/design/c4-cons-arena.md`.
+
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
   reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`

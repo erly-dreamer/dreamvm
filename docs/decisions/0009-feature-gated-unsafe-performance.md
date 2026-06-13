@@ -225,6 +225,38 @@ Each lands as a separate chunk with its own measurement evidence
 and the per-crate feature gate. Until then, the safe path is
 canonical.
 
+### Landed applicant: `dreamvm-term/unsafe-cons-arena` (C4, the sieve lever)
+
+The first feature-gated unsafe perf path to CLEAR the measurement gate.
+ADR 0013 named "C4 -- arena cons cells" as a follow-on gated by *this*
+ADR. The investigation that opened C4 found that DREAM's cons cells are
+RAII-owned by `Term` values (freed via `Term::Drop` ->
+`tagged::cons_take`), not by `dreamvm-gc`'s `ProcessHeap` (a `Vec<Term>`
+structural-liveness bookkeeping structure). So the cons-allocation lever
+is a slab pool in **`dreamvm-term`**, not the `dreamvm-gc/unsafe-arena`
+above (which remains a candidate for the OLD-GEN promotion copy phase, a
+separate axis).
+
+- **Feature:** `dreamvm-term/unsafe-cons-arena` (default OFF).
+- **What it swaps:** `tagged::cons_alloc`/`cons_take`'s per-cons
+  `Box::new`/`Box::from_raw` for a thread-local slab + free-list
+  (`cons_pool.rs`, the second audited `#[allow(unsafe_code)]` module in
+  the crate). Identical public API + RAII semantics (ADR 0009 section 3);
+  the difference is allocator traffic only.
+- **Measurement gate (section 5) cleared:** **51.7% faster (2.07x) on
+  sieve N=2000** (release, 15 interleaved reps, the named v0.6 perf-bar
+  workload C4 targets), versus the >=20% threshold. Output byte-identical
+  to the `Box` path; non-cons workloads (fib, factorial) do not regress.
+- **Soundness (section 6):** Miri (`cargo +nightly miri test -p
+  dreamvm-term --features unsafe-cons-arena`) green on the kernel + an
+  end-to-end `Term` list build/clone/drop test; same default permissive-
+  provenance posture as `tagged.rs`, no new provenance hazard.
+- **CI matrix (section 7):** two `dreamvm-term` legs (default = `Box`;
+  `--features unsafe-cons-arena` = pool); the pool leg adds the Miri run.
+- **Default stays OFF** per ADR 0009 (the operator opts in); the
+  evidence to flip the default is banked once CI runs both legs green.
+  See `docs/design/c4-cons-arena.md`.
+
 ## Resolved deviations
 
 - **`dreamvm-interp` unconditional `unsafe_code = "allow"` (closed by

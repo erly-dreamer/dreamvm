@@ -274,10 +274,25 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
 
 /// Allocate a cons cell, expose its provenance, and return the tagged word.
 /// See [`boxed_alloc`] for the provenance discipline.
+///
+/// Two interchangeable allocation strategies, selected by the ADR-0009
+/// `unsafe-cons-arena` feature (default OFF -> the safe `Box` path is
+/// canonical). Both produce a `0b001`-tagged word over an 8-aligned cell with
+/// identical RAII semantics; see [`cons_take`] for the matching free.
+#[cfg(not(feature = "unsafe-cons-arena"))]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
     (addr as u64) | TAG_CONS
+}
+
+/// Pool-allocating variant of [`cons_alloc`] (the C4 sieve lever). Hands the
+/// cell out of the calling thread's slab pool instead of the global allocator.
+#[cfg(feature = "unsafe-cons-arena")]
+#[inline]
+pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
+    let ptr = crate::cons_pool::alloc_cell(head, tail);
+    (ptr.expose_provenance() as u64) | TAG_CONS
 }
 
 /// Borrow a boxed payload from a live word.
@@ -344,12 +359,36 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
 ///
 /// # Safety
 /// `w` is a live `0b001` cons word, consumed EXACTLY ONCE, never used after.
+#[cfg(not(feature = "unsafe-cons-arena"))]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     // SAFETY: by the fn contract `w` is a live cons word consumed once;
     // `Box::from_raw` reclaims the exact allocation `cons_alloc` produced.
     let cell = unsafe { *Box::from_raw(cons_ptr(w)) };
     (cell.head, cell.tail)
+}
+
+/// Pool-freeing variant of [`cons_take`] (the C4 sieve lever). Moves the
+/// head/tail `Term`s out of the cell (so they drop in the caller, exactly as
+/// the `Box` path does) and returns the 16-byte slot to its owning thread
+/// pool's free-list.
+///
+/// # Safety
+/// `w` is a live `0b001` cons word from the pool path, consumed EXACTLY ONCE,
+/// never used after.
+#[cfg(feature = "unsafe-cons-arena")]
+#[inline]
+pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
+    // SAFETY: by the fn contract `w` is a live pool cons word consumed once.
+    // `cons_ptr` recovers the slot pointer; `read` moves head/tail out (the
+    // caller drops them, same as the Box path); `free_cell` recycles the
+    // now-inert slot exactly once.
+    unsafe {
+        let ptr = cons_ptr(w);
+        let cell = ptr.read();
+        crate::cons_pool::free_cell(ptr);
+        (cell.head, cell.tail)
+    }
 }
 
 // ---------------------------------------------------------------------------

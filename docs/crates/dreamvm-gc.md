@@ -217,10 +217,26 @@ the `ResourceInner` destructor for the leftover allocation.
   validation requires realistic root sets and a GC-intensive `.beam`
   fixture. The oracle generator and GC-stress fixture are wired via
   `crates/dreamvm-sched/tests/oracle_gc.rs`.
-- **`unsafe` raw-pointer copying.** Open question (see below).
-  Engineering reason: safe-Rust `Clone`-based promotion is correct
-  today; the criterion harness will quantify the cost before committing
-  to an unsafe implementation.
+- **`unsafe` raw-pointer copying.** Open question #1 (see below). **C4
+  cons-arena FIRST SLICE LANDED** -- but in `dreamvm-term`, not here. The
+  investigation that opened C4 established that DREAM's cons cells are
+  RAII-owned by `Term` values (freed via `Term::Drop` ->
+  `tagged::cons_take`), not by `ProcessHeap` (a `Vec<Term>` structural-
+  liveness bookkeeping structure that never touches an individual
+  `ConsCell`). So the cons-allocation lever is a `dreamvm-term` slab pool
+  (`crates/dreamvm-term/src/cons_pool.rs`, behind the ADR-0009
+  `dreamvm-term/unsafe-cons-arena` feature, default OFF), NOT a
+  `ProcessHeap` arena. Measured: **51.7% faster (2.07x) on sieve N=2000**,
+  clearing the ADR-0009 gate. The full OTP copying collector (the arena
+  OWNS cons memory, `ProcessHeap` becomes the owner, RAII drops off, a
+  reachability trace replaces structural liveness) is the deferred
+  follow-on -- a whole-VM ownership flip, its own ADR amendment. See
+  `docs/design/c4-cons-arena.md` and Open question #1.
+- **`unsafe` raw-pointer copying for the OLD-GEN promotion path.** Still
+  open. Engineering reason: safe-Rust `Clone`-based promotion is correct
+  today; the cons-arena win above is on the ALLOCATION path, not the
+  promotion path. The promotion-path cost is quantified separately if the
+  GC-stress criterion harness surfaces it.
 - **GC reduction-cost charging into the scheduler.** The
   reduction-accounting sub-project (K3). v0.6-IN. C BEAM charges GC
   work against the process reduction budget: `gc_moved_live_words / 10`

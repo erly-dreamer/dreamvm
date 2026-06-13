@@ -49,6 +49,13 @@ mod atom_index;
 mod bif_ref;
 pub mod binary_builder;
 pub mod bit_binary;
+/// C4 cons-cell slab pool (ADR 0013 follow-on, behind the ADR-0009
+/// `unsafe-cons-arena` perf gate). The second audited `#[allow(unsafe_code)]`
+/// module; compiled only when the feature is enabled. See
+/// `docs/design/c4-cons-arena.md`.
+#[cfg(feature = "unsafe-cons-arena")]
+#[allow(unsafe_code)]
+mod cons_pool;
 mod float_fmt;
 mod identity;
 pub mod match_context;
