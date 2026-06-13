@@ -1,0 +1,141 @@
+//! NIF-surface shape tests for the `prim_inet:*` BIFs (v0.6 fabrication sweep).
+//!
+//! DREAM does not drive sockets through the C `inet_drv` port driver -- it
+//! creates sockets via native `gen_tcp:*` / `gen_udp:*` BIFs. The `prim_inet`
+//! entry points that the kernel `on_load` / `peer` paths call are therefore
+//! registered as permanent stubs. This file pins their EXACT return shapes
+//! against the OTP contract so a future edit cannot silently fabricate a
+//! shape a real caller would choke on.
+//!
+//! Every test drives the *registered BIF* through the real `BifTable` using
+//! the argument shapes the OTP `prim_inet.erl` wrappers actually pass.
+//!
+//! OTP sources:
+//! - `erts/preloaded/src/prim_inet.erl` (`open/3`, `open/4`, `async_accept/2`)
+//! - `erts/emulator/drivers/common/inet_drv.c` (the C driver these wrap)
+//!
+//! ## Shape contract pinned here
+//!
+//! | BIF                       | OTP return union                          | DREAM stub |
+//! |---------------------------|-------------------------------------------|------------|
+//! | `prim_inet:open/3`        | `{ok, Socket} \| {error, Reason}`         | `{error, eafnosupport}` |
+//! | `prim_inet:open/4`        | `{ok, Socket} \| {error, Reason}`         | `{error, eafnosupport}` |
+//! | `prim_inet:async_accept/2`| `{ok, Ref} \| {error, Reason}`            | depends on runtime |
+//!
+//! `{error, eafnosupport}` is one arm of the OTP `open/3,4` return union (a
+//! valid POSIX errno atom the C driver itself can return), so a caller that
+//! pattern-matches `{ok, S} | {error, R}` takes the error arm cleanly. The
+//! bug class this sweep guards against would be returning a BARE atom or a
+//! mis-shaped tuple that misses both arms.
+
+use dreamvm_bif_inet::BifTable;
+use dreamvm_error::BifReturn;
+use dreamvm_term::{ReprView, Term};
+use erly_symbols::Atom;
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+}
+
+/// Dispatch `prim_inet:Fn/arity` through the real inet `BifTable`.
+fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+    let bif_ref = table
+        .lookup("prim_inet", func, args.len() as u32)
+        .unwrap_or_else(|| panic!("prim_inet:{func}/{} not registered", args.len()));
+    table.dispatch(bif_ref, args).map(|br| match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("prim_inet open stubs do not trap"),
+        BifReturn::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
+    })
+}
+
+/// Assert a term is the 2-tuple `{error, Reason}` and return the reason atom name.
+fn expect_error_tuple(t: &Term) -> String {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(tag), ReprView::Atom(reason)) if tag.atom().as_str() == "error" => {
+                reason.atom().as_str().to_string()
+            }
+            _ => panic!("expected {{error, Atom}}, got {t:?}"),
+        },
+        _ => panic!("expected a 2-tuple {{error, Reason}}, got {t:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_inet:open/3
+//
+// OTP wrapper: `prim_inet.erl` `open(Protocol, Family, Type)` ->
+//   `open(Protocol, Family, Type, [], ?INET_REQ_OPEN, [enc_family, enc_type])`.
+// OTP return union: `{ok, Socket} | {error, Reason}`.
+// DREAM stub: `{error, eafnosupport}` -- a valid error-arm shape.
+// ---------------------------------------------------------------------------
+
+/// `prim_inet:open(tcp, inet, stream)` -- the kernel boot call shape.
+///
+/// Must return a 2-tuple `{error, Reason}` (the error arm of the OTP union),
+/// never a bare atom and never a tuple of the wrong arity.
+#[test]
+fn open_3_returns_error_tuple_with_wrapper_shape() {
+    let t = BifTable::new();
+    let result = call(
+        &t,
+        "open",
+        &[atom_term("tcp"), atom_term("inet"), atom_term("stream")],
+    )
+    .expect("prim_inet:open/3 must not raise");
+    let reason = expect_error_tuple(&result);
+    assert_eq!(
+        reason, "eafnosupport",
+        "prim_inet:open/3 stub must return {{error, eafnosupport}}; \
+         OTP union is {{ok, Socket}} | {{error, Reason}} (prim_inet.erl open/3)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// prim_inet:open/4
+//
+// OTP wrapper: `prim_inet.erl` `open(Protocol, Family, Type, Opts)`.
+// Same return union as open/3.
+// ---------------------------------------------------------------------------
+
+/// `prim_inet:open(tcp, inet, stream, [])` -- the 4-arg wrapper call shape.
+#[test]
+fn open_4_returns_error_tuple_with_wrapper_shape() {
+    let t = BifTable::new();
+    let result = call(
+        &t,
+        "open",
+        &[
+            atom_term("tcp"),
+            atom_term("inet"),
+            atom_term("stream"),
+            Term::nil(),
+        ],
+    )
+    .expect("prim_inet:open/4 must not raise");
+    let reason = expect_error_tuple(&result);
+    assert_eq!(
+        reason, "eafnosupport",
+        "prim_inet:open/4 stub must return {{error, eafnosupport}}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Registration coverage
+// ---------------------------------------------------------------------------
+
+/// All three `prim_inet:*` entry points the kernel/peer paths call are
+/// registered. `async_accept/2` requires a tokio runtime + live scheduler
+/// for its full delivery path, so its behaviour is exercised by the inet
+/// integration suites; here we only assert it is wired.
+#[test]
+fn prim_inet_entry_points_are_registered() {
+    let t = BifTable::new();
+    for (func, arity) in [("open", 3u32), ("open", 4), ("async_accept", 2)] {
+        assert!(
+            t.lookup("prim_inet", func, arity).is_some(),
+            "prim_inet:{func}/{arity} must be registered"
+        );
+    }
+}

@@ -203,22 +203,25 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `:10674-10680` ("stubs return `undefined`" -- they panicked, now
   they raise misroute). Comment-only resync; fold into the
   dynamic-apply pdict wiring chunk (same files).
-- **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
-  `erts_internal`, anything implemented from a C NIF reading).** Two
-  shipped `prim_tty` BIFs had invented contracts that their own unit
-  tests then pinned: `wcwidth/1` returned `{ok, Cols}` where the C
-  NIF returns a BARE int (badarith in `npwcwidth`'s arithmetic the
-  first time a key was echoed), and the terminfo cap-name path only
-  accepted flat iolists where the Erlang wrappers pass nested
-  `[Char, 0]`. Both passed tests because the tests drove inner
-  helpers with pre-flattened, self-invented shapes instead of the
-  registered BIF with the OTP wrapper's exact call shape. Sweep the
-  other NIF surfaces (`prim_buffer`, `prim_file` paths, `prim_inet`
-  shims, `erts_internal`) for the same class: for each BIF, locate
-  the C `nif_funcs[]` implementation + the Erlang wrapper call
-  shape, and pin BOTH the argument acceptance and the return shape
-  in a test that calls the registered BIF. See the test-discipline
-  stewardship note added 2026-06-11.
+- **Fabricated-shape sweep for NIF-surface BIFs -- `prim_file` paths
+  only (remainder).** The bug class: a shipped NIF-surface BIF whose
+  contract was invented (return shape or argument acceptance diverges
+  from the C `nif_funcs[]` impl) and then pinned by a test that drove
+  an inner helper with a self-invented shape rather than the
+  registered BIF with the OTP wrapper's exact call shape. `prim_buffer`,
+  `prim_inet` shims, and `erts_internal` were swept and verified clean
+  (return shapes match the OTP C impls; tests drive the registered BIF
+  through the real `BifTable` with the wrapper call shapes -- see
+  `crates/dreamvm-bif-erlang/tests/{prim_buffer_bifs,erts_internal_bifs,
+  prim_tty_nif_shapes}.rs` and `crates/dreamvm-bif-inet/tests/
+  prim_inet_nif_shapes.rs`). The two surviving erts_internal
+  divergences (`prim_tty:wcswidth/1` arg-shape, `erts_internal:
+  get_creation/0`) are deferred under *NIF-surface sweep residuals*
+  below. `prim_file` is owned by the file-I/O stream; its NIF surface
+  (`read_file`, `read_file_info`, `list_dir`, `write_file`, `rename`,
+  etc.) still needs the same return-shape + arg-acceptance pin against
+  `erts/preloaded/src/prim_file.erl` + `efile_*` driver returns. See
+  the test-discipline stewardship note (2026-06-11).
 - `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
   return wrong values silently if dispatched outside Bif1 override).
 - `phash2` for Resources (DREAM-additive extension; stable zero
