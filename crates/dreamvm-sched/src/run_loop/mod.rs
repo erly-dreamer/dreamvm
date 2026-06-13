@@ -1124,6 +1124,33 @@ impl Scheduler {
         // (outside the block) so the max_heap_size kill intercept after the block
         // can read it and drive the exit cascade with reason `killed`.
         let mut max_heap_killed = false;
+
+        // C4 copying-collector flip (9.10 gap 1, the dominant fix): DETACH a
+        // terminating slot's escaping value off-heap BEFORE the slot-boundary
+        // collection runs. A normal return (`Ok(value)`) or an uncaught
+        // exception (`Err(Exception)`) has already word-copied its term out of
+        // `x_regs[0]` into `result` (under the flip, cons `Clone` is a word copy
+        // that SHARES the arena cells). The GC below relocates / bulk-reclaims
+        // those young cells -- `x_regs[0]` is a root and gets rewritten, but the
+        // separate `result` word-copy is NOT a root, so its shared pointers
+        // would dangle into freed from-space (the exact UAF the differential
+        // surfaced: the exit arm's off-heap copy then reads a forwarded /
+        // reclaimed cell and aborts). Copying `result`'s term into the
+        // heap-independent off-heap form here -- ahead of the GC, while the
+        // cells are still live -- makes it survivable; the GC may then run as
+        // usual (preserving `max_heap_size` enforcement + GC accounting in
+        // lockstep). The exit arms below re-detach idempotently (off-heap copy
+        // of an already-off-heap term is a no-op-shaped deep copy).
+        #[cfg(feature = "unsafe-arena")]
+        let result = match result {
+            Ok(v) => Ok(v.copy_into(&mut dreamvm_term::Arena::off_heap())),
+            Err(InterpError::Exception(mut exc)) => {
+                exc.detach_from_arena();
+                Err(InterpError::Exception(exc))
+            }
+            other => other,
+        };
+
         {
             // Collect live register values as roots. x_regs and y_stack are the
             // interpreter's register file and frame stack. C BEAM passes only the
@@ -1141,6 +1168,29 @@ impl Scheduler {
                 .get_task_mut(&erl_pid)
                 .map(|task| {
                     let live_hint = task.interp.take_gc_live_hint();
+                    // C4 copying-collector flip (9.10 gap 1): under the trace the
+                    // live-hint narrowing is UNSOUND. DREAM fires GC at the SLOT
+                    // BOUNDARY (reduction exhaustion), not at the gc_bif/test_heap
+                    // that set the hint -- so the hint is stale: the process may
+                    // have moved live values into registers ABOVE `live` since the
+                    // last hint-bearing op. Under structural `=:=` an excluded-but-
+                    // live register was harmless (the term still compared equal to
+                    // some other root, or simply was not freed -- RAII owned it).
+                    // Under the Cheney trace, an excluded live register is a
+                    // use-after-free: its young cells are bulk-reclaimed and the
+                    // dangling word reads a reused slab (the `0b100` reserved-tag
+                    // `classify` panic the ETS-options / boot paths hit). So under
+                    // the flip we conservatively root the FULL register file -- the
+                    // hint is still drained (state stays clean) but ignored. This
+                    // over-conserves a dead-register binary vs. OTP's exact-`live`
+                    // scan (a minor `process_info(Pid, binary)` divergence), which
+                    // is the correct trade against a silent UAF; a precise
+                    // at-the-gc-op collection is the follow-on (design section 5).
+                    #[cfg(feature = "unsafe-arena")]
+                    let live_hint = {
+                        let _ = live_hint;
+                        None
+                    };
                     crate::gc_x_root_extent(live_hint, task.interp.x_regs.len())
                 })
                 .unwrap_or(0);
@@ -1373,6 +1423,40 @@ impl Scheduler {
                     }
                     roots.push(&mut task.interp.caught_stacktrace);
                     roots.extend(proc.mailbox.roots_mut());
+
+                    // C4 rootset completion (design section 2.1 / 9.10 gap 1):
+                    // process-resident `Term` state BEYOND the historical
+                    // x_regs/y_stack/pdict/mailbox/caught_stacktrace set. Under
+                    // the snapshot model an incomplete rootset was masked by
+                    // structural-`=:=` coincidence; under the copying trace an
+                    // omitted root is a use-after-free (the term survives the GC
+                    // pointing at a bulk-reclaimed from-space cell). These are
+                    // OTP `setup_rootset` entries: the in-flight exception
+                    // (`fvalue`/`ftrace`) and saved NIF/BIF trap arguments
+                    // (parked higher-order-BIF continuations).
+                    if let Some(exc) = task.interp.exception.as_mut() {
+                        roots.extend(exc.term_roots_mut());
+                    }
+                    for paf in task.interp.pending_apply_fun.iter_mut() {
+                        roots.extend(paf.term_roots_mut());
+                    }
+                    // The scheduler-side mirror of the parked HO-BIF
+                    // continuation holds an independently-cloned cons spine
+                    // (installed alongside the interp-side copy at the park
+                    // site); it is equally live and equally arena-resident, so
+                    // it is rooted too. Pending pdict writes and io-server
+                    // option terms are likewise process-resident across the
+                    // slot.
+                    for paf in proc.pending_apply_fun.iter_mut() {
+                        roots.extend(paf.term_roots_mut());
+                    }
+                    for (k, v) in proc.pending_pdict_writes.iter_mut() {
+                        roots.push(k);
+                        roots.push(v);
+                    }
+                    for v in proc.io_opts.values_mut() {
+                        roots.push(v);
+                    }
 
                     // Push the root terms into young gen. This is the v0.2
                     // equivalent of BEAM's `test_heap` instruction pre-allocating

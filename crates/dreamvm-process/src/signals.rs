@@ -1238,6 +1238,17 @@ mod tests {
     // GC the total heap size (young_len + old_len) must be exactly 3.
     // Hibernate always clears young and compacts old, so young_len == 0
     // and old_len == 3.
+    //
+    // C4 flip: this asserts the SNAPSHOT-MODEL mechanism -- `heap.alloc` pushes
+    // the inert `young` Vec and `old_len()` counts it. Under the copying flip
+    // `young_len`/`old_len` count the cons `Region` and the resume args here are
+    // IMMEDIATE integers (inline in the word, never heap cells), so `old_len()`
+    // is correctly 0 -- the structural assertion does not apply. Building
+    // cons-resident args through the arena needs an installed `current_arena`
+    // (a scheduler context) beyond this unit test's scope; hibernate-survival
+    // under the flip is covered by the integration boot differential. Gated to
+    // flip-OFF, matching `max_heap_size_off_heap_mailbox_flood_survives`.
+    #[cfg_attr(feature = "unsafe-arena", ignore)]
     #[test]
     fn hibernate_resume_args_survive_gc() {
         let mut p = make_process();

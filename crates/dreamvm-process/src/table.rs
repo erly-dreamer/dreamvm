@@ -1829,6 +1829,18 @@ impl ProcessTable {
             {
                 let erl_ref = reply_as_ref.inner().clone();
                 if let Some(slot) = proc.io_reply_waiters.remove(&erl_ref) {
+                    // C4 term-escape detach (design section 3 / 9.10 gap 2):
+                    // the reply's cons spine is arena-resident in the SENDER's
+                    // (io-server's) collectable heap, but it is now handed to a
+                    // long-lived `Arc<Mutex>` the caller's trap future drains on
+                    // a later slot. Both heaps may collect between store and
+                    // poll, leaving the slot pointing at a bulk-reclaimed cell.
+                    // Copy it into the heap-independent off-heap `Box`-RAII form
+                    // so it survives detached from any process arena (the same
+                    // escape the message/ETS/exception boundaries already use).
+                    #[cfg(feature = "unsafe-arena")]
+                    let reply = fields[2].copy_into(&mut dreamvm_term::Arena::off_heap());
+                    #[cfg(not(feature = "unsafe-arena"))]
                     let reply = fields[2].clone();
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(reply);
@@ -4237,6 +4249,14 @@ mod tests {
     // Verify the table-level API threads resume_args through to the GC.
     // Three distinct resume-arg terms are passed; after hibernate the heap
     // must hold exactly those 3 terms (50 dead terms were collected).
+    //
+    // C4 flip: asserts the SNAPSHOT-MODEL mechanism (`alloc` -> `young` Vec,
+    // `old_len()` counts it). Under the copying flip the counters read the cons
+    // `Region` and these immediate-int args are never heap cells, so `old_len()`
+    // is correctly 0. Gated to flip-OFF; hibernate-survival under the flip is
+    // covered by the integration boot differential. See the twin test
+    // `signals::tests::hibernate_resume_args_survive_gc`.
+    #[cfg_attr(feature = "unsafe-arena", ignore)]
     #[test]
     fn table_hibernate_resume_args_survive_gc() {
         let mut t = table();

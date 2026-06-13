@@ -158,6 +158,19 @@ pub struct PendingApplyFun {
     pub resume_ip: usize,
 }
 
+impl PendingApplyFun {
+    /// C4 copying-collector flip: mutable references to every collectable
+    /// `Term` slot the parked HO-BIF continuation holds, so a copying GC can
+    /// trace + rewrite them in place. A parked continuation outlives the slot
+    /// that installed it; its accumulator / input-snapshot cons spines would be
+    /// reclaimed by a collection between park and resume unless the trace reaches
+    /// them here. OTP roots NIF/BIF trap state the same way (`erl_gc.c`
+    /// `setup_rootset` -> `erts_setup_nif_export_rootset`).
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
+        self.continuation.term_roots_mut()
+    }
+}
+
 /// A parked cross-process introspection request (observability O4a, ADR 0016 /
 /// `docs/design/observability-o4-introspection.md`).
 ///
@@ -1763,6 +1776,15 @@ impl Process {
     /// OTP: signal enqueue corresponds to `erts_proc_sig_send_*` family
     /// in `erl_proc_sig_queue.c` (outer-queue insertion path).
     pub fn push_signal(&mut self, signal: Signal) {
+        // C4 flip: detach the signal's reason / request-id term off-heap so it
+        // survives in the receiver's queue independent of either process's GC
+        // (design section 3 / 9.10 gap 2; see `Signal::detach_terms`).
+        #[cfg(feature = "unsafe-arena")]
+        let signal = {
+            let mut signal = signal;
+            signal.detach_terms();
+            signal
+        };
         self.signal_queue.push(signal);
     }
 

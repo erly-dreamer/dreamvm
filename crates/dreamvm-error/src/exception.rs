@@ -185,6 +185,30 @@ impl Exception {
                 tf.2.copy_into(&mut off),
             )));
         }
+        if let Some(info) = self.top_frame_error_info.as_deref() {
+            self.top_frame_error_info = Some(Box::new(info.copy_into(&mut off)));
+        }
+    }
+
+    /// C4 copying-collector flip: mutable references to every collectable
+    /// `Term` slot this exception carries, so a copying GC can trace + rewrite
+    /// them in place when the exception is held live on a process across a
+    /// collection (the in-flight `interp.exception` slot drained at slot entry,
+    /// OTP's `fvalue`/`ftrace` rootset entry, `erl_gc.c` `setup_rootset`).
+    ///
+    /// `stack_trace` is excluded: its frames carry only `AtomIndex` immediates
+    /// and `&'static str`, never a collectable cons spine.
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        std::iter::once(&mut self.value)
+            .chain(self.top_frame_args.as_deref_mut())
+            .chain(self.captured_stack.as_deref_mut())
+            .chain(self.top_frame_error_info.as_deref_mut())
+            .chain(
+                self.synthetic_top_frame
+                    .as_deref_mut()
+                    .into_iter()
+                    .flat_map(|tf| [&mut tf.0, &mut tf.1, &mut tf.2]),
+            )
     }
 
     // -----------------------------------------------------------------------

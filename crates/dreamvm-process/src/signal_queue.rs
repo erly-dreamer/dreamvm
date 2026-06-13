@@ -295,6 +295,54 @@ pub enum Signal {
     },
 }
 
+impl Signal {
+    /// C4 copying-collector flip (design section 3 / 9.10 gap 2): detach every
+    /// `Term` this signal carries from the SENDER's collectable arena into the
+    /// heap-independent off-heap `Box`-RAII form.
+    ///
+    /// A signal crosses the process boundary -- its reason / request-id term is
+    /// arena-resident in the *sender's* young/old `Region`, but it is enqueued
+    /// into the *receiver's* `signal_queue` and held there across an unbounded
+    /// number of the receiver's (and the sender's) GCs until the receiver drains
+    /// it. Neither heap roots the other's signal-queue entries, so a shared
+    /// arena pointer would dangle once either heap collects (the exact UAF the
+    /// boot/code-server differential surfaced: an `Exit`/`Down` reason term
+    /// reachable only from a parked process's signal queue points at a
+    /// bulk-reclaimed from-space cell). Detaching off-heap at enqueue makes the
+    /// term heap-independent -- the same cross-boundary escape the message-send
+    /// (`push_with_token`), ETS, and exception boundaries already use. Idempotent
+    /// (off-heap copy of an already-off-heap term is a no-op-shaped deep copy).
+    #[cfg(feature = "unsafe-arena")]
+    pub fn detach_terms(&mut self) {
+        let mut off = dreamvm_term::Arena::off_heap();
+        match self {
+            Signal::Exit {
+                reason: ExitReason::Abnormal(t),
+                ..
+            } => *t = t.copy_into(&mut off),
+            Signal::Down { reason, .. } => *reason = reason.copy_into(&mut off),
+            Signal::SystemTask {
+                request_id, kind, ..
+            } => {
+                *request_id = request_id.copy_into(&mut off);
+                if let SystemTaskKind::Other(t) = kind {
+                    *t = t.copy_into(&mut off);
+                }
+            }
+            // No collectable `Term`: nothing to detach.
+            Signal::Exit {
+                reason: ExitReason::Normal | ExitReason::Kill,
+                ..
+            }
+            | Signal::Monitor { .. }
+            | Signal::Link { .. }
+            | Signal::Unlink { .. }
+            | Signal::UnlinkAck { .. }
+            | Signal::SetGroupLeader { .. } => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SignalQueue
 // ---------------------------------------------------------------------------

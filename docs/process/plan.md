@@ -154,35 +154,43 @@ R-series sequencing:
    keeps in-place rewrite -- only the *shared* HamtMap is off-heaped, the
    minimal principled cut.
 
-   **C2 (attempt 4) + C1.6 are BUILT + the perf lever MEASURED, behind
+   **C2 (attempt 5) + C1.6 are BUILT + the perf lever MEASURED, behind
    `unsafe-arena` (default OFF, byte-identical default build, all default gates
-   green); C2 is BLOCKED on the full ADR-0008 differential.** The flip wired the
-   cons primitive swap (9.3), the generational heap-model rewrite (9.4: Cheney
-   scan over the per-process `Region`, `slot.clone()` snapshot push deleted,
-   region-cell `young_full`/`young_len`, SE-3 arena re-install, SE-8 promotion to
-   old), the boxed reclamation (9.5 `reclaim_dead`, SE-4), the C1.5 boxed-aware
-   `evacuate_word` live, C1.6 (HamtMap off-heap promotion + the real
-   arena-range tripwire), and the cross-boundary detach at the major escapes
-   (message send / ETS / cross-sched / uncaught-exception reason / return value /
-   `mailbox::peek_all`). **ADR-0009 criterion DECISIVELY MET:** sieve N=2000
-   232ms -> 12ms (~25x, 96% compute-subtracted -- the gating workload, far past
-   >=20%); ring flat (0.6%, expected -- dispatch-bound); factorial no regression.
-   **Miri UB-clean** on the live-flip paths (the `dreamvm-gc` collector suite is
-   leak-clean + UB-free; the `dreamvm-term` arena suite is UB-free under
-   `-Zmiri-ignore-leaks` -- the no-op cons `Drop` intentionally leaks the bounded
-   `Box`-RAII fallback, SE-6). The core + scheduler suites are GREEN under the
-   flip. **BLOCKED on the full differential** (15 of 42 top-level `dreamvm`
-   integration binaries fail) from two coupled gaps section 9 under-scoped:
-   (1) **rootset incompleteness** -- process-resident term state beyond the S0
-   set (io_reply trap slots, trap-saved BIF args, code-server/host-runtime,
-   dbg/dets) is not a root, so a missed term reads a `TAG_MOVED`-forwarded cell
-   and `classify` panics (the UAF the trace makes loud); and (2) **a term-escape
-   long tail** (file/io/code-loading/inets/net_adm results held by Rust past the
-   process's heap reclamation). Per the discipline, the flip stays default-OFF
-   (shipped VM byte-identical) until both close. Next attempt: complete the
-   rootset audit (likely closes most of the 15), then walk the escape long tail;
-   the measured ~25x is the standing justification. Full record + criterion
-   deltas in `docs/design/c4-copying-collector.md` section 9.10.
+   green); the rootset audit + most of the escape long-tail are CLOSED, ~7
+   integration binaries remain on a deeper boxed-payload-lifetime UAF.** Attempt
+   5 closed 12 of the ~20 failing integration binaries via sound, OTP-faithful
+   fixes: (1) **rootset completion** -- the in-flight `interp.exception`
+   (`fvalue`/`ftrace`), the parked higher-order-BIF continuations
+   (`ApplyFunContinuation::term_roots_mut` on both the interp and
+   process-table mirror), `pending_pdict_writes`, and `io_opts` join the
+   `Rootset`; the X-register live-hint narrowing is ignored under the flip (it
+   is unsound at the SLOT-boundary GC vs OTP's at-the-gc-op collection -- a stale
+   hint excludes live regs -> UAF); (2) **escape detach** -- the slot's
+   terminating return value + uncaught exception are detached off-heap BEFORE the
+   slot-boundary GC (they are word-copied out of `x_regs[0]` and would dangle
+   when the GC relocates the rooted register but not the separate copy); the
+   `io_reply_waiters` reply and the typed **signal-queue** reason/request-id
+   terms (`Signal::detach_terms` at `push_signal`) detach off-heap at the
+   cross-process boundary; (3) **the dominant fix -- module-literal off-heap
+   scope** (`OffHeapScope` wrapping `lower()`): a module's literal cons chains
+   are owned by the long-lived `DreamModule` (no process GC traces it), but
+   lowering can run INSIDE a process slot (an autoload's `code:load_binary` runs
+   in code_server), so a naive `Term::cons` literal landed in that process's
+   collectable `Region` and was reclaimed out from under the module -- the
+   OTP "literals live in a non-moving literal area" rule, now enforced. **ADR-0009
+   criterion still DECISIVELY MET** (sieve ~25x, unchanged -- the fixes touch
+   escape boundaries / the rootset, not the hot path); **Miri UB-clean**;
+   flip-OFF default suite + `just gate` GREEN (byte-identical default). **The
+   remaining ~7 (compile_forms, inets x2, phase4_elixir_boot, tprof, dream_erl
+   REPL x2) share a DEEPER class: a cons cell's boxed head points at freed boxed
+   memory under heavy workloads** -- NOT closed by leaking from-space slabs nor
+   by disabling `reclaim_dead`, so it is a boxed-payload lifetime gap distinct
+   from the rootset/escape classes (the hybrid "moving cons / non-moving
+   Box-RAII boxed" model, design section 4.4, has a lifetime hole when a boxed
+   payload referenced by a cons cell is freed while the cell survives). Per the
+   discipline, the flip stays default-OFF until it closes; the measured ~25x is
+   the standing justification. Full record + the precise remaining failure modes
+   in `docs/design/c4-copying-collector.md` section 9.10.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

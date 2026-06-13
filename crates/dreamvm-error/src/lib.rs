@@ -316,6 +316,180 @@ pub enum ApplyFunContinuation {
     },
 }
 
+impl DedupState {
+    /// Mutable references to every `Term` slot held in this dedup state, so a
+    /// copying GC can trace + rewrite them (C4: a parked `umerge`/`usort`
+    /// continuation's survivor terms are live roots, OTP `setup_rootset`'s
+    /// "any NIF/BIF saved arguments").
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
+        self.result.iter_mut()
+    }
+}
+
+impl MergeSortState {
+    /// Mutable references to every `Term` slot held in the merge-sort control
+    /// state (the `src` and `buf` working vectors). C4 GC roots.
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
+        self.src.iter_mut().chain(self.buf.iter_mut())
+    }
+}
+
+impl SortPost {
+    /// Mutable references to every `Term` slot reachable from the post-sort
+    /// handling (the in-flight `umerge` dedup survivors, or the threaded map
+    /// for `maps:iterator/2` fun-order). C4 GC roots.
+    pub fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_> {
+        match self {
+            SortPost::Plain => Box::new(std::iter::empty()),
+            SortPost::Usort(Some(dedup)) => Box::new(dedup.term_roots_mut()),
+            SortPost::Usort(None) => Box::new(std::iter::empty()),
+            SortPost::MapsIterator { map } => Box::new(std::iter::once(map)),
+        }
+    }
+}
+
+impl ApplyFunContinuation {
+    /// Mutable references to every `Term` slot a parked higher-order-BIF
+    /// continuation holds live across a scheduler slot (its input snapshots,
+    /// accumulator, fun term, and the work-in-progress output).
+    ///
+    /// Under the C4 copying collector these are GC roots: the continuation
+    /// outlives the slot that parked it, so any cons spine it references would
+    /// be reclaimed by a collection between park and resume unless the trace
+    /// reaches it here. This is OTP's "any NIF/BIF saved arguments" rootset
+    /// entry (`erl_gc.c` `setup_rootset` -- NIF trap state is rooted via
+    /// `erts_setup_nif_export_rootset`). Boxed into a `dyn` iterator because
+    /// the variants have heterogeneous shapes.
+    pub fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_> {
+        use dreamvm_term::Term;
+        match self {
+            ApplyFunContinuation::MapsUpdateWith3 { pairs, key, .. }
+            | ApplyFunContinuation::MapsUpdateWith4 { pairs, key, .. } => Box::new(
+                pairs
+                    .iter_mut()
+                    .flat_map(|(k, v)| std::iter::once(k).chain(std::iter::once(v)))
+                    .chain(std::iter::once(key)),
+            ),
+            ApplyFunContinuation::EtsFold {
+                objects,
+                acc,
+                fun_term,
+                ..
+            } => Box::new(
+                objects
+                    .iter_mut()
+                    .chain(std::iter::once(acc))
+                    .chain(std::iter::once(fun_term)),
+            ),
+            ApplyFunContinuation::ListsFiltermap {
+                input,
+                out,
+                pending_elem,
+                fun_term,
+                ..
+            } => Box::new(
+                input
+                    .iter_mut()
+                    .chain(out.iter_mut())
+                    .chain(std::iter::once(pending_elem))
+                    .chain(std::iter::once(fun_term)),
+            ),
+            ApplyFunContinuation::ListsZipwith {
+                xs,
+                ys,
+                out,
+                fun_term,
+                ..
+            } => Box::new(
+                xs.iter_mut()
+                    .chain(ys.iter_mut())
+                    .chain(out.iter_mut())
+                    .chain(std::iter::once(fun_term)),
+            ),
+            ApplyFunContinuation::ListsZipwith3 {
+                xs,
+                ys,
+                zs,
+                out,
+                fun_term,
+                ..
+            } => Box::new(
+                xs.iter_mut()
+                    .chain(ys.iter_mut())
+                    .chain(zs.iter_mut())
+                    .chain(out.iter_mut())
+                    .chain(std::iter::once(fun_term)),
+            ),
+            ApplyFunContinuation::ListsMerge {
+                a,
+                b,
+                out,
+                fun_term,
+                phase,
+                ..
+            } => {
+                let phase_roots: Box<dyn Iterator<Item = &mut Term>> = match phase {
+                    MergePhase::Merge => Box::new(std::iter::empty()),
+                    MergePhase::Dedup(dedup) => Box::new(dedup.term_roots_mut()),
+                };
+                Box::new(
+                    a.iter_mut()
+                        .chain(b.iter_mut())
+                        .chain(out.iter_mut())
+                        .chain(std::iter::once(fun_term))
+                        .chain(phase_roots),
+                )
+            }
+            ApplyFunContinuation::ListsSort {
+                state,
+                fun_term,
+                post,
+            } => Box::new(
+                state
+                    .term_roots_mut()
+                    .chain(std::iter::once(fun_term))
+                    .chain(post.term_roots_mut()),
+            ),
+            ApplyFunContinuation::MapsMergeWith {
+                result,
+                collisions,
+                fun_term,
+                ..
+            } => Box::new(
+                result
+                    .iter_mut()
+                    .flat_map(|(k, v)| std::iter::once(k).chain(std::iter::once(v)))
+                    .chain(collisions.iter_mut().flat_map(|(_, k, v1, v2)| {
+                        std::iter::once(k)
+                            .chain(std::iter::once(v1))
+                            .chain(std::iter::once(v2))
+                    }))
+                    .chain(std::iter::once(fun_term)),
+            ),
+            ApplyFunContinuation::MapsIntersectWith {
+                shared,
+                result,
+                fun_term,
+                ..
+            } => Box::new(
+                shared
+                    .iter_mut()
+                    .flat_map(|(k, v1, v2)| {
+                        std::iter::once(k)
+                            .chain(std::iter::once(v1))
+                            .chain(std::iter::once(v2))
+                    })
+                    .chain(
+                        result
+                            .iter_mut()
+                            .flat_map(|(k, v)| std::iter::once(k).chain(std::iter::once(v))),
+                    )
+                    .chain(std::iter::once(fun_term)),
+            ),
+        }
+    }
+}
+
 /// The return value from a BIF dispatch call.
 ///
 /// `Debug` is implemented manually because the `Trap` variant holds a boxed

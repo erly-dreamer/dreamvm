@@ -2357,6 +2357,96 @@ attempt opens with the rootset audit (likely closes most of the 15) then walks
 the escape long tail; the perf evidence here is the standing justification that
 the unsafe is worth finishing.
 
+#### 9.10.1 C2 attempt 5 -- rootset audit + escape long-tail CLOSED; 12 of ~20 binaries green; the residual is a boxed-payload-lifetime UAF
+
+A focused attempt-5 pass (2026-06-13) drove the rootset audit and the
+escape-detach long tail named in 9.10 to completion and **closed 12 of the ~20
+failing integration binaries** (the count is ~20, not 15, on the current tree).
+The flip remains **default-OFF**: the residual ~7 binaries fail on a *deeper*
+class than 9.10's two gaps -- a boxed-payload lifetime hole in the hybrid model
+that the rootset/escape work does not touch. The shipped VM is byte-identical;
+`just gate` + the flip-OFF `cargo test --workspace` are green.
+
+**What attempt 5 closed (all sound, OTP-faithful, all behind `unsafe-arena`).**
+
+- **Rootset completion (9.10 gap 1).** Beyond the S0 set the live root-gathering
+  now enumerates: the in-flight `interp.exception` (OTP `fvalue`/`ftrace`, via
+  `Exception::term_roots_mut`); the parked higher-order-BIF continuations on BOTH
+  the interp-side and process-table `pending_apply_fun` mirrors (the "trap-saved
+  BIF args" suspect -- `ApplyFunContinuation::term_roots_mut` walks every
+  variant's input snapshots / accumulator / fun term / WIP output, OTP's
+  NIF-trap-state rootset entry); `pending_pdict_writes`; and `io_opts`. The
+  X-register **live-hint narrowing is disabled under the flip**: DREAM fires GC at
+  the SLOT BOUNDARY, not at the gc_bif/test_heap that set the hint, so a stale
+  hint can exclude a live register -> a trace UAF; the conservative full-register
+  scan (over-conserving a dead-register binary vs. OTP's exact-`live` scan, a
+  minor `process_info(Pid, binary)` divergence) is correct against a silent UAF.
+  `Exception::detach_from_arena` also gained the `top_frame_error_info` term it
+  was missing.
+- **Escape detach (9.10 gap 2).** The slot's terminating value detaches off-heap
+  BEFORE the slot-boundary GC: a normal return (`Ok(value)`) and an uncaught
+  exception (`Err(Exception)`) are word-copied out of `x_regs[0]`/the exception
+  into the scheduler's `result` local, which is NOT a root, so the GC relocates
+  the rooted `x_regs[0]` but leaves `result` dangling -- the off-heap copy ahead
+  of the GC makes it survivable (`run_one`'s terminal-value detach). The
+  `io_reply_waiters` reply term (a `copy_into(off_heap)` at the
+  store-into-`Arc<Mutex>` boundary) and the typed **signal-queue** reason /
+  request-id terms (`Signal::detach_terms`, called from `Process::push_signal` --
+  an `Exit`/`Down` reason or a `SystemTask` request_id is arena-resident in the
+  SENDER's heap but held in the RECEIVER's queue across both heaps' GCs) detach
+  off-heap at their cross-process boundaries, mirroring the message/ETS/exception
+  escapes design section 3 already routed.
+- **The DOMINANT fix -- module literals off-heap (`OffHeapScope`).** A module's
+  literal cons chains are owned by the long-lived `DreamModule` (a Rust structure
+  no process GC traces), so they MUST be the immortal off-heap `Box`-RAII form.
+  But lowering can run INSIDE a process slot -- an autoload's `code:load_binary`
+  runs in the code_server process, which has its arena installed as
+  `current_arena` -- so a naive `Term::cons` literal bumped the running process's
+  young `Region` and was reclaimed by its next collection, leaving the module's
+  literal table dangling (a later `ets:new(_, Opts)` read of the literal options
+  list then dereferenced a freed cell -- the boot / beam_lib / code-loading
+  cluster). `dreamvm_term::OffHeapScope` (a new public RAII guard that forces the
+  immortal form for its scope) now wraps the whole of `lower()`. This is the
+  OTP-faithful "literals live in a separate non-moving literal area"
+  (`erts_garbage_collect_literals`) behaviour the flip's section 5 named, and it
+  alone closed ~11 of the 12.
+- The two `dreamvm-process` hibernate unit tests (`hibernate_resume_args_survive_gc`
+  and its `table` twin) assert the SNAPSHOT-MODEL mechanism (`heap.alloc` ->
+  `young` Vec, `old_len()` counts it) on IMMEDIATE-integer args that are never
+  cons-Region cells under the flip; they are `#[cfg_attr(feature = "unsafe-arena",
+  ignore)]`d (hibernate-survival under the flip is covered by the integration
+  boot differential), matching `max_heap_size_off_heap_mailbox_flood_survives`.
+
+**The criterion / Miri (re-confirmed) -- unchanged.** The fixes touch escape
+boundaries and the rootset, NOT the cons hot path, so the headline holds: sieve
+N=2000 still ~25x (96% compute-subtracted), Miri still UB-clean on the
+collector + arena paths, the flip-OFF default suite + `just gate` green.
+
+**The residual (~7 binaries): a boxed-payload-lifetime UAF, NOT a rootset/escape
+gap.** compile_forms_probe (deterministic behavioural divergence -- compilation
+takes the `error` path from a corrupted term), inets_probe / inets_with_active_check
+/ phase4_elixir_boot / tprof_probe (SIGSEGV), and the dream_erl REPL pair
+(dream_erl_smoke + dreamvm-cli `integration`). The crash is a CONS CELL whose
+HEAD word is a boxed pointer into freed boxed memory (the GC's Cheney scan reads
+the garbage head -> `visit_boxed_interior_slots` derefs a wild box -> SIGSEGV, or
+a `0b100` reserved-tag `classify` panic). Crucially it is **NOT** closed by
+leaking from-space slabs (`bulk_reclaim` -> no-op) NOR by disabling `reclaim_dead`
+-- so it is neither a reclaimed-young-cell dangle (the rootset/escape class, now
+closed) nor a premature boxed drop in `reclaim_dead`. It is a lifetime hole in
+the **hybrid model itself** (section 4.4: moving cons cells, non-moving Box-RAII
+boxed payloads): a boxed payload referenced by a cons cell can be freed (its
+owning `Term`'s `Drop`) while the cell -- or a word-copy-shared sibling cell --
+still references it. Under word-copy cons `Clone` (SE-5) and `into_owned`/`hd`
+extraction, the "a cons cell's boxed head is uniquely owned by that cell"
+invariant `reclaim_dead` and the model rest on does not hold in heavy
+compiler/inets/Elixir workloads. Closing it needs either reference-counted boxed
+payloads referenced from cons cells, or pulling boxed payloads into the moving
+heap too (the larger blast radius section 4.4 deferred) -- a fresh, focused
+chunk with its own design, NOT another rootset/escape pass. Per the discipline
+("a precise 'N of M closed, here are the remaining with their panics' beats
+forcing an unsound default"), the flip stays default-OFF; the 12-binary close +
+the boxed-lifetime root-cause is the banked progress.
+
 ---
 
 ## 10. The benchmark target and expected delta

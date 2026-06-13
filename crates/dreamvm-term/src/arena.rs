@@ -202,6 +202,49 @@ pub fn current_arena_ptr() -> *mut () {
     CURRENT_ARENA.with(|c| c.get())
 }
 
+/// RAII guard that forces every `Term::cons` on the calling thread into the
+/// heap-independent off-heap `Box`-RAII (immortal) form for the guard's scope,
+/// restoring the prior arena on drop.
+///
+/// # Why this exists (C4 copying-collector flip, design section 5)
+///
+/// Module literals (`convert_etf_to_term`'s cons chains, `binary_to_term` of a
+/// term destined for long-lived Rust state, etc.) must NOT land in a process's
+/// collectable young `Region`: they are owned by a Rust structure (the loaded
+/// `DreamModule`'s literal table) that outlives -- and is never traced by -- any
+/// process's GC. When lowering / decoding runs INSIDE a process slot (an
+/// autoload triggered mid-execution installs that process's arena as
+/// `current_arena`), a naive `Term::cons` would bump the running process's
+/// region; the next collection then reclaims those cells out from under the
+/// module, and a later read of the literal (e.g. the `ets:new(_, Opts)` options
+/// list) dereferences a freed cell. Wrapping the literal build in an
+/// `OffHeapScope` forces the `Box`-RAII immortal form -- the OTP-faithful
+/// "literals live in a separate non-moving literal area"
+/// (`erts_garbage_collect_literals`) behaviour (design section 5).
+///
+/// Inert with the flip OFF: `cons_alloc` does not consult the arena, so this is
+/// a pure thread-local write/restore with no behavioural effect.
+pub struct OffHeapScope {
+    prev: *mut (),
+}
+
+impl OffHeapScope {
+    /// Enter an off-heap literal-build scope. Every `Term::cons` until the guard
+    /// drops allocates the immortal `Box`-RAII form.
+    #[inline]
+    pub fn enter() -> OffHeapScope {
+        let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));
+        OffHeapScope { prev }
+    }
+}
+
+impl Drop for OffHeapScope {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_ARENA.with(|c| c.set(self.prev));
+    }
+}
+
 /// RAII guard that marks the calling thread as inside a copy-into scope and
 /// restores the prior arena on drop (even on a panic during the copy), so
 /// nested `copy_into` calls -- and a `copy_into` nested inside a scheduler slot

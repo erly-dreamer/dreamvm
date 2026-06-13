@@ -83,7 +83,7 @@ pub mod resource;
 mod tagged;
 mod term;
 
-pub use arena::{Arena, clear_current_arena, current_arena_ptr, set_current_arena};
+pub use arena::{Arena, OffHeapScope, clear_current_arena, current_arena_ptr, set_current_arena};
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags};

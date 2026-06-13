@@ -41,6 +41,20 @@ pub fn lower(
     atom_table: &impl AtomLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<DreamModule, IrError> {
+    // C4 copying-collector flip (design section 5): a module's literal cons
+    // chains are owned by the `DreamModule` (a long-lived Rust structure no
+    // process GC traces), so they MUST be the immortal off-heap `Box`-RAII form,
+    // NOT a process's collectable young `Region`. Lowering can run INSIDE a
+    // process slot (an autoload triggered mid-execution -- code_server's
+    // `code:load_binary` runs in the code_server process), which installs that
+    // process's arena as `current_arena`; without this guard a literal `[X|Y]`
+    // would bump the running process's region and be reclaimed by its next
+    // collection, leaving the module's literal table dangling (the boot /
+    // beam_lib / code-loading differential UAF). The scope forces every
+    // `Term::cons` below into the immortal form and restores the prior arena on
+    // return. Inert with the flip OFF (the arena is not consulted).
+    let _off_heap = dreamvm_term::OffHeapScope::enter();
+
     let name: AtomIndex = atom_table.lower_atom(&module.name);
 
     let mut instructions: Vec<Instruction> = Vec::new();
