@@ -12,15 +12,51 @@ use dreamvm_bif_os_mon::{BifTable, read_loadavg, sunify};
 use dreamvm_error::BifReturn;
 use dreamvm_term::{ReprView, Term};
 
-/// Dispatch an arity-0 os_mon MFA through the registered table.
-fn call0(table: &BifTable, module: &str, function: &str) -> Term {
+/// Dispatch an os_mon MFA through the registered table with the given args.
+fn call(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
+    let arity = args.len() as u32;
     let bif_ref = table
-        .lookup(module, function, 0)
-        .unwrap_or_else(|| panic!("no os_mon BIF for {module}:{function}/0"));
-    match table.dispatch(bif_ref, &[]) {
+        .lookup(module, function, arity)
+        .unwrap_or_else(|| panic!("no os_mon BIF for {module}:{function}/{arity}"));
+    match table.dispatch(bif_ref, args) {
         Ok(BifReturn::Term(t)) => t,
         Ok(_) => panic!("os_mon BIF unexpectedly trapped / returned a fun-call"),
         Err(exc) => panic!("os_mon BIF raised: {exc:?}"),
+    }
+}
+
+/// Dispatch an arity-0 os_mon MFA through the registered table.
+fn call0(table: &BifTable, module: &str, function: &str) -> Term {
+    call(table, module, function, &[])
+}
+
+/// Build an Erlang string term (cons list of byte codepoints).
+fn string_term(s: &str) -> Term {
+    s.bytes()
+        .rev()
+        .fold(Term::nil(), |acc, b| Term::cons(Term::int(b as i64), acc))
+}
+
+/// Collect a proper list's elements (panics if not a proper list).
+fn list_elems(t: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(h, tl) => {
+                out.push(h.clone());
+                cur = tl.clone();
+            }
+            o => panic!("not a proper list: {o:?}"),
+        }
+    }
+}
+
+fn as_float(t: &Term) -> f64 {
+    match t.view() {
+        ReprView::Float(f) => f,
+        o => panic!("expected float, got {o:?}"),
     }
 }
 
@@ -158,4 +194,269 @@ fn memsup_get_os_wordsize_is_32_or_64() {
     let table = BifTable::new();
     let w = as_int(&call0(&table, "memsup", "get_os_wordsize"));
     assert!(w == 32 || w == 64, "wordsize must be 32 or 64, got {w}");
+}
+
+// --- cpu_sup:util/0,1 (O-4) ------------------------------------------------
+//
+// Utilization is a per-call delta over /proc/stat, so the values are
+// nondeterministic. The OTP invariant we pin is Busy + NonBusy == 100% (within
+// float rounding) on a non-first call, plus the structural shape. A two-call
+// "prime then measure" sequence gets past the documented garbage-first value.
+
+/// Parse a `{Cpus, Busy, NonBusy, []}` desc; returns (busy_pct, non_busy_pct)
+/// for the bare (non-detailed) shape.
+fn bare_desc_busy_nonbusy(t: &Term) -> (f64, f64) {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            // elems[3] is the empty Misc list.
+            assert!(matches!(elems[3].view(), ReprView::Nil), "Misc must be []");
+            (as_float(&elems[1]), as_float(&elems[2]))
+        }
+        o => panic!("util_desc must be a 4-tuple, got {o:?}"),
+    }
+}
+
+#[test]
+fn cpu_sup_util_1_bare_busy_plus_nonbusy_is_100() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    // Prime (first call is "since boot" garbage), then measure.
+    let _ = call(&table, "cpu_sup", "util", &[Term::nil()]);
+    let desc = call(&table, "cpu_sup", "util", &[Term::nil()]);
+    let (busy, non_busy) = bare_desc_busy_nonbusy(&desc);
+    assert!((0.0..=100.0).contains(&busy), "busy in 0..100, got {busy}");
+    assert!(
+        (busy + non_busy - 100.0).abs() < 1e-6,
+        "busy ({busy}) + non_busy ({non_busy}) must sum to 100"
+    );
+}
+
+#[test]
+fn cpu_sup_util_0_is_a_number_in_range() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let _ = call0(&table, "cpu_sup", "util"); // prime
+    let busy = as_float(&call0(&table, "cpu_sup", "util"));
+    assert!(
+        (0.0..=100.0).contains(&busy),
+        "util/0 busy in 0..100, got {busy}"
+    );
+}
+
+#[test]
+fn cpu_sup_util_detailed_state_atoms_are_the_documented_set() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let opts = string_or_atom_list(&["detailed"]);
+    let _ = call(&table, "cpu_sup", "util", std::slice::from_ref(&opts)); // prime
+    let desc = call(&table, "cpu_sup", "util", &[opts]);
+    let ReprView::Tuple(elems) = desc.view() else {
+        panic!("detailed desc is a 4-tuple");
+    };
+    // Busy state atoms (elems[1] is a [{State, Share}] list).
+    let busy_states = state_atoms(&elems[1]);
+    assert_eq!(
+        busy_states,
+        ["soft_irq", "hard_irq", "kernel", "nice_user", "user"],
+        "busy states must be the OTP set in OTP order"
+    );
+    let non_busy_states = state_atoms(&elems[2]);
+    assert_eq!(non_busy_states, ["steal", "idle", "wait"]);
+}
+
+#[test]
+fn cpu_sup_util_per_cpu_returns_one_desc_per_processor() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let opts = string_or_atom_list(&["per_cpu"]);
+    let _ = call(&table, "cpu_sup", "util", std::slice::from_ref(&opts)); // prime
+    let list = call(&table, "cpu_sup", "util", &[opts]);
+    let descs = list_elems(&list);
+    // One descriptor per /proc/stat cpuN line == logical processor count.
+    let n_cpus = dreamvm_bif_os_mon::read_proc_stat()
+        .expect("/proc/stat readable")
+        .len();
+    assert_eq!(descs.len(), n_cpus, "one util_desc per logical processor");
+    // Each per_cpu desc's Cpus element is an integer index.
+    for d in &descs {
+        let ReprView::Tuple(e) = d.view() else {
+            panic!("per_cpu desc is a 4-tuple");
+        };
+        assert!(
+            matches!(e[0].view(), ReprView::Int(_)),
+            "per_cpu Cpus is an int"
+        );
+    }
+}
+
+#[test]
+fn cpu_sup_util_rejects_unknown_options_with_badarg() {
+    let table = BifTable::new();
+    let bif_ref = table
+        .lookup("cpu_sup", "util", 1)
+        .expect("util/1 registered");
+    let bad = string_or_atom_list(&["bogus_option"]);
+    assert!(
+        table.dispatch(bif_ref, &[bad]).is_err(),
+        "an unrecognised util option must raise badarg"
+    );
+    // A non-list argument is also badarg.
+    assert!(
+        table.dispatch(bif_ref, &[Term::int(42)]).is_err(),
+        "a non-list util argument must raise badarg"
+    );
+}
+
+/// Build a list of bare atoms (the option list cpu_sup:util/1 expects).
+fn string_or_atom_list(atoms: &[&str]) -> Term {
+    use erly_symbols::Atom;
+    atoms.iter().rev().fold(Term::nil(), |acc, name| {
+        let a = Term::atom(Atom::from_utf8(name.as_bytes()).unwrap());
+        Term::cons(a, acc)
+    })
+}
+
+/// Extract the state atom names from a `[{State, Share}]` list (the detailed
+/// busy / non_busy element).
+fn state_atoms(t: &Term) -> Vec<String> {
+    list_elems(t)
+        .iter()
+        .map(|pair| match pair.view() {
+            ReprView::Tuple(e) if e.len() == 2 => match e[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                o => panic!("state not an atom: {o:?}"),
+            },
+            o => panic!("detailed entry not a 2-tuple: {o:?}"),
+        })
+        .collect()
+}
+
+// --- disksup (O-5) ---------------------------------------------------------
+
+fn string_from_term(t: &Term) -> String {
+    let bytes: Vec<u8> = list_elems(t)
+        .iter()
+        .map(|c| match c.view() {
+            ReprView::Int(n) if (0..=255).contains(&n) => n as u8,
+            o => panic!("string element not a byte: {o:?}"),
+        })
+        .collect();
+    String::from_utf8(bytes).expect("utf8 string")
+}
+
+#[test]
+fn disksup_get_disk_data_shape_and_invariants() {
+    let table = BifTable::new();
+    let entries = list_elems(&call0(&table, "disksup", "get_disk_data"));
+    assert!(!entries.is_empty(), "get_disk_data must be non-empty");
+    let mut saw_root = false;
+    for e in &entries {
+        let ReprView::Tuple(t) = e.view() else {
+            panic!("disk_data entry is a 3-tuple");
+        };
+        assert_eq!(t.len(), 3, "{{Id, KiBTotal, Capacity}}");
+        let id = string_from_term(&t[0]);
+        let total = as_int(&t[1]);
+        let cap = as_int(&t[2]);
+        assert!(
+            (0..=100).contains(&cap),
+            "capacity 0..=100, got {cap} for {id}"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(total > 0, "KiBTotal > 0 for a real mount {id}, got {total}");
+        }
+        if id == "/" {
+            saw_root = true;
+        }
+    }
+    if cfg!(target_os = "linux") {
+        assert!(saw_root, "the root mount \"/\" must be present");
+    }
+}
+
+#[test]
+fn disksup_get_disk_info_adds_available_kib() {
+    let table = BifTable::new();
+    let entries = list_elems(&call0(&table, "disksup", "get_disk_info"));
+    assert!(!entries.is_empty());
+    for e in &entries {
+        let ReprView::Tuple(t) = e.view() else {
+            panic!("disk_info entry is a 4-tuple");
+        };
+        assert_eq!(t.len(), 4, "{{Id, KiBTotal, KiBAvailable, Capacity}}");
+        let total = as_int(&t[1]);
+        let avail = as_int(&t[2]);
+        let cap = as_int(&t[3]);
+        assert!((0..=100).contains(&cap), "capacity 0..=100, got {cap}");
+        if cfg!(target_os = "linux") {
+            assert!(total > 0, "KiBTotal > 0");
+            assert!(
+                avail >= 0 && avail <= total,
+                "0 <= KiBAvailable <= KiBTotal"
+            );
+        }
+    }
+}
+
+#[test]
+fn disksup_get_disk_info_path_stats_the_root() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let entries = list_elems(&call(
+        &table,
+        "disksup",
+        "get_disk_info",
+        &[string_term("/")],
+    ));
+    assert_eq!(entries.len(), 1, "get_disk_info(\"/\") returns one entry");
+    let ReprView::Tuple(t) = entries[0].view() else {
+        panic!("4-tuple");
+    };
+    assert_eq!(string_from_term(&t[0]), "/");
+    assert!(as_int(&t[1]) > 0, "root KiBTotal > 0");
+}
+
+#[test]
+fn disksup_get_disk_info_invalid_path_returns_zeroed_tuple() {
+    let table = BifTable::new();
+    let entries = list_elems(&call(
+        &table,
+        "disksup",
+        "get_disk_info",
+        &[string_term("/no/such/path/really")],
+    ));
+    // dummy_reply({get_disk_info, Path}) = [{Path, 0, 0, 0}].
+    assert_eq!(entries.len(), 1);
+    let ReprView::Tuple(t) = entries[0].view() else {
+        panic!("4-tuple");
+    };
+    assert_eq!(string_from_term(&t[0]), "/no/such/path/really");
+    assert_eq!(as_int(&t[1]), 0);
+    assert_eq!(as_int(&t[2]), 0);
+    assert_eq!(as_int(&t[3]), 0);
+}
+
+#[test]
+fn disksup_config_getters_return_otp_defaults() {
+    let table = BifTable::new();
+    // disk_space_check_interval default 30 minutes -> 1_800_000 ms.
+    assert_eq!(
+        as_int(&call0(&table, "disksup", "get_check_interval")),
+        1_800_000
+    );
+    // disk_almost_full_threshold default 0.80 -> round(80) = 80.
+    assert_eq!(
+        as_int(&call0(&table, "disksup", "get_almost_full_threshold")),
+        80
+    );
 }

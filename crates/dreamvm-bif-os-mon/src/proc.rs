@@ -144,6 +144,122 @@ pub fn read_meminfo() -> io::Result<MemInfo> {
     Ok(parse_meminfo(&contents))
 }
 
+// ===========================================================================
+// /proc/stat -- per-CPU jiffy counters (cpu_sup:util)
+// ===========================================================================
+
+/// One per-CPU counter row from `/proc/stat`.
+///
+/// `cpu_sup.c::read_procstat` `sscanf`s
+/// `"cpu%u %llu %llu %llu %llu %llu %llu %llu %llu"` positionally into
+/// `{id, user, nice_user, kernel, idle, io_wait, hard_irq, soft_irq, steal}`
+/// (the `/proc/stat` columns `user nice system idle iowait irq softirq steal`
+/// in order; OTP names column 3 `kernel`, column 5 `io_wait`, etc.). Trailing
+/// `guest`/`guest_nice` columns are ignored, exactly as the C `sscanf` ignores
+/// them. All fields are jiffy (USER_HZ tick) counters since boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuStat {
+    /// CPU index (`cpuN`).
+    pub id: u64,
+    /// `user` jiffies (busy).
+    pub user: u64,
+    /// `nice` jiffies (busy -- OTP `nice_user`).
+    pub nice_user: u64,
+    /// `system` jiffies (busy -- OTP `kernel`).
+    pub kernel: u64,
+    /// `idle` jiffies (non-busy).
+    pub idle: u64,
+    /// `iowait` jiffies (non-busy -- OTP `wait`).
+    pub io_wait: u64,
+    /// `irq` jiffies (busy -- OTP `hard_irq`).
+    pub hard_irq: u64,
+    /// `softirq` jiffies (busy -- OTP `soft_irq`).
+    pub soft_irq: u64,
+    /// `steal` jiffies (non-busy).
+    pub steal: u64,
+}
+
+impl CpuStat {
+    /// Sum of busy jiffies: `user + nice_user + kernel + hard_irq + soft_irq`
+    /// (`cpu_sup.erl::port_receive_cpu_util_entries` classes these as busy).
+    pub fn busy(&self) -> u64 {
+        self.user + self.nice_user + self.kernel + self.hard_irq + self.soft_irq
+    }
+
+    /// Sum of non-busy jiffies: `idle + io_wait + steal`
+    /// (`port_receive_cpu_util_entries` classes `wait`/`idle`/`steal` non-busy).
+    pub fn non_busy(&self) -> u64 {
+        self.idle + self.io_wait + self.steal
+    }
+}
+
+/// Parse the per-CPU (`cpuN ...`) lines of `/proc/stat`.
+///
+/// OTP's `cpu_sup.c::util_measure` discards the aggregate `cpu ` line (the
+/// `/*ignore read*/` `fgets`) and reads only the per-CPU rows; we mirror that
+/// by keeping lines whose tag is `cpu<digit>` and skipping the bare `cpu `
+/// aggregate. Returns the rows in file order (ascending CPU index, as the
+/// kernel emits them). A row whose counters do not parse is skipped (matching
+/// the C `sscanf` which would leave them zero / ignore a malformed line).
+pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
+    let mut cpus = Vec::new();
+    for line in contents.lines() {
+        // Per-CPU rows are tagged `cpu0`, `cpu1`, ...; the aggregate is `cpu `
+        // (whitespace immediately after the tag). The tag and the index are not
+        // whitespace-separated, so require a digit *immediately* after `cpu` to
+        // distinguish a per-CPU row from the aggregate -- exactly as
+        // util_measure discards the first (aggregate) line and reads only
+        // `cpuN` rows.
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        // `rest` is `<id> <counters...>` (the id was glued to the `cpu` tag).
+        let mut fields = rest.split_whitespace();
+        let Some(id_field) = fields.next() else {
+            continue;
+        };
+        let Ok(id) = id_field.parse::<u64>() else {
+            continue;
+        };
+        // Eight positional counters; missing trailing fields default to 0
+        // (older kernels may omit `steal`).
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|f| f.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        cpus.push(CpuStat {
+            id,
+            user: next(),
+            nice_user: next(),
+            kernel: next(),
+            idle: next(),
+            io_wait: next(),
+            hard_irq: next(),
+            soft_irq: next(),
+            steal: next(),
+        });
+    }
+    cpus
+}
+
+/// Read + parse the per-CPU rows of `/proc/stat` from the host.
+pub fn read_proc_stat() -> io::Result<Vec<CpuStat>> {
+    let contents = std::fs::read_to_string("/proc/stat")?;
+    let cpus = parse_proc_stat(&contents);
+    if cpus.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no per-CPU lines in /proc/stat",
+        ));
+    }
+    Ok(cpus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +339,54 @@ SwapFree:        8000000 kB
         assert_eq!(mi.free, Some(500));
         assert_eq!(mi.available, None);
         assert_eq!(mi.swap_total, None);
+    }
+
+    // A captured /proc/stat snapshot (two CPUs). The leading aggregate `cpu `
+    // line MUST be discarded (cpu_sup.c util_measure's `/*ignore read*/`); the
+    // per-CPU rows are read positionally. Columns are
+    // `user nice system idle iowait irq softirq steal guest guest_nice`.
+    const PROCSTAT_SNAPSHOT: &str = "\
+cpu  100 20 50 9000 30 5 15 2 0 0
+cpu0 60 10 25 4500 15 3 8 1 0 0
+cpu1 40 10 25 4500 15 2 7 1 0 0
+intr 123456
+ctxt 7890
+btime 1700000000
+";
+
+    #[test]
+    fn proc_stat_skips_the_aggregate_and_reads_per_cpu_rows() {
+        let cpus = parse_proc_stat(PROCSTAT_SNAPSHOT);
+        assert_eq!(cpus.len(), 2, "two per-CPU rows, aggregate discarded");
+        assert_eq!(cpus[0].id, 0);
+        assert_eq!(cpus[1].id, 1);
+    }
+
+    #[test]
+    fn proc_stat_maps_columns_positionally_per_otp() {
+        let cpus = parse_proc_stat(PROCSTAT_SNAPSHOT);
+        let c0 = cpus[0];
+        // user nice system idle iowait irq softirq steal
+        assert_eq!(c0.user, 60);
+        assert_eq!(c0.nice_user, 10);
+        assert_eq!(c0.kernel, 25);
+        assert_eq!(c0.idle, 4500);
+        assert_eq!(c0.io_wait, 15);
+        assert_eq!(c0.hard_irq, 3);
+        assert_eq!(c0.soft_irq, 8);
+        assert_eq!(c0.steal, 1);
+        // busy = user+nice+system+irq+softirq = 60+10+25+3+8 = 106
+        assert_eq!(c0.busy(), 106);
+        // non_busy = idle+iowait+steal = 4500+15+1 = 4516
+        assert_eq!(c0.non_busy(), 4516);
+    }
+
+    #[test]
+    fn proc_stat_tolerates_missing_steal_column() {
+        // Older kernels (pre-2.6.11) omit `steal` and later columns.
+        let cpus = parse_proc_stat("cpu  1 2 3 4\ncpu0 1 2 3 400 5 6 7\n");
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].soft_irq, 7);
+        assert_eq!(cpus[0].steal, 0, "absent steal defaults to 0");
     }
 }

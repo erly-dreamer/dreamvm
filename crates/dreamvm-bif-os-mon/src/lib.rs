@@ -12,13 +12,22 @@
 //!
 //! This is the Phoenix LiveDashboard + Prometheus / PromEx VM-metrics unblock.
 //!
-//! ## Surface (O-2, O-3)
+//! ## Surface (O-2..O-5)
 //!
 //! - `cpu_sup:avg1/0`, `avg5/0`, `avg15/0` -> `round(LoadN * 256)` from
 //!   `/proc/loadavg`; `cpu_sup:nprocs/0` -> the loadavg `/`-denominator.
+//! - `cpu_sup:util/0,1` -> `{Cpus, Busy, NonBusy, []}` (and the `detailed` /
+//!   `per_cpu` variants) computed as a delta over `/proc/stat` per-CPU jiffy
+//!   counters (`crate::util`; the previous sample is globally keyed for v0.6 --
+//!   see that module's keying decision).
 //! - `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
 //!   from `/proc/meminfo`; `memsup:get_memory_data/0` ->
 //!   `{Total, Allocated, undefined}`; `memsup:get_os_wordsize/0` -> 64.
+//! - `disksup:get_disk_data/0` -> `[{Id, KiBTotal, Capacity}]`;
+//!   `disksup:get_disk_info/0,1` (OTP 26+) -> `[{Id, KiBTotal, KiBAvailable,
+//!   Capacity}]`; `get_check_interval/0`, `get_almost_full_threshold/0` ->
+//!   the config-default integers. Sizes via `/proc/mounts` + `statvfs(2)`
+//!   over local mounts (`crate::disksup`).
 //!
 //! Authored with the `#[bif]` macro (ADR 0003, `crate::nif`), registered in a
 //! hand-rolled `BIF_REGISTRY` / `BifTable` (`crate::dispatch`, mirroring
@@ -37,11 +46,19 @@
 //!
 //! See `docs/crates/dreamvm-bif-os-mon.md` for the full scope + OTP citations.
 
+pub mod disksup;
 pub mod dispatch;
 pub mod nif;
 pub mod proc;
+pub mod util;
 
+pub use disksup::{
+    DiskUsage, Mount, df_capacity, enumerate_local_disks, parse_mounts, statvfs_usage,
+    usage_from_statvfs,
+};
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, OS_MON_MODULES};
 pub use proc::{
-    LoadAvg, MemInfo, parse_loadavg, parse_meminfo, read_loadavg, read_meminfo, sunify,
+    CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
+    read_meminfo, read_proc_stat, sunify,
 };
+pub use util::{UtilResult, sample as sample_util, util_rel};

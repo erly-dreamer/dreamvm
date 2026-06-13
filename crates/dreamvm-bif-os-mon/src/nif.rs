@@ -27,10 +27,12 @@
 //! See `docs/crates/dreamvm-bif-os-mon.md` + `docs/design/os-mon.md`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
+use crate::disksup::{self, DiskUsage};
 use crate::proc;
+use crate::util::{self, UtilCpus, UtilDesc, UtilResult, UtilValue};
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -39,6 +41,41 @@ use crate::proc;
 /// Intern an atom term. Atom names here are fixed ASCII proplist keys.
 fn atom(name: &'static str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("os_mon atom is valid ASCII"))
+}
+
+/// Intern an atom term from a runtime `&str` (the `util_state()` names, which
+/// are a fixed ASCII set). Falls back to a `badarg`-shaped atom only on
+/// non-ASCII, which the state names never are.
+fn atom_dyn(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("os_mon state atom is valid ASCII"))
+}
+
+/// Build an Erlang string (a list of byte-sized integer codepoints), matching
+/// disksup's `Id`/`MntOn` strings (`disksup.erl` returns the `df` mount path as
+/// a list-string). DREAM stores Erlang strings as cons lists of small ints.
+fn string_term(s: &str) -> Term {
+    list_of(s.bytes().map(|b| Term::int(b as i64)).collect())
+}
+
+/// Decode an Erlang string (a proper list of byte-range integers) back to a
+/// Rust `String`. Returns `None` if the term is not a proper list of bytes
+/// (so `disksup:get_disk_info/1` can raise `badarg` on a non-string path).
+fn string_from_term(t: &Term) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return String::from_utf8(bytes).ok(),
+            ReprView::Cons(h, tl) => {
+                match h.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => bytes.push(n as u8),
+                    _ => return None,
+                }
+                cur = tl.clone();
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// kB (as `/proc/meminfo` reports) -> bytes, matching `memsup.c::send`'s
@@ -206,6 +243,209 @@ fn read_meminfo_opt() -> Option<proc::MemInfo> {
         return None;
     }
     proc::read_meminfo().ok()
+}
+
+// ===========================================================================
+// cpu_sup -- utilization (O-4)
+// ===========================================================================
+
+/// Build a `util_value()` term: either a bare percentage float (`Summed`) or a
+/// `[{State, Share}]` proplist (`Detailed`). `cpu_sup.erl::cpu_util_rel/3`.
+fn util_value_term(v: &UtilValue) -> Term {
+    match v {
+        UtilValue::Summed(pct) => Term::float(*pct),
+        UtilValue::Detailed(shares) => list_of(
+            shares
+                .iter()
+                .map(|s| Term::tuple(vec![atom_dyn(s.state), Term::float(s.share)]))
+                .collect(),
+        ),
+    }
+}
+
+/// Build a `util_desc() = {Cpus, Busy, NonBusy, []}` term
+/// (`cpu_sup.erl`, `util_desc/0` type). `Cpus` is `all` or the CPU index.
+fn util_desc_term(d: &UtilDesc) -> Term {
+    let cpus = match d.cpu {
+        UtilCpus::All => atom("all"),
+        UtilCpus::One(id) => Term::int(id as i64),
+    };
+    Term::tuple(vec![
+        cpus,
+        util_value_term(&d.busy),
+        util_value_term(&d.non_busy),
+        Term::nil(),
+    ])
+}
+
+/// OTP's `dummy_reply({?util,_,_}) = {all, 0, 0, []}` (`cpu_sup.erl`).
+fn util_dummy() -> Term {
+    Term::tuple(vec![atom("all"), Term::int(0), Term::int(0), Term::nil()])
+}
+
+/// Parse `util/1`'s option list (a proper list of `detailed` / `per_cpu`
+/// atoms) into `(detailed, per_cpu)`. Any other element is `badarg`, matching
+/// `cpu_sup.erl::util/1`'s `lists:foldl` that returns `badarg` on an
+/// unrecognised option. A non-list argument is also `badarg`.
+fn parse_util_opts(opts: &Term) -> Result<(bool, bool), Exception> {
+    let mut detailed = false;
+    let mut per_cpu = false;
+    let mut cur = opts.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok((detailed, per_cpu)),
+            ReprView::Cons(h, tl) => {
+                match h.view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "detailed" => detailed = true,
+                    ReprView::Atom(a) if a.atom().as_str() == "per_cpu" => per_cpu = true,
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tl.clone();
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+/// Turn a [`UtilResult`] into the term `util/1` returns: a single `util_desc()`
+/// (bare / detailed) or a list of them (`per_cpu`).
+fn util_result_term(r: &UtilResult) -> Term {
+    match r {
+        UtilResult::One(d) => util_desc_term(d),
+        UtilResult::PerCpu(ds) => list_of(ds.iter().map(util_desc_term).collect()),
+    }
+}
+
+/// `cpu_sup:util() -> number()` -- the busy percentage of the `{all, Busy, _, _}`
+/// descriptor `util([])` returns (`cpu_sup.erl::util/0`). On a read failure
+/// returns `0` (the `Busy` of `dummy_reply`). Delta since the previous `util`
+/// call (see `crate::util` for the global-keying decision).
+#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "util", arity = 0, cost = 20)]
+pub fn bif_cpu_sup_util_0() -> Result<Term, Exception> {
+    match util::sample(false, false) {
+        Some(UtilResult::One(d)) => Ok(util_value_term(&d.busy)),
+        // sample(false,false) always yields One; treat anything else as dummy.
+        Some(_) => Ok(Term::int(0)),
+        None => Ok(Term::int(0)),
+    }
+}
+
+/// `cpu_sup:util(Opts) -> util_desc() | [util_desc()]`
+/// (`cpu_sup.erl::util/1`). `Opts` is a list of `detailed` / `per_cpu`; an
+/// unrecognised option is `badarg`. Percentages are the delta since the
+/// previous `util` call. On a `/proc/stat` read failure returns
+/// `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
+#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "util", arity = 1, cost = 20)]
+pub fn bif_cpu_sup_util_1(opts: Term) -> Result<Term, Exception> {
+    let (detailed, per_cpu) = parse_util_opts(&opts)?;
+    match util::sample(detailed, per_cpu) {
+        Some(r) => Ok(util_result_term(&r)),
+        None => Ok(util_dummy()),
+    }
+}
+
+// ===========================================================================
+// disksup -- local disk usage (O-5)
+// ===========================================================================
+
+/// Build the `get_disk_data` 3-tuple `{Id, KiBTotal, Capacity}`
+/// (`disksup.erl::check_disks_solaris/2`).
+fn disk_data_tuple(u: &DiskUsage) -> Term {
+    Term::tuple(vec![
+        string_term(&u.id),
+        Term::int(u.total_kib as i64),
+        Term::int(u.capacity as i64),
+    ])
+}
+
+/// Build the `get_disk_info` 4-tuple `{Id, KiBTotal, KiBAvailable, Capacity}`
+/// (`disksup.erl::disk_info_solaris/1`, OTP 26+).
+fn disk_info_tuple(u: &DiskUsage) -> Term {
+    Term::tuple(vec![
+        string_term(&u.id),
+        Term::int(u.total_kib as i64),
+        Term::int(u.available_kib as i64),
+        Term::int(u.capacity as i64),
+    ])
+}
+
+/// `disksup:get_disk_data() -> [{Id::string(), KiBTotal, Capacity}]`
+/// (`disksup.erl`, `get_disk_data/0` -> `check_disks_solaris`). One entry per
+/// local mount; sizes in KiB; `Capacity` integer percent used. On a read
+/// failure / non-Linux host returns `dummy_reply(get_disk_data) =
+/// [{"none", 0, 0}]`.
+#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_data", arity = 0, cost = 50)]
+pub fn bif_disksup_get_disk_data_0() -> Result<Term, Exception> {
+    let disks = disksup::enumerate_local_disks();
+    if disks.is_empty() {
+        // dummy_reply(get_disk_data) = [{"none", 0, 0}].
+        return Ok(list_of(vec![Term::tuple(vec![
+            string_term("none"),
+            Term::int(0),
+            Term::int(0),
+        ])]));
+    }
+    Ok(list_of(disks.iter().map(disk_data_tuple).collect()))
+}
+
+/// `disksup:get_disk_info() -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
+/// (OTP 26+, `disksup.erl::disk_info_solaris/1`). On a read failure returns
+/// `dummy_reply(get_disk_info) = [{"none", 0, 0, 0}]`.
+#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 0, cost = 50)]
+pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
+    let disks = disksup::enumerate_local_disks();
+    if disks.is_empty() {
+        return Ok(list_of(vec![Term::tuple(vec![
+            string_term("none"),
+            Term::int(0),
+            Term::int(0),
+            Term::int(0),
+        ])]));
+    }
+    Ok(list_of(disks.iter().map(disk_info_tuple).collect()))
+}
+
+/// `disksup:get_disk_info(Path) -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
+/// (OTP 26+, `disksup.erl::do_get_disk_info(Path, {unix,linux}, _)`). Stats the
+/// single given path. On an invalid path / read failure returns
+/// `dummy_reply({get_disk_info, Path}) = [{Path, 0, 0, 0}]`. A non-string Path
+/// is `badarg`.
+#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 1, cost = 50)]
+pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
+    let path_str = string_from_term(&path).ok_or_else(Exception::badarg_no_interner)?;
+    match disksup::statvfs_usage(&path_str) {
+        Ok(u) => Ok(list_of(vec![disk_info_tuple(&u)])),
+        Err(_) => Ok(list_of(vec![Term::tuple(vec![
+            string_term(&path_str),
+            Term::int(0),
+            Term::int(0),
+            Term::int(0),
+        ])])),
+    }
+}
+
+/// `disksup:get_check_interval() -> Milliseconds`
+/// (`disksup.erl::dummy_reply(get_check_interval)`). Default
+/// `disk_space_check_interval = 30` minutes -> `minutes_to_ms(30)` =
+/// `30 * 60000` = `1_800_000` ms (`disksup.erl::param_default/1` +
+/// `minutes_to_ms/1`).
+#[dreamvm_bif_macro::bif(module = "disksup", name = "get_check_interval", arity = 0, cost = 1)]
+pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
+    Ok(Term::int(30 * 60_000))
+}
+
+/// `disksup:get_almost_full_threshold() -> Percent::integer()`
+/// (`disksup.erl::dummy_reply(get_almost_full_threshold)`). Default
+/// `disk_almost_full_threshold = 0.80` -> `round(0.80 * 100)` = `80`
+/// (`disksup.erl::param_default/1`).
+#[dreamvm_bif_macro::bif(
+    module = "disksup",
+    name = "get_almost_full_threshold",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_disksup_get_almost_full_threshold_0() -> Result<Term, Exception> {
+    Ok(Term::int(80))
 }
 
 #[cfg(test)]

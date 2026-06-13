@@ -1335,6 +1335,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "rustix",
 ]
 
 [[package]]

@@ -1,0 +1,400 @@
+//! `cpu_sup:util/0,1` -- per-CPU utilization as a delta over `/proc/stat`.
+//!
+//! This is the one stateful os_mon call: each result is the share of CPU
+//! cycles spent busy/non-busy *since the caller's previous `util` call*. OTP's
+//! `cpu_sup` keeps the previous `/proc/stat` snapshot per calling process,
+//! keyed by an `erlang:monitor`'d client pid
+//! (`cpu_sup.erl::measurement_server_loop`'s `{?util, ...}` clause, the
+//! `{Client, Monitor, NewCpuUtil}` list in `#internal.util`).
+//!
+//! ## Delta-state keying decision (v0.6)
+//!
+//! DREAM intercepts the public-API MFA *below* the gen_server, and a `#[bif]`
+//! body does not carry the calling pid. We therefore key the previous-sample
+//! state **globally** (a single process-wide `Mutex<Option<Vec<CpuStat>>>`),
+//! not per-caller. The design doc (`docs/design/os-mon.md`,
+//! "Stateful surface") explicitly sanctions this for v0.6: DREAM is
+//! single-tenant, the dashboard / Prometheus pollers are the realistic callers
+//! and they poll on a fixed interval, so a single shared previous-sample
+//! yields a meaningful "since the last poll" delta. The OTP semantic that the
+//! *first* call returns "since boot, regard as garbage" is preserved -- the
+//! first call after VM start (empty state) diffs against zero. Per-caller
+//! isolation is a multi-tenant concern, which is out of v0.6 scope; if a
+//! future multi-tenant requirement lands, the key becomes the caller pid via
+//! a `wants_process` BIF and this module's `Snapshot` map grows a pid key.
+//!
+//! The diff + percentage math is a direct port of `cpu_util_diff/2` +
+//! `cpu_util_rel/3` (`cpu_sup.erl`): busy = user+nice_user+kernel+hard_irq+
+//! soft_irq, non_busy = wait(io_wait)+idle+steal.
+
+use std::sync::Mutex;
+
+use crate::proc::{self, CpuStat};
+
+/// The process-wide previous `/proc/stat` per-CPU snapshot (see module docs for
+/// the global-keying decision). `None` until the first `util` call.
+static PREV_SNAPSHOT: Mutex<Option<Vec<CpuStat>>> = Mutex::new(None);
+
+/// A busy/non-busy state share, named like OTP's `util_state()` atoms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateShare {
+    /// The state atom name (`"user"`, `"kernel"`, `"idle"`, ...).
+    pub state: &'static str,
+    /// Percentage share of CPU cycles in this state over the delta window.
+    pub share: f64,
+}
+
+/// The per-CPU delta: busy/non-busy jiffy deltas split by state.
+///
+/// State lists are in OTP's emit order so that the `detailed` proplist matches
+/// `cpu_sup` exactly. The C port emits CU_USER, CU_NICE_USER, CU_KERNEL,
+/// CU_IO_WAIT, CU_IDLE, CU_HARD_IRQ, CU_SOFT_IRQ, CU_STEAL per CPU and the
+/// Erlang side *prepends* each to its busy/non_busy list
+/// (`port_receive_cpu_util_entries`), so the final order is the reverse of
+/// emission: busy = [soft_irq, hard_irq, kernel, nice_user, user], non_busy =
+/// [steal, idle, wait].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuDelta {
+    /// CPU index.
+    pub cpu: u64,
+    /// Busy state jiffy deltas, OTP order `[soft_irq, hard_irq, kernel,
+    /// nice_user, user]`.
+    pub busy: Vec<(&'static str, u64)>,
+    /// Non-busy state jiffy deltas, OTP order `[steal, idle, wait]`.
+    pub non_busy: Vec<(&'static str, u64)>,
+}
+
+/// Per-CPU jiffy delta between a new and an old `/proc/stat` snapshot.
+///
+/// Port of `cpu_sup.erl::cpu_util_diff/2` for the common same-CPU-set case.
+/// `old` is matched by CPU id; a CPU absent from `old` (first call, or a newly
+/// onlined CPU) diffs against zero -- OTP's `cpu_util_diff` clause for "a new
+/// cpu appeared" inserts a zeroed old entry. Linux counters only ever advance,
+/// so the one-step-backwards / 32-bit-wrap handling in OTP's `val_diff` is a
+/// no-op here on 64-bit jiffy counters; a defensive `saturating_sub` keeps a
+/// non-monotonic read (which "should never happen" per OTP's own comment) from
+/// underflowing.
+pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
+    new.iter()
+        .map(|n| {
+            let o = old
+                .iter()
+                .find(|o| o.id == n.id)
+                .copied()
+                .unwrap_or_default();
+            // Emit order reversed to OTP's prepend order (see CpuDelta docs).
+            CpuDelta {
+                cpu: n.id,
+                busy: vec![
+                    ("soft_irq", n.soft_irq.saturating_sub(o.soft_irq)),
+                    ("hard_irq", n.hard_irq.saturating_sub(o.hard_irq)),
+                    ("kernel", n.kernel.saturating_sub(o.kernel)),
+                    ("nice_user", n.nice_user.saturating_sub(o.nice_user)),
+                    ("user", n.user.saturating_sub(o.user)),
+                ],
+                non_busy: vec![
+                    ("steal", n.steal.saturating_sub(o.steal)),
+                    ("idle", n.idle.saturating_sub(o.idle)),
+                    ("wait", n.io_wait.saturating_sub(o.io_wait)),
+                ],
+            }
+        })
+        .collect()
+}
+
+fn state_sum(states: &[(&'static str, u64)]) -> u64 {
+    states.iter().map(|(_, v)| *v).sum()
+}
+
+/// A computed `util_desc()` = `{Cpus, Busy, NonBusy, []}`. `Cpus` is either the
+/// atom `all` or a specific CPU index; `Busy`/`NonBusy` are either a single
+/// summed percentage or a per-state share list, depending on `detailed`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UtilValue {
+    /// Summed percentage (bare / non-detailed).
+    Summed(f64),
+    /// Per-state shares (the `detailed` option).
+    Detailed(Vec<StateShare>),
+}
+
+/// One `util_desc()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UtilDesc {
+    /// `all` (the whole machine) or a specific CPU index.
+    pub cpu: UtilCpus,
+    /// Busy share(s).
+    pub busy: UtilValue,
+    /// Non-busy share(s).
+    pub non_busy: UtilValue,
+}
+
+/// The `Cpus` element of a `util_desc()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UtilCpus {
+    /// The aggregate over all CPUs (`all`).
+    All,
+    /// A single CPU index (`per_cpu`).
+    One(u64),
+}
+
+/// Avoid a divide-by-zero when the delta window has zero jiffies (e.g. two
+/// `util` calls back-to-back within one tick). OTP charges this to `user` (see
+/// `cpu_util_diff`'s `{user, 0} -> {user, 1}` clause); we mirror the spirit by
+/// treating a zero total as 0% busy / 100% non-busy, which is what the dash-
+/// board renders for an idle window and avoids a NaN.
+fn safe_pct(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 / total as f64 * 100.0
+    }
+}
+
+fn detailed_shares(states: &[(&'static str, u64)], total: u64) -> Vec<StateShare> {
+    states
+        .iter()
+        .map(|(state, v)| StateShare {
+            state,
+            share: safe_pct(*v, total),
+        })
+        .collect()
+}
+
+/// Port of `cpu_sup.erl::cpu_util_rel/3` -- the bare (`false, false`) aggregate.
+/// Sums busy and total jiffies across all CPUs and returns `{all, BRel,
+/// 100-BRel, []}`.
+fn rel_aggregate(deltas: &[CpuDelta]) -> UtilDesc {
+    let mut busy = 0u64;
+    let mut total = 0u64;
+    for d in deltas {
+        let b = state_sum(&d.busy);
+        let nb = state_sum(&d.non_busy);
+        busy += b;
+        total += b + nb;
+    }
+    let brel = safe_pct(busy, total);
+    UtilDesc {
+        cpu: UtilCpus::All,
+        busy: UtilValue::Summed(brel),
+        non_busy: UtilValue::Summed(100.0 - brel),
+    }
+}
+
+/// Port of `cpu_util_rel/3` `(true, false)` -- detailed aggregate over all CPUs.
+/// OTP folds all CPUs' per-state busy/non-busy counts together
+/// (`cpu_util_rel_det`'s `state_list_add`) then divides each summed state by the
+/// grand total.
+fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
+    // Sum each state across CPUs, preserving the canonical state order.
+    let busy_order = ["soft_irq", "hard_irq", "kernel", "nice_user", "user"];
+    let non_busy_order = ["steal", "idle", "wait"];
+    let sum_state = |order: &[&'static str],
+                     pick: &dyn Fn(&CpuDelta) -> &Vec<(&'static str, u64)>| {
+        order
+            .iter()
+            .map(|&name| {
+                let v: u64 = deltas
+                    .iter()
+                    .flat_map(|d| pick(d).iter())
+                    .filter(|(s, _)| *s == name)
+                    .map(|(_, v)| *v)
+                    .sum();
+                (name, v)
+            })
+            .collect::<Vec<_>>()
+    };
+    let busy = sum_state(&busy_order, &|d| &d.busy);
+    let non_busy = sum_state(&non_busy_order, &|d| &d.non_busy);
+    let total = state_sum(&busy) + state_sum(&non_busy);
+    UtilDesc {
+        cpu: UtilCpus::All,
+        busy: UtilValue::Detailed(detailed_shares(&busy, total)),
+        non_busy: UtilValue::Detailed(detailed_shares(&non_busy, total)),
+    }
+}
+
+/// Port of `cpu_util_rel/3` `(false, true)` -- per-CPU summed.
+fn rel_per_cpu(deltas: &[CpuDelta]) -> Vec<UtilDesc> {
+    deltas
+        .iter()
+        .map(|d| {
+            let busy = state_sum(&d.busy);
+            let total = busy + state_sum(&d.non_busy);
+            let brel = safe_pct(busy, total);
+            UtilDesc {
+                cpu: UtilCpus::One(d.cpu),
+                busy: UtilValue::Summed(brel),
+                non_busy: UtilValue::Summed(safe_pct(state_sum(&d.non_busy), total)),
+            }
+        })
+        .collect()
+}
+
+/// Port of `cpu_util_rel/3` `(true, true)` -- per-CPU detailed.
+fn rel_per_cpu_detailed(deltas: &[CpuDelta]) -> Vec<UtilDesc> {
+    deltas
+        .iter()
+        .map(|d| {
+            let total = state_sum(&d.busy) + state_sum(&d.non_busy);
+            UtilDesc {
+                cpu: UtilCpus::One(d.cpu),
+                busy: UtilValue::Detailed(detailed_shares(&d.busy, total)),
+                non_busy: UtilValue::Detailed(detailed_shares(&d.non_busy, total)),
+            }
+        })
+        .collect()
+}
+
+/// The shape `util/1` returns: a single `util_desc()` (bare / detailed) or a
+/// list of them (per_cpu).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UtilResult {
+    /// One descriptor (no `per_cpu`).
+    One(UtilDesc),
+    /// One descriptor per CPU (`per_cpu`).
+    PerCpu(Vec<UtilDesc>),
+}
+
+/// Compute `util_rel` for a new/old snapshot pair and the option flags.
+/// Pure (no global state) so the percentage math is unit-testable against a
+/// captured snapshot pair.
+pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool) -> UtilResult {
+    let deltas = diff(new, old);
+    match (detailed, per_cpu) {
+        (false, false) => UtilResult::One(rel_aggregate(&deltas)),
+        (true, false) => UtilResult::One(rel_aggregate_detailed(&deltas)),
+        (false, true) => UtilResult::PerCpu(rel_per_cpu(&deltas)),
+        (true, true) => UtilResult::PerCpu(rel_per_cpu_detailed(&deltas)),
+    }
+}
+
+/// Read `/proc/stat`, diff against the global previous snapshot, update it, and
+/// return the utilization result. The first call after VM start diffs against
+/// an empty old snapshot ("since boot" -- OTP's documented garbage first value).
+///
+/// Returns `None` on a `/proc/stat` read failure / non-Linux host so the BIF
+/// can emit OTP's `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
+pub fn sample(detailed: bool, per_cpu: bool) -> Option<UtilResult> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let new = proc::read_proc_stat().ok()?;
+    let mut guard = PREV_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let old = guard.take().unwrap_or_default();
+    let result = util_rel(&new, &old, detailed, per_cpu);
+    *guard = Some(new);
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu(id: u64, user: u64, kernel: u64, idle: u64) -> CpuStat {
+        CpuStat {
+            id,
+            user,
+            kernel,
+            idle,
+            ..CpuStat::default()
+        }
+    }
+
+    #[test]
+    fn busy_plus_non_busy_sums_to_100_on_the_aggregate() {
+        // Old: 100 user, 100 kernel, 800 idle. New: +100 user, +100 kernel,
+        // +800 idle -> half the new jiffies are busy (200 of 1000... wait:
+        // busy delta = 100+100 = 200, non_busy delta = 800, total = 1000).
+        let old = vec![cpu(0, 100, 100, 800)];
+        let new = vec![cpu(0, 200, 200, 1600)];
+        let UtilResult::One(d) = util_rel(&new, &old, false, false) else {
+            panic!("bare util is a single desc");
+        };
+        let (UtilValue::Summed(b), UtilValue::Summed(nb)) = (d.busy, d.non_busy) else {
+            panic!("bare util has summed values");
+        };
+        // busy delta 200, total 1000 -> 20%.
+        assert!((b - 20.0).abs() < 1e-9, "busy {b} expected 20");
+        assert!((nb - 80.0).abs() < 1e-9, "non_busy {nb} expected 80");
+        assert!((b + nb - 100.0).abs() < 1e-9, "busy + non_busy == 100");
+    }
+
+    #[test]
+    fn detailed_aggregate_state_atoms_match_otp_set_and_order() {
+        let old = vec![cpu(0, 0, 0, 0)];
+        let new = vec![cpu(0, 50, 30, 920)];
+        let UtilResult::One(d) = util_rel(&new, &old, true, false) else {
+            panic!("detailed util is a single desc");
+        };
+        let UtilValue::Detailed(busy) = &d.busy else {
+            panic!("detailed busy is a share list");
+        };
+        let busy_states: Vec<&str> = busy.iter().map(|s| s.state).collect();
+        // OTP prepend order: soft_irq, hard_irq, kernel, nice_user, user.
+        assert_eq!(
+            busy_states,
+            ["soft_irq", "hard_irq", "kernel", "nice_user", "user"]
+        );
+        let UtilValue::Detailed(non_busy) = &d.non_busy else {
+            panic!("detailed non_busy is a share list");
+        };
+        let non_busy_states: Vec<&str> = non_busy.iter().map(|s| s.state).collect();
+        assert_eq!(non_busy_states, ["steal", "idle", "wait"]);
+        // Shares across all states sum to 100 (total 1000 jiffies).
+        let total: f64 = busy.iter().chain(non_busy).map(|s| s.share).sum();
+        assert!(
+            (total - 100.0).abs() < 1e-9,
+            "all shares sum to 100, got {total}"
+        );
+        // user = 50/1000 = 5%, kernel = 30/1000 = 3%, idle = 920/1000 = 92%.
+        let user = busy.iter().find(|s| s.state == "user").unwrap().share;
+        assert!((user - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn per_cpu_returns_one_desc_per_cpu() {
+        let old = vec![cpu(0, 0, 0, 0), cpu(1, 0, 0, 0)];
+        let new = vec![cpu(0, 100, 0, 900), cpu(1, 500, 0, 500)];
+        let UtilResult::PerCpu(descs) = util_rel(&new, &old, false, true) else {
+            panic!("per_cpu util is a list");
+        };
+        assert_eq!(descs.len(), 2);
+        assert_eq!(descs[0].cpu, UtilCpus::One(0));
+        assert_eq!(descs[1].cpu, UtilCpus::One(1));
+        // cpu0: busy 100 of 1000 = 10%; cpu1: busy 500 of 1000 = 50%.
+        let busy = |d: &UtilDesc| match d.busy {
+            UtilValue::Summed(b) => b,
+            _ => panic!("summed"),
+        };
+        assert!((busy(&descs[0]) - 10.0).abs() < 1e-9);
+        assert!((busy(&descs[1]) - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_window_does_not_divide_by_zero() {
+        // Two identical snapshots: no jiffies elapsed.
+        let snap = vec![cpu(0, 100, 100, 800)];
+        let UtilResult::One(d) = util_rel(&snap, &snap, false, false) else {
+            panic!("bare");
+        };
+        let UtilValue::Summed(b) = d.busy else {
+            panic!("summed");
+        };
+        assert_eq!(b, 0.0, "zero window yields 0% busy, not NaN");
+    }
+
+    #[test]
+    fn first_call_diffs_against_empty_old_since_boot() {
+        // An empty old snapshot (first call) diffs against zero, i.e. the
+        // since-boot totals -- OTP's documented "garbage" first value.
+        let new = vec![cpu(0, 300, 0, 700)];
+        let UtilResult::One(d) = util_rel(&new, &[], false, false) else {
+            panic!("bare");
+        };
+        let UtilValue::Summed(b) = d.busy else {
+            panic!("summed");
+        };
+        // busy 300 of 1000 = 30%.
+        assert!((b - 30.0).abs() < 1e-9, "since-boot busy {b} expected 30");
+    }
+}

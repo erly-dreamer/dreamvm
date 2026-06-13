@@ -1,6 +1,6 @@
 # dreamvm-bif-os-mon
 
-Status: ready (O-1..O-3 landed; O-4..O-6 pending)
+Status: ready (O-1..O-5 landed; O-6 pending)
 Milestone: v0.6 (observability; Phoenix LiveDashboard + Prometheus VM metrics)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
@@ -80,12 +80,27 @@ exported via `BIF_REGISTRY` / `BifTable` (the same shape as
 aggregate `dreamvm-bif-erlang::BifTable` by `dreamvm::build_bif_table`.
 `OS_MON_MODULES` lists the recognised modules for the interp intercept.
 
-Landed (O-2, O-3):
+Landed (O-2..O-5):
 
 - `cpu_sup:avg1/0`, `avg5/0`, `avg15/0` -> `round(LoadN * 256)`
   (`cpu_sup.erl::sunify/1`), `LoadN` from `/proc/loadavg` fields 1-3.
 - `cpu_sup:nprocs/0` -> the `runnable/total` denominator field
   (`cpu_sup.erl::get_uint32_measurement/2`, `{unix,linux}` clause).
+- `cpu_sup:util/0,1` -> `{Cpus, Busy, NonBusy, []}` (and the `detailed`
+  / `per_cpu` variants) computed as a delta over `/proc/stat` per-CPU
+  jiffy counters (`cpu_sup.erl::cpu_util_diff/2` + `cpu_util_rel/3`;
+  busy = user+nice_user+kernel+hard_irq+soft_irq, non_busy =
+  wait+idle+steal). `util/0` returns the bare `Busy` percentage. The
+  previous-sample state is globally keyed for v0.6 (a single
+  process-wide `Mutex<Option<Vec<CpuStat>>>` in `src/util.rs`): a
+  `#[bif]` body does not carry the caller pid, DREAM is single-tenant,
+  and the realistic callers (dashboard / Prometheus pollers) poll on a
+  fixed interval, so a shared previous-sample yields a meaningful
+  "since the last poll" delta. The first call diffs against an empty
+  snapshot (since-boot, OTP's documented garbage first value). The
+  detailed state-list order matches OTP's prepend order exactly:
+  busy `[soft_irq, hard_irq, kernel, nice_user, user]`, non_busy
+  `[steal, idle, wait]` (`cpu_sup.erl::port_receive_cpu_util_entries`).
 - `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
   per the `?EXT_MEM_MAP` mapping (`memsup.erl::init/1` +
   `memsup.c::extended_show_mem`). Keys: `total_memory`, `free_memory`,
@@ -100,12 +115,27 @@ Landed (O-2, O-3):
   use `Worst`).
 - `memsup:get_os_wordsize/0` -> `64` on x86_64/aarch64
   (`memsup.erl::get_os_wordsize_with_uname/0`).
+- `disksup:get_disk_data/0` -> `[{Id::string(), KiBTotal, Capacity}]`
+  per local mount (`disksup.erl::check_disks_solaris/2`).
+  `disksup:get_disk_info/0,1` (OTP 26+) ->
+  `[{Id, KiBTotal, KiBAvailable, Capacity}]`
+  (`disksup.erl::disk_info_solaris/1`). Sizes are KiB (1024-byte
+  blocks, `df -k`; contrast memsup's bytes); `Capacity` is the integer
+  percent used computed like GNU `df`:
+  `ceil(100 * used / (used + available))` with `used = f_blocks -
+  f_bfree`, `available = f_bavail`. Mounts come from `/proc/mounts`,
+  sizes from `statvfs(2)` via the workspace `rustix` crate (safe, no
+  `unsafe`). Network filesystem types are skipped (hung-mount safety /
+  `df -l`); `tmpfs`/`overlay`/`devtmpfs` are *kept* because real `df -l`
+  lists them, and zero-block pseudo mounts (`proc`/`sysfs`/...) drop out
+  via the `KiBTotal > 0` filter -- exactly as `df` hides zero-block
+  filesystems (verified against `df -lk -x squashfs` on the host).
+  `disksup:get_check_interval/0` -> `1_800_000` (30-minute default ms)
+  and `get_almost_full_threshold/0` -> `80` (0.80 default percent)
+  return the config-default integers (`disksup.erl::param_default/1`).
 
 Pending (later wave):
 
-- O-4: `cpu_sup:util/0,1` (per-client `/proc/stat` delta).
-- O-5: `disksup:get_disk_data/0`, `get_disk_info/0,1` (`statvfs` +
-  `/proc/mounts`, local mounts only).
 - O-6: `try_intercept_os_mon` dispatch wiring + the `:os_mon` app no-op
   + LiveDashboard `os_mon_callback/0` acceptance smoke.
 
@@ -119,12 +149,12 @@ exact pattern of `try_intercept_password_nif`):
    routed to the native backend via the aggregate `BifTable` --
    synchronous, never a trap (`/proc` reads are fast kernel reads).
 2. A **recognised module, unrecognised function** falls through
-   (`None`), so the generic dispatch path handles it (e.g. a not-yet-
-   backed `cpu_sup:util` before O-4 lands reaches the normal `.beam`
-   path or an `undef`). Unlike the password intercept there is no
-   fail-loud branch: os_mon's own modules are pure-Erlang and a future
-   chunk backs the remaining MFAs; a hard error here would regress any
-   call that the unmodified gen_server could still serve.
+   (`None`), so the generic dispatch path handles it (an os_mon MFA
+   DREAM does not back natively reaches the normal `.beam` path or an
+   `undef`). Unlike the password intercept there is no fail-loud
+   branch: os_mon's own modules are pure-Erlang; a hard error here
+   would regress any call that the unmodified gen_server could still
+   serve.
 
 ## Honest-degrade on non-Linux
 
@@ -142,13 +172,17 @@ Every shape claim is driven through the **registered MFA** via
 never an inner helper with a self-invented shape (the test-discipline
 anti-pattern). Two tiers:
 
-- **Snapshot-deterministic** (`src/proc.rs` unit tests): a captured
-  `/proc/loadavg` / `/proc/meminfo` snapshot string is fed to the pure
-  parser; the exact derived values are asserted (e.g. `round(0.52*256)
-  = 133`, `MemTotal kB * 1024` bytes). This is the deterministic
-  differential -- the same bytes a real OTP node's parser would consume
-  yield the same terms, with no fabricated shape because the values are
-  recomputed from a fixed input.
+- **Snapshot-deterministic** (`src/proc.rs`, `src/util.rs`,
+  `src/disksup.rs` unit tests): a captured `/proc/loadavg` /
+  `/proc/meminfo` / `/proc/stat` / `/proc/mounts` snapshot string (or a
+  fixed pair of statvfs block counts) is fed to the pure parser /
+  transform; the exact derived values are asserted (e.g.
+  `round(0.52*256) = 133`, `MemTotal kB * 1024` bytes, the per-CPU
+  jiffy delta's busy+non_busy summing to 100, the `df` capacity
+  `ceil(100*used/(used+avail))`). This is the deterministic differential
+  -- the same bytes a real OTP node's parser would consume yield the
+  same terms, no fabricated shape because the values are recomputed from
+  a fixed input.
 - **Invariant-range** (`tests/os_mon_dispatch.rs`): drives the live
   registered MFAs on the host. Load/memory values drift, so these pin
   the SHAPE and invariant RANGES, not exact equality: `avg1` is a
@@ -157,7 +191,14 @@ anti-pattern). Two tiers:
   present, bytes positive, and `total_memory >= free_memory`. To make
   the live MFA deterministic against its own read, the test also
   re-reads `/proc/loadavg` and asserts DREAM's `avg1` equals
-  `round(field1 * 256)` recomputed from that same read.
+  `round(field1 * 256)` recomputed from that same read. `cpu_sup:util`
+  drives the registered MFA twice (prime, then measure) to get past the
+  garbage-first value, then pins `Busy + NonBusy == 100` within float
+  epsilon, the detailed state-atom set/order, and one `util_desc` per
+  `/proc/stat` cpuN line for `per_cpu`. `disksup:get_disk_data/0` is a
+  non-empty list of `{string, KiBTotal>0, 0..=100}` with the root mount
+  `"/"` present; an invalid `get_disk_info(Path)` returns the zeroed
+  `[{Path,0,0,0}]` dummy shape.
 
 ## Known deviations from OTP
 
@@ -167,6 +208,17 @@ anti-pattern). Two tiers:
   the LiveDashboard / PromEx memory path uses `Total`/`Allocated`, not
   `Worst`. Wiring the process scan is a deferred refinement, not a
   dashboard blocker.
+- **`cpu_sup:util` previous-sample state is globally keyed, not
+  per-caller.** OTP's `cpu_sup` keeps the previous `/proc/stat`
+  snapshot per calling pid (an `erlang:monitor`'d table). A `#[bif]`
+  body does not carry the caller pid, so DREAM keys a single
+  process-wide previous sample. DREAM is single-tenant and the
+  realistic callers (dashboard / Prometheus pollers) poll on a fixed
+  interval, so the shared delta is meaningful; per-caller isolation is
+  a multi-tenant concern (out of v0.6 scope). If two unrelated callers
+  interleave `util` calls they share the delta window -- benign for the
+  polling workload. Revisited via a `wants_process` BIF + pid-keyed map
+  only if a multi-tenant requirement lands (`src/util.rs` keying note).
 
 ## Out of scope
 
@@ -182,12 +234,6 @@ anti-pattern). Two tiers:
 
 ### Pending (later wave, with chunk numbers)
 
-- **O-4 `cpu_sup:util/0,1`** -- the one stateful call (per-pid
-  `/proc/stat` delta). Carries the trickiest math; lands after the
-  stateless surface is proven.
-- **O-5 `disksup`** -- `statvfs` + `/proc/mounts`, local mounts only
-  (network filesystem types skipped, per OTP's `df -l -x` spirit and
-  the hung-NFS caveat in `docs/design/os-mon.md` Decision 3).
 - **O-6** -- the `try_intercept_os_mon` dispatch wiring, the `:os_mon`
   application no-op, and the LiveDashboard `os_mon_callback/0`
   acceptance smoke that closes the backlog entry.

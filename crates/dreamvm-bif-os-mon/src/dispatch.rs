@@ -18,7 +18,10 @@ pub use dreamvm_error::BifFn;
 
 use crate::nif::{
     bif_cpu_sup_avg1_0_shim, bif_cpu_sup_avg5_0_shim, bif_cpu_sup_avg15_0_shim,
-    bif_cpu_sup_nprocs_0_shim, bif_memsup_get_memory_data_0_shim,
+    bif_cpu_sup_nprocs_0_shim, bif_cpu_sup_util_0_shim, bif_cpu_sup_util_1_shim,
+    bif_disksup_get_almost_full_threshold_0_shim, bif_disksup_get_check_interval_0_shim,
+    bif_disksup_get_disk_data_0_shim, bif_disksup_get_disk_info_0_shim,
+    bif_disksup_get_disk_info_1_shim, bif_memsup_get_memory_data_0_shim,
     bif_memsup_get_os_wordsize_0_shim, bif_memsup_get_system_memory_data_0_shim,
 };
 
@@ -71,6 +74,23 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 5,
         func: bif_cpu_sup_nprocs_0_shim,
     },
+    // cpu_sup -- utilization deltas over /proc/stat (cpu_sup.erl cpu_util_diff
+    // / cpu_util_rel; per-client delta, globally keyed for v0.6 -- see
+    // crate::util's keying decision).
+    BifEntry {
+        module: "cpu_sup",
+        function: "util",
+        arity: 0,
+        cost: 20,
+        func: bif_cpu_sup_util_0_shim,
+    },
+    BifEntry {
+        module: "cpu_sup",
+        function: "util",
+        arity: 1,
+        cost: 20,
+        func: bif_cpu_sup_util_1_shim,
+    },
     // memsup -- memory facts from /proc/meminfo (memsup.erl ?EXT_MEM_MAP +
     // memsup.c extended_show_mem / get_basic_mem).
     BifEntry {
@@ -93,6 +113,43 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 1,
         func: bif_memsup_get_os_wordsize_0_shim,
+    },
+    // disksup -- local disk usage via /proc/mounts + statvfs(2) (disksup.erl
+    // get_disk_data/get_disk_info; native equivalent of `df -lk -x squashfs`).
+    BifEntry {
+        module: "disksup",
+        function: "get_disk_data",
+        arity: 0,
+        cost: 50,
+        func: bif_disksup_get_disk_data_0_shim,
+    },
+    BifEntry {
+        module: "disksup",
+        function: "get_disk_info",
+        arity: 0,
+        cost: 50,
+        func: bif_disksup_get_disk_info_0_shim,
+    },
+    BifEntry {
+        module: "disksup",
+        function: "get_disk_info",
+        arity: 1,
+        cost: 50,
+        func: bif_disksup_get_disk_info_1_shim,
+    },
+    BifEntry {
+        module: "disksup",
+        function: "get_check_interval",
+        arity: 0,
+        cost: 1,
+        func: bif_disksup_get_check_interval_0_shim,
+    },
+    BifEntry {
+        module: "disksup",
+        function: "get_almost_full_threshold",
+        arity: 0,
+        cost: 1,
+        func: bif_disksup_get_almost_full_threshold_0_shim,
     },
 ];
 
@@ -173,9 +230,8 @@ impl BifResolver for BifTable {
 /// Used by `dreamvm-interp::try_intercept_os_mon` to distinguish "an os_mon
 /// MFA we back" from any other module.
 ///
-/// `disksup` is intentionally absent until O-5 lands its backend; until then a
-/// `disksup:*` call reaches the normal dispatch path.
-pub const OS_MON_MODULES: &[&str] = &["cpu_sup", "memsup"];
+/// `cpu_sup`, `memsup` and `disksup` are all served natively.
+pub const OS_MON_MODULES: &[&str] = &["cpu_sup", "memsup", "disksup"];
 
 #[cfg(test)]
 mod tests {

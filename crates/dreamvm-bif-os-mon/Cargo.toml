@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Native-Rust /proc backend for OTP os_mon (cpu_sup/memsup load + memory metrics)"
+description = "Native-Rust /proc + statvfs backend for OTP os_mon (cpu_sup/memsup/disksup metrics)"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -17,6 +17,9 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # reference is macro-generated, so a plain source grep will not surface it.
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+# rustix: safe statvfs(2) for disksup local-disk usage (no `unsafe`). The same
+# workspace dep dreamvm-bif-file uses; the "fs" feature carries statvfs.
+rustix = { workspace = true }
 
 [lints]
 workspace = true
