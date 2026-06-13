@@ -580,6 +580,44 @@ lives in `docs/design/02-roadmap.md` and the bench crate, not here.
 - **Factorial(20) end-to-end:** <500us -- target.
 - **Function call overhead (CallOnly path):** <100ns per tail call -- target.
 
+### Cross-module call resolution -- O(1) per-module index (landed)
+
+Every cross-module call (`call_ext`, `call_ext_only`, `apply`, `apply_last`,
+and the by-name dispatch helpers `find_function_entry_ip` /
+`call_function_with_policy`) resolves a target `(name, arity)` to its entry
+instruction offset. The original path scanned the target module's function
+list -- `functions.iter().find(name && arity)` then a `label_offsets` probe --
+which is **O(functions) on every call into the module**. A module-load /
+cross-module-call storm (rebar3 `version`, Elixir/iex boot) makes that scan the
+dominant per-call cost on large OTP stdlib modules (gen_server, supervisor,
+code_server: dozens to ~200 functions). The intra-module `op_call` (fib) path
+is unaffected -- this is the *cross-module* lever, complementary to the
+`Term`-representation / `cur_module`-Arc work that targets fib (see
+`docs/process/dispatch-loop-profile-2026-06-12.md`).
+
+`DreamModule::resolve_function` (in `dreamvm-ir`) replaces the scan with a
+lazily-built `(name, arity) -> entry_ip` cache: the first call into a module
+builds the index (O(n), paid once), every later call is a single hash probe.
+The cache is derived purely from `functions` + `label_offsets` (both immutable
+after lowering), so it can never go stale and needs no maintenance at the
+struct-literal construction sites; it is held behind a `OnceLock` and built on
+first lookup. Behaviour is identical to the scan it replaces (first-wins on
+duplicate `(name, arity)`, same `Iterator::find` semantics) -- only the
+per-call cost changes. OTP gets this for free (the C BEAM bakes the
+export-table pointer into the call site at load time); DREAM keeps
+module-local IPs, so it pays the first-call build then matches OTP's O(1)
+per-call cost thereafter.
+
+**Measured** (`cargo bench -p dreamvm-interp --bench dispatch -- call_resolution`,
+200-function module, resolving the last function -- the scan's worst case):
+~166.6 ns/call (scan) -> ~16.6 ns/call (cache), a **~10x reduction**. The scan
+cost scales with module size while the cache is flat, so the win grows with
+larger modules; the scan's average case over uniform targets is N/2 (~83 ns
+here), still ~5x. The unconditional per-call `target_module` / `target_function`
+`AtomIndex` clones in `op_call_ext` / `op_call_ext_only` were also deferred to
+the not-dispatched (autoload / undef) path -- the dispatched fast path now pays
+no clone.
+
 ## Test strategy
 
 - **Real fixtures:** the bytecode-execution tests run committed `.beam`

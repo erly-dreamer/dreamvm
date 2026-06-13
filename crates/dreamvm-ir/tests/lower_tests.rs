@@ -2810,7 +2810,7 @@ fn bs_init_writable_rejects_extra_operand() {
 #[test]
 fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, ModuleMetadata};
+    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label};
 
     let table = AtomTable::default();
     let mod_atom = table.intern("m").unwrap();
@@ -2852,13 +2852,7 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
         },
     ];
 
-    let module = DreamModule {
-        name: mod_atom,
-        functions,
-        instructions,
-        label_offsets,
-        metadata: ModuleMetadata::default(),
-    };
+    let module = DreamModule::with_defaults(mod_atom, functions, instructions, label_offsets);
 
     // Inside A's body: largest-entry-label heuristic agrees -- IP 3 is A.
     let inside_a = module.function_at_ip(3).expect("ip 3 resolves");

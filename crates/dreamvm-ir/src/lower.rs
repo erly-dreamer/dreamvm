@@ -184,6 +184,7 @@ pub fn lower(
         instructions,
         label_offsets,
         metadata,
+        function_index: std::sync::OnceLock::new(),
     })
 }
 

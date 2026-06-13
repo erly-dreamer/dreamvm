@@ -2655,6 +2655,30 @@ pub struct DreamModule {
     /// with the module through every store. Default values for hand-
     /// synthesised modules (tests); real values for `.beam`-loaded ones.
     pub metadata: ModuleMetadata,
+    /// Lazily-built `(name, arity) -> entry_ip` resolution map.
+    ///
+    /// Cross-module call dispatch (`call_ext`, `call_ext_only`, `apply`,
+    /// `apply_last`, the `find_function_entry_ip` / `call_named_function`
+    /// helpers) needs to resolve a target MFA to the instruction offset of
+    /// its entry. The naive resolution -- `functions.iter().find(name &&
+    /// arity)` then `label_offsets.get(entry)` -- is O(n) over the module's
+    /// function list on *every* call into the module. A module-load /
+    /// cross-module-call storm (rebar3, Elixir/iex boot) pays that scan
+    /// once per call; a module with ~200 functions makes it the dominant
+    /// per-call cost.
+    ///
+    /// This cache flattens that to O(1). It is built lazily on the first
+    /// resolution (the build itself is O(n), paid once per module) and
+    /// derived purely from `functions` + `label_offsets`, both immutable
+    /// after lowering -- so it can never go stale and needs no maintenance
+    /// at the struct-literal sites. See [`DreamModule::resolve_function`].
+    ///
+    /// OTP gets this for free: the C BEAM resolves cross-module calls via
+    /// the export-table pointer baked into the call site at load time, so
+    /// there is no per-call lookup at all. DREAM keeps module-local IPs, so
+    /// the first call into a module pays the build, every subsequent call
+    /// is a single hash probe.
+    function_index: std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
 }
 
 impl DreamModule {
@@ -2684,7 +2708,41 @@ impl DreamModule {
             instructions,
             label_offsets,
             metadata: ModuleMetadata::default(),
+            function_index: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Resolve a target `(name, arity)` to its entry instruction offset.
+    ///
+    /// O(1) after the first call into this module: the first invocation
+    /// builds the [`function_index`](Self::function_index) cache (O(n) over
+    /// `functions`, paid once), every later one is a single hash probe.
+    /// Returns `None` when no function with that name/arity exists or its
+    /// entry label is absent from `label_offsets`.
+    ///
+    /// This is the single resolution point for all cross-module call
+    /// dispatch in the interpreter (`call_ext`, `call_ext_only`, `apply`,
+    /// `apply_last`, and the by-name lookup helpers), replacing the per-call
+    /// `functions.iter().find(...)` linear scan. Behaviour is identical to
+    /// the scan it replaces -- it matches the *first* function with the
+    /// given name/arity, same as `Iterator::find`.
+    pub fn resolve_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
+        let index = self.function_index.get_or_init(|| {
+            let mut map: std::collections::HashMap<(AtomIndex, u32), usize> =
+                std::collections::HashMap::with_capacity(self.functions.len());
+            for func in &self.functions {
+                if let Some(&entry_ip) = self.label_offsets.get(&func.entry) {
+                    // `entry_or_insert`-style: keep the FIRST function with a
+                    // given (name, arity), matching `Iterator::find`'s
+                    // first-wins semantics that the prior scan-based callers
+                    // relied on.
+                    map.entry((func.name.clone(), func.arity))
+                        .or_insert(entry_ip);
+                }
+            }
+            map
+        });
+        index.get(&(name.clone(), arity)).copied()
     }
 
     /// Return the `FunctionIr` whose body contains instruction offset `ip`.

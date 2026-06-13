@@ -349,6 +349,12 @@ The *Now*-adjacent slice behind the two keystones; full detail in
    Tier-2 trigger with the residual proven pure-dispatch -- the decision
    point ADR 0017 pre-specifies. Re-run `scripts/perf-throughput.sh` +
    `scripts/perf-spawn-rss.sh` under the multi-scheduler daemon.
+   **Cross-module-call lever LANDED (separate from the fib/intra-module
+   arc):** `call_ext`/`call_ext_only`/`apply`/`apply_last` resolved their
+   target MFA by an O(functions) scan per call; `DreamModule::resolve_function`
+   (lazy `(name,arity)->entry_ip` cache) made it O(1) -- ~10x per-call drop
+   on a 200-fn module, the lever for the rebar3/Elixir-boot call storm
+   (CB-3 in `backlog.md`). Does not move fib (intra-module `op_call`).
 2. **Scheduler/spawn + mailbox/messaging levers** for ring (~95x) and
    gen_server (~19x); fix the closure-spawn-child scheduling bug
    (`unlink_ack_protocol_passes`); land cross-table mid-flight migration

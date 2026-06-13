@@ -25,7 +25,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label, LabelOffsets, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::Atom;
@@ -117,5 +117,116 @@ fn bench_interp(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_interp);
+// ---------------------------------------------------------------------------
+// Benchmark: cross-module call resolution -- O(n) scan vs O(1) cache
+// ---------------------------------------------------------------------------
+//
+// Every cross-module call (`call_ext`, `call_ext_only`, `apply`, `apply_last`)
+// resolves a target `(name, arity)` to its entry instruction offset. The old
+// path did `functions.iter().find(...)` then `label_offsets.get(...)` -- O(n)
+// over the module's function list on EVERY call into the module. A module-load
+// / cross-module-call storm (rebar3, Elixir/iex boot) makes that scan the
+// dominant per-call cost on large OTP stdlib modules (gen_server, supervisor,
+// code_server: dozens to ~200 functions).
+//
+// `DreamModule::resolve_function` replaces the scan with a lazily-built
+// `(name, arity) -> entry_ip` cache (O(1) per call after the first). This
+// bench measures the per-call resolution cost on a 200-function module --
+// representative of a large stdlib module -- resolving the LAST function (the
+// scan's worst case; its average over uniform targets is N/2). Behaviour is
+// identical; only the per-call cost changes.
+
+const RESOLVE_MODULE_FUNCS: u32 = 200;
+
+struct ResolveFixture {
+    module: DreamModule,
+    target_name: AtomIndex,
+    target_arity: u32,
+}
+
+impl ResolveFixture {
+    fn new() -> Self {
+        let atom_table = AtomTable::default();
+        let mod_name = atom_table.intern("big_module").expect("intern module");
+
+        let mut functions = Vec::with_capacity(RESOLVE_MODULE_FUNCS as usize);
+        let mut label_offsets = LabelOffsets::new();
+        for i in 0..RESOLVE_MODULE_FUNCS {
+            let name = atom_table
+                .intern(&format!("fun_{i}"))
+                .expect("intern function name");
+            // Label numbering starts at 1 (0 is NO_FAIL); offset is arbitrary
+            // but distinct so resolution returns a stable, unique entry_ip.
+            let label = Label(i + 1);
+            label_offsets.insert(label, i as usize);
+            functions.push(FunctionIr {
+                name,
+                arity: 1,
+                entry: label,
+            });
+        }
+
+        // The LAST function: worst case for the linear scan.
+        let target_name = atom_table
+            .intern(&format!("fun_{}", RESOLVE_MODULE_FUNCS - 1))
+            .expect("intern target");
+        let module = DreamModule::with_defaults(
+            mod_name,
+            functions,
+            vec![], // no instruction body needed; resolution reads functions + label_offsets
+            label_offsets,
+        );
+        Self {
+            module,
+            target_name,
+            target_arity: 1,
+        }
+    }
+}
+
+/// The pre-optimization resolution: linear scan of `functions` then a
+/// `label_offsets` probe. Mirrors exactly what the dispatch ops did before
+/// `resolve_function`. Kept here only as the bench baseline.
+fn scan_resolve(module: &DreamModule, name: &AtomIndex, arity: u32) -> Option<usize> {
+    module
+        .functions
+        .iter()
+        .find(|f| f.name == *name && f.arity == arity)
+        .and_then(|f| module.label_offsets.get(&f.entry).copied())
+}
+
+fn bench_call_resolution(c: &mut Criterion) {
+    let fixture = ResolveFixture::new();
+
+    let mut group = c.benchmark_group("call_resolution_200_funcs");
+
+    // Baseline: the O(n) scan the dispatch ops used to run per call.
+    group.bench_function("scan_on", |b| {
+        b.iter(|| {
+            let ip = scan_resolve(
+                black_box(&fixture.module),
+                black_box(&fixture.target_name),
+                black_box(fixture.target_arity),
+            );
+            black_box(ip);
+        });
+    });
+
+    // Optimized: the O(1) per-module cache. First call builds the index;
+    // criterion's warmup amortizes that, so the measured steady state is a
+    // single hash probe (the per-call cost a boot-time call storm pays).
+    group.bench_function("cache_on", |b| {
+        b.iter(|| {
+            let ip = black_box(&fixture.module).resolve_function(
+                black_box(&fixture.target_name),
+                black_box(fixture.target_arity),
+            );
+            black_box(ip);
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_interp, bench_call_resolution);
 criterion_main!(benches);

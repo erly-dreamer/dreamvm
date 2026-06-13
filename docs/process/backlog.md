@@ -593,6 +593,20 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   launcher/code-path/BIF gap remains on the boot path); then un-ignore
   `dream_elixir_io_puts_matches_system` + add the `mix` launcher (`elixir -S
   mix`). Unblocks `iex -S mix` / `mix test` / `mix release`.
+  **Dispatch lever 1 LANDED (cross-module call resolution O(n)->O(1)):**
+  every `call_ext` / `call_ext_only` / `apply` / `apply_last` resolved its
+  target MFA by an O(functions) linear scan of the target module on EVERY
+  call in -- the dominant per-call cost on large OTP stdlib modules during a
+  boot-time call storm. `DreamModule::resolve_function` (a lazily-built
+  `(name,arity)->entry_ip` `OnceLock` cache) flattens it to a single hash
+  probe; ~10x per-call resolution drop on a 200-function module (166.6 ->
+  16.6 ns, `cargo bench -p dreamvm-interp --bench dispatch -- call_resolution`),
+  win grows with module size. The unconditional per-call `target_module` /
+  `target_function` `AtomIndex` clones were also deferred off the dispatched
+  fast path. Behaviour identical (BEAM-compat; all interp + cross-module
+  oracle suites green). Complementary to the fib-targeted `Term`-rep /
+  `cur_module`-Arc levers (`dispatch-loop-profile-2026-06-12.md`); the boot
+  cliff is not fully closed (memory + Term-rep remain), so this entry stays.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity

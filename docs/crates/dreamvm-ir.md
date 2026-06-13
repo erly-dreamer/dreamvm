@@ -131,6 +131,22 @@ directly.
     a `FuncInfo` fast path with a largest-entry-label fallback. The
     stacktrace-capture path in `dreamvm-interp` calls this at exception-
     raise time.
+  - **`pub fn resolve_function(&self, name: &AtomIndex, arity: u32) ->
+    Option<usize>`** -- resolves a target `(name, arity)` to its entry
+    instruction offset (the combined `functions.find` + `label_offsets`
+    probe), the single resolution point for all cross-module call dispatch
+    in the interpreter (`call_ext`, `call_ext_only`, `apply`, `apply_last`,
+    and the by-name dispatch helpers). Backed by a lazily-built `(name,
+    arity) -> entry_ip` cache (a private `OnceLock` field, `function_index`):
+    the first call into a module builds the index O(n), every later call is
+    a single hash probe O(1). The cache derives purely from `functions` +
+    `label_offsets` (immutable after lowering), so it never goes stale and
+    needs no maintenance at the struct-literal sites; `with_defaults` and
+    `lower()` initialise it empty. Replaces the per-call linear scan the
+    dispatch ops used to run -- ~10x faster per call on a 200-function
+    module (see `docs/crates/dreamvm-interp.md`, "Performance budget").
+    First-wins on duplicate `(name, arity)`, matching the prior
+    `Iterator::find` semantics.
 
 - **`pub struct ModuleMetadata`** -- module reflection metadata populated
   by `lower()` from the Attr/CInf/ExpT chunks. Public fields: `exports:
