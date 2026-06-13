@@ -186,10 +186,11 @@ remaining work items.
 
 ## Process model + signals
 
-- **Unbounded signal queue / unbounded mailbox.** Production OOM
-  risk on the *mailbox* axis. The `max_heap_size` post-GC kill path
-  is wired (on-heap mailbox words count toward the limit), but the
-  off-heap signal-queue length cap is not yet enforced.
+- **Off-heap signal-queue length cap.** The on-heap `max_heap_size`
+  msgq word accounting (BEAM-faithful fold) and the additive
+  `max_message_queue_len` cap both landed (M1-M4). The remaining open
+  item is the *off-heap* signal queue: incoming signals that have not
+  yet been moved into the process mailbox are not bounded by either cap.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live
@@ -325,12 +326,6 @@ remaining work items.
   implementation. Honest stubs are in place (`coverage_support/0`
   returns `false` so `cover.erl` falls back to the form-patch path
   without crashing); native coverage support is the remaining work.
-- `beam_lib:chunks/2` streaming-file reads -- LANDED (proven green).
-  Filename input streams via `file:open([read,raw,binary])` +
-  `file:read` + `file:close` -> DREAM's `prim_file:open/read/close`
-  BIFs; proven by `crates/dreamvm/tests/beam_lib_chunks_probe.rs`. The
-  cover form-patch path can consume it. (Native coverage support
-  itself -- `coverage_support/0` etc -- remains separate work above.)
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
 - `json` module (OTP 27+, `stdlib/src/json.erl`) -- pure Erlang,
@@ -822,32 +817,8 @@ across other clusters. This section names them as a coherent set.
 
 ## Release handler dependencies
 
-- **AC proper boot (Chain A) is a hard prerequisite. LANDED (P0).**
-  `release_handler` calls `application_controller:get_master/1`,
-  `application:which_applications/0`,
-  `application_controller:prep_config_change/0` + `config_change/1`
-  + `change_application_data/2` on every install. The
-  `get_supervised_procs/0` walk -- the load-bearing AC-proper-boot gate
-  -- is proven green by
-  `crates/dreamvm/tests/get_supervised_procs_probe.rs` (enumerates
-  `file_server_2` + the kernel child set after a real kernel_sup boot).
 - **Add `file:rename/2` + `file:make_link/2` to the release-handler
   smoke list explicitly** (both implemented under Chain F).
-- **`application_master:get_child/1` live on DREAM's AC. LANDED.**
-  `release_handler_1:get_supervised_procs` calls
-  `application_controller:get_master(App)` then
-  `application_master:get_child(MasterPid)`. If the AC placeholder
-  doesn't start real masters, `get_supervised_procs` returns `[]`
-  and all `{suspend/resume/code_change}` instructions silently
-  no-op. Proven non-empty (and containing `file_server_2`) by
-  `get_supervised_procs_probe` -- the real master + `get_child/1` +
-  the supervision-tree walk all run on DREAM.
-- **`erl_prim_loader:read_file/1`** on DREAM's code path. LANDED
-  (P1, proven green). Used by `release_handler_1:load_object_code`.
-  It is a registered DREAM BIF delegating to `prim_file:read_file/1`
-  with the bare-`error` downgrade OTP's `check_file_result` produces;
-  proven by `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`
-  (binary-clean on-disk round-trip + bare `error` for a missing path).
 
 ## Cluster semantics doc
 
@@ -1233,10 +1204,6 @@ direction already settled.
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
   scope doc; promote when a strict consumer appears.
-- **Infra:** the SessionStart worktree hook points cargo `target-dir` at the 63G
-  `/tmp` tmpfs; many parallel agent worktrees fill it (ENOSPC). Point worktree
-  targets at the on-disk home fs instead (`scripts/init-worktree-cargo.sh`).
-
 ### ERLY-OWNED (route to erly agent-pool)
 
 - **Loader accepts the OTP-20 legacy `Atom` chunk that C BEAM rejects.**
@@ -1411,9 +1378,6 @@ still gates CONTINGENT triggers:
   and the Class-1 (LiveView under load) bar.
 - **Distribution-throughput + cold-start rigs** -- the Class-3 / Class-4
   bar classes have no harness yet.
-
-**Doc drift:** `performance-bar.md` + `perf-bar-baseline-2026-06-06.md`
-say "OTP 28.3"; `mise.toml` pins **29.0.1**. Sync in next grooming.
 
 ---
 
