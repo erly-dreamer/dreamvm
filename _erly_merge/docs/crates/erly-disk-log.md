@@ -7,10 +7,13 @@ transitively brings `erly-symbols`)
 
 ## What this crate is
 
-A read-only parser for OTP's `disk_log` on-disk file format
+A parser for OTP's `disk_log` on-disk file format
 (internal-format halt-logs and wrap-logs), plus the index
 (`.idx`) and size (`.siz`) sidecar files that wrap-logs use to
-record orchestration state. Mnesia transaction-log files
+record orchestration state, and a whole-file writer for
+internal-format halt-logs (the byte-exact inverse of the
+segment parser; see `encode_halt_log` / `write_halt_log`).
+Mnesia transaction-log files
 (`.DCL`) are halt-logs in this format and parse identically;
 their per-entry payload shape (commit tuples plus a leading
 `#log_header{}` term) is consumer-interpreted.
@@ -52,12 +55,22 @@ of `term_to_binary` per entry, status flag).
 
 ## Scope
 
-A single crate exposing three parser entry points:
+A single crate exposing three parser entry points and a
+halt-log writer:
 
 - `parse_segment` -- one halt-log file or one wrap-log
   segment file; consumer iterates entries.
 - `parse_index` -- a wrap-log `.idx` sidecar.
 - `parse_size` -- a wrap-log `.siz` sidecar.
+- `encode_halt_log` -- frame a sequence of already-encoded
+  item payloads into a cleanly-closed internal-format halt-log
+  (sans-io: bytes in, bytes out). The byte-exact inverse of
+  `parse_segment`'s frame layout, matching OTP's `logl/3`
+  (`disk_log_1.erl:95-107`) plus the `[?LOGMAGIC][?CLOSED]`
+  file header a cleanly-closed log carries.
+- `write_halt_log` -- `encode_halt_log` plus a whole-file
+  `std::fs::write` (truncate-and-replace, no buddy-style
+  in-place updates).
 
 All three are sans-io: byte slice in, typed value out.
 Wrap-log multi-segment orchestration (which segment is
@@ -358,9 +371,19 @@ call `parse_segment` on them.
 
 ### Out of domain
 
-- **Writing.** v0.1 is read-only. Writing requires the
-  in-process buddy-style file management (truncate,
-  flushing, sync) that has no consumer in this toolbox.
+- **Incremental / buddy-style writing.** The crate writes a
+  complete halt-log in one shot (`encode_halt_log` /
+  `write_halt_log`); it does not implement OTP's stateful
+  in-process append model (open log, append items over time,
+  rotate wrap segments, flush/sync on a cache). A consumer
+  producing a snapshot has all items in hand, so whole-file
+  encoding is the right shape; live append-logging is a
+  runtime concern outside this format crate.
+- **Wrap-log writing.** Only internal-format halt-logs are
+  written. Producing a wrap-log set (`Name.1` ... `Name.N`
+  plus `.idx` / `.siz` sidecars) is the same directory-
+  orchestration concern called out below for reading; the
+  format crate frames one segment, consumers compose.
 - **Repair.** OTP's `repair => force` mode rewrites the
   segment with the bad bytes removed. Sans-io discipline
   forbids in-place rewrites; `read_only`-equivalent
@@ -447,6 +470,14 @@ call `parse_segment` on them.
   `term_to_binary` per entry, status flag for segments;
   cur_file + per-file counts for index; max_size +
   max_files for size).
+- Halt-log writer: `encode_halt_log` / `write_halt_log` frame
+  a sequence of item payloads into a cleanly-closed
+  internal-format halt-log, the byte-exact inverse of the
+  segment parser (small frame, large `>= MIN_MD5_TERM` frame
+  with the `md5(<<Size:32>>)` digest, and the
+  `[?LOGMAGIC][?CLOSED]` file header). Verified by a
+  round-trip suite and by byte-for-byte re-encode of the
+  committed C-BEAM `halt-typical.log` fixture.
 - Per-error-variant unit tests using hand-corrupted bytes.
 - Property tests (proptest): `parse_segment`,
   `parse_index`, `parse_size` never panic on arbitrary

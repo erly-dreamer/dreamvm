@@ -7,14 +7,20 @@ Layer: 3 (see xtask layer map; depends on `erly-disk-log`,
 
 ## What this crate is
 
-A read-only reader for the binary file format that OTP's
+A reader and writer for the binary file format that OTP's
 `ets:tab2file/2,3` writes (and `ets:file2tab/1,2` reads back).
-Input is a single `.ets` file (path or bytes); output is a
-typed [`EtsSnapshot`] carrying the header metadata, the
+On read, input is a single `.ets` file (path or bytes); output
+is a typed [`EtsSnapshot`] carrying the header metadata, the
 sequence of stored objects (as [`erly_etf::Term`] values --
 the objects' shape depends on user-defined keypos and is not
 typed at this layer), and the optional trailer (`object_count`
-plus `md5sum` digest).
+plus `md5sum` digest). On write, input is an [`EtsHeader`] plus
+an iterator of object [`erly_etf::Term`]s; output is the
+OTP-faithful `.ets` bytes (`encode_snapshot` / `write_snapshot`),
+including the `extended_info` trailer (object_count + md5sum)
+OTP emits for `[{extended_info,[object_count,md5sum]}]`. The
+written files are read back by real OTP `ets:file2tab/1` with
+`{verify, true}` (the GOLD differential test).
 
 The on-disk shape is **a `disk_log` halt-log with internal
 format**. The first item is the ETS metadata tuple; subsequent
@@ -52,8 +58,9 @@ is collapsed to the same shape and compared.
 
 ## Scope
 
-Two surfaces: a path entry point that reads a single .ets
-file and a sans-io byte-slice parser.
+Four surfaces: a path entry point and a sans-io byte-slice
+parser on the read side; a sans-io byte-slice encoder and a
+whole-file `std::fs` writer on the write side.
 
 ### Public API
 
@@ -78,6 +85,23 @@ pub fn open(path: impl AsRef<Path>)
 /// `open` uses.
 pub fn parse(bytes: &[u8])
     -> Result<EtsSnapshot, EtsSnapshotError>;
+
+/// Encode an ETS snapshot to bytes (sans-io). Frames the
+/// header tuple, the objects, and -- when
+/// `header.extended_info` is non-empty -- the
+/// `['$end_of_table', [{count,N}, {md5,Digest}]]` trailer,
+/// through `erly_disk_log::encode_halt_log`. The md5sum
+/// covers term_to_binary(header) ++ each object's ETF bytes
+/// (ets.erl:2911-2960). Byte-faithful inverse of `parse`;
+/// read back by OTP `ets:file2tab/1`.
+pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Vec<u8>
+where I: IntoIterator<Item = erly_etf::Term>;
+
+/// Encode a snapshot and write it to `path` (whole-file
+/// `std::fs::write`, truncate-and-replace).
+pub fn write_snapshot<P, I>(path: P, header: &EtsHeader, objects: I)
+    -> std::io::Result<()>
+where P: AsRef<Path>, I: IntoIterator<Item = erly_etf::Term>;
 
 // ----- types -------------------------------------------------------
 
@@ -273,9 +297,6 @@ major=0/minor=0 and parse as best-effort.
 
 ### Out of domain
 
-- **Writing.** v0.1 is read-only. Writing requires the
-  in-process buddy-style file management that has no
-  consumer in this toolbox.
 - **Loading into a live ETS table.** `ets:file2tab/1`
   side-effects: `ets:new` + `ets:insert` per object. That
   is a runtime concern; this crate decodes the snapshot
@@ -306,6 +327,17 @@ major=0/minor=0 and parse as best-effort.
   `EtsProtection`, `EtsExtendedInfo`, `EtsTrailer`,
   `EtsSnapshotError` implemented as documented.
 - `EtsSnapshot::verify_count` implemented.
+- Snapshot writer: `encode_snapshot` / `write_snapshot` emit
+  the header tuple, object items, and the
+  `['$end_of_table', [{count,N}, {md5,Digest}]]` trailer
+  (when `extended_info` is non-empty), framed through
+  `erly_disk_log::encode_halt_log`. The md5sum covers
+  `term_to_binary(header)` plus each object's ETF bytes
+  (ets.erl:2911-2960). Proven by a round-trip suite, a
+  read-write-read re-encode of every C-BEAM fixture
+  (preserving runtime `extras`), and a GOLD differential test
+  where real OTP `ets:file2tab/1` with `{verify, true}` reads
+  an erly-written file and recovers the exact objects.
 - Real-fixture corpus committed under
   `crates/erly-ets-snapshot/tests/fixtures/`:
   - **set-typical/**: a `set` table with a handful of
@@ -374,6 +406,13 @@ surface as typed `EtsSnapshotError` without panicking.
   metadata + trailer values).
 - **Property tests.** `proptest`: arbitrary bytes never
   panic for `parse`.
+- **Writer tests.** Round-trip (`encode_snapshot` ->
+  `parse`) across the no-trailer, count-only, and
+  count+md5 cases; read-write-read re-encode of every
+  C-BEAM fixture; and the GOLD `escript` test driving real
+  OTP `ets:file2tab/1` over an erly-written file. The GOLD
+  test skips (does not fail) when `escript` is off `PATH`,
+  leaving the fixture round-trips as the floor of proof.
 - **ADR 0018 probe tests.** `tests/probe.rs` (18 tests):
   positive cases for each of the five real fixture table types
   (set-typical, bag-typical, empty-set, named-table,
