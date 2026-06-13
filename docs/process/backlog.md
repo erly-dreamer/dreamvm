@@ -1063,15 +1063,39 @@ direction already settled.
   the boxed-ref payload gains a magic-payload slot + a `Ref -> program`
   side table, so these return real `is_reference/1`-true refs. Sequenced as
   N5, after the boxed-ref variant lands. See ADR 0013 §3.
-- **Distributed-spawn `monitor`-on-spawn arity-vs-arglist badarg**
+- **Undefined-MFA spawn child exits `noproc` (should be `undef`) and does
+  not wake a monitoring parent.** In `drain_spawn_intents`
+  (`dreamvm-sched/src/run_loop/drain.rs`), a `SpawnIntent::Mfa` whose
+  function is not found in the resolved module exits the child with reason
+  `noproc`; OTP crashes the child with `undef` (verified live: a
+  `spawn_request`/`spawn_opt` of `io:format/9` yields
+  `{'DOWN', Ref, process, Pid, {undef, [{io,format,Args,[]}]}}`). Worse,
+  the parent that monitored the child is parked on `receive` and is not
+  woken by that exit -- the scheduler drains with the DOWN undelivered.
+  Shared by `erlang:spawn_opt/4` and `erts_internal:spawn_request/4`
+  (both route through `drain_spawn_intents`). The fix is two-part: (a)
+  exit reason `noproc` -> `undef` with the OTP `{undef, [MFA]}` shape;
+  (b) ensure the monitor-DOWN delivery from that exit re-enqueues the
+  parked observer. `dreamvm-sched/tests/local_spawn_request.rs`
+  (`..._arity_mismatch_spawns_success_reply_not_badarg`) pins the success
+  half today; extend it to assert the `{undef, _}` DOWN once (a) + (b)
+  land. OTP source: `erts/emulator/beam/beam_common.c` `EXC_UNDEF`;
+  `erts/preloaded/src/erts_internal.erl:1011` `spawn_init`.
+- **Distributed-spawn name/alias exit 2-node daemon differential**
   (residual; the live-path name/alias exit resolution + the monitor arm
-  landed). An arity-vs-arglist mismatch in `spawn_request` should reply
-  `{error, badarg}` rather than spawning (OTP `dist.c` arg-list arity
-  check). Plus a **2-node daemon differential** for the name/alias exit
-  variants (currently drain/collect-level unit tests only) -- a live
+  landed, covered by drain/collect-level unit tests only). Add a live
   `erl -name` peer doing `exit({global,Name},R)`/`exit(Alias,R)`/
-  `demonitor` into a DREAM daemon; needs the `TEST_ERL_SNAME`-gated
-  harness shape.
+  `demonitor` into a DREAM `-sname` daemon, asserting DREAM's behaviour
+  matches C BEAM. Needs the `TEST_ERL_SNAME`-gated harness shape (search
+  the existing 2-node daemon-differential tests for the pattern). The
+  arity-vs-arglist-badarg part of this entry was retired: empirically
+  (OTP 29.0.1) and per `erts/emulator/beam/bif.c:1068`
+  `erts_internal_spawn_request_4`, an arity-vs-arglist *mismatch* is NOT
+  a `badarg` -- the C BIF only checks `is_atom(M)`/`is_atom(F)`/proper
+  `ArgList`, then spawns the doomed child (success spawn_reply) which
+  crashes `undef` async. The real gap was the missing local
+  `erts_internal:spawn_request/4` BIF (a local `spawn_request` faulted
+  `undef` at the call site); now landed in `dreamvm-bif-erlang`.
 - **interp HO-BIF trap-resume substrate.** A `.beam` fun passed to a
   native HO BIF (`lists:sort/2`, `filtermap/2`) parking on `receive`
   trips the `apply_fun` fault instead of trap-resuming. The substrate

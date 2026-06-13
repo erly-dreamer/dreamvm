@@ -6082,6 +6082,214 @@ fn bif_erts_internal_dist_spawn_request_4(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:spawn_request/4 -- LOCAL (same-node) async spawn
+// ---------------------------------------------------------------------------
+
+/// Walk a list `Term`; return `Some(len)` for a proper list, `None` for an
+/// improper list (a cons whose final tail is not `nil`). Mirrors OTP's
+/// `erts_list_length`, which returns a negative value for an improper list.
+fn proper_list_length(t: &Term) -> Option<usize> {
+    let mut n = 0usize;
+    let mut current = t.clone();
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(n),
+            ReprView::Cons(_, tail) => {
+                n += 1;
+                current = tail.clone();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `erts_internal:spawn_request(Module, Function, ArgList, Opts) -> reference()
+///  | badarg | badopt`.
+///
+/// The local (same-node) async-spawn entrypoint. OTP's preloaded
+/// `erlang.erl` `spawn_request/5` routes to `erlang:spawn_request/4` when
+/// `Node =:= node()`, which in turn calls this `erts_internal` BIF.
+///
+/// OTP behaviour (`erts/emulator/beam/bif.c` `erts_internal_spawn_request_4`),
+/// pinned against OTP 29.0.1:
+///
+/// - Validates `Module` is an atom, `Function` is an atom, and `ArgList` is a
+///   *proper* list (`erts_list_length(A) >= 0`). Any of these failing returns
+///   the `badarg` atom (NOT an exception); the Erlang wrapper then raises
+///   `error:badarg`.
+/// - Parses the options. A non-proper option list -> `badopt`.
+/// - **Does NOT check that the function arity matches `length(ArgList)`.** A
+///   mismatch (e.g. `io:format/9`, which does not exist) is NOT a `badarg`:
+///   the BIF spawns a child running `erts_internal:spawn_init({M,F,A})`
+///   (`apply(M,F,A)`), sends a *success* spawn_reply, and the doomed child
+///   then crashes with `undef`. The failure is asynchronous.
+/// - On success, spawns the child, optionally sets up a `monitor` (using the
+///   returned reference as the monitor ref) and/or a `link`, sends
+///   `{Tag, Ref, ok, ChildPid}` (the success spawn_reply) to the caller
+///   unless `reply` is `no`/`error_only`, and returns the `Ref`.
+///
+/// DREAM models the child via `SpawnIntent::Mfa` (the same mechanism
+/// `erlang:spawn_opt/4` uses); the child runs the MFA directly, which is
+/// behaviourally identical to OTP's `erts_internal:spawn_init({M,F,A})`
+/// trampoline.
+///
+/// The success reply is delivered to the caller's mailbox *before* this BIF
+/// returns, satisfying OTP's ordering guarantee that the spawn_reply arrives
+/// before any signal (e.g. the monitor DOWN) from the newly spawned process.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_request/4,5`;
+/// `erts/emulator/beam/bif.c:1068` `erts_internal_spawn_request_4`;
+/// `erts/preloaded/src/erts_internal.erl:1011` `spawn_init({M,F,A}) ->
+/// apply(M, F, A)`.
+#[bif(
+    module = "erts_internal",
+    name = "spawn_request",
+    arity = 4,
+    cost = SPAWN_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_spawn_request_4(
+    caller: &Pid,
+    module: Term,
+    function: Term,
+    args_term: Term,
+    opts_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // --- Validation (mirrors the C BIF fail order: bad types, then bad opts).
+    // These return the `badarg`/`badopt` atom (not an exception) so the
+    // Erlang wrapper in `erlang.erl` can detect and re-raise.
+    let module_idx = match module.view() {
+        ReprView::Atom(a) => a.clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+    let func_idx = match function.view() {
+        ReprView::Atom(a) => a.clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+    // ArgList must be a *proper* list. An improper list ([a|b]) -> badarg.
+    if proper_list_length(&args_term).is_none() {
+        return Ok(cached_atom!("badarg"));
+    }
+
+    // --- Parse the options. We honour the opts the local fast-path needs:
+    // `monitor`, `{monitor, _}`, `link`, `{reply_tag, T}`, `{reply, R}`.
+    // A non-proper option list is `badopt`. Other well-formed options are
+    // accepted (OTP defers their validation; unknown ones become `badopt`
+    // only on the receiving node for dist spawns -- on the local node they
+    // are silently accepted for forward-compat).
+    let mut do_link = false;
+    let mut do_monitor = false;
+    let mut reply_tag = cached_atom!("spawn_reply");
+    // Default reply == yes: send the success message.
+    let mut send_success = true;
+    let mut cur = opts_term.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                if is_atom_named(head, "link") {
+                    do_link = true;
+                } else if is_atom_named(head, "monitor") {
+                    do_monitor = true;
+                } else if let ReprView::Tuple(elems) = head.view() {
+                    if elems.len() == 2 {
+                        if is_atom_named(&elems[0], "monitor") {
+                            // {monitor, MonitorOpts} -- set up a plain monitor.
+                            // Alias-bearing monitor opts are an additive
+                            // refinement; the plain monitor arm covers the
+                            // common path and the DOWN delivery.
+                            do_monitor = true;
+                        } else if is_atom_named(&elems[0], "reply_tag") {
+                            reply_tag = elems[1].clone();
+                        } else if is_atom_named(&elems[0], "reply") {
+                            // yes -> send success; no/error_only -> suppress
+                            // the local success message; success_only -> send.
+                            if is_atom_named(&elems[1], "no")
+                                || is_atom_named(&elems[1], "error_only")
+                            {
+                                send_success = false;
+                            }
+                        }
+                        // Other 2-tuple options accepted (forward-compat).
+                    } else {
+                        return Ok(cached_atom!("badopt"));
+                    }
+                }
+                // Other option shapes accepted (forward-compat).
+                cur = tail.clone();
+            }
+            // Non-proper option list -> badopt.
+            _ => return Ok(cached_atom!("badopt")),
+        }
+    }
+
+    // --- Spawn the child running the MFA (OTP's `spawn_init({M,F,A})`).
+    let caller_erl = caller.inner().clone();
+    let child_erl = if do_link {
+        match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+            Ok(Some(pid)) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+            Ok(None) => return Err(Exception::badarg_no_interner()),
+        }
+    } else {
+        match table.try_spawn_from(&caller_erl, SpawnOpts::default()) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+        }
+    };
+
+    let spawn_args = collect_list(&args_term);
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(SpawnIntent::Mfa {
+            module: module_idx,
+            function: func_idx,
+            args: spawn_args,
+        });
+    }
+
+    // Propagate parent trace flags + emit the spawn trace event (same as the
+    // other spawn paths).
+    inherit_spawn_trace(table, &caller_erl, &child_erl, do_link);
+    maybe_emit_spawn_trace(
+        table,
+        &caller_erl,
+        &child_erl,
+        &module,
+        &function,
+        args_term.clone(),
+    );
+
+    let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
+
+    // The returned reference doubles as the monitor reference when the
+    // `monitor` option is present (OTP guarantee).
+    let request_ref = fresh_ref();
+    let ref_term = Term::reference(Ref::new(request_ref.clone()));
+
+    if do_monitor {
+        table.monitor(&caller_erl, &child_erl, request_ref);
+    }
+
+    // Deliver the success spawn_reply to the caller's own mailbox BEFORE
+    // returning, so it is ordered ahead of the child's monitor DOWN (OTP's
+    // "spawn reply delivered before any other signals" guarantee). Suppressed
+    // when `reply` is `no` / `error_only`.
+    if send_success {
+        let caller_pid_term = Term::pid(caller.clone());
+        let reply_msg = Term::tuple(vec![
+            reply_tag,
+            ref_term.clone(),
+            cached_atom!("ok"),
+            child_pid_term,
+        ]);
+        deliver_send(caller, &caller_pid_term, reply_msg, table)?;
+    }
+
+    Ok(ref_term)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:suspend_process/1 and erlang:resume_process/1
 // ---------------------------------------------------------------------------
 
@@ -8099,6 +8307,21 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: 5,
         func: bif_erts_internal_dist_spawn_request_4_shim,
+    },
+    // erts_internal:spawn_request/4 -- LOCAL (same-node) async spawn.
+    //
+    // OTP's `erlang:spawn_request/5` routes here when `Node =:= node()`.
+    // Spawns the child, sets up monitor/link, sends the success spawn_reply
+    // to the caller, and returns the request reference. An arity-vs-arglist
+    // mismatch is NOT a badarg -- the doomed child spawns and crashes undef.
+    //
+    // OTP source: `erts/emulator/beam/bif.c:1068` `erts_internal_spawn_request_4`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "spawn_request",
+        arity: 4,
+        cost: SPAWN_COST,
+        func: bif_erts_internal_spawn_request_4_shim,
     },
     // --- erts_internal:flush_monitor_messages/3 --- (task #124)
     //
@@ -13290,6 +13513,211 @@ mod tests {
             "garbage_collection's max_heap_size map must contain `include_shared_binaries`; \
              got {:?}",
             map_term
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:spawn_request/4 (local async spawn)
+    //
+    // The full-stack interpreted differential against OTP 29.0.1 lives in
+    // `dreamvm-sched/tests/local_spawn_request.rs`. These unit tests pin the
+    // synchronous validation + spawn/monitor/reply wiring at the BIF body
+    // level (the inputs the .beam fixtures cannot easily reach).
+    //
+    // OTP source: `erts/emulator/beam/bif.c:1068` `erts_internal_spawn_request_4`.
+    // -----------------------------------------------------------------------
+
+    /// A list with a `nil`-terminated tail is proper; a cons with a non-nil
+    /// tail is improper (mirrors OTP `erts_list_length` < 0).
+    #[test]
+    fn proper_list_length_distinguishes_proper_and_improper() {
+        assert_eq!(proper_list_length(&Term::nil()), Some(0));
+        let two = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        assert_eq!(proper_list_length(&two), Some(2));
+        // Improper: [1 | 2]
+        let improper = Term::cons(Term::int(1), Term::int(2));
+        assert_eq!(proper_list_length(&improper), None);
+        // A bare non-list is not a list.
+        assert_eq!(proper_list_length(&Term::int(7)), None);
+    }
+
+    /// A non-atom Module returns the `badarg` ATOM (not an exception): OTP's
+    /// C BIF returns `am_badarg` so the `erlang.erl` wrapper can re-raise.
+    #[test]
+    fn spawn_request_non_atom_module_returns_badarg_atom() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            Term::int(123), // Module is not an atom
+            atom_term(&at, "child"),
+            Term::nil(),
+            Term::nil(),
+            &mut pt,
+        )
+        .expect("validation failure returns Ok(atom), not Err");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "non-atom Module must return the `badarg` atom, got {result:?}"
+        );
+    }
+
+    /// A non-atom Function likewise returns the `badarg` atom.
+    #[test]
+    fn spawn_request_non_atom_function_returns_badarg_atom() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "mymod"),
+            Term::int(7), // Function is not an atom
+            Term::nil(),
+            Term::nil(),
+            &mut pt,
+        )
+        .expect("validation failure returns Ok(atom)");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "non-atom Function must return the `badarg` atom, got {result:?}"
+        );
+    }
+
+    /// An improper ArgList returns the `badarg` atom. This is the ONE input
+    /// `spawn_request` rejects synchronously; an arity-vs-arglist *mismatch*
+    /// (a proper list of the wrong length) is NOT rejected here.
+    #[test]
+    fn spawn_request_improper_arglist_returns_badarg_atom() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let improper = Term::cons(Term::int(1), Term::int(2)); // [1|2]
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "mymod"),
+            atom_term(&at, "f"),
+            improper,
+            Term::nil(),
+            &mut pt,
+        )
+        .expect("validation failure returns Ok(atom)");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "improper ArgList must return the `badarg` atom, got {result:?}"
+        );
+    }
+
+    /// A valid call returns a reference, spawns a child carrying the MFA
+    /// spawn-intent, sets up a monitor keyed on the returned ref, and
+    /// delivers the `{spawn_reply, Ref, ok, Pid}` success message to the
+    /// caller's own mailbox (OTP's "reply before any other signal" order).
+    #[test]
+    fn spawn_request_with_monitor_spawns_child_monitors_and_replies() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let opts = Term::cons(atom_term(&at, "monitor"), Term::nil());
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "mymod"),
+            atom_term(&at, "child"),
+            Term::nil(),
+            opts,
+            &mut pt,
+        )
+        .expect("valid spawn_request must succeed");
+
+        // Returns a reference (the request id, doubling as the monitor ref).
+        let req_ref = match result.view() {
+            ReprView::Ref(r) => r.clone(),
+            other => panic!("spawn_request must return a reference, got {other:?}"),
+        };
+
+        // A new child exists with the MFA spawn-intent (parent excluded).
+        let child = pt
+            .iter_pids()
+            .find(|p| p != caller.inner())
+            .expect("a child process must have been spawned");
+        let child_proc = pt.get(&child).expect("child present");
+        match &child_proc.spawn_intent {
+            Some(SpawnIntent::Mfa { function, .. }) => {
+                assert!(
+                    is_atom_named_idx(function, "child"),
+                    "child must run mymod:child/0"
+                );
+            }
+            other => panic!("child must carry an MFA spawn-intent, got {other:?}"),
+        }
+
+        // The caller's mailbox holds the success spawn_reply, ref-correlated.
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            1,
+            "the success spawn_reply must be delivered to the caller"
+        );
+        let msg = caller_proc.mailbox.iter().next().expect("one message");
+        let ReprView::Tuple(elems) = msg.view() else {
+            panic!("spawn_reply must be a tuple, got {msg:?}");
+        };
+        assert_eq!(elems.len(), 4, "{{spawn_reply, Ref, ok, Pid}}");
+        assert!(
+            is_atom_named(&elems[0], "spawn_reply"),
+            "default reply tag is spawn_reply"
+        );
+        assert!(
+            matches!(elems[1].view(), ReprView::Ref(r) if r == &req_ref),
+            "the reply ref must equal the returned request ref"
+        );
+        assert!(is_atom_named(&elems[2], "ok"), "a local spawn succeeds");
+        assert!(
+            matches!(elems[3].view(), ReprView::Pid(p) if p.inner() == &child),
+            "the reply must carry the child pid"
+        );
+
+        // The monitor is recorded on the caller, keyed on the request ref.
+        // `monitors_out` keys on the canonical `erly_symbols::Ref`; unwrap
+        // the in-VM `dreamvm_term::Ref` wrapper.
+        assert!(
+            caller_proc.monitors_out.contains_key(&req_ref.0),
+            "the `monitor` option must install a monitor keyed on the request ref"
+        );
+    }
+
+    /// `{reply, no}` suppresses the success message; the spawn still happens
+    /// and a reference is still returned.
+    #[test]
+    fn spawn_request_reply_no_suppresses_success_message() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let reply_opt = Term::tuple(vec![atom_term(&at, "reply"), atom_term(&at, "no")]);
+        let opts = Term::cons(reply_opt, Term::nil());
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "mymod"),
+            atom_term(&at, "child"),
+            Term::nil(),
+            opts,
+            &mut pt,
+        )
+        .expect("valid spawn_request must succeed");
+        assert!(
+            matches!(result.view(), ReprView::Ref(_)),
+            "spawn_request still returns a reference under {{reply, no}}"
+        );
+
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            0,
+            "{{reply, no}} must suppress the success spawn_reply"
         );
     }
 }
