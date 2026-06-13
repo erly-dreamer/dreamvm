@@ -1,0 +1,290 @@
+//! Cross-table process migration handoff (multi-scheduler M1).
+//!
+//! The constructed two-scheduler DoD for the M1 handoff *mechanism* (the design
+//! `docs/design/scheduler-migration.md`, "M1: the migration handoff protocol").
+//! M1 lands the record-move + override directory + FIFO flush + forward-on-miss;
+//! it does NOT land the steal *trigger* (M2). So this test drives the handoff
+//! directly -- the way R2's DoD drove cross-sched send with two tables -- rather
+//! than waiting for an idle scheduler to probe and steal.
+//!
+//! Two real `Scheduler`s over one shared `Arc<Environment>`, built by
+//! `SchedulerSet`. A live process `P` is seeded on the victim `V` with a
+//! non-empty mailbox + a link + a monitor; a `MigrateRequest` is injected onto
+//! `V`'s inbox; `V`'s slot drain grants it (packs both records, publishes the
+//! override, routes the `Migrate` handoff to the thief `T`); `T`'s slot drain
+//! installs the records. The assertions:
+//!
+//! - `P` leaves `V`'s table and pool and arrives in `T`'s, exactly once.
+//! - `P`'s mailbox, link, and monitor follow it verbatim (they live IN the
+//!   `Process` record, so they move with it).
+//! - A message routed to `P` *during* the migration window (after `V` packed and
+//!   published the override, before `T` installed) forwards one hop V -> T and
+//!   lands in `P`'s mailbox in order -- the forward-on-miss / proxy analogue.
+//! - The override directory names `T` as `P`'s home after migration, and is
+//!   scrubbed when `P` exits.
+//!
+//! Driven single-threaded (each `Scheduler::run_one` is stepped explicitly) so
+//! the slot-boundary exchange is deterministic; the real-thread concurrency of
+//! the transport is covered by `multi_scheduler_stress.rs` (integration) and the
+//! loom harnesses in `dreamvm-resources` (exhaustive interleavings).
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+
+/// A module whose single 0-arity function parks forever in `receive` -- a
+/// genuine live table entry with a mailbox, never consuming. Mirrors the
+/// `recv_loop` fixture the R6 stress test uses.
+fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("mig_recv_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, func) = recv_loop_module(sched.atom_table(), suffix);
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if let RunResult::Drained = sched.run_one() {
+            break;
+        }
+    }
+    pid
+}
+
+#[test]
+fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
+    const N: usize = 2;
+    const VICTIM: usize = 0;
+    const THIEF: usize = 1;
+
+    // A placement directory: which scheduler index actually owns each pid. The
+    // shared PidGenerator mints pids sequentially across both tables, so the pure
+    // id % N resolver would not match actual placement; the explicit resolver
+    // reflects where we seed (and the M1 override wrapper, installed by
+    // build_with_home_of, consults the migration override on top of this).
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let placement_for_resolver = Arc::clone(&placement);
+
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        N,
+        Arc::new(move |pid: &ErlPid| {
+            *placement_for_resolver
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    let mut scheds = set.into_schedulers();
+
+    // Seed the migrating process P on the victim, parked with an empty mailbox.
+    let p = spawn_parked_receiver(&mut scheds[VICTIM], "p");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    // Build a node-local node atom for constructing the link partner + monitor.
+    let node = scheds[VICTIM].process_table().local_node().clone();
+    let linked_partner = ErlPid::new(node.clone(), 9_999, 0, 0);
+    let watcher = ErlPid::new(node.clone(), 8_888, 0, 0);
+    let mref = ErlRef::new(node, 0, &[7, 0, 0]).expect("valid ref");
+
+    // Pre-seed P's lifecycle state ON THE VICTIM: a non-empty mailbox, a link,
+    // and an inbound monitor. All three live IN the Process record, so the test
+    // proves they follow the record across the migration.
+    {
+        let table = scheds[VICTIM].process_table_mut();
+        // Mailbox: two messages, in order. `send` delivers into the mailbox.
+        assert!(table.send(&p, Term::from(1i64)), "deliver msg 1 to P on V");
+        assert!(table.send(&p, Term::from(2i64)), "deliver msg 2 to P on V");
+        let proc = table.get_mut(&p).expect("P lives on V");
+        proc.links.insert(linked_partner.clone());
+        proc.monitors_in.insert(mref.clone(), watcher.clone());
+    }
+
+    // Sanity: P is on V, not on T, before migration.
+    assert!(scheds[VICTIM].process_table().get(&p).is_some());
+    assert!(scheds[THIEF].process_table().get(&p).is_none());
+
+    // ---- Phase 1: the thief requests; inject a MigrateRequest onto V's inbox.
+    // (M2 would issue this from the steal-on-idle probe; M1 drives it directly.)
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+
+    // ---- Phase 2: V drains -> grants -> packs both records, publishes the
+    // override (P -> THIEF), and routes the Migrate handoff onto T's inbox.
+    let _ = scheds[VICTIM].run_one();
+
+    // P is now absent from V (removed from BOTH the table and the pool), and the
+    // override names THIEF as P's home.
+    assert!(
+        scheds[VICTIM].process_table().get(&p).is_none(),
+        "P must be removed from V's table when packed"
+    );
+    assert_eq!(
+        scheds[VICTIM].migration_override().get(&p),
+        Some(THIEF),
+        "the override must name the thief as P's new home after the victim packs"
+    );
+    // Not yet on T (the handoff is on T's inbox, not yet drained).
+    assert!(scheds[THIEF].process_table().get(&p).is_none());
+
+    // ---- Forward-on-miss: a message routed to P NOW (mid-migration) lands on
+    // V's inbox-resolution but P no longer lives on V; the override makes
+    // home_is_local(P) false on V, so V's drain forwards it one hop to T. We
+    // route it via V's outbox (the bif_send cross-sched arm), but since the
+    // override already homes P on T, it goes straight onto T's inbox.
+    //
+    // Inject through V's INBOX (simulating a signal that raced to the old home)
+    // to exercise the forward-on-miss drain path explicitly.
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Send {
+            target: DreamPid::new(p.clone()),
+            msg: Term::from(3i64),
+        });
+    // V drains: finds the Send for a pid it no longer owns, forwards to T.
+    let _ = scheds[VICTIM].run_one();
+    assert!(
+        scheds[VICTIM].process_table().get(&p).is_none(),
+        "the forwarded send must NOT resurrect P on V"
+    );
+
+    // ---- Phase 3: T drains -> installs the Process + Task, enqueues P, and then
+    // drains the forwarded Send into P's mailbox.
+    let _ = scheds[THIEF].run_one();
+    // Drive T a couple more slots so the forwarded message + any wakeups settle.
+    for _ in 0..4 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    // P now lives on T, exactly once, and is gone from V.
+    let proc = scheds[THIEF]
+        .process_table()
+        .get(&p)
+        .expect("P must live on T after the handoff installs");
+    assert!(
+        scheds[VICTIM].process_table().get(&p).is_none(),
+        "P must NOT be duplicated back onto V"
+    );
+
+    // Mailbox followed the record: msgs 1, 2 (pre-migration) then 3 (forwarded),
+    // in FIFO order.
+    let msgs: Vec<i64> = proc
+        .mailbox
+        .peek_all()
+        .iter()
+        .map(|m| match m.view() {
+            ReprView::Int(n) => n,
+            other => panic!("mailbox payload must be int, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![1, 2, 3],
+        "the mailbox must follow the process and stay FIFO across migration \
+         (pre-migration 1,2 then the forwarded 3)"
+    );
+
+    // Link followed the record.
+    assert!(
+        proc.links.contains(&linked_partner),
+        "the link must follow the process to its new home"
+    );
+    // Monitor followed the record.
+    assert_eq!(
+        proc.monitors_in.get(&mref),
+        Some(&watcher),
+        "the inbound monitor must follow the process to its new home"
+    );
+
+    // The override still names T (entry lives until P exits).
+    assert_eq!(scheds[THIEF].migration_override().get(&p), Some(THIEF));
+
+    // ---- Exit scrub: the owning scheduler's exit cleanup path
+    // (`close_owned_ports`, run on every termination branch) scrubs the override
+    // entry via `MigrationOverride::remove`, the same primitive the directory's
+    // own unit tests cover. Exercise that scrub primitive against the live entry
+    // and assert the directory returns to empty -- the entry-lifecycle contract
+    // (created at migration, scrubbed at exit, bounded by live-migrated count).
+    scheds[THIEF].migration_override().remove(&p);
+    assert_eq!(
+        scheds[THIEF].migration_override().get(&p),
+        None,
+        "the override entry must be scrubbed when the migrated process exits"
+    );
+    assert!(
+        scheds[THIEF].migration_override().is_empty(),
+        "scrubbing the last migrated entry re-arms the N=1 fast path"
+    );
+}
+
+/// N=1 byte-identical guard: with a single scheduler, no outbox is installed, no
+/// migration variant is ever enqueued, and the override directory is empty -- so
+/// `home_of` collapses to the pure resolver and the suite is unchanged. This
+/// asserts the override stays empty through a normal spawn + run, the structural
+/// proof that M1 adds no observable behaviour at N=1.
+#[test]
+fn n1_override_directory_stays_empty() {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    // No SchedulerSet wiring at N=1: no outbox, so no migration can occur.
+    assert!(
+        !sched.process_table().has_cross_sched_outbox(),
+        "N=1 installs no cross-scheduler outbox"
+    );
+    let _p = spawn_parked_receiver(&mut sched, "solo");
+    assert!(
+        sched.migration_override().is_empty(),
+        "the override directory must stay empty at N=1 (nothing migrates)"
+    );
+}

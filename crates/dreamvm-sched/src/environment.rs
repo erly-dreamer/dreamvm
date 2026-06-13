@@ -51,6 +51,7 @@ use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_resources::async_bif::AsyncBifVmState;
+use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
@@ -418,6 +419,23 @@ pub struct Environment {
     /// the count is set once at boot before BEAM code runs and never races a
     /// reader after that.
     pub scheduler_count: AtomicU32,
+
+    /// Post-migration `pid -> home-scheduler-index` override directory
+    /// (multi-scheduler M1, the "sharded override" ADR 0014 reserved).
+    ///
+    /// R6's home resolver is the pure function `pid.id() % N`. Once a process
+    /// migrates off its spawn scheduler it no longer lives where that function
+    /// says, so the resolver consults this directory after the pure function:
+    /// `home_of(pid) = override.get(pid).unwrap_or(pid.id() % N)`.
+    ///
+    /// The map is the one piece of state the N schedulers coordinate on for
+    /// migration, so it is `Arc`-shared via the `Environment` (the same place the
+    /// halt cell and scheduler count live). It is **empty until the first
+    /// migration**: at N=1 nothing migrates, so no entry is ever written, the
+    /// `is_empty()` fast-path guard is always true, and the resolver is
+    /// byte-identical to R6's pure function. See
+    /// [`dreamvm_resources::cross_sched::MigrationOverride`].
+    pub migration_override: Arc<MigrationOverride>,
 }
 
 impl Environment {
@@ -470,6 +488,9 @@ impl Environment {
             halt_cell: SharedHaltCell::new(),
             // R5: single-scheduler at v0.6. The R6 flip sets this to `+S`.
             scheduler_count: AtomicU32::new(1),
+            // M1: empty until the first cross-table migration registers an entry.
+            // At N=1 it stays empty forever -- the byte-identical fast path.
+            migration_override: Arc::new(MigrationOverride::new()),
         }
     }
 }

@@ -222,15 +222,59 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   receivers, 3600 cross-thread messages) asserts no-loss / no-dup / per-sender
   FIFO / no-deadlock across real threads; the transport is also loom-proven
   (`dreamvm-resources/tests/loom_cross_sched_inbox.rs`: harness #1 + an R6
-  concurrent-drain-vs-routers model). **Work-stealing / migration is the scoped
-  follow-on** (ADR 0014 "After R6"): the R3 `Stealer` seam is wired
-  (`SchedulerSet::sibling_stealers`) but cross-table `Task`+`Process` migration
-  (OTP's `check_balance` / proxy) is deferred -- a stolen run-queue entry is
-  only a pid, while its records live in the victim's table. R6 distributes by
-  placement (independent trees across schedulers); the home resolver is
-  `pid.id() % N` (the production default, `build`) or an explicit closure
-  (`build_with_home_of`, for callers that place by an explicit policy).
-  See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R6).
+  concurrent-drain-vs-routers model). **The cross-table migration HANDOFF
+  MECHANISM (multi-scheduler M1) is LANDED**; the steal *trigger* (M2) is the
+  next chunk. R6 distributes by placement (independent trees across schedulers);
+  the home resolver is `pid.id() % N` (the production default, `build`) or an
+  explicit closure (`build_with_home_of`, for callers that place by an explicit
+  policy), now wrapped by the M1 override directory (see below).
+  See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R6) +
+  `docs/design/scheduler-migration.md` (M1).
+- **Cross-table process migration handoff (multi-scheduler M1).** The move-via-
+  inbox record transfer the R3 `Stealer` seam was wired-but-dormant for. A
+  migration moves a live process `P` from a victim scheduler `V` to a thief `T`
+  as one heavier `CrossSchedSignal` variant over the R2 inbox -- no new
+  concurrency primitive (ADR 0014's keystone: "the migration *is* a signal whose
+  payload happens to be a process"). The surface:
+  - `CrossSchedSignal::MigrateRequest { pid, requester_home }` (the thief asks)
+    and `CrossSchedSignal::Migrate(MigratePayload)` (the victim hands off). The
+    handoff payload is `Box<dyn MigrationPayload + Send>` (layer-5 marker trait in
+    `dreamvm-resources`, implemented by the concrete `MigratableProcess` here that
+    owns the layer-6 `Process` + layer-7 `Task`); the transport carries the trait
+    object opaquely, the drain downcasts back. The `dyn` route reuses the one
+    inbox notify/drain seam (the design's decided default over a separate typed
+    channel).
+  - **Protocol** (`grant_migration` / `install_migration` in `run_loop/drain.rs`):
+    `V` packs under its `&mut` at a slot boundary -- `ProcessTable::pack_for_migration`
+    (eligibility-checked: `Process::is_migratable` + the scheduler's port-pin via
+    `PortTable::any_owned_by`) removes the `Process`, `Pool::pack_task` removes the
+    `Task` -- publishes the override (`P -> T`) BEFORE releasing the `&mut`, and
+    routes the `Migrate` onto `T`'s inbox (`ProcessTable::route_migration_to`). `T`
+    installs under *its* `&mut` (`install_migrated` on table + pool) and enqueues
+    `P` iff runnable. Everything `P` is -- mailbox, signal queue, links, monitors
+    -- lives IN the `Process` record, so it all follows the move; identities are
+    location-independent, so nothing is rewritten.
+  - **Override directory** (`MigrationOverride` on `Environment`, `Arc`-shared):
+    `home_of(pid) = override.get(pid).unwrap_or(pid.id() % N)`. A sharded
+    `RwLock<HashMap>` (no new dep), **empty until the first migration** -- the
+    `is_empty()` fast-path guard short-circuits every lookup at N=1, so routing
+    stays byte-identical. Written when `V` packs, scrubbed at process exit
+    (`close_owned_ports`, the universal exit cleanup path).
+  - **FIFO-across-migration + forward-on-miss** (invariant #2): the slot-boundary-
+    pack discipline (`P` is packed only between slots, never mid-slot) + the
+    single-receiver-inbox FIFO keep per-sender order across the move. A signal that
+    races the migration to the old home is forwarded one hop `V -> T` rather than
+    dropped (the guard atop `apply_cross_sched_signal`: `!home_is_local(target)
+    && try_route_cross_sched(signal)`), the migration analogue of OTP's proxy-
+    process forward (`erl_process.c:6460`) without a standing proxy.
+  - **N=1 byte-identical:** no outbox, no steal trigger, the override never gets an
+    entry, the migration variants are never enqueued. Proven green by the
+    real-`.beam`-fixture suite + `tests/migration_handoff.rs` (the constructed two-
+    scheduler DoD: migrate `P` with a non-empty mailbox + link + monitor `V -> T`,
+    assert state follows + a mid-migration send forwards in order + the override is
+    scrubbed at exit) + loom harnesses #1/#6/#override
+    (`dreamvm-resources/tests/loom_migration.rs`). The steal-on-idle trigger that
+    fires these requests is M2.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

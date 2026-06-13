@@ -1,7 +1,8 @@
 # Cross-table process migration + work-stealing load balancing
 
-**Status: DESIGN (the M1-M5 chunk series; the R-series follow-on the R6
-agent deferred).** This is the architecture decision for DREAM's
+**Status: M1 LANDED (the handoff mechanism + override directory + FIFO
+flush + forward-on-miss). M2-M5 remain DESIGN.** This is the architecture
+decision for DREAM's
 *dynamic* load balancing -- moving a live process from one scheduler's
 tables to another's so an idle core can pull work an over-loaded sibling
 queued. R1-R6 landed the N-thread runtime
@@ -645,13 +646,45 @@ N defaults to 1, so every chunk stays N=1 byte-identical for the real-
 `.beam`-fixture suite (the migration paths are dormant until N>1 *and* an
 imbalance triggers a steal). The M-series sits after R6.
 
-### M1: the migration handoff protocol over the R2 inbox
+### M1: the migration handoff protocol over the R2 inbox -- LANDED
 
 The foundation: the record-move mechanism + the override directory + the
 FIFO flush invariant + the forward-on-miss. No steal *trigger* yet (the
 handoff is exercised by a constructed two-scheduler test that drives a
 migration directly, the way R2's DoD drove cross-sched send with two
 tables).
+
+**Landed shape (as built):**
+
+- The two variants live in `dreamvm-resources::cross_sched`:
+  `CrossSchedSignal::MigrateRequest { pid, requester_home }` and
+  `CrossSchedSignal::Migrate(MigratePayload)`. `MigratePayload` is a
+  `Clone`/`Debug` newtype around `Box<dyn MigrationPayload + Send>` (so the
+  enum's derives keep working); `MigrationPayload` is the layer-5 marker
+  trait (`target_pid` + `as_any` downcast + `clone_box`). The concrete
+  `MigratableProcess` (in `dreamvm-sched::migration`) owns the layer-6
+  `Process` + layer-7 `Task<LatencyPolicy>` + a `runnable` flag and
+  implements the trait. **Decision: `dyn` payload (one inbox/drain seam),
+  not a dedicated typed channel** -- per the open-question default; the
+  downcast is one `Box<dyn Any>::downcast` per rare handoff.
+- `ProcessTable::pack_for_migration` (eligibility-checked remove) +
+  `Pool::pack_task` (remove `Task`) on the victim; `install_migrated` on
+  both for the thief. `Process::is_migratable` (system / trap / introspect
+  pins) ANDed with the scheduler's `PortTable::any_owned_by` port pin.
+- `MigrationOverride` on `Environment` (`Arc`-shared sharded `RwLock<HashMap>`
+  keyed on `ErlPid`, `is_empty()`-guarded). **Decision: sharded `RwLock`,
+  not `dashmap`** -- no new dep, per the open-question default.
+  `SchedulerSet::build_with_home_of` wraps the pure resolver:
+  `override.get(pid).unwrap_or_else(|| pure(pid))`. Scrubbed at exit in
+  `close_owned_ports`.
+- The drain arms `grant_migration` / `install_migration` +
+  `route_migration_to` + the forward-on-miss guard atop
+  `apply_cross_sched_signal` (now split into the guard + a local-apply).
+- DoD met: `dreamvm-sched/tests/migration_handoff.rs` (constructed two-
+  scheduler migrate with mailbox + link + monitor, mid-migration
+  forward-on-miss, override scrub) + loom #1/#6/#override in
+  `dreamvm-resources/tests/loom_migration.rs`. `just gate` green; N=1
+  byte-identical (the real-`.beam`-fixture suite is unchanged).
 
 - `CrossSchedSignal::Migrate(Box<dyn MigrationPayload + Send>)` +
   `MigrateRequest { pid, requester_home }` variants in

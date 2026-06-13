@@ -335,6 +335,71 @@ impl Scheduler {
     /// analogous cross-*node* event. A signal whose target has already exited is
     /// a silent no-op (OTP drops a signal to a dead process).
     fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
+        // Forward-on-miss (multi-scheduler M1): a deliverable signal that arrives
+        // for a pid this table no longer owns -- because the pid migrated to a
+        // sibling between the sender routing it and this drain -- is re-routed one
+        // hop to the pid's new home rather than dropped. The override directory
+        // (published by the victim when it packed the process) makes
+        // `home_is_local` report `false` for a just-migrated pid; that is the
+        // signal to forward. This is the migration analogue of OTP's proxy-process
+        // forward (`erl_process.c:6460`) without a standing proxy object, and it
+        // preserves FIFO (the forward enqueues onto the new home's inbox in
+        // arrival order). The `Migrate` / `MigrateRequest` arms are NOT
+        // forwardable -- they are migration control, not process-targeted
+        // delivery -- so they are excluded.
+        //
+        // At N=1 (or for any un-migrated pid) the override is empty, so
+        // `home_is_local` is the pure node check and this guard never forwards --
+        // byte-identical.
+        if Self::is_forwardable_cross_sched(&signal) {
+            let target = signal.target().inner().clone();
+            if !self.table.home_is_local(&target) {
+                // The pid is no longer owned here. If a sibling now owns it (the
+                // override published a new home -> `try_route_cross_sched` enqueues
+                // onto that sibling's inbox and returns `true`), the signal is
+                // forwarded one hop. If `try_route_cross_sched` returns `false` the
+                // pid is genuinely gone (a remote-node or dead pid, not a migration
+                // miss) and the signal is dropped -- OTP's "signal to a dead
+                // process" no-op.
+                if self.table.try_route_cross_sched(signal) {
+                    self.notify_cross_sched_home(&target);
+                }
+                return;
+            }
+        }
+        self.apply_local_cross_sched_signal(signal);
+    }
+
+    /// Whether a cross-scheduler signal targets a *process* (and so can be
+    /// forwarded one hop if that process just migrated) vs. a migration-control
+    /// signal (`Migrate` / `MigrateRequest`), which is never forwarded.
+    fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
+        !matches!(
+            signal,
+            CrossSchedSignal::Migrate(_) | CrossSchedSignal::MigrateRequest { .. }
+        )
+    }
+
+    /// Wake the scheduler that now owns `target` after a forward-on-miss re-route,
+    /// so a parked new-home sibling drains the forwarded signal. The notify is the
+    /// scheduler-layer concern (the L5 transport stays sans-IO); the outbox holds
+    /// no `Notify`, so the daemon's routing closure owns the per-sibling notifies.
+    /// At N=1 there is no sibling and this is never reached.
+    fn notify_cross_sched_home(&self, _target: &ErlPid) {
+        // The per-sibling `Notify`s live in `SchedulerSet`/the daemon routing
+        // closure, not on the table; a forwarded signal is on the new home's inbox
+        // and will be drained at that sibling's next slot boundary regardless. An
+        // explicit wake is a latency optimisation (the same posture R2 takes for
+        // the routed-send notify), wired with the steal trigger (M2) where the
+        // daemon's routing context is in scope.
+    }
+
+    /// Apply a cross-scheduler signal whose target is owned by *this* table
+    /// (multi-scheduler R2 + M1). The forward-on-miss guard in
+    /// [`Self::apply_cross_sched_signal`] has already re-routed any signal for a
+    /// just-migrated pid, so every arm here either delivers locally or no-ops on a
+    /// genuinely dead pid.
+    fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
             CrossSchedSignal::Send { target, msg } => {
                 let key = target.into_inner();
@@ -503,7 +568,109 @@ impl Scheduler {
                     self.table.pending_wakeups.push(key);
                 }
             }
+
+            // Multi-scheduler M1: a migration REQUEST. The thief asked this
+            // (victim) scheduler to hand off `pid`. We are at a slot boundary
+            // under our own `&mut`, so this is the lawful point to remove the
+            // records. Grant iff the process is still local, eligible
+            // (`is_migratable` + not port-pinned), and has a live task; otherwise
+            // silently decline (the thief re-probes -- M2). On grant we pack BOTH
+            // records, publish the override (`pid -> thief_home`) BEFORE releasing
+            // the `&mut` so a racing send forwards correctly, and route the
+            // `Migrate` handoff onto the thief's inbox.
+            CrossSchedSignal::MigrateRequest {
+                pid,
+                requester_home,
+            } => {
+                self.grant_migration(pid, requester_home);
+            }
+
+            // Multi-scheduler M1: a migration HANDOFF. This (thief) scheduler
+            // receives the packed records and installs them under its own `&mut`.
+            // The opaque payload is downcast back to the concrete
+            // `MigratableProcess`; the `Process` goes into our table, the `Task`
+            // into our pool (enqueued iff it was runnable). The override already
+            // names us as the new home (the victim published it when packing), so
+            // subsequent sends route here directly.
+            CrossSchedSignal::Migrate(payload) => {
+                self.install_migration(payload);
+            }
         }
+    }
+
+    /// Grant a migration request under the victim's `&mut` (multi-scheduler M1).
+    ///
+    /// Packs the process + task, publishes the override, and routes the handoff
+    /// to the thief. A no-op (silent decline) when the pid is not local, not
+    /// eligible (`Process::is_migratable` is false, or the process owns a port --
+    /// the scheduler-level port pin), or has no live task. The override publish
+    /// and the record removal happen in this one `&mut` window, so a send that
+    /// races the migration either sees the old home (and forward-on-miss recovers)
+    /// or the new home (direct delivery) -- never a torn state where the pid is in
+    /// neither table with no override.
+    fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
+        let key = pid.inner().clone();
+        // Port-pin: a process that owns a port is bound to this scheduler (the
+        // direct analogue of OTP's ERTS_RUNQ_BOUND_FLAG). Port ownership lives in
+        // the per-scheduler PortTable, so the scheduler enforces this pin on top
+        // of `Process::is_migratable`.
+        if self.io.port_table.any_owned_by(&key) {
+            return;
+        }
+        // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
+        let Some(process) = self.table.pack_for_migration(&key) else {
+            return;
+        };
+        // Pack the execution record. If there is no task (a task-less Rust-side
+        // process), re-install the process and decline -- a process with no BEAM
+        // task cannot be meaningfully migrated to run BEAM code on the thief.
+        let Some(task) = self.pool.pack_task(&key) else {
+            self.table.install_migrated(key, process);
+            return;
+        };
+        // The process was on our run queue iff pack_task scrubbed it from there;
+        // a migrated process from the run queue is runnable. We resolve runnable
+        // from the lifecycle status (Runnable / Running both resume on the thief).
+        let runnable = matches!(
+            process.status,
+            dreamvm_process::ProcessStatus::Runnable | dreamvm_process::ProcessStatus::Running
+        );
+        // Publish the override BEFORE routing the handoff, so any send that races
+        // the in-flight handoff forwards to the thief (forward-on-miss).
+        self.env.migration_override.set(key.clone(), requester_home);
+        // Pack and route the handoff onto the thief's inbox.
+        let payload = crate::MigratableProcess::new(pid, process, task, runnable);
+        let signal = CrossSchedSignal::Migrate(
+            dreamvm_resources::cross_sched::MigratePayload::new(Box::new(payload)),
+        );
+        // The thief's inbox is reached the same way every cross-sched signal is:
+        // via the outbox `senders[requester_home]`. `route_migration_to` enqueues
+        // directly (the target home is the thief, not the pid's resolved home).
+        self.table.route_migration_to(requester_home, signal);
+    }
+
+    /// Install a migrated process under the thief's `&mut` (multi-scheduler M1).
+    ///
+    /// Downcasts the opaque payload back to the concrete `MigratableProcess`,
+    /// seats the `Process` in this table and the `Task` in this pool, and enqueues
+    /// the pid on the run queue iff it was runnable. The override already points
+    /// here (the victim published it), so this scheduler is now the authoritative
+    /// home.
+    fn install_migration(&mut self, payload: dreamvm_resources::cross_sched::MigratePayload) {
+        let boxed = payload.into_inner().as_any();
+        let Ok(records) = boxed.downcast::<crate::MigratableProcess>() else {
+            debug_assert!(false, "Migrate payload was not a MigratableProcess");
+            return;
+        };
+        let crate::MigratableProcess {
+            pid,
+            process,
+            task,
+            runnable,
+        } = *records;
+        let key = pid.into_inner();
+        self.table.install_migrated(key.clone(), *process);
+        self.pool.install_migrated(key, *task, runnable);
     }
 
     // -----------------------------------------------------------------------

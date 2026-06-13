@@ -227,6 +227,18 @@ impl PortTable {
         closed
     }
 
+    /// Whether `owner` owns at least one open port (multi-scheduler M1).
+    ///
+    /// The scheduler's migration eligibility test: a process that owns a port is
+    /// pinned to its scheduler (the direct analogue of OTP's
+    /// `ERTS_RUNQ_BOUND_FLAG`), because the port's tokio driver task and buffered
+    /// I/O live with this scheduler. Port ownership lives here (the per-scheduler
+    /// `PortTable`), not on the lifecycle `Process`, so the scheduler ANDs this
+    /// with `Process::is_migratable` before granting a `MigrateRequest`.
+    pub fn any_owned_by(&self, owner: &ErlPid) -> bool {
+        self.ports.values().any(|p| &p.owner_pid == owner)
+    }
+
     /// Transfer port ownership to a new process (`port_connect/2`).
     ///
     /// Returns `true` if the port was found; `false` if not found.

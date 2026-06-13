@@ -191,6 +191,41 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
+    /// Remove and return a task by value for cross-table migration
+    /// (multi-scheduler M1).
+    ///
+    /// The victim scheduler calls this under its `&mut` to lift the `Task<P>`
+    /// (interp execution state) out of its pool so the records can be packed into
+    /// a [`MigratableProcess`](crate::MigratableProcess) handoff. Scrubs the pid
+    /// from the run queue and the membership set, exactly as [`remove_task`] does,
+    /// but RETURNS the owned `Task` instead of dropping it.
+    ///
+    /// Returns `None` if the pid has no task here (already migrated, exited, or
+    /// never local) -- the victim then declines the migration request.
+    ///
+    /// [`remove_task`]: Self::remove_task
+    pub fn pack_task(&mut self, pid: &ErlPid) -> Option<Task<P>> {
+        let task = self.tasks.remove(pid)?;
+        self.in_queue.remove(pid);
+        self.run_queue.remove_by_pid(pid);
+        Some(task)
+    }
+
+    /// Install a migrated task into this pool (multi-scheduler M1).
+    ///
+    /// The thief scheduler calls this under its `&mut` to seat a `Task<P>` it
+    /// received in a [`MigratableProcess`](crate::MigratableProcess) handoff. The
+    /// task is inserted into the task map; the pid is enqueued on the run queue
+    /// (at the task's stored priority) iff `runnable` -- a migrated runnable
+    /// process resumes at the thief's next slot, a parked one waits to be woken.
+    pub fn install_migrated(&mut self, pid: ErlPid, task: Task<P>, runnable: bool) {
+        let prio = task.priority;
+        self.tasks.insert(pid.clone(), task);
+        if runnable && self.in_queue.insert(pid.clone()) {
+            self.run_queue.enqueue(pid, prio);
+        }
+    }
+
     /// Clone the run queue's per-level steal handles (multi-scheduler R3).
     ///
     /// At N=1 nothing steals; this is the seam R6 uses to hand a sibling

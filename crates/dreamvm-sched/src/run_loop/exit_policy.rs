@@ -40,6 +40,16 @@ impl Scheduler {
     /// the no-op path is correct. Called from the same exit cleanup path for all
     /// exit sub-branches.
     pub(super) fn close_owned_ports(&mut self, pid: &ErlPid) {
+        // Scrub any post-migration override entry for the dying pid
+        // (multi-scheduler M1). The override directory maps a migrated pid to its
+        // current home; on exit that mapping must go so the entry does not leak
+        // (the map's size is bounded by the count of currently-migrated-LIVE
+        // processes). This exit path runs on every termination branch, so it is
+        // the single scrub point, alongside the port/socket/ETS cleanup. A no-op
+        // for a never-migrated pid (the `is_empty` guard returns immediately), so
+        // it is byte-identical at N=1.
+        self.env.migration_override.remove(pid);
+
         let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.io.port_table.close_ports_for_owner(pid, &handle);

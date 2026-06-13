@@ -45,6 +45,7 @@
 pub mod controllers;
 mod environment;
 mod io;
+pub mod migration;
 mod module_registry;
 mod pool;
 pub mod queue;
@@ -74,6 +75,7 @@ pub use controllers::application::{
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
+pub use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue, StealHandles};
@@ -621,6 +623,18 @@ impl Scheduler {
     /// cell, the runtime scheduler count).
     pub fn arc_environment(&self) -> Arc<Environment> {
         Arc::clone(&self.env)
+    }
+
+    /// Clone the shared post-migration override directory (multi-scheduler M1).
+    ///
+    /// The one `pid -> home` directory the N schedulers coordinate on for
+    /// migration, `Arc`-shared via `Environment`. `SchedulerSet::build_with_home_of`
+    /// wraps the pure resolver with a closure that consults this; the victim
+    /// publishes `pid -> thief_home` into it when packing a process; the owning
+    /// scheduler scrubs the entry at process exit. Empty (and never consulted past
+    /// the `is_empty` guard) at N=1.
+    pub fn migration_override(&self) -> Arc<dreamvm_resources::cross_sched::MigrationOverride> {
+        Arc::clone(&self.env.migration_override)
     }
 
     /// Per-VM lifecycle + trace registries (task #39).

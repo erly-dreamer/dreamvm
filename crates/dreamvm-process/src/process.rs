@@ -1644,6 +1644,38 @@ pub struct CodePin {
 }
 
 impl Process {
+    /// Whether this process is eligible for cross-table migration
+    /// (multi-scheduler M1, the victim's grant predicate).
+    ///
+    /// The direct analogue of OTP's `ERTS_RUNQ_BOUND_FLAG` migration pin
+    /// (`erl_process.h`, `erts_try_change_runq_proc`): a process that is bound /
+    /// pinned to its scheduler refuses migration. DREAM's `Process`-level
+    /// eligibility covers what the lifecycle record can see:
+    ///
+    /// - **Not a system process.** `application_controller`, the code server, and
+    ///   other `erts_internal:spawn_system_process/3`-spawned processes stay on
+    ///   their home scheduler (the primary). OTP's `SPO_SYSTEM_PROC` pin.
+    /// - **Not trap-parked.** A `TrapWaiting` process's trap future was
+    ///   `handle.spawn`ed and is polled only by its current scheduler (ADR 0014
+    ///   invariant #5: "Trap futures never cross schedulers"). It is never in a
+    ///   run queue, so a steal candidate (drawn from the run queue) is never
+    ///   `TrapWaiting` -- this is belt-and-braces.
+    /// - **Not mid-introspect.** A process with a parked `pending_introspect`
+    ///   request is mid-request; it stays put until it serves the reply, so the
+    ///   requester's trapped poll-cell resolves on the expected scheduler.
+    ///
+    /// **Port-pinning is layered above this**, at the scheduler's grant point:
+    /// port ownership lives in the per-scheduler `PortTable`, not on `Process`,
+    /// so the scheduler ANDs this predicate with a "owns no port" check from its
+    /// `PortTable` before granting a `MigrateRequest`. A `Process` that owns a
+    /// port is therefore non-migratable even though this method cannot see the
+    /// port -- the scheduler enforces the port pin.
+    pub fn is_migratable(&self) -> bool {
+        !self.flags.system_process
+            && self.status != ProcessStatus::TrapWaiting
+            && self.pending_introspect.is_empty()
+    }
+
     /// Allocate a new process in `Created` state with empty mailbox and empty
     /// link/monitor sets.
     ///
@@ -2115,5 +2147,51 @@ mod tests {
         );
 
         SpawnDefaults::with_mut(|d| d.fullsweep_after = orig);
+    }
+
+    /// M1 migration eligibility: an ordinary runnable process is migratable; a
+    /// system process, a trap-parked process, and a mid-introspect process are
+    /// each pinned (the OTP ERTS_RUNQ_BOUND_FLAG analogue + the trap-future and
+    /// in-flight-request constraints).
+    #[test]
+    fn is_migratable_pins_system_trap_and_introspect_processes() {
+        let _guard = spawn_defaults_guard();
+
+        let mut p = Process::new(make_pid(), SpawnOpts::default());
+        p.status = ProcessStatus::Runnable;
+        assert!(
+            p.is_migratable(),
+            "an ordinary runnable process is migratable"
+        );
+
+        // System process: pinned (OTP SPO_SYSTEM_PROC).
+        let mut sys = Process::new(make_pid(), SpawnOpts::default());
+        sys.flags.system_process = true;
+        assert!(!sys.is_migratable(), "a system process is pinned");
+
+        // Trap-parked: pinned (trap futures never cross schedulers).
+        let mut trap = Process::new(make_pid(), SpawnOpts::default());
+        trap.status = ProcessStatus::TrapWaiting;
+        assert!(!trap.is_migratable(), "a trap-parked process is pinned");
+
+        // Mid-introspect: pinned until it serves the parked request.
+        let mut introspecting = Process::new(make_pid(), SpawnOpts::default());
+        introspecting
+            .pending_introspect
+            .push(crate::PendingIntrospect {
+                requester: make_pid(),
+                req_ref: {
+                    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+                    dreamvm_term::Ref::new(
+                        erly_symbols::Ref::new(node, 0, &[1, 0, 0]).expect("valid ref"),
+                    )
+                },
+                items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
+                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+            });
+        assert!(
+            !introspecting.is_migratable(),
+            "a mid-introspect process is pinned until it serves the request"
+        );
     }
 }

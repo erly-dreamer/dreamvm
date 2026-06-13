@@ -1295,6 +1295,77 @@ impl ProcessTable {
         true
     }
 
+    /// Route a migration handoff signal directly to a specific scheduler's inbox
+    /// by home index (multi-scheduler M1).
+    ///
+    /// Unlike [`Self::try_route_cross_sched`], which resolves the destination from
+    /// the signal's *target pid's* home, a `Migrate` handoff goes to the *thief*
+    /// (the `requester_home` carried in the originating `MigrateRequest`), which is
+    /// not yet the pid's resolved home until the thief installs the records. So the
+    /// victim addresses the thief's inbox explicitly. Returns `false` (handoff not
+    /// routed) when no outbox is installed (N=1) or the home is out of range --
+    /// neither happens on the live migration path.
+    pub fn route_migration_to(&self, home: usize, signal: CrossSchedSignal) -> bool {
+        let Some(outbox) = &self.cross_sched else {
+            return false;
+        };
+        let Some(sender) = outbox.senders.get(home) else {
+            return false;
+        };
+        sender.send(signal);
+        true
+    }
+
+    /// Remove and return a process by value for cross-table migration
+    /// (multi-scheduler M1), iff it is eligible.
+    ///
+    /// The victim scheduler calls this under its `&mut` to lift the `Process`
+    /// (lifecycle record: heap, mailbox, signal queue, links, monitors, flags,
+    /// status) out of its table so the records can be packed into a migration
+    /// handoff. The full record moves by value, so EVERYTHING a process is --
+    /// mailbox, in-flight signals already applied to its `signal_queue`, links,
+    /// monitors -- travels with it; nothing is left behind on the victim.
+    ///
+    /// Returns `None` (leaving the process in place) when the pid is absent or
+    /// the process is not [`Process::is_migratable`] (a system process, trap-
+    /// parked, or mid-introspect). The scheduler ANDs this with its own port-pin
+    /// check (port ownership lives in the per-scheduler `PortTable`, not on
+    /// `Process`) before granting a `MigrateRequest`.
+    ///
+    /// The override directory write (`pid -> thief_home`) and the `Task` pack are
+    /// the caller's responsibility -- this method moves only the `Process` record;
+    /// the scheduler sequences the full handoff (pack task, pack process, publish
+    /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
+    pub fn pack_for_migration(&mut self, pid: &ErlPid) -> Option<Process> {
+        match self.processes.get(pid) {
+            Some(proc) if proc.is_migratable() => {}
+            _ => return None,
+        }
+        self.processes.remove(pid)
+    }
+
+    /// Install a migrated process into this table (multi-scheduler M1).
+    ///
+    /// The thief scheduler calls this under its `&mut` to seat a `Process` it
+    /// received in a migration handoff. The record is inserted verbatim; its
+    /// links / monitors / mailbox / signal queue are valid as-is because they are
+    /// identity sets (pids / refs), not pointers into any table -- identity is
+    /// location-independent, so no rewriting is needed on the new home.
+    pub fn install_migrated(&mut self, pid: ErlPid, process: Process) {
+        self.processes.insert(pid, process);
+    }
+
+    /// Whether `pid` has a live `Process` record in *this* table
+    /// (multi-scheduler M1).
+    ///
+    /// Used by the forward-on-miss path in the scheduler's inbox drain: a signal
+    /// arriving for a pid the table no longer owns (it just migrated away) is
+    /// re-routed one hop to the pid's new home rather than dropped. `contains`
+    /// already exists; this is its migration-readable alias at the routing seam.
+    pub fn owns(&self, pid: &ErlPid) -> bool {
+        self.processes.contains_key(pid)
+    }
+
     // -----------------------------------------------------------------------
     // Spawn
     // -----------------------------------------------------------------------
@@ -4619,6 +4690,70 @@ mod tests {
             sched_b.pending_wakeups,
             vec![receiver],
             "B must queue a wakeup for the delivered-to receiver"
+        );
+    }
+
+    /// M1: `pack_for_migration` removes an eligible process by value and leaves
+    /// an ineligible one in place.
+    #[test]
+    fn pack_for_migration_removes_eligible_and_refuses_ineligible() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+
+        // An ordinary process is eligible: pack removes it by value.
+        let p = table.spawn(SpawnOpts::default());
+        assert!(table.get(&p).is_some());
+        let packed = table.pack_for_migration(&p);
+        assert!(packed.is_some(), "an ordinary process must be migratable");
+        assert!(
+            table.get(&p).is_none(),
+            "pack_for_migration must remove the process from the table"
+        );
+
+        // A system process is pinned (OTP SPO_SYSTEM_PROC): pack refuses, leaving
+        // the record in place.
+        let sys = table.spawn(SpawnOpts::default());
+        table.get_mut(&sys).unwrap().flags.system_process = true;
+        assert!(
+            table.pack_for_migration(&sys).is_none(),
+            "a system process must NOT be migratable"
+        );
+        assert!(
+            table.get(&sys).is_some(),
+            "a refused pack must leave the process in the table"
+        );
+
+        // A pid with no record at all: pack is a clean None.
+        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+        let ghost = ErlPid::new(node, 123_456, 0, 0);
+        assert!(table.pack_for_migration(&ghost).is_none());
+    }
+
+    /// M1: `install_migrated` re-seats a packed process verbatim; `owns` reports
+    /// table membership for the forward-on-miss seam.
+    #[test]
+    fn install_migrated_reseats_the_record_verbatim() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut victim = ProcessTable::new(Arc::clone(&atoms));
+        let mut thief = ProcessTable::new(atoms);
+
+        let p = victim.spawn(SpawnOpts::default());
+        // Give the process some observable lifecycle state before the move.
+        victim.send(&p, Term::from(99i64));
+        assert!(victim.owns(&p));
+
+        let packed = victim
+            .pack_for_migration(&p)
+            .expect("ordinary process packs");
+        assert!(!victim.owns(&p), "packed process leaves the victim");
+
+        thief.install_migrated(p.clone(), packed);
+        assert!(thief.owns(&p), "installed process joins the thief");
+        let proc = thief.get(&p).expect("P on thief");
+        assert_eq!(
+            proc.mailbox.peek_all(),
+            vec![Term::from(99i64)],
+            "the mailbox moves with the record verbatim"
         );
     }
 }

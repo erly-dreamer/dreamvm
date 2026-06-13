@@ -146,6 +146,20 @@ impl SchedulerSet {
         // + smp_support + multi_scheduling across every scheduler (R5 seam).
         primary.set_scheduler_count(n as u32);
 
+        // M1: wrap the pure resolver with the post-migration override directory.
+        // `home_of(pid) = override.get(pid).unwrap_or_else(|| pure(pid))`. The
+        // override is the shared `Arc<MigrationOverride>` on the `Environment`,
+        // empty until the first migration -- so at N=1 (and for every un-migrated
+        // pid at N>1) the `is_empty` guard short-circuits to the pure resolver and
+        // routing is byte-identical. The victim publishes `pid -> thief_home` into
+        // this directory when it packs a process; this wrapped resolver then
+        // routes subsequent sends to the new home.
+        let override_dir = primary.migration_override();
+        let pure_resolver = Arc::clone(&home_of);
+        let home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> = Arc::new(move |pid: &ErlPid| {
+            override_dir.get(pid).unwrap_or_else(|| pure_resolver(pid))
+        });
+
         let mut schedulers = Vec::with_capacity(n);
         schedulers.push(primary);
         for i in 1..n {
