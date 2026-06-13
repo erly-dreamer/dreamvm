@@ -9960,13 +9960,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Owned copies so traces and autoload-signal paths can refer
-        // to the MFA after a self.cur_module reassignment (which would
-        // otherwise invalidate borrows rooted in `dest`).
-        let module_name_owned = dest.module.atom().as_str().to_owned();
-        let func_name_owned = dest.function.atom().as_str().to_owned();
-        let module_name: &str = &module_name_owned;
-        let func_name: &str = &func_name_owned;
+        // Borrow the MFA name views directly from `dest`. `dest` is rooted in
+        // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
+        // NOT in `self.cur_module`, so these `&str` views stay valid across the
+        // `self.cur_module` reassignments the cross-module dispatch arms perform
+        // below -- no owned copy is required.
+        let module_name: &str = dest.module.atom().as_str();
+        let func_name: &str = dest.function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         // #ep-5 (Phase 8b): record EVERY CallExt onto the last_calls ring
         // buffer when `save_calls > 0`, regardless of which dispatch path
@@ -10530,11 +10530,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // the export table pointer. DREAM's IP is module-local
                             // so cross-module calls need an explicit save/restore.
                             //
-                            // Clone the target module + function atoms up front (owned),
-                            // so the D1b auto-load fallback and the undef-with-MFA
-                            // synthesis below do not borrow `dest` (which is tied to
-                            // `self.cur_module`) across the `self.cur_module` reassignment in
-                            // the dispatched branch.
+                            // Owned `AtomIndex` copies of the target MFA: the D1b
+                            // auto-load fallback (`signal_autoload`) and the
+                            // undef-with-MFA synthesis (`Exception`) both consume
+                            // these by value into owned-data sinks, so they need
+                            // their own copies regardless of borrow lifetimes.
                             let target_module = dest.module.clone();
                             let target_function = dest.function.clone();
                             let module_present = ctx
@@ -10876,13 +10876,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Owned copies so traces and autoload-signal paths can refer
-        // to the MFA after a self.cur_module reassignment (which would
-        // otherwise invalidate borrows rooted in `dest`).
-        let module_name_owned = dest.module.atom().as_str().to_owned();
-        let func_name_owned = dest.function.atom().as_str().to_owned();
-        let module_name: &str = &module_name_owned;
-        let func_name: &str = &func_name_owned;
+        // Borrow the MFA name views directly from `dest`. `dest` is rooted in
+        // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
+        // NOT in `self.cur_module`, so these `&str` views stay valid across the
+        // `self.cur_module` reassignments the cross-module dispatch arms perform
+        // below -- no owned copy is required.
+        let module_name: &str = dest.module.atom().as_str();
+        let func_name: &str = dest.function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         let arg_count = *arity as usize;
         // erlang:hibernate/{0,3} intercepts (tail-call form). Hibernate's
