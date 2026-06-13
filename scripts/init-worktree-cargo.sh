@@ -44,15 +44,19 @@ if [ ! -f "${GIT_PATH}" ]; then
     exit 0
 fi
 
-# Derive a unique, stable name from the worktree directory.
+# Derive a unique, stable name from the worktree directory.  Route the
+# target-dir onto the on-disk home filesystem, NOT /tmp: /tmp is a tmpfs
+# (RAM-backed), and a full workspace target is ~40-60G, so building there
+# eats active memory and a few parallel agents can exhaust it.  The home fs
+# has terabytes free.
 WT_NAME="$(basename "${REPO_ROOT}")"
-TARGET_DIR="/tmp/dream-wt-${WT_NAME}"
+TARGET_DIR="${HOME}/dream-${WT_NAME}-disk"
 
 CARGO_CONFIG="${REPO_ROOT}/.cargo/config.toml"
 
 # Write (or overwrite) .cargo/config.toml with both the alias and target-dir.
 # The alias is required by the justfile recipes (cargo xtask ...).
-# target-dir pins build artifacts to the per-worktree /tmp path.
+# target-dir pins build artifacts to the per-worktree on-disk path.
 cat > "${CARGO_CONFIG}" << EOF
 [alias]
 xtask = "run --quiet -p xtask --"
