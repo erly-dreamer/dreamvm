@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T10:43:46Z"
-git_commit   = "50cf27dfaa8a796e1a309368474e175caaeb1808"
+generated_at = "2026-06-13T11:13:30Z"
+git_commit   = "5c5772a01ecbfbfeaebe6cb44323929eb8810587"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -18,6 +18,7 @@ b1b_badboot_driver = "a1e8d989ad1eec221bcef2d9fef02f5efc235b3e02c8e02abbc6e64ddc
 b1b_sup_app = "3ddcaea90ae18a8bcaacf9829c0451bb02e6afd58f452dbcef620347a6bcea08"
 b1b_teardown_app = "2a4839c19706df3c22123b4185c7701b304f0c6ee7af60c0ca97fb08fa8c391d"
 b1b_teardown_driver = "7ed3e3aa51ac790a8f3dfb0cc068b63ca5b4bf75a2ae87af7661b66dfa37101d"
+bif_reduction_cost = "38723c7b8d16f122cfc091acc108e05174018347faa3f7304813c0e266007068"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"

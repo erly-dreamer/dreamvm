@@ -243,7 +243,11 @@ pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
 /// Equivalent to the `++` operator. Raises `badarg` if the first arg is
 /// not a proper list (improper tail is allowed by OTP for the first arg
 /// when the second arg replaces it, but we raise `badarg` on non-list).
-#[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 2, cost = 3)]
+///
+/// K3 Gap B: identical cost shape to `erlang:++/2` -- it *is* `++`. OTP walks
+/// the LHS and charges `count / ELEMENTS_PER_RED` with `ELEMENTS_PER_RED = 32`
+/// (`erl_bif_lists.c:62,75`). Cost DSL `len(arg1) / 32` over the copied LHS.
+#[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 2, cost = "len(arg1) / 32")]
 pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     // Collect list1 into a vector, then build list1 ++ list2.
     let elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
@@ -277,7 +281,14 @@ pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 ///   improper element flows through: `lists:append([[1,2],[3|4]]) -> [1,2,3|4]`.
 /// - A non-list / improper OUTER argument matches no clause and raises
 ///   `function_clause`. Verified: `lists:append(foo) -> error:function_clause`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 1, cost = 3)]
+///
+/// K3 Gap B: `append/1` is repeated `++` (`H ++ append(T)`), so OTP charges
+/// the same `count / 32` per join. `len(arg1)` counts the outer list of lists,
+/// a lower-bound proxy for the total elements joined; exact divisors and
+/// nested-depth accounting are latitude per the reduction-cost-model fidelity
+/// decision (growth + yielding within tolerance, not exact integers). Cost DSL
+/// `len(arg1) / 32`.
+#[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 1, cost = "len(arg1) / 32")]
 pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
     append_1_inner(list_of_lists)
 }

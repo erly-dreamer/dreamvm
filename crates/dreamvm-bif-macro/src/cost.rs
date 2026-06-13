@@ -11,9 +11,16 @@
 //! ```
 //!
 //! `argN` refers to the Nth function parameter (1-indexed, matching the DSL
-//! doc). `len(argN)` evaluates to the length of the list or binary at
-//! argument position N, returning 1 if the term is not a list/binary (safe
-//! fallback rather than panic).
+//! doc). `len(argN)` evaluates to the size of the term at argument position N:
+//! a list counts its cons cells, a binary counts its bytes, a tuple counts its
+//! arity; any other term returns 1 (safe fallback rather than panic).
+//!
+//! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
+//! `#[bif]` macro emits a `BifCostFn` (`fn(&[Term]) -> u32`) registered
+//! alongside the BIF so the dispatch path charges reductions proportional to
+//! the live input size (K3 Gap B, `docs/design/reduction-cost-model.md`). A
+//! constant expression (`Literal`/`Path` and arithmetic over them) stays a
+//! compile-time `cost` constant with no cost function.
 //!
 //! ## Deferred (with engineering reason)
 //!
@@ -106,6 +113,22 @@ impl CostExpr {
         }
     }
 
+    /// Whether this expression references any `len(argN)` term, i.e. its value
+    /// depends on the live arguments and cannot be folded to a compile-time
+    /// constant. Such expressions need a runtime [`BifCostFn`] so the dispatch
+    /// path can charge proportional to input size (K3 Gap B); constant
+    /// expressions (`Literal`/`Path` and arithmetic over them) do not.
+    pub(crate) fn is_dynamic(&self) -> bool {
+        match self {
+            CostExpr::Literal(_) | CostExpr::Path(_) => false,
+            CostExpr::Len(_) => true,
+            CostExpr::Add(l, r)
+            | CostExpr::Sub(l, r)
+            | CostExpr::Mul(l, r)
+            | CostExpr::Div(l, r) => l.is_dynamic() || r.is_dynamic(),
+        }
+    }
+
     fn lower(&self, params: &[Ident]) -> syn::Result<TokenStream2> {
         match self {
             CostExpr::Literal(n) => {
@@ -139,12 +162,16 @@ impl CostExpr {
                         // function borrows its args (`&Term`), so this matches
                         // on `&term.0` (the public `Repr`) rather than
                         // consuming the term. A proper or improper list counts
-                        // its cons cells; a binary counts its bytes; any other
-                        // term falls back to 1 (a non-zero base cost, so a BIF
-                        // declared with `len(argN)` never charges zero).
+                        // its cons cells; a binary counts its bytes; a tuple
+                        // counts its arity; any other term falls back to 1 (a
+                        // non-zero base cost, so a BIF declared with
+                        // `len(argN)` never charges zero).
                         match #prefixed.view() {
                             ::dreamvm_term::ReprView::Binary(__b) => {
                                 ::core::cmp::min(__b.len(), u32::MAX as usize) as u32
+                            }
+                            ::dreamvm_term::ReprView::Tuple(__elems) => {
+                                ::core::cmp::min(__elems.len(), u32::MAX as usize) as u32
                             }
                             ::dreamvm_term::ReprView::Cons(_, _) => {
                                 let mut __n: u32 = 0;
@@ -180,18 +207,22 @@ impl CostExpr {
             CostExpr::Div(l, r) => {
                 let l = l.lower(params)?;
                 let r = r.lower(params)?;
-                // Integer division; guard against divide-by-zero.
-                // A zero denominator in a cost expression is a BIF author
-                // bug (the cost DSL accepts division; dividing by zero is
-                // nonsensical). Treat it as cost 0 (free) rather than
-                // panicking at runtime. This is separate from the policy-level
-                // COST_MULTIPLIER_DENOMINATOR, which must always be > 0 (use
-                // NUMERATOR = 0 to express a free pool, not DENOMINATOR = 0).
+                // Integer division; guard against divide-by-zero via
+                // `checked_div` (returns 0 on a zero denominator -- a BIF
+                // author bug; dividing by zero is nonsensical, so treat it as a
+                // free BIF rather than panicking at runtime). This is separate
+                // from the policy-level COST_MULTIPLIER_DENOMINATOR, which must
+                // always be > 0 (use NUMERATOR = 0 to express a free pool, not
+                // DENOMINATOR = 0).
+                //
+                // The numerator is parenthesised as `(#l)`: when `#l` lowers to
+                // a block expression (e.g. the `len(argN)` `{ match ... }`),
+                // a bare `{ ... } / d` is parsed by Rust as a block *statement*
+                // followed by a stray `/`, which is a syntax error. The leading
+                // `(` forces expression position -- the same guard `Add`/`Sub`/
+                // `Mul` get for free from their `(#l).saturating_*` form.
                 Ok(quote! {
-                    {
-                        let __denom = #r;
-                        if __denom == 0 { 0u32 } else { #l / __denom }
-                    }
+                    (#l).checked_div(#r).unwrap_or(0u32)
                 })
             }
             CostExpr::Path(path) => Ok(quote! { #path }),

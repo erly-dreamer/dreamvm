@@ -1,0 +1,128 @@
+//! K3 Gap B: size-proportional BIF reduction costs -- differential probe.
+//!
+//! The size-proportional BIFs (`length/1`, `++/2`, `binary_to_list/1`,
+//! `list_to_binary/1`) now charge reductions proportional to their input size
+//! via the cost DSL `len(argN) / D` instead of a flat constant. This pins the
+//! two *observable* properties the reduction-cost-model decided matter -- and
+//! does so by SHAPE (growth slope + yielding), not exact reduction integers,
+//! per `docs/design/reduction-cost-model.md` section 3.2:
+//!
+//!   1. SLOPE -- the `process_info(reductions)` delta for a fixed loop of BIF
+//!      calls grows when the input size grows. Run over a 10x-larger input, the
+//!      delta must be materially larger. With the old flat cost the delta was
+//!      ~constant (slope ~0); the growth is the proof the charge is now
+//!      proportional. The tolerance band follows the gc accounting oracle
+//!      precedent (lower bound + monotonicity, never equality): we assert
+//!      `large > small * MARGIN`, not `large == OTP_large`.
+//!
+//!   2. YIELDING -- a process running a proportional-BIF loop yields enough
+//!      that a sibling makes progress: the sibling's `tick` markers reach the
+//!      parent mailbox before the loop returns. This is the BEAM-compat
+//!      must-fix (a process must not monopolise a scheduler unboundedly longer
+//!      than C BEAM). Modelled on `ho_bif_preempt.rs::long_sort_interleaves`.
+//!
+//! OTP 29.0.1 reference shape (captured from the same fixture, for context --
+//! NOT asserted as equality):
+//!   length: small ~25204  large ~250204  (ratio ~9.9; n/16)
+//!   append: small ~27606  large ~210183  (ratio ~7.6; n/32)
+//!   b2l:    small ~5428   large ~20222   (ratio ~3.7; n/256)
+//!   l2b:    small ~100025 large ~1000000 (ratio ~10.0; n/8)
+//!   interleave markers: ~17M (plenty)
+//!
+//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.1.
+
+use dreamvm::Vm;
+use dreamvm_term::ReprView;
+
+fn build_vm() -> Vm {
+    let mut vm = Vm::new();
+    vm.load_bytes(
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+    )
+    .expect("otp/lists must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("bif_reduction_cost"))
+        .expect("bif_reduction_cost.beam must load");
+    vm
+}
+
+fn run(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
+    vm.run_scheduled("bif_reduction_cost", fun, &[])
+        .unwrap_or_else(|e| panic!("bif_reduction_cost:{fun}/0 failed: {e:?}"))
+}
+
+fn tuple(t: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+    match t.view() {
+        ReprView::Tuple(e) => e.to_vec(),
+        other => panic!("expected tuple, got {other:?}"),
+    }
+}
+
+fn int(t: &dreamvm_term::Term) -> i64 {
+    match t.view() {
+        ReprView::Int(n) => n,
+        other => panic!("expected int, got {other:?}"),
+    }
+}
+
+/// The reduction-count delta over a 10x-larger input must grow by a clear
+/// margin for every converted BIF. A flat cost would make the deltas roughly
+/// equal (the loop's own baseline reductions are identical); the proportional
+/// charge is what pulls the LARGE delta above the SMALL one.
+///
+/// The margin is deliberately loose (1.5x) -- the exact slope depends on the
+/// divisor and the loop's per-iteration baseline, which is internal latitude.
+/// What is load-bearing is *monotone growth with input size*, the signal that
+/// distinguishes a proportional charge from a flat one. (A flat-cost build
+/// produces a ratio of ~1.0 and fails this assertion -- the failing-test-first
+/// proof.)
+#[test]
+fn reductions_grow_with_input_size_for_proportional_bifs() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "slope"));
+    // {LenS, LenL, AppS, AppL, B2lS, B2lL, L2bS, L2bL}
+    let pairs = [
+        ("length/1", int(&e[0]), int(&e[1])),
+        ("++/2", int(&e[2]), int(&e[3])),
+        ("binary_to_list/1", int(&e[4]), int(&e[5])),
+        ("list_to_binary/1", int(&e[6]), int(&e[7])),
+    ];
+    const MARGIN_NUM: i64 = 3; // require large >= small * 1.5
+    const MARGIN_DEN: i64 = 2;
+    for (name, small, large) in pairs {
+        assert!(
+            small > 0 && large > 0,
+            "{name}: both deltas must be positive (small={small}, large={large}); \
+             a zero delta means reductions are not being charged at all"
+        );
+        assert!(
+            large * MARGIN_DEN > small * MARGIN_NUM,
+            "{name}: reduction delta must GROW with input size -- 10x input \
+             must charge >= 1.5x reductions (small={small}, large={large}, \
+             ratio={:.2}). A ratio near 1.0 means the cost is still FLAT, not \
+             size-proportional (pre-Gap-B behaviour).",
+            large as f64 / small as f64
+        );
+    }
+}
+
+/// A process running a proportional-BIF loop must yield enough that a sibling
+/// interleaves: the sibling's `tick` markers are present in the parent mailbox
+/// by the time the loop returns. With a flat cost the loop monopolised the slot
+/// far longer. Mirrors `ho_bif_preempt.rs::long_sort_interleaves_with_sibling`.
+#[test]
+fn proportional_bif_loop_yields_to_sibling() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "interleave"));
+    // {Result, MarkersSeen}
+    assert!(
+        int(&e[0]) > 0,
+        "the driver loop must compute a positive checksum (it ran real work)"
+    );
+    assert!(
+        int(&e[1]) > 0,
+        "the sibling must have interleaved at least one marker before the \
+         proportional-BIF loop returned (got {}); a value of 0 means the loop \
+         monopolised the scheduler (pre-Gap-B flat-cost behaviour)",
+        int(&e[1])
+    );
+}

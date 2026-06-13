@@ -121,8 +121,15 @@ pub fn bif_tl(list: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` on improper lists or non-list arguments.
 ///
-/// OTP source: `bif.c` `length_1`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "length", arity = 1, cost = 1)]
+/// OTP source: `bif.c` `length_1`; the trapping walker
+/// `erts_trapping_length_1` (`erl_bif_guard.c:270`) walks at most
+/// `ERTS_BIF_REDS_LEFT(p) * 16` cons cells per slot and charges
+/// `BUMP_REDS(p, (saved_max_iter - max_iter) / 16)` on completion
+/// (`erl_bif_guard.c:280,311`) -- i.e. ~1 reduction per 16 elements. K3 Gap B:
+/// the cost DSL `len(arg1) / 16` reproduces that growth; the v0.6 charge is
+/// proportional-without-slice+trap (Gap C), so DREAM debits the full cost at
+/// the call and yields at the next boundary.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "length", arity = 1, cost = "len(arg1) / 16")]
 pub fn bif_length(list: Term) -> Result<Term, Exception> {
     let mut count: i64 = 0;
     let mut cur = list;
@@ -2472,7 +2479,14 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
 ///
 /// Used by stdlib modules (e.g. `supervisor`) which emit `call_ext` to
 /// `erlang:++/2` rather than the `bif2` shape.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = 3)]
+///
+/// K3 Gap B: OTP's append walks the left operand and charges
+/// `BUMP_REDS(p, count / ELEMENTS_PER_RED)` with `ELEMENTS_PER_RED = 32`
+/// (`erl_bif_lists.c:62,75`), trapping when it would overrun a slot. The cost
+/// DSL `len(arg1) / 32` reproduces that growth over `arg1` (the copied LHS);
+/// `arg2` is shared by reference and not walked. Proportional-without-trap per
+/// Gap C.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
 pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     // Collect list1 into a Vec then prepend it to list2.
     let mut elems: Vec<Term> = Vec::new();
@@ -3670,9 +3684,23 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 /// the top frame), where `iolist_to_binary` accepts one. We mirror that
 /// here.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c:8` (`list_to_binary_1`):
-/// `if (!is_list(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);`
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
+/// OTP source: `erts/emulator/beam/erl_iolist.c:910` (`list_to_binary_1`).
+///
+/// K3 Gap B: the shared iolist size/copy walk charges reductions proportional
+/// to the number of iolist elements traversed -- `reds = (yc - 1) /
+/// ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED + 1` with the per-red constant `8`
+/// (`erl_iolist.c:76,251`), yielding when the budget is exhausted. The cost
+/// DSL `len(arg1) / 8` reproduces that growth over the top-level list cells
+/// (a faithful proxy; nested iolists are deeper but the top-level cell count
+/// is the dominant, cheaply-computed term, and exact divisors are latitude per
+/// the reduction-cost-model fidelity decision). Proportional-without-trap per
+/// Gap C.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "list_to_binary",
+    arity = 1,
+    cost = "len(arg1) / 8"
+)]
 pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
     match list.view() {
         ReprView::Nil | ReprView::Cons(_, _) => {
@@ -3712,10 +3740,21 @@ pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
 
 /// `erlang:binary_to_list/1` -- convert a binary to a list of its bytes.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c:121` (`binary_to_list_1`):
-/// `if (!is_binary(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then walks the
+/// OTP source: `erts/emulator/beam/binary.c:306` (`binary_to_list_1`):
+/// `if (!is_bitstring(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then walks the
 /// bytes and conses them into a list.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 1)]
+///
+/// K3 Gap B: OTP charges `bump_reds = (size - 1) / ERTS_B2L_BYTES_PER_REDUCTION
+/// + 1` with the per-red constant `256` (`binary.c:182,218`), trapping when
+/// the budget is exhausted. The cost DSL `len(arg1) / 256` reproduces that
+/// growth -- `len(arg1)` counts binary bytes. Proportional-without-trap per
+/// Gap C.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_list",
+    arity = 1,
+    cost = "len(arg1) / 256"
+)]
 pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
     let bytes: Vec<u8> = match binary.view() {
         ReprView::Binary(b) => b.to_vec(),

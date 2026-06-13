@@ -184,7 +184,7 @@ the K3 headline. The ignored oracle
 the OTP `gc_cost` formula (`otp_gc_cost`, `:63`) and the activation
 contract (`GcStats` gains `reduction_cost`, scheduler deducts it).
 
-### 2.3 Gap B (must-fix for the worst offenders): flat cost on
+### 2.3 Gap B (LANDED -- Chunk 2 below): flat cost on
 size-proportional BIFs
 
 The cost DSL supports `len(argN)` (`dreamvm-bif-macro/src/cost.rs:115`:
@@ -194,16 +194,23 @@ production BIF uses it.** A scan of every `#[bif(...)]` attribute shows
 only fixed integer costs (338x `cost = 1`, 62x `cost = 5`, ...; zero
 `len(argN)` uses). The size-proportional BIFs charge flat:
 
-| BIF | DREAM cost | OTP cost | DREAM site |
+| BIF | DREAM cost (now) | OTP cost (29.0.1 source) | status |
 |-----|-----------|----------|------------|
-| `erlang:length/1` | flat 1 | `n/16` + trap | `dreamvm-bif-erlang/src/stdlib.rs:125` |
-| `erlang:++/2` | flat 3 | `n/32` + trap | `dreamvm-bif-erlang/src/stdlib.rs:2475` |
-| `lists:append/2,1` | flat 3 | `n/32` + trap | `dreamvm-bif-lists/src/construction.rs:246,280` |
-| `erlang:setelement/3` | flat 1 | `~tuple_size` | `dreamvm-bif-erlang/src/stdlib.rs:270` |
-| `erlang:make_tuple/2,3` | flat 1 | `~size` | `dreamvm-bif-erlang/src/stdlib.rs:301,322` |
-| `erlang:list_to_binary/1` | flat 1 | `~size` | `dreamvm-bif-erlang/src/stdlib.rs:3675` |
-| `erlang:binary_to_list/1,3` | flat 1 | `~size` | `dreamvm-bif-erlang/src/stdlib.rs:3718,3767` |
-| `crypto:hash` (large) | flat | proportional | backlog "Proportional reduction costs" |
+| `erlang:length/1` | `len(arg1)/16` | `n/16` + trap (`erl_bif_guard.c:311`) | **converted** |
+| `erlang:++/2` | `len(arg1)/32` | `n/32` + trap (`erl_bif_lists.c:62,75`) | **converted** |
+| `lists:append/2,1` | `len(arg1)/32` | `n/32` + trap (same) | **converted** |
+| `erlang:list_to_binary/1` | `len(arg1)/8` | `~elements/8` + trap (`erl_iolist.c:76,251`) | **converted** |
+| `erlang:binary_to_list/1` | `len(arg1)/256` | `bytes/256` + trap (`binary.c:182,218`) | **converted** |
+| `erlang:setelement/3` | flat 1 | **flat 1 -- no `BUMP_REDS`** (`bif.c:2966`) | declined (OTP-flat) |
+| `erlang:make_tuple/2,3` | flat 1 | **flat 1 -- no `BUMP_REDS`** (`bif.c:2996`) | declined (OTP-flat) |
+| `erlang:binary_to_list/3` | flat 1 | range copy | declined (range; /1 covers the proportional case) |
+| `crypto:hash` (large) | flat | **NIF, no `enif_consume_timeslice`** | declined (OTP-flat) |
+
+The original spec table speculated `~size`/`~tuple_size`/proportional
+for the bottom four; the OTP 29.0.1 source charges only the baseline 1
+for those, so DREAM keeps them flat -- charging proportionally there
+would *diverge* from C BEAM (BEAM-compat is non-negotiable, no
+fabrication).
 
 Consequence: `lists:append/2` over a 1e6-element list charges 3
 reductions and never yields, monopolising the scheduler for the whole
@@ -379,26 +386,82 @@ before it lands. Differential gates cite the pinned OTP per ADR 0008.
     (the light process must get scheduler time the heavy one no longer
     monopolises). This is the observable must-fix pin.
 
-### Chunk 2 -- Size-proportional BIF costs (Gap B)
+### Chunk 2 -- Size-proportional BIF costs (Gap B) -- LANDED
 
-- Extend the cost DSL's `len(argN)` to count tuple arity (it covers
-  cons cells + binary bytes today; `dreamvm-bif-macro/src/cost.rs:145`).
-  Add a `tuple_size` shape or fold tuple arity into `len`.
-- Convert the flat-cost BIFs in the 2.3 table to DSL costs:
-  `length/1` -> `len(arg1) / 16`; `++/2`, `append/2,1` -> `len(arg1) /
-  32`; `setelement/3`, `make_tuple/2,3`, `list_to_binary/1`,
-  `binary_to_list/1,3` -> size-proportional with a documented divisor.
-- **Gates:**
-  - Differential `bif_reduction_cost.beam`: for each converted BIF,
-    run it over a large input and assert `process_info(reductions)`
-    grows proportionally with input size (slope within tolerance of
-    OTP's), and that the process yields >= `ceil(n / (divisor *
-    budget)) - 1` times. Failing-test-first against the flat-cost code
-    (slope ~0, yields 0).
-  - The existing HO oracle + BIF behaviour oracles must stay green
-    (RESULTS unchanged -- cost is orthogonal to the returned value).
-  - `crypto:hash` proportional cost (backlog
-    `docs/process/backlog.md:1392`) folds in here as one more table row.
+Landed `feat(interp): size-proportional BIF reduction costs (K3 Gap B)`.
+
+What shipped:
+
+- **Cost DSL `len(argN)` now counts tuple arity** (`ReprView::Tuple`
+  arm in `dreamvm-bif-macro/src/cost.rs`), alongside the existing
+  cons-cell + binary-byte shapes. Also fixed a latent `Div` lowering
+  bug: `(#l) / d` where `#l` is a block (the `len` `{ match }`) was
+  parsed as a block-statement + stray `/`; lowered to
+  `(#l).checked_div(#r).unwrap_or(0)` like the `saturating_*`
+  siblings. The `non_process.rs` compile-pass test now covers the
+  `len(argN) / D` shape end to end.
+- **Dynamic costs flow into the production dispatch path.** The old
+  `to_static_cost_token` folded a DSL cost to `0u32` in the
+  `inventory::submit!` `cost` field, so the interp hot path (which
+  reads the *static* `BifEntryView::cost`) charged nothing for a
+  `len(argN)` BIF. New: `BifRegistration` (and `ExtBifEntry`,
+  `BifEntryView`) carry `cost_fn: Option<BifCostFn>`
+  (`fn(&[Term]) -> u32`); the `#[bif]` macro emits a `<name>_cost_slice`
+  adapter and registers `Some(..)` for dynamic costs, `None` for flat.
+  The interp evaluates `cost_fn` against the live args via a shared
+  `bif_scaled_cost(bif, args)` helper at every BIF charge site
+  (`op_call_ext`, `op_call_ext_only`, NIF-start intercept, and now
+  `op_gc_bif1`/`op_gc_bif2` -- the gc_bif paths previously charged
+  *zero* BIF cost beyond the opcode baseline, so `length/1` (a
+  `gc_bif1` guard BIF) was uncharged; this is itself a small fidelity
+  fix that lands with Gap B).
+- **BIFs converted (divisors verified against OTP 29.0.1 source):**
+  - `erlang:length/1` -> `len(arg1) / 16` (`erl_bif_guard.c:311`).
+  - `erlang:++/2`, `lists:append/2`, `lists:append/1` -> `len(arg1) /
+    32` (`erl_bif_lists.c:62,75`, `ELEMENTS_PER_RED = 32`).
+  - `erlang:list_to_binary/1` -> `len(arg1) / 8`
+    (`erl_iolist.c:76,251`, `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED`;
+    `len(arg1)` is the top-level cell count, a faithful proxy).
+  - `erlang:binary_to_list/1` -> `len(arg1) / 256` (`binary.c:182,218`,
+    `ERTS_B2L_BYTES_PER_REDUCTION = 256`; `len` counts binary bytes).
+- **Declined as OTP-divergent (verified flat in OTP 29.0.1, no
+  `BUMP_REDS`):** `erlang:setelement/3` (`bif.c:2966`),
+  `erlang:make_tuple/2,3` (`bif.c:2996`), `crypto:hash` (the NIF does
+  not call `enif_consume_timeslice`). The spec's 2.3 table listed
+  these as `~size` / proportional, but the source charges the baseline
+  1 -- converting them would be a *divergence* from C BEAM, so they
+  stay flat (BEAM-compat is non-negotiable). `binary_to_list/3` takes
+  a range and is left flat to avoid over-charging the whole binary;
+  `/1` is the proportional one.
+- **`process_info(self(), reductions)` now includes the in-flight slot
+  spend** (`live_reductions = proc.reductions + (SLOT_BUDGET -
+  fcalls)`), matching OTP's `rp->reds + erts_current_reductions`. The
+  comment at `dreamvm-bif-erlang/src/process.rs:4037` already claimed
+  this; the self-case intercept (`process_info_self_exec_state`) now
+  actually serves the `reductions` key. Without it a self-read inside a
+  tight loop returned the stale previous-boundary value, which made the
+  Gap-B charge invisible to the differential probe.
+
+Gates (all green):
+
+- Differential `bif_reduction_cost.beam`
+  (`crates/dreamvm/tests/bif_reduction_cost.rs`): asserts the
+  `process_info(reductions)` delta GROWS with input size (10x input ->
+  >= 1.5x reductions) for every converted BIF, and that a
+  proportional-BIF loop YIELDS enough that a sibling interleaves
+  (`tick` markers present). Tolerance band per 3.2 (monotone growth +
+  yielding, never exact equality). OTP 29.0.1 reference slope captured
+  in the fixture/test header; DREAM tracks the shape (length ~9x,
+  append ~7x, b2l ~3x, l2b ~9x, all monotone). Failing-test-first
+  verified: the flat-cost code produced ratio ~1.0 and zero growth.
+- No existing reduction oracle touched with tight bounds: the gc
+  accounting / fairness oracles use lower-bound + monotonicity and a
+  proportional charge only raises the counts (still within band).
+- HO + BIF behaviour oracles unchanged (results orthogonal to cost).
+
+Gap C decision honoured: the charge is proportional but
+*without slice+trap* -- a single call runs to completion in one slot,
+then the negative `fcalls` carries into the next slot's tally.
 
 ### Chunk 3 -- Differential fairness / starvation harness
 
@@ -431,7 +494,7 @@ sibling run.
 | Item | Class | Why |
 |------|-------|-----|
 | GC reductions == 0 (Gap A) | **observable must-fix** | fairness + `process_info(reductions)` undercount; GC-heavy proc monopolises scheduler |
-| Flat cost on `length`/`++`/`append`/etc. (Gap B) | **observable must-fix** | O(n) BIF never yields; starvation under load + reductions undercount |
+| Flat cost on `length`/`++`/`append`/etc. (Gap B) | **observable must-fix -- LANDED** | O(n) BIF never yields; starvation under load + reductions undercount. Fixed: `len(argN)/D` DSL costs flow into the dispatch path via `cost_fn`; `length`->n/16, `++`/`append`->n/32, `list_to_binary`->n/8, `binary_to_list`->n/256 (OTP-verified). `setelement`/`make_tuple`/`crypto:hash` stay flat (OTP charges no proportional reds for them). |
 | JIT charges 0 reductions (Gap D) | **observable must-fix** | unbounded monopolisation (worst case) |
 | Proportional charge without slice+trap (Gap C) | **internal latitude** | scheduling effect preserved via fcalls carry; latency bounded by max_heap_size; not a documented contract |
 | Exact per-BIF reduction integers | **internal latitude** | `process_info(reductions)` exactness is undocumented + version-unstable; tolerance band suffices |

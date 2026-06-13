@@ -7157,6 +7157,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Reduction cost to charge for a `BifTable` BIF call, scaled per policy.
+    ///
+    /// K3 Gap B: a size-proportional BIF carries a `cost_fn` evaluated against
+    /// the live `args` (e.g. `length/1` -> ~n/16, `++/2` -> ~n/32), so an O(n)
+    /// BIF over a large input charges proportional reductions and paces the
+    /// scheduler like C BEAM rather than a flat constant. Flat-cost BIFs
+    /// (`cost_fn == None`) fall back to the static `cost`. The result is scaled
+    /// by `P::COST_MULTIPLIER_*` exactly as the `#[bif]` wrapper does, so all
+    /// dispatch paths agree. Shared by `op_call_ext`, `op_call_ext_only`, and
+    /// the NIF-start intercept.
+    fn bif_scaled_cost(&self, bif: BifRef, args: &[Term]) -> u32 {
+        let raw = self
+            .bif_table
+            .entry_view(bif)
+            .map(|v| match v.cost_fn {
+                Some(cost_fn) => cost_fn(args),
+                None => v.cost,
+            })
+            .unwrap_or(0);
+        raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+    }
+
     /// Opcode helper for [`Instruction::NifStartBifIntercept`].
     ///
     /// Emitted by `dreamvm-ir::lower` at the head of a function declared in
@@ -7190,12 +7214,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
         // Charge the BIF's declared reduction cost, scaled per policy --
         // mirrors the `BifTable` dispatch path in `op_call_ext` so a heavy
-        // native NIF replacement paces the scheduler the same way.
-        let bif_cost = self.bif_table.entry_view(bif).map(|v| v.cost).unwrap_or(0);
-        let scaled_cost = bif_cost
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0);
+        // native NIF replacement paces the scheduler the same way. A
+        // size-proportional BIF (K3 Gap B) charges via its `cost_fn`.
+        let scaled_cost = self.bif_scaled_cost(bif, &args);
         self.process.charge_reductions(scaled_cost);
         match self.bif_table.dispatch(bif, &args) {
             Ok(BifReturn::Term(result)) => {
@@ -10074,11 +10095,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // other exec-state keys ignore the snapshot. `None` when no proc-ctx is
         // present (constructed-unit dispatch): the builder degrades that key to
         // `undefined` rather than fabricating counts (resilience.md).
+        let proc_reductions = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .map(|p| p.reductions);
         let gc_info = self
             .proc_ctx
             .as_deref()
             .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
             .map(|p| p.gc_info_snapshot());
+        // Live reductions = cumulative slot-folded counter + in-flight spend of
+        // the current slot (`SLOT_BUDGET - fcalls`, clamped). OTP-faithful
+        // `erts_current_reductions`. See the field doc on `ExecStateSnapshot`.
+        let live_reductions = proc_reductions.map(|reds| {
+            let in_flight = (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
+            reds.saturating_add(in_flight)
+        });
         process_info_self_exec_state(
             &self.process.x_regs[1],
             &ExecStateSnapshot {
@@ -10089,6 +10122,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 y_top: self.process.y_top,
                 catch_depth: self.process.catch_stack.len(),
                 gc_info: gc_info.as_ref(),
+                live_reductions,
             },
         )
     }
@@ -10125,14 +10159,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // GC counters (`garbage_collection_info` needs the heap; the rest of the
         // exec-state keys ignore it). The interp threads `y_top` for the one
         // layer-7 element (`stack_size`).
-        let (parked, gc_info): (Vec<dreamvm_process::PendingIntrospect>, _) =
+        let (parked, gc_info, proc_reductions): (Vec<dreamvm_process::PendingIntrospect>, _, u64) =
             match ctx.table.get_mut(self_erl) {
                 Some(p) if !p.pending_introspect.is_empty() => {
                     let gc = p.gc_info_snapshot();
-                    (p.pending_introspect.drain(..).collect(), gc)
+                    let reds = p.reductions;
+                    (p.pending_introspect.drain(..).collect(), gc, reds)
                 }
                 _ => return,
             };
+        let live_reductions = {
+            let in_flight = (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
+            Some(proc_reductions.saturating_add(in_flight))
+        };
         let state = ExecStateSnapshot {
             cur_module: &self.cur_module,
             cur_ip: self.process.ip,
@@ -10141,6 +10180,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             y_top: self.process.y_top,
             catch_depth: self.process.catch_stack.len(),
             gc_info: Some(&gc_info),
+            live_reductions,
         };
         for req in parked {
             // O4d: the `check_process_code` live-frame scan is a BOOLEAN op, not
@@ -10671,18 +10711,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // charge precedes the result match. A direct
                     // `BifTable::dispatch` BIF previously cost only the 1
                     // reduction of the `CallExt` opcode regardless of its
-                    // declared cost; this makes a heavy BIF (e.g.
-                    // `ets:select/3`, whose cost is now proportional to
-                    // table size -- B5) actually pace the scheduler.
-                    let bif_cost = self
-                        .bif_table
-                        .entry_view(bif_ref)
-                        .map(|v| v.cost)
-                        .unwrap_or(0);
-                    let scaled_cost = bif_cost
-                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                        .unwrap_or(0);
+                    // declared cost. K3 Gap B: a size-proportional BIF
+                    // (`length/1` ~n/16, `++/2` ~n/32, `list_to_binary/1`,
+                    // `binary_to_list/1`) carries a `cost_fn` evaluated over
+                    // the live args, so a large input paces the scheduler.
+                    let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
                     self.process.charge_reductions(scaled_cost);
                     match self.bif_table.dispatch(bif_ref, &args) {
                         Ok(BifReturn::Term(result)) => {
@@ -11546,16 +11579,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .collect();
                     // K3: charge the BIF's declared reduction cost (see the
                     // CallExt arm). OTP charges BIF reductions on both the
-                    // call and tail-call forms.
-                    let bif_cost = self
-                        .bif_table
-                        .entry_view(bif_ref)
-                        .map(|v| v.cost)
-                        .unwrap_or(0);
-                    let scaled_cost = bif_cost
-                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                        .unwrap_or(0);
+                    // call and tail-call forms. K3 Gap B: size-proportional
+                    // via `cost_fn` when present.
+                    let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
                     self.process.charge_reductions(scaled_cost);
                     match self.bif_table.dispatch(bif_ref, &args) {
                         Ok(BifReturn::Term(result)) => {
@@ -12438,7 +12464,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
-        match self.bif_table.dispatch(*bif, &[av, bv]) {
+        let bif_args = [av, bv];
+        // K3 Gap B: a size-proportional gc_bif2 charges via its `cost_fn` over
+        // the live args; flat-cost gc_bifs charge their static cost. The common
+        // small-integer arithmetic case returned above via the int-fast path
+        // (flat cost 1, already covered by the opcode baseline), so this charge
+        // only touches the generic-dispatch BIFs. OTP charges the BIF's
+        // reductions on the gc_bif path; charged before dispatch (OTP
+        // `BUMP_REDS` runs whether the BIF succeeds or raises).
+        let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
+        self.process.charge_reductions(scaled_cost);
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -12498,7 +12534,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "GcBif1 dispatched a non-1-arity BIF"
         );
         let av = eval_operand(a, self.process)?;
-        match self.bif_table.dispatch(*bif, &[av]) {
+        let bif_args = [av];
+        // K3 Gap B: a size-proportional gc_bif (e.g. `length/1`, which erlc
+        // emits as a `gc_bif1` guard BIF) charges via its `cost_fn` over the
+        // live args -- so a `length` over a large list paces the scheduler.
+        // Flat-cost gc_bifs charge their static cost. OTP charges the BIF's
+        // reductions on the gc_bif path the same as the call_ext path; the
+        // gc_bif opcode's own baseline 1 is charged separately in the dispatch
+        // loop. Charged before dispatch (OTP `BUMP_REDS` runs whether the BIF
+        // succeeds or raises).
+        let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
+        self.process.charge_reductions(scaled_cost);
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -17392,6 +17439,17 @@ struct ExecStateSnapshot<'a> {
     /// target `Process` at the entry point. `None` when no GC reach is available
     /// (constructed-unit dispatch); the GC key degrades to `undefined` then.
     gc_info: Option<&'a dreamvm_process::GcInfoSnapshot>,
+    /// Live cumulative reduction count for the `reductions` key, computed at the
+    /// entry point as `proc.reductions + (SLOT_BUDGET - fcalls).max(0)` -- the
+    /// cumulative slot-folded counter plus the in-flight spend of the current
+    /// slot. This mirrors OTP's `rp->reds + erts_current_reductions(c_p, rp)`
+    /// (`erl_bif_info.c` ERTS_PI_IX_REDUCTIONS): a `self()` read must reflect
+    /// work charged within the current slot, not just the last boundary fold.
+    /// Without it, a `process_info(self(), reductions)` read inside a tight loop
+    /// returns the stale previous-boundary value (K3 Gap B made this observable:
+    /// a size-proportional BIF charges hundreds of reductions mid-slot that an
+    /// unbracketed self-read would miss). `None` for constructed-unit dispatch.
+    live_reductions: Option<u64>,
 }
 
 fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Option<Term> {
@@ -17403,6 +17461,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
         y_top,
         catch_depth,
         gc_info,
+        live_reductions,
     } = *state;
     // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
     // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
@@ -17563,6 +17622,21 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
                 key.clone(),
                 Term::int(catch_depth as i64),
             ]))
+        }
+        "reductions" => {
+            // `{reductions, N}` -- total reductions since spawn. For a `self()`
+            // read, OTP returns `rp->reds + erts_current_reductions(c_p, rp)`
+            // (`erl_bif_info.c` ERTS_PI_IX_REDUCTIONS): the cumulative counter
+            // PLUS the in-flight spend of the current slot. DREAM's cross-process
+            // path (process.rs) reads only the slot-folded `proc.reductions`,
+            // which omits the current slot -- so a `self()` read inside a tight
+            // loop would return the stale previous-boundary value. The snapshot
+            // carries `live_reductions = proc.reductions + (SLOT_BUDGET -
+            // fcalls)`, making the self-read reflect work charged this slot. K3
+            // Gap B made this observable: a size-proportional BIF charges
+            // hundreds of reductions mid-slot. `None` only for constructed-unit
+            // dispatch (no proc-ctx); fall through to `undefined` then.
+            live_reductions.map(|reds| Term::tuple(vec![key.clone(), Term::int(reds as i64)]))
         }
         "label" => {
             // `{label, Term | undefined}` -- the process label set by

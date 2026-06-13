@@ -179,8 +179,11 @@ pub struct ExtBifEntry {
     pub function: &'static str,
     /// The function arity.
     pub arity: u32,
-    /// Reduction cost charged to the calling process.
+    /// Static reduction cost charged to the calling process.
     pub cost: u32,
+    /// Optional size-proportional cost function (K3 Gap B); see
+    /// [`dreamvm_error::BifRegistration::cost_fn`].
+    pub cost_fn: Option<dreamvm_error::BifCostFn>,
     /// The BIF body function pointer (via per-arity shim).
     pub func: BifFn,
 }
@@ -294,6 +297,7 @@ impl BifTable {
                 function: reg.function,
                 arity: reg.arity,
                 cost: reg.cost,
+                cost_fn: reg.cost_fn,
                 func: reg.func,
             });
         }
@@ -433,6 +437,10 @@ impl BifTable {
                 function,
                 arity,
                 cost,
+                // The runtime/test `extend` tuple API carries no DSL cost; a
+                // size-proportional cost is authored via `#[bif(cost = "...")]`
+                // and arrives through inventory, not `extend`.
+                cost_fn: None,
                 func,
             });
         }
@@ -470,6 +478,10 @@ impl BifTable {
                 function,
                 arity,
                 cost,
+                // The runtime/test `extend` tuple API carries no DSL cost; a
+                // size-proportional cost is authored via `#[bif(cost = "...")]`
+                // and arrives through inventory, not `extend`.
+                cost_fn: None,
                 func,
             });
         }
@@ -504,6 +516,7 @@ impl BifTable {
                 function: e.function,
                 arity: e.arity,
                 cost: e.cost,
+                cost_fn: e.cost_fn,
                 func: e.func,
             })
         } else {
@@ -514,6 +527,7 @@ impl BifTable {
                 function: e.function,
                 arity: e.arity,
                 cost: e.cost,
+                cost_fn: e.cost_fn,
                 func: e.func,
             })
         }
@@ -667,8 +681,10 @@ pub struct BifEntryView<'a> {
     pub function: &'a str,
     /// The function arity.
     pub arity: u32,
-    /// Reduction cost.
+    /// Static reduction cost.
     pub cost: u32,
+    /// Optional size-proportional cost function (K3 Gap B).
+    pub cost_fn: Option<dreamvm_error::BifCostFn>,
     /// The BIF body function pointer.
     pub func: BifFn,
 }

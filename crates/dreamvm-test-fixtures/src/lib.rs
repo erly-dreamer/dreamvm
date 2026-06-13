@@ -764,6 +764,10 @@ static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.bea
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
 
+// K3 Gap B: size-proportional BIF reduction-cost differential probe.
+// Source: sources/bif_reduction_cost.erl. OTP version: 29.0.1.
+static BIF_REDUCTION_COST_BEAM: &[u8] = include_bytes!("../fixtures/bif_reduction_cost.beam");
+
 /// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
 /// OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
 static SYSTEM_MONITOR_LARGE_HEAP_BEAM: &[u8] =
@@ -1084,6 +1088,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
+        "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_event" => OTP_GEN_EVENT_BEAM,
@@ -1149,6 +1154,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "b1b_sup_app",
         "b1b_teardown_app",
         "b1b_teardown_driver",
+        "bif_reduction_cost",
         "bignum_arith",
         "bignum_inline",
         "bignum_literal",
