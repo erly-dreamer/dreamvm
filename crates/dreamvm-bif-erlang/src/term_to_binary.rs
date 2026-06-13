@@ -881,12 +881,9 @@ mod tests {
     // Pid / Ref / Port roundtrip
     //
     // OTP's ETF spec (erl_ext_dist) defines wire tags for all three identity
-    // types. DREAM's dreamvm-etf crate supports Pid and Ref encode/decode;
-    // Port encoding is explicitly deferred (see `dreamvm-etf/src/conv.rs`
-    // `Repr::Port => Err(UnsupportedTermShape { reason: ... })`).
-    //
-    // These tests lock the current behaviour: Pid and Ref round-trip cleanly;
-    // Port is ignored with a documented reason so the PM can route a fix.
+    // types. DREAM's dreamvm-etf crate encodes/decodes all three: Pid via
+    // NEW_PID_EXT (88), Ref via NEWER_REFERENCE_EXT (90), Port via
+    // V4_PORT_EXT (120). These tests lock the BIF-surface round-trip.
     // -----------------------------------------------------------------------
 
     /// A test `Pid` term (`nonode@nohost`, id=1, serial=0, creation=0).
@@ -938,22 +935,43 @@ mod tests {
         assert_eq!(out, r, "Ref must survive term_to_binary -> binary_to_term");
     }
 
+    /// A Port (e.g. from `open_port/2`) must survive the BIF round-trip.
+    /// OTP: `V4_PORT_EXT` tag (120) in erl_ext_dist -- node atom + u64 id +
+    /// u32 creation. Golden bytes are the OTP-29.0.1 differential for a port
+    /// `#Port<0.7>` on `nonode@nohost` (id=7, creation=0), probed via
+    /// `term_to_binary(Port)` against the pinned OTP.
     #[test]
-    #[ignore = "Port encoding is not yet supported by dreamvm-etf (conv.rs: \
-                Repr::Port -> Err(UnsupportedTermShape)); deferred until \
-                dreamvm-port wire integration lands. OTP: V4_PORT_EXT (120) \
-                in erl_ext_dist."]
     fn round_trip_port() {
-        // Port encode/decode deferred: dreamvm-etf conv.rs returns
-        // `UnsupportedTermShape` for `Repr::Port`. When this is fixed, the
-        // test should just pass -- remove the `#[ignore]` at that point.
         let port = test_port();
         let bin = bif_term_to_binary_1_inner(port.clone()).unwrap();
+        let ReprView::Binary(bytes) = bin.view() else {
+            panic!("term_to_binary must return a binary");
+        };
+        // OTP-29.0.1 golden for #Port<0.7> on nonode@nohost (creation 0).
+        // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
+        // (SMALL_ATOM_UTF8_EXT 119, len 13, "nonode@nohost") | u64-BE id |
+        // u32-BE creation.
+        let mut expected: Vec<u8> = vec![131, 120, 119, 13];
+        expected.extend_from_slice(b"nonode@nohost");
+        expected.extend_from_slice(&7u64.to_be_bytes()); // id = 7
+        expected.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
+        assert_eq!(bytes, expected, "V4_PORT_EXT bytes must match OTP exactly");
         let out = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(
             out, port,
             "Port must survive term_to_binary -> binary_to_term"
         );
+    }
+
+    #[test]
+    fn round_trip_port_inside_tuple() {
+        // A Port embedded in a tuple round-trips: locks that the ETF codec
+        // handles Ports recursively (e.g. an `{ok, Port}` reply).
+        let port = test_port();
+        let tup = Term::tuple(vec![atom("ok"), port]);
+        let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
+        let out = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(out, tup);
     }
 
     #[test]

@@ -141,7 +141,7 @@ The *Now*-adjacent slice behind the two keystones; full detail in
    incompatibilities Gate 1 must surface (`process_limit`/`port_limit`
    defaults, `BangOpResult::Badsig` drop, `erlang:send/2` for ports,
    `Inspect.Reference` non-ASCII, the dispatch-shim `catch_unwind` /
-   hard-`assert!` resilience gaps, ETF Port encoding), then the larger
+   hard-`assert!` resilience gaps), then the larger
    surfaces (`release_handler`/relup, distributed applications, `re:`
    PCRE2, password hashing, mTLS residuals).
 6. **Build the missing perf rigs** (Phoenix-under-load, distribution

@@ -937,18 +937,33 @@ mod tests {
 
     /// Port terms round-trip through `term_to_binary` / `binary_to_term`.
     /// Emits V4_PORT_EXT (tag 120) via erly-etf.
-    /// OTP source: `erts/emulator/beam/external.c` enc/dec_term port path.
+    /// OTP source: `erts/emulator/beam/external.c` enc/dec_term port path
+    /// (`case PORT_DEF: *ep++ = V4_PORT_EXT; ... enc_atom(sysname); put_int64(number);
+    /// put_int32(creation)`).
+    ///
+    /// The golden byte vector is the OTP-29.0.1 differential. A port
+    /// `#Port<0.5>` on `nonode@nohost` (id=5, creation=0) yields exactly:
+    /// `[131, 120, 119,13,"nonode@nohost", 0,0,0,0,0,0,0,5(u64 id), 0,0,0,0(u32 creation)]`.
+    /// Probed via `mise exec -- erl -noshell` against the pinned OTP:
+    /// `term_to_binary(lists:last(erlang:ports()))` after opening a few ports.
+    /// V4_PORT_EXT layout: tag(1) + node atom + u64-BE id + u32-BE creation.
     #[test]
     fn round_trip_port() {
         use dreamvm_term::Port as DreamPort;
         use erly_symbols::{Atom as ErlAtom, Port as ErlPort};
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
-        let erl_port = ErlPort::new(node, 99u64, 1u32);
+        let erl_port = ErlPort::new(node, 5u64, 0u32);
         let term = Term::port(DreamPort::new(erl_port));
         let bytes = term_to_binary(&term).unwrap();
-        // Version prefix (131) + V4_PORT_EXT tag (120)
-        assert_eq!(bytes[0], 131, "missing ETF version prefix");
-        assert_eq!(bytes[1], 120, "expected V4_PORT_EXT tag 120");
+        // OTP-29.0.1 golden for #Port<0.5> on nonode@nohost (creation 0).
+        // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
+        // (SMALL_ATOM_UTF8_EXT 119, len 13, "nonode@nohost") | u64-BE id |
+        // u32-BE creation.
+        let mut expected: Vec<u8> = vec![131, 120, 119, 13];
+        expected.extend_from_slice(b"nonode@nohost");
+        expected.extend_from_slice(&5u64.to_be_bytes()); // id = 5
+        expected.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
+        assert_eq!(bytes, expected, "V4_PORT_EXT bytes must match OTP exactly");
         let decoded = binary_to_term(&bytes).unwrap();
         assert_eq!(decoded, term, "Port round-trip via term_to_binary");
     }

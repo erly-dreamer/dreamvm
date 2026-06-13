@@ -238,8 +238,8 @@ Detailed entries live in `docs/process/backlog.md`. The clusters:
   `function_exported`, `load_nif` honest error, `error/3` EEP-54,
   `get_stacktrace`, `statistics/1`, `set_cookie` + `get_cookie`,
   `node/0`, `nodes/{0,1}`, `term_to_binary` registered node name +
-  real `[compressed]`, `binary_to_term [safe]` enforcement, ETF
-  Port encoding, `phash2` for Funs / Resources / Refs.
+  real `[compressed]`, `binary_to_term [safe]` enforcement,
+  `phash2` for Funs / Resources / Refs.
 - **Stdlib BIFs.** `lists:sort/2`, `merge/3`, `umerge/3`,
   `filtermap/2`, `zipwith/{3,4}`; `maps:iterator/{1,2}`,
   `maps:next/1`, `maps:merge_with/3`, `intersect_with/3`,
