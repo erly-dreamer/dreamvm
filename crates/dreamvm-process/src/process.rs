@@ -1857,6 +1857,15 @@ impl Process {
     /// the `ErlMessage` struct (`erl_message.c:802`); DREAM uses a parallel
     /// `VecDeque` for the same purpose.
     pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
+        // C4 copying send (S1 seam): a message crossing into this process's
+        // mailbox is copied into the RECEIVER's arena -- OTP's `copy_struct`
+        // (`erl_message.c`), so the sender can GC its own heap independently.
+        // Under RAII the receiver arena is the calling scheduler thread's one
+        // cons pool, so `copy_into` is behaviourally `clone` (it lands green);
+        // when the C4 flip lands, the body of `copy_into` targets this
+        // process's young heap and this site is already correct. See
+        // `docs/design/c4-copying-collector.md` section 3.1.
+        let msg = msg.copy_into(&mut dreamvm_term::Arena::current());
         self.mailbox.push(msg);
         self.mailbox_tokens.push_back(token);
     }

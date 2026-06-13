@@ -664,14 +664,20 @@ intermediate state is green and shippable.
   trace needs. *Oracle: each-root-location survival fixtures (section 7) pass
   on the current GC.* Individually revertable.
 
-- **S1 -- The copy-into-arena seam (SAFE, on top of RAII).** Add
-  `Term::copy_into(&mut dest)` and the `current_arena` thread-local
-  (section 5), *while cons is still RAII-`Box`/pool-owned*. Route the message
-  send / ETS / cross-sched copies through it. With RAII still in force,
-  `copy_into` is just a `clone` that targets a specified pool -- behaviourally
-  identical to today's `clone`, so it lands green. This pre-wires every
-  cross-boundary copy site for the flip. *Oracle: green by construction
-  (copy_into == clone under RAII).*
+- **S1 -- The copy-into-arena seam (SAFE, on top of RAII). DONE.**
+  `Term::copy_into(&mut Arena)` and the `current_arena` thread-local landed in
+  `dreamvm-term` (`src/arena.rs`): `Arena` is a zero-sized destination handle
+  (`Arena::current()`) in the RAII era, `copy_into` enters a `current_arena`
+  scope then performs the RAII `clone` -- behaviourally `clone`, green by
+  construction. The three cross-boundary copy sites are routed through it:
+  message send (`Process::push_with_token` -- the OTP `copy_struct` point every
+  send path funnels through), ETS (`Table::insert_one` table-owned copy +
+  `Table::lookup` reader-arena copy-out), and the cross-scheduler transient
+  (`route_send`'s `CrossSchedSignal::Send` message). The S3 flip is now a
+  change to `copy_into`'s body alone + `cons_alloc` consulting `current_arena`,
+  not a hunt across the codebase. *Oracle: green by construction
+  (copy_into == clone under RAII) -- the differential, ETS, and
+  message-passing suites pass unchanged.*
 
 - **S2 -- The Region + Cheney kernel (UNSAFE, behind `unsafe-arena`, NOT yet
   wired).** Build `Region`, `evacuate`, the forwarding mark, the two-cursor

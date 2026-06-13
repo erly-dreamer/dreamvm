@@ -45,6 +45,11 @@
 //!
 //! Resources rank with refs. See `term::term_rank` for the full mapping.
 
+/// C4 copying-collector S1 -- the copy-into-arena seam (`Arena` +
+/// `Term::copy_into` + the `current_arena` thread-local). SAFE, RAII-era;
+/// `copy_into` is behaviourally `clone` until the S3 ownership flip. See
+/// `docs/design/c4-copying-collector.md` (S1).
+mod arena;
 mod atom_index;
 mod bif_ref;
 pub mod binary_builder;
@@ -66,6 +71,7 @@ pub mod resource;
 mod tagged;
 mod term;
 
+pub use arena::Arena;
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags};

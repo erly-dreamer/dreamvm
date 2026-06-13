@@ -143,7 +143,7 @@ use dreamvm_process::{
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{Pid, Port, Ref, ReprOwned, ReprView, Term};
+use dreamvm_term::{Arena, Pid, Port, Ref, ReprOwned, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -873,9 +873,15 @@ fn route_send(
         // At N=1 there is no outbox, so this is always `false`.
         let is_local_node = target.node() == table.local_node();
         if is_local_node && !table.home_is_local(target) {
+            // C4 copying-collector S1 seam: the message shipped to a sibling
+            // scheduler's inbox is a TRANSIENT owned copy, not yet in any
+            // process's arena (`c4-copying-collector.md` section 3.1). The
+            // receiver re-copies it into the target process's arena on delivery
+            // (via `push_with_token`). Under RAII `copy_into` is behaviourally
+            // `clone`; the seam pre-wires the transient-form copy for S3/S5.
             let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
                 target: (*p).clone(),
-                msg: msg.clone(),
+                msg: msg.copy_into(&mut Arena::current()),
             });
             if routed {
                 return Ok(msg);

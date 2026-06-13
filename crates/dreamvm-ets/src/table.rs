@@ -53,7 +53,7 @@ use std::sync::RwLock;
 
 use num_bigint::BigInt as NumBigInt;
 
-use dreamvm_term::{Pid, ReprView, ReprViewMut, Term};
+use dreamvm_term::{Arena, Pid, ReprView, ReprViewMut, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::error::EtsError;
@@ -567,6 +567,14 @@ impl Table {
     /// - `erl_db_hash.c::db_put_hash` (hash backend, lines 900-1000).
     /// - `erl_db_tree.c::db_put_tree` (AVL backend, lines 700-800).
     pub(crate) fn insert_one(&self, obj: Term) -> Result<i64, EtsError> {
+        // C4 copying-collector S1 seam: an ETS table is off-heap w.r.t. any
+        // process's collectable arena, so an inserted object is copied into a
+        // TABLE-OWNED, GC-independent arena -- OTP's `erts_db_alloc` +
+        // `copy_struct` on insert. Under RAII the destination is the calling
+        // thread's one cons pool, so `copy_into` is behaviourally `clone`; when
+        // the C4 flip lands this becomes the table-owned `Box`-RAII copy. See
+        // `docs/design/c4-copying-collector.md` section 3.3.
+        let obj = obj.copy_into(&mut Arena::current());
         let key = self.extract_key(&obj)?.clone();
         let ttype = self.options.table_type;
         let mut guard = self.inner.write().unwrap();
@@ -626,12 +634,19 @@ impl Table {
     /// - `erl_db_hash.c::db_get_hash` (lines 800-850).
     /// - `erl_db_tree.c::db_get_tree` (lines 600-650).
     pub(crate) fn lookup(&self, key: &Term) -> Vec<Term> {
+        // C4 copying-collector S1 seam: a lookup copies the table-owned objects
+        // back into the LOOKING-UP process's arena -- OTP's `copy_struct` out
+        // on `ets:lookup`, so the reader can GC them as its own. Under RAII the
+        // destination is the calling thread's one cons pool, so `copy_into` is
+        // behaviourally `clone`. See `c4-copying-collector.md` section 3.3.
+        let mut arena = Arena::current();
+        let copy_out = |objs: &Vec<Term>| objs.iter().map(|o| o.copy_into(&mut arena)).collect();
         let guard = self.inner.read().unwrap();
         match &*guard {
-            TableBackend::Hash(map) => map.get(key).cloned().unwrap_or_default(),
+            TableBackend::Hash(map) => map.get(key).map(copy_out).unwrap_or_default(),
             TableBackend::BTree(map) => map
                 .get(&OrderedKey(key.clone()))
-                .cloned()
+                .map(copy_out)
                 .unwrap_or_default(),
         }
     }
