@@ -2213,3 +2213,132 @@ fixture = "bitstring_badarg"
 function = "nibble_pair_is_binary"
 args = ["6", "6"]
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# json_decode_unicode fixture: bit-binary arc closing proof -- json:decode/1
+# and json:encode/1 on non-ASCII UTF-8 inputs.
+#
+# `json.beam` is pure Erlang (OTP 27+, stdlib-8.0) and uses binary
+# pattern matching throughout.  Two paths are exercised:
+#
+# 1. `\uXXXX` escape sequence decoding: `hex_to_int/4` converts the four
+#    hex ASCII bytes to a codepoint integer, which `escape_string/3` then
+#    appends via `<<SAcc/binary, CP/utf8>>` (binary construction with /utf8).
+#    This exercises DREAM's `bs_create_bin` utf8 segment on the output side.
+#
+# 2. Raw multi-byte UTF-8 in the JSON string: `json:do_decode_string/3`
+#    dispatches through the `utf8t/utf8s` lookup tables for lead-byte bytes
+#    0xC0-0xFF.  These are matched via `bs_match` utf8 clauses -- the bit-
+#    syntax match side.
+#
+# Surrogate pairs (U+D800..U+DBFF + U+DC00..U+DFFF) are handled by
+# `merge_surrogates/2` inside `escape_string/3`, producing a single 4-byte
+# UTF-8 sequence.  The encode/decode round-trips exercise both sides together.
+#
+# The interp oracle test pre-loads `otp/json.beam` before running this
+# fixture's entries; the harness baseline already has `otp/maps.beam`.
+# All entries use `scheduled = true` because `json:decode/1` is a cross-module
+# call: `json_decode_unicode` calls into `json.beam`, which requires the
+# scheduler's module table (`run_scheduled`) -- the plain `call_function`
+# path passes `None` for the module table and returns `undef` for cross-module
+# user-code calls (same limitation as the v0.1-v0.3 behaviour).
+#
+# All values verified against OTP 29.0.1 (mise exec -- erl -noshell):
+#   json_decode_unicode:decode_u00e9()           = <<195,169>>
+#   json_decode_unicode:decode_u4e2d()           = <<228,184,173>>
+#   json_decode_unicode:decode_u1f600_surrogate()= <<240,159,152,128>>
+#   json_decode_unicode:decode_raw_utf8_2byte()  = <<195,169>>
+#   json_decode_unicode:decode_raw_utf8_4byte()  = <<240,159,152,128>>
+#   json_decode_unicode:decode_array_of_unicode()= [<<195,169>>,<<228,184,173>>]
+#   json_decode_unicode:rt_2byte_utf8()          = true
+#   json_decode_unicode:rt_3byte_utf8()          = true
+#   json_decode_unicode:rt_4byte_emoji()         = true
+#   json_decode_unicode:decode_map_unicode_val() = <<195,169>>
+#
+# OTP sources:
+#   json:decode/1   lib/stdlib/src/json.erl:decode_value/3
+#   hex_to_int/4    lib/stdlib/src/json.erl (escape_string helper)
+#   utf8t/utf8s     lib/stdlib/src/json.erl (lookup tables for raw UTF-8)
+#   merge_surrogates lib/stdlib/src/json.erl (surrogate pair handling)
+#   json:encode/1   lib/stdlib/src/json.erl:encode_value/2
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "json_decode_unicode_u00e9_escape"
+fixture = "json_decode_unicode"
+function = "decode_u00e9"
+args = []
+expected_value = "<<195,169>>"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_u4e2d_escape"
+fixture = "json_decode_unicode"
+function = "decode_u4e2d"
+args = []
+expected_value = "<<228,184,173>>"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_u1f600_surrogate_pair"
+fixture = "json_decode_unicode"
+function = "decode_u1f600_surrogate"
+args = []
+expected_value = "<<240,159,152,128>>"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_raw_utf8_2byte"
+fixture = "json_decode_unicode"
+function = "decode_raw_utf8_2byte"
+args = []
+expected_value = "<<195,169>>"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_raw_utf8_4byte"
+fixture = "json_decode_unicode"
+function = "decode_raw_utf8_4byte"
+args = []
+expected_value = "<<240,159,152,128>>"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_array_of_unicode"
+fixture = "json_decode_unicode"
+function = "decode_array_of_unicode"
+args = []
+expected_value = "[<<195,169>>,<<228,184,173>>]"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_rt_2byte_utf8"
+fixture = "json_decode_unicode"
+function = "rt_2byte_utf8"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_rt_3byte_utf8"
+fixture = "json_decode_unicode"
+function = "rt_3byte_utf8"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_rt_4byte_emoji"
+fixture = "json_decode_unicode"
+function = "rt_4byte_emoji"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_decode_unicode_map_unicode_val"
+fixture = "json_decode_unicode"
+function = "decode_map_unicode_val"
+args = []
+expected_value = "<<195,169>>"
+scheduled = true

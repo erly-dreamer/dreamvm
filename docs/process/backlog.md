@@ -140,9 +140,7 @@ remaining work items.
 
 - **Bit-level binary residuals.** The `Repr::BitBinary` representation
   is built (see `docs/design/bit-level-binary-representation.md`).
-  Remaining: a json-non-ASCII bit-syntax correctness sweep (probed clean
-  in isolation; see the `json` module entry) and the zero-copy-send perf
-  follow-on below.
+  Remaining: the zero-copy-send perf follow-on below.
 - **Refc-binary repr / zero-copy send -- bit-binary chunk 6.** The
   `BitBinary` `Arc<[u8]>` backing serves this; binary cloning on send is
   a measured Phoenix HTML broadcast cost. Perf follow-on, behind a
@@ -320,23 +318,6 @@ remaining work items.
   without crashing); native coverage support is the remaining work.
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
-- `json` module (OTP 27+, `stdlib/src/json.erl`) -- pure Erlang,
-  auto-loads. No BIF gaps: `json:encode/1` and `json:decode/1` are
-  pure Erlang using binary pattern matching. Probed against OTP 29:
-  non-ASCII UTF-8 inputs (multibyte, emoji, `\uXXXX` escapes) all
-  decode correctly in isolation. Correctness on DREAM depends on
-  DREAM's bit-syntax (binary pattern matching) interpreter, not on
-  `dreamvm-bif-jiffy`. The sweep hypothesis ("json:decode non-ASCII
-  may block on bit-level repr") was probed: the `json` module itself
-  is correct; any failure would manifest as a bit-syntax interpreter
-  gap, not a jiffy BIF gap. The bit-level binary repr it was CONTINGENT
-  on has landed (bit-binary chunks 1-5; see
-  `docs/design/bit-level-binary-representation.md` Status header).
-  **Residual:** commit a json-module `.beam` differential fixture
-  exercising non-ASCII decode (multibyte UTF-8, emoji, `\uXXXX`) against
-  OTP 29 to nail the sweep down -- the only open thread of the
-  bit-binary arc.
-
 ### Stdlib coverage gaps (2026-06-12)
 
 First-pass sweep: OTP 29.0.1 exports cross-checked against DREAM's

@@ -188,6 +188,14 @@ fn interp_oracle_passes() {
         let entries = &by_fixture[fixture_name];
 
         let mut harness = Harness::new();
+        // Some fixtures call into OTP stdlib modules not in the harness baseline
+        // (otp/lists and otp/maps). Load extras before the fixture so CallExt
+        // dispatch resolves them at call time without a code-path lookup.
+        if fixture_name == "json_decode_unicode" {
+            harness
+                .load_fixture("otp/json")
+                .expect("otp/json.beam must load for json_decode_unicode fixture");
+        }
         harness
             .load_fixture(fixture_name)
             .unwrap_or_else(|e| panic!("load_fixture({fixture_name:?}) failed: {e}"));
