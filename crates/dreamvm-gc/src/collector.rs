@@ -159,6 +159,42 @@ impl Default for Region {
     }
 }
 
+/// Recover a `&Region` from the type-erased `*mut ()` the scheduler arena seam
+/// installs (`ProcessHeap::young_region_ptr` -> `set_current_arena`), and report
+/// whether it has handed out no cells.
+///
+/// This is the deref side of the arena seam (C4 S3a' / S3b): `dreamvm-term`
+/// (layer 4) cannot name `Region` (layer 6), so the installed `current_arena`
+/// pointer is opaque there; the concrete type is re-derived HERE, in the crate
+/// that owns `Region`, exactly as the design section 5 specifies ("the deref
+/// lives in `dreamvm-gc` which can name `Region`"). The S3b flip's
+/// `cons_alloc`-consults-`current_arena` path will recover the `Region` the same
+/// way to bump it.
+///
+/// At S3a' it backs the slot-stable-arena precondition test
+/// (`boxed_young_region_survives_table_rehash`): after a `ProcessTable` rehash,
+/// the installed pointer must still deref to the live (empty) boxed `Region`.
+///
+/// # Safety / contract
+///
+/// `ptr` MUST be a pointer returned by `ProcessHeap::young_region_ptr` for a
+/// `ProcessHeap` that is still alive (the boxed `Region` has not been dropped).
+/// The boxed `Region`'s heap address is stable across a `Process` move, so a
+/// pointer captured before a table rehash is still valid after it -- which is
+/// the property this function exists to check. The caller holds the only `&mut`
+/// to that process this slot (`ProcessHeap` is `Send + !Sync`), so the shared
+/// borrow taken here does not alias a live `&mut Region`.
+#[cfg(feature = "unsafe-arena")]
+pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
+    assert!(!ptr.is_null(), "arena pointer must be non-null");
+    // SAFETY: by the contract `ptr` addresses a live, boxed `Region` minted by
+    // `ProcessHeap::young_region_ptr`; the boxed allocation is move-stable, so
+    // the pointer is valid here. We take a shared borrow for a read-only query
+    // and do not retain it past the call.
+    let region: &Region = unsafe { &*(ptr as *const Region) };
+    region.is_empty()
+}
+
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
 /// [`ConsPtr`]. The `MOVE_CONS` analogue (design section 2.2 step 4):
 ///

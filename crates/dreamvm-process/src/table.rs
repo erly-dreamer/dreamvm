@@ -2983,6 +2983,78 @@ mod tests {
         assert_eq!(proc.status, ProcessStatus::Runnable);
     }
 
+    /// C4 copying-collector S3a' -- the slot-stable-arena precondition the S3b
+    /// flip rests on (`docs/design/c4-copying-collector.md` section 8.1).
+    ///
+    /// The flip will make `cons_alloc` deref the `*mut Region` installed at
+    /// context-IN for every cons allocation in the running process's slot. That
+    /// pointer comes from `ProcessHeap::young_region_ptr`, and `Process` lives
+    /// by value, inline, in `ProcessTable.processes: HashMap<ErlPid, Process>`
+    /// (ADR 0014). A mid-slot `spawn` inserts into that `HashMap` synchronously
+    /// (the spawn BIFs reach `processes.insert` inside the dispatch block), and
+    /// an insert that crosses the load-factor threshold rehashes and *relocates
+    /// every entry* -- including the running `Process`.
+    ///
+    /// The original S3a stored the young `Region` INLINE, so a rehash would
+    /// dangle the installed pointer -- a use-after-move the very next
+    /// `Term::cons` would hit (the blocker section 8.1 recorded). S3a' boxes the
+    /// `Region` (`Box<Region>` on `ProcessHeap`): the heap allocation is
+    /// move-stable, so relocating the `Process` memcpies the `Box`'s pointer but
+    /// leaves the boxed `Region` exactly where it was. This test PROVES that:
+    /// capture a process's `young_region_ptr`, force the table to rehash by
+    /// spawning enough siblings to cross the load factor, then assert the
+    /// pointer is unchanged AND still derefs to the same (still-empty) region.
+    ///
+    /// Without the `Box` this fails (the address moves with the rehashed
+    /// `Process`); with it, the boxed arena is genuinely slot-stable.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn boxed_young_region_survives_table_rehash() {
+        let mut t = table();
+
+        // Spawn the process whose arena pointer we will pin.
+        let pinned = t.spawn(SpawnOpts::default());
+        let pinned_ptr = t
+            .get_mut(&pinned)
+            .expect("pinned process present")
+            .heap
+            .young_region_ptr();
+        assert!(
+            !pinned_ptr.is_null(),
+            "a fresh boxed region has a real address"
+        );
+
+        // The table starts at capacity 0 (`HashMap::new`), so spawning a few
+        // hundred siblings forces multiple rehashes -- the exact mid-slot
+        // `processes.insert` that relocates the running `Process` inline. If the
+        // arena were inline, `pinned`'s region would move with it.
+        for _ in 0..512 {
+            t.spawn(SpawnOpts::default());
+        }
+
+        // The pinned process moved in the bucket array (its inline fields have
+        // new addresses), but the BOXED region did not: its heap allocation is
+        // where it was minted.
+        let after_ptr = t
+            .get_mut(&pinned)
+            .expect("pinned process still present after rehash")
+            .heap
+            .young_region_ptr();
+        assert_eq!(
+            pinned_ptr, after_ptr,
+            "the boxed young Region's address must survive a ProcessTable rehash \
+             (the slot-stable-arena precondition for the S3b flip)"
+        );
+
+        // The pointer still derefs to a live, empty region (inert with the flip
+        // OFF). We round-trip it through the gc crate's typed deref, proving the
+        // address names a usable `Region`, not a dangling box.
+        assert!(
+            dreamvm_gc::region_is_empty_via_ptr(after_ptr),
+            "the slot-stable pointer must deref to the live (empty) boxed region"
+        );
+    }
+
     /// ADR 0015 C6: an in-process host minting self-pids from the table's
     /// shared `Arc<PidGenerator>` must never collide with a table-spawned pid.
     ///

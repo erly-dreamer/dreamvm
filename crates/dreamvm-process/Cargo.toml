@@ -6,6 +6,16 @@ publish.workspace = true
 license.workspace = true
 description = "Spawn / link / monitor / exit / hibernate process lifecycle; PID identity wraps erly_symbols::Pid"
 
+[features]
+default = []
+# C4 copying-collector arena passthrough (ADR 0009 perf gate). Forwards to
+# `dreamvm-gc/unsafe-arena` so the per-process young `Region` field exists on
+# `ProcessHeap`. Enables the rehash-survival test that proves the boxed-arena
+# pointer (`young_region_ptr`) stays valid across a `ProcessTable` rehash --
+# the slot-stable-arena precondition the S3b flip rests on (section 8.1
+# option B). Default OFF; inert with the flip OFF (the live VM is unchanged).
+unsafe-arena = ["dreamvm-gc/unsafe-arena"]
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }

@@ -54,7 +54,7 @@ mod rootset;
 mod stats;
 
 #[cfg(feature = "unsafe-arena")]
-pub use collector::{Region, cheney_collect, evacuate};
+pub use collector::{Region, cheney_collect, evacuate, region_is_empty_via_ptr};
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
 
 /// Context-OUT: clear the calling scheduler thread's `current_arena` (C4 S3a).

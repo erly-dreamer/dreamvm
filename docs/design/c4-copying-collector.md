@@ -2,21 +2,27 @@
 
 Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), **S2 (the isolated
 Cheney kernel -- `Region` / `evacuate` / the two-cursor scan / `bulk_reclaim`,
-behind `unsafe-arena`, Miri-gated, NOT yet wired)**, and **S3a (the scheduler
+behind `unsafe-arena`, Miri-gated, NOT yet wired)**, **S3a (the scheduler
 arena seam -- each `ProcessHeap` owns a per-process young `Region`, the scheduler
 sets/clears the `current_arena` thread-local on context-IN/OUT; SAFE + INERT
-with the flip OFF) are LANDED**. **S3b (the atomic cons-ownership flip +
-boxed-trace reclamation) is BLOCKED**: the slot-stable-arena precondition
-section 5 assumes is false on DREAM's by-value `ProcessTable` -- a mid-slot
-`spawn` rehashes the inline-`Process` `HashMap` and moves the running process,
-dangling the installed `*mut Region`. The fix needs an ADR-0014-preserving
-stable-address home for the young `Region` (a `Box<Region>`, or moving the arena
-onto the slot-stable `Task`); see section 8.1. The S3-attempt-1 findings, the
-corrected S3a/S3b sequencing, and the S3b-attempt blocker are recorded under
-section 8 / 8.1. The collector stays gated (default OFF, S2-isolated); no unsound flip
-has landed -- S3a is behaviour-identical (the per-process `Region` is allocated
-but unused; the RAII cons path is unchanged). The enabling representation
-(N3 step 4, ADR 0013)
+with the flip OFF)**, and **S3a' (the slot-stable-arena prerequisite -- the
+young `Region` is now `Box<Region>` so its address survives a `ProcessTable`
+rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b (the atomic
+cons-ownership flip + boxed-trace reclamation) remains DEFERRED, but the section-8.1
+blocker is now CLEARED**: option B landed and is verified -- a rehash-survival
+test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
+installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
+deref-checks the pointee via `dreamvm_gc::region_is_empty_via_ptr`); the same
+test fails by construction with an inline `Region` (the address moves), so the
+`Box` is load-bearing, not cosmetic. What blocks the flip *now* is no longer a
+correctness contradiction -- it is the remaining scope: the flip is an
+indivisible heap-model rewrite (findings 1-3 below), and its `cons_alloc`-bumps-
+the-`Region` step hits a fresh layering seam (`cons_alloc` is layer-4
+`dreamvm-term`, which cannot name the layer-6 `dreamvm-gc::Region`). See section
+8.1's "Remaining scope" addendum. The collector stays gated (default OFF,
+S2-isolated); no unsound flip has landed -- S3a/S3a' are behaviour-identical (the
+per-process `Region` is allocated but unused; the RAII cons path is unchanged).
+The enabling representation (N3 step 4, ADR 0013)
 and the allocation substrate (the C4 slab pool, default-on) are both LANDED;
 this doc specifies the collection half -- the whole-VM ownership flip
 from RAII-owned cons cells to a GC-owned young heap with a real reachability
@@ -837,22 +843,44 @@ S3a; findings 2 + 3 remain S3b's coupled work):
   arena round-trip + per-process + inert seam tests (Miri-green under the
   feature) + the full `cargo test --workspace` differential suite unchanged
   (behaviour-identical).*
+- **S3a' -- The slot-stable-arena prerequisite (SAFE, INERT, `dreamvm-gc` +
+  `dreamvm-process`). DONE (section 8.1 option B).** `ProcessHeap.young_region`
+  became `Box<Region>` (heap-indirect the *arena only*, not the `Process`), so
+  the boxed `Region`'s heap allocation is move-stable: a `ProcessTable` rehash or
+  a migration-via-inbox `Process` move memcpies the `Box`'s 8-byte pointer and
+  leaves the `Region` where it was. `young_region_ptr` now returns
+  `&raw mut *self.young_region` (the heap address), and a new
+  `dreamvm_gc::region_is_empty_via_ptr` is the typed deref side
+  (`dreamvm-term` cannot name `Region`; the gc crate re-derives it). The
+  load-bearing test (`dreamvm-process::boxed_young_region_survives_table_rehash`,
+  behind a `dreamvm-process/unsafe-arena` passthrough) pins a process's arena
+  pointer, spawns enough siblings to cross the `HashMap` load factor (forcing the
+  exact mid-slot `processes.insert` rehash the blocker named), and asserts the
+  pointer is unchanged + still derefs to the live empty region; reverting to an
+  inline `Region` fails it (the address moves), proving the `Box` is what makes
+  the pointer slot-stable. **INERT with the flip OFF**: `cons_alloc` still does
+  not consult `current_arena`; with `unsafe-arena` OFF the heap carries no extra
+  field, so the default build is byte-identical. This is the ADR-0014-preserving
+  fix (the PCB is still stored by value; one field gains a heap box). *Oracle:
+  the rehash-survival test (+ its inline negative control) + the full
+  `cargo test --workspace` differential suite unchanged.*
+
 - **S3b -- The cons flip + the boxed-trace reclamation TOGETHER (UNSAFE).
-  BLOCKED -- the slot-stable-arena precondition is false on the by-value
-  `ProcessTable` (section 8.1).** The intended scope was: on top of S3a, cons
+  DEFERRED -- now an indivisible heap-model rewrite, not a primitive swap (the
+  section-8.1 blocker is cleared by S3a', but the remaining scope is large; see
+  the "Remaining scope" addendum).** The intended scope: on top of S3a', cons
   `Drop` no-op / `Clone` word-copy / `cons` arena-alloc (teach `cons_alloc` to
-  consult the now-installed `current_arena` -- the deref side lives in
-  `dreamvm-gc`, which can name `Region`) / `copy_into` evacuate,
+  consult the now-slot-stable `current_arena`) / `copy_into` evacuate,
   `gc_minor`/`gc_major` Cheney scan over the per-process `Region` (S3a's field),
   AND the boxed-payload reclamation the no-op `Drop` strands (the
   section-2.2.7 boxed pass that fires `ResourceDropHook` for dead boxed heads --
   which the current snapshot filter cannot host). This couples what the roadmap
   split as S3+S4, because the no-op cons `Drop` makes the boxed pass a
-  *correctness* requirement, not a perf follow-on. **The sharp edge S3a flagged
-  for S3b turned out to be a hard blocker, not a confirmable invariant** -- the
-  installed `Region` pointer does NOT stay valid for the slot. See section 8.1.
+  *correctness* requirement, not a perf follow-on -- so the flip cannot land
+  partially and pass its gate.
 
-S2 + S3a are the banked, green, isolated outcome. S3b is blocked on section 8.1.
+S2 + S3a + S3a' are the banked, green, isolated outcome. S3b is deferred on the
+"Remaining scope" addendum to section 8.1.
 
 - **S4 -- Boxed liveness via the trace (perf, optional).** Replace the boxed
   `=:=` HashSet with the reach-set the cons trace already produces. Pure perf;
@@ -987,14 +1015,72 @@ the moment cons `Drop` becomes a no-op; it does not become shippable on its own
 ahead of the flip (a boxed-reclaim pass with cons `Drop` still freeing would be
 dead code). It rides with S3b once the arena seam is stable.
 
-**What this attempt banked:** the verification itself (the slot-stable-arena
-precondition is false, with the exact mechanism and the ADR-0014 conflict named),
-this section, and the re-sequenced plan. No code changed -- S2 + S3a remain the
-green, isolated, default-OFF state; the default build is byte-identical; nothing
-was reverted. The criterion delta is **not measured** this attempt: there is no
-flip to measure, and benching the unbuilt arena path would be fabrication. The
->=20% ADR-0009 gate is deferred to the attempt that lands the flip on a stable
-arena.
+**What the BLOCKED attempt banked:** the verification itself (the slot-stable-arena
+precondition was false, with the exact mechanism and the ADR-0014 conflict named),
+this section, and the re-sequenced plan. The criterion delta was **not measured**
+that attempt: there was no flip to measure, and benching the unbuilt arena path
+would be fabrication.
+
+#### Section 8.1 (continued): option B landed (S3a') -- the blocker is CLEARED
+
+A follow-on pass (2026-06-13) landed **option B**: `young_region: Box<Region>`
+on `ProcessHeap`, `young_region_ptr` returning the heap `Region`'s address
+(`&raw mut *self.young_region`), and `dreamvm_gc::region_is_empty_via_ptr` as the
+typed deref side. The decisive verification is the rehash-survival test
+(`dreamvm-process::boxed_young_region_survives_table_rehash`): it forces the exact
+mid-slot `HashMap` rehash the blocker named and asserts the installed pointer is
+unchanged. As a negative control, reverting the field to an inline `Region` makes
+the same test fail (`left != right`, the address moving from one bucket-array slot
+to another) -- so the `Box` is genuinely what makes the pointer slot-stable, not
+incidental. Migration-via-inbox (ADR 0014) is covered by the same reasoning: the
+pointer is live only *within* a slot (installed at context-IN, cleared at
+context-OUT), migration is a by-value `Process` move at a *slot boundary*, and a
+`Box`'s pointee is move-stable regardless. The change is SAFE + INERT with the
+flip OFF (the default build is byte-identical) and preserves ADR 0014 (the PCB is
+still stored by value; only one of its fields gains a heap box -- the lock-free
+per-instruction `get_mut` still hands back `&mut Process` from the inline slot).
+
+#### Remaining scope -- why S3b is DEFERRED even with the blocker cleared
+
+S3a' removes the *correctness contradiction* (the dangling pointer). It does not
+shrink S3b to "swap three primitives." Two facts make the flip an indivisible
+heap-model rewrite that cannot land green incrementally:
+
+1. **A fresh layering seam: `cons_alloc` cannot name `Region`.** The flip's
+   "`cons_alloc` consults `current_arena` and bumps the per-process `Region`"
+   step assumes `cons_alloc` (in `dreamvm-term::tagged`, **layer 4**) can bump a
+   `Region` (in `dreamvm-gc::collector`, **layer 6**). It cannot -- `dreamvm-term`
+   does not (and per the layer DAG must not) depend on `dreamvm-gc`. The
+   `current_arena` thread-local is a type-erased `*mut ()` precisely because of
+   this; the *deref-and-bump* must happen through a seam `dreamvm-term` owns. The
+   tractable resolution is to **move `Region` (and its `bump`/`cell_at`/
+   `bulk_reclaim`) down into `dreamvm-term::arena_kernel`** -- `Region` is only a
+   `Vec<Slab>` and `Slab`/`ConsPtr` already live there, so the type has no
+   layer-6 dependency; the Cheney scan (`evacuate`/`cheney_collect`) stays in
+   `dreamvm-gc` operating on the relocated `Region`. That move is itself a
+   non-trivial refactor of the S2 kernel + the collector tests + the heap field
+   type, and it is only the *first* of four coupled components.
+
+2. **Findings 2 + 3 make the flip atomic and large.** The moment cons `Drop`
+   becomes a global no-op (finding 2), every list death across the whole VM stops
+   reaching boxed heads, so the GC's boxed-reclamation pass must be *fully built
+   and wired* in the same flip or the VM leaks `ResourceDropHook` closes + Arc
+   decrements everywhere. And `ProcessHeap`'s `gc_minor`/`gc_major` are today a
+   snapshot-`Vec<Term>`-`=:=`-filter, not a from-space/to-space `Region` owner
+   (finding 3) -- routing them through the Cheney scan is a ground-up heap-model
+   rewrite, not a call-site change. The full ADR-0008 differential gate cannot be
+   partially satisfied: a half-flip is an unsound VM. Per the project discipline
+   ("a correct 'still deferred, here is the precise reason' beats a botched
+   flip"), the flip is left for a dedicated chunk that lands all four components
+   (the `Region` layer move, the cons primitive swap, the heap-model rewrite, the
+   boxed-reclamation pass) atomically against the differential + Miri + the
+   ADR-0009 >=20% sieve/ring criterion.
+
+The criterion delta is **still not measured**: there is no flip to bench, and
+benching the unbuilt arena bump path would be fabrication. The >=20% ADR-0009
+gate is owed by the chunk that lands the flip; S3a' is a pure plumbing/stability
+change with no allocation-path effect to measure (the `Box` is inert until the
+flip; the default build is byte-identical, so there is nothing to compare).
 
 ### Rollback story
 

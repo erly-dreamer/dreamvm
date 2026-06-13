@@ -173,25 +173,50 @@ pub struct ProcessHeap {
     ///
     /// OTP default: `u16::MAX`. See `DEFAULT_MAX_MINOR_GCS`.
     max_minor_gcs: u16,
-    /// C4 copying-collector S3a: the per-process young cons [`Region`] -- the
+    /// C4 copying-collector S3a': the per-process young cons [`Region`] -- the
     /// real arena the design (section 1.3) makes `ProcessHeap` own. The
     /// scheduler installs a pointer to this region in the `current_arena`
-    /// thread-local on context-IN (`arena_scope`), so that WHEN the S3b flip
+    /// thread-local on context-IN (`install_arena`), so that WHEN the S3b flip
     /// wires `Term::cons` to consult `current_arena`, every cons allocation in
     /// the process's slot bumps THIS region.
     ///
-    /// # Inert with the flip OFF (S3a)
+    /// # Why `Box<Region>` -- the slot-stable-arena prerequisite (S3a', section 8.1)
     ///
-    /// In the S3a state the live VM still allocates cons cells via the RAII slab
-    /// pool (`dreamvm-term::cons_pool`); this region is allocated but UNUSED --
-    /// nothing bumps it, the Cheney scan does not run over it, and the snapshot
+    /// The `Region` is heap-indirected (`Box`) so its address is **stable across
+    /// a `Process` move**. `Process` lives by value, inline, in
+    /// `ProcessTable.processes: HashMap<ErlPid, Process>` (ADR 0014's central
+    /// invariant). A mid-slot `spawn` inserts into that `HashMap` synchronously
+    /// and can rehash, relocating the running `Process` -- and with it any *inline*
+    /// field. The S3a attempt installed `&raw mut self.young_region` over an inline
+    /// `Region`, which a rehash would dangle: the very next `Term::cons` after the
+    /// flip would be a use-after-move (section 8.1). Boxing the `Region` (and ONLY
+    /// the `Region`, not the whole `Process`) makes the arena's heap allocation
+    /// survive the `Process` move unchanged -- only the `Box`'s 8-byte pointer is
+    /// memcpy'd by the rehash, while the pointee `Region` stays put. This is
+    /// option (B) of section 8.1: ADR-0014-preserving (the PCB is still stored
+    /// by value; one field gains a heap box), one allocation per process, a
+    /// single pointer-chase to reach the arena.
+    ///
+    /// The same reasoning covers migration-via-inbox (ADR 0014): a `Process`
+    /// migrates between schedulers as a by-value record move at a *slot boundary*,
+    /// and the installed pointer is live only *within* a slot (set at context-IN,
+    /// cleared at context-OUT). So no migration can move the `Region` while a
+    /// pointer to it is installed; and even if it could, the `Box`'s pointee is
+    /// move-stable, so the address would remain valid regardless.
+    ///
+    /// # Inert with the flip OFF (S3a')
+    ///
+    /// In the pre-flip state the live VM still allocates cons cells via the RAII
+    /// slab pool (`dreamvm-term::cons_pool`); this region is allocated but UNUSED
+    /// -- nothing bumps it, the Cheney scan does not run over it, and the snapshot
     /// `young`/`old` `Vec<Term>` liveness model above is unchanged. The region
-    /// exists only so the scheduler arena seam has a real address to install.
-    /// The S3b flip moves cons ownership into it and routes `gc_minor`/`gc_major`
-    /// through the Cheney scan over it. Behind `unsafe-arena` (default OFF), so
-    /// the default build carries no extra field and is byte-identical.
+    /// exists only so the scheduler arena seam has a real, slot-stable address to
+    /// install. The S3b flip moves cons ownership into it and routes
+    /// `gc_minor`/`gc_major` through the Cheney scan over it. Behind `unsafe-arena`
+    /// (default OFF), so the default build carries no extra field and is
+    /// byte-identical.
     #[cfg(feature = "unsafe-arena")]
-    young_region: Region,
+    young_region: Box<Region>,
 }
 
 impl ProcessHeap {
@@ -239,11 +264,12 @@ impl ProcessHeap {
             old_limit: initial_young * 2,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-            // S3a: a fresh, empty young cons Region. Allocated but inert with
-            // the flip OFF -- nothing bumps it until S3b. Cheap (an empty
-            // `Vec<Slab>`, zero slabs until first use).
+            // S3a': a fresh, empty young cons Region, heap-boxed for a
+            // slot-stable address (section 8.1, option B). Allocated but inert
+            // with the flip OFF -- nothing bumps it until S3b. Cheap (a `Box`
+            // around an empty `Vec<Slab>`, zero slabs until first use).
             #[cfg(feature = "unsafe-arena")]
-            young_region: Region::new(),
+            young_region: Box::new(Region::new()),
         }
     }
 
@@ -268,32 +294,35 @@ impl ProcessHeap {
     /// `current_arena`) bump THIS region. Paired with
     /// [`dreamvm_term::clear_current_arena`] on context-OUT.
     ///
-    /// # Inert with the flip OFF (S3a)
+    /// # Slot-stable by construction (S3a', section 8.1 option B)
     ///
-    /// The returned pointer is NOT dereferenced by anything yet -- the cons path
-    /// ignores `current_arena` until S3b. Installing it is a pure thread-local
-    /// write. Because nothing derefs it, the install is sound today even though
-    /// the pointee can move (see the blocker below); it stays a pure write.
+    /// The returned pointer addresses the *heap* `Region` the `Box` owns
+    /// (`&raw mut *self.young_region`), NOT an inline field. So it survives a
+    /// mid-slot `ProcessTable` rehash or a migration-via-inbox `Process` move:
+    /// relocating the `Process` memcpies the `Box`'s 8-byte pointer but leaves the
+    /// boxed `Region` exactly where it was allocated. This is the precondition the
+    /// S3b flip needs -- once `cons_alloc` derefs this pointer for every cons
+    /// allocation in the slot, a spawn that rehashes the table cannot dangle it.
+    /// The earlier S3a attempt returned `&raw mut self.young_region` over an inline
+    /// `Region`, which a rehash WOULD dangle (the blocker section 8.1 recorded);
+    /// the `Box` indirection is exactly the fix.
     ///
-    /// # S3b BLOCKER: this pointer is NOT slot-stable (do not deref it as-is)
+    /// # Inert with the flip OFF (S3a')
     ///
-    /// `young_region` is embedded inline in this `ProcessHeap`, which lives inline
-    /// in a `Process`, which lives inline in `ProcessTable.processes:
-    /// HashMap<ErlPid, Process>`. A mid-slot `spawn` inserts into that `HashMap`
-    /// synchronously and can rehash, **moving the running `Process` and this
-    /// field**. So once S3b makes `cons_alloc` deref this pointer, a spawn during
-    /// the slot would dangle it -- a use-after-move. The S3b flip MUST first give
-    /// the young `Region` a slot-stable home (a `Box<Region>` here, or the arena
-    /// moved onto the scheduler-stable `Task`); see
-    /// `docs/design/c4-copying-collector.md` section 8.1 for the full analysis and
-    /// the ADR-0014 constraint that rules out boxing the whole `Process`.
+    /// The returned pointer is still NOT dereferenced by anything yet -- the cons
+    /// path ignores `current_arena` until S3b. Installing it is a pure
+    /// thread-local write.
     ///
     /// `*mut ()` rather than `*mut Region` because the consumer
     /// (`dreamvm-term`, layer 4) cannot name `Region` (layer 6); the type is
     /// re-derived on the S3b deref side, which lives in `dreamvm-gc`.
     #[cfg(feature = "unsafe-arena")]
     pub fn young_region_ptr(&mut self) -> *mut () {
-        (&raw mut self.young_region) as *mut ()
+        // `&raw mut *self.young_region` is the address of the boxed `Region` on
+        // the heap, not the address of the `Box` field inside `ProcessHeap`. The
+        // heap allocation is move-stable across a `Process` relocation, which is
+        // what makes this pointer slot-stable (section 8.1 option B).
+        (&raw mut *self.young_region) as *mut ()
     }
 
     /// Context-IN: install this process's young cons `Region` as the calling
