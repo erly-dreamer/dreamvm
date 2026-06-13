@@ -534,53 +534,49 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Compat-binary tree
 
-- **`erl` remaining gaps** -- `-boot`, `+K`, `+M*` flags;
-  `.erlang` startup file; `-eval` full dispatch (Chain C second half).
-- **erlexec value-consuming flags vs the shim shell scan** -- the
-  shim's `erl_shim_wants_shell` groups values by the "non-flag tokens
-  follow their flag" rule, but erlexec knows per-flag arity: real OTP
-  treats `-env FOO -noshell` as `-env` with two values (shell stays
-  ON); the shim reads `-noshell` as a fresh flag and suppresses.
-  Faithful fix needs an erlexec-arity table. Known divergence,
-  documented here per beam-compatibility loudness; revisit if a real
-  tool trips it.
-- **Direct bare `iex`/`mix` symlink invocation semantics** -- all
-  four shim basenames share the shell-unless-suppressed default, so
-  a *direct* bare `iex` (not via Elixir's launcher script, which
-  always injects `-noshell`) now opens an Erlang REPL rather than
-  idling headless. Right behaviour is an IEx shell -- that rides the
-  "Elixir release bundle" item below; basename-aware dispatch is the
-  seam when it lands.
-- **`epmd`** -- erly has `erly-epmd-tokio` (client); decision on
-  shipping our own daemon vs piggybacking on system epmd.
-- **`heart`** -- heartbeat auto-restart binary.
-- **`run_erl`** + **`to_erl`** -- detached console + attach.
-- **`erl_call`** -- RPC CLI.
-- **Elixir release bundle + FHS install** -- the `bin/iex` symlink
-  is wired; full Elixir boot still needs `-s elixir start_iex`
-  dispatch and the `elixir.beam` / `eex.beam` / `mix.beam` modules
-  loadable on the code path.
-- **`gleam`** -- Gleam build tool runs against any BEAM; verify
-  `gleam run` smoke after `-eval` full dispatch + `-boot` script
-  executor for `start_clean` / `no_dot_erlang`.
-- **`dialyzer`** + **`typer`** -- separate scoping pass; large.
-- **`ct_run`** -- common_test framework runner; separate scoping.
-- FHS layout decision (where DREAM installs so `which erl` resolves).
-- asdf / mise / kerl plugin so version-managers work.
-- **`.erlang` startup file** (#101) -- the `.boot` script path
-  works; the lazy-load path (no `--boot`) is blocked on Chain C:
-  stdlib is not preloaded, so dispatching `c:erlangrc/0` there
-  would immediately fail with `{error, nofile}` from
-  `code:ensure_loaded(c)`. OTP source: `lib/stdlib/src/c.erl::erlangrc/0,1`.
+> **DECIDED -- see `docs/design/compat-binary-tree.md`.** That design
+> inventories the full OTP binary surface, audits DREAM's current state
+> against the real `dreamvm-cli` code, decides the architecture for each
+> binary (native multi-call `dream` + basename symlinks / ERLY-OWNED host
+> / OTP-`.beam`-consumed launcher), and sequences chunks CB-0..CB-11.
+> Verified already-done (retired from this list): `-eval`/`-s`/`-run`
+> dispatch (`run_erl_shim_inner` dispatches `erl_eval:eval_str` -- the
+> in-code "Gap" doc-comment at `daemon_cmd.rs:2280` is stale),
+> `-args_file` expansion, multi-`-config` last-wins, release-layout
+> discovery.
+
+Chunk sequence (priority by tooling unblock; full DoD in the design):
+
+- **P0 build/run loop:** CB-0 named-boot resolver (`-boot
+  start_clean`/`no_dot_erlang`; shared prereq) -> CB-1 `erlc` ->
+  CB-2 `escript` (unblocks `rebar3`) -> CB-3 Elixir release-bundle boot
+  (unblocks `iex -S mix` / `mix test` / `mix release`).
+- **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
+  + erlexec-arity table -> CB-5 `epmd` daemon (ERLY-OWNED
+  `erly-epmd-host-*`; ship our own, not client-only) -> CB-6 `erl_call`
+  subcommand (over `erly-rpc-tokio`).
+- **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
+  `run_erl`/`to_erl` (both CONTINGENT), CB-9 `dialyzer`/`typer` (own
+  sub-design, large), CB-10 `ct_run` (own sub-design), CB-11 asdf/mise
+  plugin. `gleam` is external (DREAM provides the targets; smoke after
+  CB-0/CB-1/CB-2).
+
+Items the design deliberately does NOT own (kept here):
+
 - **VM flag wiring from `vm.args`**: `+Bd`/`+Bi`/`+Bc` (break mode),
-  `+W`. These are accepted, logged, and explicitly not wired:
-  break mode (Ctrl-C handler shape is fixed at v0.5; wiring requires
-  SIGINT handler installation at daemon startup) and driver warning
-  mode (`+W`; port layer not wired to a warning-level knob yet).
-- **`asdf-dream` plugin** for the asdf ecosystem.
-- **`rex` gen_server auto-start** on distributed node boot
-  (prerequisite for `erl_call` / `rpc:call` via the legacy `rex`
-  path).
+  `+W`, `+K`, `+M*`. Accepted, logged, explicitly not wired: break
+  mode (Ctrl-C handler shape fixed at v0.5; wiring requires SIGINT
+  handler install at daemon startup) and driver warning mode (`+W`; port
+  layer not wired to a warning-level knob).
+- **`.erlang` startup file** (#101) -- the `.boot`-script path works
+  (script ends with `{apply,{c,erlangrc,[]}}`); the lazy-load path
+  (no `--boot`) is blocked on Chain C eager-stdlib: stdlib not preloaded,
+  so `c:erlangrc/0` would `{error,nofile}` from `code:ensure_loaded(c)`.
+  OTP source: `lib/stdlib/src/c.erl::erlangrc/0,1`. (`read_erlang_startup_file`
+  stub at `daemon_cmd.rs:2620`.)
+- **`rex` gen_server auto-start** on distributed node boot (prerequisite
+  for `rpc:call` via the legacy `rex` path; `erl_call -a`/CB-6 does not
+  strictly need it).
 
 ## Observability / introspection (BEAM-shaped only)
 
@@ -945,10 +941,11 @@ specific v0.6 use case + wire-up location.
   `erly-eprof`, `erly-msacc`, `erly-cprof`, `erly-cover` exposing
   them as BIF surfaces matching the OTP `runtime_tools` application
   boundary.
-- **`dreamvm-compat-bins`** (layer 8). Umbrella crate for the
-  compat-binary tree: `erl`, `erlc`, `iex`, `elixir`, `mix`, `gleam`,
-  `epmd`, `heart`, `run_erl`, `to_erl`, `erl_call`, `escript`. Each
-  as a `[[bin]]` target.
+- ~~**`dreamvm-compat-bins`** umbrella crate (one `[[bin]]` per tool)~~
+  -- **REJECTED** by `docs/design/compat-binary-tree.md` in favour of a
+  single multi-call `dream` binary + basename symlinks (busybox pattern;
+  simplicity.md). OTP's own tools share a single launcher shape; twelve
+  `main`s buy nothing.
 
 ## Crate splits
 

@@ -1,0 +1,335 @@
+# Compat-binary tree -- design + sequencing
+
+> A production-grade drop-in BEAM replacement must satisfy not just the
+> emulator (`beam.smp`) but the whole `$ROOT/bin` surface that BEAM
+> tooling (`rebar3`, `mix`, `gleam`, `dialyzer`, `common_test`,
+> `erl_call`/`rpc`, version managers) shells out to. This doc inventories
+> that surface, audits DREAM's current state against the real
+> `dreamvm-cli` code, decides the architecture for each binary
+> (native subcommand / ERLY-OWNED host / OTP-`.beam`-consumed), and
+> sequences the work into landable chunks tied to concrete tooling
+> unblocks.
+
+The discipline anchors:
+
+- **ADR 0012** -- DREAM consumes OTP's own `.beam` where it can. Several
+  "binaries" are not native code at all: they are thin launchers around
+  `erl` plus an OTP Erlang module (`erl_compile`, `escript`, `dialyzer`,
+  `typer`, `ct_run`). DREAM does not reimplement them; it runs the OTP
+  `.beam` on its own VM.
+- **ERLY-OWNED routing** -- protocol/host machinery lives in erly
+  (`erly-epmd*`, `erly-erldist*`, `erly-rpc*`, `erly-node-*`,
+  `erly-*-host-*`); DREAM wraps it. A binary whose job is a protocol
+  endpoint (epmd daemon, an `erl_call` RPC client) routes to an erly
+  host, not a hand-rolled DREAM implementation.
+- **simplicity.md** -- the simplest faithful surface. OTP ships ~17
+  binaries; most are C launchers. DREAM does not need 17 Rust binaries.
+  One multi-call binary (basename-dispatched, the busybox pattern) plus
+  a small set of genuinely-standalone helpers is the faithful minimum.
+
+## 1. The OTP binary/tool surface (authority + audit)
+
+Authority: `~/github/erlang/otp/erts/etc/common/` (the C front-ends),
+`erts/etc/unix/{run_erl,to_erl}.c`, `erts/epmd/src/`,
+`lib/erl_interface/src/prog/erl_call.c`, and a real OTP-29.0.1 install at
+`$ROOT = .../erlang/29.0.1`. Pinned reference is OTP 29.0.1 (`mise.toml`).
+
+The single most important structural fact, verified against the install
+and the C sources: **`$ROOT/bin/erl` is a ~1.4 KB `/bin/sh` wrapper**, not
+a binary and not a symlink. It finds `ROOTDIR` by walking up for an
+`erts-<vsn>` dir, sets `PROGNAME` from `$0`, and `exec`s
+`$ROOTDIR/erts-<vsn>/bin/erlexec` (`bin/erl`, verified by `cat`).
+`erlexec` is the real launcher that assembles the `beam` argv.
+
+The C "tools" follow a uniform pattern, verified in the sources:
+
+| Binary | What it actually is | Evidence |
+|--------|--------------------|----------|
+| `erl` | sh wrapper -> `erlexec` -> `beam` | `bin/erl` (install), `erlexec.c` |
+| `erlc` | C front-end -> finds `erl`, execs `erl -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra <args>` | `erlc.c:307-308` (`PUSH2("-boot","no_dot_erlang")`, `PUSH3("-s","erl_compile","compile_cmdline")`) |
+| `escript` | C front-end -> `erl -noshell ... -run escript start -extra <args>` | `escript.c:515,528` (`PUSH("-noshell")`, `PUSH3("-run","escript","start")`) |
+| `dialyzer` | C front-end -> `erl -boot no_dot_erlang -run dialyzer plain_cl` | `dialyzer.c:255-256` |
+| `typer` | C front-end -> `erl -boot no_dot_erlang -run typer start` | `typer.c:182-183` |
+| `ct_run` | C front-end -> `erl ... -s ct_run script_start` (with `-erl_args` split) | `ct_run.c:208,270-283` |
+| `epmd` | standalone C daemon + client | `erts/epmd/src/epmd_srv.c` (daemon), `epmd_cli.c` (client) |
+| `heart` | standalone C watchdog; pipes to the VM over an fd, reboots via an exec command on heartbeat loss | `heart.c:323` (`main`), `HEART_CMD`/`HEART_BEAT` protocol |
+| `run_erl` | standalone C; runs a program in a detached pty writing a FIFO | `erts/etc/unix/run_erl.c` |
+| `to_erl` | standalone C; attaches to a `run_erl` FIFO | `erts/etc/unix/to_erl.c` |
+| `erl_call` | standalone C dist client (in `erl_interface`); connects to a node over the dist protocol + epmd, does RPC | `lib/erl_interface/src/prog/erl_call.c` |
+
+So the surface partitions cleanly into three architectural classes:
+
+- **Class A -- `erl` + an OTP `.beam` module** (`erlc`, `escript`,
+  `dialyzer`, `typer`, `ct_run`). Per ADR 0012, DREAM does NOT
+  reimplement these; it runs the OTP module on its own VM. The work is a
+  thin launcher (a fixed flag prefix) plus making the module loadable on
+  the code path.
+- **Class B -- protocol endpoints** (`epmd` daemon, `erl_call`). These
+  are ERLY-OWNED: the protocol lives in erly (`erly-epmd*`,
+  `erly-erldist*`, `erly-rpc*`); DREAM wraps a host.
+- **Class C -- OS-level process plumbing** (`heart`, `run_erl`,
+  `to_erl`). No VM, no protocol parity -- just Unix process/pty
+  mechanics. Native Rust, or vendored, or out-of-scope.
+
+### 1a. Current-state audit (verified against the code, not the backlog)
+
+The backlog has repeatedly overstated open work; every "done/partial"
+below is cited to the actual `dreamvm-cli` source.
+
+| Item | State | Evidence |
+|------|-------|----------|
+| `erl` (interactive) | **DONE** | `main.rs:180` `Command::Erl`; `daemon_cmd.rs:run` with `--shell`; raw-mode pty REPL verified green (recent commits). |
+| `erl` (non-interactive `-noshell -eval/-s/-run`) | **DONE** | `run_erl_shim_inner` (`daemon_cmd.rs:2369`) dispatches `-eval` as `Apply(erl_eval, eval_str, [Bin])`, `-s`/`-run` as `Apply` (2386-2453). Halt propagation wired (2470-2485). **NOTE: the doc-comment at 2280-2295 calls `-eval` a "Gap" -- that comment is STALE; the code below it implements it.** |
+| argv[0] shim dispatch | **PARTIAL** | `OTP_SHIM_NAMES = ["erl","iex","elixir","mix"]` (`main.rs:38`). Missing: `erlc`, `escript`, `gleam`. No per-flag erlexec-arity table -- `erl_shim_wants_shell` (`daemon_cmd.rs:439`) uses a fixed-arity match (zero-value `-noshell`/`-noinput`/`-nouser`); the documented `-env FOO -noshell` divergence stands. |
+| `-args_file` expansion | **DONE** | `run_as_erl` expands `-args_file` before the shell decision (`daemon_cmd.rs:316-343`). |
+| `-config` (sys.config) multi-file last-wins | **DONE** | `daemon_cmd.rs:1796-1818`. |
+| `-boot` (`.boot` script) | **PARTIAL** | `--boot` flag parsed (`daemon_cmd.rs:175`); `BootExecutor` runs a supplied `.boot`. `start_clean`/`no_dot_erlang` *named* boot resolution is the gap (the erlc/escript/dialyzer launchers all pass `-boot no_dot_erlang` by basename, expecting the `.boot` file in `$ROOT/bin`). |
+| release-layout discovery | **DONE** | `release_layout.rs` (`start_erl.data` parse, `autodetect_release_root`, sys.config/vm.args resolution; OTP `erlexec.c::get_start_erl_data` cited). |
+| `.erlang` startup file | **PARTIAL** | `read_erlang_startup_file` (`daemon_cmd.rs:2620`) is a stub on the lazy-load path: stdlib not preloaded, so `c:erlangrc/0` would `{error,nofile}`. The `.boot`-path case works for free (the script ends with `{apply,{c,erlangrc,[]}}`). Blocked on eager-stdlib (Chain C). |
+| `iex`/`elixir`/`mix` shim | **PARTIAL** | basenames dispatch to the erl parser (`main.rs:38`), but full Elixir boot needs `-s elixir start_iex` dispatch + `elixir.beam`/`eex.beam`/`mix.beam` on the code path. Direct bare `iex` opens an Erlang REPL, not IEx (backlog-noted). |
+| `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
+| EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
+| `erlc` | **MISSING** | not a shim basename, not a subcommand. |
+| `escript` | **MISSING** as a binary | `escript:*` BIF surface partly auto-loads (backlog 292-296) but there is no `escript` launcher/basename. |
+| `epmd` (daemon) | **MISSING** | client only; no daemon. Decision open (see 2a). |
+| `heart` | **MISSING** | flag stubbed; the external binary is never provided. |
+| `run_erl` / `to_erl` | **MISSING** | no detached-console support. |
+| `erl_call` | **MISSING as a binary** | but the RPC substrate exists: `erly-rpc`/`erly-rpc-tokio`/`erly-erldist-tokio` are already `dreamvm-cli` deps and `cluster status` already does transient-dist RPC (`Cargo.toml:75-81`). |
+| `dialyzer` / `typer` | **MISSING** | needs its own sub-design (large). |
+| `ct_run` | **MISSING** | needs its own sub-design. |
+| `gleam` | **N/A (external)** | gleam is a Rust binary shipped by the Gleam project; it shells out to `erl`/`escript`. DREAM provides the targets, not `gleam` itself. |
+| FHS / `which erl` layout | **NOT DECIDED** | `release_layout.rs` discovers a *release* tree; there is no install-layout decision for `$PREFIX/bin/erl -> dream`. |
+| version-manager plugin | **MISSING** | no asdf/mise/kerl plugin. |
+
+**Verified-already-done (backlog overstatements to retire):**
+
+1. `-eval` is **not** a gap. `run_erl_shim_inner` dispatches it via
+   `erl_eval:eval_str`. The backlog's "`-eval` full dispatch (Chain C
+   second half)" is stale for the daemon/`-noshell` path; what remains
+   gated on Chain C is only the *lazy-load `.erlang`* path (no stdlib
+   preloaded), not `-eval` itself.
+2. `-args_file` expansion before the shell scan is done (`run_as_erl`).
+3. Multi-`-config` last-wins is done.
+4. Release-layout discovery (`start_erl.data`) is done.
+
+## 2. Per-binary architecture decisions
+
+### Class A: `erl` + OTP `.beam` (consume, do not reimplement -- ADR 0012)
+
+All five are the same shape: a launcher that invokes the DREAM emulator
+with a fixed flag prefix and the user args after `-extra`, plus the OTP
+module on the code path. **DREAM does not write a Rust `erlc`.** It runs
+OTP's `erl_compile.beam`.
+
+- **`erlc`** -> native dispatch. Basename `erlc` (or `dream erlc`)
+  assembles `erl -mode minimal -boot no_dot_erlang -s erl_compile
+  compile_cmdline -extra <args>` and routes through the existing
+  `run_as_erl` machinery. Requires `erl_compile.beam` + `compile.beam`
+  loadable (stdlib/compiler apps on the code path).
+- **`escript`** -> native dispatch: `erl -noshell ... -run escript start
+  -extra <args>`. The `escript:*` BIF surface (backlog 292-296) must be
+  verified first; `escript.beam` must be loadable.
+- **`dialyzer`** / **`typer`** -> native dispatch
+  (`-run dialyzer plain_cl` / `-run typer start`), but the *apps* behind
+  them (`dialyzer`, `hipe`-free PLT machinery, `compiler`, `syntax_tools`)
+  are large and exercise BIFs DREAM has not differentially proven on this
+  path. **Needs its own sub-design** (`docs/design/dialyzer-typer.md`,
+  not written here). Lower priority: it gates *type-checking* CI, not the
+  build/run loop.
+- **`ct_run`** -> native dispatch (`-s ct_run script_start` with the
+  `-erl_args` split, `ct_run.c:208`). The `common_test` app is large
+  and stateful (test-spec parsing, hooks, the CT master). **Needs its own
+  sub-design** (`docs/design/ct-run.md`). Lower priority than the build
+  loop.
+
+The unblocking dependency shared by all of Class A is the **named-boot
+resolver**: `-boot no_dot_erlang` / `-boot start_clean` must resolve the
+`.boot` file from `$ROOT/bin` (or the configured boot dir) the way OTP's
+`erlexec` does. This is one chunk that unblocks erlc, escript, dialyzer,
+typer, ct_run, *and* `gleam` (which passes `-boot start_clean`).
+
+### Class B: protocol endpoints (ERLY-OWNED)
+
+- **`epmd` daemon** -- **DECISION: ship our own, ERLY-OWNED.** Rationale:
+  (1) erly already owns the EPMD wire protocol on the client side
+  (`erly-epmd`, sans-io), so the encode/decode is in-house and a server
+  is the symmetric completion -- a new `erly-epmd-host-{core,tokio}`
+  alongside the existing client crates, wrapped by DREAM. (2) A
+  drop-in BEAM replacement that *requires* a system OTP epmd to be
+  installed and running is not actually drop-in. (3) The daemon is small
+  (`epmd_srv.c` is a single-purpose registry over TCP/4369).
+  *Faithful default*: DREAM auto-starts an embedded epmd the way
+  `erlexec` does (spawns `epmd -daemon` if `4369` is unbound) UNLESS
+  `-start_epmd false` / `ERL_EPMD_PORT` points at an external one --
+  matching OTP's `net_kernel` auto-start semantics. Until the host
+  lands, the current behaviour (register against a system epmd) stays as
+  the fallback; this is the one Class-B item with a real
+  ship-vs-piggyback choice, and the choice is **ship**, because
+  client-only leaves the "drop-in" claim false.
+- **`erl_call`** -- **DECISION: native `dream` subcommand over the
+  ERLY-OWNED RPC path.** The substrate already exists in the CLI
+  (`erly-rpc`, `erly-rpc-tokio`, `erly-erldist-tokio`; `cluster status`
+  already issues transient-dist RPC, `Cargo.toml:75-81`). `erl_call` is
+  a thin CLI over `connect + ei_rpc + apply` -- map its flags
+  (`-a M F Args`, `-name`/`-sname`, `-c cookie`, `-s` start-if-absent)
+  onto the existing RPC machinery. *Prerequisite for the legacy `rex`
+  path*: `rex` gen_server auto-start on distributed boot (backlog),
+  because `rpc:call` routes through `rex`. `erl_call`'s own
+  `-a`/`ei_rpc` path does not strictly need `rex` (it can target any
+  registered name), so the subcommand can land ahead of `rex`.
+
+### Class C: OS process plumbing (native or out)
+
+- **`heart`** -- native Rust helper (small) OR keep the additive-stub
+  posture. The flag is already accepted; the external binary matters
+  only for self-restart-on-hang. *Decision*: native Rust `heart` helper
+  in a later chunk (the protocol is a trivial fd ping/pong +
+  `HEART_CMD` exec), but **lower priority** -- production `mix release`
+  scripts pass `-heart` and DREAM already survives that (stub). Promote
+  when a deployment actually needs hang-detection auto-restart.
+- **`run_erl` / `to_erl`** -- native Rust pty pair, OR out-of-scope for
+  v0.6. These serve the *embedded-target detached console* use case
+  (`bin/start` -> `run_erl`); modern deployments use systemd +
+  `journalctl`, which DREAM already supports (sd_notify, SIGTERM drain).
+  *Decision*: **CONTINGENT / lower-priority.** Provide only if a target
+  deployment uses the `run_erl` console; the systemd path covers the
+  common case.
+
+### `erl` itself + FHS / `which erl` (the install-layout decision)
+
+OTP's `which erl` resolves to `$ROOT/bin/erl`, a sh wrapper that finds
+`erts-<vsn>` and execs `erlexec`. DREAM's faithful analogue:
+
+- **DECISION: a single multi-call binary (`dream`), basename-dispatched
+  (busybox pattern), installed at `$PREFIX/bin/dream` with
+  `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix`/`epmd`/`erl_call` as
+  symlinks (or tiny exec-wrappers) to it.** This is simpler than OTP's
+  per-tool C binaries (simplicity.md) and is already the direction the
+  code took (`argv0_basename` + `OTP_SHIM_NAMES`, `main.rs:38-58`). It
+  also subsumes the proposed `dreamvm-compat-bins` umbrella crate
+  (backlog 948-951): **one `[[bin]]` + symlinks beats twelve `[[bin]]`
+  targets** -- reject the multi-bin umbrella unless a specific tool needs
+  a genuinely different `main` (none identified; even OTP shares
+  `get_default_emulator` across all of them).
+  - `which erl` resolves because the installer drops the `erl` symlink
+    on `PATH`. No `erts-<vsn>` walk is needed (DREAM is one binary, not a
+    versioned ERTS tree) -- but the install must still expose a
+    `$ROOT`-shaped layout (`$ROOT/bin`, `$ROOT/lib/<app>-<vsn>/ebin`,
+    `$ROOT/releases/`) so OTP code that calls `code:root_dir/0` and the
+    Class-A launchers that resolve `$ROOT/bin/no_dot_erlang.boot` find
+    what they expect. The OTP stdlib `.beam` set ships under
+    `$ROOT/lib` (DREAM consumes OTP `.beam`; ADR 0012). Recursion guard
+    already exists for the `erl`-resolves-to-dream case
+    (`DREAMVM_OTP_DISCOVERY`, `main.rs:227`).
+- **basename-aware dispatch** is the seam for the `iex`/`mix` IEx-shell
+  fix and for adding `erlc`/`escript`: extend `OTP_SHIM_NAMES` and route
+  each basename to its fixed flag-prefix assembler.
+
+### erlexec-arity table (resolve the open divergence)
+
+`erl_shim_wants_shell` (`daemon_cmd.rs:439`) groups values by "non-flag
+tokens follow their flag" with a fixed-arity match only for the
+zero-value suppressors. The documented divergence (`-env FOO -noshell`
+read as two flags instead of `-env` taking two values) is real. **Faithful
+fix: a small per-flag arity table** mirroring `erlexec.c`'s known flags
+(`-env` takes 2, `-config` takes 1, `-boot` takes 1, etc.), so the value
+scan consumes the right token count before the next flag is recognised.
+Scope: a static table + the scan loop using it. **Priority: medium** --
+no current tool trips it (verified: `mix`/`rebar3`/`gleam` boot lines do
+not pass `-env` before `-noshell`); land it with the basename-dispatch
+chunk so the shim is faithful when a tool does.
+
+### Version-manager plugin
+
+- **DECISION: an asdf/mise plugin (one plugin serves both -- mise reads
+  asdf plugins), kerl out-of-scope.** kerl builds OTP from source; DREAM
+  is not OTP-from-source, so a kerl plugin is a category error. The
+  asdf-style plugin is a thin `bin/{list-all,download,install}` shell
+  script set that fetches a DREAM release and lays out the `$ROOT`
+  structure above. **Priority: low / CONTINGENT** -- it is packaging, not
+  capability; land after the install layout is fixed.
+
+## 3. Sequenced chunks (priority by tooling unblock)
+
+Priorities are by *what real tooling each unblocks*. Chain C (named-boot
+resolver + eager-stdlib) is the shared prerequisite for most of Class A.
+
+**P0 -- build/run loop (unblocks the BEAM-developer first-day flow).**
+
+1. **CB-1 `erlc` basename + launcher.** Add `erlc` to `OTP_SHIM_NAMES`;
+   assemble `-mode minimal -boot no_dot_erlang -s erl_compile
+   compile_cmdline -extra`. *Prereq:* CB-0 (named-boot resolver).
+   *Unblocks:* compiling `.erl` -> `.beam` without a system OTP; `rebar3`
+   compile step; `mix` Erlang-source compile.
+2. **CB-0 named-boot resolver.** Resolve `-boot start_clean` /
+   `-boot no_dot_erlang` from `$ROOT/bin` (or boot dir) to the `.boot`
+   file. *Unblocks:* CB-1, CB-2, and `gleam` (passes `-boot start_clean`).
+   Listed after CB-1 in numbering but **lands first** (shared prereq).
+3. **CB-2 `escript` basename + launcher.** `-noshell -run escript start
+   -extra`. *Prereq:* CB-0 + `escript:*` BIF-surface verification
+   (backlog 292-296). *Unblocks:* `rebar3` (it IS an escript), Gleam's
+   escript shell-outs, any escript-packaged tool.
+4. **CB-3 Elixir release-bundle boot.** `-s elixir start_iex` dispatch +
+   `elixir.beam`/`eex.beam`/`mix.beam`/`logger` on the code path;
+   basename-aware dispatch so bare `iex` opens IEx (not erl REPL).
+   *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6
+   acceptance first-day flow, roadmap 336).
+
+**P1 -- distribution/ops tooling.**
+
+5. **CB-4 install layout + `which erl` + basename dispatch + arity
+   table.** Single `dream` binary, `$ROOT`-shaped install, symlinks for
+   each basename, erlexec-arity table folded into `erl_shim_wants_shell`.
+   *Unblocks:* `which erl`-based discovery (version managers, `rebar3`'s
+   `erl` lookup, Elixir's launcher scripts), and makes the shim faithful.
+6. **CB-5 `epmd` daemon (ERLY-OWNED).** New `erly-epmd-host-{core,tokio}`
+   (server side of the existing client protocol); DREAM auto-starts it
+   like `erlexec` unless pointed at an external epmd. *Unblocks:* a truly
+   self-contained distributed node (no system epmd install required);
+   `epmd -names`/`-daemon` CLI parity.
+7. **CB-6 `erl_call` subcommand.** Native CLI over `erly-rpc-tokio` +
+   `erly-erldist-tokio` (substrate already a CLI dep). *Unblocks:* shell
+   scripts / CI that drive a node via `erl_call -a`; `rpc`-style remote
+   apply. *Soft prereq:* `rex` auto-start (backlog) for the legacy
+   `rpc:call`-via-`rex` path; `erl_call -a` itself can land first.
+
+**P2 -- contingent / large / own sub-design.**
+
+8. **CB-7 `heart` native helper.** fd ping/pong + reboot-exec. CONTINGENT
+   on a deployment needing hang-detection auto-restart (the flag is
+   already survivable as a stub).
+9. **CB-8 `run_erl`/`to_erl`.** CONTINGENT on a detached-console
+   deployment; systemd path covers the common case.
+10. **CB-9 `dialyzer`/`typer`.** Own sub-design
+    (`docs/design/dialyzer-typer.md`); large; gates type-check CI only.
+11. **CB-10 `ct_run`.** Own sub-design (`docs/design/ct-run.md`); large;
+    gates `common_test` suites.
+12. **CB-11 asdf/mise plugin.** Packaging; after CB-4.
+
+## 4. What needs its own sub-design vs IN-now
+
+- **IN-now (this doc's chunk sequence):** CB-0..CB-6 (`erlc`, `escript`,
+  Elixir bundle, install layout + arity table, `epmd` daemon, `erl_call`).
+- **Own sub-design (large, deferred):** `dialyzer`/`typer` (CB-9, a
+  `docs/design/dialyzer-typer.md`); `ct_run` (CB-10, a
+  `docs/design/ct-run.md`). Both run an entire OTP app on the VM and need
+  their own BIF-surface and differential-oracle plan.
+- **CONTINGENT (provide on demand):** `heart` native helper,
+  `run_erl`/`to_erl`, the asdf/mise plugin.
+- **External (DREAM provides targets, not the binary):** `gleam` (a Gleam
+  Rust binary that shells out to `erl`/`escript`/`erlc` -- unblocked by
+  CB-0/CB-1/CB-2, then smoke `gleam run`).
+
+## 5. Rejected / superseded
+
+- **`dreamvm-compat-bins` umbrella crate with twelve `[[bin]]` targets**
+  (backlog 948-951) -- **rejected** in favour of one `dream` multi-call
+  binary + basename symlinks (busybox pattern). OTP's own tools share a
+  single `get_default_emulator`/launcher shape; twelve separate `main`s
+  buy nothing and cost twelve build targets. simplicity.md.
+- **Reimplementing `erlc`/`escript`/`dialyzer` in Rust** -- rejected
+  (ADR 0012). They are OTP Erlang modules; DREAM runs the `.beam`.
+- **Client-only epmd as the production posture** -- rejected; a drop-in
+  replacement must not require a system OTP epmd. Ship the daemon
+  (CB-5).
+- **kerl plugin** -- out-of-domain (kerl builds OTP from source).
