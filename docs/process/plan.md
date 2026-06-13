@@ -90,33 +90,54 @@ three v0.6 gates are still materially open, and these two items lead:
    OFF; ADR-0014-preserving (the PCB stays by value, one field gains a heap
    box); the default build is byte-identical.
 
-   **S3b C1 (the `Region` layer move) is now LANDED; S3b C2 (the atomic
-   flip) is BLOCKED on a fifth coupled component the model omits.** C1 moved
-   `Region` (+ `region_is_empty_via_ptr`, + the new `region_bump`) down into
+   **S3b C1 (the `Region` layer move) is LANDED; S3b C1.5 (the
+   boxed-interior trace + the HamtMap decision) is now DESIGNED; S3b C2
+   (the atomic flip) is the next build.** C1 moved `Region` (+
+   `region_is_empty_via_ptr`, + the new `region_bump`) down into
    `dreamvm-term::arena_kernel` (layer 4), leaving the Cheney scan
    (`evacuate`/`cheney_collect`) in `dreamvm-gc::collector` importing the
    relocated type. SAFE + INERT (both behind `unsafe-arena`, default OFF;
    `cons_alloc` does not yet consult the arena), `check-layers` green (no
    upward `dreamvm-term -> dreamvm-gc` edge -- SE-1 resolved), the default
-   build byte-identical. **C2 is BLOCKED: section 9 omits boxed-interior cons
-   scanning.** A boxed payload (`Tuple`/`SortedMap`/`Fun`/`HamtMap`) can hold
-   cons Terms whose cells are arena-resident (the ubiquitous `{ok, [1,2,3]}`
-   / map-with-list-value shape, reachable only *through* the box). The
-   implemented `cheney_collect`/`evacuate_word` skip boxed words
-   (`ConsWord::Other => word`) -- they never scan *into* a box to evacuate +
-   rewrite its interior cons, so under the flip those interior cons cells are
-   bulk-reclaimed while the still-RAII box dangles: a use-after-free. This is
-   a real fifth coupled component (a boxed-interior scan-and-rewrite, needing
-   new mutable-interior `arena_kernel` primitives + recursion through nested
-   boxed), absent from both the S2 kernel and section 9's enumeration, and
-   its **`HamtMap` (imbl persistent/structurally-shared) case has no sound
-   in-place-rewrite design** (mutating a shared cons word aliases every
-   clone). Per the project discipline (a correct "blocked, here is the
-   precise reason" beats an unsound forced flip), C2 is not landed; the
-   criterion is moot (no sound flip to bench -- benching the unsound path is
-   fabrication). The next attempt must design the boxed-interior trace
-   (including the HamtMap sharing resolution) before the flip. Full analysis
-   in `docs/design/c4-copying-collector.md` section 9.8.
+   build byte-identical. **C2 was BLOCKED on a fifth coupled component the
+   four-component model omitted: boxed-interior cons scanning.** A boxed
+   payload (`Tuple`/`SortedMap`/`Fun`/`HamtMap`) can hold cons Terms whose
+   cells are arena-resident (the ubiquitous `{ok, [1,2,3]}` /
+   map-with-list-value shape, reachable only *through* the box); the
+   implemented `evacuate_word` skips boxed words (`ConsWord::Other => word`),
+   so under the flip those interior cons would be bulk-reclaimed while the
+   still-RAII box dangles -- a use-after-free.
+
+   **C1.5 RESOLVES it (`docs/design/c4-copying-collector.md` section 9.9),
+   and the fix lands as its own SAFE + INERT precursor, NOT inside the
+   atomic C2.** The boxed-interior scan-and-rewrite pass adds an
+   `arena_kernel::visit_boxed_interior_slots` mutable-interior primitive
+   (hands the collector each interior `Term` slot as `&mut`; recovers
+   `&mut Boxed` via the existing `boxed_mut`), extends `evacuate_word`'s
+   `TAG_BOXED` arm to recurse into the box (the box is NOT moved -- it stays
+   RAII-owned; only its interior cons relocate), and adds a scan-local
+   visited-set so a shared box is walked once (SE-9; the analogue of OTP's
+   `IS_MOVED_BOXED` short-circuit for a box DREAM does not move). Termination
+   rides the existing cons forwarding mark (every interior cons is
+   forwarded-once). **The HamtMap showstopper is DECIDED = option (a):
+   HamtMap keys/values take the non-arena `Box`-RAII cons form (off-heap),
+   mirroring the ETS/persistent_term treatment (section 3.3), so HamtMap
+   interiors are never arena-resident and never need the unsound in-place
+   rewrite of a structurally-shared `imbl` node.** The linchpin: cons
+   relocation is *value-preserving* (`Term: Hash`/`Ord` are value-based,
+   not address-based), so an off-heap key hashes/orders identically and the
+   differential bar is structurally satisfiable. The perf economics make it
+   free: the headline levers (sieve/ring/fib, ADR-0009 >=20%) are
+   list/cons-heavy, not map-heavy -- no hot path builds maps, so off-heaping
+   map interiors costs the perf target nothing (it is today's pre-flip
+   behaviour, a non-regression) while preserving the entire cons-arena win.
+   `SortedMap` (the small, non-shared `Vec`-backed map) keeps in-place
+   rewrite -- only the *shared* HamtMap is off-heaped, the minimal principled
+   cut. C1.5 is buildable + Miri-provable ahead of the flip (like S2/C1);
+   C2 then wires the cons primitive swap + heap-model rewrite + boxed
+   reclamation + the already-built boxed-aware `evacuate_word`, atomically,
+   against the ADR-0008 differential + Miri + the ADR-0009 sieve/ring
+   criterion. Full spec + SE-9 + the C1.5/C2 landing order in section 9.9.
 2. **Chain-A `file_server_2` boot via the kernel supervisor.** The
    NodeSubstrate host seam is built and the file *surface* is closed;
    the remaining structural gate is booting `file_server_2` *through*

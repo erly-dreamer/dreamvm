@@ -10,8 +10,10 @@ young `Region` is now `Box<Region>` so its address survives a `ProcessTable`
 rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b (the atomic
 cons-ownership flip + boxed-trace reclamation) remains DEFERRED, but the section-8.1
 blocker is now CLEARED**, and **S3b C1 (the `Region` layer move) is now LANDED
-while S3b C2 (the atomic flip) is BLOCKED on a fifth coupled component the
-section-9 spec omits (boxed-interior cons scanning) -- see section 9.8**:
+while S3b C2 (the atomic flip) was BLOCKED on a fifth coupled component the
+section-9 spec omitted (boxed-interior cons scanning) -- now RESOLVED by the
+C1.5 design (the boxed-interior scan-and-rewrite pass + the HamtMap off-heap
+decision), see sections 9.8 (the blocker) and 9.9 (the resolution)**:
 option B landed and is verified -- a rehash-survival
 test (`dreamvm-process::boxed_young_region_survives_table_rehash`) proves the
 installed `*mut Region` is unchanged across a forced `HashMap` rehash (and
@@ -1755,6 +1757,422 @@ path would be fabrication (the same discipline section 8.1 states).
   its ADR-0008 differential -- the `{ok, List}` shape is in essentially every
   fixture, so a flip without it fails the gate immediately (which is the
   honest, mechanical way this blocker would have surfaced had it been forced).
+
+### 9.9 C1.5 RESOLVED: the boxed-interior trace + the HamtMap decision
+
+This section resolves the two coupled problems section 9.8 left open: (1) the
+boxed-interior cons scan-and-rewrite pass, and (2) the `HamtMap`
+structural-sharing showstopper. It is the executable spec for the C1.5 chunk
+that must land before C2. It supersedes the "Re-sequenced plan for the next
+attempt" sketch at the end of section 9.8 (which named the shape; this decides
+it). Every GC-semantics claim cites OTP source against the `mise.toml`-pinned
+tree at `~/github/erlang/otp/erts/emulator/beam/`.
+
+#### 9.9.0 The one fact that unlocks both problems: cons relocation is value-preserving
+
+A copying GC moves a cons cell to a new address but does **not** change the
+*logical term* it represents: the list `[1,2,3]` is `[1,2,3]` whether its three
+cells sit at from-space or to-space addresses. DREAM's `Term: Ord`
+(`term.rs:3089`) and `Term: Hash` (`term.rs:3316`) are **value-based** -- both
+project through `self.view()` and walk the cons spine by value; neither reads a
+cell address. Verified: `Hash::hash` matches on `ReprView` and recurses into
+list contents; `Ord::cmp` likewise. **Therefore relocating a cons cell changes
+neither the term's hash nor its sort key.** This is the linchpin for both the
+`SortedMap` key case (a key rewrite cannot break the binary-search sort
+invariant -- the key's value, and thus its order, is unchanged) and the
+`HamtMap` resolution below. It also means the differential bar (section 7,
+`=:=`/`==`/`compare/2`/`Hash`/`~p`/`~w`/ETF byte-identical pre/post GC) is
+*structurally* satisfiable: the GC never alters an observable projection.
+
+#### 9.9.1 Problem 1 -- the boxed-interior scan-and-rewrite pass
+
+**The shape.** A boxed payload holds `Term`s whose cons cells are arena-resident
+and reachable only through the box: `Boxed::Tuple(Vec<Term>)`,
+`Boxed::Map(SortedMap(Vec<(Term,Term)>))`, `Boxed::Fun(FunClosure{ env:
+Vec<Term> })`, and the deferred-by-decision `Boxed::HamtMap` (see 9.9.2). The
+Term-bearing variants are exactly these four; the other ten `Boxed` variants
+(`BigInt`/`Float`/`Atom`/`Ref`/`Port`/`Resource`/`Pid`/`Binary`/`BitBinary`/
+`MatchContext`) carry no interior `Term` and are inert to the trace
+(`MatchContext` holds a binary + offsets, no `Term`). This is verified against
+the enum at `tagged.rs:135`.
+
+**OTP contrast (the precise divergence).** OTP's to-space sweep
+(`do_minor`, `erl_gc.c:1705-1737`) walks each word; on `TAG_PRIMARY_BOXED` it
+follows `boxed_val(gval)` into the object and `move_boxed`s it, and a tuple's
+elements -- which sit *contiguously on the same heap* after the tuple header --
+are swept by the same linear cursor as it advances. OTP moves the box too,
+because in OTP everything is on one heap. **DREAM diverges because its boxed
+payloads are Rust-owned (`Box`/`Vec`/`imbl`), not arena-resident** (section
+4.4): DREAM must NOT move the box (it stays RAII-owned), but it MUST recurse
+into the box's interior `Term` slots, evacuate each interior cons, and rewrite
+the slot *in place inside the still-RAII box*. This is the hybrid's extra step
+OTP has no analogue for -- the box is a non-moving container of moving cons.
+
+**The new `arena_kernel` primitive (the mutable-interior seam).** `dreamvm-gc`
+(layer 6) cannot walk `Boxed` (it is `pub(crate)` in `dreamvm-term`, layer 4),
+so the interior walk must be a `dreamvm-term::arena_kernel` primitive that hands
+the collector each interior `Term` slot as a `&mut Term` it can classify +
+rewrite via the existing `slot_word`/`rewrite_slot` pair. The cleanest shape
+reuses the closure-callback pattern (no new iterator type, no `Term` internals
+leak): a single function
+
+```text
+// dreamvm-term::arena_kernel, behind `unsafe-arena`.
+//
+// Visit every interior Term slot of the boxed payload `w` addresses, calling
+// `visit` on each as a `&mut Term`. `visit` reads the slot's word, evacuates
+// any cons into to-space, and rewrites the slot -- exactly the root/scan-slot
+// contract `cheney_collect` already runs. Returns whether `w` was a boxed word
+// with interior slots (so the caller knows it recursed) for assertion/coverage.
+//
+// # Safety
+// `w` is a live `0b000` boxed word UNIQUELY owned by the collector during the
+// stop-the-world scan (no aliasing &mut to the same Boxed). The `&mut Boxed`
+// taken here does not alias because the GC holds the only handle to the
+// process heap this slot (`ProcessHeap` is Send + !Sync).
+pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term));
+```
+
+Implementation (inside the audited module): recover `&mut Boxed` via the
+existing `boxed_mut(w)` (`tagged.rs:320`), then `match` on the four
+Term-bearing variants and call `visit` on each interior slot:
+
+- `Boxed::Tuple(elems)` -> `for e in elems.iter_mut() { visit(e) }`.
+- `Boxed::Map(sm)` -> the `SortedMap`'s `Vec<(Term,Term)>` keys and values.
+  `SortedMap` today exposes only `as_slice`/`iter`/`into_vec` (read or consume,
+  `term.rs:157-179`); C1.5 adds a `pub(crate) fn entries_mut(&mut self) ->
+  &mut [(Term, Term)]` for the in-place rewrite. **Sort-order safety:** by
+  9.9.0 a key rewrite is value-preserving, so the strictly-ascending key
+  invariant `from_sorted_unchecked` asserts (`term.rs:137`) is *preserved* by
+  the rewrite -- no re-sort needed, and a debug assertion can confirm it.
+- `Boxed::Fun(c)` -> `for e in c.env.iter_mut() { visit(e) }` (the captured
+  free-var vector, `term.rs:272`).
+- `Boxed::HamtMap(_)` -> **does not occur** under the C1.5 decision (9.9.2):
+  HamtMap interiors are never arena-resident, so there is nothing to evacuate;
+  the arm is a no-op (or `debug_assert`s no interior cons is arena-resident, a
+  cheap correctness tripwire). It is NOT walked for rewrite.
+
+**Wiring it into the Cheney scan.** Extend `collector::evacuate_word`'s
+`ConsWord::Other` arm. Today (section 9.8) it returns boxed words verbatim. The
+new arm dispatches on `TAG_BOXED`:
+
+```text
+fn evacuate_word(word: u64, to_space: &mut Region) -> u64 {
+    match classify_word(word) {
+        ConsWord::Cons(from) => evacuate(from, to_space).retag_word(),
+        ConsWord::Other => {
+            if word & TAG_MASK == TAG_BOXED {
+                // Recurse into the box's interior slots, evacuating + rewriting
+                // each in place. The BOX is not moved (stays RAII-owned); only
+                // its interior cons cells relocate. The word itself is unchanged
+                // (the box's address does not move).
+                // SAFETY: stop-the-world; the GC holds the only handle to this
+                // boxed payload this scan.
+                unsafe {
+                    arena_kernel::visit_boxed_interior_slots(word, &mut |slot| {
+                        let nw = evacuate_word(slot_word(slot), to_space);
+                        rewrite_slot(slot, nw);
+                    });
+                }
+            }
+            word // immediate, nil, or boxed: the WORD is returned unchanged
+        }
+    }
+}
+```
+
+The boxed word is returned **unchanged** -- the box's own address never moves;
+only the interior cons words inside it are rewritten in place.
+
+**Nested / recursive structure (tuple-in-tuple, map-value-is-a-list-of-tuples).**
+The recursion is the call to `evacuate_word` *inside* the `visit` closure: an
+interior slot that is itself a boxed word re-enters `visit_boxed_interior_slots`
+through `evacuate_word`. A `{ok, [{a,1},{b,2}]}` walks tuple -> list cells ->
+each cell's head is a tuple -> that tuple's slots. **Termination.** The
+recursion descends the boxed/cons tree; depth is the term's nesting depth.
+Two distinct termination questions:
+
+- **Cons cycles** (a list whose tail loops back): handled by the existing
+  forwarding mark -- `evacuate` short-circuits a forwarded cell
+  (`is_forwarded`), so a cons cycle is copied once and the scan's cursor catches
+  `alloc` (the existing `cyclic_spine_terminates_and_copies_once` invariant,
+  unchanged).
+- **Boxed cycles via interior cons.** A boxed payload cannot directly contain
+  itself (Rust ownership forbids a `Box` owning itself), but a *cons cell* whose
+  head is a tuple whose element is that same cons cell forms a cycle through the
+  box. The forwarding mark still terminates it: the cons cell is forwarded on
+  first visit, so the second arrival (via the tuple's interior slot) reads the
+  mark and returns the forwarding pointer without re-descending. **The boxed
+  recursion only ever descends through a box to reach cons cells; every cons
+  cell is forwarded-once, so the boxed walk inherits the cons trace's
+  termination.** The depth bound is the term's *structural* nesting depth (not
+  the spine length, which the iterative scan-cursor already handles
+  non-recursively). Erlang terms are not infinitely nested by construction
+  (they are built by finite bytecode), and the existing 50k-deep-spine test
+  (`deep_spine_does_not_overflow_and_copies_all`) covers the spine axis; a new
+  deep-*nesting* test (9.9.3) covers the boxed-recursion axis. If a pathological
+  nesting depth ever threatens the Rust stack, the boxed recursion can be made
+  explicit-stack like the spine scan -- but that is a contingency, not a v0.6
+  requirement (real terms nest shallowly; OTP itself recurses for some term
+  walks, e.g. `erl_printf_term`).
+
+**TAG_MOVED interaction / double-evacuate.** The boxed walk introduces no new
+forwarding state: it never marks the *box* (the box is not moved), and every
+interior cons it reaches goes through `evacuate`, which is idempotent via the
+`TAG_MOVED` mark. A shared boxed head (two lists sharing one tuple) is reached
+twice; the *tuple* is walked twice, but each interior cons inside it is
+forwarded on the first walk, so the second walk's `evacuate` calls all
+short-circuit -- the interior cons cells are copied exactly once. **The box
+itself being walked twice is cheap and idempotent** (it re-reads already-rewritten
+interior slots, which now hold to-space cons words classified `ConsWord::Cons`
+into to-space -- `evacuate` on a to-space pointer: a to-space cell is never
+forwarded, so this would *re-evacuate* it). **This is the one sharp edge the
+boxed walk adds (SE-9 below): a second walk of a shared box must not re-evacuate
+its already-rewritten interior to-space cons.** The fix is the same discipline
+the scan already relies on: after the first walk the interior slot holds a
+*to-space* cons word; `evacuate` must treat a pointer already in to-space as
+identity. The existing kernel does NOT distinguish from-space from to-space (it
+forwards any cons it is handed). So C1.5 must make the boxed re-walk safe by
+**deduplicating the box visit**, not by range-checking every cons. See SE-9.
+
+#### 9.9.2 Problem 2 -- the HamtMap decision: DECIDED = option (a), off-heap interiors
+
+**The decision: HamtMap keys and values take the non-arena `Box`-RAII cons
+form; HamtMap interiors are never arena-resident, so they are never evacuated
+and never rewritten.** This is option (a) from the brief, and it is the right
+call on both correctness and the actual perf economics.
+
+**Why the in-place rewrite (the default boxed-interior mechanism) is UNSOUND for
+HamtMap.** `Boxed::HamtMap(imbl::HashMap<Term, Term>)` is a persistent
+(structurally-shared, `Arc`-backed HAMT) container. Two `HamtMap` `Term`s
+produced by `map.clone()` (a hot operation -- `clone_word` for a boxed map,
+`maps:put` returning a structurally-shared new version) share interior HAMT
+nodes. If the GC rewrites a cons word *in place* inside a shared node, that
+mutation is visible through **every clone that shares the node** -- and those
+clones may be rooted in *other* processes' heaps, in ETS, or in
+persistent_term, none of which the current process's GC may touch. An in-place
+rewrite of a shared node is a cross-aliasing write the unsafe gate exists to
+forbid; there is no `&mut` to a shared `imbl` node that does not alias. OTP has
+no analogue: OTP maps are flat on-heap arrays/HAMT-on-heap and are *fully moved*
+by the collector (`erl_gc.c:1976` boxed sweep moves the map header + its
+on-heap key/value array), with no Rust-style structural sharing across the move.
+DREAM's persistent `imbl` map is a deliberate departure (cheap functional
+update) that the moving-cons hybrid cannot rewrite in place.
+
+**Why rebuild-in-to-space (option b) is rejected.** Functionally rebuilding the
+HamtMap during GC (collect its pairs, evacuate each key/value's cons into
+to-space, reconstruct an `imbl::HashMap`) is *sound* (it breaks no sharing -- it
+produces a fresh map), but: (1) it rebuilds the whole HAMT every GC the map
+survives, O(entries log entries) per collection, on a structure the perf target
+does not stress; (2) shared substructure across two surviving maps is rebuilt
+*twice* (once per map), losing the very sharing `imbl` exists to provide and
+inflating post-GC memory; (3) it changes the map's structural identity across a
+GC in ways that, while value-equal, complicate the differential's sharing-aware
+checks. It trades a clean O(1)-per-box non-event (option a) for real per-GC cost
+on the wrong workload.
+
+**Why option (a) is sound.** The `Box`-RAII cons form (the `safe-cons-box`
+representation, `tagged.rs:285`) is heap-independent by construction: its cells
+are individually `Box`-owned with working `Clone`/`Drop`, never live in a
+`Region`, and are never touched by the Cheney scan. A HamtMap whose keys/values
+hold only `Box`-RAII cons (and immediates, atoms, bignums, binaries -- all
+already non-arena) has **no arena-resident interior**, so `visit_boxed_interior_slots`
+has nothing to evacuate for it (9.9.1's HamtMap arm is a no-op). The map's
+`Clone` stays a cheap structural share; its `Drop` stays RAII (the `Box` cells
+free normally, exactly as today). This mirrors section 3.3's ETS/persistent_term
+treatment *precisely*: those are off-heap, table-owned `Box`-RAII because a
+process GC must not relocate them; a structurally-shared map is off-heap for the
+*same* reason (a shared node must not be relocated by one sharer's GC). It is
+the same principle, applied to the one boxed variant whose sharing makes in-place
+rewrite unsound.
+
+**The mechanism (how interiors become off-heap).** The construction sites are
+narrow and already centralised: HamtMap is built only via the
+`Term::map_from_*` promotion path (`term.rs:804`/`:834`/`:852`, a `SortedMap`
+of > 32 entries collected into `imbl::HashMap`) and `Term::hamt_map`
+(`term.rs:870`). Under the flip, the promotion `copy_into`s each key/value into
+the `Box`-RAII cons form before inserting into the `imbl::HashMap` -- the same
+`copy_into`-to-off-heap step ETS insert uses (section 3.3, 9.4). By 9.9.0 this
+is value-preserving, so the map's `Hash`/`Eq`/ordering (all value-based) are
+unchanged: a key built from `Box`-RAII cons hashes and compares identically to
+the same key built from arena cons. `maps:put`/`maps:remove` on an existing
+HamtMap likewise route new keys/values through the off-heap copy. The map BIF
+surface (`dreamvm-bif-maps`) reads keys/values out by value (it already clones
+in/out), so a reader that needs an arena-resident result `copy_into`s on the way
+out -- identical to ETS lookup (section 3.3). **This needs verifying against the
+`dreamvm-bif-maps` surface in C1.5** (the differential fixtures below are the
+gate): every map BIF must observe value-identical results whether the interior
+is arena or `Box`-RAII cons, which 9.9.0 guarantees by construction but the
+fixtures prove.
+
+**The perf economics (the decisive justification).** The ADR-0009 >=20% gate and
+the headline levers (section 10) are **list/cons-heavy, not map-heavy**: sieve
+(list of primes), ring (message cons), fib/factorial (no cons / bignum). None
+allocates maps on its hot path. The cons arena's entire win is the *list* spine
+-- making a map's interior off-heap costs the map nothing the perf target
+measures, because the perf target does not build hot-path maps. The only cost is
+that a map-with-list-values does not get the arena's bulk-reclaim for those
+lists (they free via RAII `Box` drop instead) -- but that is exactly today's
+behaviour (pre-flip everything is RAII), so it is a *non-regression*, not a new
+cost. **Off-heaping HamtMap interiors is a free, sound trade: it preserves the
+entire cons-arena win on the workloads that matter while removing the one
+unsound case.** A future map-bound workload (none on the v0.6 horizon, section
+11) could revisit option (c) (a non-shared young map representation that freezes
+to shared on promotion) under its own ADR with a real forcing function; until
+then, simplicity wins (stewardship/simplicity.md: a single-user abstraction is a
+costume; do not build the young-map representation no workload needs).
+
+**What about `SortedMap` (the small-map case)?** `Boxed::Map(SortedMap)` is NOT
+structurally shared (it is a plain `Vec<(Term,Term)>`, `term.rs:92`); a `clone`
+is a deep `Vec` copy (`tagged.rs:480` `elems.clone()`), so it has no aliasing
+hazard. Its interior cons **can** be safely rewritten in place (9.9.1's `Map`
+arm), and 9.9.0 guarantees the rewrite preserves the sort invariant. So small
+maps keep the arena benefit for their interior lists; only the *shared* HamtMap
+is off-heaped. This is the minimal, principled cut: off-heap exactly the
+variant whose sharing makes in-place rewrite unsound, and no more.
+
+#### 9.9.3 Test + Miri plan for C1.5
+
+The boxed-interior trace is gated by Miri (the new unsafe surface) and feeds the
+C2 differential. C1.5's own bar (the trace is still NOT wired to the live GC at
+C1.5 -- it extends the isolated kernel, so it lands like S2: feature-gated,
+Miri-green, behaviour-identical with the flip OFF):
+
+- **`list_in_tuple_survives_and_is_rewritten`**: build `{ok, [1,2,3]}` with the
+  list cells in a from-space `Region` and the tuple `Box`-owned; root the tuple;
+  `cheney_collect`; assert the list is intact + its cells are now in to-space +
+  the tuple's interior slot was rewritten to the to-space word.
+- **`list_in_sorted_map_value`**: a `SortedMap` whose value is an arena list;
+  assert evacuated + rewritten + sort order intact.
+- **`nested_boxed_recursion`**: `{ok, [{a, [1,2]}, {b, [3,4]}]}` -- tuple ->
+  list -> cell-head tuple -> list; assert every interior list relocates and the
+  whole term is value-identical post-GC.
+- **`fun_env_list_survives`**: a `FunClosure` whose `env` holds an arena list;
+  assert evacuated + rewritten.
+- **`shared_boxed_head_evacuated_once` (SE-9)**: two lists share one tuple head;
+  assert the tuple's interior cons cells are copied exactly once (not once per
+  sharer) and no re-evacuation of a to-space cell occurs (Miri catches the
+  double-evacuate / provenance violation if SE-9 is mishandled).
+- **`hamt_map_interior_is_off_heap_and_untouched`**: build a HamtMap (> 32
+  entries) with list values via the off-heap promotion; assert
+  `visit_boxed_interior_slots` finds NO arena-resident interior (the debug
+  tripwire), the map is value-identical post-GC, and a clone of the map shares
+  unchanged (no aliasing rewrite occurred).
+- **`deep_nesting_does_not_overflow`**: a term nested ~10k boxed-deep; assert no
+  stack overflow (the boxed-recursion-axis counterpart to the existing
+  deep-spine test). If this fails, the boxed recursion converts to explicit-stack
+  (contingency, above).
+
+C2's differential then carries the `{ok, List}` / map-value-list `.beam`
+fixtures (section 9.6) -- the shape is in essentially every fixture, so the C2
+gate exercises the boxed-interior trace end-to-end.
+
+#### 9.9.4 SE-9 (NEW) -- a shared box must not re-evacuate its already-rewritten interior
+
+When two roots reach the same boxed payload (a shared tuple head), the Cheney
+scan walks the box twice. After the first walk the box's interior slots hold
+*to-space* cons words. The second walk re-reads those slots and calls
+`evacuate_word` on each -- but the kernel's `evacuate` (`collector.rs:82`)
+forwards *any* cons pointer it is handed, with no from-space/to-space
+discrimination, so a naive second walk would try to evacuate a to-space cell
+(which is never forwarded) and copy it *again* -- corrupting sharing and
+tripping Miri.
+
+**The decision: dedup the box visit, not range-check every cons.** A per-cons
+"is this in to-space?" range test is the per-cell cost the bulk model exists to
+delete (the same reasoning that rejected the per-cell `drop_word` range check,
+section 9.3). Instead, **mark the box as visited once per GC cycle** so the
+second arrival skips the interior walk entirely (the box's interior slots are
+already rewritten; nothing to do). Two viable implementations:
+
+- **(preferred) A scan-local visited-set of boxed addresses.** `cheney_collect`
+  carries a `HashSet<usize>` (or a small bump-allocated bitset keyed on boxed
+  address) of boxes already walked this cycle; `visit_boxed_interior_slots` is
+  called only on first sight. Cost: O(distinct boxed payloads reached), paid
+  only for compound terms, not for the cons hot path (sieve/ring elements are
+  immediate ints -- zero boxed payloads, zero set traffic). This is the cleanest
+  and matches OTP's "a boxed object reached twice is `IS_MOVED_BOXED` after the
+  first move, so the second arrival short-circuits" (`erl_gc.c:1712`) -- DREAM's
+  visited-set is the analogue of OTP's moved-mark for a box DREAM does not move.
+- **(rejected) Make `evacuate` identity on a to-space pointer.** Range-checking
+  every cons against to-space's bounds reintroduces the per-cell cost; rejected
+  on the same grounds as section 9.3.
+
+The visited-set lives in `dreamvm-gc::collector` (it is scan orchestration, not
+a cons primitive) and is dropped when the scan returns. **This is the one piece
+of C1.5 that is genuinely new mechanism beyond "recurse the box"; the rest is
+plumbing the existing evacuate-and-rewrite through the box's interior slots.**
+
+#### 9.9.5 The revised C2 landing plan
+
+C1.5 lands as **its own SAFE + INERT precursor commit**, exactly as C1 (the
+`Region` layer move) did -- it extends the *isolated* kernel (the boxed-interior
+walk + the visited-set + the HamtMap off-heap promotion's arena-kernel side) and
+is NOT wired to the live GC, so it is byte-identical with the flip OFF and
+Miri-green on its own. It does NOT have to ride in the atomic C2. This is the
+key sequencing finding: **the boxed-interior trace is buildable and provable
+ahead of the flip, the same way S2 and C1 were.**
+
+Re-enumerated components and landing order (superseding section 9.1's
+four-component framing, which omitted the boxed-interior trace):
+
+- **C1 -- the `Region` layer move (LANDED).** Safe, inert precursor. SE-1
+  resolved.
+- **C1.5 -- the boxed-interior trace + the HamtMap off-heap decision (NEXT, this
+  section).** A SAFE + INERT precursor commit, behind `unsafe-arena`, default
+  OFF, NOT wired to the live GC:
+  1. `arena_kernel::visit_boxed_interior_slots` (the mutable-interior primitive)
+     + `SortedMap::entries_mut`.
+  2. `collector::evacuate_word`'s `TAG_BOXED` arm (recurse into the box) + the
+     SE-9 scan-local visited-set in `cheney_collect`.
+  3. The HamtMap off-heap-interior promotion's arena-kernel side (the
+     `copy_into`-to-`Box`-RAII step the C2 flip's `map_from_*` / `maps:put` will
+     call; at C1.5 it is built + unit-tested but, like the rest of the kernel,
+     not yet on the live path).
+  4. The Miri suite (9.9.3) + the `entries_mut` sort-invariant assertion.
+  *Oracle: Miri green on the extended kernel; `just gate` + `cargo test
+  --workspace` green with `unsafe-arena` OFF (byte-identical live VM).*
+- **C2 -- the atomic flip (components 2, 3, 4 from section 9.1, now WITH the
+  C1.5 boxed-interior trace already built and on the kernel).** The flip wires
+  the cons primitive swap (9.3), the heap-model rewrite (9.4), the
+  boxed-payload reclamation (9.5), AND routes `evacuate_word` (now boxed-aware
+  from C1.5) into the live `gc_minor`/`gc_major`. The HamtMap construction sites
+  switch to the off-heap promotion (the C1.5-built arena-kernel side goes live).
+  Gated by the full ADR-0008 differential + Miri + the ADR-0009 >=20% sieve/ring
+  criterion. *Oracle: the C2 gating bar, section 9.6.*
+
+So C1.5 shrinks C2 by lifting the entire boxed-interior trace out of the atomic
+commit and proving it in isolation first -- the same de-risking move C1 made for
+the layer seam. The atomic C2 surface is back to "swap the cons primitives +
+rewrite the heap model + wire the (already-built, already-Miri-green) boxed
+trace + boxed reclamation," with no undesigned component remaining.
+
+#### 9.9.6 Further sharp edges surfaced
+
+- **The HamtMap off-heap promotion must be total (no arena cons leaks into a
+  HamtMap).** If any construction path inserts an arena-resident cons into a
+  HamtMap without the off-heap copy, that cell is reachable only through the
+  shared map and is invisible to the in-place trace (which skips HamtMap) -- a
+  UAF. The `hamt_map_interior_is_off_heap_and_untouched` test's
+  no-arena-interior tripwire is the guard; in C2 a `debug_assert` in the
+  HamtMap arm of `visit_boxed_interior_slots` (assert no interior word is a
+  to-be-evacuated arena cons) makes a leak fail loud. The construction sites are
+  narrow (9.9.2), so totality is achievable and checkable.
+- **`copy_into` and the off-heap HamtMap interact at the message boundary.** A
+  message containing a HamtMap is `copy_into`d to the receiver arena (section
+  3.1). The map's interior is already off-heap `Box`-RAII, so `copy_into` copies
+  the cons spine of the *message's* non-map parts into the receiver arena and
+  leaves the map's off-heap interior as a `Box`-RAII clone (a structural share is
+  fine across the boundary because the off-heap form is heap-independent -- the
+  same property ETS relies on). Verify with a fixture that sends a
+  map-with-list-value and GCs the sender hard (the SE-5 discipline, extended to
+  maps).
+- **`SortedMap::entries_mut` must not be exposed beyond the GC.** A public
+  mutable-entries accessor would let safe code break the sort invariant. Keep it
+  `pub(crate)` and used only by `visit_boxed_interior_slots`; the rewrite it
+  enables is value-preserving (9.9.0), so the invariant holds, but a general
+  mutable accessor invites a non-value-preserving edit elsewhere. Scope it
+  tightly.
 
 ---
 
