@@ -258,8 +258,17 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `handle_sentinel_with_pending_apply_fun`. This IS the "multi-item
   apply_fun trap+resume" substrate piece named in the plan.md
   landmines. The `EtsFold` continuation is the template.
-- `re:` PCRE2 engine (currently RE2; no lookahead / lookbehind /
-  backreferences). PCRE2-only options are discarded with a warning.
+- `re:` exotic-PCRE2 residue (latent). The engine is now `fancy-regex`
+  (DECIDED -- see docs/crates/dreamvm-bif-erlang.md *re: engine
+  decision*); lookahead / lookbehind / backreferences / named groups
+  match C BEAM (differential oracle: `tests/re_oracle.rs`). Residue
+  fancy-regex does not express: PCRE2 recursion / DEFINE subroutines,
+  `\R` / `\X`, possessive-quantifier edge cases, and the PCRE2-only
+  compile options (`dupnames`, `dollar_endonly`, `bsr_*`, `ucp`, which
+  are accepted-and-discarded with a warning). None are exercised by OTP
+  stdlib / Elixir / Phoenix. Close (with a fresh ADR + a real trigger,
+  per ADR 0009 for any C-FFI/libpcre2 route) only when a real consumer
+  reaches one of these constructs.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.

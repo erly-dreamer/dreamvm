@@ -163,13 +163,14 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ring = "0.17"
 num-bigint = "0.4"
 num-traits = "0.2"
-# Regex engine for the `re` module (Phase 4 / Logger.Formatter, Phoenix).
-# OTP's `re` is a PCRE2 wrapper; Rust's `regex` is RE2-style (no
-# lookahead/lookbehind, no backrefs). For the patterns Elixir Logger and
-# Phoenix exercise this is sufficient; PCRE-only features that surface
-# in a Phase 5+ consumer are caught at compile time (returns
-# `{error, ...}` matching OTP's shape).
+# Regex engine for the `re` module. OTP's `re` is a PCRE2 wrapper
+# (lookahead/lookbehind/backreferences/named groups). `fancy-regex` is
+# pure Rust: it delegates the RE2-expressible parts to the `regex`
+# crate's fast path and runs its own backtracking VM only for the
+# PCRE-only constructs. No C dependency, no `unsafe`. See the `re:
+# engine decision` note in docs/crates/dreamvm-bif-erlang.md.
 regex = "1"
+fancy-regex = "0.18"
 # Calendar-time conversion at BIF boundaries (e.g.
 # `prim_file:read_file_info/{1,2}` `{time, local|universal}` opt).
 # Default features OFF: pulls in `clock` (which needs `iana-time-zone`)

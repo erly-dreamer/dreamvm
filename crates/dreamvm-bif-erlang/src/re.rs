@@ -5,20 +5,30 @@
 //! 118), so the user-module bodies are all `erlang:nif_error(undef)` stubs.
 //! Native BIFs are required.
 //!
-//! DREAM backs `re` with the Rust `regex` crate, an RE2-style engine.
-//! Differences vs OTP's PCRE2:
+//! DREAM backs `re` with the pure-Rust `fancy-regex` crate. `fancy-regex`
+//! delegates the RE2-expressible parts of a pattern to the `regex` crate's
+//! fast path and runs its own backtracking VM only for the PCRE-only
+//! constructs (lookahead, lookbehind, backreferences, conditionals). See
+//! the *re: engine decision* note in `docs/crates/dreamvm-bif-erlang.md`.
 //!
-//! - **No lookahead / lookbehind / backreferences.** A pattern using any
-//!   of these returns `{error, _}` from `re:compile/2`, matching OTP's
-//!   error-shape contract (just with a different reason string).
-//! - **Subject is interpreted as a UTF-8 binary or charlist.**
+//! Behaviour vs OTP's PCRE2:
+//!
+//! - **Lookahead / lookbehind / backreferences / named groups work** --
+//!   the PCRE constructs OTP code in the wild exercises are supported.
+//! - **Subject is interpreted as UTF-8 when valid** (what OTP's `unicode`
+//!   mode requires); `index`-capture offsets are byte offsets into the
+//!   UTF-8 string, equal to byte offsets into the original binary. Non-
+//!   UTF-8 subjects are decoded latin1 (byte == codepoint) and capture
+//!   offsets are remapped back to byte offsets so `{Start, Length}` stays
+//!   byte-accurate (matching OTP's non-`unicode` byte semantics).
 //! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`, `ucp`)
-//!   are accepted and silently discarded** because the `regex` crate has
-//!   no equivalent.  A `tracing::warn!` fires once per option encounter.
-//! - **PCRE character-class quirks are translated.** PCRE treats `]` as
-//!   literal when it appears immediately after `[` or `[^`, and treats `[`
-//!   as always literal inside a class. The `regex` crate rejects both
-//!   shapes; `translate_pcre_quirks` escapes them before the engine sees
+//!   are accepted and discarded** because they have no `fancy-regex`
+//!   equivalent.  A `tracing::warn!` fires once per option encounter.
+//! - **PCRE character-class quirk `[` inside a class is translated.**
+//!   PCRE treats `[` as always literal inside a class; `fancy-regex`
+//!   (via the `regex` crate) reads `[[` as a nested set and rejects it.
+//!   `translate_pcre_quirks` escapes bare `[` inside a class (and the
+//!   redundant-but-harmless `]`-after-`[` case) before the engine sees
 //!   the pattern. Needed for OTP's `prim_tty:ANSI_REGEXP`.
 //!
 //! Compiled patterns are stored as a `Repr::Resource` wrapping a
@@ -38,8 +48,8 @@
 //! | `multiline`       | `RegexBuilder::multi_line(true)`                     |
 //! | `dotall`          | `RegexBuilder::dot_matches_new_line(true)`           |
 //! | `extended`        | `RegexBuilder::ignore_whitespace(true)`              |
-//! | `unicode`         | `RegexBuilder::unicode(true)` (already the default)  |
-//! | `ungreedy`        | `RegexBuilder::swap_greed(true)`                     |
+//! | `unicode`         | `RegexBuilder::unicode_mode(true)` (already default) |
+//! | `ungreedy`        | inline `(?U)` flag prefix (no builder setter)        |
 //! | `anchored`        | prepend `\A` to pattern (force start-of-string)      |
 //! | `no_auto_capture` | rewrite unnamed `(` to `(?:` non-capturing form      |
 //! | `firstline`       | prepend `(?m)\A` (match only in the first line)      |
@@ -54,7 +64,7 @@ use std::sync::Arc;
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
-use regex::bytes::Regex;
+use fancy_regex::{Captures, Match, Regex};
 
 /// Compiled-regex resource backing `Repr::Resource` for `re:compile/2` output.
 struct CompiledRegex {
@@ -149,6 +159,66 @@ fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
     }
 }
 
+/// A subject decoded into a `&str` for `fancy-regex`, plus the information
+/// needed to map match offsets back to byte offsets in the *original*
+/// binary (OTP `index`-capture semantics are byte offsets).
+///
+/// - **UTF-8 path** (the common case, and what OTP's `unicode` mode
+///   requires): the bytes are valid UTF-8, so a byte offset into the
+///   decoded `str` *is* a byte offset into the original binary. `remap`
+///   is `None` -- the identity mapping.
+/// - **latin1 path**: the bytes are not valid UTF-8, so each byte is
+///   decoded as a codepoint (`char::from(byte)`). High bytes (128-255)
+///   occupy 2 UTF-8 bytes in the decoded `str`, so str-byte-offsets
+///   diverge from original-byte-offsets. `remap[str_byte_offset] =
+///   original_byte_offset` restores OTP's byte semantics.
+struct Subject {
+    text: String,
+    /// `None` => identity (UTF-8 path). `Some(map)` => `map[str_off]`
+    /// gives the original-binary byte offset; indexed by str byte offset,
+    /// length `text.len() + 1` so the end-of-string offset maps too.
+    remap: Option<Vec<usize>>,
+}
+
+impl Subject {
+    fn decode(bytes: &[u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Subject {
+                text: s.to_owned(),
+                remap: None,
+            },
+            Err(_) => {
+                // latin1: byte -> codepoint. Build the str and the
+                // str-byte-offset -> original-byte-offset map in lockstep.
+                let mut text = String::with_capacity(bytes.len());
+                let mut remap = Vec::with_capacity(bytes.len() + 1);
+                for (orig_off, &b) in bytes.iter().enumerate() {
+                    let ch = char::from(b);
+                    // Every str byte produced for this char maps to orig_off.
+                    for _ in 0..ch.len_utf8() {
+                        remap.push(orig_off);
+                    }
+                    text.push(ch);
+                }
+                remap.push(bytes.len()); // end-of-string sentinel
+                Subject {
+                    text,
+                    remap: Some(remap),
+                }
+            }
+        }
+    }
+
+    /// Map a byte offset in `self.text` back to a byte offset in the
+    /// original binary.
+    fn orig_offset(&self, str_off: usize) -> usize {
+        match &self.remap {
+            None => str_off,
+            Some(map) => map.get(str_off).copied().unwrap_or(str_off),
+        }
+    }
+}
+
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
@@ -207,6 +277,8 @@ struct CompileFlags {
     multi_line: bool,
     dot_matches_new_line: bool,
     ignore_whitespace: bool,
+    /// Accepted but a no-op: `fancy-regex` is Unicode-by-default and cannot
+    /// disable Unicode mode. See the builder note in `compile_inner`.
     unicode: bool,
     swap_greed: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
@@ -495,7 +567,7 @@ fn translate_pcre_quirks(pat: &str) -> String {
 /// uses the same translator inline so that the resulting MP behaves
 /// identically when it is later passed to those functions as a compiled
 /// resource.
-fn build_regex_translated(pattern_str: &str) -> Result<Regex, regex::Error> {
+fn build_regex_translated(pattern_str: &str) -> Result<Regex, fancy_regex::Error> {
     Regex::new(&translate_pcre_quirks(pattern_str))
 }
 
@@ -531,22 +603,56 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
         pat = format!("(?m)\\A{pat}");
     }
 
+    // `ungreedy` flips the greediness of quantifiers (OTP erl_bif_re.c
+    // line 503: `po->compile |= PCRE2_UNGREEDY`). `fancy-regex` has no
+    // `RegexBuilder` setter for it, so inject the inline `(?U)` flag
+    // prefix -- consistent with the `\A` / `(?m)\A` prefixes above.
+    if flags.swap_greed {
+        pat = format!("(?U){pat}");
+    }
+
     let pat = translate_pcre_quirks(&pat);
-    let mut builder = regex::bytes::RegexBuilder::new(&pat);
+    let mut builder = fancy_regex::RegexBuilder::new(&pat);
     builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
     builder.ignore_whitespace(flags.ignore_whitespace);
-    builder.unicode(flags.unicode);
-    builder.swap_greed(flags.swap_greed);
+    // `fancy-regex` is Unicode-by-default and cannot disable Unicode mode
+    // (`unicode_mode(false)` is an unsupported configuration). DREAM
+    // decodes subjects as UTF-8, so codepoint-oriented matching is the
+    // consistent and faithful choice; the `unicode` compile option is
+    // therefore the default and a no-op flag here.
+    let _ = flags.unicode;
 
     match builder.build() {
         Ok(re) => {
             let mp = Term::resource(CompiledRegex::new(re).into_resource_ref());
             Ok(ok_tuple(mp))
         }
-        Err(e) => Ok(error_tuple(Term::binary(e.to_string().into_bytes()))),
+        Err(e) => Ok(error_tuple(compile_error_reason(&e))),
     }
+}
+
+/// Build OTP's `re:compile` error reason from a `fancy-regex` error.
+///
+/// OTP shape (probed against OTP 29.0.1):
+/// `re:compile("[")` -> `{error, {"missing terminating ] for character
+/// class", 1}}` -- a 2-tuple of a charlist message and a byte position.
+///
+/// DREAM cannot reproduce PCRE2's exact wording (different engine), but it
+/// matches the *shape*: `{MessageCharlist, Position}`. The position comes
+/// from `fancy-regex`'s `ParseError` variant (a byte offset into the
+/// pattern); compile / runtime errors with no position report `0`.
+fn compile_error_reason(e: &fancy_regex::Error) -> Term {
+    let (msg, pos): (String, i64) = match e {
+        fancy_regex::Error::ParseError(p, inner) => (inner.to_string(), *p as i64),
+        other => (other.to_string(), 0),
+    };
+    let msg_charlist = msg
+        .chars()
+        .rev()
+        .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc));
+    Term::tuple(vec![msg_charlist, Term::int(pos)])
 }
 
 // ---------------------------------------------------------------------------
@@ -667,12 +773,13 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
+    let subj = Subject::decode(&subject_bytes);
     let opts = parse_run_options(options);
 
     // Path A: `re` is a compiled MP (Resource). Use the regex by borrow --
     // no Arc/Regex clone needed. This is the hot path (a pre-compiled MP
     // invoked once per log call).
-    if let Some(result) = with_regex(re, |rgx| run_with_regex(rgx, &subject_bytes, &opts)) {
+    if let Some(result) = with_regex(re, |rgx| run_with_regex(rgx, &subj, &opts)) {
         return Ok(result);
     }
 
@@ -687,14 +794,17 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Ok(r) => r,
         Err(_) => return Ok(atom_named("nomatch")),
     };
-    Ok(run_with_regex(&regex, &subject_bytes, &opts))
+    Ok(run_with_regex(&regex, &subj, &opts))
 }
 
-fn run_with_regex(regex: &Regex, subject_bytes: &[u8], opts: &RunOptions) -> Term {
+fn run_with_regex(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Term {
     if opts.global {
         let mut matches: Vec<Term> = Vec::new();
-        for caps in regex.captures_iter(subject_bytes) {
-            matches.push(build_captures_term(&caps, opts));
+        // `captures_iter` yields `Result<Captures, _>`; a runtime error
+        // (e.g. backtrack-limit) stops iteration -- treat remaining input
+        // as non-matching, consistent with OTP's bounded-match contract.
+        for caps in regex.captures_iter(&subj.text).flatten() {
+            matches.push(build_captures_term(&caps, subj, opts));
         }
         if matches.is_empty() {
             atom_named("nomatch")
@@ -706,16 +816,18 @@ fn run_with_regex(regex: &Regex, subject_bytes: &[u8], opts: &RunOptions) -> Ter
             Term::tuple(vec![atom_named("match"), list])
         }
     } else {
-        match regex.captures(subject_bytes) {
-            Some(caps) => {
+        // `captures` returns `Result<Option<Captures>, _>`; both an engine
+        // error and "no match" degrade to `nomatch`.
+        match regex.captures(&subj.text) {
+            Ok(Some(caps)) => {
                 if matches!(opts.capture_spec, CaptureSpec::None) {
                     atom_named("match")
                 } else {
-                    let captures_term = build_captures_term(&caps, opts);
+                    let captures_term = build_captures_term(&caps, subj, opts);
                     Term::tuple(vec![atom_named("match"), captures_term])
                 }
             }
-            None => atom_named("nomatch"),
+            Ok(None) | Err(_) => atom_named("nomatch"),
         }
     }
 }
@@ -837,21 +949,21 @@ fn parse_capture_type(term: &Term) -> CaptureType {
     }
 }
 
-fn build_captures_term(caps: &regex::bytes::Captures<'_>, opts: &RunOptions) -> Term {
+fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -> Term {
     let mut results: Vec<Term> = Vec::new();
     match &opts.capture_spec {
         CaptureSpec::None => return Term::nil(),
         CaptureSpec::All => {
             for i in 0..caps.len() {
-                results.push(format_capture(caps.get(i), opts.capture_type));
+                results.push(format_capture(caps.get(i), subj, opts.capture_type));
             }
         }
         CaptureSpec::First => {
-            results.push(format_capture(caps.get(0), opts.capture_type));
+            results.push(format_capture(caps.get(0), subj, opts.capture_type));
         }
         CaptureSpec::AllButFirst => {
             for i in 1..caps.len() {
-                results.push(format_capture(caps.get(i), opts.capture_type));
+                results.push(format_capture(caps.get(i), subj, opts.capture_type));
             }
         }
         CaptureSpec::Named(keys) => {
@@ -866,7 +978,7 @@ fn build_captures_term(caps: &regex::bytes::Captures<'_>, opts: &RunOptions) -> 
                         }
                     }
                 };
-                results.push(format_capture(m, opts.capture_type));
+                results.push(format_capture(m, subj, opts.capture_type));
             }
         }
     }
@@ -876,20 +988,26 @@ fn build_captures_term(caps: &regex::bytes::Captures<'_>, opts: &RunOptions) -> 
         .fold(Term::nil(), |acc, t| Term::cons(t, acc))
 }
 
-fn format_capture(m: Option<regex::bytes::Match<'_>>, ty: CaptureType) -> Term {
+fn format_capture(m: Option<Match<'_>>, subj: &Subject, ty: CaptureType) -> Term {
     match m {
         Some(mat) => match ty {
-            CaptureType::Index => Term::tuple(vec![
-                Term::int(mat.start() as i64),
-                Term::int((mat.end() - mat.start()) as i64),
-            ]),
-            CaptureType::Binary => Term::binary(mat.as_bytes().to_vec()),
-            CaptureType::List => {
-                let s = String::from_utf8_lossy(mat.as_bytes());
-                s.chars()
-                    .rev()
-                    .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc))
+            CaptureType::Index => {
+                // OTP `index` offsets are byte offsets into the original
+                // binary. fancy-regex gives byte offsets into the decoded
+                // `str`; remap them (identity on the UTF-8 path).
+                let start = subj.orig_offset(mat.start());
+                let end = subj.orig_offset(mat.end());
+                Term::tuple(vec![
+                    Term::int(start as i64),
+                    Term::int((end - start) as i64),
+                ])
             }
+            CaptureType::Binary => Term::binary(mat.as_str().as_bytes().to_vec()),
+            CaptureType::List => mat
+                .as_str()
+                .chars()
+                .rev()
+                .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc)),
         },
         None => match ty {
             CaptureType::Index => Term::tuple(vec![Term::int(-1), Term::int(0)]),
@@ -1006,18 +1124,14 @@ fn parse_replace_options(options: &Term) -> Option<ReplaceOptions> {
 /// - `\g{N}`   -> capture group N (braced form).
 /// - `\\`      -> literal `\`.
 /// - Any other `\X` -> literal `X` (escaped char).
-fn expand_replacement(
-    template: &[u8],
-    subject: &[u8],
-    caps: &regex::bytes::Captures<'_>,
-) -> Vec<u8> {
+fn expand_replacement(template: &[u8], subject: &[u8], caps: &Captures<'_>) -> Vec<u8> {
     let mut out = Vec::with_capacity(template.len());
     let mut i = 0;
     while i < template.len() {
         match template[i] {
             b'&' => {
                 if let Some(m) = caps.get(0) {
-                    out.extend_from_slice(m.as_bytes());
+                    out.extend_from_slice(m.as_str().as_bytes());
                 }
                 i += 1;
             }
@@ -1037,7 +1151,7 @@ fn expand_replacement(
                                 .and_then(|s| s.parse::<usize>().ok())
                                 && let Some(m) = caps.get(n)
                             {
-                                out.extend_from_slice(m.as_bytes());
+                                out.extend_from_slice(m.as_str().as_bytes());
                             }
                             i += 1; // skip '}'
                         } else {
@@ -1060,14 +1174,14 @@ fn expand_replacement(
                             .and_then(|s| s.parse::<usize>().ok())
                             && let Some(m) = caps.get(n)
                         {
-                            out.extend_from_slice(m.as_bytes());
+                            out.extend_from_slice(m.as_str().as_bytes());
                         }
                     }
                     d @ b'1'..=b'9' => {
                         // \N single-digit group reference
                         let group = (d - b'0') as usize;
                         if let Some(m) = caps.get(group) {
-                            out.extend_from_slice(m.as_bytes());
+                            out.extend_from_slice(m.as_str().as_bytes());
                         }
                         i += 1;
                     }
@@ -1120,44 +1234,46 @@ fn replace_inner(
         Some(o) => o,
         None => return Err(Exception::badarg_no_interner()),
     };
+    let subj = Subject::decode(&subject_bytes);
+    let text = subj.text.as_bytes();
 
     // Helper that performs the actual replacement given a compiled Regex.
+    // Offsets are byte offsets into `subj.text`; slicing `text` by them is
+    // valid (they fall on char boundaries from fancy-regex).
     let do_replace = |regex: &Regex| -> Vec<u8> {
         if opts.global {
-            // Collect all match spans to avoid borrowing issues.
-            let matches: Vec<regex::bytes::Captures<'_>> =
-                regex.captures_iter(&subject_bytes).collect();
+            // Collect all match spans (Result -> flatten: an engine error
+            // stops the scan, leaving the remaining input unreplaced).
+            let matches: Vec<Captures<'_>> = regex.captures_iter(&subj.text).flatten().collect();
             if matches.is_empty() {
-                return subject_bytes.clone();
+                return text.to_vec();
             }
-            let mut result = Vec::with_capacity(subject_bytes.len());
+            let mut result = Vec::with_capacity(text.len());
             let mut pos = 0usize;
             for caps in &matches {
                 let full = caps.get(0).unwrap();
-                result.extend_from_slice(&subject_bytes[pos..full.start()]);
-                result.extend_from_slice(&expand_replacement(&repl_bytes, &subject_bytes, caps));
+                result.extend_from_slice(&text[pos..full.start()]);
+                result.extend_from_slice(&expand_replacement(&repl_bytes, text, caps));
                 pos = full.end();
-                // Advance past empty matches to avoid infinite loops.
-                if full.start() == full.end() && pos < subject_bytes.len() {
-                    result.push(subject_bytes[pos]);
-                    pos += 1;
+                // Advance past empty matches to avoid infinite loops; step
+                // to the next char boundary so str slices stay UTF-8-valid.
+                if full.start() == full.end() && pos < text.len() {
+                    let next = next_char_boundary(text, pos);
+                    result.extend_from_slice(&text[pos..next]);
+                    pos = next;
                 }
             }
-            result.extend_from_slice(&subject_bytes[pos..]);
+            result.extend_from_slice(&text[pos..]);
             result
         } else {
-            match regex.captures(&subject_bytes) {
-                None => subject_bytes.clone(),
-                Some(caps) => {
+            match regex.captures(&subj.text) {
+                Ok(None) | Err(_) => text.to_vec(),
+                Ok(Some(caps)) => {
                     let full = caps.get(0).unwrap();
-                    let mut result = Vec::with_capacity(subject_bytes.len());
-                    result.extend_from_slice(&subject_bytes[..full.start()]);
-                    result.extend_from_slice(&expand_replacement(
-                        &repl_bytes,
-                        &subject_bytes,
-                        &caps,
-                    ));
-                    result.extend_from_slice(&subject_bytes[full.end()..]);
+                    let mut result = Vec::with_capacity(text.len());
+                    result.extend_from_slice(&text[..full.start()]);
+                    result.extend_from_slice(&expand_replacement(&repl_bytes, text, &caps));
+                    result.extend_from_slice(&text[full.end()..]);
                     result
                 }
             }
@@ -1304,6 +1420,17 @@ fn bytes_to_term(bytes: &[u8], rtype: ReturnType) -> Term {
     }
 }
 
+/// Smallest offset `> pos` that lies on a UTF-8 char boundary in `text`
+/// (or `text.len()` if `pos` is in the final char). Used to step past a
+/// zero-length match without slicing a codepoint in half.
+fn next_char_boundary(text: &[u8], pos: usize) -> usize {
+    let mut i = pos + 1;
+    while i < text.len() && (text[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
 fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
     let subject_bytes = match term_to_bytes(subject) {
         Some(b) => b,
@@ -1313,6 +1440,8 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         Some(o) => o,
         None => return Err(Exception::badarg_no_interner()),
     };
+    let subj = Subject::decode(&subject_bytes);
+    let text = subj.text.as_bytes();
 
     let do_split = |regex: &Regex| -> Vec<Vec<u8>> {
         // Collect match spans (start, end) using find_iter.
@@ -1331,19 +1460,22 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut pos = 0usize;
 
-        for (split_count, m) in regex.find_iter(&subject_bytes).enumerate() {
+        // find_iter yields `Result<Match, _>`; flatten so an engine error
+        // terminates the scan (remainder becomes the final part). The
+        // iterator guarantees forward progress past zero-length matches on
+        // its own, so each match span is taken verbatim as a separator --
+        // the text before it (`text[pos..start]`) becomes a part. (A manual
+        // "skip a byte on a zero-width match" would drop content from the
+        // next part; e.g. `re:split("a1b2c3","(?<=\\d)")` must keep `b`/`c`.)
+        for (split_count, m) in regex.find_iter(&subj.text).flatten().enumerate() {
             if split_count >= max_splits {
                 break;
             }
-            parts.push(subject_bytes[pos..m.start()].to_vec());
+            parts.push(text[pos..m.start()].to_vec());
             pos = m.end();
-            // Avoid infinite loop on zero-length matches.
-            if m.start() == m.end() && pos < subject_bytes.len() {
-                pos += 1;
-            }
         }
         // Remainder (or the whole subject if no matches).
-        parts.push(subject_bytes[pos..].to_vec());
+        parts.push(text[pos..].to_vec());
 
         if opts.trim {
             // Drop trailing empty parts.
@@ -1424,14 +1556,15 @@ pub fn bif_re_internal_run_4(
 /// OTP behaviour (OTP 29.0.1): returns the PCRE2 version string, e.g.
 /// `<<"10.47 2025-10-21">>` (a binary, not a charlist).
 ///
-/// DREAM uses the Rust `regex` crate (RE2-style engine, NOT PCRE2).  Returning
-/// an OTP PCRE2 version string would be dishonest: callers that use it to
-/// detect PCRE2 capabilities (e.g. `{pcre2_jit, 1}` presence) would be
-/// misled.  The honest shape is a binary describing the actual backend.
+/// DREAM uses the Rust `fancy-regex` crate (a backtracking engine over the
+/// `regex` crate, NOT PCRE2).  Returning an OTP PCRE2 version string would
+/// be dishonest: callers that use it to detect PCRE2 capabilities (e.g.
+/// `{pcre2_jit, 1}` presence) would be misled.  The honest shape is a
+/// binary describing the actual backend.
 ///
-/// The version string is a static compile-time constant: the `regex` crate
-/// version from `Cargo.toml` plus a short engine label.  The returned binary
-/// is valid UTF-8 ASCII.
+/// The version string is a static compile-time constant: the `fancy-regex`
+/// crate version plus a short engine label.  The returned binary is valid
+/// UTF-8 ASCII.
 ///
 /// Divergence note: DREAM's return differs from OTP's in both content and
 /// structure (no date field, not PCRE2).  Callers that inspect the version
@@ -1443,9 +1576,9 @@ pub fn bif_re_internal_run_4(
 /// (mapped to `erl_bif_re.c`).
 #[dreamvm_bif_macro::bif(module = "re", name = "version", arity = 0, cost = 1)]
 pub fn bif_re_version_0() -> Result<Term, Exception> {
-    // `regex` crate version (from Cargo.lock: 1.12.3).
+    // `fancy-regex` crate version (from Cargo.lock: 0.18.0).
     // Keeping it as a literal avoids a build-script dependency.
-    const VERSION_STRING: &[u8] = b"regex-1.12.3 (RE2/Rust)";
+    const VERSION_STRING: &[u8] = b"fancy-regex-0.18.0 (PCRE-subset/Rust)";
     Ok(Term::binary(VERSION_STRING.to_vec()))
 }
 
@@ -1526,6 +1659,157 @@ mod tests {
                 );
             }
             _ => panic!("expected {{error, _}}, got {:?}", r),
+        }
+    }
+
+    /// OTP's `re:compile` error reason is a 2-tuple `{MessageCharlist, Pos}`,
+    /// not a binary. Probed: `re:compile("[")` ->
+    /// `{error, {"missing terminating ] for character class", 1}}`.
+    /// DREAM matches the *shape* (charlist message + integer position),
+    /// not PCRE2's exact wording (different engine).
+    #[test]
+    fn compile_error_reason_is_charlist_position_tuple() {
+        let r = bif_re_compile_1_inner(bin("[")).unwrap();
+        let reason = match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 && is_error(&elems[0]) => elems[1].clone(),
+            _ => panic!("expected {{error, _}}, got {:?}", r),
+        };
+        match reason.view() {
+            ReprView::Tuple(parts) if parts.len() == 2 => {
+                // parts[0] is a non-empty charlist (list of ints).
+                let msg_len = {
+                    let mut n = 0usize;
+                    let mut cur = parts[0].clone();
+                    while let ReprOwned::Cons(h, tl) = cur.into_repr_owned() {
+                        assert!(matches!(h.view(), ReprView::Int(_)), "msg elem not int");
+                        n += 1;
+                        cur = tl;
+                    }
+                    n
+                };
+                assert!(msg_len > 0, "error message charlist must be non-empty");
+                // parts[1] is an integer position.
+                assert!(
+                    matches!(parts[1].view(), ReprView::Int(_)),
+                    "position must be an integer, got {:?}",
+                    parts[1]
+                );
+            }
+            _ => panic!("expected {{Charlist, Pos}} reason, got {:?}", reason),
+        }
+    }
+
+    fn is_error(t: &Term) -> bool {
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+    }
+
+    // -----------------------------------------------------------------------
+    // PCRE constructs (fancy-regex): lookaround / backref in replace + split.
+    // Ground truth probed against OTP 29.0.1.
+    // -----------------------------------------------------------------------
+
+    /// `re:replace` with a lookahead pattern. OTP:
+    /// `re:replace("foobar foobaz","foo(?=bar)","X",[global,{return,binary}])`
+    /// -> `<<"Xbar foobaz">>`.
+    #[test]
+    fn replace_lookahead_pattern_matches_otp() {
+        let opts = list(vec![
+            atom("global"),
+            Term::tuple(vec![atom("return"), atom("binary")]),
+        ]);
+        let r = bif_re_replace_4_inner(bin("foobar foobaz"), bin("foo(?=bar)"), bin("X"), opts)
+            .unwrap();
+        assert_eq!(bin_content(&r), b"Xbar foobaz");
+    }
+
+    /// `re:replace` with a backreference in the *pattern*. OTP:
+    /// `re:replace("hello hello world","(\\w+) \\1","DUP",[{return,binary}])`
+    /// -> `<<"DUP world">>`.
+    #[test]
+    fn replace_backref_in_pattern_matches_otp() {
+        let opts = list(vec![Term::tuple(vec![atom("return"), atom("binary")])]);
+        let r =
+            bif_re_replace_4_inner(bin("hello hello world"), bin(r"(\w+) \1"), bin("DUP"), opts)
+                .unwrap();
+        assert_eq!(bin_content(&r), b"DUP world");
+    }
+
+    /// `re:replace` global with a zero-width lookahead. OTP:
+    /// `re:replace("abc","(?=.)","-",[global,{return,binary}])`
+    /// -> `<<"-a-b-c">>` (insert before each char, none at end).
+    #[test]
+    fn replace_global_zero_width_lookahead_matches_otp() {
+        let opts = list(vec![
+            atom("global"),
+            Term::tuple(vec![atom("return"), atom("binary")]),
+        ]);
+        let r = bif_re_replace_4_inner(bin("abc"), bin("(?=.)"), bin("-"), opts).unwrap();
+        assert_eq!(bin_content(&r), b"-a-b-c");
+    }
+
+    /// `re:replace` global with an empty pattern. OTP:
+    /// `re:replace("abc","","-",[global,{return,binary}])`
+    /// -> `<<"-a-b-c-">>` (insert at every position incl. end).
+    #[test]
+    fn replace_global_empty_pattern_matches_otp() {
+        let opts = list(vec![
+            atom("global"),
+            Term::tuple(vec![atom("return"), atom("binary")]),
+        ]);
+        let r = bif_re_replace_4_inner(bin("abc"), bin(""), bin("-"), opts).unwrap();
+        assert_eq!(bin_content(&r), b"-a-b-c-");
+    }
+
+    /// `re:split` with a lookbehind (zero-width) pattern. OTP:
+    /// `re:split("a1b2c3","(?<=\\d)",[{return,binary}])`
+    /// -> `[<<"a1">>,<<"b2">>,<<"c3">>,<<>>]`.
+    #[test]
+    fn split_lookbehind_zero_width_matches_otp() {
+        let opts = list(vec![Term::tuple(vec![atom("return"), atom("binary")])]);
+        let r = bif_re_split_3_inner(bin("a1b2c3"), bin(r"(?<=\d)"), opts).unwrap();
+        let parts = collect_binaries(&r);
+        assert_eq!(
+            parts,
+            vec![b"a1".to_vec(), b"b2".to_vec(), b"c3".to_vec(), b"".to_vec()]
+        );
+    }
+
+    /// Non-UTF-8 subject: `index`-capture offsets must remain *byte* offsets
+    /// into the original binary (OTP non-`unicode` byte semantics), even
+    /// though `fancy-regex` works on a latin1-decoded `str` where high bytes
+    /// occupy two UTF-8 bytes. Subject `<<0xFF, "ab">>`, pattern `ab`: the
+    /// match starts at original byte offset 1, length 2.
+    #[test]
+    fn run_latin1_subject_index_offsets_are_byte_offsets() {
+        let subject = Term::binary(vec![0xFF, b'a', b'b']);
+        let opts = list(vec![Term::tuple(vec![
+            atom("capture"),
+            atom("first"),
+            atom("index"),
+        ])]);
+        let r = bif_re_run_3_inner(subject, bin("ab"), opts).unwrap();
+        let captures = match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        };
+        // First (and only) capture: {1, 2} -- byte offset 1, byte length 2.
+        match captures.into_repr_owned() {
+            ReprOwned::Cons(h, _) => match h.view() {
+                ReprView::Tuple(span) if span.len() == 2 => {
+                    assert!(
+                        matches!(span[0].view(), ReprView::Int(1)),
+                        "start must be byte offset 1, got {:?}",
+                        span[0]
+                    );
+                    assert!(
+                        matches!(span[1].view(), ReprView::Int(2)),
+                        "len must be 2, got {:?}",
+                        span[1]
+                    );
+                }
+                _ => panic!("expected {{Start,Length}}, got {:?}", h),
+            },
+            _ => panic!("expected non-empty capture list"),
         }
     }
 

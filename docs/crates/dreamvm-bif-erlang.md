@@ -727,14 +727,83 @@ the surface without grepping the registry.
   captures via `{capture, [Name|Idx], Type}`. Type: `index` (default
   `{Start, Length}`), `binary`, `list`. Source: `src/re.rs`.
 - `re:inspect/2` -- introspect compiled regex's named captures.
-- **Differences vs OTP's PCRE2**: no lookahead / lookbehind /
-  backreferences (RE2-style engine). Patterns using these return
-  `{error, _}` at compile time. Subject is interpreted as a UTF-8
-  binary or charlist; `latin1` is rejected. The MP shape is a
-  resource, not OTP's `{re_pattern, _, _, _, BinaryBlob}` tuple --
-  Elixir.Regex treats MP as opaque so this works for the boot path
-  but pattern-matching the OTP shape (rare; mostly inside `re.erl`)
-  would fail.
+- **Engine**: `fancy-regex` (see *re: engine decision* below). OTP's
+  PCRE2 lookahead / lookbehind / backreferences / conditionals are
+  supported. The MP shape is a resource, not OTP's
+  `{re_pattern, _, _, _, BinaryBlob}` tuple -- Elixir.Regex treats MP
+  as opaque so this works for the boot path but pattern-matching the
+  OTP shape (rare; mostly inside `re.erl`) would fail.
+
+## re: engine decision (DECIDED -- fancy-regex)
+
+**Decision: back `re:` with the pure-Rust `fancy-regex` crate.**
+
+OTP's `re` is a PCRE2 wrapper (`erts/emulator/beam/erl_bif_re.c`):
+Perl-compatible, with lookahead, lookbehind, backreferences, named
+groups, and conditionals. DREAM originally backed `re` with the RE2-
+style `regex` crate, which deliberately omits every backtracking
+construct. Probed against the pinned OTP 29.0.1, all of these work and
+DREAM must match them (BEAM-compat is non-negotiable):
+
+```
+re:run("foobar", "foo(?=bar)", [{capture,first,list}])   -> {match,["foo"]}   (lookahead)
+re:run("foobaz", "foo(?!bar)", [{capture,first,list}])   -> {match,["foo"]}   (neg-lookahead)
+re:run("foobar", "(?<=foo)bar",[{capture,first,list}])   -> {match,["bar"]}   (lookbehind)
+re:run("hello hello","(\\w+)\\s\\1",[{capture,all,list}])-> {match,["hello hello","hello"]} (backref)
+```
+
+Options weighed:
+
+- **(a) `fancy-regex`** -- pure Rust, no C dependency, no `unsafe`.
+  *Is itself the hybrid*: it parses the pattern, delegates the parts
+  the `regex` crate (the engine DREAM already depends on) can handle
+  to that fast path, and only runs its own backtracking VM for the
+  lookaround / backreference constructs. Supports exactly the PCRE
+  constructs OTP code in the wild exercises. Bounded backtracking via
+  `backtrack_limit` (a correctness bound per the resilience axis).
+- **(b) `pcre2` / `pcre2-sys`** -- bit-exact PCRE2 semantics, but a C
+  build dependency plus `unsafe` FFI. Under ADR 0009 that `unsafe`
+  would need a per-crate Cargo feature gate (default off) with
+  criterion evidence of a >=20% win on a realistic workload. There is
+  no such win to claim here: the fidelity gap option (a) leaves open
+  (e.g. PCRE2 recursion / DEFINE subroutines, `\R`/`\X`, possessive
+  edge cases) is not exercised by OTP stdlib, Elixir, or Phoenix. The
+  ADR 0009 cost is real; the fidelity benefit is theoretical. Declined.
+- **(c) hand-rolled hybrid** (keep `regex`, fall back to a second
+  engine on PCRE-only constructs) -- this is what `fancy-regex` already
+  *is*, done by maintainers who specialise in it. Re-implementing the
+  construct-detection + dual-dispatch in DREAM would be a single-user
+  abstraction (a costume). Declined in favour of (a).
+
+`fancy-regex` aligns with the CLAUDE.md safe-Rust / minimal-`unsafe`
+ethos, wraps the already-present `regex` crate (no new transitive
+engine), and closes the OTP gap for every construct a real BEAM
+consumer reaches. The residual divergence (exotic PCRE2 recursion
+constructs) is documented and bounded; if a real consumer ever needs
+them, revisit option (b) with a fresh ADR and a real trigger.
+
+**Integration notes:**
+
+- `fancy-regex` operates on `&str` (UTF-8), not `&[u8]`. DREAM decodes
+  the subject as UTF-8 when valid (the common case, and what OTP's
+  `unicode` mode requires). `index`-capture offsets are byte offsets
+  into the UTF-8 `str`, which equal byte offsets into the original
+  binary -- exact parity with OTP. Non-UTF-8 subjects are decoded
+  latin1 (byte == codepoint) and capture offsets are remapped back to
+  byte offsets so `{Start, Length}` stays byte-accurate, matching
+  OTP's non-`unicode` byte semantics.
+- `ungreedy` has no `RegexBuilder` setter in `fancy-regex`; it is
+  injected as the inline flag prefix `(?U)`, consistent with how
+  `anchored` (`\A`) and `firstline` (`(?m)\A`) are already prefixed.
+- `compile` error shape: OTP returns `{error, {ErrStringList, Pos}}`
+  (a 2-tuple of a charlist message + byte position), e.g.
+  `re:compile("[")` -> `{error,{"missing terminating ] for character
+  class",1}}`. DREAM now returns the same 2-tuple shape (message as a
+  charlist, position as the best-effort byte offset from the engine
+  error), replacing the prior `{error, Binary}` divergence.
+- `re:version/0` returns `<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`
+  -- honest about the backend (not PCRE2 impersonation), same as the
+  prior policy; only the engine label changed.
 
 ## v0.5 Phase 4 *Deferred* (post-iter-52 issues queue)
 
@@ -2155,8 +2224,9 @@ OTP PCRE2 version string would be dishonest -- callers that check for
 PCRE2-specific capabilities (JIT, lookahead, named subpattern limits)
 would be misled.
 
-Decision: return `<<"regex-1.12.3 (RE2/Rust)">>` -- the actual crate
-version + engine label. This is a permanent, documented divergence from
+Decision: return `<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>` -- the
+actual crate version + engine label (see *re: engine decision*). This
+is a permanent, documented divergence from
 OTP's content. The key contract is that the BIF returns a non-empty
 `binary()`, not `undef`. Known consumers of the version string in OTP
 stdlib: test-suite only (no production caller found in the sweep).
