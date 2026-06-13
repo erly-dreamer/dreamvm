@@ -1,13 +1,17 @@
 # C4 cons-cell arena implementation playbook (the sieve lever)
 
-Status: First slice LANDED (slab pool + free-list), default OFF. Default-on
-attempt BLOCKED 2026-06-13 by a cross-thread teardown UAF (section 9) -- the
-feature stays opt-in until the slab-lifetime model is made sound.
-Copying-collector follow-on DEFERRED with a real engineering reason (see
-section 7)
+Status: LANDED + DEFAULT ON. The slab pool is the default cons path; the safe
+`Box` path is behind an opt-out `safe-cons-box` feature. The cross-thread
+teardown UAF that blocked the first default-on attempt (section 9) is RESOLVED:
+slab storage is now `Arc`-owned and live-cell-counted, so a slab outlives its
+allocating thread until its last live cell is freed. Copying-collector follow-on
+DEFERRED with a real engineering reason (see section 7).
 Date: 2026-06-13
-Governs: ADR 0013's named C4 follow-on, behind the ADR-0009
-`dreamvm-term/unsafe-cons-arena` perf gate
+Governs: ADR 0013's named C4 follow-on, the ADR-0009 perf gate. The pool is now
+the DEFAULT cons path; the `dreamvm-term/safe-cons-box` opt-out reverts to `Box`.
+(Sections 1-8 below describe the FIRST SLICE as built, which used a default-off
+`unsafe-cons-arena` opt-in feature; section 9 records the soundness fix and the
+default-on flip that renamed the gate to the `safe-cons-box` opt-out.)
 Audience: the implementor extending or finishing C4. Read this
 end-to-end before touching the cons allocation path.
 
@@ -393,26 +397,25 @@ change.
 
 ---
 
-## 9. Default-on attempt (2026-06-13): BLOCKED by a cross-thread teardown UAF
+## 9. Cross-thread teardown UAF: diagnosed, then RESOLVED (default ON)
 
-The default-flip session ran the full ADR-0009 default-on evidence battery
-against the pool-on-by-default build (an opt-out `safe-cons-box` feature
-reverting to the `Box` path). The `dreamvm-term`-scoped gates all passed:
+The 2026-06-13 default-flip session first BLOCKED on a cross-thread teardown
+UAF; a follow-on session made the slab-lifetime model sound and flipped the pool
+ON by default. This section keeps the diagnosis (it is the load-bearing context
+for the design) and then records the resolution.
 
-- `cargo test -p dreamvm-term` (default = pool): 318 pass, incl. the four
-  `cons_pool` tests + the golden-vector oracle.
-- `cargo test -p dreamvm-term --features safe-cons-box` (Box path): 314 pass,
-  golden oracle green -- behaviourally identical at the term layer.
-- `cargo +nightly miri test -p dreamvm-term cons_pool` (default = pool): green.
+### The blocking diagnosis (historical)
 
-But the **full ADR-0008 workspace differential aborts**. `cargo test
---workspace` fails deterministically in `dreamvm --test dets_probe` with a
-`double free or corruption (out)` (glibc) / non-unwinding panic at
-`core/src/ptr/unique.rs:88` -- both signatures of heap corruption. The same
-test is **green on the `safe-cons-box` (Box) path**, isolating the cause to
-the slab pool. Three pool-path runs abort; three Box-path runs pass.
+The first default-flip ran the full ADR-0009 default-on evidence battery against
+the pool-on-by-default build (an opt-out `safe-cons-box` feature reverting to the
+`Box` path). The `dreamvm-term`-scoped gates all passed, but the **full ADR-0008
+workspace differential aborted**: `cargo test --workspace` failed
+deterministically in `dreamvm --test dets_probe` with a `double free or
+corruption (out)` (glibc) / non-unwinding panic at `core/src/ptr/unique.rs:88`
+-- heap corruption. The same test was **green on the `safe-cons-box` (Box)
+path**, isolating the cause to the slab pool.
 
-### Root cause: the slab storage lifetime is tied to the thread, but cons cells outlive it
+#### Root cause: the slab storage lifetime is tied to the thread, but cons cells outlive it
 
 The backtrace lands at SCHEDULER TEARDOWN: `Scheduler::drop` ->
 `ProcessTable::drop` (a `HashMap<Pid, Process>`) -> each `Process`'s
@@ -443,50 +446,75 @@ does not: a cons cell reachable from a cross-thread-owned structure (the
 ownership) **outlives the allocating thread's pool**, and the slab `Box`
 storage is freed out from under it.
 
-### Why the existing gates did not catch it
+#### Why the original gates did not catch it
 
 - The `cons_pool` unit `cross_thread_free_routes_to_owner` test keeps the
   PARENT (owning) thread -- and thus its pool's slabs -- alive across the
   child's free, so the slab storage is never freed early. The real hazard is
   the inverse: the ALLOCATING thread dies first, then the cell is freed.
-- Miri runs `-p dreamvm-term` only; the corrupting interaction is cross-crate
+- Miri ran `-p dreamvm-term` only; the corrupting interaction is cross-crate
   (term cells owned by a `dreamvm-process` heap inside a `dreamvm-sched`
-  scheduler, torn down across a thread boundary) and never appears in a
+  scheduler, torn down across a thread boundary) and never appeared in a
   term-only test binary.
-- The existing CI `unsafe-cons-arena` leg (ADR 0009 section 7) also runs
-  `-p dreamvm-term` only -- so even with the feature on, CI would not have
-  surfaced this. The differential that catches it is the FULL workspace test
-  with the pool selected, which is exactly what default-on makes the standard
-  `cargo test --workspace` path.
+- The original CI leg also ran `-p dreamvm-term` only -- so even feature-on CI
+  would not have surfaced it. The differential that catches it is the FULL
+  workspace test with the pool selected, which is exactly what default-on makes
+  the standard `cargo test --workspace` path.
 
-### Outcome and the fix the collector follow-on must carry
+### The resolution: Arc-owned, live-cell-counted slabs (default ON)
 
-Default stays **OFF** (`unsafe-cons-arena`, opt-in). This is the ADR-0009
-"do NOT force a failing gate" outcome: the win is real (2.07x sieve) but the
-slab-lifetime model is unsound for DREAM's actual multi-thread process
-ownership, so the feature stays gated until the lifetime is fixed.
+The fix **decouples slab storage lifetime from thread lifetime**: a slab lives
+until the LAST cell allocated from it is freed, not until the allocating thread
+ends.
 
-The sound fix is to **decouple slab storage lifetime from thread lifetime**:
-a slab must live until the LAST cell allocated from it is freed, not until the
-allocating thread ends. Options for the next attempt (each is a real design
-chunk, not a tweak):
+- **`Arc`-owned storage.** Each slab's backing array (`Box::into_raw` -> a raw
+  base pointer in `SlabStore`) lives behind an `Arc<SlabStore>` held by BOTH the
+  owning thread's `Pool` (the local fast path) AND the process-global `registry`.
+  A thread death drops the pool's `Arc` but the registry's `Arc` keeps the
+  storage alive. The storage is freed (the registry entry removed -> last `Arc`
+  dropped -> `SlabStore::Drop` reconstitutes and frees the `Box`) only when the
+  slab is fully drained after its pool is gone -- on whichever thread runs the
+  last free, never the dead allocating thread.
+- **Live-cell counting, split to keep the hot path atomic-free.** A per-cons
+  atomic increment/decrement was tried first and **erased ~40% of the sieve win**
+  (2.0x -> 1.26x): the lock-free, atomic-free hot path is load-bearing. So while
+  the pool is alive (its owning thread the sole mutator) the live count is a
+  PLAIN `usize` on the pool-local `Slab` -- `+1` per alloc, `-1` per local free,
+  no atomic, no lock. The shared `SlabStore::post_drop_live` atomic is written
+  exactly ONCE, at `Pool::drop`, which publishes each slab's settled count and
+  flips `pool_alive`. Only the cold cross-thread teardown path (a cell freed
+  after its pool is gone) touches the atomic: it decrements `post_drop_live` and
+  reclaims the slab at zero.
+- **Race-free transition.** The alive/dead decision in `free_remote` and the
+  count-publish + `pool_alive` flip in `Pool::drop` both happen UNDER the owner's
+  `remote_free` `Mutex`, so a cross-thread freer sees a consistent snapshot:
+  either the pool is alive (push to the remote-free stack; the owner settles the
+  plain count on drain) or gone (decrement the published atomic). Each free is
+  accounted exactly once; the slab is reclaimed exactly once.
+- **The `FreeLink{next, slab_idx}` slot layout** carries the owning slab index in
+  the free-list link, so a free-list pop finds its slab in O(1) (to bump the
+  plain count) without an address scan -- this is why the new pool is even
+  marginally faster than the first slice (which scanned slab ranges on free).
 
-- Make each `Slab`'s backing storage `Arc`-owned and registered; a slab frees
-  only when its `Arc` strong count hits zero (every cell returned). The
-  registry already holds an `Arc<Shared>` per slab; extend it to keep the slab
-  STORAGE alive too, and track a per-slab live-cell count so a fully-drained,
-  thread-dead slab can actually be reclaimed.
-- OR adopt the deferred copying collector (section 7) wholesale, where the
-  arena -- not the thread -- owns cons memory and reclaims it on GC, which is
-  the model that makes the cross-thread-ownership question moot.
+#### Gates cleared (the resolution's evidence)
 
-Either way, a regression test that reproduces the teardown UAF -- allocate
-cons cells on a thread, let that thread (and its pool) die, THEN drop a `Term`
-holding those cells from another thread -- must be the gate the next default-on
-attempt clears, ALONGSIDE a `cargo test --workspace` run under the pool (the
-`dets_probe` differential), not just the `-p dreamvm-term` legs.
+- `cargo test -p dreamvm-term` (default = pool) green incl. the five `cons_pool`
+  tests and the golden-vector oracle; `--features safe-cons-box` (Box path)
+  green with an identical golden oracle -- behaviourally identical.
+- **`cargo test --workspace` (default = pool) green, including `dreamvm --test
+  dets_probe`** -- the exact differential that aborted before. This is now the
+  standard preflight path, so the gate runs on every push.
+- `cargo +nightly miri test -p dreamvm-term cons_pool` green, including the new
+  `allocating_thread_dies_first_then_freed_elsewhere` regression test that
+  reproduces the teardown hazard at the pool layer (allocate a batch spanning a
+  slab boundary on a worker, let the worker + its pool die, THEN free every cell
+  from another thread). No UAF, no double-free, no aliasing violation.
+- **Sieve N=2000 (release, 15 interleaved reps, median wall): Box 516 ms ->
+  pool 233 ms = 2.21x (54.8% faster)**, clearing the ADR-0009 >=20% gate; the
+  pool is now active in default builds.
 
-The sections above (1-8) describe the design AS ATTEMPTED; section 1.1/1.2's
-thread-lifetime slab-retention claim is the specific unsound assumption this
-section corrects. The malloc-elimination win and the same-thread sieve fast
-path are sound; the cross-thread slab-lifetime is not.
+Default is therefore **ON**: the pool is the default cons path; the `Box` path is
+the `safe-cons-box` opt-out. Sections 1.1/1.2's thread-lifetime slab-retention
+claim was the specific unsound assumption; it is superseded by the Arc-owned,
+live-counted model above. The full OTP copying collector (section 7) remains the
+deferred follow-on.

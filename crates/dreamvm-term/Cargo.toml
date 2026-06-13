@@ -8,21 +8,24 @@ description = "The Term(Repr) newtype and in-VM identity wrappers (AtomIndex, Pi
 
 [features]
 default = []
-# ADR 0009 perf gate (C4, the sieve lever): allocate cons cells from a
-# thread-local slab pool with a free-list instead of one global-allocator Box
-# per cell. Default OFF -- the safe Box path in `tagged.rs` is canonical.
+# ADR 0009 perf gate (C4, the sieve lever): cons cells come from a thread-local
+# slab pool with a free-list (`cons_pool.rs`) instead of one global-allocator
+# Box per cell. This is now the DEFAULT cons path (2.07x faster on sieve,
+# clearing the >=20% gate). The pool is active whenever `safe-cons-box` is OFF.
 #
-# The 2026-06-13 default-on attempt (banked in `docs/design/c4-cons-arena.md`
-# section 9) was REVERTED: with the pool on by default, the full ADR-0008
-# workspace differential aborts in `dreamvm --test dets_probe` with a
-# `double free or corruption` / `ptr/unique.rs` non-unwinding panic at SCHEDULER
-# TEARDOWN. A `ProcessTable` (every scheduler thread's processes) is dropped
-# from ONE thread; cons cells allocated on a thread whose pool has already been
-# dropped point into freed slab `Box` storage -- a cross-thread UAF the
-# single-thread Miri kernel + unit cross-thread test never exercised. The pool
-# stays default OFF (an opt-in perf path) until the cross-thread teardown
-# lifetime is made sound. See `docs/design/c4-cons-arena.md` section 9.
-unsafe-cons-arena = []
+# `safe-cons-box` is the OPT-OUT: enabling it reverts to the safe `Box` path in
+# `tagged.rs` (`#![forbid(unsafe_code)]`-clean, no `cons_pool` module compiled).
+# An operator who wants zero `unsafe` in the cons path opts in to it.
+#
+# Soundness: the slab storage is `Arc`-owned and live-cell-counted, so a slab
+# outlives its allocating thread until its last live cell is freed -- the fix for
+# the 2026-06-13 cross-thread teardown UAF (a `ProcessTable` dropped on a
+# different thread than the worker that allocated the cells; full diagnosis +
+# resolution in `docs/design/c4-cons-arena.md` section 9). Gated on a full
+# `cargo test --workspace` under the pool (the `dets_probe` differential) +
+# Miri on the allocating-thread-dies-first hazard, not the `-p dreamvm-term`
+# legs alone.
+safe-cons-box = []
 
 [dependencies]
 erly-symbols = { workspace = true }
@@ -36,9 +39,11 @@ proptest = { workspace = true }
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
 # true` and also override `unsafe_code`, so it inlines the workspace rust
-# lints here and relaxes `unsafe_code` to "deny" -- so the single audited
-# `#[allow(unsafe_code)] mod tagged;` (the tagged-word kernel) can carry the
-# tag/untag/deref/alloc/dealloc primitives behind safe wrappers. No other
+# lints here and relaxes `unsafe_code` to "deny" -- so the audited
+# `#[allow(unsafe_code)]` kernels can carry their primitives behind safe
+# wrappers: `mod tagged` (the tagged-word tag/untag/deref/alloc/dealloc kernel,
+# always compiled) and `mod cons_pool` (the C4 cons-cell slab pool, the DEFAULT
+# cons path -- ADR 0009; dropped only by the `safe-cons-box` opt-out). No other
 # module in the crate -- or the workspace -- may write `unsafe`. Keep these
 # in sync with `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]

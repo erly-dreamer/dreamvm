@@ -57,30 +57,38 @@ identity remains in erly.
   deep-clone; iterative cons rebuild) delegate to the kernel.
 
   **The cons-cell slab pool (`cons_pool.rs`, C4 -- the sieve lever).** A
-  SECOND audited `#[allow(unsafe_code)]` module, gated behind the
-  `unsafe-cons-arena` Cargo feature (default OFF, ADR 0009 perf gate). It
-  swaps the per-cons `Box::new`/`Box::from_raw` round-trip in
-  `tagged::cons_alloc`/`cons_take` for a thread-local slab pool with an
-  intrusive free-list: one global-allocator call per 4096-cell slab instead
-  of one per cell. The RAII contract is byte-identical (a cell frees exactly
-  when its owning `Term` drops; the head/tail drop on the same iterative
-  spine walk); only WHERE the 16 bytes go changes. Ownership is decided by
-  the cell ADDRESS against the local pool's slab ranges (no lock, no
-  syscall, the entire single-process single-thread sieve case); a genuine
+  SECOND audited `#[allow(unsafe_code)]` module, now the **DEFAULT cons
+  path** (ADR 0009 perf gate); the safe `Box` path is the `safe-cons-box`
+  opt-out feature. It swaps the per-cons `Box::new`/`Box::from_raw`
+  round-trip in `tagged::cons_alloc`/`cons_take` for a thread-local slab pool
+  with an intrusive free-list: one global-allocator call per 4096-cell slab
+  instead of one per cell. The RAII contract is byte-identical (a cell frees
+  exactly when its owning `Term` drops; the head/tail drop on the same
+  iterative spine walk); only WHERE the 16 bytes go changes. Ownership is
+  decided by the cell ADDRESS against the local pool's slab ranges (no lock,
+  no syscall, the entire single-process single-thread sieve case); a genuine
   cross-thread drop routes through a process-global slab registry to the
-  owner's `Mutex`-guarded remote-free stack (`#[cold]`). Measured **51.7%
-  faster (2.07x) on sieve N=2000**, clearing the ADR-0009 >=20% gate. The
-  safe `Box` path stays canonical (**default OFF**). A 2026-06-13 default-on
-  attempt was BLOCKED and reverted: the slab pool ties slab storage to THREAD
-  lifetime, but cons cells reachable from cross-thread-owned structures (a
-  `ProcessTable` torn down on a different thread than the worker that allocated
-  the cells) outlive the allocating thread's pool, so `cargo test --workspace`
-  under the pool aborts in `dreamvm --test dets_probe` with a double-free / UAF
-  at scheduler teardown (green on the Box path; the `-p dreamvm-term` legs +
-  Miri all pass and miss it). The feature stays opt-in until the slab-lifetime
-  model is made sound; see ADR 0009's C4 entry + `docs/design/c4-cons-arena.md`
-  section 9. Miri-gated (the same default
-  permissive-provenance posture as `tagged.rs`; no new provenance hazard).
+  owner's `Mutex`-guarded remote-free stack (`#[cold]`). Measured **54.8%
+  faster (2.21x) on sieve N=2000**, clearing the ADR-0009 >=20% gate.
+
+  **Sound across cross-thread teardown (the fix that unblocked default-on).**
+  Slab storage is `Arc`-owned and live-cell-counted: the backing array is
+  co-held by the owning `Pool` and the registry, and freed only when the slab
+  is fully drained AFTER its pool is gone -- so a cons cell reachable from a
+  cross-thread-owned structure (a `ProcessTable` torn down on a different
+  thread than the `spawn_scoped` worker that allocated the cells) keeps its
+  slab alive until that cell is itself freed. An earlier first-slice model
+  tied slab storage to THREAD lifetime and aborted `cargo test --workspace`
+  in `dreamvm --test dets_probe` with a teardown UAF; the Arc-owned model
+  fixes it. The live count is split to keep the HOT PATH atomic-free (a
+  per-cons atomic erased ~40% of the win): a plain pool-local `usize` while
+  the pool is alive, published once to a shared atomic at `Pool::drop`,
+  touched only by the cold cross-thread teardown path. Gated on the full
+  `cargo test --workspace` differential (the `dets_probe` UAF, now in the
+  default preflight path) + Miri on the `cons_pool` kernel incl. the
+  `allocating_thread_dies_first_then_freed_elsewhere` teardown regression
+  test (same permissive-provenance posture as `tagged.rs`; no new provenance
+  hazard). See ADR 0009's C4 entry + `docs/design/c4-cons-arena.md` section 9.
   The full OTP copying collector (arena owns cons memory, RAII off,
   reachability trace) is the deferred follow-on. See
   `docs/design/c4-cons-arena.md`.

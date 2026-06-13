@@ -235,9 +235,10 @@ the `ResourceInner` destructor for the leftover allocation.
   liveness bookkeeping structure that never touches an individual
   `ConsCell`). So the cons-allocation lever is a `dreamvm-term` slab pool
   (`crates/dreamvm-term/src/cons_pool.rs`, behind the ADR-0009
-  `dreamvm-term/unsafe-cons-arena` feature, default OFF), NOT a
-  `ProcessHeap` arena. Measured: **51.7% faster (2.07x) on sieve N=2000**,
-  clearing the ADR-0009 gate. The full OTP copying collector (the arena
+  `dreamvm-term/safe-cons-box` opt-out reverts to `Box`), NOT a
+  `ProcessHeap` arena. Measured: **54.8% faster (2.21x) on sieve N=2000**,
+  clearing the ADR-0009 gate; sound across cross-thread teardown via
+  Arc-owned, live-cell-counted slabs (c4 section 9). The full OTP copying collector (the arena
   OWNS cons memory, `ProcessHeap` becomes the owner, RAII drops off, a
   reachability trace replaces structural liveness) is the deferred
   follow-on -- a whole-VM ownership flip, its own ADR amendment. See

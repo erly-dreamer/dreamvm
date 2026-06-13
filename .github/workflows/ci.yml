@@ -93,12 +93,16 @@ jobs:
         working-directory: ${{ github.workspace }}
 
   # ADR 0009 section 7: every crate that ships a feature-gated unsafe path is
-  # tested in BOTH configurations. `dreamvm-term/unsafe-cons-arena` (the C4
-  # cons-cell slab pool) is the first landed applicant; this job builds + tests
-  # the FEATURE-ON config and runs Miri on the unsafe kernel. The default
-  # (safe Box) leg is already covered by the `preflight` job above.
-  unsafe-cons-arena:
-    name: unsafe-cons-arena (dreamvm-term)
+  # tested in BOTH configurations. The C4 cons-cell slab pool
+  # (`crates/dreamvm-term/src/cons_pool.rs`) is now the DEFAULT cons path, so the
+  # `preflight` job above already exercises it (including the full `cargo test
+  # --workspace` differential -- the `dreamvm --test dets_probe` cross-thread
+  # teardown gate that the 2026-06-13 default-on attempt failed and the
+  # Arc-owned, live-counted slab now passes). This job covers the OTHER config:
+  # the `safe-cons-box` opt-out (the pure-`Box`, zero-`unsafe`-cons path), plus
+  # the Miri soundness gate on the default pool kernel.
+  cons-pool-feature-matrix:
+    name: cons-pool feature matrix (dreamvm-term)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
@@ -134,37 +138,31 @@ jobs:
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # Feature-on leg: clippy -D warnings + the full crate test suite with the
-      # pool path selected.
-      - name: clippy + test (unsafe-cons-arena)
+      # OPT-OUT leg: clippy -D warnings + the full crate test suite with the
+      # safe `Box` path selected (`safe-cons-box`). This is the
+      # `#![forbid(unsafe_code)]`-clean cons path an operator opts in to; the
+      # default (pool) path is covered by `preflight`.
+      - name: clippy + test (safe-cons-box opt-out)
         run: |
-          cargo clippy -p dreamvm-term --all-targets --features unsafe-cons-arena -- -D warnings
-          cargo test -p dreamvm-term --features unsafe-cons-arena
+          cargo clippy -p dreamvm-term --all-targets --features safe-cons-box -- -D warnings
+          cargo test -p dreamvm-term --features safe-cons-box
         working-directory: ${{ github.workspace }}
 
-      # WORKSPACE differential under the pool. The `-p dreamvm-term` leg above
-      # exercises the term layer in isolation, but the 2026-06-13 default-on
-      # attempt proved the pool's cross-thread slab-lifetime bug is INVISIBLE to
-      # a term-only test binary: it surfaces only when a cons cell allocated on
-      # one thread is freed at scheduler teardown on another (the
-      # `dreamvm --test dets_probe` UAF -- see ADR 0009's C4 entry +
-      # `docs/design/c4-cons-arena.md` section 9). Running the full workspace
-      # test under `--features dreamvm-term/unsafe-cons-arena` is the gate that
-      # catches it; it is also the gate any future default-on attempt must
-      # clear. (Feature-on is the non-default path here, so this protects the
-      # opt-in leg, not the default build, which the `preflight` job covers.)
-      - name: test workspace (unsafe-cons-arena)
-        run: cargo test --workspace --features dreamvm-term/unsafe-cons-arena
+      # WORKSPACE differential on the opt-out path -- the Box path must stay
+      # behaviourally identical to the (default) pool path the preflight job runs.
+      - name: test workspace (safe-cons-box opt-out)
+        run: cargo test --workspace --features dreamvm-term/safe-cons-box
         working-directory: ${{ github.workspace }}
 
-      # Miri soundness gate on the cons-pool unsafe kernel (default permissive-
-      # provenance mode, matching the N3 tagged-word kernel's posture). Scoped
-      # to the kernel + integration tests; the proptest suite is too slow under
-      # Miri and is covered on the native target.
+      # Miri soundness gate on the cons-pool unsafe kernel (the DEFAULT path now;
+      # no feature flag needed). Default permissive-provenance mode, matching the
+      # N3 tagged-word kernel's posture. Scoped to the kernel + integration tests
+      # (incl. `allocating_thread_dies_first_then_freed_elsewhere`, the
+      # cross-thread teardown hazard); the proptest suite is too slow under Miri
+      # and is covered on the native target.
       - name: miri (cons-pool kernel)
         run: |
-          cargo +nightly miri test -p dreamvm-term \
-            --features unsafe-cons-arena cons_pool
+          cargo +nightly miri test -p dreamvm-term cons_pool
         working-directory: ${{ github.workspace }}
 
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over

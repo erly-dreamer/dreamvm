@@ -49,11 +49,11 @@ mod atom_index;
 mod bif_ref;
 pub mod binary_builder;
 pub mod bit_binary;
-/// C4 cons-cell slab pool (ADR 0013 follow-on, behind the ADR-0009
-/// `unsafe-cons-arena` perf gate). The second audited `#[allow(unsafe_code)]`
-/// module; compiled only when the feature is enabled. See
+/// C4 cons-cell slab pool (ADR 0013 follow-on, the ADR-0009 perf gate). The
+/// second audited `#[allow(unsafe_code)]` module; it is the DEFAULT cons path,
+/// compiled unless the `safe-cons-box` opt-out reverts to the `Box` path. See
 /// `docs/design/c4-cons-arena.md`.
-#[cfg(feature = "unsafe-cons-arena")]
+#[cfg(not(feature = "safe-cons-box"))]
 #[allow(unsafe_code)]
 mod cons_pool;
 mod float_fmt;

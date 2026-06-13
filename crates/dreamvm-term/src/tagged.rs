@@ -276,19 +276,21 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
 /// See [`boxed_alloc`] for the provenance discipline.
 ///
 /// Two interchangeable allocation strategies, selected by the ADR-0009
-/// `unsafe-cons-arena` feature (default OFF -> the safe `Box` path is
-/// canonical). Both produce a `0b001`-tagged word over an 8-aligned cell with
-/// identical RAII semantics; see [`cons_take`] for the matching free.
-#[cfg(not(feature = "unsafe-cons-arena"))]
+/// `safe-cons-box` opt-out (default OFF -> the slab POOL is the canonical cons
+/// path; enabling `safe-cons-box` reverts to the safe `Box` path). Both produce
+/// a `0b001`-tagged word over an 8-aligned cell with identical RAII semantics;
+/// see [`cons_take`] for the matching free.
+#[cfg(feature = "safe-cons-box")]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
     (addr as u64) | TAG_CONS
 }
 
-/// Pool-allocating variant of [`cons_alloc`] (the C4 sieve lever). Hands the
-/// cell out of the calling thread's slab pool instead of the global allocator.
-#[cfg(feature = "unsafe-cons-arena")]
+/// Pool-allocating variant of [`cons_alloc`] (the C4 sieve lever, the default).
+/// Hands the cell out of the calling thread's slab pool instead of the global
+/// allocator.
+#[cfg(not(feature = "safe-cons-box"))]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let ptr = crate::cons_pool::alloc_cell(head, tail);
@@ -359,7 +361,7 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
 ///
 /// # Safety
 /// `w` is a live `0b001` cons word, consumed EXACTLY ONCE, never used after.
-#[cfg(not(feature = "unsafe-cons-arena"))]
+#[cfg(feature = "safe-cons-box")]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     // SAFETY: by the fn contract `w` is a live cons word consumed once;
@@ -368,15 +370,15 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     (cell.head, cell.tail)
 }
 
-/// Pool-freeing variant of [`cons_take`] (the C4 sieve lever). Moves the
-/// head/tail `Term`s out of the cell (so they drop in the caller, exactly as
-/// the `Box` path does) and returns the 16-byte slot to its owning thread
-/// pool's free-list.
+/// Pool-freeing variant of [`cons_take`] (the C4 sieve lever, the default).
+/// Moves the head/tail `Term`s out of the cell (so they drop in the caller,
+/// exactly as the `Box` path does) and returns the 16-byte slot to its owning
+/// thread pool's free-list.
 ///
 /// # Safety
 /// `w` is a live `0b001` cons word from the pool path, consumed EXACTLY ONCE,
 /// never used after.
-#[cfg(feature = "unsafe-cons-arena")]
+#[cfg(not(feature = "safe-cons-box"))]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     // SAFETY: by the fn contract `w` is a live pool cons word consumed once.
