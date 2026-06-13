@@ -23,6 +23,8 @@ members = [
     "crates/erly-rpc",
     "crates/erly-epmd-blocking",
     "crates/erly-epmd-tokio",
+    "crates/erly-epmd-host-core",
+    "crates/erly-epmd-host-tokio",
     "crates/erly-erldist-tokio",
     "crates/erly-erldist-tls-tokio",
     "crates/erly-erldist-blocking",

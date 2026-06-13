@@ -1,0 +1,21 @@
+[package]
+name = "erly-epmd-host-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang Port Mapper Daemon (EPMD) sans-io daemon: the server-side registration-table state machine. Decodes the requests erly-epmd's client encodes, emits the responses it decodes, and ties each registration to the lifetime of its connection. The runtime-neutral core driven by erly-epmd-host-tokio."
+
+# Layer 4: sans-io protocol daemon over erly-epmd (layer 3) for the shared
+# wire tags + NodeType/Protocol types. Unlike the layer-8 -host-core crates
+# (which host BEAM process trees over erly-node-substrate), this is a pure
+# TCP-protocol daemon with no process semantics, so it sits next to the
+# distribution-protocol crates at layer 4. Sans-io per ADR 0002; the tokio
+# listener ships separately as erly-epmd-host-tokio.
+# See docs/crates/erly-epmd-host-core.md.
+
+[dependencies]
+erly-epmd = { path = "../erly-epmd" }
+
+[dev-dependencies]
+erly-epmd = { path = "../erly-epmd" }

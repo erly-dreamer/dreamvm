@@ -11,10 +11,11 @@ use crate::types::{
     RegisterResponse,
 };
 
-// Expected tag bytes for each transaction type.
-const TAG_ALIVE2_X_RESP: u8 = 118; // 'v'  -- 32-bit creation, OTP 23+
-const TAG_ALIVE2_RESP: u8 = 121; // 'y'  -- 16-bit creation, legacy
-const TAG_PORT2_RESP: u8 = 119; // 'w'
+// Expected tag bytes for each transaction type, shared via `crate::tags`.
+use crate::tags::{
+    ALIVE2_RESP as TAG_ALIVE2_RESP, ALIVE2_X_RESP as TAG_ALIVE2_X_RESP,
+    PORT2_RESP as TAG_PORT2_RESP,
+};
 
 /// Decode an `ALIVE2_X_RESP` (tag 118, 32-bit creation) or legacy
 /// `ALIVE2_RESP` (tag 121, 16-bit creation) reply into a

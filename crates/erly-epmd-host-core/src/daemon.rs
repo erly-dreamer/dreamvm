@@ -1,0 +1,199 @@
+//! The EPMD daemon state machine: request in, response + directive out.
+//!
+//! `EpmdDaemon` owns a [`Registry`] and turns a decoded [`Request`] into
+//! a [`RequestOutcome`] -- the bytes to write back and a [`ConnDirective`]
+//! telling the driver what to do with the connection afterwards. It owns
+//! no sockets and no clock beyond the injected [`CreationClock`]; the
+//! tokio driver does all I/O.
+//!
+//! The directives encode OTP's connection semantics from
+//! `epmd_srv.c::do_request`:
+//! - `ALIVE2_REQ` accepted -> `Keep` (OTP sets `s->keep`, `:841`): hold
+//!   the connection open; its close unregisters the node.
+//! - `ALIVE2_REQ` refused / `PORT2_REQ` / `NAMES_REQ` -> `Close`: a
+//!   one-shot transaction; OTP closes after replying.
+//! - `KILL_REQ` -> `StopDaemon` when no nodes are registered (OTP only
+//!   honours kill with an empty table unless `brutal_kill`, `:1018-1037`);
+//!   otherwise refuse with `b"NO"` and `Close`.
+//! - `STOP_REQ` -> reply, plus drop the named node and close its
+//!   connection (`:1060-1073`).
+
+use crate::registry::{ConnId, CreationClock, RegisterOutcome, Registry};
+use crate::request::{Alive2Req, Request};
+use crate::response;
+
+/// What the driver should do with the requesting connection after writing
+/// the response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnDirective {
+    /// Keep the connection open. Its eventual close unregisters the node
+    /// it registered. Applies to an accepted `ALIVE2_REQ`.
+    Keep,
+    /// Close this connection after writing the response (one-shot
+    /// transactions, and a refused registration).
+    Close,
+    /// Close this connection *and* close the connection identified by the
+    /// payload (a `STOP_REQ` that force-unregistered a node closes that
+    /// node's own connection, mirroring `conn_close_fd`,
+    /// `epmd_srv.c:1071`).
+    CloseAlso(ConnId),
+    /// The whole daemon should terminate after writing the response
+    /// (an honoured `KILL_REQ`).
+    StopDaemon,
+}
+
+/// The result of handling one request: bytes to write (if any) plus the
+/// connection directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestOutcome {
+    /// Bytes to write back to the requester. `None` means "no reply" --
+    /// OTP's `do_request` `return`s without replying on a refused
+    /// non-local request; we never hit that path because the driver only
+    /// admits local peers, but the shape is kept faithful.
+    pub reply: Option<Vec<u8>>,
+    /// What to do with the connection.
+    pub directive: ConnDirective,
+}
+
+/// The EPMD daemon, parameterised over a creation clock.
+#[derive(Debug)]
+pub struct EpmdDaemon<C: CreationClock> {
+    registry: Registry<C>,
+    /// The TCP port the daemon itself listens on, echoed in `NAMES_RESP`
+    /// (`epmd_srv.c:917`). Conventionally 4369.
+    listen_port: u16,
+}
+
+impl<C: CreationClock> EpmdDaemon<C> {
+    /// Build a daemon listening (logically) on `listen_port`, with an
+    /// empty registry driven by `clock`.
+    pub fn new(listen_port: u16, clock: C) -> Self {
+        Self {
+            registry: Registry::new(clock),
+            listen_port,
+        }
+    }
+
+    /// Borrow the registry (for inspection / NAMES rendering in tests).
+    pub fn registry(&self) -> &Registry<C> {
+        &self.registry
+    }
+
+    /// Handle a decoded request from connection `conn`.
+    pub fn handle(&mut self, conn: ConnId, request: Request) -> RequestOutcome {
+        match request {
+            Request::Alive2(req) => self.handle_alive2(conn, req),
+            Request::PortPlease2 { name } => self.handle_port_please2(&name),
+            Request::Names => self.handle_names(),
+            Request::Kill => self.handle_kill(),
+            Request::Stop { name } => self.handle_stop(&name),
+        }
+    }
+
+    /// Notify the daemon that connection `conn` closed. Drops any node
+    /// bound to it (the connection-liveness model) and returns the names
+    /// that were unregistered.
+    pub fn connection_closed(&mut self, conn: ConnId) -> Vec<String> {
+        self.registry.drop_connection(conn)
+    }
+
+    fn handle_alive2(&mut self, conn: ConnId, req: Alive2Req) -> RequestOutcome {
+        let Alive2Req {
+            name,
+            port,
+            node_type,
+            protocol,
+            highest_version,
+            lowest_version,
+            extra,
+        } = req;
+
+        match self.registry.register(
+            &name,
+            port,
+            node_type,
+            protocol,
+            highest_version,
+            lowest_version,
+            extra,
+            conn,
+        ) {
+            RegisterOutcome::Accepted { creation } => RequestOutcome {
+                reply: Some(response::encode_alive2_resp(0, creation, highest_version)),
+                directive: ConnDirective::Keep,
+            },
+            // OTP replies result=1, creation=99 and the one-shot connection
+            // closes (the node never set s->keep). `epmd_srv.c:819-820`.
+            RegisterOutcome::NameInUse => RequestOutcome {
+                reply: Some(response::encode_alive2_resp(1, 99, highest_version)),
+                directive: ConnDirective::Close,
+            },
+        }
+    }
+
+    fn handle_port_please2(&self, name: &str) -> RequestOutcome {
+        let reply = match self.registry.lookup(name) {
+            Some(rec) => response::encode_port2_resp_found(rec, name),
+            None => response::encode_port2_resp_not_found(),
+        };
+        RequestOutcome {
+            reply: Some(reply),
+            directive: ConnDirective::Close,
+        }
+    }
+
+    fn handle_names(&self) -> RequestOutcome {
+        let entries: Vec<(&str, u16)> = self
+            .registry
+            .iter()
+            .map(|(name, rec)| (name, rec.port))
+            .collect();
+        let reply = response::encode_names_resp(self.listen_port, entries);
+        RequestOutcome {
+            reply: Some(reply),
+            directive: ConnDirective::Close,
+        }
+    }
+
+    /// `KILL_REQ`: OTP honours it only when no nodes are registered (and
+    /// always under `brutal_kill`, which we do not model -- a relaxed
+    /// command-check mode is out of scope). With nodes present it replies
+    /// `b"NO"`; with an empty table it replies `b"OK"` and exits.
+    ///
+    /// Reference: `epmd_srv.c:1018-1037`.
+    fn handle_kill(&mut self) -> RequestOutcome {
+        if self.registry.is_empty() {
+            RequestOutcome {
+                reply: Some(b"OK".to_vec()),
+                directive: ConnDirective::StopDaemon,
+            }
+        } else {
+            RequestOutcome {
+                reply: Some(b"NO".to_vec()),
+                directive: ConnDirective::Close,
+            }
+        }
+    }
+
+    /// `STOP_REQ`: force-unregister the named node. If it existed, reply
+    /// `b"STOPPED"` and close both this connection and the stopped node's
+    /// connection; otherwise reply `b"NOEXIST"`.
+    ///
+    /// Reference: `epmd_srv.c:1060-1082`.
+    fn handle_stop(&mut self, name: &str) -> RequestOutcome {
+        match self.registry.unregister_by_name(name) {
+            Some(node_conn) => RequestOutcome {
+                reply: Some(response::encode_stop_resp_stopped()),
+                directive: ConnDirective::CloseAlso(node_conn),
+            },
+            None => RequestOutcome {
+                reply: Some(response::encode_stop_resp_noexist()),
+                directive: ConnDirective::Close,
+            },
+        }
+    }
+}
+
+/// The TCP port a stock EPMD daemon listens on (`epmd.h:ERLANG_EPMD_PORT`
+/// = 4369).
+pub const EPMD_PORT: u16 = 4369;

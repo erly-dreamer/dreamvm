@@ -17,6 +17,7 @@ mod decode;
 mod encode;
 mod error;
 mod negotiate;
+pub mod tags;
 mod types;
 
 pub use decode::{

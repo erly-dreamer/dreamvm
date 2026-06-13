@@ -2559,6 +2559,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // crates are siblings of each other through this layer-4 dep.
         ("erly-dist-pool-types", 4),
         ("erly-erldist", 4),
+        // EPMD daemon state machine: sans-io server-side completion of the
+        // erly-epmd client (layer 3). Unlike the layer-8 -host-core crates
+        // (BEAM process-tree hosts over erly-node-substrate), this is a pure
+        // TCP-protocol daemon with no process semantics -- it consumes
+        // erly-epmd's shared wire tags + NodeType/Protocol, so it sits at
+        // layer 4 next to the distribution-protocol crates. CB-5 in DREAM's
+        // compat-binary-tree design.
+        ("erly-epmd-host-core", 4),
         ("erly-project-probe", 4),
         ("erly-rpc", 4),
         ("erly-spec-lower", 4),
@@ -2570,6 +2578,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // trace lifecycle in lockstep with the dist control plane.
         ("erly-epmd-blocking", 5),
         ("erly-epmd-tokio", 5),
+        // Tokio TCP/4369 listener driving erly-epmd-host-core (layer 4).
+        // Sibling of erly-epmd-tokio at the async-adapter tier.
+        ("erly-epmd-host-tokio", 5),
         ("erly-erldist-tokio", 5),
         ("erly-erldist-tls-tokio", 5),
         ("erly-erldist-blocking", 5),

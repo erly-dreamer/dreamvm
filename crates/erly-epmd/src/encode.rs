@@ -8,11 +8,9 @@
 use crate::error::{EpmdError, NameLimitKind};
 use crate::types::RegisterRequest;
 
-// Tag constants from `erts/epmd/src/epmd.h`.
-const TAG_ALIVE2_REQ: u8 = 120; // 'x'
-const TAG_PORT2_REQ: u8 = 122; // 'z'
-const TAG_NAMES_REQ: u8 = 110; // 'n'
-const TAG_KILL_REQ: u8 = 107; // 'k'
+// Tag constants from `erts/epmd/src/epmd.h`, shared via `crate::tags`.
+use crate::tags::{ALIVE2_REQ as TAG_ALIVE2_REQ, KILL_REQ as TAG_KILL_REQ};
+use crate::tags::{NAMES_REQ as TAG_NAMES_REQ, PORT2_REQ as TAG_PORT2_REQ};
 
 /// Validate a node name for `ALIVE2_REQ` (register): reject empty names,
 /// names exceeding the daemon's two-tier length cap, and names containing

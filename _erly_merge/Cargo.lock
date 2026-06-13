@@ -1211,6 +1211,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-epmd-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+ "erly-epmd-host-core",
+ "erly-epmd-tokio",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-epmd-tokio"
 version = "0.0.0"
 dependencies = [
