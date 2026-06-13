@@ -59,6 +59,11 @@ Layer + integrity gates (wired into `just gate`):
 - `check-fixture-provenance` -- for every committed `.beam`, assert a
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
   the recorded hash; flag orphan provenance records.
+- `check-trace-oracle` -- OTP-free provenance check for the observability
+  O7 trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
+  the committed `[provenance].otp_version` matches the `mise.toml` pin,
+  every `[[scenarios]]` block names an existing fixture `.beam`, and no
+  `events` block is empty. Mirrors `check-fixture-provenance`.
 
 Oracle generation + verification (ADR 0008):
 
@@ -75,6 +80,18 @@ Oracle generation + verification (ADR 0008):
   `gen-distribution-oracle`, `gen-exception-oracle`, `gen-zlib-oracle`,
   `gen-jiffy-oracle` (conditionally live; builds jiffy from source,
   skips gracefully when the build env is absent).
+- `gen-trace-oracle` -- the systematized ADR-0008 trace differential
+  (observability O7). Runs a curated, extensible scenario set (call /
+  return_trace / message / procs / the three timestamp variants /
+  dbg-smoke) under the pinned OTP via an embedded escript, captures the
+  exact tracer-message sequence, normalizes it (pids/refs ->
+  `$pid`/`$ref`; the `{trace_ts,...}` timestamp element -> `$ts_now` /
+  `$ts_mono` / `$ts_strict` shape placeholders), and verifies the committed
+  `trace_oracle.toml` against the live OTP. `--write` regenerates the
+  oracle from the capture (audited; drops per-scenario comments, re-add by
+  hand). The DREAM half of the differential -- replaying the same scenarios
+  and asserting against the same committed oracle -- is
+  `crates/dreamvm-sched/tests/trace_oracle.rs`.
 - `gen-asn1-oracle` -- the one full regenerator: drives OTP's
   `asn1rt_nif` NIF and rewrites `asn1_ber_oracle.toml` in place. A
   separate verify-only path (regenerate-in-memory + compare, never

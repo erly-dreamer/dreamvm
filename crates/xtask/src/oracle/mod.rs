@@ -25,6 +25,7 @@ mod maps;
 mod persistent_term;
 mod pg;
 mod process;
+mod trace;
 mod zlib;
 
 pub use all::gen_all_oracles;
@@ -48,6 +49,7 @@ pub use maps::gen_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;
 pub use pg::gen_pg_oracle;
 pub use process::gen_process_oracle;
+pub use trace::{check_trace_oracle, gen_trace_oracle};
 pub use zlib::gen_zlib_oracle;
 
 use std::path::{Path, PathBuf};

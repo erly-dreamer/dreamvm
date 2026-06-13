@@ -55,6 +55,7 @@ backlog entries suggested. Verified against the tree on
 | `procs` event completeness (`register`/`unregister`/`link`/`unlink`/`getting_(un)linked`) | LANDED (O2) |
 | `TRACE_SCHED` (`running`) `in`/`out` events | LANDED (O2) |
 | `TRACE_SCHED_EXIT` (`exiting`) `in_exiting`/`out_exiting` events | LANDED (O2) |
+| Trace differential oracle (`xtask gen-trace-oracle` + committed `trace_oracle.toml` + the consolidated `trace_oracle.rs` differential + `check-trace-oracle` provenance gate) | LANDED (O7) |
 
 Trace logic today lives across `dreamvm-bif-erlang/src/trace.rs`
 (BIF surface + emit helpers + registries), `dreamvm-bif-erlang/src/
@@ -412,9 +413,15 @@ This mirrors the discipline in `beam-compatibility.md` ("Property
 tests check invariants over large input spaces; oracle tests pin
 specific known truths") and the existing trace_hooks / system_monitor
 tests, promoted from hand-asserted expectations to a generated,
-regenerate-audited oracle. The oracle goes in `dreamvm-acceptance` (or
-the new `dreamvm-trace` crate when it lands) with the standard
-ADR-0008 regeneration-is-audited rule.
+regenerate-audited oracle. **LANDED (O7):** the committed oracle lives at
+`crates/dreamvm-sched/tests/oracles/trace_oracle.toml` (where the trace
+fixtures + replay harness already live); `cargo xtask gen-trace-oracle`
+captures + verifies it against OTP and the DREAM-side differential
+(`crates/dreamvm-sched/tests/trace_oracle.rs`) replays the same scenarios,
+both under the standard ADR-0008 regeneration-is-audited rule. When the
+`dreamvm-trace` crate lands (O8) the oracle can migrate there; the
+sched/tests home is correct until then (no `dreamvm-trace` crate yet, and
+the replay harness needs `dreamvm-sched`).
 
 ## 8. The v0.6 IN/OUT boundary (the headline calls)
 
@@ -462,7 +469,9 @@ ADR-0008 regeneration-is-audited rule.
    REMOTE client attach -- a distinct chunk, no message-shape work owed.*
 10. **`sys:get_state/get_status` shape verification** (oracle, no BIF
     change expected).
-11. **The trace differential oracle** (section 7).
+11. **The trace differential oracle** (section 7). **LANDED (O7):**
+    `xtask gen-trace-oracle` + `check-trace-oracle` + the committed
+    `trace_oracle.toml` + the consolidated `trace_oracle.rs` differential.
 
 ### v0.6-CONTINGENT (lands if a consumer / perf bar triggers)
 
@@ -703,11 +712,48 @@ real-`.beam`-fixture gate. Dependencies noted.
   (`seq_trace_output_generic`, `erl_trace.c:968`). It is node-agnostic:
   the local events land first, then the cross-node events fall out of
   the token plumbing this chunk already wired.*
-- **O7 -- Trace differential oracle.** `xtask gen-trace-oracle` +
-  committed fixtures (section 7). Promotes the hand-asserted
-  trace_hooks / system_monitor tests to a generated, regenerate-audited
-  oracle. Lands incrementally alongside O1-O3 (each new event shape
-  adds a fixture) and is *complete* as its own close-out chunk.
+- **O7 -- Trace differential oracle. LANDED.** The systematized ADR-0008
+  trace differential. Two halves share one committed oracle
+  (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
+  - **`cargo xtask gen-trace-oracle`** (`crates/xtask/src/oracle/trace.rs`)
+    runs a curated, extensible scenario set under the pinned OTP 29.0.1 via
+    an embedded escript, captures the EXACT tracer-message sequence, and
+    normalizes it to the canonical form (section 7): pids/refs ->
+    `$pid`/`$ref`; the `{trace_ts, ...}` timestamp element -> a SHAPE
+    placeholder (`$ts_now` for the `{MS,S,US}` 3-tuple, `$ts_mono` for the
+    bare-integer monotonic, `$ts_strict` for the `{Time, Unique}` 2-tuple).
+    Each event is rendered to a controlled canonical term string (atoms
+    bare, ints decimal, `{..}`/`[..]`, no spaces). By default it VERIFIES
+    the committed oracle against the live OTP (the same spot-check-vs-OTP
+    policy the other `gen-*-oracle` commands follow); `--write` regenerates
+    the oracle from a fresh capture (audited regeneration). Scenarios
+    covered: `call_guard_gate`, `call_return_trace`, `call_message` (the O1
+    match-spec surface), `procs` + `procs_timestamp` / `procs_monotonic_ts`
+    / `procs_strict_monotonic_ts` (the O2 procs + timestamp surface), and
+    `dbg_smoke` (the O5 end-to-end `:dbg` flow). All eight ride committed
+    `.beam` fixtures with deterministic single-order workloads.
+  - **`crates/dreamvm-sched/tests/trace_oracle.rs`** is the DREAM half: it
+    replays the SAME scenarios through DREAM, renders DREAM's tracer mailbox
+    into the byte-identical canonical form, and asserts equality
+    scenario-by-scenario. This consolidates the per-chunk ad-hoc oracles
+    (`trace_matchspec_oracle.rs`, `trace_o2_oracle.rs`,
+    `dbg_trace_smoke_oracle.rs`) into one generated, regenerate-audited
+    backbone -- those finer-grained tests REMAIN (they assert invariants a
+    flat sequence equality does not: monotonic timestamp ordering,
+    scheduler-event presence), with O7 adding the systematic spine + a
+    coverage check (every captured scenario must have a committed block and
+    vice versa).
+  - **`cargo xtask check-trace-oracle`** is the OTP-free provenance step
+    (mirrors `check-fixture-provenance`): the committed
+    `[provenance].otp_version` matches the `mise.toml` pin, every scenario
+    names an existing fixture `.beam`, no `events` block is empty. Wired
+    into `just gate` + `cargo xtask preflight`.
+
+  The scenario list is intentionally EXTENSIBLE (a data-driven escript
+  `scenarios()` clause set + per-scenario `[[scenarios]]` blocks + a
+  `replay` arm in the test): a new event shape -- e.g. the O6 `seq_trace`
+  cross-node token, when its fixture lands -- is an additive clause, not a
+  structural change.
 - **O8 -- `dreamvm-trace` crate extraction + `dreamvm-bif-runtime-tools`.**
   Extract trace flag types + emit helpers + IP-tracer port + match-spec
   storage + accumulators into `dreamvm-trace` (now that O1/O5 give it
@@ -770,3 +816,8 @@ oracle work or land standalone against the `erly-sys` oracle.
   `dreamvm-sched/tests/{trace_hooks,trace_matchspec_oracle,
   trace_o2_oracle,system_monitor_hooks,observer_cli_bif_surface}.rs`,
   `dreamvm/tests/{dbg_tracer_probe,recon_probe,tprof_probe}.rs`.
+- O7 trace differential oracle: `crates/xtask/src/oracle/trace.rs`
+  (`gen-trace-oracle` capture/verify + `check-trace-oracle` provenance),
+  `crates/dreamvm-sched/tests/oracles/trace_oracle.toml` (the committed
+  OTP-29.0.1 capture), `crates/dreamvm-sched/tests/trace_oracle.rs` (the
+  consolidated DREAM-side differential).

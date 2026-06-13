@@ -608,12 +608,18 @@ Dev-dependencies (test only):
 Two layers. **In-source unit tests** (114): constructed-input
 invariants over the run-queue, pool, scheduler, and application
 controller -- `queue` (16), `pool` (6), `lib` (50), and
-`controllers/application` (42). **Integration tests** (29 binaries
+`controllers/application` (42). **Integration tests** (30 binaries
 under `tests/`): real-`.beam`-fixture and oracle-driven suites
 exercising the scheduler end-to-end -- including `oracle_gc.rs`,
 `fairness_oracle.rs`, `signal_propagation_oracle.rs`,
 `system_monitor_hooks.rs`, `async_bif_trap.rs`, `port_bif_wiring.rs`,
-and `autoload_code_path.rs`.
+and `autoload_code_path.rs`. The observability trace oracles live here
+too: the per-chunk `trace_matchspec_oracle.rs` (O1),
+`trace_o2_oracle.rs` (O2), `dbg_trace_smoke_oracle.rs` (O5), and the
+consolidated `trace_oracle.rs` (O7) -- the latter reads the committed
+`tests/oracles/trace_oracle.toml` (captured from OTP 29.0.1 by
+`cargo xtask gen-trace-oracle`) and replays every scenario through DREAM,
+asserting the normalized tracer-message sequence message-for-message.
 
 The unit-test enumeration below covers the core run-queue/pool/scheduler
 modules; the `controllers/application` and integration suites are listed

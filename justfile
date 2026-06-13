@@ -21,7 +21,7 @@
 default:
     @just --list
 
-# Fast pre-commit gate: fmt-check + clippy + check-layers + check-bif-duplicates + check-shim-callers + check-compat-matrix + check-fixture-provenance.
+# Fast pre-commit gate: fmt-check + clippy + check-layers + check-bif-duplicates + check-shim-callers + check-compat-matrix + check-fixture-provenance + check-trace-oracle.
 gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -30,6 +30,7 @@ gate:
     cargo xtask check-shim-callers
     cargo xtask check-compat-matrix
     cargo xtask check-fixture-provenance
+    cargo xtask check-trace-oracle
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration

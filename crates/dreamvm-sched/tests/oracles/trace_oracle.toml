@@ -1,0 +1,201 @@
+# Differential trace oracle (observability O7) -- the systematized ADR-0008
+# trace differential.
+#
+# This file is the COMMITTED PROOF for DREAM's trace-message shapes. Each
+# scenario records the EXACT sequence of trace messages a tracer process
+# receives from real OTP 29.0.1 (the mise.toml pin), captured by
+# `cargo xtask gen-trace-oracle` and rendered in the canonical normalized form
+# both OTP and DREAM produce.
+#
+# The differential test `crates/dreamvm-sched/tests/trace_oracle.rs` replays
+# the same scenarios through DREAM, normalizes DREAM's tracer mailbox into the
+# identical canonical form, and asserts equality scenario-by-scenario. This
+# consolidates the per-chunk ad-hoc trace oracles (trace_matchspec_oracle.rs,
+# trace_o2_oracle.rs, dbg_trace_smoke_oracle.rs) into one generated,
+# regenerate-audited backbone.
+#
+# IMPORTANT: oracle values are the committed proof. If DREAM diverges from a
+# value here, fix DREAM, not the value. If OTP behaviour changes (version
+# bump), regenerate with `cargo xtask gen-trace-oracle` (which re-captures from
+# the pinned OTP and rewrites this file) and review the diff. See ADR 0008.
+#
+# ---------------------------------------------------------------------------
+# CANONICAL NORMALIZED FORM (design section 7)
+#
+# Trace messages carry runtime-volatile data (pids, refs, wall-clock
+# timestamps) that legitimately differ between OTP and DREAM and between runs.
+# The oracle pins the BEAM-compat-load-bearing SHAPE, not those values:
+#
+#   - pids   -> the placeholder atom `$pid`  (assert "a pid in position N")
+#   - refs   -> the placeholder atom `$ref`
+#   - the `{trace_ts, ...}` 5-tuple's timestamp element -> a SHAPE placeholder:
+#       `$ts_now`    for the `{MegaSec, Sec, MicroSec}` 3-tuple (timestamp flag)
+#       `$ts_mono`   for the bare-integer monotonic_timestamp
+#       `$ts_strict` for the `{Time, Unique}` 2-tuple strict_monotonic_timestamp
+#     The load-bearing distinction (4-tuple `trace` vs 5-tuple `trace_ts`, and
+#     which timestamp SHAPE) is preserved; the clock value is normalized away
+#     (it is allocator/clock dependent and legitimately differs).
+#
+# Each event line is the canonical term string: atoms bare, integers decimal,
+# tuples `{e1,e2,...}` and lists `[e1,e2,...]` with no interior spaces. Both
+# the OTP capture (xtask escript) and the DREAM replay (the test's Rust
+# renderer) emit byte-identical strings under these rules.
+#
+# Scenarios use single-tracee, single-order deterministic workloads so the
+# message sequence is exactly reproducible (no scheduler races). Scheduler
+# `in`/`out` (`running`) events, which interleave non-deterministically with
+# the procs sequence, are filtered out of the procs scenarios and asserted as
+# a separate presence/shape check in trace_o2_oracle.rs (not an exact sequence).
+# ---------------------------------------------------------------------------
+
+[provenance]
+otp_version = "29.0.1"
+generated_at = "2026-06-12T00:00:00Z"
+xtask_command = "cargo xtask gen-trace-oracle"
+
+# ---------------------------------------------------------------------------
+# call_guard_gate -- erlang:trace_pattern with a guard that gates the `call`
+# event. Match spec [{['$1'],[{'>','$1',0}],[]}] traces classify/1 only when
+# the argument N > 0, so of run_classify/0's three calls (5, 0, -3) only
+# classify(5) emits a `call` event.
+#
+# Fixture: trace_matchspec.beam   Flags: [call]
+# OTP source: erl_db_util.c (db_prog_match -- guard gates pam_result).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "call_guard_gate"
+fixture = "trace_matchspec"
+events = [
+    "{trace,$pid,call,{trace_matchspec,classify,[5]}}",
+]
+
+# ---------------------------------------------------------------------------
+# call_return_trace -- the `{return_trace}` action emits a `return_from` event
+# carrying the return value after each traced call. Match spec
+# [{'_',[],[{return_trace}]}] -> 3 call + 3 return_from, interleaved.
+#
+# Fixture: trace_matchspec.beam   Flags: [call]
+# OTP source: erl_trace.c (erts_trace_return).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "call_return_trace"
+fixture = "trace_matchspec"
+events = [
+    "{trace,$pid,call,{trace_matchspec,classify,[5]}}",
+    "{trace,$pid,return_from,{trace_matchspec,classify,1},positive}",
+    "{trace,$pid,call,{trace_matchspec,classify,[0]}}",
+    "{trace,$pid,return_from,{trace_matchspec,classify,1},zero}",
+    "{trace,$pid,call,{trace_matchspec,classify,[-3]}}",
+    "{trace,$pid,return_from,{trace_matchspec,classify,1},negative}",
+]
+
+# ---------------------------------------------------------------------------
+# call_message -- the `{message, X}` action appends X to the `call` trace tuple
+# (a 5-tuple). Match spec [{'_',[],[{message,matched}]}] -> 3 call messages,
+# each ending in the atom `matched`.
+#
+# Fixture: trace_matchspec.beam   Flags: [call]
+# OTP source: erl_tracer_nif.c (match_spec_result appended when not am_true).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "call_message"
+fixture = "trace_matchspec"
+events = [
+    "{trace,$pid,call,{trace_matchspec,classify,[5]},matched}",
+    "{trace,$pid,call,{trace_matchspec,classify,[0]},matched}",
+    "{trace,$pid,call,{trace_matchspec,classify,[-3]},matched}",
+]
+
+# ---------------------------------------------------------------------------
+# procs -- the procs-event completeness sequence (O2). The tracee runs
+# trace_o2_events:run/1: register -> link -> unlink -> unregister -> exit.
+#
+# Fixture: trace_o2_events.beam   Flags: [procs]
+# OTP source: register.c (register/unregister), erl_proc_sig_queue.c
+# (link/unlink), erl_trace.c (trace_proc).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "procs"
+fixture = "trace_o2_events"
+events = [
+    "{trace,$pid,register,o2_worker}",
+    "{trace,$pid,link,$pid}",
+    "{trace,$pid,unlink,$pid}",
+    "{trace,$pid,unregister,o2_worker}",
+    "{trace,$pid,exit,normal}",
+]
+
+# ---------------------------------------------------------------------------
+# procs_timestamp -- the same procs sequence under the [timestamp] flag. Every
+# tuple becomes the `{trace_ts, Pid, Tag, Data, {MS,S,US}}` 5-tuple; the head
+# atom flips to `trace_ts` and the now-timestamp 3-tuple normalizes to $ts_now.
+#
+# Fixture: trace_o2_events.beam   Flags: [procs, timestamp]
+# OTP source: erl_tracer_nif.c:214-235 (trace_ts append), erl_trace.c:200-237.
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "procs_timestamp"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_now}",
+    "{trace_ts,$pid,link,$pid,$ts_now}",
+    "{trace_ts,$pid,unlink,$pid,$ts_now}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_now}",
+    "{trace_ts,$pid,exit,normal,$ts_now}",
+]
+
+# ---------------------------------------------------------------------------
+# procs_monotonic_ts -- the procs sequence under [monotonic_timestamp]. The
+# timestamp element is a BARE INTEGER (normalized to $ts_mono).
+#
+# Fixture: trace_o2_events.beam   Flags: [procs, monotonic_timestamp]
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "procs_monotonic_ts"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_mono}",
+    "{trace_ts,$pid,link,$pid,$ts_mono}",
+    "{trace_ts,$pid,unlink,$pid,$ts_mono}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_mono}",
+    "{trace_ts,$pid,exit,normal,$ts_mono}",
+]
+
+# ---------------------------------------------------------------------------
+# procs_strict_monotonic_ts -- the procs sequence under
+# [strict_monotonic_timestamp]. The timestamp element is a {Time, Unique}
+# 2-tuple (normalized to $ts_strict).
+#
+# Fixture: trace_o2_events.beam   Flags: [procs, strict_monotonic_timestamp]
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "procs_strict_monotonic_ts"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_strict}",
+    "{trace_ts,$pid,link,$pid,$ts_strict}",
+    "{trace_ts,$pid,unlink,$pid,$ts_strict}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_strict}",
+    "{trace_ts,$pid,exit,normal,$ts_strict}",
+]
+
+# ---------------------------------------------------------------------------
+# dbg_smoke -- the end-to-end :dbg / recon-style flow (O5). The fixture itself
+# spawns a tracer, installs [{'_',[],[{return_trace},{message,traced}]}] via
+# erlang:trace_pattern/3, enables call tracing routed at the tracer, and runs
+# step/1 three times. Proves O1 + O2 compose into a working :dbg surface.
+#
+# Fixture: dbg_trace_smoke.beam   (self-driving; flags set inside run/0)
+# OTP source: dbg.erl (tpl/4 -> trace_pattern, p/2 -> trace).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "dbg_smoke"
+fixture = "dbg_trace_smoke"
+events = [
+    "{trace,$pid,call,{dbg_trace_smoke,step,[5]},traced}",
+    "{trace,$pid,return_from,{dbg_trace_smoke,step,1},positive}",
+    "{trace,$pid,call,{dbg_trace_smoke,step,[0]},traced}",
+    "{trace,$pid,return_from,{dbg_trace_smoke,step,1},zero}",
+    "{trace,$pid,call,{dbg_trace_smoke,step,[-3]},traced}",
+    "{trace,$pid,return_from,{dbg_trace_smoke,step,1},negative}",
+]

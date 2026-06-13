@@ -61,6 +61,22 @@
 //!   the pinned OTP. Verifies the reason term and class for all ten known
 //!   exception-raising scenarios (badarg, badarith, badmatch, function_clause,
 //!   case_clause, if_clause, undef, badfun, badarity, system_limit). See ADR 0008.
+//! - `gen-trace-oracle`   -- the systematized ADR-0008 trace differential
+//!   (observability O7). Runs a curated set of trace scenarios (call / return /
+//!   message / procs / timestamp variants / dbg-smoke) under the pinned OTP via
+//!   an embedded escript, captures the exact tracer-message sequence, normalizes
+//!   it (pids/refs -> `$pid`/`$ref`; the `{trace_ts,...}` timestamp element ->
+//!   `$ts_now`/`$ts_mono`/`$ts_strict` shape placeholders), and verifies the
+//!   committed oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`)
+//!   matches the live OTP. `--write` regenerates the oracle from the live
+//!   capture (audited regeneration). The DREAM half of the differential replays
+//!   the same scenarios and asserts against this oracle in
+//!   `dreamvm-sched/tests/trace_oracle.rs`.
+//! - `check-trace-oracle` -- OTP-free provenance check for the trace oracle:
+//!   the committed `[provenance].otp_version` matches the `mise.toml` pin, every
+//!   scenario names an existing fixture `.beam`, and no `events` block is empty.
+//!   Wired into `just gate` (no toolchain required), mirroring
+//!   `check-fixture-provenance`.
 //! - `gen-jiffy-oracle`   -- spot-check the committed jiffy oracle against a
 //!   real jiffy NIF compiled from source (git clone + cc). Verifies the encode/
 //!   decode entries that DREAM implements correctly and cross-checks the 6
@@ -155,6 +171,11 @@ fn main() {
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-exception-oracle") => exit_on_err(oracle::gen_exception_oracle()),
+        Some("gen-trace-oracle") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(oracle::gen_trace_oracle(&remaining))
+        }
+        Some("check-trace-oracle") => exit_on_err(oracle::check_trace_oracle()),
         Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
@@ -229,6 +250,14 @@ fn usage() {
     eprintln!(
         "  gen-exception-oracle  spot-check exception reason + class for all ten \
          known exception scenarios against pinned OTP (ADR 0008)"
+    );
+    eprintln!(
+        "  gen-trace-oracle   capture trace scenarios under pinned OTP + verify the committed \
+         trace oracle (observability O7); --write regenerates it"
+    );
+    eprintln!(
+        "  check-trace-oracle OTP-free provenance check for the trace oracle (version pin + \
+         fixture existence); wired into `just gate`"
     );
     eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
     eprintln!(
@@ -338,6 +367,7 @@ fn cmd_preflight() -> Result<(), String> {
             "xtask check-fixture-provenance",
             &["xtask", "check-fixture-provenance"],
         ),
+        ("xtask check-trace-oracle", &["xtask", "check-trace-oracle"]),
     ];
 
     let total_start = Instant::now();
