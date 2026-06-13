@@ -8207,6 +8207,24 @@ impl ProcessBifTable {
     }
 
     /// Dispatch a process BIF by index.
+    ///
+    /// The body invocation is wrapped in [`std::panic::catch_unwind`], the same
+    /// panic isolation [`crate::dispatch::BifTable::dispatch`] applies to the
+    /// `BifFn` path: a panic inside a process-context BIF body (`spawn/3`,
+    /// `monitor/2`, `exit/2`, ...) is converted to a catchable
+    /// `error:rust_panic` rather than unwinding through the scheduler thread
+    /// and crashing the whole VM. Resolving the index is still fail-fast: an
+    /// out-of-range `idx` is a framework-invariant violation the interpreter
+    /// cannot reach from valid user bytecode, so it stays a loud panic outside
+    /// the catch.
+    ///
+    /// Mutating `ProcessTable` across the unwind means a body that panicked
+    /// mid-mutation can leave the table partially updated -- a real cost the
+    /// `AssertUnwindSafe` acknowledges. A torn table on one process's signal is
+    /// strictly better than a dead VM that takes every process down with it
+    /// (`docs/stewardship/resilience.md`: a crashing process is normal BEAM,
+    /// a crashing VM is a bug); a panicking BIF body is itself the DREAM bug to
+    /// fix, surfaced loudly in debug builds.
     pub fn dispatch(
         &self,
         idx: usize,
@@ -8221,7 +8239,33 @@ impl ProcessBifTable {
                 PROCESS_BIF_REGISTRY.len()
             )
         });
-        (entry.func)(caller, args, table)
+        Self::dispatch_isolated(|| (entry.func)(caller, args, table))
+    }
+
+    /// Invoke a process-BIF body `call`, isolating a panic into a typed
+    /// `error:rust_panic` exception (same shape as
+    /// [`crate::dispatch::BifTable::dispatch`]).
+    ///
+    /// Split out from [`Self::dispatch`] so the panic-isolation contract is
+    /// unit-testable: the static `PROCESS_BIF_REGISTRY` holds no panicking
+    /// body to drive through the public API, so the test passes a panicking
+    /// closure directly. On a caught panic the offending process raises and
+    /// the scheduler thread (and VM) survives.
+    fn dispatch_isolated(
+        call: impl FnOnce() -> Result<BifReturn, Exception>,
+    ) -> Result<BifReturn, Exception> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(result) => result,
+            Err(_payload) => {
+                tracing::error!(
+                    "process BIF body panicked during dispatch; isolated to error:rust_panic \
+                     so the scheduler thread and VM survive (the offending process raises \
+                     instead). A panicking BIF body is a DREAM bug -- a release build masks it \
+                     as a typed error, a debug build surfaces the original panic in tests."
+                );
+                Err(crate::dispatch::rust_panic_exception())
+            }
+        }
     }
 }
 
@@ -8254,6 +8298,47 @@ mod tests {
     fn atom_term(table: &Arc<AtomTable>, s: &str) -> Term {
         let idx = table.intern(s).unwrap();
         Term::atom_indexed(idx)
+    }
+
+    // -----------------------------------------------------------------------
+    // Panic isolation on the process-context dispatch chokepoint.
+    //
+    // The sibling of the BifTable::dispatch isolation: a panicking
+    // process-BIF body (spawn/3, monitor/2, exit/2, ...) must surface as a
+    // catchable error:rust_panic, not unwind through the scheduler thread and
+    // crash the VM. The static PROCESS_BIF_REGISTRY holds no panicking body to
+    // drive through the public dispatch() API, so the contract is exercised
+    // through the extracted `dispatch_isolated` seam with a panicking closure.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dispatch_isolates_a_panicking_process_bif_body_into_a_typed_error() {
+        // Pre-fix: (entry.func)(...) ran without catch_unwind, so a panicking
+        // body unwound through dispatch -> the scheduler thread -> killed the
+        // VM. Post-fix: the panic is caught and returned as
+        // Err(error:rust_panic); this test process survives and the
+        // interpreter's Err(exc) arm crashes only the offending process.
+        let result = ProcessBifTable::dispatch_isolated(|| {
+            panic!("simulated process-BIF body panic reachable from user bytecode");
+        });
+
+        let exc = result.expect_err(
+            "a panicking process-BIF body must surface as Err(Exception), not unwind through \
+             dispatch",
+        );
+        assert_eq!(
+            exc.class,
+            dreamvm_error::Class::Error,
+            "an isolated process-BIF-body panic raises class error (OTP NIF-panic discipline)"
+        );
+        match exc.value.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "rust_panic",
+                "the isolated panic must raise error:rust_panic (same shape as BifTable::dispatch)"
+            ),
+            other => panic!("expected an atom reason, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

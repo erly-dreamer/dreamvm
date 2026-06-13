@@ -26,6 +26,30 @@ use crate::int_fast::IntFastOp;
 // No per-shim imports needed: shims are submitted to inventory by the #[bif]
 // macro at compile time and collected at runtime via inventory::iter().
 
+/// Build the `error:rust_panic` exception raised when [`BifTable::dispatch`]
+/// catches a panic out of a BIF body.
+///
+/// Mirrors the `#[bif]` macro's pool/JIT wrapper, which converts a caught
+/// BIF-body panic to the same `rust_panic` reason atom and `Class::Error`.
+/// Keeping the two paths identical means a panicking body surfaces the same
+/// catchable exception whether it was dispatched via the registry shim (this
+/// path) or a monomorphized pool wrapper. The atom is cached in a `OnceLock`
+/// so repeated panics do not re-intern it.
+///
+/// Shared with [`crate::process::ProcessBifTable::dispatch`], the sibling
+/// process-context dispatch chokepoint, so both registry-shim paths produce
+/// the identical `error:rust_panic` shape.
+pub(crate) fn rust_panic_exception() -> Exception {
+    use std::sync::OnceLock;
+    static RUST_PANIC: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let atom = RUST_PANIC
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom")
+        })
+        .clone();
+    Exception::error(Term::atom(atom))
+}
+
 // ---------------------------------------------------------------------------
 // BifFn
 // ---------------------------------------------------------------------------
@@ -497,7 +521,20 @@ impl BifTable {
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
-    /// Retrieves the entry and invokes the BIF body shim with `args`.
+    /// Retrieves the entry and invokes the BIF body shim with `args`. The
+    /// shim call is wrapped in [`std::panic::catch_unwind`]: a panic inside a
+    /// BIF body is converted to a catchable `error:rust_panic` exception
+    /// rather than unwinding through the scheduler thread and crashing the
+    /// whole VM (every BEAM process dies with it). This matches the panic
+    /// isolation the `#[bif]` pool/JIT wrapper already performs (the same
+    /// `rust_panic` reason atom) and the OTP NIF-panic-isolation discipline
+    /// in `docs/stewardship/resilience.md`: a crashing process is normal BEAM
+    /// behaviour, a crashing VM is a bug. Reachable via any dispatch path that
+    /// can route a user `.beam` call into a panicking body -- e.g. a pdict
+    /// MFA that a dynamic-apply site misroutes into the table (the live
+    /// `put(foo, bar).` REPL crash) or any future registration stub that
+    /// panics. See the backlog "registry shim has no catch_unwind" entry.
+    ///
     /// Panics if the [`BifRef`] is out of range (a programming error;
     /// the interpreter should only dispatch valid refs).
     ///
@@ -520,19 +557,50 @@ impl BifTable {
                 bif.index()
             );
         }
-        if idx < self.entries.len() {
-            (self.entries[idx].func)(args)
+        let func = if idx < self.entries.len() {
+            self.entries[idx].func
         } else {
             let ext_idx = idx - self.entries.len();
-            let entry = self.ext.get(ext_idx).unwrap_or_else(|| {
-                panic!(
-                    "BifRef({}) out of range (inventory len {}, ext len {})",
-                    bif.index(),
-                    self.entries.len(),
-                    self.ext.len()
-                )
-            });
-            (entry.func)(args)
+            self.ext
+                .get(ext_idx)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "BifRef({}) out of range (inventory len {}, ext len {})",
+                        bif.index(),
+                        self.entries.len(),
+                        self.ext.len()
+                    )
+                })
+                .func
+        };
+        Self::dispatch_isolated(func, args)
+    }
+
+    /// Invoke a BIF body `func`, isolating a panic into a typed exception.
+    ///
+    /// `func` is a `fn(&[Term]) -> Result<BifReturn, Exception>` pointer and
+    /// `args` is a shared slice, so the closure is `UnwindSafe` by
+    /// construction (no interior mutability crosses the boundary). On a
+    /// caught panic this raises `error:rust_panic` -- the same reason atom and
+    /// class the `#[bif]` pool wrapper produces -- so the interpreter's
+    /// existing `Err(exc)` dispatch arm routes it through normal
+    /// catch/try/exit handling. The process dies (or the user's `catch`
+    /// handles it); the VM survives.
+    fn dispatch_isolated(
+        func: BifFn,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(args))) {
+            Ok(result) => result,
+            Err(_payload) => {
+                tracing::error!(
+                    "BIF body panicked during dispatch; isolated to error:rust_panic so the \
+                     scheduler thread and VM survive (the offending process raises instead). \
+                     A panicking BIF body is a DREAM bug -- a release build masks it as a typed \
+                     error, a debug build surfaces the original panic in tests."
+                );
+                Err(rust_panic_exception())
+            }
         }
     }
 
@@ -784,6 +852,56 @@ mod tests {
             _ => panic!("expected BifReturn::Term from dummy_bif"),
         };
         assert_eq!(result, arg, "dummy_bif returns the first argument");
+    }
+
+    /// A BIF body that always panics -- stands in for a registration stub
+    /// (`unreachable!`/`todo!`) or a latent `unwrap` that a user `.beam` can
+    /// reach through the registry-shim dispatch path. The live instance was
+    /// `put(foo, bar).` in the dream erl REPL, whose pdict body panicked
+    /// before it was converted to a typed error; this test guards the general
+    /// case at the dispatch boundary so the NEXT panicking body cannot crash
+    /// the VM either.
+    fn panicking_bif(_args: &[Term]) -> Result<dreamvm_error::BifReturn, dreamvm_error::Exception> {
+        panic!("simulated BIF-body panic reachable from user bytecode");
+    }
+
+    #[test]
+    fn dispatch_isolates_a_panicking_bif_body_into_a_typed_error() {
+        // Pre-fix: `(func)(args)` ran without catch_unwind, so this panic
+        // unwound through dispatch -> the scheduler thread -> killed the VM
+        // (the test process aborts). Post-fix: dispatch catches the panic and
+        // returns `Err(error:rust_panic)`, the test survives, and the
+        // interpreter's `Err(exc)` arm crashes only the offending process.
+        let mut table = BifTable::new();
+        table.extend(std::iter::once((
+            "erlang",
+            "dream_panicking_test_bif",
+            0u32,
+            1u32,
+            panicking_bif as BifFn,
+        )));
+        let bif_ref = table
+            .lookup("erlang", "dream_panicking_test_bif", 0)
+            .expect("the panicking test BIF must resolve after extend");
+
+        let result = table.dispatch(bif_ref, &[]);
+
+        let exc = result.expect_err(
+            "a panicking BIF body must surface as Err(Exception), not unwind through dispatch",
+        );
+        assert_eq!(
+            exc.class,
+            dreamvm_error::Class::Error,
+            "an isolated BIF-body panic raises class error (OTP NIF-panic discipline)"
+        );
+        match exc.value.view() {
+            dreamvm_term::ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "rust_panic",
+                "the isolated panic must raise error:rust_panic (same shape as the pool wrapper)"
+            ),
+            other => panic!("expected an atom reason, got {other:?}"),
+        }
     }
 
     #[test]
