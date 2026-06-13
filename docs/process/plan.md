@@ -175,10 +175,15 @@ R-series sequencing:
    (`release_handler_1:get_supervised_procs/0`) walks the tree end to end
    on DREAM and enumerates `file_server_2` + the full kernel child set
    (`crates/dreamvm/tests/get_supervised_procs_probe.rs`; the
-   highest-risk silent-no-op trap is discharged). The downstream R-series
-   is unblocked on P0; P1 (`erl_prim_loader:read_file/1` smoke) + P2
-   (full `.boot` coverage + `beam_lib:chunks`) remain. Detail +
-   sequencing: `docs/design/release-handling-and-dist-applications.md` §4.
+   highest-risk silent-no-op trap is discharged). P1
+   (`erl_prim_loader:read_file/1` smoke,
+   `erl_prim_loader_read_file_probe.rs`) and P2 (full `.boot`
+   instruction coverage -- COMPLETE; `beam_lib:chunks/2` streaming-file
+   reads, `beam_lib_chunks_probe.rs`) are now also proven green, so
+   **all three hard prerequisites P0-P2 are LANDED**. The downstream
+   R-series gates only on the R1-R7 chunks + the E1 erly-prep
+   (`erly-release`). Detail + sequencing:
+   `docs/design/release-handling-and-dist-applications.md` §4.
 
 The C4 collector is the remaining open keystone; the rest of the v0.6 close
 (perf-bar levers, the IN BIF/OTP surface drain, the perf rigs, the

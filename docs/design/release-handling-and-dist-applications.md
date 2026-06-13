@@ -432,16 +432,51 @@ hand-authored term literals.
   `get_master/1` (a real master pid, not the silent-`[]` failure mode the
   §5.1 risk names) -> `application_master:get_child/1` ->
   `supervisor:which_children`. The highest-risk silent-no-op trap is
-  discharged; the R-series is unblocked on P0.
-- **P1 -- `erl_prim_loader:read_file/1` smoke on DREAM's code path.**
-  The `load_object_code` instruction's foundation. Auto-loaded
-  `erl_prim_loader.beam` -> `prim_file` (present read side). A smoke
-  test before any relup chunk.
+  discharged. With P1 + P2 also proven green (below), **all three hard
+  prerequisites (P0, P1, P2) are LANDED** -- the R-series is unblocked on
+  prerequisites and now gates only on the R1-R7 chunks + the E1 erly-prep
+  (`erly-release`).
+- **P1 -- `erl_prim_loader:read_file/1` smoke on DREAM's code path.
+  LANDED (proven green).** The `load_object_code` instruction's
+  foundation (`release_handler_1.erl:312`). `erl_prim_loader:read_file/1`
+  is a registered DREAM BIF
+  (`dreamvm-bif-file::bif_erl_prim_loader_read_file_1`) that delegates to
+  `prim_file:read_file/1` and downgrades any `{error, Posix}` to the
+  bare `error` atom -- exactly OTP's `check_file_result` contract
+  (`erl_prim_loader.erl:298,424`). The interpreter's CallExt dispatch
+  resolves the BIF table after the `erl_prim_loader` intercept declines
+  `read_file/1`, so the call lands on the BIF rather than deadlocking on
+  the missing named `erl_prim_loader` gen_server. Proven by
+  `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`: a real
+  `.beam` module drives `erl_prim_loader:read_file/1` on DREAM, asserting
+  binary-clean round-trip of on-disk bytes (incl. NUL + high byte) and
+  the bare `error` atom for a missing path.
 - **P2 -- full `.boot` instruction coverage + `beam_lib:chunks`
-  streaming.** Release `.beam` loading and the `restart_emulator`
-  re-entry need the boot executor complete (mnesia + others currently
-  fail) and `beam_lib:chunks` (which `release_handler` /
-  `code:load_binary` lean on).
+  streaming. LANDED (both halves proven green).**
+  - *Boot instruction set:* COMPLETE. DREAM's `BootInstruction` enum
+    (`dreamvm-code-server/src/boot.rs`) + the `erly-boot-script` decoder
+    cover all seven instructions `init:eval_script/2` handles
+    (`init.erl:1316-1356`): `{progress, _}`, `{preLoaded, _}`,
+    `{path, _}`, `{kernel_load_completed}`, `{primLoad, Mods}`,
+    `{kernelProcess, Name, MFA}`, `{apply, MFA}`. Unknown tags raise
+    `UnknownInstruction`, mirroring OTP's
+    `exit({'unexpected command in bootfile', What})`. The old "mnesia +
+    others currently fail" note conflated *application-start* interp/BIF
+    bugs (`erlang:setelement/3`, `caller_y_top`, the `ets:foldl`
+    HO-BIF frame -- all since fixed, see
+    `docs/process/mnesia-smoke-investigation.md`) with boot-instruction
+    coverage; the instruction set itself was never the gap.
+  - *`beam_lib:chunks/2` streaming-file reads:* proven by
+    `crates/dreamvm/tests/beam_lib_chunks_probe.rs`. The filename-input
+    path streams the file in via OTP's
+    `open_file/1` -> `file:open([read,raw,binary])` + looped
+    `file:read(Fd, 1 bsl 18)` + `file:close` (`beam_lib.erl:1293-1313`),
+    which `[raw]` routes through `raw_file_io` -> DREAM's
+    `prim_file:open/2`, `prim_file:read/2`, `prim_file:close/1` BIFs.
+    The probe asserts `beam_lib:chunks/2` returns the module name + its
+    export list from a real `.beam` file, and that the streamed result
+    equals the in-memory-binary result. `release_handler` /
+    `code:load_binary` lean on this chunk reader.
 
 ### erly-prep (parallel, route to erly agent-pool)
 

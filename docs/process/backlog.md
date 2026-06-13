@@ -349,8 +349,12 @@ remaining work items.
   implementation. Honest stubs are in place (`coverage_support/0`
   returns `false` so `cover.erl` falls back to the form-patch path
   without crashing); native coverage support is the remaining work.
-- `beam_lib:chunks/2` streaming-file-I/O dep -- cover form-patch
-  needs `beam_lib:chunks` which needs streaming file reads.
+- `beam_lib:chunks/2` streaming-file reads -- LANDED (proven green).
+  Filename input streams via `file:open([read,raw,binary])` +
+  `file:read` + `file:close` -> DREAM's `prim_file:open/read/close`
+  BIFs; proven by `crates/dreamvm/tests/beam_lib_chunks_probe.rs`. The
+  cover form-patch path can consume it. (Native coverage support
+  itself -- `coverage_support/0` etc -- remains separate work above.)
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
 - `json` module (OTP 27+, `stdlib/src/json.erl`) -- pure Erlang,
@@ -456,8 +460,14 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
-- Full `.boot` instruction set coverage (mnesia + others currently
-  fail).
+- Full `.boot` instruction set coverage -- COMPLETE. DREAM's
+  `BootInstruction` enum + the `erly-boot-script` decoder cover all
+  seven `init:eval_script/2` instructions (`init.erl:1316-1356`);
+  unknown tags raise `UnknownInstruction`, mirroring OTP's
+  `exit({'unexpected command in bootfile', What})`. The old "mnesia +
+  others currently fail" note conflated app-start interp/BIF bugs
+  (setelement/3, caller_y_top, ets:foldl frame -- all fixed, see
+  `mnesia-smoke-investigation.md`) with boot-instruction coverage.
 - Cover-compiled module support.
 - Module-table cache + concurrent registry safety.
 
@@ -842,10 +852,12 @@ across other clusters. This section names them as a coherent set.
   no-op. Proven non-empty (and containing `file_server_2`) by
   `get_supervised_procs_probe` -- the real master + `get_child/1` +
   the supervision-tree walk all run on DREAM.
-- **`erl_prim_loader:read_file/1`** on DREAM's code path. Used by
-  `release_handler_1:load_object_code`. Auto-loaded
-  `erl_prim_loader.beam` calls down into `prim_file` (already
-  present read side); smoke test needed before relup work.
+- **`erl_prim_loader:read_file/1`** on DREAM's code path. LANDED
+  (P1, proven green). Used by `release_handler_1:load_object_code`.
+  It is a registered DREAM BIF delegating to `prim_file:read_file/1`
+  with the bare-`error` downgrade OTP's `check_file_result` produces;
+  proven by `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`
+  (binary-clean on-disk round-trip + bare `error` for a missing path).
 
 ## Behaviour callback dispatch verification
 
