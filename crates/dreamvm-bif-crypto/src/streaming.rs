@@ -259,23 +259,30 @@ impl HashStateResource {
     }
 
     /// Clone the inner state, apply `data`, and return a new Arc.
-    fn clone_and_update(&self, data: &[u8]) -> Arc<Self> {
+    ///
+    /// A stale handle (the resource was force-closed by the resource
+    /// subsystem's GC / explicit-close path, so the inner `Option` is `None`)
+    /// raises `error:badarg`, never a VM crash -- matching the sibling
+    /// `CipherStateResource::update` and OTP's behaviour when a NIF is invoked
+    /// with a released resource handle.
+    fn clone_and_update(&self, data: &[u8]) -> Result<Arc<Self>, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let inner = guard
             .as_ref()
-            .expect("hash_update called on a closed hash state resource");
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
         let mut cloned = inner.clone();
         cloned.update(data);
-        Self::new(cloned)
+        Ok(Self::new(cloned))
     }
 
     /// Clone the fixed-length inner state and finalize.
-    /// Returns `Err(badarg)` if the inner state is XOF.
+    /// Returns `Err(badarg)` if the inner state is XOF, or if the handle is
+    /// stale (force-closed) -- never a VM crash, matching OTP.
     fn finalize_cloned(&self) -> Result<Vec<u8>, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let inner = guard
             .as_ref()
-            .expect("hash_final called on a closed hash state resource");
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
         match inner {
             HashOrXofInner::Fixed(h) => Ok(h.clone().finalize()),
             HashOrXofInner::Xof(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -283,12 +290,13 @@ impl HashStateResource {
     }
 
     /// Clone the XOF inner state and finalize with `out_bits` bits of output.
-    /// Returns `Err(badarg)` if the inner state is fixed-length.
+    /// Returns `Err(badarg)` if the inner state is fixed-length, or if the
+    /// handle is stale (force-closed) -- never a VM crash, matching OTP.
     fn finalize_xof_cloned(&self, out_bits: usize) -> Result<Vec<u8>, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let inner = guard
             .as_ref()
-            .expect("hash_final_xof called on a closed hash state resource");
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
         match inner {
             HashOrXofInner::Xof(x) => Ok(x.clone().finalize_xof(out_bits)),
             HashOrXofInner::Fixed(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -462,7 +470,7 @@ pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     };
 
     let hash_state = downcast_hash_resource_ref(resource_ref)?;
-    let new_arc = hash_state.clone_and_update(&data_bytes);
+    let new_arc = hash_state.clone_and_update(&data_bytes)?;
     Ok(Term::resource(new_arc.into_resource_ref()))
 }
 
@@ -515,4 +523,90 @@ pub fn bif_hash_final_xof_2(state: Term, length: Term) -> Result<Term, Exception
     let hash_state = downcast_hash_resource_ref(&resource_ref)?;
     let digest = hash_state.finalize_xof_cloned(out_bits)?;
     Ok(Term::binary(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a fresh fixed-length hash state term (`crypto:hash_init(sha256)`).
+    fn fresh_state() -> Term {
+        bif_hash_init_1_inner(Term::atom(
+            erly_symbols::Atom::from_utf8(b"sha256").expect("static atom"),
+        ))
+        .expect("hash_init must succeed for sha256")
+    }
+
+    /// Build a fresh XOF hash state term (`crypto:hash_init(shake128)`).
+    fn fresh_xof_state() -> Term {
+        bif_hash_init_1_inner(Term::atom(
+            erly_symbols::Atom::from_utf8(b"shake128").expect("static atom"),
+        ))
+        .expect("hash_init must succeed for shake128")
+    }
+
+    /// Force-close the resource behind a hash-state term, mirroring the
+    /// resource subsystem's GC / explicit-close path. After this the inner
+    /// `Option` is `None`, so a subsequent streaming call hits a stale handle.
+    fn force_close(state: &Term) {
+        match state.view() {
+            ReprView::Resource(r) => r.close(),
+            other => panic!("expected a resource term, got {other:?}"),
+        }
+    }
+
+    fn is_badarg(exc: &Exception) -> bool {
+        matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+    }
+
+    /// A stale (force-closed) hash handle fed to `crypto:hash_update/2` must
+    /// raise `error:badarg`, never panic into `error:rust_panic`.
+    ///
+    /// OTP: a NIF invoked with a released resource handle returns `badarg`
+    /// (`enif_get_resource` fails the downcast / the term is no longer a live
+    /// handle). DREAM must match -- a closed handle is bad-but-valid-shape
+    /// user input, not a framework-invariant violation.
+    #[test]
+    fn hash_update_on_closed_handle_raises_badarg() {
+        let state = fresh_state();
+        force_close(&state);
+        let data = Term::binary(b"payload".to_vec());
+        let err = bif_hash_update_2_inner(state, data)
+            .expect_err("hash_update on a closed handle must raise, not return Ok");
+        assert!(
+            is_badarg(&err),
+            "stale hash handle must raise error:badarg, got {:?}",
+            err.value
+        );
+    }
+
+    /// A stale (force-closed) fixed-length handle fed to `crypto:hash_final/1`
+    /// must raise `error:badarg`, never panic.
+    #[test]
+    fn hash_final_on_closed_handle_raises_badarg() {
+        let state = fresh_state();
+        force_close(&state);
+        let err = bif_hash_final_1_inner(state)
+            .expect_err("hash_final on a closed handle must raise, not return Ok");
+        assert!(
+            is_badarg(&err),
+            "stale hash handle must raise error:badarg, got {:?}",
+            err.value
+        );
+    }
+
+    /// A stale (force-closed) XOF handle fed to `crypto:hash_final_xof/2` must
+    /// raise `error:badarg`, never panic.
+    #[test]
+    fn hash_final_xof_on_closed_handle_raises_badarg() {
+        let state = fresh_xof_state();
+        force_close(&state);
+        let err = bif_hash_final_xof_2_inner(state, Term::int(256))
+            .expect_err("hash_final_xof on a closed handle must raise, not return Ok");
+        assert!(
+            is_badarg(&err),
+            "stale XOF hash handle must raise error:badarg, got {:?}",
+            err.value
+        );
+    }
 }

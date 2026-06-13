@@ -214,14 +214,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `:10674-10680` ("stubs return `undefined`" -- they panicked, now
   they raise misroute). Comment-only resync; fold into the
   dynamic-apply pdict wiring chunk (same files).
-- **gc_bif pdict guards are hard `assert!` in release** while their
-  comments and `docs/crates/dreamvm-interp.md` (~:1040) claim
-  `debug_assert!`. A hand-crafted `.beam` mapping gc_bif onto a
-  now-resolvable pdict BifRef would panic at runtime. Tolerable
-  under the single-tenant trust model but contradicts resilience.md;
-  reconcile assert-vs-typed-error and fix the doc claim.
-
-
 - **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
   `erts_internal`, anything implemented from a C NIF reading).** Two
   shipped `prim_tty` BIFs had invented contracts that their own unit

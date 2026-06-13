@@ -706,8 +706,11 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
         };
 
         if is_byte(&head) {
+            // Framework invariant, not user-reachable: `is_byte` returned true
+            // immediately above, which matches `ReprView::Int(0..=255)`. The
+            // `else` is dead by construction; a hit here is a DREAM bug.
             let ReprView::Int(b) = head.view() else {
-                unreachable!()
+                unreachable!("is_byte guaranteed ReprView::Int(0..=255)")
             };
             sh = (sh << 8).wrapping_add(b as u32);
             if c == 3 {

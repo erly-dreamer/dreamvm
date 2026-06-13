@@ -214,6 +214,11 @@ fn parse_sized(bytes: &[u8], hlen: usize, packet_size: Option<usize>) -> Result<
         1 => bytes[0] as usize,
         2 => u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
         4 => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
+        // Framework invariant, not user-reachable: `hlen` is a compile-time
+        // literal (1/2/4) at the three `parse_sized` call sites, gated by
+        // `PacketType::{Sized1,Sized2,Sized4}` (`from_int` only yields those
+        // for inputs 1/2/4). A user `.beam` cannot reach this arm; a hit here
+        // is a DREAM dispatch bug.
         _ => unreachable!("hlen must be 1, 2, or 4"),
     };
 
