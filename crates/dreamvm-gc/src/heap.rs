@@ -59,6 +59,7 @@ use std::time::Instant;
 use dreamvm_term::Term;
 
 use crate::hook::ResourceDropHook;
+use crate::rootset::Rootset;
 use crate::stats::GcStats;
 
 // ---------------------------------------------------------------------------
@@ -337,11 +338,38 @@ impl ProcessHeap {
     /// - `hook`: optional drop hook for resource cleanup. Pass `None`
     ///   until `dreamvm-resources` is wired up by `dreamvm-process` (B1).
     pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        // Adapt the value-slice convenience API to the borrowed-slot core.
+        // Used by the standalone heap tests and benches, which build roots as
+        // owned `Vec<Term>` / array literals. The live VM path uses
+        // [`gc_minor_roots`] with `&mut Term` slots and no value snapshot.
+        let refs: Vec<&Term> = roots.iter().collect();
+        self.gc_minor_refs(&refs, hook)
+    }
+
+    /// Minor GC from the complete `&mut`-slot [`Rootset`].
+    ///
+    /// This is the live-VM entry point (C4 S0): roots are reached as
+    /// in-place-rewritable slots, not cloned into a value snapshot. The
+    /// structural-`=:=` liveness pass reads them through `roots.iter()`; the
+    /// later Cheney scan (S2/S3) rewrites them through `roots.slots_mut()`.
+    /// Behaviour is identical to [`gc_minor`][ProcessHeap::gc_minor] given the
+    /// same set of root terms.
+    pub fn gc_minor_roots(
+        &mut self,
+        roots: &Rootset<'_>,
+        hook: Option<&dyn ResourceDropHook>,
+    ) -> GcStats {
+        let refs: Vec<&Term> = roots.iter().collect();
+        self.gc_minor_refs(&refs, hook)
+    }
+
+    /// Minor-GC core over borrowed root references.
+    fn gc_minor_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let start = Instant::now();
 
         if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
             // Escalate to major GC.
-            let mut stats = self.gc_major_inner(roots, hook);
+            let mut stats = self.gc_major_refs(roots, hook);
             stats.elapsed = start.elapsed();
             return stats;
         }
@@ -356,7 +384,7 @@ impl ProcessHeap {
         // `Term` implements `Hash` + `Eq` under `=:=` semantics; reference
         // equality is not used here -- structural equality against the root
         // set is the correct liveness predicate.
-        let live: HashSet<&Term> = roots.iter().collect();
+        let live: HashSet<&Term> = roots.iter().copied().collect();
 
         for term in drained {
             if live.contains(&term) {
@@ -419,14 +447,29 @@ impl ProcessHeap {
     ///
     /// Same as [`gc_minor`][ProcessHeap::gc_minor].
     pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let refs: Vec<&Term> = roots.iter().collect();
         let start = Instant::now();
-        let mut stats = self.gc_major_inner(roots, hook);
+        let mut stats = self.gc_major_refs(&refs, hook);
         stats.elapsed = start.elapsed();
         stats
     }
 
-    /// Inner major-GC logic (no timing).
-    fn gc_major_inner(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+    /// Major GC from the complete `&mut`-slot [`Rootset`] (C4 S0). See
+    /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
+    pub fn gc_major_roots(
+        &mut self,
+        roots: &Rootset<'_>,
+        hook: Option<&dyn ResourceDropHook>,
+    ) -> GcStats {
+        let refs: Vec<&Term> = roots.iter().collect();
+        let start = Instant::now();
+        let mut stats = self.gc_major_refs(&refs, hook);
+        stats.elapsed = start.elapsed();
+        stats
+    }
+
+    /// Inner major-GC logic (no timing), over borrowed root references.
+    fn gc_major_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let young_before = self.young.len();
         let old_before = self.old.len();
 
@@ -443,7 +486,7 @@ impl ProcessHeap {
 
         // Build the live-set once (O(R)) before the candidate scan so each
         // per-term lookup is O(1) average rather than O(R).
-        let live: HashSet<&Term> = roots.iter().collect();
+        let live: HashSet<&Term> = roots.iter().copied().collect();
 
         for (i, term) in candidates.into_iter().enumerate() {
             let was_young = i < young_before;
@@ -542,8 +585,17 @@ impl ProcessHeap {
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
     pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) {
-        self.gc_major_inner(roots, hook);
+        let refs: Vec<&Term> = roots.iter().collect();
+        self.gc_major_refs(&refs, hook);
         // Shrink old limit to minimal (INITIAL_HEAP_SIZE floor).
+        self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+    }
+
+    /// Hibernate from the complete `&mut`-slot [`Rootset`] (C4 S0). See
+    /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
+    pub fn hibernate_roots(&mut self, roots: &Rootset<'_>, hook: Option<&dyn ResourceDropHook>) {
+        let refs: Vec<&Term> = roots.iter().collect();
+        self.gc_major_refs(&refs, hook);
         self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
     }
 }

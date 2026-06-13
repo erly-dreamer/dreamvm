@@ -1061,17 +1061,41 @@ impl Scheduler {
                 })
                 .unwrap_or(0);
 
-            let roots: Vec<Term> = self
+            // Root-set count (C4 S0). The GC reaches roots as in-place-
+            // rewritable `&mut Term` slots built at the collection point below
+            // (no value snapshot -- the old `.cloned().collect()` deep-cloned
+            // every live list spine on every collection). Here we only need the
+            // *count* so the trace-pair and `will_gc` prediction blocks (which
+            // borrow `self.table` immutably and so cannot co-exist with the
+            // mutable root-slot borrows) can run before the GC borrow opens.
+            //
+            // The complete OTP root set (`setup_rootset`, `erl_gc.c:2585`):
+            //   - X registers (live extent),
+            //   - Y stack / call-stack frames (live extent),
+            //   - process dictionary (key + value slots),
+            //   - caught-stacktrace term (OTP `c_p->ftrace`),
+            //   - on-heap message queue (mailbox).
+            // `seq_trace_token`, `group_leader`, `parent` are in OTP's set too,
+            // but in DREAM they are identity values (`SeqTraceToken`,
+            // `Option<ErlPid>`), not heap-bearing `Term`s, so they carry no
+            // collectable cons spine and are not term roots.
+            let interp_roots_len: usize = self
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
-                    task.interp.x_regs[..x_root_extent]
-                        .iter()
-                        .chain(task.interp.y_stack[..y_gc_extent].iter())
-                        .cloned()
-                        .collect()
+                    x_root_extent
+                        + y_gc_extent
+                        + task.interp.pdict.len() * 2
+                        // caught_stacktrace (ftrace analogue): one slot.
+                        + 1
                 })
-                .unwrap_or_default();
+                .unwrap_or(0);
+            let mailbox_roots_len: usize = self
+                .table
+                .get(&erl_pid)
+                .map(|p| p.mailbox.len())
+                .unwrap_or(0);
+            let roots_len: usize = interp_roots_len + mailbox_roots_len;
 
             // Chain B trace + system_monitor hooks both need state from inside
             // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -1114,7 +1138,7 @@ impl Scheduler {
                 let snap = self.table.get(&erl_pid);
                 let gc_requested = snap.as_ref().map(|p| p.flags.gc_requested).unwrap_or(false);
                 let young_will_be_full = snap
-                    .map(|p| p.heap.young_len() + roots.len() >= p.heap.young_limit())
+                    .map(|p| p.heap.young_len() + roots_len >= p.heap.young_limit())
                     .unwrap_or(false);
                 young_will_be_full || gc_requested
             };
@@ -1140,15 +1164,15 @@ impl Scheduler {
             let mut gc_heap_young: usize = 0;
             let mut gc_heap_old: usize = 0;
 
-            if let Some(proc) = self.table.get_mut(&erl_pid) {
-                // Push live registers into young gen.  This is the v0.2 equivalent
-                // of BEAM's `test_heap` instruction pre-allocating space: BEAM stores
-                // its terms on the heap before executing; DREAM holds them in
-                // `ProcessImpl::x_regs` (Rust Vecs).  Explicitly copying them in here
-                // gives the GC meaningful young-gen content to evaluate.
-                for term in &roots {
-                    proc.heap.alloc(term.clone());
-                }
+            // Borrow the interpreter task (`self.pool`) and the process
+            // (`self.table`) at the same time. They are disjoint `Scheduler`
+            // fields, so both mutable borrows co-exist. This is what lets the
+            // GC reach the complete root set -- interpreter registers/stack/
+            // dictionary/exception state (in `task.interp`) AND the on-heap
+            // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
+            // with no value snapshot (C4 S0).
+            let interp_task = self.pool.get_task_mut(&erl_pid);
+            if let (Some(proc), Some(task)) = (self.table.get_mut(&erl_pid), interp_task) {
                 // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
                 //
                 // `ProcessFlags::gc_requested` is set by those BIFs. It causes the
@@ -1208,17 +1232,56 @@ impl Scheduler {
                 // collection cannot overflow or corrupt the heap -- the Vec
                 // simply holds more root snapshots until `young_full()` is true
                 // at a subsequent slot boundary, where the collection then runs.
-                let should_gc = proc.heap.young_full() || explicit_gc;
-                if should_gc {
-                    let hook = ForceCloseResourceDropHook;
-                    let stats = proc.heap.gc_minor(&roots, Some(&hook));
-                    // Fold this pass into the node-wide aggregate read by
-                    // `erlang:statistics(garbage_collection)` -> `{NumGcs,
-                    // WordsReclaimed, 0}`. `gc_minor` may escalate to a major
-                    // sweep internally; either way it is one observable pass.
-                    dreamvm_gc::record_gc(&stats);
-                    did_gc_cell.set(true);
-                }
+                // Build the complete root set as in-place-rewritable `&mut Term`
+                // slots (C4 S0), push them into young gen, and run the GC -- all
+                // inside this tight scope so the root-slot borrows of
+                // `proc.mailbox` and `task.interp` release before the max-heap
+                // and capture logic below touches `proc` again.
+                //
+                // Order mirrors the historical x_regs-then-y_stack gathering,
+                // extended with the previously-missing roots: pdict (key + value
+                // slots), caught_stacktrace (OTP `c_p->ftrace`), and the on-heap
+                // mailbox. `proc` is split-borrowed -- `proc.mailbox` feeds the
+                // root slots while `proc.heap` is allocated into and collected;
+                // they are distinct fields, so the borrow checker permits both.
+                let should_gc = {
+                    let proc_heap = &mut proc.heap;
+                    let mut roots = dreamvm_gc::Rootset::with_capacity(roots_len);
+                    roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
+                    roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
+                    for (k, v) in task.interp.pdict.iter_mut() {
+                        roots.push(k);
+                        roots.push(v);
+                    }
+                    roots.push(&mut task.interp.caught_stacktrace);
+                    roots.extend(proc.mailbox.roots_mut());
+
+                    // Push the root terms into young gen. This is the v0.2
+                    // equivalent of BEAM's `test_heap` instruction pre-allocating
+                    // space: BEAM stores its terms on the heap before executing;
+                    // DREAM holds them in `ProcessImpl::x_regs` (Rust Vecs) etc.
+                    // Explicitly copying them in here gives the GC meaningful
+                    // young-gen content to evaluate.
+                    for slot in roots.iter() {
+                        proc_heap.alloc(slot.clone());
+                    }
+
+                    // `young_full()` is measured AFTER the root push (the post-
+                    // push occupancy the `will_gc` prediction above mirrors).
+                    let should_gc = proc_heap.young_full() || explicit_gc;
+                    if should_gc {
+                        let hook = ForceCloseResourceDropHook;
+                        let stats = proc_heap.gc_minor_roots(&roots, Some(&hook));
+                        // Fold this pass into the node-wide aggregate read by
+                        // `erlang:statistics(garbage_collection)` -> `{NumGcs,
+                        // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
+                        // major sweep internally; either way it is one observable
+                        // pass.
+                        dreamvm_gc::record_gc(&stats);
+                        did_gc_cell.set(true);
+                    }
+                    should_gc
+                };
                 gc_elapsed = gc_start.elapsed();
                 gc_did_run = should_gc;
 

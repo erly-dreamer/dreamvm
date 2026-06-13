@@ -310,6 +310,18 @@ impl Mailbox {
         self.queue.iter().cloned().collect()
     }
 
+    /// Iterate the queued messages as in-place-rewritable `&mut Term` slots.
+    ///
+    /// The on-heap message queue is a GC root (OTP `setup_rootset`,
+    /// `erl_gc.c:2585`): a term reachable only from the mailbox must survive a
+    /// collection. The collector reaches each message as a `&mut Term` slot so
+    /// the copying scan (C4 S2/S3) can rewrite the slot's relocated pointer in
+    /// place. The current structural collector only reads through these slots;
+    /// the mutability is the seam the later Cheney scan needs.
+    pub fn roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        self.queue.iter_mut()
+    }
+
     /// Drain all messages from the mailbox, consuming it.
     ///
     /// Returns the messages in arrival order. The save pointer is discarded.
