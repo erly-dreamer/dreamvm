@@ -157,6 +157,13 @@ impl Scheduler {
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
+        // Advance the per-scheduler slot clock (multi-scheduler M2). One tick per
+        // run_one call -- the deterministic clock the steal-cooldown guard reads
+        // (a just-migrated task carries the slot it arrived on; it is not
+        // re-stealable until the clock has advanced STEAL_COOLDOWN_SLOTS past it).
+        // A plain increment on this scheduler's own thread; no atomics.
+        self.slot_clock = self.slot_clock.wrapping_add(1);
+
         // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
         // published a halt and this scheduler has no local halt activity of its
         // own yet, arm a drain from the shared code so this scheduler also winds
@@ -294,6 +301,25 @@ impl Scheduler {
                     // No runnable processes. Check for spawn intents from
                     // prior slots that haven't been drained yet (defensive).
                     self.drain_spawn_intents();
+
+                    // Steal-on-idle trigger (multi-scheduler M2). Before
+                    // returning Drained (and parking), probe siblings' run
+                    // queues for stealable backlog and issue MigrateRequests for
+                    // the selected candidates. The M1 handoff does the actual
+                    // record move: the victim grants under its &mut next slot,
+                    // routes the Migrate handoff to us, and we install it. So a
+                    // successful probe does not make work runnable THIS slot --
+                    // it acquires work for a subsequent slot (a two-slot
+                    // round-trip), which is negligible for an idle scheduler
+                    // about to park. At N=1 `steal` is None and this is inert,
+                    // so the suite stays byte-identical.
+                    //
+                    // Ordered AFTER the spawn-intent drain (so a local spawn
+                    // burst is preferred over stealing) and BEFORE the halt /
+                    // Drained return (an idle scheduler steals rather than parks
+                    // while a sibling has backlog).
+                    self.try_steal_on_idle();
+
                     // Quiescence is where an armed init:stop halt surfaces:
                     // every wakeup / timer / async-io / trap-resume drain
                     // already ran this call, so an empty run queue means the

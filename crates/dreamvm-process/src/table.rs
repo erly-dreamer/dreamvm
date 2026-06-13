@@ -1263,6 +1263,14 @@ impl ProcessTable {
         self.cross_sched.is_some()
     }
 
+    /// This table's own `0`-based home-scheduler index, or `None` at N=1 (no
+    /// outbox installed). The steal-on-idle probe (multi-scheduler M2) reads this
+    /// to skip its own slot when probing siblings and to stamp the `requester_home`
+    /// on the `MigrateRequest`s it issues.
+    pub fn cross_sched_home(&self) -> Option<usize> {
+        self.cross_sched.as_ref().map(|outbox| outbox.home)
+    }
+
     /// Route `signal` to its target's home scheduler inbox if the target is
     /// owned by a *sibling* scheduler (multi-scheduler R2).
     ///

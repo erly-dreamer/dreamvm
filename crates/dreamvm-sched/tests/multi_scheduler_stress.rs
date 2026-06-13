@@ -146,7 +146,13 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // (it is: we seed receivers fully before spawning the producer threads).
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let set = SchedulerSet::build_with_home_of(
+    // Steal-on-idle DISABLED (multi-scheduler M2): this test isolates the
+    // cross-scheduler transport and relies on FIXED placement (a receiver spawned
+    // on scheduler k stays on k, so a sibling's send always takes the cross-sched
+    // arm). With steal active a woken receiver could migrate to the sender's
+    // scheduler and make that send local, defeating the isolation. M2's
+    // redistribution is proven by its own test (`steal_on_idle.rs`).
+    let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
         Arc::new(move |pid: &ErlPid| {
@@ -262,7 +268,8 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
     // Verify: every receiver's mailbox holds exactly (N-1)*MSGS_PER_PAIR
     // messages, with no loss and no duplication, and each sibling sender's batch
-    // is FIFO-ordered within the mailbox.
+    // is FIFO-ordered within the mailbox. Steal-on-idle is disabled for this test
+    // (fixed placement), so each receiver lives on the scheduler that spawned it.
     let expected_per_receiver = (N - 1) * MSGS_PER_PAIR;
     let mut total_delivered = 0usize;
     for (k, sched) in final_scheds.iter().enumerate() {
@@ -283,7 +290,8 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
             // Per-sender FIFO: group payloads by sender home (payload / 1_000_000)
             // and assert each group's sequence numbers are strictly increasing in
-            // arrival order -- the BEAM message-order invariant under concurrency.
+            // arrival order -- the BEAM message-order invariant under concurrency
+            // (and across any mid-run migration of this receiver).
             let mut last_seq_by_sender: std::collections::HashMap<i64, i64> =
                 std::collections::HashMap::new();
             for m in &msgs {

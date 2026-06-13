@@ -140,6 +140,35 @@ impl SchedulerSet {
         n: usize,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     ) -> Self {
+        Self::build_inner(primary, n, home_of, true)
+    }
+
+    /// Build an `N`-scheduler set with an explicit resolver and steal-on-idle
+    /// DISABLED (multi-scheduler M2).
+    ///
+    /// Identical to [`build_with_home_of`](Self::build_with_home_of) except the M2
+    /// steal trigger is not installed, so no process ever migrates. This is for
+    /// tests that isolate the cross-scheduler *transport* (the R6 send/signal
+    /// routing) and rely on a *fixed* process placement -- a process spawned on
+    /// scheduler `k` stays on `k`, so a send from a sibling always takes the
+    /// cross-scheduler arm. With steal active a woken receiver could migrate to the
+    /// sender's scheduler and make that send local, defeating the transport
+    /// isolation. M2's redistribution is proven by its own dedicated test
+    /// (`steal_on_idle.rs`), not by the transport test.
+    pub fn build_with_home_of_no_steal(
+        primary: Scheduler,
+        n: usize,
+        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    ) -> Self {
+        Self::build_inner(primary, n, home_of, false)
+    }
+
+    fn build_inner(
+        primary: Scheduler,
+        n: usize,
+        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        enable_steal: bool,
+    ) -> Self {
         assert!(n >= 1, "scheduler count must be >= 1");
 
         // The shared count drives system_info(schedulers / schedulers_online)
@@ -193,6 +222,15 @@ impl SchedulerSet {
                     senders_for_i,
                     Box::new(move |pid: &ErlPid| resolver(pid)),
                 );
+                // Install the steal-on-idle state (multi-scheduler M2): the full
+                // sibling stealer + notify vectors (index = home), so scheduler `i`'s
+                // idle-arm probe can reach any sibling's run queue and poke any
+                // sibling's inbox. The steal probe skips its own slot (`home == i`).
+                // Skipped when `enable_steal` is false (transport-isolation tests
+                // that rely on fixed placement).
+                if enable_steal {
+                    sched.install_steal_state(i, stealers.clone(), notifies.clone());
+                }
             }
         }
 

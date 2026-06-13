@@ -191,6 +191,35 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
+    /// Restore a run-queue token a thief's `Stealer::steal()` removed from the
+    /// deque on a DECLINED steal (multi-scheduler M2).
+    ///
+    /// The steal-on-idle probe selects candidates by popping the victim's
+    /// run-queue deque via the raw `crossbeam_deque::Stealer`. That pop removes the
+    /// token from the deque but does NOT update this `Pool`'s `in_queue` membership
+    /// mirror (the `Stealer` is a bare crossbeam handle with no back-reference to
+    /// the mirror). So after a steal-then-decline, `in_queue` still claims the pid
+    /// is queued while the deque no longer holds it -- a desync that makes the
+    /// process invisible to both `dequeue` and the wedge sentinel (which trusts
+    /// `is_in_queue`), stranding a Runnable process.
+    ///
+    /// This reconciles the desync: it clears the stale `in_queue` entry and then
+    /// re-enqueues the pid (re-pushing onto the deque and re-marking `in_queue`),
+    /// so a declined candidate is scheduled again here. Called only by the victim's
+    /// `grant_migration` decline paths, under its `&mut`, after the records were
+    /// confirmed to remain local -- never on a granted migration (there the records
+    /// leave entirely via `pack_task`, which clears `in_queue` correctly).
+    pub fn reenqueue_stolen(&mut self, pid: &ErlPid) {
+        if let Some(task) = self.tasks.get(pid) {
+            let prio = task.priority;
+            // Clear the stale membership claim left by the raw Stealer pop, then
+            // re-enqueue unconditionally so the deque regains the token.
+            self.in_queue.remove(pid);
+            self.in_queue.insert(pid.clone());
+            self.run_queue.enqueue(pid.clone(), prio);
+        }
+    }
+
     /// Remove and return a task by value for cross-table migration
     /// (multi-scheduler M1).
     ///
@@ -211,15 +240,27 @@ impl<P: SchedulingPolicy> Pool<P> {
         Some(task)
     }
 
-    /// Install a migrated task into this pool (multi-scheduler M1).
+    /// Install a migrated task into this pool (multi-scheduler M1 + M2).
     ///
     /// The thief scheduler calls this under its `&mut` to seat a `Task<P>` it
     /// received in a [`MigratableProcess`](crate::MigratableProcess) handoff. The
     /// task is inserted into the task map; the pid is enqueued on the run queue
     /// (at the task's stored priority) iff `runnable` -- a migrated runnable
     /// process resumes at the thief's next slot, a parked one waits to be woken.
-    pub fn install_migrated(&mut self, pid: ErlPid, task: Task<P>, runnable: bool) {
+    ///
+    /// `now_slot` is the thief's current slot-clock value; it is stamped onto the
+    /// task's `migrated_at_slot` so the M2 steal-cooldown guard
+    /// (`STEAL_COOLDOWN_SLOTS`) keeps this freshly-arrived process pinned-by-
+    /// recency for a short window, breaking the steal-back ping-pong.
+    pub fn install_migrated(
+        &mut self,
+        pid: ErlPid,
+        mut task: Task<P>,
+        runnable: bool,
+        now_slot: u64,
+    ) {
         let prio = task.priority;
+        task.migrated_at_slot = Some(now_slot);
         self.tasks.insert(pid.clone(), task);
         if runnable && self.in_queue.insert(pid.clone()) {
             self.run_queue.enqueue(pid, prio);

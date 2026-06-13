@@ -223,8 +223,9 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   FIFO / no-deadlock across real threads; the transport is also loom-proven
   (`dreamvm-resources/tests/loom_cross_sched_inbox.rs`: harness #1 + an R6
   concurrent-drain-vs-routers model). **The cross-table migration HANDOFF
-  MECHANISM (multi-scheduler M1) is LANDED**; the steal *trigger* (M2) is the
-  next chunk. R6 distributes by placement (independent trees across schedulers);
+  MECHANISM (M1) and the steal-on-idle TRIGGER (M2) are both LANDED**, so the
+  multicore runtime now redistributes work under imbalance, not just at placement
+  time. R6 distributes by placement (independent trees across schedulers);
   the home resolver is `pid.id() % N` (the production default, `build`) or an
   explicit closure (`build_with_home_of`, for callers that place by an explicit
   policy), now wrapped by the M1 override directory (see below).
@@ -274,7 +275,63 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     assert state follows + a mid-migration send forwards in order + the override is
     scrubbed at exit) + loom harnesses #1/#6/#override
     (`dreamvm-resources/tests/loom_migration.rs`). The steal-on-idle trigger that
-    fires these requests is M2.
+    fires these requests is M2 (LANDED, below).
+- **Steal-on-idle trigger + anti-thrash guards (multi-scheduler M2).** What FIRES
+  the M1 handoff: the trigger that makes the multicore runtime actually load-
+  balance (independent trees seeded across schedulers now REDISTRIBUTE under
+  imbalance, not just at placement time). At the `None`-from-`pool.dequeue` arm in
+  `run_one` -- before the scheduler parks -- `try_steal_on_idle` (`run_loop/drain.rs`)
+  probes siblings for backlog and issues `MigrateRequest`s for the selected
+  candidates; the M1 grant/install does the record move.
+  - **Steal-select + batch policy** (`StealState` + `select_candidates` in
+    `migration.rs`): probe siblings round-robin from a per-scheduler cursor (seeded
+    from the home index so N idle schedulers stagger, not thunder on scheduler 0),
+    bounded to one `N-1` sweep. Candidate selection prefers the victim's *lower*-
+    priority lane (`normal` before `high` before `max`) -- take a busy sibling's
+    background work, not the foreground work it is about to run -- and pulls a
+    `ceil(len/2)` batch capped at `STEAL_BATCH_CAP` (8; OTP steals half-capped-at-100,
+    DREAM caps tighter because its handoff is a record *move*, not a pointer swap).
+    The `Stealer::steal()` pop selects the candidate (the records still live in the
+    victim's `Pool.tasks` + `ProcessTable`, not the deque token, so the victim packs
+    them at grant time); a declined candidate's stolen deque token is restored by
+    `Pool::reenqueue_stolen` (the raw `Stealer` pop desyncs the `Pool.in_queue`
+    mirror from the deque -- this reconciles it so the process is not stranded).
+  - **Three anti-thrash guards** (the design's M2): (1) `STEAL_MIN_VICTIM_LEN` (2) --
+    a lane at or below the watermark is not stolen from, so the *last* runnable
+    process on a barely-busy sibling stays put (the classic ping-pong seed); (2)
+    `STEAL_COOLDOWN_SLOTS` (16) -- a freshly-migrated `Task` carries a
+    `migrated_at_slot` stamp (set by `Pool::install_migrated` from the thief's
+    `slot_clock`), and the victim's `grant_migration` refuses a request for a task
+    inside its cooldown window, breaking the A-steals-then-B-steals-back loop; (3) a
+    bounded probe budget -- one `N-1` sibling sweep per idle tick, then park.
+  - **Wakeup poke:** `StealState::notify_home` pokes a destination scheduler's inbox
+    `Notify` after routing a `MigrateRequest` to a victim (in `try_steal_on_idle`) or
+    a `Migrate` handoff to a thief (in `grant_migration`), so a parked destination
+    wakes and services it within one loop trip instead of the full park interval --
+    the poke M1 left a documented stub. A missed poke costs one park interval, never
+    a hang (the bounded-latency posture; `park_for_io` already wakes on the inbox
+    notify).
+  - **Wiring:** `SchedulerSet::build_with_home_of` installs the `StealState` (sibling
+    stealers + notifies + home) on every scheduler at N>1 alongside the outbox;
+    `build_with_home_of_no_steal` opts out (for the transport-isolation stress test,
+    which relies on fixed placement). `Scheduler::set_steal_enabled` pauses the probe
+    (used by deterministic settle-to-fixpoint code that must not introduce fresh
+    churn). A shared `Environment::migration_count` (`AtomicU64`) counts installed
+    handoffs for the bounded-migration assertion.
+  - **N>1 redistribution proven:** `tests/steal_on_idle.rs` seeds all `M=24` CPU-bound
+    busy loops on scheduler 0 with `N=4` idle siblings, drives 4 OS threads, and
+    asserts the idle siblings STEAL the backlog so it redistributes across multiple
+    schedulers, every process makes progress (reductions advance, no starvation), no
+    process is lost or duplicated across the migration, no deadlock, and the
+    migration count stays under a `K * M` ceiling (no ping-pong livelock). The R6
+    stress test additionally proves cross-thread delivery integrity is preserved
+    when migration is active.
+  - **N=1 byte-identical:** `StealState` is `None` (no sibling), so the idle-arm
+    probe is inert, `migration_count` stays 0, the override stays empty -- the
+    real-`.beam`-fixture suite is unperturbed (`n1_no_steal_state_and_no_migrations`).
+    No new loom harness: the steal policy is over the deterministic single-owner
+    queue, not a lock-free race (the design's loom-DoD division); the M1 transport
+    harnesses cover the inbox.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

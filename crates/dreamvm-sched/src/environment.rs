@@ -436,6 +436,17 @@ pub struct Environment {
     /// byte-identical to R6's pure function. See
     /// [`dreamvm_resources::cross_sched::MigrationOverride`].
     pub migration_override: Arc<MigrationOverride>,
+
+    /// Total cross-table migrations applied across the VM's lifetime
+    /// (multi-scheduler M2). Incremented once per `Migrate` handoff a thief
+    /// installs (`install_migration`). The fairness oracle (M4) asserts this stays
+    /// under a `K * M` ceiling -- a livelocking steal policy would blow it, the
+    /// anti-thrash guards keep it bounded. `AtomicU64` because N scheduler threads
+    /// increment it; `Relaxed` is sufficient (a monotonic counter with no
+    /// happens-before obligation on other state).
+    ///
+    /// Stays `0` at N=1 (nothing migrates) -- byte-identical.
+    pub migration_count: AtomicU64,
 }
 
 impl Environment {
@@ -491,6 +502,8 @@ impl Environment {
             // M1: empty until the first cross-table migration registers an entry.
             // At N=1 it stays empty forever -- the byte-identical fast path.
             migration_override: Arc::new(MigrationOverride::new()),
+            // M2: 0 until the first steal-on-idle migration installs.
+            migration_count: AtomicU64::new(0),
         }
     }
 }

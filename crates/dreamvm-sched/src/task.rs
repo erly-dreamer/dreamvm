@@ -79,6 +79,22 @@ pub struct Task<P: SchedulingPolicy> {
     /// priority without loss. Mirrors `Process.flags.priority` but is a
     /// scheduler-side concept.
     pub priority: Priority,
+
+    /// The owning scheduler's slot clock at the moment this task was last
+    /// installed via a migration handoff (multi-scheduler M2 steal cooldown).
+    ///
+    /// `None` for a task that has never migrated (the common case). Set by
+    /// `Pool::install_migrated` from the thief's slot clock when the handoff
+    /// lands; consulted by the victim's `MigrateRequest` grant predicate so a
+    /// just-migrated process is not immediately re-stolen
+    /// (`STEAL_COOLDOWN_SLOTS`). This breaks the A-steals-from-B-then-B-steals-
+    /// back ping-pong: the freshly-moved process is pinned-by-recency for a few
+    /// slots, long enough to make progress on its new home. It travels with the
+    /// `Task` across migration, so the cooldown is evaluated against the home
+    /// scheduler that now owns the task -- exactly the scheduler a re-steal would
+    /// target. A scheduler-side concept (the `Task` is the per-process scheduler
+    /// record), so it lives here, not on the layer-6 `Process`.
+    pub migrated_at_slot: Option<u64>,
 }
 
 impl<P: SchedulingPolicy> Task<P> {
@@ -106,6 +122,7 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             entry_fn,
             priority,
+            migrated_at_slot: None,
         }
     }
 }

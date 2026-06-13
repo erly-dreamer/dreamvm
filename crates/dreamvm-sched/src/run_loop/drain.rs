@@ -598,6 +598,61 @@ impl Scheduler {
         }
     }
 
+    /// Steal-on-idle trigger (multi-scheduler M2): probe siblings for backlog and
+    /// issue `MigrateRequest`s for the selected candidates.
+    ///
+    /// Called from the `None`-from-dequeue arm of [`Self::run_one`], before the
+    /// scheduler parks. Probes siblings round-robin (the bounded probe budget +
+    /// randomised start live in [`StealState::probe_for_victim`]); on a hit, routes
+    /// one `MigrateRequest` per candidate to the victim's inbox (the victim grants
+    /// each under its `&mut` next slot via [`Self::grant_migration`], applying the
+    /// eligibility + cooldown + port-pin guards, and routes the `Migrate` handoff
+    /// back to us). Pokes the victim's inbox notify so a parked victim wakes and
+    /// services the requests promptly.
+    ///
+    /// The records are NOT acquired this slot: the handoff is a slot-boundary
+    /// exchange (request now, grant next slot, install the slot after). For an idle
+    /// scheduler about to park, that two-slot latency is negligible and far cheaper
+    /// than a synchronous cross-thread lock dance. At N=1 `self.steal` is `None`,
+    /// so this is a no-op and the suite stays byte-identical.
+    ///
+    /// [`StealState::probe_for_victim`]: crate::migration::StealState::probe_for_victim
+    pub(crate) fn try_steal_on_idle(&mut self) {
+        // Steal can be paused (e.g. a deterministic settle-to-fixpoint that must
+        // not introduce new migration churn). When paused the idle arm just parks.
+        if !self.steal_enabled {
+            return;
+        }
+        // N=1 (or un-wired): no steal state, no sibling -- inert.
+        let Some(steal) = self.steal.as_mut() else {
+            return;
+        };
+        // This scheduler's own home (for the requester_home on each request).
+        let Some(my_home) = self.table.cross_sched_home() else {
+            return;
+        };
+        let Some((victim_home, candidates)) = steal.probe_for_victim() else {
+            return; // no sibling has stealable backlog -- park.
+        };
+        // Issue one MigrateRequest per candidate onto the victim's inbox. The
+        // victim grants the eligible ones next slot (each under its &mut) and
+        // routes the Migrate handoff back to us. `route_migration_to` addresses the
+        // victim's inbox by home index directly (the request targets the victim,
+        // the pid's current owner).
+        for pid in candidates {
+            let request = CrossSchedSignal::MigrateRequest {
+                pid: DreamPid::new(pid),
+                requester_home: my_home,
+            };
+            self.table.route_migration_to(victim_home, request);
+        }
+        // Poke the victim so it wakes and services the requests within one loop
+        // trip rather than the full park interval (the M2 wakeup poke).
+        if let Some(steal) = &self.steal {
+            steal.notify_home(victim_home);
+        }
+    }
+
     /// Grant a migration request under the victim's `&mut` (multi-scheduler M1).
     ///
     /// Packs the process + task, publishes the override, and routes the handoff
@@ -610,15 +665,43 @@ impl Scheduler {
     /// neither table with no override.
     fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
         let key = pid.inner().clone();
+        // A declined MigrateRequest must NOT strand the process. The thief's steal
+        // probe used `Stealer::steal()` to *select* this candidate, which pops the
+        // pid's token off this scheduler's run-queue deque. If we then decline (pin
+        // / cooldown / ineligible), the records are still in our tables but the
+        // run-queue token is gone -- the process would never be scheduled again.
+        // So every "stays local" decline path re-enqueues the pid (idempotent via
+        // the pool's in_queue set) to restore the token. The records were never
+        // removed on these paths (or are re-installed first), so this is a safe
+        // run-queue repair, not a double-enqueue.
+        //
         // Port-pin: a process that owns a port is bound to this scheduler (the
         // direct analogue of OTP's ERTS_RUNQ_BOUND_FLAG). Port ownership lives in
         // the per-scheduler PortTable, so the scheduler enforces this pin on top
         // of `Process::is_migratable`.
         if self.io.port_table.any_owned_by(&key) {
+            self.requeue_declined_steal(&key);
+            return;
+        }
+        // Steal-cooldown guard (multi-scheduler M2 anti-thrash 2): a task that
+        // migrated here within STEAL_COOLDOWN_SLOTS is pinned-by-recency -- refuse
+        // to hand it straight back, breaking the steal-back ping-pong. Checked
+        // BEFORE packing the lifecycle record (the process never leaves the table
+        // on this path) and re-enqueued so the stolen token is restored.
+        if let Some(t) = self.pool.get_task(&key)
+            && let Some(migrated_at) = t.migrated_at_slot
+            && self.slot_clock.saturating_sub(migrated_at) < crate::migration::STEAL_COOLDOWN_SLOTS
+        {
+            self.requeue_declined_steal(&key);
             return;
         }
         // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
+        // None here means the pid is absent (already gone -- nothing to restore) or
+        // ineligible (`is_migratable` false: system / trap / mid-introspect). For an
+        // ineligible-but-present process we restore the run-queue token; an absent
+        // pid is a no-op (reenqueue checks the task exists).
         let Some(process) = self.table.pack_for_migration(&key) else {
+            self.requeue_declined_steal(&key);
             return;
         };
         // Pack the execution record. If there is no task (a task-less Rust-side
@@ -647,6 +730,45 @@ impl Scheduler {
         // via the outbox `senders[requester_home]`. `route_migration_to` enqueues
         // directly (the target home is the thief, not the pid's resolved home).
         self.table.route_migration_to(requester_home, signal);
+        // Wakeup poke: nudge the thief's inbox notify so a parked thief wakes and
+        // drains the handoff within one loop trip instead of the full park
+        // interval (M2 wired the poke M1 left a stub). A missed poke costs at most
+        // one park interval, never a hang -- the bounded-latency posture.
+        if let Some(steal) = &self.steal {
+            steal.notify_home(requester_home);
+        }
+    }
+
+    /// Restore the run-queue token a declined steal removed (multi-scheduler M2).
+    ///
+    /// The thief's steal probe pops a candidate's token off this scheduler's
+    /// run-queue deque (`Stealer::steal`) to *select* it; if the resulting
+    /// `MigrateRequest` is then declined (port-pin / cooldown / ineligible), the
+    /// records remain in this scheduler's tables but the run-queue token is gone --
+    /// the process would silently stop being scheduled. This re-enqueues the pid so
+    /// it runs again here. Idempotent (the pool's `in_queue` set dedups, so if the
+    /// token was not actually removed, or a wakeup already re-enqueued it, this is a
+    /// no-op) and a no-op for an absent pid or a parked (`Waiting`) one that should
+    /// stay off the run queue.
+    fn requeue_declined_steal(&mut self, pid: &ErlPid) {
+        // Only re-enqueue a process that should be on the run queue: it has a task
+        // here and its lifecycle status is Runnable (a parked/Waiting or exiting
+        // process must not be forced back onto the queue). A busy candidate the
+        // thief selected was Runnable in the deque, so this restores exactly the
+        // token the steal removed.
+        let is_runnable = self
+            .table
+            .get(pid)
+            .map(|p| p.status == ProcessStatus::Runnable)
+            .unwrap_or(false);
+        if is_runnable && self.pool.get_task(pid).is_some() {
+            // Use `reenqueue_stolen`, not `reenqueue`: the thief's raw
+            // `Stealer::steal()` removed the deque token but left `in_queue`
+            // claiming the pid is queued, so the dedup-guarded `reenqueue` would
+            // no-op and the process would stay stranded. `reenqueue_stolen` clears
+            // the stale claim and forces the token back onto the deque.
+            self.pool.reenqueue_stolen(pid);
+        }
     }
 
     /// Install a migrated process under the thief's `&mut` (multi-scheduler M1).
@@ -670,7 +792,16 @@ impl Scheduler {
         } = *records;
         let key = pid.into_inner();
         self.table.install_migrated(key.clone(), *process);
-        self.pool.install_migrated(key, *task, runnable);
+        // Stamp the install slot so the M2 steal-cooldown guard keeps this
+        // freshly-arrived process pinned-by-recency (it cannot be re-stolen for
+        // STEAL_COOLDOWN_SLOTS), breaking the steal-back ping-pong.
+        self.pool
+            .install_migrated(key, *task, runnable, self.slot_clock);
+        // M2: count the migration (the fairness oracle asserts a bounded ceiling;
+        // a livelocking steal policy would blow it).
+        self.env
+            .migration_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     // -----------------------------------------------------------------------

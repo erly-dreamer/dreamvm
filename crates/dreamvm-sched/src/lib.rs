@@ -427,6 +427,30 @@ pub struct Scheduler {
     /// (field + accessor + `scheduler_info`); the `N > 1` use is the
     /// multi-scheduler runtime program (ADR 0014), not this chunk.
     id: SchedulerId,
+
+    /// Monotonic per-scheduler slot counter (multi-scheduler M2 steal cooldown).
+    ///
+    /// Incremented once per [`Self::run_one`] call. Stamped onto a migrated task's
+    /// `migrated_at_slot` when this scheduler installs a handoff, and compared
+    /// against that stamp when this scheduler evaluates a `MigrateRequest` -- so a
+    /// just-migrated process is not re-stolen within `STEAL_COOLDOWN_SLOTS`. A
+    /// plain `u64` (single-owner, mutated only on this scheduler's thread); it is
+    /// NOT a wall clock, just a slot tick, so the cooldown is deterministic.
+    slot_clock: u64,
+
+    /// Steal-on-idle state (multi-scheduler M2): the sibling run-queue stealers,
+    /// the sibling inbox notifies, this scheduler's home index, and the
+    /// round-robin probe cursor. `None` at N=1 (no sibling to steal from), so the
+    /// idle-arm steal probe is inert and the suite stays byte-identical. Installed
+    /// by [`SchedulerSet`] at N>1 alongside the cross-scheduler outbox.
+    steal: Option<migration::StealState>,
+
+    /// Whether the idle-arm steal trigger is allowed to fire (multi-scheduler M2).
+    /// `true` in production. A test (or a deterministic settle-to-fixpoint that
+    /// must not introduce fresh migration churn) can pause stealing via
+    /// [`Self::set_steal_enabled`]; while paused, the idle arm just parks. Pausing
+    /// does not tear down the installed `steal` state, so it can be resumed.
+    steal_enabled: bool,
 }
 
 impl Scheduler {
@@ -566,6 +590,11 @@ impl Scheduler {
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
             id: SchedulerId::FIRST,
+            slot_clock: 0,
+            // No siblings at construction; SchedulerSet installs the steal state
+            // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
+            steal: None,
+            steal_enabled: true,
         }
     }
 
@@ -614,6 +643,11 @@ impl Scheduler {
             ))),
             io: SchedulerIo::new(),
             id,
+            slot_clock: 0,
+            // SchedulerSet installs the steal state after building all siblings
+            // (it needs every sibling's stealers + notifies first).
+            steal: None,
+            steal_enabled: true,
         }
     }
 
@@ -635,6 +669,17 @@ impl Scheduler {
     /// the `is_empty` guard) at N=1.
     pub fn migration_override(&self) -> Arc<dreamvm_resources::cross_sched::MigrationOverride> {
         Arc::clone(&self.env.migration_override)
+    }
+
+    /// Total cross-table migrations applied across the VM since boot
+    /// (multi-scheduler M2). Each `Migrate` handoff a thief installs bumps this
+    /// shared `Environment` counter; the steal-on-idle redistribution test asserts
+    /// it stays under a bounded ceiling (the anti-thrash guards keep migration from
+    /// livelocking). `0` at N=1 (nothing migrates).
+    pub fn migration_count(&self) -> u64 {
+        self.env
+            .migration_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Per-VM lifecycle + trace registries (task #39).
@@ -1129,6 +1174,31 @@ impl Scheduler {
     ) {
         self.table
             .install_cross_sched_outbox(home, senders, home_of);
+    }
+
+    /// Install the steal-on-idle state (multi-scheduler M2). `home` is this
+    /// scheduler's `0`-based index; `stealers` / `notifies` are the full
+    /// per-scheduler vectors (index = home) so the idle-arm probe can reach any
+    /// sibling's run queue and poke any sibling's inbox. Called once per scheduler
+    /// by [`SchedulerSet`] at N>1, after every sibling exists. At N=1 it is never
+    /// called, so the steal probe stays inert.
+    pub fn install_steal_state(
+        &mut self,
+        home: usize,
+        stealers: Vec<crate::queue::StealHandles>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+    ) {
+        self.steal = Some(migration::StealState::new(home, stealers, notifies));
+    }
+
+    /// Pause or resume the idle-arm steal trigger (multi-scheduler M2). When
+    /// paused, the idle arm parks instead of probing siblings, so no new migration
+    /// is initiated. Used by deterministic settle-to-fixpoint code (and tests) that
+    /// must drain in-flight migrations without generating fresh churn. Does not tear
+    /// down the installed steal state; resuming re-arms the same probe. A no-op
+    /// effect at N=1 (the probe is already inert there).
+    pub fn set_steal_enabled(&mut self, enabled: bool) {
+        self.steal_enabled = enabled;
     }
 
     /// Whether this scheduler's cross-scheduler inbox is currently empty
