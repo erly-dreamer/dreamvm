@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-13T11:13:30Z"
-git_commit   = "5c5772a01ecbfbfeaebe6cb44323929eb8810587"
+generated_at = "2026-06-13T11:31:30Z"
+git_commit   = "f62224521c43a9f2874ddce051d6ccd887506ecf"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -116,7 +116,7 @@ ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
 process_info_cross_stacktrace = "3867663dc60be71e48faf8a00b03e27715ee9c7e39bfe4a95f81e1d3d5c98248"
-purge_live_frame = "9a972bd7eb4e10458767c6defba69409743c443c799b61edee89117778694064"
+purge_live_frame = "151458ebb897361054bdb1c8e7bbff3db74800fc4159459aff577bd069d145ef"
 put_record_test = "1d2b21fc431805fe07bef1b809de5a90c3074ecd84bab65438a37813e2ac88b1"
 rand_pdict_drain = "257f085cc98e7fb2f77731d7128b4338f4b243c4485fd3b065e32472dba4ea8f"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"

@@ -1596,19 +1596,20 @@ pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Ter
 /// "old code" (a previous version of the module that was reloaded and not yet
 /// purged), `false` otherwise.
 ///
-/// DREAM does not track old-code frames per process -- every reload replaces
-/// the active code atomically without a concurrent-purge window.  This
-/// function therefore always returns `false`, which is the correct answer for
-/// DREAM's current code-loading model.
+/// The real answer (does `Pid` hold a live frame in the OLD instance of
+/// `Module`?) is computed by the interpreter-layer intercept
+/// `try_intercept_check_process_code` (R1) over the two-version code model and
+/// `process_has_live_frame_in_old`, because the scan needs the target's
+/// layer-7 `call_stack` -- unreachable from a pure `#[bif]` body, which has no
+/// process handle. The intercept fires for `erlang:check_process_code/{2,3}`
+/// (the surface `release_handler` and user code call) before this BIF is
+/// reached.
 ///
-/// The 1-argument form `erts_internal:check_process_code/1` (self-check,
-/// called when the request is synchronous and `Pid == self()`) is left in the
-/// MISSING table; it hits the same no-old-code invariant and can be wired
-/// trivially when a caller surfaces it.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:311`
-/// (`check_process_code/3`); `erts/emulator/beam/erl_bif_code.c`
-/// (`check_process_code_3`).
+/// This BIF body is the fallback for a direct `erts_internal:check_process_code`
+/// call that bypasses the intercept (no process handle in hand): it returns
+/// `false` (the no-reference answer). It is NOT the relup path. OTP source:
+/// `erts/preloaded/src/erts_internal.erl:311` (`check_process_code/3`);
+/// `erts/emulator/beam/beam_bif_load.c::erts_check_process_code`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
@@ -1620,15 +1621,19 @@ pub fn bif_erts_internal_check_process_code(
     _module: Term,
     _options: Term,
 ) -> Result<Term, Exception> {
-    // DREAM has no old-code tracking: no process ever holds a frame in old
-    // code.  Return false unconditionally.
+    // Fallback only (no process handle here). The real per-process old-frame
+    // scan runs in the interpreter intercept; see the doc comment.
     Ok(atom_false())
 }
 
 /// `erts_internal:check_process_code/1(Module)` -- the self-check form
 /// used by `erlang.erl::check_process_code/2` after a same-pid optimisation.
 ///
-/// Returns false (DREAM has no per-process old-code frame tracking).
+/// Fallback only (no process handle here). The real self-scan runs in the
+/// `try_intercept_check_process_code` interpreter intercept (R1), which serves
+/// the `Pid == self()` case in-hand via `process_has_live_frame_in_old`. This
+/// body returns `false` (the no-reference answer) for a direct call that
+/// bypasses the intercept.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl::check_process_code/1`.
 #[dreamvm_bif_macro::bif(

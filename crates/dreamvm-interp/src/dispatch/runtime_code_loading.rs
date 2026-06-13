@@ -33,23 +33,14 @@ pub(crate) fn dispatch_code_loading_bif(
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
-        // erlang:check_process_code/{2,3} -- delegate to
-        // erts_internal:check_process_code/3.
-        //
-        // DREAM has no per-process old-code frame tracking (no process is
-        // ever "running in old code"), so the BIF returns false regardless
-        // of the options. OTP source:
-        // erts/preloaded/src/erlang.erl::check_process_code/2,3.
-        ("check_process_code", 2) | ("check_process_code", 3) => {
-            // Validate pid + module shape.
-            if !matches!(args[0].view(), ReprView::Pid(_)) {
-                return Some(Err(Exception::badarg_no_interner()));
-            }
-            if !matches!(args[1].view(), ReprView::Atom(_)) {
-                return Some(Err(Exception::badarg_no_interner()));
-            }
-            Some(Ok(atom("false")))
-        }
+        // erlang:check_process_code/{2,3} is NOT handled here. It is intercepted
+        // BEFORE this dispatcher by `try_intercept_check_process_code` (R1),
+        // which runs the real per-process live old-frame scan
+        // (`process_has_live_frame_in_old`) -- self served in-hand, a non-self
+        // live local pid trapped until it self-reports. The old arm here
+        // returned `false` unconditionally (a stale pre-O4d stub from when there
+        // was no old-code tracking); with the two-version model in place that
+        // was a silent BEAM-compat divergence.
 
         // erlang:module_loaded(Module) -> boolean()
         //

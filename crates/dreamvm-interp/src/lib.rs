@@ -10396,6 +10396,167 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
+    /// Try the `erlang:check_process_code/{2,3}` intercept (R1 -- the relup
+    /// code-swap surface). Returns `Some` when the MFA is
+    /// `erlang:check_process_code/2` or `/3`; `None` otherwise.
+    ///
+    /// OTP: `erlang:check_process_code(Pid, Module[, OptionList])` answers
+    /// "does process `Pid` hold a live reference to the OLD instance of
+    /// `Module`?" -- the exact `is_CP` frame scan
+    /// `process_has_live_frame_in_old` performs and the O4d
+    /// `code:soft_purge` / `code:purge` orchestrator already drives. The
+    /// hard-coded `false` that previously answered here was a stale stub from
+    /// the pre-O4d era (no old-code tracking); with the two-version model and
+    /// the live-frame scan in place it is a silent BEAM-compat divergence the
+    /// stewardship docs flag as the "stub returns wrong value" anti-pattern.
+    /// `release_handler:check_install_release` and any direct caller observe
+    /// the wrong answer.
+    ///
+    /// Semantics matched against OTP `beam_bif_load.c::erts_check_process_code`
+    /// + `erts_internal_check_process_code_1`:
+    /// - non-atom `Module` -> `badarg` (`BIF_ERROR(BADARG)`).
+    /// - non-pid `Pid` -> `badarg`.
+    /// - module has no OLD generation -> `false` (`!modp->old.code_hdr`).
+    /// - target dead / unknown -> `false` (`!modp` / `!rp`).
+    /// - `Pid == self()` -> serve in-hand (the caller's frames are reachable
+    ///   now).
+    /// - live non-self local `Pid` -> fan one `CheckProcessCode` request out to
+    ///   the target and TRAP until it self-reports its verdict at its own slot
+    ///   (the only place its layer-7 `call_stack` is in hand), mirroring OTP's
+    ///   CPC system task (and reusing the O4a introspect substrate the purge
+    ///   orchestrator fans out over).
+    ///
+    /// The `/3` `OptionList` is validated as a proper list (OTP raises
+    /// `bad_option` otherwise); `{allow_gc, _}` / `{async, _}` are advisory for
+    /// DREAM (single scheduler, synchronous), so the synchronous boolean is
+    /// returned directly -- the `release_handler` path uses exactly this
+    /// synchronous form.
+    fn try_intercept_check_process_code(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang"
+            || func_name != "check_process_code"
+            || !(arity == 2 || arity == 3)
+        {
+            return None;
+        }
+        let false_atom =
+            || Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("false is a valid atom"));
+        let true_atom =
+            || Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true is a valid atom"));
+
+        // Validate Pid + Module (OTP raises badarg for a non-pid / non-atom).
+        let target_erl = match self.process.x_regs[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
+            _ => {
+                return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+            }
+        };
+        let module_term = self.process.x_regs[1].clone();
+        let module_atom = match module_term.view() {
+            ReprView::Atom(a) => a.atom().clone(),
+            _ => {
+                return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+            }
+        };
+        // /3: the option list must be a proper list (OTP `bad_option`).
+        if arity == 3 {
+            let mut cur = self.process.x_regs[2].clone();
+            let proper = loop {
+                match cur.view() {
+                    ReprView::Nil => break true,
+                    ReprView::Cons(_, tail) => cur = tail.clone(),
+                    _ => break false,
+                }
+            };
+            if !proper {
+                return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+            }
+        }
+
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let Some(server_arc) = ctx.code_server.clone() else {
+            // No code server wired -> no old generation observable -> false.
+            return Some(self.finish_intercept_value(false_atom(), is_tail));
+        };
+
+        // No OLD generation -> no process can reference it (OTP `!old.code_hdr`).
+        let old = {
+            let guard = server_arc.lock().expect("code server lock poisoned");
+            guard.entry(&module_atom).and_then(|e| e.old.clone())
+        };
+        let Some(old) = old else {
+            return Some(self.finish_intercept_value(false_atom(), is_tail));
+        };
+
+        // Self: the caller's frames are in hand -- serve synchronously.
+        let self_erl = self.process.pid.inner().clone();
+        if target_erl == self_erl {
+            let verdict = if process_has_live_frame_in_old(self.process, &self.cur_module, &old) {
+                true_atom()
+            } else {
+                false_atom()
+            };
+            return Some(self.finish_intercept_value(verdict, is_tail));
+        }
+
+        // Dead / unknown target -> false (OTP `!rp`).
+        if !ctx.table.is_alive(&target_erl) {
+            return Some(self.finish_intercept_value(false_atom(), is_tail));
+        }
+
+        // Live non-self local target: fan a CheckProcessCode request out to the
+        // target and trap until it self-reports at its own slot. Same substrate
+        // the purge orchestrator uses, narrowed to a single target.
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+        let req_ref = {
+            let counter = dreamvm_term::next_ref_counter();
+            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+            let node = self.process.pid.inner().node().clone();
+            let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+                .expect("3-word ids array is a valid ref");
+            dreamvm_term::Ref::new(r)
+        };
+        let reply = IntrospectReply::new();
+        let requester = self.process.pid.clone();
+        if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
+            target_proc
+                .pending_introspect
+                .push(dreamvm_process::PendingIntrospect {
+                    requester,
+                    req_ref,
+                    items: IntrospectItems::CheckProcessCode(module_term),
+                    reply: reply.clone(),
+                });
+            ctx.wakeups.push(target_erl);
+        } else {
+            // Lost the race (alive a moment ago, gone now): false, matching the
+            // dead-target arm above.
+            return Some(self.finish_intercept_value(false_atom(), is_tail));
+        }
+
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            std::future::poll_fn(move |_cx| match reply.take() {
+                Some(result) => std::task::Poll::Ready(Ok(result)),
+                None => std::task::Poll::Pending,
+            })
+            .await
+        });
+        let resume_ip = if is_tail {
+            APPLY_FUN_RETURN_SENTINEL
+        } else {
+            self.process.ip + 1
+        };
+        Some(Err(InterpError::Trapped {
+            resume_ip,
+            future: dreamvm_process::DebugFuture(trap_future),
+        }))
+    }
+
     /// Try the `erlang:get_stacktrace/0` intercept.
     ///
     /// Returns `Some(stacktrace)` when `module == "erlang"`, `func == "get_stacktrace"`,
@@ -10579,6 +10740,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(res) =
             self.try_intercept_apply3(module_name, func_name, dest.arity, false)
         {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_check_process_code(module_name, func_name, dest.arity, false)
+        {
+            // erlang:check_process_code/{2,3} intercept (R1): live old-frame
+            // scan. Self served in-hand; non-self live local pid traps until the
+            // target self-reports. Returns Err(Trapped) on the trap path.
             return res;
         } else if let Some(res) =
             self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, false)
@@ -11502,6 +11670,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(res) =
             self.try_intercept_apply3(module_name, func_name, dest.arity, true)
         {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_check_process_code(module_name, func_name, dest.arity, true)
+        {
+            // erlang:check_process_code/{2,3} intercept (R1, tail-call path):
+            // live old-frame scan; resumes via the tail-return sentinel on the
+            // trap path.
             return res;
         } else if let Some(res) =
             self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, true)

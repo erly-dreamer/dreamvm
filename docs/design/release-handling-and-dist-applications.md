@@ -281,7 +281,9 @@ hooks `release_handler_1:eval/2` and `dist_ac` bottom out in:
   `code:delete/1`, `code:replace_path/2`, `erlang:check_old_code/1`,
   `erlang:check_process_code/2`, `code:soft_purge/1`. These land on the
   per-node two-version / purge model (`docs/crates/dreamvm-code-server.md`).
-  Already partly present; the relup smoke gates the gaps.
+  **Complete as of R1 (LANDED):** two-version model, soft/hard purge over a
+  real live-frame scan, `load_binary`/`finish_loading`/`delete`,
+  `check_old_code`, and `check_process_code/{2,3}` are all at parity (§4 R1).
 - **`erlang:finish_loading/1`** -- the atomic multi-module swap the
   `.boot` `{primLoad}` path and `code:atomic_load/1` use
   (`cluster-atomic-load.md` §1).
@@ -486,14 +488,48 @@ hand-authored term literals.
 
 ### DREAM chunks (ordered, after P0-P2)
 
-- **R1 -- single-node code-swap BIF parity.** Land/verify
-  `code:load_binary/3`, `code:purge/1`, `code:delete/1`,
-  `code:replace_path/2`, `erlang:check_old_code/1`,
-  `erlang:check_process_code/2`, `code:soft_purge/1`. *Gate:*
-  differential vs C BEAM on a fixture that loads v1, holds a process on
-  old code, soft-purges (expect `false`), brutal-purges (expect the
-  process killed). Closes the `cluster-atomic-load.md` `on_load` /
-  `on_load_not_allowed` open gap if cheap while in there.
+- **R1 -- single-node code-swap BIF parity. LANDED (proven green).**
+  The code-swap surface relup's `eval/2` `load`/`remove`/`purge`
+  instructions call down into is at parity for single-node
+  `install_release`:
+  - *Two-version current/old model + `erlang:check_old_code/1`:* already
+    correct -- `CodeServer` tracks `curr`/`old`, `load_module` demotes the
+    prior version to `old`, `check_old_code/1` reads `entry.old.is_some()`.
+  - *`code:soft_purge/1` + `code:purge/1`:* already correct via the O4d
+    interpreter-layer orchestrator (`try_purge_orchestrate`), which fans a
+    real per-process `is_CP` live-frame scan
+    (`process_has_live_frame_in_old`) out to every process, collects the
+    verdicts, then acts: `soft_purge` refuses (`false`) iff any process
+    holds a live old frame, else drops the old generation (`true`);
+    `purge` kills the holders and drops the old generation, returning
+    `true` iff any was killed (OTP `code.erl::purge/1`).
+  - *`code:load_binary/3` + `erlang:finish_loading/1` + `code:delete/1`:*
+    already correct, incl. the `{error, not_purged}` two-version guard.
+  - *`erlang:check_process_code/{2,3}`:* **FIXED here.** It previously
+    returned `false` unconditionally -- a stale pre-O4d stub (the
+    "no old-code tracking" era) that, with the two-version model in
+    place, was a silent BEAM-compat divergence
+    (`release_handler:check_install_release` and any direct caller saw
+    the wrong answer). Now intercepted by
+    `try_intercept_check_process_code` over the SAME live-frame scan the
+    purge orchestrator uses: self served in-hand, a live non-self local
+    pid trapped until it self-reports, dead/unknown -> `false`, no-old-gen
+    -> `false`, non-pid/non-atom -> `badarg`
+    (`beam_bif_load.c::erts_check_process_code`).
+  - *Proof:* `crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`
+    (three tests, real `purge_live_frame.beam` fixture, the brief's
+    two-version scenario): load v1, BEAM-spawn a worker parked in v1's
+    frames, reload v2 (v1 -> old), then assert (a) `soft_purge` -> `false`
+    while the worker holds an old frame and `true` after it exits;
+    (b) `check_process_code(WorkerPid, Mod)` -> `true` while parked, and
+    `false` for the dead pid; (c) `purge` -> `true` (killed the worker)
+    and the old generation is dropped + the worker is gone. OTP 29.0.1
+    contract cited inline per arm.
+  - *Not closed here:* the `cluster-atomic-load.md` `on_load` /
+    `on_load_not_allowed` open gap (the `finish_after_on_load` rollback
+    legs are correct + tested; the `on_load_not_allowed` relup-time check
+    is a separate, non-cheap thread -- deferred to its own item rather
+    than gold-plated into R1).
 - **R2 -- `sys`-chain round-trip fidelity.** Verify
   `sys:get_status/1` produces `{status, _, {module, _}, [_, State, _,
   _, _]}` with `State :: running | suspended`; verify `sys:change_code/4`

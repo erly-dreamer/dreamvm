@@ -35,8 +35,14 @@
 %%     live continuation pointers into this module (`worker/0` + `park/0`).
 %%   - `check/1`: calls `code:soft_purge(Mod)` and exits with the boolean
 %%     verdict, exercising the real BIF dispatch + the O4d purge orchestrator.
+%%   - `check_cpc/2`: calls `erlang:check_process_code(Pid, Mod)` against a
+%%     target pid and exits with the boolean verdict (R1: proves the BIF detects
+%%     a process holding a live frame in the OLD instance, vs the old
+%%     hard-coded `false`).
+%%   - `do_purge/1`: calls `code:purge(Mod)` and exits with the boolean verdict
+%%     (R1: brutal purge -- `true` iff a process holding old code was killed).
 -module(purge_live_frame).
--export([bootstrap/0, worker/0, park/0, check/1]).
+-export([bootstrap/0, worker/0, park/0, check/1, check_cpc/2, do_purge/1]).
 
 %% Spawn the parked worker through the BEAM spawn path, then exit normally.
 bootstrap() ->
@@ -59,3 +65,20 @@ park() ->
 %% Run `code:soft_purge/1` and exit with its boolean verdict.
 check(Mod) ->
     code:soft_purge(Mod).
+
+%% Run `erlang:check_process_code(Pid, Mod)` and exit with its boolean verdict.
+%% Wrapped in a local `id/1` so the BIF call is a NON-TAIL call (an argument to
+%% `id`), forcing the intercept to resume into a real caller frame rather than
+%% the top-level tail-return sentinel. (`R = Call, R.` is folded back to a tail
+%% call by the compiler; an argument position is not.)
+check_cpc(Pid, Mod) ->
+    id(erlang:check_process_code(Pid, Mod)).
+
+%% Run `code:purge/1` and exit with its boolean verdict (`true` iff a process
+%% holding old code was killed). Non-tail for the same reason as `check_cpc/2`.
+do_purge(Mod) ->
+    id(code:purge(Mod)).
+
+%% Identity wrapper -- forces the wrapped call out of tail position.
+id(X) ->
+    X.

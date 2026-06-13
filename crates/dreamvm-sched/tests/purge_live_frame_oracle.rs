@@ -137,11 +137,141 @@ fn run_soft_purge_driver(sched: &mut Scheduler, module: &DreamModule, mod_atom: 
     run_until_exit(sched, &driver)
 }
 
+/// Spawn `purge_live_frame:check_cpc(Pid, Mod)` and drive it to its exit value
+/// (the `erlang:check_process_code/2` boolean verdict for `Pid`).
+fn run_check_process_code_driver(
+    sched: &mut Scheduler,
+    module: &DreamModule,
+    target: &erly_symbols::Pid,
+    mod_atom: Term,
+) -> Term {
+    let cpc_fn = sched
+        .atom_table()
+        .intern("check_cpc")
+        .expect("intern check_cpc");
+    let driver = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: cpc_fn,
+            args: vec![Term::pid(dreamvm_term::Pid::new(target.clone())), mod_atom],
+        },
+        SpawnOpts::default(),
+    );
+    run_until_exit(sched, &driver)
+}
+
+/// Spawn `purge_live_frame:do_purge(Mod)` and drive it to its exit value (the
+/// `code:purge/1` boolean verdict: `true` iff a process was killed).
+fn run_purge_driver(sched: &mut Scheduler, module: &DreamModule, mod_atom: Term) -> Term {
+    let purge_fn = sched
+        .atom_table()
+        .intern("do_purge")
+        .expect("intern do_purge");
+    let driver = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: purge_fn,
+            args: vec![mod_atom],
+        },
+        SpawnOpts::default(),
+    );
+    run_until_exit(sched, &driver)
+}
+
 fn atom_str(term: &Term) -> Option<String> {
     match term.view() {
         ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
         _ => None,
     }
+}
+
+/// Stage the two-version upgrade scenario shared by the R1 tests: load v1 as the
+/// SAME `Arc` into both the dispatch table and the code server, BEAM-spawn the
+/// `worker/0` that parks in v1's frames, then reload a distinct v2 `Arc` so the
+/// registry demotes v1 to `old`. Returns `(scheduler, module_v1, mod_name, worker_pid)`
+/// with the worker parked in the OLD instance.
+fn stage_two_version_with_parked_old_worker() -> (
+    Scheduler,
+    DreamModule,
+    dreamvm_term::AtomIndex,
+    erly_symbols::Pid,
+) {
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+
+    let (module_v1, repr_v1) = lower_fixture(&atom_table, &bif_table);
+    let mod_name = module_v1.name.clone();
+
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    let arc_v1 = Arc::new(module_v1.clone());
+    sched.register_module(Arc::clone(&arc_v1));
+    sched
+        .code_server()
+        .load_module(Arc::clone(&arc_v1), repr_v1);
+
+    let bootstrap_fn = sched
+        .atom_table()
+        .intern("bootstrap")
+        .expect("intern bootstrap");
+    let _bootstrap = sched.spawn(
+        module_v1.clone(),
+        EntryPoint {
+            function: bootstrap_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let worker = run_until_worker_parked(&mut sched);
+
+    // Reload a fresh v2 Arc -> registry demotes v1 to `old`.
+    let (module_v2, repr_v2) = {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
+        let m =
+            lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2");
+        (m, Arc::new(repr))
+    };
+    {
+        let mut cs = sched.code_server();
+        let result = cs.load_module(Arc::new(module_v2), repr_v2);
+        assert_eq!(
+            result,
+            dreamvm_code_server::LoadResult::Upgraded,
+            "second load must demote v1 to the old generation"
+        );
+        assert!(
+            Arc::ptr_eq(
+                cs.entry(mod_name.atom()).unwrap().old.as_ref().unwrap(),
+                &arc_v1
+            ),
+            "the old generation must be the exact v1 Arc the worker parked in"
+        );
+    }
+
+    (sched, module_v1, mod_name, worker)
+}
+
+/// Send `stop` to the parked worker and drive until it exits the old frames.
+fn release_and_drain_worker(sched: &mut Scheduler, worker: &erly_symbols::Pid) {
+    {
+        let stop = sched.atom_table().intern("stop").expect("intern stop");
+        let stop_term = Term::atom_indexed(stop);
+        let pt = sched.process_table_mut();
+        assert!(pt.send(worker, stop_term), "worker must still be alive");
+    }
+    sched.wake_for_signal(worker.clone());
+    for _ in 0..2_000 {
+        if sched.process_table().get(worker).is_none() {
+            break;
+        }
+        if let RunResult::NodeTerminated(r) = sched.run_one() {
+            panic!("node terminated draining worker: {r:?}");
+        }
+    }
+    assert!(
+        sched.process_table().get(worker).is_none(),
+        "worker must have exited after `stop`"
+    );
 }
 
 #[test]
@@ -278,5 +408,91 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
             .old
             .is_none(),
         "old generation must be dropped after a successful soft_purge"
+    );
+}
+
+/// R1: `erlang:check_process_code(Pid, Module)` must DETECT a process holding a
+/// live frame in the OLD instance of `Module` (the relup `load`/`purge`
+/// pre-flight surface). Before R1 the BIF returned `false` unconditionally (a
+/// stale pre-O4d stub) -- a silent BEAM-compat divergence.
+///
+/// OTP 29.0.1 contract (`beam_bif_load.c::erts_check_process_code`):
+/// - a process WITH a live old-instance frame -> `true`
+/// - once it returns out of the old frames and exits -> `false`
+/// - the calling process itself (no old frame) -> `false`
+#[test]
+fn check_process_code_detects_a_process_holding_a_live_old_frame() {
+    let (mut sched, module_v1, mod_name, worker) = stage_two_version_with_parked_old_worker();
+    let mod_atom = Term::atom_indexed(mod_name.clone());
+
+    // THE PROOF: the parked worker holds a v1 (= entry.old) frame -> true.
+    let verdict_old =
+        run_check_process_code_driver(&mut sched, &module_v1, &worker, mod_atom.clone());
+    assert_eq!(
+        atom_str(&verdict_old).as_deref(),
+        Some("true"),
+        "check_process_code MUST return true while the target holds a live frame \
+         in the OLD instance (OTP 29.0.1; the relup pre-flight contract)"
+    );
+
+    // Release the worker so it returns out of the old frames and exits.
+    release_and_drain_worker(&mut sched, &worker);
+
+    // A fresh worker spawned now would run the CURRENT generation, not old. But
+    // the released worker is gone; checking a DEAD pid must return false
+    // (OTP `!rp`). Reuse the (now-exited) worker pid.
+    let verdict_dead = run_check_process_code_driver(&mut sched, &module_v1, &worker, mod_atom);
+    assert_eq!(
+        atom_str(&verdict_dead).as_deref(),
+        Some("false"),
+        "check_process_code MUST return false for a dead/unknown target (OTP !rp)"
+    );
+}
+
+/// R1: `code:purge(Module)` must KILL the processes still running old code and
+/// drop the old generation, returning `true` iff a process was killed.
+///
+/// OTP 29.0.1 contract (`code.erl::purge/1`): "Returns true if successful and
+/// any process is needed to be killed, otherwise false." The brutal purge is
+/// the relup `remove` / `purge` instruction's teeth -- distinct from
+/// `soft_purge`, which refuses rather than kills.
+#[test]
+fn purge_kills_the_process_running_old_code_and_drops_the_old_generation() {
+    let (mut sched, module_v1, mod_name, worker) = stage_two_version_with_parked_old_worker();
+    let mod_atom = Term::atom_indexed(mod_name.clone());
+
+    // The parked worker holds a live old-instance frame, so purge must KILL it
+    // and return `true`.
+    let verdict = run_purge_driver(&mut sched, &module_v1, mod_atom);
+    assert_eq!(
+        atom_str(&verdict).as_deref(),
+        Some("true"),
+        "purge MUST return true when it killed a process running old code"
+    );
+
+    // The old generation must be dropped after the brutal purge.
+    assert!(
+        sched
+            .code_server()
+            .entry(mod_name.atom())
+            .unwrap()
+            .old
+            .is_none(),
+        "old generation must be dropped after code:purge/1"
+    );
+
+    // The killed worker must no longer be alive: drive a few slots to let the
+    // queued kill signal deliver, then assert it is gone.
+    for _ in 0..2_000 {
+        if sched.process_table().get(&worker).is_none() {
+            break;
+        }
+        if let RunResult::NodeTerminated(r) = sched.run_one() {
+            panic!("node terminated draining killed worker: {r:?}");
+        }
+    }
+    assert!(
+        sched.process_table().get(&worker).is_none(),
+        "the worker running old code must have been killed by code:purge/1"
     );
 }

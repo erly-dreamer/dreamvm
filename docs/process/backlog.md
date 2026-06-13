@@ -515,8 +515,10 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `global`.
 - **`release_handler` / `relup` / `appup` / rolling upgrade.**
   ERLY-OWNED scaffolding (`erly-release`). Architecture + ordered chunk
-  sequence (P0-P2 prereqs, E1 erly-prep, R1-R7) decided in
-  `docs/design/release-handling-and-dist-applications.md`.
+  sequence decided in
+  `docs/design/release-handling-and-dist-applications.md`. P0-P2 prereqs
+  and R1 (single-node code-swap BIF parity) are LANDED; remaining: E1
+  erly-prep + R2-R7.
 - **Distributed applications** (failover / takeover). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
   (R5/R6); rides the already-landed global / net_kernel / erpc seams.

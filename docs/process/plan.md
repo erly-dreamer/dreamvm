@@ -181,8 +181,18 @@ R-series sequencing:
    instruction coverage -- COMPLETE; `beam_lib:chunks/2` streaming-file
    reads, `beam_lib_chunks_probe.rs`) are now also proven green, so
    **all three hard prerequisites P0-P2 are LANDED**. The downstream
-   R-series gates only on the R1-R7 chunks + the E1 erly-prep
-   (`erly-release`). Detail + sequencing:
+   R-series gates only on the R2-R7 chunks + the E1 erly-prep
+   (`erly-release`): **R1 (single-node code-swap BIF parity) is now also
+   LANDED.** The two-version current/old model,
+   `code:soft_purge/1`/`code:purge/1` (real per-process live-frame scan via
+   the O4d orchestrator), `code:load_binary/3`/`erlang:finish_loading/1`/
+   `code:delete/1`, and `erlang:check_old_code/1` were already correct;
+   `erlang:check_process_code/{2,3}` was a stale `false`-returning stub and
+   is FIXED (`try_intercept_check_process_code`, same live-frame scan).
+   Proven by the three-test two-version upgrade scenario in
+   `crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`
+   (soft_purge refuse-then-succeed, check_process_code detect-then-dead,
+   purge kills-and-drops). Detail + sequencing:
    `docs/design/release-handling-and-dist-applications.md` §4.
 
 The C4 collector is the remaining open keystone; the rest of the v0.6 close
