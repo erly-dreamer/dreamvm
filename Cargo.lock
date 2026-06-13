@@ -1231,6 +1231,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
+ "num-traits",
  "rustix",
  "tempfile",
  "tokio",
@@ -1284,6 +1285,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
+ "num-traits",
  "serde",
  "toml 0.8.23",
 ]

@@ -224,6 +224,41 @@ fn partial_copy_exact_count() {
     assert_eq!(got, &content[..10], "partial copy content mismatch");
 }
 
+/// `prim_file:copy(Src, Dst, BigLength)` where Length exceeds the i61 immediate
+/// range copies the whole file -- the bignum Length is a valid cap, not badarg.
+///
+/// ADR 0013: an i64 past the i61 boundary is a boxed bignum (ReprView::BigInt),
+/// not ReprView::Int. Pre-fix `copy/3` matched only ReprView::Int and wrongly
+/// badarg'd. Probed on OTP 29.0.1: `file:copy(Src, Dst, 1 bsl 61)` returns
+/// `{ok, 11}` for an 11-byte file (Length caps at EOF).
+#[test]
+fn copy_large_bignum_length_copies_to_eof() {
+    let _guard = rt().enter();
+    let dir = TempDir::new().unwrap();
+    let content = b"hello from dreamvm prim_file:copy/3 bignum-length test";
+
+    let src = open_src(&dir, "src.bin", content);
+    let dst = open_dst(&dir, "dst.bin");
+
+    let big = int_term(1 << 61); // boxed bignum Length argument
+    assert!(
+        matches!(big.view(), ReprView::BigInt(_)),
+        "test premise: 2^61 must be a boxed bignum"
+    );
+    let n = copy_ok(&src, &dst, big);
+    assert_eq!(
+        n,
+        content.len() as i64,
+        "bignum Length must cap at EOF, copying the whole file"
+    );
+
+    close_fd(&src);
+    close_fd(&dst);
+
+    let got = read_dst_bytes(&dir, "dst.bin");
+    assert_eq!(got, content, "destination content must match source");
+}
+
 /// When source reaches EOF before `Length` bytes, return `{ok, actual}`.
 ///
 /// OTP `file.erl:2150`: "Got less than asked for - must be end of file"

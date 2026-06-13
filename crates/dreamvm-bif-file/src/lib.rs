@@ -96,6 +96,36 @@ mod sync_datasync;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 
+/// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
+/// accepting both the immediate small-int and the boxed-bignum representations.
+///
+/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
+/// range is stored as a boxed `BigInt` (viewed as [`dreamvm_term::ReprView::BigInt`]),
+/// not [`dreamvm_term::ReprView::Int`]; the small/big boundary is non-observable.
+/// `prim_file:position/2` and the positioned-I/O offsets are plain integers in
+/// OTP -- probed on OTP 29.0.1, `file:position(Fd, 1 bsl 61)` returns
+/// `{ok, 2305843009213693952}`, not `badarg`. Matching only `ReprView::Int`
+/// therefore wrongly rejected a large offset. A bignum outside i64 range yields
+/// `None` (caller raises `badarg` / maps to the same out-of-range posix error
+/// the syscall would surface).
+pub(crate) fn signed_offset_arg(t: &dreamvm_term::Term) -> Option<i64> {
+    match t.view() {
+        dreamvm_term::ReprView::Int(n) => Some(n),
+        dreamvm_term::ReprView::BigInt(b) => num_traits::ToPrimitive::to_i64(b),
+        _ => None,
+    }
+}
+
+/// Extract a non-negative file offset (u64), accepting small-int and i64-fitting
+/// bignum. Returns `None` for a negative value, a non-integer, or a bignum
+/// outside i64 range. See [`signed_offset_arg`] for the ADR-0013 rationale.
+pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
+    match signed_offset_arg(t) {
+        Some(n) if n >= 0 => Some(n as u64),
+        _ => None,
+    }
+}
+
 /// Write `bytes` to a `{file_descriptor, prim_file, <Resource>}` fd term.
 ///
 /// This is the write path used by `io:format/3` when the device argument is a

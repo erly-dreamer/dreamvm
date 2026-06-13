@@ -144,18 +144,22 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
 /// - bare integer N -> `SeekFrom::Start(N)` (equiv to `{bof, N}`).
 fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
     match loc.view() {
-        // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`)
-        ReprView::Int(n) if n >= 0 => Ok(rustix::fs::SeekFrom::Start(n as u64)),
+        // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`).
+        // The offset may exceed the i61 immediate range (boxed bignum); OTP
+        // accepts a large integer offset (ADR 0013), so go through the
+        // bignum-aware extractor rather than matching only ReprView::Int.
+        ReprView::Int(_) | ReprView::BigInt(_) => {
+            let n = crate::unsigned_offset_arg(loc).ok_or_else(Exception::badarg_no_interner)?;
+            Ok(rustix::fs::SeekFrom::Start(n))
+        }
         // {bof, N} or {cur, N} or {eof, N}
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let ReprView::Atom(mark_atom) = elems[0].view() else {
                 return Err(Exception::badarg_no_interner());
             };
             let mark = mark_atom.atom().as_str();
-            let offset = match elems[1].view() {
-                ReprView::Int(n) => n,
-                _ => return Err(Exception::badarg_no_interner()),
-            };
+            let offset =
+                crate::signed_offset_arg(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
             match mark {
                 "bof" if offset >= 0 => Ok(rustix::fs::SeekFrom::Start(offset as u64)),
                 "cur" => Ok(rustix::fs::SeekFrom::Current(offset)),
@@ -504,6 +508,52 @@ mod tests {
         assert!(
             position(&fd, &loc).is_err(),
             "negative bof offset must be badarg"
+        );
+    }
+
+    #[test]
+    fn position_large_bignum_offset_is_accepted() {
+        // ADR 0013: an offset beyond the i61 immediate range is a boxed bignum
+        // (ReprView::BigInt), not ReprView::Int. OTP accepts a large integer
+        // offset -- probed on OTP 29.0.1, `file:position(Fd, 1 bsl 61)` returns
+        // `{ok, 2305843009213693952}`. Pre-fix `parse_location` matched only
+        // ReprView::Int and wrongly badarg'd. A sparse lseek to 2^61 succeeds
+        // without allocating storage.
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+
+        let big: i64 = 1 << 61; // out of i61 range -> boxed bignum argument
+        let loc_bare = Term::from(big);
+        assert!(
+            matches!(loc_bare.view(), ReprView::BigInt(_)),
+            "test premise: 2^61 must be a boxed bignum"
+        );
+        let result = unwrap_bif(position(&fd, &loc_bare).expect("position ok"));
+        assert_eq!(
+            term_tag(&result),
+            "ok",
+            "large bare offset must seek, not badarg"
+        );
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(
+                elems[1],
+                Term::from(big),
+                "new_pos echoes the seeked offset"
+            );
+        } else {
+            panic!("expected ok-tuple from position");
+        }
+
+        // Same through the {bof, N} tuple form.
+        let loc_tuple = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"bof").expect("atom")),
+            Term::from(big),
+        ]);
+        let result2 = unwrap_bif(position(&fd, &loc_tuple).expect("position ok"));
+        assert_eq!(
+            term_tag(&result2),
+            "ok",
+            "{{bof, big}} must seek, not badarg"
         );
     }
 

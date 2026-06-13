@@ -5,6 +5,25 @@ use dreamvm_term::{ReprView, Term};
 
 use crate::construction::vec_to_list;
 
+/// Extract an i64 from a `seq/2,3` integer argument, accepting both the
+/// immediate small-int and the boxed-bignum representations.
+///
+/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
+/// range is stored as a boxed `BigInt` and viewed as [`ReprView::BigInt`], not
+/// [`ReprView::Int`]; the small/big boundary is non-observable, so `seq`'s
+/// `First`/`Last`/`Inc` must accept a large-but-valid endpoint. OTP 29.0.1:
+/// `lists:seq(1 bsl 61, (1 bsl 61) + 3)` returns the four-element bignum list,
+/// not `badarg`. A bignum genuinely outside i64 range yields `None` (the caller
+/// raises `badarg`): such a sequence's count would exceed `i64`, which DREAM
+/// already treats as the `system_limit`-equivalent correctness bound.
+fn seq_int_arg(t: &Term) -> Option<i64> {
+    match t.view() {
+        ReprView::Int(v) => Some(v),
+        ReprView::BigInt(b) => num_traits::ToPrimitive::to_i64(b),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // lists:seq/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
@@ -21,13 +40,11 @@ use crate::construction::vec_to_list;
 /// seq/2 is equivalent to seq/3 with Inc = 1.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 2, cost = 3)]
 pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
-    let f = match first.view() {
-        ReprView::Int(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(f) = seq_int_arg(&first) else {
+        return Err(Exception::badarg_no_interner());
     };
-    let l = match last.view() {
-        ReprView::Int(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(l) = seq_int_arg(&last) else {
+        return Err(Exception::badarg_no_interner());
     };
     // OTP: First - 1 =< Last must hold.
     // OTP: `lib/stdlib/src/lists.erl:478` -- guard is `First-1 =< Last`.
@@ -73,17 +90,14 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
 /// OTP line 532-552.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 3, cost = 3)]
 pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> {
-    let f = match first.view() {
-        ReprView::Int(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(f) = seq_int_arg(&first) else {
+        return Err(Exception::badarg_no_interner());
     };
-    let l = match last.view() {
-        ReprView::Int(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(l) = seq_int_arg(&last) else {
+        return Err(Exception::badarg_no_interner());
     };
-    let i = match inc.view() {
-        ReprView::Int(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(i) = seq_int_arg(&inc) else {
+        return Err(Exception::badarg_no_interner());
     };
     // OTP: seq(Same, Same, 0) -> [Same].
     if i == 0 {

@@ -114,14 +114,19 @@ pub(crate) fn sendfile(
     // (`erts/preloaded/src/prim_inet.erl:729-735`,
     // `erts/preloaded/src/prim_file.erl:432-437`). So a non-integer Offset or
     // Bytes yields the tuple `{error, badarg}`, not a raised exception.
-    let (ReprView::Int(offset_n), ReprView::Int(bytes_n)) = (offset_term.view(), bytes_term.view())
-    else {
+    // Offset is a file position and may exceed the i61 immediate range (boxed
+    // bignum); OTP accepts a large integer offset (ADR 0013). Bytes is a
+    // transfer-length count bounded by the file (and by addressable memory), so
+    // it stays Int-only -- a >1 EB byte count is not a real value.
+    let ReprView::Int(bytes_n) = bytes_term.view() else {
         return Ok(BifReturn::Term(error_term(atom_badarg())));
     };
-    if offset_n < 0 || bytes_n < 0 {
+    let Some(offset) = crate::unsigned_offset_arg(offset_term) else {
+        return Ok(BifReturn::Term(error_term(atom_badarg())));
+    };
+    if bytes_n < 0 {
         return Ok(BifReturn::Term(error_term(atom_badarg())));
     }
-    let offset = offset_n as u64;
     // Bytes = 0 is OTP's whole-file sentinel (`prim_inet.erl:767`); there is no
     // `infinity` shorthand -- a non-integer Bytes is rejected above.
     let byte_count = bytes_n as u64;

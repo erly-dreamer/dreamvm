@@ -135,6 +135,36 @@ fn seq_3_normal_small_range_unaffected() {
     assert_eq!(r, list(vec![int(1), int(3), int(5)]));
 }
 
+// ---------------------------------------------------------------------------
+// seq/2,3 -- large (>2^60) endpoints/increment are valid integers, not
+// badarg. After the narrow-Term flip (ADR 0013) an i64 outside the i61
+// immediate range is a boxed bignum (ReprView::BigInt), so the seq guards
+// must accept it -- the small/big boundary is non-observable. Pre-fix the
+// First/Last/Inc match arms saw only ReprView::Int and wrongly badarg'd.
+// Probed on OTP 29.0.1:
+//   lists:seq(1 bsl 61, (1 bsl 61) + 3)
+//     -> [2305843009213693952, ..., 2305843009213693955]
+//   lists:seq(1 bsl 61, (1 bsl 61) + 10, 5)
+//     -> [2305843009213693952, 2305843009213693957, 2305843009213693962]
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_2_large_bignum_endpoints_return_list() {
+    let base: i64 = 1 << 61; // out of i61 immediate range -> boxed bignum
+    let r = call("seq", &[int(base), int(base + 3)]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![int(base), int(base + 1), int(base + 2), int(base + 3),])
+    );
+}
+
+#[test]
+fn seq_3_large_bignum_endpoints_and_inc_return_list() {
+    let base: i64 = 1 << 61;
+    let r = call("seq", &[int(base), int(base + 10), int(5)]).unwrap();
+    assert_eq!(r, list(vec![int(base), int(base + 5), int(base + 10)]));
+}
+
 fn float(f: f64) -> Term {
     Term::float(f)
 }

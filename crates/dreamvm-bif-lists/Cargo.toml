@@ -18,6 +18,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-bigint = { workspace = true }
+num-traits = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

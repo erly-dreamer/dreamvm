@@ -53,10 +53,12 @@ pub(crate) fn pread3(
     offset_term: &Term,
     size_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let offset: u64 = match offset_term.view() {
-        ReprView::Int(n) if n >= 0 => n as u64,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    // Offset may exceed the i61 immediate range (boxed bignum); OTP accepts a
+    // large integer offset (ADR 0013). Size stays Int-only: a read size beyond
+    // i61 is an unallocatable >1 EB request that both OTP (system_limit) and
+    // DREAM reject -- never a real value.
+    let offset: u64 =
+        crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
     let size: usize = match size_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
@@ -141,10 +143,8 @@ fn parse_loc_nums(term: &Term) -> Result<Vec<(u64, usize)>, Exception> {
                 if elems.len() != 2 {
                     return Err(Exception::badarg_no_interner());
                 }
-                let offset = match elems[0].view() {
-                    ReprView::Int(n) if n >= 0 => n as u64,
-                    _ => return Err(Exception::badarg_no_interner()),
-                };
+                let offset = crate::unsigned_offset_arg(&elems[0])
+                    .ok_or_else(Exception::badarg_no_interner)?;
                 let size = match elems[1].view() {
                     ReprView::Int(n) if n >= 0 => n as usize,
                     _ => return Err(Exception::badarg_no_interner()),
@@ -212,10 +212,8 @@ pub(crate) fn pwrite3(
     offset_term: &Term,
     data_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let offset: u64 = match offset_term.view() {
-        ReprView::Int(n) if n >= 0 => n as u64,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    let offset: u64 =
+        crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
     let data = flatten_iolist(data_term).ok_or_else(Exception::badarg_no_interner)?;
 
     let handle = crate::handles::extract_handle(fd_term)?;
@@ -296,10 +294,8 @@ fn parse_loc_bytes(term: &Term) -> Result<Vec<(u64, Vec<u8>)>, Exception> {
                 if elems.len() != 2 {
                     return Err(Exception::badarg_no_interner());
                 }
-                let offset = match elems[0].view() {
-                    ReprView::Int(n) if n >= 0 => n as u64,
-                    _ => return Err(Exception::badarg_no_interner()),
-                };
+                let offset = crate::unsigned_offset_arg(&elems[0])
+                    .ok_or_else(Exception::badarg_no_interner)?;
                 let data = flatten_iolist(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
                 pairs.push((offset, data));
                 cur = cell_t;
@@ -378,10 +374,8 @@ pub(crate) fn ipread_s32bu_p32bu3(
     offset_term: &Term,
     max_size_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let pointer_offset: u64 = match offset_term.view() {
-        ReprView::Int(n) if n >= 0 => n as u64,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    let pointer_offset: u64 =
+        crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
     // `infinity` is substituted by prim_file.erl before calling the NIF, but
     // DREAM intercepts before prim_file.erl runs, so handle it here.
     let max_payload_size: u64 = match max_size_term.view() {
