@@ -106,12 +106,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
-- **`max_heap_size` post-GC kill path structural gap.** GC has no
-  process-table reference to deliver the kill signal from a *post-GC*
-  heap overflow check without going through the scheduler. Pre-GC
-  enforcement (`kill=true`) and the `error_logger` warning
-  (`kill=false`) work; post-GC overflow requires a structural
-  inter-layer signal.
 
 ## Term representation
 
@@ -184,8 +178,9 @@ Per `docs/stewardship/scope-and-completeness.md`:
 ## Process model + signals
 
 - **Unbounded signal queue / unbounded mailbox.** Production OOM
-  risk. `max_heap_size` is BEAM-standard; the signal queue cap is
-  not yet wired.
+  risk on the *mailbox* axis. The `max_heap_size` post-GC kill path
+  is wired (on-heap mailbox words count toward the limit), but the
+  off-heap signal-queue length cap is not yet enforced.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live
@@ -782,9 +777,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 - **`fullsweep_after` process flag wire to `ProcessHeap::set_max_minor_gcs`.**
   Mechanism exists in GC; wire from flag storage is absent.
-- **`max_heap_size` post-GC kill path.** The post-GC structural
-  signal (cross-layer) remains; pre-GC enforcement and the
-  error_logger warning work.
 
 ## Production monitor hooks
 
