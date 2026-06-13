@@ -207,18 +207,30 @@ remaining unknowns are not missing native BIFs -- they are *unexercised
 pure-Erlang paths* that only a real run flushes out:
 
 - **GAP-1 (the real one): `beam_lib:chunks(File, [debug_info])` ->
-  `Backend:debug_info(core_v1, ...)`.** The probe proves the
-  *structural* (`exports`) chunk path; it does **not** prove the
-  `debug_info`/`Dbgi` chunk path. That path leaves beam_lib and enters
-  the **compiler** (`erl_abstract_code:debug_info/4` -> `compile`).
-  Whether the compiler's abstract-code -> Core lowering runs clean on
-  DREAM is **unproven** and is the first thing a real run will hit. This
-  is the headline prerequisite, shared with typer.
-- **GAP-2: the `compiler` app on the dialyzer path.** `compile` is
-  loadable (globbed onto the path) and pure Erlang, but it exercises a
-  wide BIF/opcode surface DREAM has not differentially proven *through
-  dialyzer*. typer is wholly blocked on it (source mode); dialyzer
-  default mode is blocked on it via GAP-1.
+  `Backend:debug_info(core_v1, ...)`. -- CLOSED (DT-2).** The
+  `debug_info`/`Dbgi` chunk path now runs end-to-end on DREAM,
+  byte-matching OTP 29.0.1 on the deterministic projection. Proven by
+  `crates/dreamvm/tests/dialyzer_debug_info_probe.rs`: on a kernel-booted
+  node it reads the `Dbgi` chunk from a real `+debug_info` `.beam`,
+  asserts the `{debug_info_v1, erl_abstract_code, {Forms, Opts}}` term,
+  drives it through `erl_abstract_code:debug_info(core_v1, ...)` (which
+  bottoms out in `compile:noenv_forms` -- the full forms -> Core lowering)
+  to a `#c_module{}` Core result, and asserts the compact projection
+  (module atom, backend tag, form count, Core module name, exported
+  arities) equals the C-BEAM oracle. The `[abstract_code]` chunk shape
+  (beam_lib's internal `erl_abstract_code:debug_info(erlang_v1, ...)`
+  branch) is proven in the same test. The compiler being up (CB-1) closed
+  this in practice -- no GAP-2 opcode/BIF gap surfaced on the debug_info
+  -> Core path.
+- **GAP-2: the `compiler` app on the dialyzer path. -- partially
+  closed.** The `compile:noenv_forms` (abstract-code -> Core) slice that
+  dialyzer's default BEAM-file mode leans on via GAP-1 is now proven
+  (DT-2, above): it runs clean and matches C BEAM. The *remaining*
+  GAP-2 surface is `compile:noenv_file` (source -> BEAM/Core), which
+  typer (source mode) and dialyzer `--src` pull -- a wider opcode/BIF
+  surface still unproven *through dialyzer/typer*. CB-1 (`dream erlc`
+  compiling end-to-end) is strong evidence it holds, but the typer
+  differential (DT-5) is the gate that proves it on the analysis path.
 - **GAP-3: PLT-build cost + ETS/process scale.** A full
   `erts+kernel+stdlib` PLT build is ~400 modules, minutes of CPU, large
   ETS. Not a correctness gap; a *perf/soak* gate (s4 P2). The table/
@@ -279,14 +291,17 @@ stdout (these paths touch no analysis, no PLT -- they flush the launcher
 + arg parsing + `init:get_plain_arguments` + exit-code wiring). `typer
 --help` likewise (`typer.erl:215`).
 
-**DT-2 -- debug_info chunk -> Core (gate: GAP-1 closed).** Prove
-`beam_lib:chunks(F, [debug_info])` -> `erl_abstract_code:debug_info(
-core_v1, ...)` returns Core Erlang on DREAM for a real `+debug_info`
-`.beam`. *Failing test first:* a probe (sibling to
-`beam_lib_chunks_probe.rs`) that asserts a non-error Core result, run on
-a booted kernel. This is the real headline prerequisite; expect the
-compiler-app surface (GAP-2) to surface its first opcode/BIF gap here.
-*Gate:* the probe is green.
+**DT-2 -- debug_info chunk -> Core (gate: GAP-1 closed). -- DONE.**
+Proven `beam_lib:chunks(F, [debug_info])` ->
+`erl_abstract_code:debug_info(core_v1, ...)` returns Core Erlang on
+DREAM for a real `+debug_info` `.beam`, matching the OTP-29.0.1 oracle.
+The probe is `crates/dreamvm/tests/dialyzer_debug_info_probe.rs` (sibling
+to `beam_lib_chunks_probe.rs`): kernel-booted, differential against C
+BEAM on the deterministic projection (module / backend tag / form count
+/ Core module / exported arities), with the OTP-29.0.1 ground truth
+locked verbatim; it also covers the `[abstract_code]` chunk shape. No
+compiler-app (GAP-2) gap surfaced on this path -- CB-1 had already
+brought the `compile:noenv_forms` slice up.
 
 **DT-3 -- MVP differential: analyze against a prebuilt PLT (gate:
 warnings + exit code match OTP).** *Oracle (ADR 0008):*
