@@ -32,22 +32,28 @@ latent slots ABOVE `y_top` that a `Return`/catch unwind restores; fixed by rooti
 the ENTIRE y_stack under the flip (the X-register full-file conservative analogue,
 9.10.1). Both fixes are byte-identical flip-OFF (`copy_into`==`clone`). The
 result: ALL SIGSEGVs are GONE -- `inets_with_active_check` PASSES, the full
-differential is now 53/54 with ZERO crashes (was 52/54 + 2 SIGSEGV).** **The flip
-STAYS default-OFF on ONE remaining MEASURED reason: `inets_probe` is now a
-NON-crashing behavioural divergence -- a residual reclaim UAF where a TRANSIENT
-reader (never a gathered GC root, confirmed by a post-scan dangle verifier) reads a
-bulk-reclaimed young cell. It is a distinct, deeper long-tail item (a non-root
-transient holder, not an escape/root the rootset can cover), requiring its own
-focused chunk.** The C3 pass's binary *count* (53/54) was optimistic -- its
-line-counting missed the two SIGSEGV crashes that never print a `test result` line
-(9.11.7a corrects the count to <=51 pre-C5, 52 post-C5). But the **perf lever is
-real and reproduces decisively**: a fresh release OFF-vs-ON measurement at this HEAD
-(byte-identical output verified by `cmp`) shows sieve N=2000 240ms->10ms (~24x) and
-sieve N=10000 **23901ms->88ms (~270x)** -- the structural-`=:=` GC-spine O(N^2)
-blowup the collector removes. ADR-0009's >=20% is met with huge headroom. The C5
-pass's "perf is flat" claim was a mismeasurement, retracted in 9.11.8a. **C6 closed
-the SIGSEGV class (52->53/54); ONE non-crashing divergence (`inets_probe`,
-transient-reader reclaim UAF) is the SOLE remaining gate before C4 default-ON.**
+differential is now 53/54 with ZERO crashes (was 52/54 + 2 SIGSEGV).** **C7
+(section 9.11.10) then RE-CHARACTERISED the sole remaining `inets_probe` failure:
+it is NOT a producer-side escape the rootset / off-heap-detach discipline can
+cover -- it is a deeper, memory-REUSE-dependent collector RELOCATION bug.** C7's
+traces proved roots are fully relocated (post-Cheney DEEP root verifier never
+fires), the consumer holds no language-level dangling pointer (DEEP `select_val`
+scrutinee check against reclaimed-but-forgotten ranges never fires), and the crash
+exists ONLY with real free+reuse (`forget` masks it). The bug lives in the
+relocation kernel (`evacuate` / `drain_pending` boxed-interior rewrite / the
+address-keyed `visited` set) under reuse across consecutive MINOR GCs. **Per the
+arc's discipline -- a genuine relocation bug means DO NOT force default-ON; keep
+default-OFF + report the precise reason -- C4 STAYS default-OFF.** C7 also landed
+two sound, byte-identical-flip-OFF fixes: a dead-`cfg` fix (bif-erlang / interp
+never declared `unsafe-arena`, so their flip escapes were dead) and a real latent
+timer-wheel reclaim-UAF fix (`detach_timer_terms`). The next chunk **C8** attacks
+the relocation kernel (Miri-driven reuse-sensitive repro), not the rootset. The
+**perf lever is real and reproduces decisively**: a fresh release OFF-vs-ON
+measurement (byte-identical output verified by `cmp`) shows sieve N=2000
+240ms->10ms (~24x) and sieve N=10000 **23901ms->88ms (~270x)** -- the
+structural-`=:=` GC-spine O(N^2) blowup the collector removes. ADR-0009's >=20% is
+met with huge headroom. **`inets_probe` (a relocation-kernel bug, C8) is the SOLE
+remaining gate before C4 default-ON.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3040,6 +3046,74 @@ on this one measured, precisely-characterised reason** -- per the arc's discipli
 ("measured + blocked precisely beats a forced unsound default"). The two landed
 escape/root fixes are sound, OTP-faithful, byte-identical flip-OFF, and move the
 differential 52->53/54 with the entire SIGSEGV (silent-corruption) class removed.
+
+##### 9.11.10 C7 -- inets_probe is NOT a producer-side escape; it is a deeper, reuse-dependent collector relocation bug. Flip STAYS default-OFF. Two latent escape fixes + a dead-cfg fix landed.
+
+A focused C7 pass (2026-06-13) pursued the C6-prescribed producer-side trace on
+`inets_probe` under the flip, then -- when that trace came back NEGATIVE for the
+holder C6 hypothesised -- re-characterised the residual. The honest conclusion:
+**the remaining `inets_probe` failure is NOT a producer-side escape the rootset /
+off-heap-detach discipline can cover; it is a deeper, memory-REUSE-dependent
+collector relocation/corruption bug. The flip stays default-OFF on this precisely-
+measured reason.** Reality at this HEAD differs from C6's "non-crashing
+divergence" wording: `inets_probe` under the flip CRASHES non-deterministically
+(SIGSEGV / a `classify` reserved-tag panic at `op_select_val`'s `=:=` on a
+register), the exact reuse-of-freed-memory signature.
+
+**The instrumentation method (banked, decisive).**
+- `DREAM_GC_LEAK` / forget-instead-of-free at `bulk_reclaim`: the test PASSES.
+  Confirms a *reclaim* UAF (a holder reads freed-then-reused young slab memory).
+- `DREAM_GC_OFF` (skip GC): PASSES. `DREAM_GC_NO_MAJOR` (minor-only): STILL
+  CRASHES -- localised to the MINOR path.
+- A post-Cheney-scan DEEP root verifier (walk every gathered root through boxed
+  payloads, flag any surviving pointer into the from-space young region): NEVER
+  FIRES. **Roots are fully and correctly relocated** -- the rootset is complete
+  and the trace covers everything reachable from it. This rules out the C6
+  "missed root / un-detached escape" class for this binary.
+- A DEEP `op_select_val` scrutinee check (against the reclaimed-but-FORGOTTEN
+  ranges, so no address reuse): with full forget the test PASSES and the check
+  NEVER FIRES. **At the consumer, neither the scrutinee nor any sub-term ever
+  points into a reclaimed range.** The crash is therefore NOT a language-level
+  dangling pointer the consumer holds; it manifests ONLY when freed young memory
+  is REUSED (a relocated/fresh cell's *content* is corrupt, or an interleaving the
+  forget-masking perturbs). This is the signature of a genuine relocation/
+  dedup bug inside `evacuate` / the boxed-interior rewrite / the address-keyed
+  `visited` set, NOT a producer-side store of an un-detached arena term.
+
+Per the arc's discipline -- "if C7's root cause is deeper than a producer-side
+escape (a genuine collector relocation bug), DO NOT force default-ON; report the
+precise measured reason + keep default-OFF" -- **C4 stays default-OFF.** The next
+chunk (C8) must attack the relocation kernel itself (a Miri-driven reuse-sensitive
+reproduction of `evacuate` / `drain_pending` over a graph that frees and reuses a
+young slab mid-structure across consecutive minor GCs), not the rootset.
+
+**Landed alongside (sound, byte-identical flip-OFF, kept):**
+1. **Dead-`cfg` fix (latent, important).** `dreamvm-bif-erlang` and
+   `dreamvm-interp` did NOT declare an `unsafe-arena` feature, so EVERY
+   `#[cfg(feature = "unsafe-arena")]` escape in those crates compiled to its
+   FALSE branch even under `--features unsafe-arena` -- silently dead. (This
+   includes `route_send`'s cross-scheduler transient detach, `process.rs:890`.)
+   Wired `unsafe-arena` into both crates' `Cargo.toml` and forwarded it from
+   `dreamvm-sched` so the flip-gated BIF/interp escapes actually compile in. No
+   flip-OFF change (the feature is still default-OFF everywhere).
+2. **Timer-wheel escape (real latent UAF).** `erlang:start_timer/{3,4}` and
+   `erlang:send_after/{3,4}` stored `Dest`/`Msg` into the node-wide `TimerWheel`
+   (non-root storage outliving the arming process's slot-boundary GC) with NO
+   off-heap detach -- a producer-side reclaim UAF of the section-3 class for any
+   timer carrying a list/compound message. Fixed via `detach_timer_terms`
+   (`copy_into(Arena::off_heap())` under the flip, move flip-OFF), the OTP
+   `erl_hl_timer.c::setup_bif_timer` `copy_struct`-into-the-timer's-own-memory
+   discipline. Unit-tested (`detach_timer_terms_yields_independent_copy`, green
+   both builds). This does NOT close `inets_probe` (timers are not on its crash
+   path -- the crash signature is identical with the fix active or inactive), but
+   it removes a genuine latent UAF the next timer-heavy workload would hit under
+   the flip.
+
+**Outcome:** flip STAYS default-OFF. Full default `cargo test --workspace` GREEN
+(byte-identical; the one observed failure, `dist_spawn_link_monitor`, is a known
+EPMD-orphan environmental flake -- passes 2/2 on isolated re-run). `just gate`
+green. Under-flip `inets_probe` remains the SOLE blocker, now correctly
+characterised as a relocation-kernel bug (C8), not an escape.
 
 ---
 

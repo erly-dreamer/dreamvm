@@ -17,6 +17,8 @@ unsafe-arena = [
     "dreamvm-gc/unsafe-arena",
     "dreamvm-process/unsafe-arena",
     "dreamvm-error/unsafe-arena",
+    "dreamvm-bif-erlang/unsafe-arena",
+    "dreamvm-interp/unsafe-arena",
 ]
 
 [dependencies]

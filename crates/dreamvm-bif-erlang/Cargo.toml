@@ -6,6 +6,18 @@ publish.workspace = true
 license.workspace = true
 description = "BIFs from the erlang: module -- v0.1 covers the subset needed for factorial; rewritten with the #[bif] macro at v0.2"
 
+[features]
+# C4 copying-collector flip (default OFF). Forwarded so the BIF-surface escape
+# detaches (timer wheel `dest`/`msg`, ...) compile in under the live collector.
+# Byte-identical flip-OFF: every `#[cfg(feature = "unsafe-arena")]` branch has a
+# `clone`/move-equivalent `#[cfg(not(...))]` counterpart.
+unsafe-arena = [
+    "dreamvm-term/unsafe-arena",
+    "dreamvm-process/unsafe-arena",
+    "dreamvm-error/unsafe-arena",
+    "dreamvm-mailbox/unsafe-arena",
+]
+
 [dependencies]
 aho-corasick = { workspace = true }
 chrono = { workspace = true }

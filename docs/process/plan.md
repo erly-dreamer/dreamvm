@@ -253,21 +253,33 @@ R-series sequencing:
    pre-existing flaky socket-delivery race, fails ~1/3 on the clean base too). Miri
    collector suite 19/0 UB-clean post-fix.
 
-   **The flip STAYS default-OFF on ONE remaining MEASURED reason: `inets_probe` is
-   now a NON-crashing behavioural divergence** -- a distinct, deeper reclaim UAF
-   where a TRANSIENT reader (never a gathered GC root: the post-scan root verifier
-   is clean, no un-rooted young register/stack slot, no gathered-root-into-prior-
-   reclaimed-range) reads a bulk-reclaimed young cell on a path between GCs (prime
-   suspects: a term captured inside an opaque trap future, or reconstructed from
-   non-root storage in the deep http-parse path). It is NOT an escape/root the
-   rootset can cover -- its own focused chunk with a producer-side trace (catch the
-   WRITE, not the read). **The perf lever IS real and reproduces** (9.11.8a): sieve
-   N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**; ring/fib flat.
-   ADR-0009's >=20% met with huge headroom. **The flip stays default-OFF on this
-   one precisely-characterised non-crashing divergence; when it closes (54/54), C4
-   (the default flip) ships unchanged from the design (perf re-confirm done).** Full
-   record in `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7
-   + 9.11.8 + 9.11.8a + 9.11.9.
+   **The flip STAYS default-OFF on ONE remaining MEASURED reason, now correctly
+   characterised by C7 (9.11.10): `inets_probe` is NOT a producer-side escape --
+   it is a deeper, memory-REUSE-dependent collector relocation bug.** C7's traces
+   proved it: the post-Cheney DEEP root verifier never fires (roots are fully
+   relocated; rootset complete), the DEEP `op_select_val` scrutinee check against
+   reclaimed-but-forgotten ranges never fires (the consumer holds no language-level
+   dangling pointer), and the crash exists ONLY with real free+reuse (full `forget`
+   masks it). The bug is in the relocation kernel itself (`evacuate` /
+   `drain_pending` boxed-interior rewrite / the address-keyed `visited` set),
+   manifesting under reuse across consecutive MINOR GCs -- NOT a missing
+   root/escape. **Per the arc's discipline ("a genuine collector relocation bug ->
+   do NOT force default-ON; keep default-OFF"), C4 stays default-OFF.** Next chunk
+   **C8** must attack the relocation kernel with a Miri-driven reuse-sensitive
+   reproduction, not the rootset. C7 also landed two sound, byte-identical-flip-OFF
+   fixes kept on main: (a) a **dead-`cfg` fix** -- `dreamvm-bif-erlang` /
+   `dreamvm-interp` never declared `unsafe-arena`, so their flip-gated escapes
+   (incl. `route_send`'s cross-sched detach) compiled DEAD even under the flip; now
+   wired + forwarded from `dreamvm-sched`; (b) a **timer-wheel escape** --
+   `start_timer`/`send_after` stored `Dest`/`Msg` in the non-root `TimerWheel`
+   without off-heap detach (a real latent reclaim UAF; fixed via
+   `detach_timer_terms`, OTP `setup_bif_timer` `copy_struct`; unit-tested). Under
+   the flip the differential is unchanged at "only `inets_probe` fails" (no
+   regression from activating the BIF/interp flip code). **The perf lever IS real**
+   (9.11.8a): sieve N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**.
+   ADR-0009's >=20% met with huge headroom. Full record in
+   `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8 +
+   9.11.8a + 9.11.9 + 9.11.10.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

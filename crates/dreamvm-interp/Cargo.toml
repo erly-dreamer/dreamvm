@@ -6,6 +6,9 @@ publish.workspace = true
 license.workspace = true
 description = "DREAM bytecode interpreter -- the v0.1 execution engine"
 
+[features]
+unsafe-arena = ["dreamvm-term/unsafe-arena", "dreamvm-bif-erlang/unsafe-arena"]
+
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
