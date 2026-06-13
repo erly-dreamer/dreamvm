@@ -1046,6 +1046,7 @@ dependencies = [
  "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
+ "dreamvm-bif-password",
  "dreamvm-bif-ssl",
  "dreamvm-code-server",
  "dreamvm-error",
@@ -1328,11 +1329,15 @@ name = "dreamvm-bif-password"
 version = "0.4.0"
 dependencies = [
  "argon2",
+ "base64",
  "bcrypt",
+ "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
+ "erly-symbols",
  "hex",
+ "inventory",
  "password-hash",
  "scrypt",
 ]
@@ -1628,6 +1633,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
+ "dreamvm-bif-password",
  "dreamvm-bif-ssl",
  "dreamvm-bif-traits",
  "dreamvm-code-server",

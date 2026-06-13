@@ -339,7 +339,15 @@ is the remaining divergence -- documented here, not silent. Promote if a consume
 requires distinct MGF1 md (the forcing function is adding a PSS backend that
 accepts two independent digests).
 
-## Password hashing -- DECIDED (2026-06-12)
+## Password hashing -- SHIPPED (see `dreamvm-bif-password`)
+
+The "Password hashing strategy" item is **implemented** in its own crate,
+`dreamvm-bif-password` (Argon2id / bcrypt / scrypt native kernels + the
+`Elixir.Bcrypt.Base:*` / `Elixir.Argon2.Base:*` NIF-stub-MFA intercept). The
+full design, the empirically-pinned NIF surface, the `load_nif` special-case,
+and the erly-migration note now live in `docs/crates/dreamvm-bif-password.md`
+and `crates/dreamvm-bif-password/src/nif.rs`. The original decision record is
+preserved below for context.
 
 The open "Password hashing strategy" backlog item is settled:
 **ship a native-Rust password-hashing surface** (option (a), the

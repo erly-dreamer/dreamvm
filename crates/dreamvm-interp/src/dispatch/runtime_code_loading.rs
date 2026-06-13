@@ -341,6 +341,24 @@ pub(crate) fn dispatch_code_loading_bif(
             let _ = ctx;
             let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom"));
             let path = charlist_to_string(&args[0]);
+            // The password-hashing community libs (`:bcrypt_elixir`,
+            // `:argon2_elixir`) load their NIF by the basename of a path built
+            // from `:code.priv_dir(App)` -- e.g. ".../priv/bcrypt_nif",
+            // ".../priv/argon2_nif". Their wrappers' `@on_load init/0` RAISES
+            // on any non-`:ok` return (unlike `prim_tty:load/0`, they have no
+            // `{error, {reload, _}}` arm), so the wrapper module would FAIL to
+            // load and DREAM's NIF-stub-MFA intercept would never get a chance.
+            // DREAM ships native kernels for these (dreamvm-bif-password,
+            // dispatched via `try_intercept_password_nif`), so the semantic
+            // outcome is "already loaded": return `ok`. The wrapper module then
+            // loads cleanly; its stub bodies stay in place and are replaced at
+            // the MFA dispatch level. See `docs/crates/dreamvm-bif-password.md`.
+            let nif_base = path.as_deref().map(nif_basename);
+            if matches!(nif_base, Some("bcrypt_nif" | "argon2_nif")) {
+                return Some(Ok(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+                )));
+            }
             let inner = if path.as_deref() == Some("prim_tty") {
                 // {error, {reload, prim_tty}} -- prim_tty:load/0's second arm
                 // matches and returns ok, leaving DREAM's native prim_tty
@@ -406,6 +424,14 @@ pub(crate) fn dispatch_code_loading_bif(
 /// `0..=0x10FFFF`. Used by the `load_nif/2` intercept to recognise which
 /// NIF library is being requested -- the first arg is a charlist holding
 /// the library basename (e.g. `"prim_tty"`).
+/// The final path component of a NIF library path (`load_nif`'s first arg).
+/// `:code.priv_dir(App)` produces an absolute path; the basename names the
+/// library (`".../priv/bcrypt_nif"` -> `"bcrypt_nif"`). Splits on both `/`
+/// and `\` to be robust to the platform separator the loader composed.
+fn nif_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 fn charlist_to_string(term: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = term;
@@ -426,5 +452,29 @@ fn charlist_to_string(term: &Term) -> Option<String> {
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nif_basename;
+
+    #[test]
+    fn nif_basename_extracts_priv_dir_library_name() {
+        // The shape `:code.priv_dir(:bcrypt_elixir)` ++ "/bcrypt_nif" produces.
+        assert_eq!(
+            nif_basename("/app/_build/dev/lib/bcrypt_elixir/priv/bcrypt_nif"),
+            "bcrypt_nif"
+        );
+        assert_eq!(
+            nif_basename("/app/lib/argon2_elixir/priv/argon2_nif"),
+            "argon2_nif"
+        );
+    }
+
+    #[test]
+    fn nif_basename_bare_name_and_windows_separator() {
+        assert_eq!(nif_basename("prim_tty"), "prim_tty");
+        assert_eq!(nif_basename(r"C:\app\priv\bcrypt_nif"), "bcrypt_nif");
     }
 }

@@ -17,22 +17,40 @@
 //!
 //! ## Surface
 //!
-//! Plain `pub` functions. BIF registration (MFA interception in
-//! `dreamvm-interp`) is deferred to the follow-up dispatch chunk that pins
-//! the community-NIF MFAs empirically against the locked hex packages.
+//! Two layers:
+//!
+//! - **Primitive functions** (`hash_argon2id`, `verify_bcrypt`, ...): plain
+//!   `pub` Rust over the RustCrypto password-hash crates.
+//! - **NIF-stub BIFs** (`crate::nif`, registered in `crate::dispatch`): the
+//!   exact `Elixir.Bcrypt.Base:*` / `Elixir.Argon2.Base:*` MFAs the community
+//!   wrappers expose, authored with the `#[bif]` macro (ADR 0003) and pinned
+//!   empirically against the locked hex packages. The interpreter intercepts
+//!   these MFAs (`dreamvm-interp::try_intercept_password_nif`) so the pure-
+//!   Elixir wrappers run unchanged and only the C kernel is replaced.
 //!
 //! ## Layer
 //!
 //! Layer 6. Same tier as `dreamvm-bif-crypto`. Pure sans-io computation.
 //! Depends downward on `dreamvm-term` (4), `dreamvm-error` (5),
 //! `dreamvm-bif-traits` (5). No async, no I/O beyond OS entropy for salts.
+//!
+//! ## erly-migration candidate
+//!
+//! Password hashing is pure BIF computation with no VM/runtime state, so by
+//! the erly-boundary test it is a long-term candidate to live in **erly** (a
+//! non-DREAM Rust BEAM node would want the same primitives). v0.6 ships it
+//! here; a later forcing function migrates the primitive to erly with DREAM
+//! keeping the intercept wiring. See `docs/crates/dreamvm-bif-password.md`.
 
 pub mod argon2id;
 pub mod bcrypt;
+pub mod dispatch;
+pub mod nif;
 pub mod scrypt;
 
 pub use argon2id::{Argon2idParams, hash_argon2id, verify_argon2id};
 pub use bcrypt::{hash_bcrypt, verify_bcrypt};
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, PASSWORD_NIF_MODULES};
 pub use scrypt::{ScryptParams, hash_scrypt, verify_scrypt};
 
 /// Errors from password hashing/verification.

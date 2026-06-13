@@ -11,6 +11,12 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
+# v0.6 password-NIF interception (`try_intercept_password_nif`): the set of
+# recognised community password-NIF stub modules (PASSWORD_NIF_MODULES) lives
+# in dreamvm-bif-password (L6); interp (L7) consumes it to distinguish a
+# replaced NIF from an unrecognised one (clear load-failure error). The native
+# kernels themselves dispatch through the aggregate BifTable.
+dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 # ssl:filter_cipher_suites/2 HO dispatch: the SslHoBifTable routes
 # ssl:filter_cipher_suites/2 through apply_fun (synchronous, no trap).
 # Same layer (7); dreamvm-bif-ssl does not depend on dreamvm-interp -- no cycle.

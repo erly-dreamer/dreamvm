@@ -13,14 +13,68 @@ depends on password-hashing libraries that ship as C NIFs: `:bcrypt_elixir`
 so any code that calls `erlang:load_nif/2` for these libraries raises at
 runtime, breaking the most common Elixir auth flow.
 
-This crate delivers the native computation layer. A separate, subsequent
-interception chunk in `dreamvm-interp` will intercept the community-library
-NIF-stub MFAs (e.g. `bcrypt_nif:*`, `argon2` NIF entries) and route them to
-this crate's implementations -- the same dispatch-intercept pattern used for
-`prim_file`, `init`, and `code`. That follow-up chunk pins the exact NIF MFAs
-empirically against the hex packages at their locked versions (do not fabricate
-arities from memory; `mix deps.get` and read the `*_nif.ex` / `*_nif.erl`
-source). This crate ships independently of that wiring.
+This crate delivers both the native computation layer and the BEAM-facing BIF
+surface. The community-library NIF-stub MFAs (`Elixir.Bcrypt.Base:*`,
+`Elixir.Argon2.Base:*`) are authored here as `#[bif]` functions (ADR 0003,
+`src/nif.rs`) and registered in a hand-rolled `BIF_REGISTRY` / `BifTable`
+(`src/dispatch.rs`, mirroring `dreamvm-bif-crypto`). The interpreter intercepts
+these MFAs at the dispatch level (`dreamvm-interp::try_intercept_password_nif`,
+the same pattern as `prim_file` / `init` / `code`) and routes them to the
+native kernels; the pure-Elixir wrappers (`Bcrypt.Base`, `Argon2.Base`) run
+unchanged, so their option handling / salt generation / encoding rides along
+and only the C kernel is replaced.
+
+### The NIF surface is pinned EMPIRICALLY (no fabricated shapes)
+
+Every intercepted MFA, arity, argument term-type (binary vs charlist), and
+return shape is taken from the real hex packages at their locked versions, by
+reading the Elixir NIF-stub modules AND the C NIF source (the `ErlNifFunc`
+table + `ERL_NIF_INIT` module atom + `enif_*` accessors + return
+constructors). Sources read:
+
+- **`:bcrypt_elixir` 3.3.2** -- `lib/bcrypt/base.ex` + `c_src/bcrypt_nif.c`.
+  `ERL_NIF_INIT(Elixir.Bcrypt.Base, ...)`:
+  - `gensalt_nif/3` `(CSalt::binary[16], LogRounds::uint, Minor::uint)`
+    -> binary[29] `$2{minor}${rounds:02}${b64(csalt)}`. LogRounds clamped to
+    `4..=31`; Minor is ASCII 97 (`a`) / 98 (`b`). (`enif_inspect_binary` +
+    `csalt.size != 16` -> badarg.)
+  - `hash_nif/2` `(Password::charlist, Salt::charlist[29])` -> binary[60]
+    (full `$2b$`/`$2a$` hash). (`enif_get_string(...LATIN1)`; the wrapper
+    passes `:binary.bin_to_list/1`.)
+  - `checkpass_nif/2` `(Password::charlist, StoredHash::charlist)` -> int
+    (`0` match, `-1` mismatch).
+- **`:argon2_elixir` 4.1.3** -- `lib/argon2/base.ex` + `c_src/argon2_nif.c`.
+  `ERL_NIF_INIT(Elixir.Argon2.Base, ...)`:
+  - `hash_nif/10` `(TCost, M, Parallelism, Password::binary, Salt::binary,`
+    `Raw, HashLen, EncodedLen, Type, Version)` -> `{HashHex::charlist,`
+    `Encoded::charlist}` on success or an int error code. `m_cost = 1 << M`;
+    Type 0/1/2 = Argon2d/i/id; Version 0 -> `ARGON2_VERSION_NUMBER` (0x13).
+    `Raw` truthy -> first element is lowercase-hex of the raw hash (the
+    wrapper's `handle_result` selects `{_, encoded}` for format 0,
+    `{raw, _}` for format 1). (`enif_inspect_binary` on Password+Salt.)
+  - `verify_nif/3` `(StoredHash::charlist, Password::binary, Type::uint)`
+    -> int (`0` match, `-35` = `ARGON2_VERIFY_MISMATCH`, else error). Params
+    parsed from the encoded StoredHash; Password is the raw binary.
+  - `error_nif/1` `(ErrorCode::int)` -> charlist (message).
+  - `encodedlen_nif/6` `(TCost, M, Parallelism, SaltLen, HashLen, Type)`
+    -> int (encoded PHC length; `m_cost = 1 << M`).
+
+The C-NIF citations live inline in `src/nif.rs`. A test that drove a
+self-invented call shape would be the explicit anti-pattern
+(`test-discipline.md`); the surface here is pinned to the bytes the wrappers
+actually pass.
+
+### `:pbkdf2_elixir` -- already works, no new code
+
+`:pbkdf2_elixir` is **pure Elixir over `:crypto`**: `Pbkdf2.Base` runs an HMAC
+loop via `:crypto.mac(:hmac, Alg, Key, Data)` and never calls
+`erlang:load_nif/2`. DREAM already implements `crypto:mac/4` and
+`crypto:pbkdf2_hmac/5` (`dreamvm-bif-crypto`), so the library runs unchanged on
+the existing surface -- verified by reading its published source (no
+`load_nif` / `nif_error`), no code added here. (`Elixir.Pbkdf2.Base` is listed
+in `PASSWORD_NIF_MODULES` only so a stale build that somehow reaches a
+`pbkdf2_nif` stub gets the same clear load-failure message rather than a bare
+`undef`.)
 
 ## Layer
 
@@ -107,9 +161,10 @@ invariant: a password DB must survive a VM swap.
 
 ## Public surface
 
-Plain `pub` functions; not registered in a `BIF_REGISTRY` at this layer.
-BIF registration (with MFA interception) is the responsibility of the
-follow-up dispatch chunk in `dreamvm-interp`. The primitive functions are:
+### Primitive functions (`src/{argon2id,bcrypt,scrypt}.rs`)
+
+Plain `pub` Rust over the RustCrypto password-hash crates, used by the BIF
+layer and available for direct (non-interp) consumption:
 
 - `hash_argon2id(password, params) -> Result<String, PasswordError>`
 - `verify_argon2id(password, hash_str) -> Result<bool, PasswordError>`
@@ -118,65 +173,114 @@ follow-up dispatch chunk in `dreamvm-interp`. The primitive functions are:
 - `hash_scrypt(password, params) -> Result<String, PasswordError>`
 - `verify_scrypt(password, hash_str) -> Result<bool, PasswordError>`
 
-Verification functions use constant-time comparison as provided by the
-underlying RustCrypto and `bcrypt` crate implementations.
+Verification uses constant-time comparison from the underlying RustCrypto and
+`bcrypt` crate implementations.
 
-## Deferred: dispatch-level NIF interception
+### BIF surface (`src/nif.rs` + `src/dispatch.rs`)
 
-The next implementation chunk intercepts the community-NIF MFAs at the
-interpreter dispatch level. The target MFAs are, approximately:
+The intercepted NIF-stub MFAs, authored with `#[bif]` (ADR 0003) and exported
+via `BIF_REGISTRY` / `BifTable` (the same shape as `dreamvm-bif-crypto`):
 
-- `:bcrypt_elixir` / `bcrypt_nif`: the `hash_password`, `check_password`,
-  and related NIF stubs. Exact module, function names, and arities must be
-  pinned by running `mix deps.get bcrypt_elixir` and reading
-  `deps/bcrypt_elixir/lib/bcrypt/base.ex` + the NIF registration in
-  `src/bcrypt_nif.erl` or equivalent at the locked hex version.
+- `Elixir.Bcrypt.Base:gensalt_nif/3`, `:hash_nif/2`, `:checkpass_nif/2`
+- `Elixir.Argon2.Base:hash_nif/10`, `:verify_nif/3`, `:error_nif/1`,
+  `:encodedlen_nif/6`
 
-- `:argon2_elixir` / `argon2` NIF stubs: similarly, the exact MFAs must be
-  read from `deps/argon2_elixir/lib/argon2/base.ex` and the NIF registration
-  at the locked version.
+`BIF_REGISTRY` is merged into the aggregate `dreamvm-bif-erlang::BifTable` by
+`dreamvm::build_bif_table`. `PASSWORD_NIF_MODULES` lists the recognised
+password-NIF stub modules for the interp intercept's fail-loud branch.
 
-The interception wiring belongs in `dreamvm-interp` (layer 7); this crate
-(layer 6) provides the compute surface only.
+## Dispatch-level NIF interception (landed)
+
+`dreamvm-interp::try_intercept_password_nif` fires in both the call and
+tail-call dispatch chains, ahead of the generic BIF-table path:
+
+1. A **recognised** MFA (`PASSWORD_NIF_MODULES` x a registered function) is
+   routed to the native kernel via the aggregate `BifTable` -- synchronous,
+   never a trap (password hashing is pure CPU compute). The wrapper bytecode
+   above the NIF stub runs unchanged.
+2. A **recognised module, unrecognised function** (a library-version drift or
+   a password NIF DREAM does not yet back) raises a clear, actionable
+   load-failure error naming the supported set:
+   `error:{password_nif_not_loaded, {Module, Function, Arity}, {supported,
+   [<"Mod:Fun/Arity">, ...]}}` -- option (b) as the *residual* path, not a
+   silent `undef`.
+
+### `load_nif/2` returns `ok` for these NIF libraries
+
+`Bcrypt.Base` / `Argon2.Base` declare `@on_load {:init, 0}`, and `init/0`
+**raises** on any non-`:ok` `load_nif` return (unlike `prim_tty:load/0`, they
+have no `{error, {reload, _}}` arm). A raising `on_load` fails the *whole
+module load* in BEAM -- which would make the stub MFAs unreachable, so the
+dispatch intercept would never fire. DREAM therefore special-cases the NIF
+basename in `erlang:load_nif/2` (`dreamvm-interp::dispatch_code_loading_bif`):
+for `bcrypt_nif` / `argon2_nif` it returns `ok`, because DREAM ships the native
+kernels -- the semantic outcome is "already loaded" (the same posture as the
+`prim_tty` `{error, {reload, _}}` special case). `init/0` then returns `:ok`,
+the wrapper module loads cleanly, its `:erlang.nif_error(:not_loaded)` stub
+bodies stay in place, and the MFA intercept replaces them at call time. All
+*other* NIF libraries still get `{error, {load, not_supported}}` (the honest
+"no NIF runtime" signal). The path basename is matched (`.../priv/bcrypt_nif`
+-> `bcrypt_nif`) since `:code.priv_dir/1` produces an absolute path.
 
 ## Test strategy
 
-Round-trip tests (hash then verify within DREAM) for all three algorithms.
+**Primitive KAT + round-trip** (`src/{argon2id,bcrypt,scrypt}.rs`): hash-then-
+verify round-trips plus known-answer vectors against published references --
+Argon2id RFC-9106/P-H-C reference vector, bcrypt `$2b$`/`$2a$` vectors from
+independent implementations (OpenBSD/Python/Node/Go), scrypt RFC-7914 Section
+12 vectors. The `bcrypt` crate's `verify` uses `subtle::ConstantTimeEq`; the
+`argon2`/`scrypt` verifiers use the constant-time `password-hash` comparison.
 
-Known-answer tests (KAT) against published reference vectors:
+**NIF-surface unit tests** (`src/nif.rs`): drive each `#[bif]` `_inner` with
+the exact term types the wrappers pass (binary vs charlist), asserting the
+return shapes (29-byte salt binary, 60-byte hash binary, `{HashHex, Encoded}`
+tuple, `0`/`-1`/`-35` integers) and term-marshalling edge cases.
 
-- **Argon2id**: RFC 9106 Section 5 test vector (argon2id, p=4, t=3, m=32,
-  password `"password"`, salt `"somesalt"`, secret `""`, data `""`). The
-  output hash is fixed per the RFC; DREAM's `argon2` crate reproduces it.
-
-- **bcrypt**: Published OpenBSD test vectors for `$2b$` at cost 6 and 12.
-  Widely reproduced in test suites; DREAM's `bcrypt` crate output matches
-  byte-for-byte.
-
-- **scrypt**: RFC 7914 Section 12 test vectors. The `scrypt` crate's output
-  on the RFC inputs matches the published hex.
-
-Constant-time verify: the `bcrypt` crate's `verify` uses `subtle::ConstantTimeEq`
-internally; the `argon2` and `scrypt` crates' `PasswordHash::verify_password`
-implementations use constant-time comparison from the `password-hash` trait.
+**Cross-VM round-trip integration** (`tests/nif_dispatch_round_trip.rs`):
+drives the BIFs through `BifTable::dispatch` -- the exact path the interp
+intercept takes -- and asserts the credential round-trip invariant both
+directions: (1) a reference-produced `$2b$` / argon2id-PHC hash verifies under
+DREAM's `checkpass_nif` / `verify_nif`; (2) a hash DREAM's `gensalt_nif` +
+`hash_nif` / `hash_nif` produces verifies under DREAM AND under an independent
+reference verifier (the `bcrypt` crate / the RustCrypto argon2 verifier through
+a different entry point), proving the output is a portable, not DREAM-local,
+credential. This is the cross-VM swap-survival contract.
 
 ## Dependencies
 
-- `dreamvm-term` (path dep) -- `Term`, `Repr`.
-- `dreamvm-error` (path dep) -- `Exception`.
+- `dreamvm-term` (path dep) -- `Term`, `Repr`, `ReprView`.
+- `dreamvm-error` (path dep) -- `Exception`, `BifReturn`, `BifFn`.
 - `dreamvm-bif-traits` (path dep) -- `BifRef`, `BifResolver`.
+- `dreamvm-bif-macro` (path dep) -- the `#[bif]` attribute macro (ADR 0003).
+- `erly-symbols` + `inventory` (workspace deps) -- required by the `#[bif]`
+  macro expansion (the panic atom + `inventory::submit!` registration).
 - `argon2` (`"0.5"`) -- Argon2id PHC-string hash + verify.
 - `scrypt` (`"0.11"`) -- scrypt PHC-string hash + verify.
 - `password-hash` (`"0.5"`, `features = ["rand_core"]`) -- PHC string type,
   random salt generation. Shared trait layer for argon2 + scrypt.
 - `bcrypt` (`"0.16"`) -- `$2b$` hash + verify; standalone (no password-hash dep).
+- `base64` (`"0.22"`) -- bcrypt's custom-alphabet salt codec (`bcrypt::BASE_64`)
+  for `gensalt_nif`/`hash_nif` salt-string round-trip.
 
 ## Known deviations from OTP
 
-None. Password hashing is not an OTP-native surface (it is provided entirely
-by community NIFs). DREAM's output format is the standard PHC / `$2b$` format
-that the community NIFs produce; there is no OTP reference implementation to
-diverge from.
+Password hashing is not an OTP-native surface (it is provided entirely by
+community NIFs); DREAM's output format is the standard PHC / `$2b$` format the
+community NIFs produce, so there is no OTP reference to diverge from. Two
+behavioural notes relative to the C NIFs:
+
+- **`argon2 hash_nif` first tuple element when `Raw == 0`.** The C NIF leaves
+  its `hash` buffer uninitialised for the encoded (`format 0`) path; the Elixir
+  `handle_result` discards that element (`{_, encoded}`). DREAM returns an
+  empty charlist (`[]`) there rather than uninitialised bytes -- deterministic
+  and only observable if a caller bypasses the wrapper and inspects the
+  discarded element. For the raw (`format 1`) path the element is the
+  lowercase-hex of the raw hash, matching the C NIF.
+- **`load_nif/2` returns `{error, {load, not_supported}}`** for these modules
+  (DREAM has no C-NIF runtime). The wrappers' `@on_load` raises a descriptive
+  message in their `init/0`, but the loaded stub bodies remain in place and the
+  dispatch intercept replaces them. Pure-BEAM callers observe the native kernel
+  behaviour unchanged.
 
 ## Out of scope
 
@@ -188,15 +292,12 @@ diverge from.
 
 ### Deferred (with engineering reasons)
 
-- **Argon2d / Argon2i variants.** Engineering reason: no community library
-  targets them for general password hashing. Argon2id is the recommended
-  variant. Promote when a consumer requires a specific variant.
-- **`#[bif]` dispatch registration in this crate.** Engineering reason: MFA
-  interception wires directly to the `dreamvm-interp` dispatch intercept list,
-  not through a standard `BifTable`. The primitives are `pub` for direct
-  consumption by the intercept shim. A full `BifTable` in this crate would
-  register MFAs that no `BifResolver` currently looks up. Revisit if a
-  non-interp consumer appears.
+- **Argon2 hash-time variant selection on `hash_nif`.** The native kernel
+  honours the `Type` arg (0/1/2 = Argon2d/i/id) when *producing* a hash. On
+  `verify_nif` the variant is taken from the parsed PHC ident (the RustCrypto
+  verifier dispatches on it), so the `Type` arg is advisory there -- matching
+  the C NIF, which also derives params from the encoded string. No engineering
+  gap: every variant verifies correctly from its own encoded string.
 - **Bcrypt hash migration from `$2a$` to `$2b$`.** `verify_bcrypt` accepts
   both; `hash_bcrypt` always produces `$2b$`. Migration of legacy `$2a$`
   hashes is a concern for the application layer, not the VM.

@@ -222,6 +222,21 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- Elixir.Bcrypt.Base:* + Elixir.Argon2.Base:* (v0.6 no-C-NIF-ABI
+    // password hashing). The community wrappers' NIF-stub MFAs are registered
+    // here so the interp's `try_intercept_password_nif` routes them to the
+    // native Argon2id/bcrypt kernels. Pure-Elixir wrapper bytecode runs
+    // unchanged; only the C kernel is replaced. ---
+    table.extend(dreamvm_bif_password::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
     // Populate the resolver-only index so that BifTable::resolve_bif
     // (called at IR-lowering time) returns Some(BifRef) for every
     // PROCESS_BIF_REGISTRY MFA.

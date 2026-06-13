@@ -1,0 +1,187 @@
+//! BIF registry and runtime dispatch table for `dreamvm-bif-password`.
+//!
+//! [`BIF_REGISTRY`] is a static array of the community-NIF-stub MFAs DREAM
+//! intercepts (the `Elixir.Bcrypt.Base:*` and `Elixir.Argon2.Base:*` NIF
+//! kernels). [`BifTable`] is built once at VM startup by walking the registry
+//! and indexing entries by MFA `(module, function, arity)`.
+//!
+//! Pattern mirrors `dreamvm-bif-crypto::dispatch` exactly so the interpreter
+//! can hold this registry alongside the others (it is merged into the
+//! aggregate `dreamvm-bif-erlang::BifTable` in `dreamvm::build_bif_table`).
+//! The bodies are authored with the `#[bif]` macro (ADR 0003); the shims are
+//! the macro-generated registry adapters.
+
+use std::collections::HashMap;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{BifRef, BifResolver, Term};
+use erly_symbols::Atom;
+
+pub use dreamvm_error::BifFn;
+
+use crate::nif::{
+    bif_argon2_encodedlen_nif_6_shim, bif_argon2_error_nif_1_shim, bif_argon2_hash_nif_10_shim,
+    bif_argon2_verify_nif_3_shim, bif_bcrypt_checkpass_nif_2_shim, bif_bcrypt_gensalt_nif_3_shim,
+    bif_bcrypt_hash_nif_2_shim,
+};
+
+/// A single BIF registration entry (mirrors `dreamvm-bif-crypto::BifEntry`).
+pub struct BifEntry {
+    /// The Erlang module (the Elixir NIF-stub module atom, e.g.
+    /// `"Elixir.Bcrypt.Base"`).
+    pub module: &'static str,
+    /// The function name.
+    pub function: &'static str,
+    /// The function arity.
+    pub arity: u32,
+    /// Reduction cost charged to the calling process.
+    pub cost: u32,
+    /// The BIF body function pointer (via per-arity shim).
+    pub func: BifFn,
+}
+
+/// The static BIF registry for the intercepted password-NIF kernels.
+///
+/// Each entry's MFA is pinned empirically against the real hex packages --
+/// see `crate::nif` for the citations (`ErlNifFunc` tables + `ERL_NIF_INIT`).
+pub static BIF_REGISTRY: &[BifEntry] = &[
+    // :bcrypt_elixir 3.3.2 -- Elixir.Bcrypt.Base (c_src/bcrypt_nif.c).
+    BifEntry {
+        module: "Elixir.Bcrypt.Base",
+        function: "gensalt_nif",
+        arity: 3,
+        cost: 10,
+        func: bif_bcrypt_gensalt_nif_3_shim,
+    },
+    BifEntry {
+        module: "Elixir.Bcrypt.Base",
+        function: "hash_nif",
+        arity: 2,
+        cost: 100,
+        func: bif_bcrypt_hash_nif_2_shim,
+    },
+    BifEntry {
+        module: "Elixir.Bcrypt.Base",
+        function: "checkpass_nif",
+        arity: 2,
+        cost: 100,
+        func: bif_bcrypt_checkpass_nif_2_shim,
+    },
+    // :argon2_elixir 4.1.3 -- Elixir.Argon2.Base (c_src/argon2_nif.c).
+    BifEntry {
+        module: "Elixir.Argon2.Base",
+        function: "hash_nif",
+        arity: 10,
+        cost: 300,
+        func: bif_argon2_hash_nif_10_shim,
+    },
+    BifEntry {
+        module: "Elixir.Argon2.Base",
+        function: "verify_nif",
+        arity: 3,
+        cost: 300,
+        func: bif_argon2_verify_nif_3_shim,
+    },
+    BifEntry {
+        module: "Elixir.Argon2.Base",
+        function: "error_nif",
+        arity: 1,
+        cost: 5,
+        func: bif_argon2_error_nif_1_shim,
+    },
+    BifEntry {
+        module: "Elixir.Argon2.Base",
+        function: "encodedlen_nif",
+        arity: 6,
+        cost: 5,
+        func: bif_argon2_encodedlen_nif_6_shim,
+    },
+];
+
+/// The runtime BIF dispatch table for the password-NIF kernels.
+///
+/// Built once at VM startup from [`BIF_REGISTRY`]; maps MFA triples to
+/// [`BifRef`] handles.
+pub struct BifTable {
+    by_mfa: HashMap<(String, String, u32), BifRef>,
+}
+
+impl BifTable {
+    /// Build the dispatch table from [`BIF_REGISTRY`].
+    ///
+    /// Panics in debug builds if the same MFA appears twice.
+    pub fn new() -> Self {
+        let mut by_mfa = HashMap::with_capacity(BIF_REGISTRY.len());
+        for (idx, entry) in BIF_REGISTRY.iter().enumerate() {
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
+            let bif_ref = BifRef::new(idx as u32);
+            let existing = by_mfa.insert(key, bif_ref);
+            debug_assert!(
+                existing.is_none(),
+                "duplicate password BIF registration for {}:{}/{} at index {idx}",
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+        }
+        Self { by_mfa }
+    }
+
+    /// Look up a BIF by MFA.
+    pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
+        let key = (module.to_string(), function.to_string(), arity);
+        self.by_mfa.get(&key).copied()
+    }
+
+    /// Retrieve the `BifEntry` for a resolved [`BifRef`].
+    pub fn entry(&self, bif: BifRef) -> Option<&'static BifEntry> {
+        BIF_REGISTRY.get(bif.index() as usize)
+    }
+
+    /// Dispatch a BIF call by [`BifRef`].
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
+        let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
+            panic!(
+                "BifRef({}) out of range (password registry len {})",
+                bif.index(),
+                BIF_REGISTRY.len()
+            )
+        });
+        (entry.func)(args)
+    }
+}
+
+impl Default for BifTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BifResolver for BifTable {
+    fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+/// The full set of community password-NIF stub modules DREAM recognises, used
+/// by the dispatch-level intercept to distinguish "a password NIF we replace"
+/// from "an unrecognised password NIF" (the latter gets a clear load-failure
+/// error naming the supported set, rather than a silent `undef`).
+///
+/// `Elixir.Pbkdf2.Base` is listed because `:pbkdf2_elixir` is pure Elixir over
+/// `:crypto` -- it needs no NIF and works unchanged -- but a stale or unusual
+/// build that reaches a `pbkdf2_nif` stub should get the same honest message
+/// rather than a bare `undef`.
+pub const PASSWORD_NIF_MODULES: &[&str] = &[
+    "Elixir.Bcrypt.Base",
+    "Elixir.Argon2.Base",
+    "Elixir.Pbkdf2.Base",
+];

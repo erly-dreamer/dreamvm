@@ -417,29 +417,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 - OCSP stapling -- knob landed (warns + proceeds); rustls
   integration deferred. See Security primitives section.
 
-## Crypto
-
-- **Password hashing -- DECIDED (2026-06-12): ship native + intercept the
-  community NIFs.** OTP ships no argon2/bcrypt/scrypt; the dominant Elixir
-  auth path (`mix phx.gen.auth`) depends on `:bcrypt_elixir` (default),
-  `:argon2_elixir`, or `:pbkdf2_elixir`, and DREAM has no C-NIF ABI. The
-  decision: (1) a native-Rust **`dreamvm-bif-password`** crate (Argon2id via
-  `argon2`, bcrypt via `bcrypt`, scrypt via `scrypt`; PBKDF2 stays in
-  `dreamvm-bif-crypto` over `:crypto:mac`), all RustCrypto password-hash
-  crates emitting standard PHC / `$2b$` encodings so hashes round-trip with
-  C BEAM; (2) **intercept the community libs' NIF-stub MFAs** at the
-  dispatch level (the `code:*`/`prim_file:*` intercept pattern) so the pure-
-  Elixir wrappers (`Bcrypt.Base`, `Argon2.Base`) run unchanged and only the
-  C kernel is replaced; (3) unrecognised password NIFs surface a clear
-  load-failure error naming the supported set. `:pbkdf2_elixir` is pure
-  Elixir over `:crypto` and should already work (verify, no code expected).
-  Pin the exact NIF MFAs/arities empirically against the hex packages at the
-  implementation chunk (no fabricated shapes -- test-discipline.md).
-  Full design + erly-boundary note (password hashing is pure BIF compute, an
-  erly-migration candidate long-term) in `docs/crates/dreamvm-bif-crypto.md`
-  *Password hashing -- DECIDED*. The `dreamvm-bif-password` scope doc lands
-  with the crate (ADR 0005).
-
 ## File I/O
 
 > The `NodeSubstrate`-over-`ProcessTable` seam (ADR 0015,

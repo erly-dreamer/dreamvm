@@ -1848,6 +1848,33 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
+/// Build the clear load-failure error for an UNRECOGNISED password-NIF MFA.
+///
+/// Shape: `error:{password_nif_not_loaded, {Module, Function, Arity},
+/// {supported, [<intercepted MFAs as binaries>]}}`. The error names the
+/// supported set so the failure is actionable (a library-version drift or an
+/// unbacked password NIF), instead of the bare `not_loaded` the wrapper stub
+/// would raise. See `try_intercept_password_nif`.
+fn password_nif_unsupported_error(module: &str, function: &str, arity: u32) -> Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"));
+    let mfa = Term::tuple(vec![atom(module), atom(function), Term::int(arity as i64)]);
+    // Name every intercepted MFA as a "Mod:Fun/Arity" binary so the message is
+    // self-documenting in a crash report / logger line.
+    let supported = dreamvm_bif_password::BIF_REGISTRY
+        .iter()
+        .rev()
+        .fold(Term::nil(), |acc, e| {
+            let label = format!("{}:{}/{}", e.module, e.function, e.arity);
+            Term::cons(Term::binary(label.into_bytes()), acc)
+        });
+    Exception::error(Term::tuple(vec![
+        atom("password_nif_not_loaded"),
+        mfa,
+        Term::tuple(vec![atom("supported"), supported]),
+    ]))
+}
+
 /// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
 /// the cap `hibernate/3` enforces on its `Args` list before raising
 /// `system_limit` (`erts/emulator/beam/erl_vm.h` `MAX_ARG`,
@@ -8085,6 +8112,85 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// See `dispatch_file_bif` for the full list of handled MFAs and the
     /// `file_server_2` dependency note.
+    /// Intercept the Elixir password-hashing libraries' NIF-stub MFAs
+    /// (`Elixir.Bcrypt.Base:*`, `Elixir.Argon2.Base:*`) at the dispatch level
+    /// -- the same posture as the `code:*` / `prim_file:*` intercepts.
+    ///
+    /// DREAM has no C-NIF ABI. The dominant Phoenix/Elixir auth path
+    /// (`mix phx.gen.auth`) loads `:bcrypt_elixir` / `:argon2_elixir`, whose
+    /// pure-Elixir wrappers (`Bcrypt.Base`, `Argon2.Base`) call
+    /// `erlang:load_nif/2` in their `@on_load`. DREAM's `load_nif/2` returns
+    /// `{error, {load, not_supported}}`, so the wrappers' NIF stubs remain the
+    /// loaded bodies (`:erlang.nif_error(:not_loaded)`). This intercept fires
+    /// for the stub MFAs *before* that bytecode runs and routes the recognised
+    /// kernels to the native Argon2id/bcrypt BIFs (registered in the aggregate
+    /// `BifTable` by `dreamvm::build_bif_table`). The wrappers' option
+    /// handling, salt generation, and encoding run unchanged -- only the C
+    /// kernel is replaced.
+    ///
+    /// For an UNRECOGNISED function inside a recognised password-NIF module
+    /// (a library-version drift, or a password NIF DREAM does not yet back),
+    /// this surfaces a clear load-failure error NAMING the supported set,
+    /// rather than the bare `not_loaded` / `undef` the stub would raise.
+    ///
+    /// The exact MFAs/arities are pinned empirically against the hex packages
+    /// in `dreamvm-bif-password::nif` (the `ErlNifFunc` tables + `ERL_NIF_INIT`
+    /// module atoms). Returns `None` for any non-password module so the
+    /// dispatch chain continues.
+    fn try_intercept_password_nif(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if !dreamvm_bif_password::PASSWORD_NIF_MODULES.contains(&module_name) {
+            return None;
+        }
+        let bif_table = self.bif_table;
+        // Recognised kernel -> route to the native BIF (synchronous; password
+        // hashing is pure CPU compute, never a Trap).
+        if let Some(bif_ref) = bif_table.lookup(module_name, func_name, dest_arity) {
+            let args: Vec<Term> = (0..arity as usize)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match bif_table.dispatch(bif_ref, &args) {
+                Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
+                Ok(BifReturn::Trap(_)) => {
+                    unreachable!("password-NIF BIFs are pure compute, never trap")
+                }
+                Ok(BifReturn::ApplyFunCall { .. }) => {
+                    unreachable!("password-NIF BIFs are not HO BIFs")
+                }
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
+
+        // Recognised module, unrecognised function: fail loud with an
+        // actionable message naming the supported set -- option (b) as the
+        // residual path, not a silent `undef`.
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(Err(InterpError::Exception(password_nif_unsupported_error(
+            module_name,
+            func_name,
+            dest_arity,
+        ))))
+    }
+
     fn try_intercept_file(
         &mut self,
         module_name: &str,
@@ -10133,6 +10239,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) =
+            self.try_intercept_password_nif(module_name, func_name, dest_arity, dest.arity, false)
+        {
+            return res;
         } else if let Some(res) = self.try_intercept_application_controller(
             module_name,
             func_name,
@@ -11023,6 +11133,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_password_nif(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else if let Some(res) = self.try_intercept_application_controller(
