@@ -9,15 +9,17 @@
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
 //!   and write provenance.
-//! - `gen-bif-oracle`     -- spot-check the committed BIF oracle against the
-//!   pinned OTP and report whether the oracle is still valid. Does not
-//!   regenerate the file from scratch; the oracle is curated (see ADR 0008).
+//! - `gen-bif-oracle`     -- FULL regenerator: drive `apply(erlang,'F',[Args])`
+//!   per entry through the pinned OTP and rewrite the committed BIF oracle from
+//!   OTP's actual output. Process BIFs (oracle_tag) are the curated carve-out
+//!   (see ADR 0008).
 //! - `gen-counters-oracle` -- spot-check the v0.5 B4 `counters:*` and
 //!   `erlang:` time / `unique_integer` BIFs against the pinned OTP (add/get/
 //!   sub/put + 64-bit wrap, info map shapes, convert_time_unit rounding,
 //!   system_time range, unique_integer properties).
-//! - `gen-interp-oracle`  -- spot-check the committed interp oracle against
-//!   the pinned OTP and report validity. Same regeneration policy as above.
+//! - `gen-interp-oracle`  -- FULL regenerator: load each committed `.beam`
+//!   fixture into the pinned OTP, evaluate `Fixture:Function(Args)`, and rewrite
+//!   the committed interp oracle from OTP's actual output (ADR 0008).
 //! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
 //!   against the pinned OTP. Verifies spawn + is_pid against OTP.
 //! - `gen-mailbox-oracle` -- spot-check the committed mailbox oracle against
@@ -223,11 +225,11 @@ fn usage() {
     eprintln!("  preflight         run the full local CI sweep");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
-    eprintln!("  gen-bif-oracle     spot-check the BIF oracle against pinned OTP");
+    eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
     eprintln!(
         "  gen-counters-oracle spot-check counters:* + time/unique_integer BIFs against pinned OTP"
     );
-    eprintln!("  gen-interp-oracle  spot-check the interp oracle against pinned OTP");
+    eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
     eprintln!("  gen-gc-oracle      spot-check the GC-stress oracle against pinned OTP");

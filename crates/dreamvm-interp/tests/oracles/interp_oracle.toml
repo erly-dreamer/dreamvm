@@ -1,20 +1,24 @@
 # Differential oracle for dreamvm-interp.
 #
+# GENERATED FILE -- do not hand-edit the values. Produced by
+#   cargo xtask gen-interp-oracle
+# which is a FULL regenerator (ADR 0008 amendment): it loads each committed
+# `.beam` fixture into the pinned OTP (`erl -noshell -pa <fixtures>`), evaluates
+# `Fixture:Function(Args)`, and authors every `expected_value` / `expected_reason`
+# from OTP's actual output -- the generator, not a human, owns each value. A
+# hand-edited value is overwritten on the next regeneration; the verify mode
+# (`gen-all-oracles`) byte-compares without writing.
+#
 # Pinned baseline: OTP 29.0.1 (the `[provenance]` block below; the test asserts
-# this exact version). Each entry's comment block records the exact `erl`
-# expression its value was captured from. Older entries are annotated "Verified
-# against OTP 28.3" because they were first captured under the prior pin and
-# carried forward across the bump -- their values are version-stable for the
-# integer / atom / exception primitives they cover. Newer entries are annotated
-# "Verified against OTP 29.0.1". `cargo xtask gen-interp-oracle` is a set of
-# toolchain pre-flight probes (a representative sample), NOT a regenerator -- it
-# confirms the pinned OTP is present and answering, but it does not rewrite this
-# file (see the command's module docs).
+# this exact version). The per-entry comment blocks are human-authored prose
+# (the OTP citation + scope notes) and are read through verbatim by the
+# regenerator -- only the value strings are machine-authored. Older comments may
+# still read "Verified against OTP 28.3" from when the value was first captured;
+# the committed value itself now comes from the 29.0.1 drive regardless.
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from this
-# oracle, fix DREAM, not the value. If OTP behaviour changed (version bump),
-# update the affected entries by hand against the new OTP and bump the
-# provenance block. See ADR 0008.
+# oracle, fix DREAM, not the value. On an OTP bump, re-run the command above and
+# bump [provenance].generated_at deliberately. See ADR 0008.
 #
 # Each entry carries `fixture` and `function` fields (extra fields ignored by
 # the shared OracleEntry schema; read by the interp oracle test's local
@@ -237,21 +241,21 @@ name = "try_catch_test_safe_divide_ok"
 fixture = "try_catch_test"
 function = "safe_divide"
 args = ["10", "2"]
-expected_value = "{ok, 5}"
+expected_value = "{ok,5}"
 
 [[entries]]
 name = "try_catch_test_safe_divide_by_zero"
 fixture = "try_catch_test"
 function = "safe_divide"
 args = ["10", "0"]
-expected_value = "{error, badarith}"
+expected_value = "{error,badarith}"
 
 [[entries]]
 name = "try_catch_test_safe_divide_truncates"
 fixture = "try_catch_test"
 function = "safe_divide"
 args = ["7", "3"]
-expected_value = "{ok, 2}"
+expected_value = "{ok,2}"
 
 [[entries]]
 name = "try_catch_test_catch_throw_integer"
@@ -265,7 +269,7 @@ name = "try_catch_test_try_error_integer"
 fixture = "try_catch_test"
 function = "try_error"
 args = ["99"]
-expected_value = "{caught, 99}"
+expected_value = "{caught,99}"
 
 # ---------------------------------------------------------------------------
 # fun_call_test fixture (v0.4 A1a -- make_fun3/call_fun/call_fun2/apply)
@@ -316,7 +320,7 @@ args = []
 # Map = #{a=>1,b=>2,c=>3}; fold [a,b,c] looking up each one;
 # Found is reversed (cons-prepend): [c, b, a].
 scheduled = true
-expected_value = "{6, [c, b, a]}"
+expected_value = "{6,[c,b,a]}"
 
 [[entries]]
 name = "fun_call_test_make_fun_env_5"
@@ -368,7 +372,7 @@ name = "fun_call_test_apply_nonfun"
 fixture = "fun_call_test"
 function = "apply_nonfun"
 args = []
-expected_value = "{error, {badfun, 42}}"
+expected_value = "{error,{badfun,42}}"
 
 # apply_badarity/0: erlang:apply/2 with a fun applied at the wrong arity.
 #
@@ -1171,14 +1175,14 @@ name = "bin_match_parse_header_full"
 fixture = "bin_match"
 function = "parse_header"
 args = ["<<0,5,7,1,2,3>>"]
-expected_value = "{5, 7, <<1,2,3>>}"
+expected_value = "{5,7,<<1,2,3>>}"
 
 [[entries]]
 name = "bin_match_parse_header_empty_tail"
 fixture = "bin_match"
 function = "parse_header"
 args = ["<<1,255,42>>"]
-expected_value = "{511, 42, <<>>}"
+expected_value = "{511,42,<<>>}"
 
 [[entries]]
 name = "bin_match_parse_header_too_short"
@@ -1192,14 +1196,14 @@ name = "bin_match_fixed_prefix_get"
 fixture = "bin_match"
 function = "fixed_prefix"
 args = ["<<\"GET /index\">>"]
-expected_value = "{get, <<\"/index\">>}"
+expected_value = "{get,<<47,105,110,100,101,120>>}"
 
 [[entries]]
 name = "bin_match_fixed_prefix_post"
 fixture = "bin_match"
 function = "fixed_prefix"
 args = ["<<\"POST data\">>"]
-expected_value = "{post, <<\"data\">>}"
+expected_value = "{post,<<100,97,116,97>>}"
 
 [[entries]]
 name = "bin_match_fixed_prefix_other"
@@ -1273,14 +1277,14 @@ name = "bin_match_ws_header_text_frame"
 fixture = "bin_match"
 function = "ws_header"
 args = ["<<129,5,1,2,3>>"]
-expected_value = "{1, 0, 1, 0, 5, <<1,2,3>>}"
+expected_value = "{1,0,1,0,5,<<1,2,3>>}"
 
 [[entries]]
 name = "bin_match_ws_header_close_frame"
 fixture = "bin_match"
 function = "ws_header"
 args = ["<<136,128>>"]
-expected_value = "{1, 0, 8, 1, 0, <<>>}"
+expected_value = "{1,0,8,1,0,<<>>}"
 
 [[entries]]
 name = "bin_match_ws_header_too_short"
@@ -1333,63 +1337,63 @@ name = "bin_match_bits_tag3_remask"
 fixture = "bin_match_bits"
 function = "tag3_remask"
 args = ["<<5,6,7>>"]
-expected_value = "{0, [1,2,0,3,0,0,7]}"
+expected_value = "{0,[1,2,0,3,0,0,7]}"
 
 [[entries]]
 name = "bin_match_bits_flags_then_tail"
 fixture = "bin_match_bits"
 function = "flags_then_tail"
 args = ["<<170,5,6>>"]
-expected_value = "{1, 0, 5, 64, 160, 6}"
+expected_value = "{1,0,5,64,160,6}"
 
 [[entries]]
 name = "bin_match_bits_int12_then_tail"
 fixture = "bin_match_bits"
 function = "int12_then_tail"
 args = ["<<171,205,239>>"]
-expected_value = "{2748, 3567}"
+expected_value = "{2748,3567}"
 
 [[entries]]
 name = "bin_match_bits_utf8_then_tail"
 fixture = "bin_match_bits"
 function = "utf8_then_tail"
 args = ["<<65,165>>"]
-expected_value = "{65, 5, 5}"
+expected_value = "{65,5,5}"
 
 [[entries]]
 name = "bin_match_bits_utf16_then_tail"
 fixture = "bin_match_bits"
 function = "utf16_then_tail"
 args = ["<<0,65,165>>"]
-expected_value = "{65, 5, 5}"
+expected_value = "{65,5,5}"
 
 [[entries]]
 name = "bin_match_bits_float16_then_tail"
 fixture = "bin_match_bits"
 function = "float16_then_tail"
 args = ["<<60,0,165>>"]
-expected_value = "{1.0, 5, 5}"
+expected_value = "{1.0,5,5}"
 
 [[entries]]
 name = "bin_match_bits_fixed_subbyte_binary"
 fixture = "bin_match_bits"
 function = "fixed_subbyte_binary"
 args = ["<<171,205,239>>"]
-expected_value = "{10, 377, 1519}"
+expected_value = "{10,377,1519}"
 
 [[entries]]
 name = "bin_match_bits_single_bit_flag"
 fixture = "bin_match_bits"
 function = "single_bit_flag"
 args = ["<<200>>"]
-expected_value = "{1, 72}"
+expected_value = "{1,72}"
 
 [[entries]]
 name = "bin_match_bits_byte_aligned_tail"
 fixture = "bin_match_bits"
 function = "byte_aligned_tail"
 args = ["<<1,2,3>>"]
-expected_value = "{<<2,3>>, true}"
+expected_value = "{<<2,3>>,true}"
 
 # ---------------------------------------------------------------------------
 # bin_construct_bits fixture: bit-binary chunk 3 -- the CONSTRUCT side returns
@@ -1439,28 +1443,28 @@ name = "bin_construct_bits_one_six"
 fixture = "bin_construct_bits"
 function = "one_six"
 args = ["1", "2"]
-expected_value = "{1, 2}"
+expected_value = "{1,2}"
 
 [[entries]]
 name = "bin_construct_bits_three_fields"
 fixture = "bin_construct_bits"
 function = "three_fields"
 args = ["5", "17", "3"]
-expected_value = "{5, 17, 3}"
+expected_value = "{5,17,3}"
 
 [[entries]]
 name = "bin_construct_bits_concat"
 fixture = "bin_construct_bits"
 function = "concat"
 args = ["5", "2"]
-expected_value = "{5, 2}"
+expected_value = "{5,2}"
 
 [[entries]]
 name = "bin_construct_bits_append_bit"
 fixture = "bin_construct_bits"
 function = "append_bit"
 args = ["<<255>>", "1"]
-expected_value = "{255, 1}"
+expected_value = "{255,1}"
 
 [[entries]]
 name = "bin_construct_bits_pad_to_byte"
@@ -2004,7 +2008,7 @@ name = "maps_iterator_fun_descending_walk"
 fixture = "maps_iterator_fun"
 function = "descending"
 args = ["0"]
-expected_value = "[3, 2, 1]"
+expected_value = "[3,2,1]"
 scheduled = true
 
 [[entries]]
@@ -2012,7 +2016,7 @@ name = "maps_iterator_fun_ascending_walk"
 fixture = "maps_iterator_fun"
 function = "ascending"
 args = ["0"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 scheduled = true
 
 [[entries]]

@@ -1,15 +1,29 @@
 # Differential oracle for dreamvm-bif-erlang.
 #
-# Hand-maintained: each entry's comment block records the exact OTP 29.0.1 `erl`
-# expression its value was captured from. `cargo xtask gen-bif-oracle` is a
-# toolchain pre-flight probe, NOT a regenerator -- it confirms the pinned OTP
-# is present and answering, but it does not rewrite this file (see the command's
-# module docs).
+# GENERATED FILE -- do not hand-edit the values. Produced by
+#   cargo xtask gen-bif-oracle
+# which is a FULL regenerator (ADR 0008 amendment): for each entry it evaluates
+# `apply(erlang, 'Function', [Args])` under the pinned OTP and authors the
+# `expected_value` (or cross-checks the exception class) from OTP's actual
+# output -- the generator, not a human, owns each value. A hand-edited value is
+# overwritten on the next regeneration; the verify mode (`gen-all-oracles`)
+# byte-compares without writing.
+#
+# The per-entry comment blocks are human-authored prose (the OTP citation +
+# scope notes) and are read through verbatim by the regenerator -- only the
+# value strings are machine-authored.
+#
+# CARVE-OUT: entries with an `oracle_tag` ("pid_result" / "process_bif") are
+# process-aware BIFs (self/spawn/link/monitor/send/exit/process_flag/...). They
+# live in ProcessBifTable, return non-deterministic identities (pids/refs) or
+# have side effects, and their args use DREAM placeholders (Pid(0)) that are not
+# valid Erlang. They are the ADR 0008 `curated` case: the regenerator does NOT
+# drive OTP for them and reads their values through verbatim; the BifTable oracle
+# test skips them and they are verified by the process oracle at the DREAM level.
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from this
-# oracle, fix DREAM, not the value. If OTP behaviour changed (version bump),
-# update the affected entries by hand against the new OTP and bump the
-# provenance block. See ADR 0008.
+# oracle, fix DREAM, not the value. On an OTP bump, re-run the command above and
+# bump [provenance].generated_at deliberately. See ADR 0008.
 #
 # Each entry carries a `function` field (arity is inferred from args.len()).
 # This field is an extension beyond the shared OracleEntry schema; it is
@@ -713,7 +727,7 @@ expected_value = "1"
 name = "tl_of_list"
 function = "tl"
 args = ["[1, 2, 3]"]
-expected_value = "[2, 3]"
+expected_value = "[2,3]"
 
 [[entries]]
 name = "length_of_list"
@@ -731,13 +745,13 @@ expected_value = "3"
 name = "tuple_to_list_of_tuple"
 function = "tuple_to_list"
 args = ["{a, b}"]
-expected_value = "[a, b]"
+expected_value = "[a,b]"
 
 [[entries]]
 name = "list_to_tuple_of_list"
 function = "list_to_tuple"
 args = ["[a, b]"]
-expected_value = "{a, b}"
+expected_value = "{a,b}"
 
 [[entries]]
 name = "size_of_tuple"

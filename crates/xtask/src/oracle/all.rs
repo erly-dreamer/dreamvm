@@ -19,11 +19,18 @@
 //!   dreamvm-bif-erlang     -- gen-zlib-oracle     (zlib_oracle.toml; compress/
 //!                             uncompress/gzip/gunzip/zip/unzip round-trips and
 //!                             cross-compat with OTP-committed compressed bytes)
-//!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml)
+//!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml; full
+//!                             regenerator -- drives apply(erlang,'F',[Args]) per
+//!                             entry. The aggregate sweep runs it in verify-only
+//!                             mode -- regenerate-in-memory + byte-compare, no
+//!                             write -- so it never dirties the worktree)
 //!   dreamvm-bif-erlang     -- gen-counters-oracle (counters:* + time/unique_integer
 //!                             BIFs; behavioural proof in
 //!                             tests/{counters_bifs,time_bifs}.rs, B4)
-//!   dreamvm-interp         -- gen-interp-oracle   (interp_oracle.toml)
+//!   dreamvm-interp         -- gen-interp-oracle   (interp_oracle.toml; full
+//!                             regenerator -- loads each committed .beam fixture
+//!                             and evaluates Fixture:Function(Args). The
+//!                             aggregate sweep runs it in verify-only mode)
 //!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml)
 //!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml)
 //!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml)
@@ -67,11 +74,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_bif_oracle, gen_code_server_oracle, gen_counters_oracle,
-    gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle, gen_interp_oracle, gen_jiffy_oracle,
-    gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
-    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
-    verify_asn1_oracle, verify_exception_oracle,
+    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_crypto_oracle,
+    gen_ets_oracle, gen_gc_oracle, gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle,
+    gen_mailbox_oracle, gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle,
+    gen_process_oracle, gen_zlib_oracle, verify_asn1_oracle, verify_bif_oracle,
+    verify_exception_oracle, verify_interp_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -97,13 +104,21 @@ pub fn gen_all_oracles() -> Result<(), String> {
     // Each entry is tried in order; failures accumulate but do not abort.
     let generators: &[GeneratorRow] = &[
         ("gen-zlib-oracle", "dreamvm-bif-erlang", gen_zlib_oracle),
-        ("gen-bif-oracle", "dreamvm-bif-erlang", gen_bif_oracle),
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // erlang:Function(Args)) and compares byte-for-byte, never writes, so
+        // the aggregate sweep does not dirty the worktree. `gen-bif-oracle`
+        // remains the real (writing) regenerator.
+        ("gen-bif-oracle", "dreamvm-bif-erlang", verify_bif_oracle),
         (
             "gen-counters-oracle",
             "dreamvm-bif-erlang",
             gen_counters_oracle,
         ),
-        ("gen-interp-oracle", "dreamvm-interp", gen_interp_oracle),
+        // verify-only: regenerates in memory from OTP (driving the committed
+        // .beam fixtures) and compares byte-for-byte, never writes, so the
+        // aggregate sweep does not dirty the worktree. `gen-interp-oracle`
+        // remains the real (writing) regenerator.
+        ("gen-interp-oracle", "dreamvm-interp", verify_interp_oracle),
         ("gen-process-oracle", "dreamvm-process", gen_process_oracle),
         ("gen-mailbox-oracle", "dreamvm-mailbox", gen_mailbox_oracle),
         ("gen-gc-oracle", "dreamvm-sched", gen_gc_oracle),

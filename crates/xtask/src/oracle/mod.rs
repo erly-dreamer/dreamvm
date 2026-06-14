@@ -21,22 +21,33 @@
 //!   - `gen-asn1-oracle`      (asn1_ber_oracle.toml) -- drives asn1rt_nif.
 //!   - `gen-exception-oracle` (exception_oracle.toml) -- drives `erl -noshell`
 //!     try/catch over all 10 scenarios; reasons are OTP's exact `~p` output.
+//!   - `gen-bif-oracle`       (bif_oracle.toml) -- drives `apply(erlang, 'F',
+//!     [Args])` per entry; authors every `expected_value` (and cross-checks the
+//!     exception class) from OTP. The `oracle_tag` process BIFs are the curated
+//!     carve-out (non-deterministic pids/refs; read through verbatim).
+//!   - `gen-interp-oracle`    (interp_oracle.toml) -- loads each committed
+//!     `.beam` fixture (`erl -noshell -pa <fixtures>`) and evaluates
+//!     `Fixture:Function(Args)`, authoring every `expected_value` /
+//!     `expected_reason` from OTP's actual output on the actual committed
+//!     bytecode.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
+//!
+//! Both bif and interp render canonical numeric term notation via the shared
+//! `compile_term_formatter` (`dream_oracle_fmt:fmt/1`) rather than `~p`, so
+//! binaries / lists are byte-stable and UTF-8-safe (see that fn for why).
 //!
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   bif, interp, crypto, lists, maps, zlib, counters, process, mailbox, gc,
+//!   crypto, lists, maps, zlib, counters, process, mailbox, gc,
 //!   persistent_term, code_server, ets, pg, application, logger, jiffy.
 //!
-//!   `gen-bif-oracle`, `gen-interp-oracle` are the two Required-tier generators
-//!   still on the spot-check shape; converting them to full regenerators
-//!   (driving OTP over their fixture / BIF-call input sets) is the remaining
-//!   half of the "Oracle regenerator project" backlog item. `gen-jiffy-oracle`
-//!   additionally reads a hardcoded list rather than the committed TOML and
-//!   clones unpinned upstream jiffy -- folding it into the committed input set
-//!   plus a curated tag for its 6 documented divergences is tracked there too.
+//!   `gen-jiffy-oracle` additionally reads a hardcoded list rather than the
+//!   committed TOML and clones unpinned upstream jiffy -- folding it into the
+//!   committed input set plus a curated tag for its 6 documented divergences is
+//!   tracked in the "Oracle regenerator project" backlog item, which now lists
+//!   the remaining spot-check generators as the residual after bif + interp.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -75,6 +86,7 @@ pub use application::gen_application_oracle;
 pub use asn1::gen_asn1_oracle;
 pub(crate) use asn1::verify_asn1_oracle;
 pub use bif::gen_bif_oracle;
+pub(crate) use bif::verify_bif_oracle;
 pub use code_server::gen_code_server_oracle;
 pub use counters::gen_counters_oracle;
 pub use crypto::gen_crypto_oracle;
@@ -84,6 +96,7 @@ pub use exception::gen_exception_oracle;
 pub(crate) use exception::verify_exception_oracle;
 pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
+pub(crate) use interp::verify_interp_oracle;
 pub use jiffy::gen_jiffy_oracle;
 pub use lists::gen_lists_oracle;
 pub use logger::gen_logger_oracle;
@@ -106,6 +119,85 @@ pub(crate) fn workspace_root() -> Result<PathBuf, String> {
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
         .ok_or("could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
         .map(|p| p.to_path_buf())
+}
+
+/// Compile the `dream_oracle_fmt` canonical term formatter into a fresh temp
+/// dir and return the dir (kept alive by the caller; auto-removed on drop). The
+/// caller adds the dir to `erl`'s code path (`-pa`) and calls
+/// `dream_oracle_fmt:fmt/1` to render a term in canonical numeric notation.
+///
+/// # Why not `~p`
+///
+/// OTP's `~p` (and `~w`) apply a printable-string heuristic to binaries and
+/// lists: a binary OTP deems "printable" renders as `<<"...">>` and a list of
+/// printable codepoints renders as a quoted string. Two problems for a
+/// byte-stable oracle:
+///
+///   1. A binary byte > 127 inside `<<"...">>` is emitted as a raw Latin-1
+///      byte, which is not valid UTF-8 and is mangled when the transcript is
+///      read back as text.
+///   2. The committed oracles use canonical *numeric* term notation
+///      (`<<255>>`, `[1,2,3]`) everywhere, so the string heuristic would also
+///      churn the file purely cosmetically.
+///
+/// `dream_oracle_fmt:fmt/1` renders every binary as numeric bytes (with a
+/// trailing `N:Bits` segment for a sub-byte tail) and every list element-by-
+/// element, deferring only atoms / integers / floats / pids to `~p`. The result
+/// is the canonical notation the DREAM-side `parse_term_notation` consumes.
+///
+/// Shared by the interp and BIF oracle regenerators (both author term values
+/// from OTP output -- ADR 0008 amendment).
+pub(crate) fn compile_term_formatter() -> Result<tempfile::TempDir, String> {
+    const FORMATTER_SRC: &str = r#"-module(dream_oracle_fmt).
+-export([fmt/1]).
+fmt(T) -> lists:flatten(f(T)).
+f(B) when is_bitstring(B) ->
+  Sz = bit_size(B), Full = Sz div 8,
+  <<Bytes:Full/binary, Rest/bitstring>> = B,
+  Head = [integer_to_list(X) || <<X:8>> <= Bytes],
+  Tail = case bit_size(Rest) of
+           0 -> [];
+           RB -> <<RV:RB>> = Rest, [io_lib:format("~w:~w", [RV, RB])]
+         end,
+  ["<<", lists:join(",", Head ++ Tail), ">>"];
+f(T) when is_tuple(T) ->
+  ["{", lists:join(",", [f(E) || E <- tuple_to_list(T)]), "}"];
+f(L) when is_list(L) -> fmt_list(L, []);
+f(T) -> io_lib:format("~p", [T]).
+fmt_list([], Acc) -> ["[", lists:join(",", lists:reverse(Acc)), "]"];
+fmt_list([H|T], Acc) when is_list(T); T =:= [] -> fmt_list(T, [f(H)|Acc]);
+fmt_list([H|T], Acc) ->
+  ["[", lists:join(",", lists:reverse([f(H)|Acc])), "|", f(T), "]"].
+"#;
+
+    let dir = tempfile::Builder::new()
+        .prefix("dream-oracle-fmt-")
+        .tempdir()
+        .map_err(|e| format!("creating temp dir for the oracle formatter: {e}"))?;
+    let src_path = dir.path().join("dream_oracle_fmt.erl");
+    std::fs::write(&src_path, FORMATTER_SRC)
+        .map_err(|e| format!("writing the oracle formatter source: {e}"))?;
+
+    let out = Command::new("mise")
+        .args([
+            "exec",
+            "--",
+            "erlc",
+            "-o",
+            &dir.path().display().to_string(),
+            &src_path.display().to_string(),
+        ])
+        .output()
+        .map_err(|e| format!("spawning erlc for the oracle formatter: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "erlc failed compiling the oracle formatter (exit {}):\n{}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    Ok(dir)
 }
 
 /// True if `mise` is on PATH and functional.

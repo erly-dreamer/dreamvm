@@ -1315,26 +1315,40 @@ direction already settled.
 
 ### Test-infra + oracle discipline (ADR 0008)
 
-- **Oracle regenerator project (PARTIAL -- exception done).** Make the
-  remaining Required-tier generators FULL regenerators driving OTP over
-  the entire committed input set (matching `gen-asn1-oracle`), with the
+- **Oracle regenerator project (PARTIAL -- exception + bif + interp done).**
+  Make the remaining Required-tier generators FULL regenerators driving OTP
+  over the entire committed input set (matching `gen-asn1-oracle`), with the
   `curated = true` + `curated_reason` carve-out from ADR 0008's
   Amendments for genuinely-non-reproducible entries.
-  - DONE: `gen-exception-oracle` is now a full regenerator -- drives
+  - DONE: `gen-exception-oracle` is a full regenerator -- drives
     `erl -noshell` try/catch over all 10 scenarios and rewrites
     `exception_oracle.toml` from OTP's exact `~p` output (byte-stable
     verify wired into `gen-all-oracles`). The `curated` carve-out
     mechanism is implemented in `crates/xtask/src/oracle/exception.rs`
-    (the `Scenario.curated` field) and is the template for the rest.
-  - REMAINING: convert `gen-bif-oracle` and `gen-interp-oracle` (still
-    spot-check shape -- drive OTP over their BIF-call / interpreted-
-    fixture input sets and rewrite the TOMLs). Retro-tag the existing
-    jiffy / distribution curated entries with `curated = true` +
-    `curated_reason`. Fold in `gen-jiffy-oracle` (reads a hardcoded
-    list, not the committed TOML; clones unpinned upstream jiffy) and
-    the lists/maps HO oracle drivers (inert `args=[]` rows; need an
-    interp-driven harness to run an HO BIF end-to-end). The xtask oracle
-    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
+    (the `Scenario.curated` field) and was the template for the rest.
+  - DONE: `gen-bif-oracle` is a full regenerator -- drives
+    `apply(erlang, 'F', [Args])` per entry and authors every
+    `expected_value` (cross-checks the exception class) from OTP. The
+    `oracle_tag` process BIFs (self/spawn/link/monitor/send/exit/...) are
+    the curated carve-out (non-deterministic pids/refs, DREAM-placeholder
+    args; read through verbatim). 92 entries; verify-only in the sweep.
+  - DONE: `gen-interp-oracle` is a full regenerator -- loads each committed
+    `.beam` fixture (`erl -noshell -pa <fixtures>`) and evaluates
+    `Fixture:Function(Args)`, authoring every `expected_value` /
+    `expected_reason` from OTP's actual output on the actual committed
+    bytecode. 210 entries across 26 fixtures; verify-only in the sweep.
+    Both bif + interp render canonical numeric notation via a shared
+    `compile_term_formatter` (`dream_oracle_fmt:fmt/1`) so binaries /
+    lists are byte-stable + UTF-8-safe (plain `~p` mangles >127 bytes).
+  - REMAINING: the spot-check generators (crypto, lists, maps, zlib,
+    counters, process, mailbox, gc, persistent_term, code_server, ets,
+    pg, application, logger). Retro-tag the existing jiffy / distribution
+    curated entries with `curated = true` + `curated_reason`. Fold in
+    `gen-jiffy-oracle` (reads a hardcoded list, not the committed TOML;
+    clones unpinned upstream jiffy) and the lists/maps HO oracle drivers
+    (inert `args=[]` rows; need an interp-driven harness to run an HO BIF
+    end-to-end). The xtask oracle module doc
+    (`crates/xtask/src/oracle/mod.rs`) carries the live
     regenerator-vs-spot-check inventory.
 - **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
   `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
