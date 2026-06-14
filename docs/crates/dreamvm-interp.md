@@ -833,13 +833,64 @@ default build, criterion `--baseline` before vs after, p < 0.05 unless noted):
 `sieve/n5000` **-3.7%**. `fib/n30` and `sieve/n100` trended positive but sat
 within the noise floor of a contended machine (load ~22 during the sweep).
 Full interp suite (flip-ON default AND `--no-default-features`) + bytecode-exec +
-differential oracle stay green (zero behaviour change). Residual: the per-call
-`Arc::clone(&self.cur_module)` for `ReturnFrame.return_module` is still paid on
-every non-tail call -- it is load-bearing (a cross-module *tail* call inside the
-callee leaves `cur_module` pointing at the wrong module unless the frame restores
-it), so it cannot be dropped to `None`; a cheaper `Copy` module identity would
-need a safe module registry in the loop or `unsafe` (ADR 0009) and was left as a
-future lever.
+differential oracle stay green (zero behaviour change). Residual (the per-call
+`Arc::clone(&self.cur_module)` for `ReturnFrame.return_module`) was the next
+lever -- closed by C16 below.
+
+### Drop the per-call `return_module` Arc clone -- lazy cross-module stamp (landed, C16)
+
+The residual the `ReturnFrame`-box note flagged: every non-tail local `call`
+pushed `return_module: Some(Arc::clone(&self.cur_module))` and the matching
+`return` dropped it -- one atomic increment/decrement RMW pair per call on the
+same-module recursion spine (`fib`, `sieve`, `list_walk`: one `call` per
+recursion step). Under the **flip-ON default** build this measured as a real
+lever (~4% of `fib28` when removed entirely; the snapshot build showed no
+change, confirming the brief's "measure the build that ships" rule -- the
+atomic traffic only bites under the copying collector's layout).
+
+It cannot simply be dropped to `None` unconditionally: a cross-module *tail*
+call (`call_ext_only` / tail `apply`) reassigns `cur_module` WITHOUT pushing a
+frame, so the frame the call will eventually return through must carry the
+module to restore (the OTP gen_server <-> gen mutual-tail-call pattern). The
+fix recognises that a local `call`'s target is ALWAYS in `cur_module` (it
+resolves the label against `cur_module`), so at push time the return module IS
+`cur_module` -- recording `None` (intra-module) is correct UNLESS the callee
+later tail-calls cross-module. That single case is repaired lazily:
+`stamp_caller_return_module` stamps the pre-tail-call `cur_module` onto the top
+`None` frame at each cross-module-tail-without-frame site (the two user-module
+arms of `op_call_ext_only`, the tail arms of the `apply/2` and `apply/3`
+intercepts, and `op_apply_last`). The stamp's one `Arc::clone` runs only on the
+rare cross-module-tail path, off the hot same-module spine. The stacktrace walk
+already treats a `None` frame as "inherit the module from the frame above"
+(`build_stacktrace_term`), so a same-module run of `None` frames reports the
+right module unchanged.
+
+**Measured** (`cargo bench -p dreamvm-interp --features unsafe-arena --bench
+dispatch`, flip-ON build, criterion before/after, p < 0.05): `fib28` **-2.4%**
+(80.7 -> 75.4 ms); `list_walk:sum_built(2000)` **-17% to -22%** (387 -> 339 us,
+its fold recurses one `call` per cons step so it pays the clone hardest);
+`factorial(20)` neutral (tail-recursive -- `call_last` pushes no frame, so the
+lever does not touch it; runs bounced within the noise floor of a contended
+host). Confined to `dreamvm-interp` (no cross-crate signature change). Behaviour
+validated zero-change: interp suite (default / `--features unsafe-arena` /
+`--no-default-features`), the `dreamvm-sched` suite (435 tests, flip-ON,
+including the cross-module + gen_server oracles), and the `dreamvm` crate suite
+(282 tests, flip-ON default, including `cross_module_try_apply` and
+`phase3_otp_boot`'s real OTP boot) all green.
+
+**Tried and dropped (no-win, per the C13/eval_operand discipline):**
+
+- **Boxing the dispatch error (`Result<DispatchStep, Box<InterpError>>`).** A
+  `size_of` probe showed the per-instruction `Result<DispatchStep, InterpError>`
+  was 80 B, dominated by the inline `Exception` in `InterpError::Exception`.
+  Boxing it to shrink the hot return ABI **regressed** `fib28` ~35% and
+  `list_walk` ~33%: `dispatch_instr` is inlined into `run`'s ~70 KB hot loop,
+  and the extra `.map_err(Box::new)` landing pad perturbed its codegen layout --
+  the same irreducible layout sensitivity C12/C13 documented. The 80 B Result is
+  not the bottleneck; reverted.
+- **Hot dispatch-arm reordering.** The `match instr` over the `Instruction` enum
+  compiles to a jump table on the discriminant (O(1), order-independent), so arm
+  order is not a lever.
 
 ### Precise GC rootset from the resume op -- `resume_live_x_extent` (landed, C12)
 

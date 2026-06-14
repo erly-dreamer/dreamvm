@@ -178,13 +178,31 @@ remaining work items.
   `dreamvm-interp`, behaviour bit-identical, layout-robust. Measured (criterion
   `--baseline`, flip-ON default, p < 0.05): fib/n25 -5..-8.6%, sieve/n1000 -4.5%,
   sieve/n5000 -3.7%. See `docs/crates/dreamvm-interp.md` ("Shrink the per-call
-  `ReturnFrame`") + rebar3-empirical-investigation.md. **Next dispatch probes
-  (open):** the per-call `Arc::clone(&self.cur_module)` for
-  `ReturnFrame.return_module` (load-bearing for cross-module-tail-call
-  correctness -- needs a `Copy` module identity / safe registry, or `unsafe` per
-  ADR 0009, to remove); the 457-arm dispatch `match`; the still-cloning
-  move/store/construct opcode bodies. Gate 2 still fails 4/5 (sieve/fib/gen_server/
-  ring); these are incremental dispatch levers, not the whole gap.
+  `ReturnFrame`") + rebar3-empirical-investigation.md.
+
+- **Dispatch lever: drop the per-call `return_module` Arc clone (C16) -- LANDED
+  (2026-06-14).** The residual the `ReturnFrame`-box entry flagged. Every
+  non-tail local `call` pushed `Some(Arc::clone(&self.cur_module))` + dropped it
+  on return -- an atomic RMW pair per call on the same-module spine, measured
+  ~4% of `fib28` under the flip-ON default (no change under snapshot: the atomic
+  only bites under the copying collector). Solved WITHOUT a `Copy` registry or
+  `unsafe`: a local `call`'s target is always in `cur_module`, so push `None`
+  (intra-module) and lazily stamp the pre-tail-call module onto the top `None`
+  frame at the cross-module-tail-without-frame sites
+  (`stamp_caller_return_module`: `op_call_ext_only` x2, `apply/2`+`apply/3`
+  intercept tails, `op_apply_last`). Stacktrace `None`-inherit unchanged.
+  Measured (`--features unsafe-arena`, p < 0.05): **fib28 -2.4%**,
+  **list_walk -17..-22%**, factorial neutral. Confined to `dreamvm-interp`;
+  zero behaviour change validated across interp (3 configs) + sched (435 flip-ON,
+  cross-module/gen_server oracles) + dreamvm (282 flip-ON, real OTP boot).
+  Tried-and-dropped: boxing the 80 B `Result<DispatchStep, InterpError>`
+  REGRESSED fib ~35% (inlined hot-loop layout perturbation, the C12/C13 effect);
+  hot-arm reorder is a no-op (enum `match` = jump table). **Remaining
+  intra-module gap** is now the dispatch `match` tax (interpreter-vs-threaded-
+  code structural cost) + genuine-move clones (`op_move`, `gc_bif2` owned args)
+  that cannot be borrowed away. Gate 2 still fails (sieve/fib/gen_server/ring);
+  these incremental levers narrow but do not close the structural interpreter
+  gap -- the JIT (`dreamvm-jit-cranelift`) is the path to threaded-code parity.
 
 ## Arena (C4 copying-collector)
 

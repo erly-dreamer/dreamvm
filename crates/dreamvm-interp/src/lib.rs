@@ -8333,20 +8333,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        // Always save self.cur_module so that cross-module tail calls inside
-        // the callee (CallExtOnly) do not corrupt the module context
-        // on return. In a purely same-module world `return_module: None`
-        // would be safe; in the OTP stdlib gen_server <-> gen mutually
-        // recursive tail-call pattern it is not.
+        // C16: a local `call` always targets a label IN `cur_module` (the
+        // `resolve_label(&self.cur_module, ..)` above), so at push time the
+        // return module IS `cur_module`. Recording it as `None` (intra-module,
+        // the loader-known common case) avoids the per-call `Arc::clone` +
+        // matching drop-on-return atomic RMW pair -- pure tax on the
+        // overwhelmingly-common same-module recursion spine (`fib`, `sieve`:
+        // one `call` per recursion, measured ~4% of fib28 under the flip-ON
+        // default). On `Return`, a `None` frame leaves `cur_module` unchanged,
+        // which is correct UNLESS the callee performed a cross-module *tail*
+        // call (`call_ext_only`) that reassigned `cur_module` without pushing
+        // its own frame (the OTP gen_server <-> gen mutual-tail-call pattern).
+        // That single case is repaired at the cross-module-tail sites in
+        // `op_call_ext_only` via `stamp_caller_return_module`, which stamps the
+        // pre-tail-call module onto the top `None` frame so the eventual return
+        // restores it. The stacktrace walk already treats `None` as
+        // "inherit the module from the frame above" (see
+        // `build_stacktrace_term`), so a same-module run of `None` frames
+        // reports the right module.
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
-            return_module: Some(Arc::clone(&self.cur_module)),
+            return_module: None,
             caller_y_top: self.process.y_top,
             return_trace: return_trace_mark,
         });
         self.process.ip = target_ip;
         let _ = arity;
         Ok(DispatchStep::Continue)
+    }
+
+    /// Repair the topmost call frame's return module before a cross-module
+    /// *tail* call reassigns `self.cur_module`.
+    ///
+    /// A local `call` (`op_call`) pushes `return_module: None` because its
+    /// callee lives in the same module -- the cheap common case. But if that
+    /// callee ends in a cross-module tail call (`call_ext_only`), the tail
+    /// dispatch reassigns `cur_module` WITHOUT pushing its own frame, so the
+    /// frame that will eventually be returned through (the top one) must carry
+    /// the module to restore. This stamps the current `cur_module` onto that
+    /// frame iff it is still `None`; an already-`Some` frame (a genuine
+    /// cross-module non-tail call, or a frame already repaired) is left intact.
+    /// Runs only on the cross-module-tail path (rare), so the one `Arc::clone`
+    /// it does is off the hot same-module spine.
+    #[inline]
+    fn stamp_caller_return_module(&mut self) {
+        if let Some(frame) = self.process.call_stack.last_mut()
+            && frame.return_module.is_none()
+        {
+            frame.return_module = Some(Arc::clone(&self.cur_module));
+        }
     }
 
     /// call_only {arity, label} -- tail call; no return frame pushed.
@@ -10353,6 +10388,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             caller_y_top: self.process.y_top,
                             return_trace: None,
                         });
+                    } else {
+                        // Cross-module tail apply/3: no frame pushed, so stamp
+                        // the current module onto the top frame (C16) before the
+                        // swap so a `None` frame from a local `call` restores the
+                        // right module on the eventual return.
+                        self.stamp_caller_return_module();
                     }
                     self.cur_module = target_mod;
                     self.process.ip = entry_ip;
@@ -10486,6 +10527,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         caller_y_top: self.process.y_top,
                         return_trace: None,
                     });
+                } else {
+                    // Cross-module tail apply/2: no frame pushed, so stamp the
+                    // current module onto the top frame (C16) before the swap so
+                    // a `None` frame from a local `call` restores the right
+                    // module on the eventual return.
+                    self.stamp_caller_return_module();
                 }
                 self.cur_module = target_module;
                 self.process.ip = entry_ip;
@@ -12826,9 +12873,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 DispatchOutcome::UserModule,
                                             );
                                             // Tail call: swap self.cur_module without
-                                            // touching the call stack (the existing
-                                            // return frame already points back to the
-                                            // right place).
+                                            // pushing a frame. The top return frame
+                                            // returns to THIS function's caller in the
+                                            // current module, so stamp the current
+                                            // module onto it (C16) before the swap, in
+                                            // case it was pushed `None` by a local
+                                            // `call`; the eventual return then restores
+                                            // the right module. Inlined (not the
+                                            // `stamp_caller_return_module` helper)
+                                            // because `ctx` holds a `&mut self.proc_ctx`
+                                            // borrow here; the disjoint-field rule lets
+                                            // the `call_stack` + `cur_module` field
+                                            // borrows coexist with it.
+                                            if let Some(frame) = self.process.call_stack.last_mut()
+                                                && frame.return_module.is_none()
+                                            {
+                                                frame.return_module =
+                                                    Some(Arc::clone(&self.cur_module));
+                                            }
                                             self.cur_module = Arc::clone(target_mod);
                                             self.process.ip = entry_ip;
                                             true
@@ -12906,7 +12968,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 dest_arity,
                                                 DispatchOutcome::UserModule,
                                             );
-                                            // Tail call: NO return frame push.
+                                            // Tail call: NO return frame push. Stamp
+                                            // the current module onto the top frame
+                                            // (C16) before the swap so a `None` frame
+                                            // pushed by a local `call` restores the
+                                            // right module on the eventual return.
+                                            self.stamp_caller_return_module();
                                             self.cur_module = target_mod;
                                             self.process.ip = entry_ip;
                                             true
@@ -16372,6 +16439,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         DispatchOutcome::UserModule,
                     );
                     if mod_idx != module.name {
+                        // Cross-module tail apply: no frame is pushed, so stamp
+                        // the current module onto the top frame (C16) before the
+                        // swap -- a `None` frame from a local `call` must restore
+                        // the right module on the eventual return.
+                        self.stamp_caller_return_module();
                         self.cur_module = target_mod_arc;
                     }
                     self.process.ip = entry_ip;

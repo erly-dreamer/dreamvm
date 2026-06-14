@@ -225,11 +225,41 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
     -8.6%** (reproduced), **sieve/n1000 -4.5%**, **sieve/n5000 -3.7%**;
     fib/n30 + sieve/n100 trended positive but within the noise floor of a
     contended machine (load ~22). Full interp suite (flip-ON AND
-    `--no-default-features`) + bytecode-exec + oracle green. Residual: the
-    per-call `Arc::clone(&self.cur_module)` for `ReturnFrame.return_module` is
-    still paid (load-bearing for cross-module-tail-call correctness -- cannot
-    drop to `None`); the 457-arm dispatch `match` + still-cloning
-    move/store/construct ops remain the next probes.
+    `--no-default-features`) + bytecode-exec + oracle green. Residual flagged:
+    the per-call `Arc::clone(&self.cur_module)` for `ReturnFrame.return_module`
+    -- closed by the next entry.
+
+  - **Drop the per-call `return_module` Arc clone -- lazy cross-module stamp
+    (C16, 2026-06-14).** The flagged residual: every non-tail local `call`
+    pushed `Some(Arc::clone(&self.cur_module))` and the `return` dropped it --
+    an atomic RMW pair per call on the same-module recursion spine. Removing it
+    entirely measured ~4% of `fib28` under the **flip-ON default** build (the
+    snapshot build showed NO change -- the atomic traffic only bites under the
+    copying collector, confirming "measure the build that ships"). It is not
+    safe to set `None` unconditionally: a cross-module *tail* call reassigns
+    `cur_module` without pushing a frame, so the eventual return must restore
+    the module. Fix: a local `call`'s target is always in `cur_module`, so push
+    `None` (intra-module) and lazily stamp the pre-tail-call module onto the top
+    `None` frame at each cross-module-tail-without-frame site
+    (`stamp_caller_return_module`: the two user-module arms of
+    `op_call_ext_only`, the tail arms of the `apply/2`+`apply/3` intercepts,
+    and `op_apply_last`). The one `Arc::clone` runs only on the rare
+    cross-module-tail path. The stacktrace walk already inherits the module for
+    `None` frames, so backtraces are unchanged. Measured (`cargo bench -p
+    dreamvm-interp --features unsafe-arena --bench dispatch`, p < 0.05):
+    **fib28 -2.4%** (80.7 -> 75.4 ms), **list_walk:sum_built(2000) -17% to
+    -22%** (387 -> 339 us), **factorial(20) neutral** (tail-recursive -- pushes
+    no frame). Confined to `dreamvm-interp`. Zero behaviour change validated:
+    interp (3 feature configs), `dreamvm-sched` (435 tests flip-ON incl.
+    cross-module + gen_server oracles), `dreamvm` crate (282 tests flip-ON
+    default incl. `cross_module_try_apply` + `phase3_otp_boot` real OTP boot).
+    Tried-and-dropped (no-win): boxing the 80 B `Result<DispatchStep,
+    InterpError>` (`size_of`-flagged) **regressed** fib ~35% by perturbing the
+    inlined hot-loop codegen layout (the C12/C13 layout sensitivity); hot-arm
+    reordering is a no-op (enum `match` is a jump table). The residual
+    intra-module gap is now the dispatch `match` dispatch tax itself (an
+    interpreter-vs-threaded-code structural cost) + the genuine-move
+    `move`/`gc_bif2`-owned-args clones that cannot be borrowed away.
 
 ---
 
