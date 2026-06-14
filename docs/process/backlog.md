@@ -525,8 +525,15 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   ERLY-OWNED scaffolding (`erly-release`). Architecture + ordered chunk
   sequence decided in
   `docs/design/release-handling-and-dist-applications.md`. P0-P2 prereqs,
-  R1 (single-node code-swap BIF parity), and R2 (sys-chain round-trip
-  fidelity) are LANDED; remaining: E1 erly-prep + R3-R7.
+  E1 erly-prep (`erly-release`), R1 (single-node code-swap BIF parity),
+  R2 (sys-chain round-trip fidelity), and R3 (single-node
+  `release_handler:install_release` end-to-end -- a real
+  `systools:make_relup` relup upgrades a live supervised gen_server
+  v1 -> v2, differential vs C BEAM,
+  `crates/dreamvm/tests/r3_install_release_probe.rs`) are LANDED;
+  **remaining: R4-R7.** R4 (`RELEASES` lifecycle + `make_permanent` /
+  fallback, the `RELEASES` file write-transition byte differential) is
+  next.
 - **Distributed applications** (failover / takeover). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
   (R5/R6); rides the already-landed global / net_kernel / erpc seams.

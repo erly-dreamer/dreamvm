@@ -56,6 +56,10 @@ dreamvm-process = { path = "../dreamvm-process" }
 # encoding-agnostic compare against DREAM's own `file:*` result.
 dreamvm-etf = { path = "../dreamvm-etf" }
 erly-etf = { workspace = true }
+# R3 install_release probe (crates/dreamvm/tests/r3_install_release_probe.rs):
+# observe the committed RELEASES registry transition via erly-release's reader
+# (parse_releases / ReleaseEntry / ReleaseStatus), per ADR-0008's R3 chunk.
+erly-release = { workspace = true }
 tempfile = { workspace = true }
 # Phase 6.2 HTTPS probe (crates/dreamvm/tests/phase6_endpoint_bind_https.rs):
 # mint a one-shot self-signed cert + run a rustls client against the bound

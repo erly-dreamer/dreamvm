@@ -149,9 +149,19 @@ R-series sequencing:
    instruction coverage -- COMPLETE; `beam_lib:chunks/2` streaming-file
    reads, `beam_lib_chunks_probe.rs`) are now also proven green, so
    **all three hard prerequisites P0-P2 are LANDED**. The downstream
-   R-series gates only on the R3-R7 chunks + the E1 erly-prep
-   (`erly-release`): **R1 (single-node code-swap BIF parity) and R2
-   (sys-chain round-trip fidelity) are now also LANDED.** R2 proved the
+   R-series gates only on the R4-R7 chunks: **R1 (single-node code-swap
+   BIF parity), R2 (sys-chain round-trip fidelity), R3 (single-node
+   `release_handler:install_release` end-to-end), and the E1 erly-prep
+   (`erly-release`) are now also LANDED.** R3 ran a real
+   `systools:make_relup` relup (load_object_code + suspend + load +
+   code_change + resume) over a live supervised gen_server v1 -> v2 on
+   DREAM's interpreter -- the gen_server's post-upgrade state
+   (`{2, v2, {"1", {extra, r3}}}`) matches C BEAM running the identical
+   relup; it composes R1 + R2 with NO new interp / hot-seam code, and
+   observes the `RELEASES` registry via `erly-release`
+   (`crates/dreamvm/tests/r3_install_release_probe.rs`). **R4
+   (`RELEASES` lifecycle + `make_permanent` / fallback) is next.** R2
+   proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns
    the exact 5-element shape `release_handler_1` matches, the
