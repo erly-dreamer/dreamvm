@@ -8,7 +8,7 @@
 //! - `start` happy paths: fresh start, already_started treated as Ok.
 //! - `start` error paths: badrpc, unexpected term.
 //! - `stop` happy / error paths.
-//! - `log` happy, posix error (FileRead), badrpc.
+//! - `log` happy, file-open errors (FileRead), badrpc.
 //! - `start_profiling` happy, already_profiling, set_process_trace_failed.
 //! - `stop_profiling` happy (profiling_stopped, profiling_already_stopped).
 //! - `analyze` happy, nothing_to_analyze, badrpc.
@@ -27,6 +27,7 @@ use erly_eprof_tokio::{
 };
 use erly_erldist::DistMessage;
 use erly_etf::Term;
+use erly_file::FileError;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
 
@@ -268,7 +269,6 @@ async fn log_ok_returns_unit() {
 
 #[tokio::test]
 async fn log_posix_error_returns_file_read() {
-    use erly_file::FileError;
     let posix_reply = Term::Tuple(vec![atom_term("error"), atom_term("enoent")]);
     let live = build_live(vec![posix_reply]);
     let err = live.log().await.unwrap_err();
@@ -278,6 +278,38 @@ async fn log_posix_error_returns_file_read() {
             EprofTokioClientError::FileRead(FileError::Posix { .. })
         ),
         "expected FileRead(Posix) for posix error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn log_badarg_error_returns_file_read_badarg() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("badarg")]);
+    let live = build_live(vec![reply]);
+    let err = live.log().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::FileRead(FileError::BadArg {
+                call: "eprof:log/1"
+            })
+        ),
+        "expected FileRead(BadArg), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn log_system_limit_error_returns_file_read_system_limit() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("system_limit")]);
+    let live = build_live(vec![reply]);
+    let err = live.log().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::FileRead(FileError::SystemLimit {
+                call: "eprof:log/1"
+            })
+        ),
+        "expected FileRead(SystemLimit), got {err:?}"
     );
 }
 

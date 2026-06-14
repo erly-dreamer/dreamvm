@@ -279,15 +279,15 @@ async-specific notes:
 - Analysis output types re-exported from `erly-eprof`.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
-- Unit tests (21 in `src/`, 40 in `tests/reply_unwrapping.rs`):
+- Unit tests (21 in `src/`, 50 in `tests/reply_unwrapping.rs`):
   - `src/error.rs` inline (18): per-variant display, From impls,
     `From<DriveError>` for Timeout / NodeDown / Adapter / DriverGone;
     FileRead, FileReadUtf8, NothingToAnalyze, AlreadyProfiling,
     SetProcessTraceFailed variant coverage.
   - `src/client.rs` inline (3): log path per-peer uniqueness,
     sanitize_for_path character mapping, stable mock-peer path.
-  - `tests/reply_unwrapping.rs` (40): start happy/already_started/badrpc/
-    unexpected; stop happy/badrpc/unexpected; log ok/posix-error/badrpc;
+  - `tests/reply_unwrapping.rs` (50): start happy/already_started/badrpc/
+    unexpected; stop happy/badrpc/unexpected; log ok/file-open-errors/badrpc;
     start_profiling happy/already_profiling/set_process_trace_failed/
     badrpc; start_profiling AllProcesses two-step expansion (pid-list
     reply then profiling_started reply); stop_profiling

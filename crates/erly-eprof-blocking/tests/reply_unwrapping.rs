@@ -10,6 +10,7 @@
 //! - `start` returns unexpected shape -> `UnexpectedReply`.
 //! - `log` returns `ok` -> `Ok(())`.
 //! - `log` returns `{error, posix_atom}` -> `FileRead(FileError::Posix)`.
+//! - `log` returns `{error, badarg | system_limit}` -> typed `FileRead`.
 //! - `log` returns unexpected shape -> `UnexpectedReply`.
 //! - `start_profiling` returns `profiling` -> `Ok(())`.
 //! - `start_profiling` returns `{error, already_profiling}` -> `AlreadyProfiling`.
@@ -44,6 +45,7 @@ use std::time::Duration;
 use erly_eprof_blocking::{EprofClient, EprofClientError, EprofMode, EprofPattern, EprofScope};
 use erly_erldist::DistMessage;
 use erly_etf::Term;
+use erly_file::FileError;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
@@ -164,13 +166,46 @@ fn log_ok_reply_returns_unit() {
 
 #[test]
 fn log_posix_error_returns_file_read() {
-    // OTP eprof.erl:504-505: {reply, Error, S} where Error is {error, posix()}.
+    // OTP eprof.erl:504-505: {reply, Error, S} where Error is returned
+    // directly from file:open/2.
     let posix_reply = Term::Tuple(vec![atom_term("error"), atom_term("eacces")]);
     let (mut live, _) = build_live(vec![posix_reply]);
     let err = live.log().unwrap_err();
     assert!(
         matches!(err, EprofClientError::FileRead(_)),
         "expected FileRead for eprof:log/1 posix error, got {err:?}"
+    );
+}
+
+#[test]
+fn log_badarg_error_returns_file_read_badarg() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("badarg")]);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.log().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::FileRead(FileError::BadArg {
+                call: "eprof:log/1"
+            })
+        ),
+        "expected FileRead(BadArg) for eprof:log/1 badarg, got {err:?}"
+    );
+}
+
+#[test]
+fn log_system_limit_error_returns_file_read_system_limit() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("system_limit")]);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.log().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::FileRead(FileError::SystemLimit {
+                call: "eprof:log/1"
+            })
+        ),
+        "expected FileRead(SystemLimit) for eprof:log/1 system_limit, got {err:?}"
     );
 }
 

@@ -393,8 +393,8 @@ pub enum EprofClientError {
     eprof:start already-started is Ok.
   - `tests/reply_unwrapping.rs`: start/stop/log/start_profiling/
     stop_profiling happy + error paths; `AlreadyProfiling` +
-    `SetProcessTraceFailed` typed errors; `eprof:log/1` posix error ->
-    `FileRead`; analyze ok + nothing_to_analyze + unexpected + FileRead
+    `SetProcessTraceFailed` typed errors; `eprof:log/1` file-open
+    errors -> `FileRead`; analyze ok + nothing_to_analyze + unexpected + FileRead
     + Decode; analyze_procs ok (procs-mode text -> `EprofMode::Procs`,
     two process blocks) + nothing_to_analyze; stop happy + error;
     sample happy flow; zero-duration InvalidWindow; error-then-success

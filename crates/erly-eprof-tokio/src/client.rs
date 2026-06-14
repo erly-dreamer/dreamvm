@@ -267,7 +267,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub async fn log(&self) -> Result<(), EprofTokioClientError> {
         let path = self.log_path();
-        let reply = self.0.run_rpc(encode_log_call(path.as_bytes())).await?;
+        let reply = self.0.run_rpc(encode_log_call(&path)).await?;
         extract_log_reply(reply)
     }
 
@@ -575,7 +575,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ) -> Result<EprofAnalysis, EprofTokioClientError> {
         // Step 2: redirect output to per-instance temp file.
         let path = self.log_path();
-        let log_reply = self.0.run_rpc(encode_log_call(path.as_bytes())).await?;
+        let log_reply = self.0.run_rpc(encode_log_call(&path)).await?;
         extract_log_reply(log_reply)?;
 
         // Step 3: start profiling (expands AllProcesses if needed).
@@ -824,7 +824,6 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofTokioClientError> {
 
 /// Decode an `eprof:log/1` reply.
 fn extract_log_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    use erly_file::{FileError, PosixError};
     if let Some(reason) = is_badrpc(&reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:log/1",
@@ -838,19 +837,33 @@ fn extract_log_reply(reply: Term) -> Result<(), EprofTokioClientError> {
                 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
                 && matches!(&elems[1], Term::Atom(_)) =>
         {
-            let posix_str = match &elems[1] {
-                Term::Atom(a) => a.as_str().to_owned(),
+            let reason = match &elems[1] {
+                Term::Atom(a) => a.as_str(),
                 _ => unreachable!(),
             };
-            Err(EprofTokioClientError::FileRead(FileError::Posix {
-                call: "eprof:log/1",
-                reason: PosixError::from_atom_str(&posix_str),
-            }))
+            Err(EprofTokioClientError::FileRead(file_open_error_reason(
+                "eprof:log/1",
+                reason,
+            )))
         }
         _ => Err(EprofTokioClientError::UnexpectedReply {
             call: "eprof:log/1",
             term: Box::new(reply),
         }),
+    }
+}
+
+fn file_open_error_reason(call: &'static str, reason: &str) -> erly_file::FileError {
+    use erly_file::{FileError, PosixError};
+
+    match reason {
+        "badarg" => FileError::BadArg { call },
+        "terminated" => FileError::Terminated { call },
+        "system_limit" => FileError::SystemLimit { call },
+        other => FileError::Posix {
+            call,
+            reason: PosixError::from_atom_str(other),
+        },
     }
 }
 

@@ -83,16 +83,15 @@ pub fn encode_eprof_stop_call() -> RpcEnvelope {
 
 /// Encode an `eprof:log(File)` RPC envelope.
 ///
-/// Redirects `analyze/*` output to a file. `file_path` is the path
-/// as a UTF-8 byte string; it is encoded as a binary term so it
-/// survives round-trips on nodes with different default encodings.
+/// Redirects `analyze/*` output to a file. `file_path` is encoded as an
+/// Erlang string (`file:filename()`), matching `eprof:log/1`'s spec.
 ///
 /// Reference: `eprof.erl` `log/1` (line 323): `File :: atom() | file:filename()`.
-pub fn encode_log_call(file_path: &[u8]) -> RpcEnvelope {
+pub fn encode_log_call(file_path: &str) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("eprof"),
         function: Atom::known("log"),
-        args: one_arg(Term::Binary(file_path.to_vec())),
+        args: one_arg(string_term(file_path)),
         label: "eprof:log/1",
     }
 }
@@ -287,6 +286,29 @@ fn two_args(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Encode a Rust string as an Erlang string (a proper list of code points).
+fn string_term(value: &str) -> Term {
+    let elements: Vec<Term> = value
+        .chars()
+        .map(|ch| {
+            let codepoint = ch as u32;
+            if codepoint <= u8::MAX as u32 {
+                Term::SmallInteger(codepoint as u8)
+            } else {
+                Term::Integer(codepoint as i32)
+            }
+        })
+        .collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
     }
 }
 

@@ -52,8 +52,8 @@ fn eprof_stop_encodes_eprof_stop_no_args() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn log_encodes_eprof_log_with_binary_path() {
-    let path = b"/tmp/erly_eprof_blocking.log";
+fn log_encodes_eprof_log_with_string_path() {
+    let path = "/tmp/erly_eprof_blocking.log";
     let env = encode_log_call(path);
     assert_eq!(env.module.as_str(), "eprof");
     assert_eq!(env.function.as_str(), "log");
@@ -62,7 +62,17 @@ fn log_encodes_eprof_log_with_binary_path() {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
             assert!(matches!(tail.as_ref(), Term::Nil));
-            assert_eq!(elements[0], Term::Binary(path.to_vec()));
+            match &elements[0] {
+                Term::List {
+                    elements: chars,
+                    tail: char_tail,
+                } => {
+                    assert!(matches!(char_tail.as_ref(), Term::Nil));
+                    let expected: Vec<Term> = path.bytes().map(Term::SmallInteger).collect();
+                    assert_eq!(chars, &expected);
+                }
+                other => panic!("expected string List, got {other:?}"),
+            }
         }
         other => panic!("expected List, got {other:?}"),
     }

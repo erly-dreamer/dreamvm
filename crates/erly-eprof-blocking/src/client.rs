@@ -290,7 +290,7 @@ impl<A: Adapter> EprofClient<A> {
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub fn log(&mut self) -> Result<(), EprofClientError> {
         let path = self.log_path();
-        let reply = self.0.run_rpc(encode_log_call(path.as_bytes()))?;
+        let reply = self.0.run_rpc(encode_log_call(&path))?;
         extract_log_reply(reply)
     }
 
@@ -609,7 +609,7 @@ impl<A: Adapter> EprofClient<A> {
         // Step 2: redirect output to per-instance temp file.
         let path = self.log_path();
         self.0
-            .run_rpc(encode_log_call(path.as_bytes()))?
+            .run_rpc(encode_log_call(&path))?
             .pipe(extract_log_reply)?;
 
         // Step 3: start profiling (expands AllProcesses if needed).
@@ -804,9 +804,8 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofClientError> {
 /// Decode an `eprof:log/1` reply.
 ///
 /// OTP returns `ok` on success.  On failure it relays whatever
-/// `file:open/2` returned (eprof.erl:496-506): `{error, posix()}`.
-/// Common cases: `eacces` (permission denied), `enoent` (missing
-/// directory component), `enospc` (no space).
+/// `file:open/2` returned (eprof.erl:496-506): `{error, Reason}` where
+/// `Reason :: posix() | badarg | system_limit`.
 ///
 /// Posix errors are surfaced as `EprofClientError::FileRead` so callers
 /// can match on typed variants -- consistent with how `read_and_parse_log`
@@ -820,26 +819,38 @@ fn extract_log_reply(reply: Term) -> Result<(), EprofClientError> {
     }
     match reply {
         Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
-        // {error, posix_atom} -- eprof.erl:504-505: `{reply, Error, S}`
+        // {error, Reason} -- eprof.erl:504-505: `{reply, Error, S}`
         // where Error is whatever file:open/2 returned.
         Term::Tuple(ref elems)
             if elems.len() == 2
                 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
                 && matches!(&elems[1], Term::Atom(_)) =>
         {
-            let posix_str = match &elems[1] {
-                Term::Atom(a) => a.as_str().to_owned(),
+            let reason = match &elems[1] {
+                Term::Atom(a) => a.as_str(),
                 _ => unreachable!(),
             };
-            Err(EprofClientError::FileRead(FileError::Posix {
-                call: "eprof:log/1",
-                reason: PosixError::from_atom_str(&posix_str),
-            }))
+            Err(EprofClientError::FileRead(file_open_error_reason(
+                "eprof:log/1",
+                reason,
+            )))
         }
         _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:log/1",
             term: Box::new(reply),
         }),
+    }
+}
+
+fn file_open_error_reason(call: &'static str, reason: &str) -> FileError {
+    match reason {
+        "badarg" => FileError::BadArg { call },
+        "terminated" => FileError::Terminated { call },
+        "system_limit" => FileError::SystemLimit { call },
+        other => FileError::Posix {
+            call,
+            reason: PosixError::from_atom_str(other),
+        },
     }
 }
 
