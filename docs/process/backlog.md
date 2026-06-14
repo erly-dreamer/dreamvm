@@ -565,11 +565,31 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   old]` -> fallback `[v2 old, v1 permanent]`, with DREAM's `io_lib` `~tp`
   output byte-identical to C BEAM at each step,
   `crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`) are LANDED;
-  **remaining: R5-R7.** R5 (distributed-app load + `sync_nodes` startup
-  barrier) is next.
-- **Distributed applications** (failover / takeover). Architecture +
+  **R5a (distributed-app boot-time placement) is LANDED** -- `dreamvm_dist_ac`
+  implements the simplified `dist_take_control` / `find_start_node` rule
+  through the real AC `.beam` (controlled-app load + start round-trips, no
+  Rust AC hook), proven both branches in
+  `crates/dreamvm/tests/r5_dist_app_placement_probe.rs`. **Remaining:
+  R5b, R6, R7.**
+- **R5b -- distributed-app 2-daemon differential.** The full 2-live-daemon
+  `Cluster` boot with a `sys.config`-carried `{distributed,[{my_app,[n1,n2]}]}`
+  + `sync_nodes_mandatory`, asserting `my_app` runs on n1 only, differential
+  vs C BEAM (`application:which_applications/0`). Needs: (1) exclude
+  `{distributed,...}` apps from the pre-barrier `run_start_apps` auto-start
+  (`daemon_cmd.rs:1524`); (2) a post-barrier dist-app start pass (after
+  `wait_sync_nodes`, `daemon_cmd.rs:1824`, so dist_ac sees the connected
+  peers -- otherwise n2 elects itself a second primary pre-barrier); (3) a
+  tiny `dreamvm-cli cluster app-status <app>` RPC probe (model on `cluster
+  status`, `cluster_cmd.rs:284`); (4) a 2-daemon `Cluster` test +
+  `write_sys_config` variant (model on
+  `dreamvm-acceptance/tests/harness/mod.rs:255`); (5) the C BEAM oracle
+  (reproducible escript/erl, pinned OTP 29.0.1). Edits (1)/(2) touch the
+  daemon-boot region -- sequence after the in-flight EPMD-boot lane.
+- **Distributed applications** (failover / takeover, R6). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
-  (R5/R6); rides the already-landed global / net_kernel / erpc seams.
+  (R6); rides the already-landed global / net_kernel / erpc seams. R5a's
+  boot-time placement + `{distributed, Node}` standby-id tracking is the
+  foundation; R6 adds the cross-node `sync_dacs` agreement + takeover.
 - **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for

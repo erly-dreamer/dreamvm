@@ -38,12 +38,24 @@
 //! the seam: the seam check asserts `{nodedown, N1}` is delivered to the
 //! subscriber -- which is the prerequisite event for any dist_ac failover.
 //!
+//! ## Boot-time placement (R5a, LANDED)
+//!
+//! `dreamvm_dist_ac` now also implements the OTP boot-time placement rule (the
+//! simplified `dist_take_control` / `find_start_node`): at init it registers as
+//! each distributed app's controller via
+//! `application_controller:control_application/1`, and its
+//! `handle_info({ac_start_application_req, App}, S)` starts the app on the
+//! primary node only (the first reachable node in the configured list), leaving
+//! it loaded-not-running on a standby node. Proven by
+//! `crates/dreamvm/tests/r5_dist_app_placement_probe.rs` through the real AC.
+//!
 //! ## Remaining deferred work
 //!
 //! - Takeover on `{nodeup, Node}`: the skeleton stubs this; a full
 //!   implementation needs to track which apps were primary on the returned node.
 //! - Permission model (`permit_application`): not yet exposed.
-//! - `sync_dacs` start-up synchronisation with peer dist_ac instances.
+//! - `sync_dacs` start-up synchronisation with peer dist_ac instances (the
+//!   cross-node weight/`global:trans` agreement; R5b's 2-daemon differential).
 //!
 //! OTP references:
 //! - `lib/kernel/src/dist_ac.erl` (entire file; init/1, handle_info/nodedown,

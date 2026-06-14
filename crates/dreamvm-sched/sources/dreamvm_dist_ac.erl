@@ -27,11 +27,38 @@
 %%      deferred until the full distributed-app permission protocol is wired.
 %%      (OTP: `dist_ac.erl:941-945` -- `ac_takeover/4`.)
 %%
+%% ## Boot-time placement (R5a)
+%%
+%%   At init the controller performs the simplified `dist_take_control`: for each
+%%   distributed app it calls `application_controller:control_application/1`.
+%%   This registers dist_ac as the app's controller in the AC's `#state.control`
+%%   list, so when `application:ensure_all_started/1` later runs, the real
+%%   `application_controller.beam` routes the start through dist_ac (via
+%%   `cntrl/3` -> `{ac_start_application_req, AppName}`) instead of spawning the
+%%   starter itself (OTP `application_controller.erl:707`).
+%%
+%%   `handle_info({ac_start_application_req, AppName}, S)` then applies the
+%%   primary-node rule.  OTP picks the start node in `find_start_node/4`
+%%   (`dist_ac.erl:1067`): it walks the configured node list in order and returns
+%%   the FIRST node that is currently reachable and permitted (`{ok, Node}`); if
+%%   that node is the local node, dist_ac tells the AC `start_it`, otherwise the
+%%   app is left loaded-but-not-started on this (standby) node.  DREAM's simplified
+%%   form drops the weight/`global:trans` tie-break (it carries no `permissions`
+%%   env and treats every configured node as permitted): the primary is the first
+%%   node in the list that is reachable, where "reachable" is `Node =:= node()`
+%%   or `lists:member(Node, [node() | nodes()])`.  When the primary is the local
+%%   node we reply `{ac_start_application_reply, AppName, start_it}`; otherwise
+%%   `{ac_start_application_reply, AppName, not_started}` (AC marks it started-but-
+%%   not-running, OTP `application_controller.erl:1109`).
+%%
 %% ## What is deferred
 %%
-%%   - `dist_take_control` / `sync_dacs` startup synchronisation with peer nodes:
-%%     the full OTP dance requires `global:trans` + `dist_ac_new_node` message
-%%     exchange; the skeleton skips this and goes straight to running.
+%%   - `sync_dacs` cross-node start synchronisation (`global:trans` +
+%%     `dist_ac_new_node` exchange + weight tie-break): the placement here reads
+%%     the locally-visible node set rather than running the full distributed
+%%     agreement protocol.  The two-daemon boot ordering (the sync_nodes barrier
+%%     must connect peers before the distributed app starts so both nodes see the
+%%     same reachable set) is the R5b residual.
 %%   - Permission model (`permit_application`, `permit_only_loaded_application`):
 %%     DREAM does not yet expose these; they are no-op stubs.
 %%   - Takeover on `{nodeup, Node}`: sends no message for now.  A full
@@ -127,6 +154,12 @@ init([]) ->
     end,
     if
         Appls =/= [] ->
+            %% Simplified `dist_take_control` (OTP `dist_ac.erl:1378`): register
+            %% dist_ac as the controller of every distributed app so the real
+            %% `application_controller` routes its start through us rather than
+            %% spawning the starter itself.  OTP's dist_take_control calls
+            %% `application_controller:control_application(AppName)` per app.
+            dist_take_control(Appls),
             %% Subscribe to node-up/down events.
             %% OTP: `dist_ac.erl:292` -- `ok = net_kernel:monitor_nodes(true)`.
             ok = net_kernel:monitor_nodes(true);
@@ -140,6 +173,81 @@ handle_call(_Req, _From, S) ->
 
 handle_cast(_Msg, S) ->
     {noreply, S}.
+
+%% handle_info({ac_load_application_req, AppName}, State) -- load acknowledgement.
+%%
+%% When dist_ac controls an app, the real `application_controller`'s
+%% `load_application` handler waits for dist_ac to acknowledge the load before
+%% replying to `application:load/1` (OTP `application_controller.erl:669` ->
+%% `:1095`-area `ac_load_application_reply` handler).  OTP's dist_ac does its
+%% per-app node bookkeeping in `load/2` then replies `ok`
+%% (`dist_ac.erl:400-403`).  DREAM's simplified controller already captured the
+%% node set from the `kernel:distributed` env at init, so it just acknowledges:
+%% the placement decision is made later, at the start request.
+handle_info({ac_load_application_req, AppName}, S) ->
+    ?AC ! {ac_load_application_reply, AppName, ok},
+    {noreply, S};
+
+%% handle_info({ac_application_unloaded, AppName}, State) -- unload notice.
+%%
+%% OTP `dist_ac.erl:405-407`: drop the app's local run state.  DREAM keeps the
+%% appl record (the node set is static config); reset its id so a later reload +
+%% start re-runs placement cleanly.
+handle_info({ac_application_unloaded, AppName}, S) ->
+    NAppls = case lists:keyfind(AppName, #appl.name, S#state.appls) of
+        #appl{} = Appl ->
+            lists:keyreplace(AppName, #appl.name, S#state.appls,
+                             Appl#appl{id = undefined});
+        false ->
+            S#state.appls
+    end,
+    {noreply, S#state{appls = NAppls}};
+
+%% handle_info({ac_start_application_req, AppName}, State) -- boot-time placement.
+%%
+%% The real `application_controller`, seeing the app is controlled by dist_ac
+%% (`cntrl/3`, OTP `application_controller.erl:707`), forwards the start request
+%% here instead of spawning the starter itself.  We decide whether THIS node is
+%% the primary start node for the app and reply accordingly:
+%%
+%%   start_it     -- this node is the first reachable node in the list; the AC
+%%                   should start the app locally (OTP `:1101` ->
+%%                   `spawn_starter`).
+%%   not_started  -- another node is the primary (or no reachable node yet); the
+%%                   AC marks the app `started` but not `running`, leaving it
+%%                   loaded on this standby node (OTP `:1109`).
+%%
+%% OTP equivalent: `handle_info({ac_start_application_req, AppName}, S)` ->
+%% `start_appl/3` -> `start_distributed/6` -> `find_start_node/4` (`dist_ac.erl:409,
+%% 788, 823, 1067`).  The simplified rule (no weight tie-break, no `global:trans`)
+%% is documented in the module header.
+handle_info({ac_start_application_req, AppName}, S) ->
+    case lists:keyfind(AppName, #appl.name, S#state.appls) of
+        #appl{nodes = Nodes} = Appl ->
+            NId = case find_start_node(flat_nodes(Nodes)) of
+                {ok, Node} when Node =:= node() ->
+                    ?AC ! {ac_start_application_reply, AppName, start_it},
+                    local;
+                {ok, Node} ->
+                    %% Another node is the primary: stay standby.  Record the
+                    %% primary in the appl id so a later {nodedown, Node} can
+                    %% trigger failover (OTP marks id = {distributed, Node}).
+                    ?AC ! {ac_start_application_reply, AppName, not_started},
+                    {distributed, Node};
+                not_started ->
+                    %% No reachable node in the list yet; leave it loaded.
+                    ?AC ! {ac_start_application_reply, AppName, not_started},
+                    Appl#appl.id
+            end,
+            NAppls = lists:keyreplace(AppName, #appl.name, S#state.appls,
+                                      Appl#appl{id = NId}),
+            {noreply, S#state{appls = NAppls}};
+        false ->
+            %% Not a distributed app we control (should not happen since the AC
+            %% only routes controlled apps here).  Tell the AC to proceed.
+            ?AC ! {ac_start_application_reply, AppName, start_it},
+            {noreply, S}
+    end;
 
 %% handle_info({nodedown, Node}, State) -- failover on peer disconnect.
 %%
@@ -238,6 +346,61 @@ dist_check([_ | T]) ->
     dist_check(T);
 dist_check([]) ->
     [].
+
+%% dist_take_control/1 -- register dist_ac as controller of each distributed app.
+%%
+%% OTP `dist_ac.erl:1378-1381`:
+%%   dist_take_control(Appls) ->
+%%     foreach(fun(#appl{name = AppName}) ->
+%%       application_controller:control_application(AppName)
+%%     end, Appls).
+%%
+%% Each call adds `{AppName, self()}` to the AC's `#state.control` list (OTP
+%% `application_controller.erl:946`), so `cntrl/3` later forwards the app's
+%% start request to dist_ac.
+dist_take_control(Appls) ->
+    lists:foreach(
+        fun(#appl{name = AppName}) ->
+            application_controller:control_application(AppName)
+        end,
+        Appls
+    ).
+
+%% find_start_node/1 -- simplified `find_start_node` primary selection.
+%%
+%% OTP `dist_ac.erl:1067-1084` walks the configured node list in order and
+%% returns the first node that is a member of `AllNodes` (the reachable +
+%% permitted set).  DREAM's simplified form treats every configured node as
+%% permitted (no `permissions` env) and "reachable" as `Node =:= node()` or a
+%% currently-connected peer (`lists:member(Node, nodes())`).  The first such
+%% node in list order is the primary; `not_started` if none is reachable yet.
+%%
+%% Returns `{ok, Node}` | `not_started`.
+find_start_node([Node | Rest]) ->
+    case is_reachable(Node) of
+        true -> {ok, Node};
+        false -> find_start_node(Rest)
+    end;
+find_start_node([]) ->
+    not_started.
+
+%% A node counts as reachable if it is us or a currently-connected peer.
+is_reachable(Node) ->
+    Node =:= node() orelse lists:member(Node, nodes()).
+
+%% flat_nodes/1 -- flatten a dist node list that may contain `{N1, N2, ...}`
+%% equal-preference groups into a plain ordered node list.
+%%
+%% OTP `dist_ac.erl` `flat_nodes/1`: groups expressed as tuples are flattened
+%% in order.  DREAM applies the same flattening so a config like
+%% `[n1, {n2, n3}]` yields `[n1, n2, n3]`.
+flat_nodes(Nodes) when is_list(Nodes) ->
+    lists:flatmap(
+        fun(N) when is_atom(N) -> [N];
+           (Group) when is_tuple(Group) -> tuple_to_list(Group)
+        end,
+        Nodes
+    ).
 
 %% restart_appls/1 -- schedule a failover start for each app in the list.
 %%

@@ -170,8 +170,25 @@ R-series sequencing:
    (`crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`). R4 also
    surfaced (filed separately, NOT folded in) that `io:format/3` to a
    non-raw `file:open` device mis-routes to stdout while the
-   `file_io_server` device stays deferred. **R5 (distributed-app load +
-   `sync_nodes` startup barrier) is next.** R2
+   `file_io_server` device stays deferred. **R5a (distributed-app
+   boot-time placement) is LANDED; R5b (the 2-daemon differential) is the
+   tracked residual.** R5a put the simplified `dist_take_control` /
+   `find_start_node` rule in `dreamvm_dist_ac.erl`: at init it registers as
+   each `{distributed,...}` app's controller via
+   `application_controller:control_application/1`, and its
+   `ac_start_application_req` handler starts the app on the primary node
+   only (the first reachable node in the configured list), leaving it
+   loaded-not-running on a standby node. It rides the real AC `.beam`
+   controlled-app protocol (load + start round-trips) with NO Rust AC hook;
+   proven both branches through the real AC in
+   `crates/dreamvm/tests/r5_dist_app_placement_probe.rs` (OTP rule cited
+   `dist_ac.erl:1067`). R5b (the 2-live-daemon `which_applications`
+   differential vs C BEAM) is residual because the daemon auto-starts the
+   distributed app pre-`wait_sync_nodes`; it needs the dist-app start moved
+   after the barrier + an `app-status` RPC probe + the sys.config 2-daemon
+   harness + the C BEAM oracle, and those daemon-boot edits sequence after
+   the in-flight EPMD-boot lane (see the design doc R5 entry). **R6
+   (distributed-app failover + takeover) is next.** R2
    proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns

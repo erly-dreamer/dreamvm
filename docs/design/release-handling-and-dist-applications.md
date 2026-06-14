@@ -704,11 +704,65 @@ hand-authored term literals.
     `file:write_file/2` (a working DREAM BIF), isolating R4's gate from
     the gap. Filed under the `file_io_server` / Chain A backlog
     (`io:format/3` to a non-raw file device).
-- **R5 -- distributed-app load + `sync_nodes` startup barrier.**
-  `dist_ac.beam` + `kernel_config.beam` boot a 2-node cluster with
-  `sync_nodes_mandatory` and a `{distributed, ...}` app. *Gate:* the app
-  starts on the primary node only, after the barrier, matching C BEAM.
-  Consumes the global / net_kernel / erpc seams (already landed).
+- **R5 -- distributed-app load + `sync_nodes` startup barrier. R5a LANDED;
+  R5b residual.**
+  - **R5a -- boot-time placement. LANDED.** `dreamvm_dist_ac` now implements
+    the simplified `dist_take_control` / `find_start_node` placement: at init
+    it calls `application_controller:control_application/1` for every
+    `{distributed, App, [Nodes]}` app (registering itself as the app's
+    controller, OTP `dist_ac.erl:1378`), and its
+    `handle_info({ac_start_application_req, App}, S)` applies the primary-node
+    rule. *The OTP rule matched (verified against source):* `find_start_node/4`
+    (`dist_ac.erl:1067`) walks the configured node list in order and returns the
+    FIRST node in `AllNodes` (reachable + permitted); the local node starts the
+    app iff it is that node, otherwise the app is left loaded-but-not-running on
+    the standby node. DREAM's simplified form drops the weight tie-break +
+    `global:trans` (no `permissions` env; every configured node is permitted)
+    and treats "reachable" as `Node =:= node() orelse lists:member(Node,
+    nodes())`. Primary -> dist_ac replies `start_it` (OTP
+    `application_controller.erl:1101`); standby -> `not_started` (OTP `:1109`,
+    the AC marks the app started-but-not-running). The full controlled-app
+    round-trip rides the real AC `.beam`: `dist_take_control` also makes the AC
+    route the load through dist_ac (`ac_load_application_req` ->
+    `ac_load_application_reply`, OTP `application_controller.erl:665` /
+    `dist_ac.erl:400`), which dist_ac now acknowledges.
+    - *Where the logic lives:* entirely in `dreamvm_dist_ac.erl` (the OTP-shaped
+      home -- it already had the config + monitor_nodes). **No AC hook in
+      `application.rs` was needed:** the real `application_controller.beam`'s
+      `cntrl/3` already routes controlled apps to dist_ac, so
+      `start_application` (`application.rs:410`) is byte-identical for
+      non-distributed apps. The `.beam` fixture was regenerated via
+      `cargo xtask gen-fixtures` (provenance updated).
+    - *Proof (ADR 0008, real `.beam`, no mock):*
+      `crates/dreamvm/tests/r5_dist_app_placement_probe.rs` boots the real AC +
+      kernel in-VM, starts `dreamvm_dist_ac` seeded with `kernel:distributed`,
+      loads + starts `r5_dist_app` (committed `.erl` -> `.beam`), and asserts
+      both branches through the real AC <-> dist_ac protocol: primary node
+      (`[node() | _]`) -> app in `which_applications/0` + `r5_dist_app_sup`
+      registered; standby node (no reachable listed node) -> app absent +
+      supervisor unbound, `application:start` still `ok`. This is the
+      single-node, deterministic placement proof.
+  - **R5b -- the 2-daemon differential. RESIDUAL (tracked).** The full
+    2-live-daemon `Cluster` boot with a `sys.config`-carried `{distributed,
+    [{my_app,[n1,n2]}]}` + `sync_nodes_mandatory`, asserting `my_app` runs on
+    n1 only, differential against C BEAM (`application:which_applications/0`).
+    *The remaining work + its blocker:* in the daemon boot path,
+    `run_start_apps` auto-starts the distributed app (`daemon_cmd.rs:1524`)
+    BEFORE the `wait_sync_nodes` barrier (`daemon_cmd.rs:1824`). For
+    deterministic 2-node placement the distributed app must start AFTER the
+    barrier so dist_ac sees the connected peers (otherwise n2 sees only itself
+    pre-barrier and `find_start_node` wrongly elects n2 as a second primary).
+    R5b therefore needs: (1) exclude `{distributed,...}` apps from the
+    pre-barrier `run_start_apps` auto-start; (2) add a post-barrier dist-app
+    start pass; (3) a tiny `dreamvm-cli cluster app-status <app>` RPC probe
+    (model on `cluster status`, `cluster_cmd.rs:284` -- `rpc:call(application,
+    which_applications, [])`); (4) a 2-daemon `Cluster` test + a
+    `write_sys_config` variant (model on
+    `dreamvm-acceptance/tests/harness/mod.rs:255`); (5) the C BEAM oracle
+    (reproducible escript/erl on pinned OTP 29.0.1, the way R3/R4 did). Edits
+    (1)/(2) land in the daemon boot region; sequence after the in-flight
+    EPMD-boot lane to avoid a contested-region collision. Consumes the global /
+    net_kernel / erpc seams (already landed).
 - **R6 -- distributed-app failover + takeover.** Kill the primary node;
   verify failover to the next node in the list; bring the primary back;
   verify `release_handler`/`dist_ac` takeover. *Gate:* differential on
