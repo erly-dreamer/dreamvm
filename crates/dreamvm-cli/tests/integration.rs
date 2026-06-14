@@ -1288,6 +1288,72 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
     );
 }
 
+/// CB-3: `mix` symlink dispatch routes through `mix_erl_flags` (NOT clap).
+///
+/// When the binary is symlinked as `mix`, argv[0]-aware dispatch must route
+/// to `mix_erl_flags` -- i.e. `elixir -S mix <args>` -- rather than handing
+/// argv to clap (which would reject `-noshell` as an unrecognised argument and
+/// exit 2). This test does NOT boot Mix end-to-end (that hits the perf cliff);
+/// it proves the launcher WIRING: `-noshell` reaches the OTP flag parser, the
+/// daemon starts, and exits cleanly on SIGTERM.
+#[cfg(unix)]
+#[test]
+fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let mix_path = tmp.path().join("mix");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &mix_path).expect("create mix symlink");
+
+    let mut child = Command::new(&mix_path)
+        .args(["-noshell"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mix");
+
+    std::thread::sleep(Duration::from_millis(500));
+
+    if let Some(status) = child.try_wait().expect("try_wait") {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        panic!("mix exited prematurely with {status:?}.\nstderr: {stderr}");
+    }
+
+    let pid = child.id().to_string();
+    Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("mix did not exit within 5s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert!(
+        status.success(),
+        "mix -noshell must exit 0 on SIGTERM, got {status:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // `daemon --check` with [security] cookie_mode (#69)
 //

@@ -36,16 +36,17 @@ use std::process::ExitCode;
 /// `erl` is the only pure pass-through shim: its argv is OTP-flag-shaped
 /// already, so it routes straight into the OTP-flag parser.
 ///
-/// `erlc`, `escript`, `dialyzer`, `typer`, `elixir`, and `iex` are NOT in this
-/// set: each is a *launcher* that prepends a fixed flag prefix rather than
-/// passing argv straight through. `erlc` prepends `-mode minimal -boot
+/// `erlc`, `escript`, `dialyzer`, `typer`, `elixir`, `iex`, and `mix` are NOT
+/// in this set: each is a *launcher* that prepends a fixed flag prefix rather
+/// than passing argv straight through. `erlc` prepends `-mode minimal -boot
 /// no_dot_erlang -s erl_compile compile_cmdline -extra` ([`erlc_erl_flags`]);
 /// `escript` prepends `-noshell -boot no_dot_erlang -run escript start -extra`
 /// ([`escript_erl_flags`]); `elixir` prepends `-noshell -elixir_root <root>/lib
 /// -pa <root>/lib/elixir/ebin -s elixir start_cli -extra` ([`elixir_erl_flags`]);
 /// `iex` is `elixir` in interactive mode (`-user elixir +iex`,
-/// [`iex_erl_flags`]). Each dispatches via its flag-assembler ->
-/// [`daemon_cmd::run_as_erl`] in `main`.
+/// [`iex_erl_flags`]); `mix` is `elixir -S mix <args>` ([`mix_erl_flags`]).
+/// Each dispatches via its flag-assembler -> [`daemon_cmd::run_as_erl`] in
+/// `main`.
 const OTP_SHIM_NAMES: &[&str] = &["erl"];
 
 /// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
@@ -326,6 +327,31 @@ fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
+/// CB-3: assemble the `erl_flags` vector for a `mix` invocation -- `mix` is
+/// `elixir -S mix <args>` (the script-search form, which locates and runs the
+/// `mix` escript from Elixir's own archive).
+///
+/// Verified against the real Elixir `bin/mix` and `bin/elixir` launchers:
+///
+/// ```text
+/// ELIXIR_CLI_DRY_RUN=1 elixir -S mix --version
+/// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
+///     -s elixir start_cli -extra -S mix --version
+/// ```
+///
+/// `bin/mix` itself is a one-liner Elixir script (`Mix.CLI.main()`) invoked
+/// via the `#!/usr/bin/env elixir` shebang -- i.e. it is just `elixir -S mix`.
+/// The DREAM `mix` launcher therefore reuses `elixir_erl_flags` and injects
+/// `-S mix` ahead of the user's arguments, producing a flag vector identical
+/// to `elixir -S mix <user_args>`. No additional env vars or archive-path
+/// flags are needed; `elixir:start_cli/0` locates the `mix` escript via the
+/// `-S` search path the same way `bin/elixir` does.
+fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut args = vec!["-S".to_string(), "mix".to_string()];
+    args.extend(user_args);
+    elixir_erl_flags(args)
+}
+
 /// Shared `-elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin` prefix for the
 /// `elixir`/`iex` launchers. Returns an empty vector (no `-elixir_root`/`-pa`)
 /// when no Elixir install can be discovered; the resolver emits the diagnostic.
@@ -370,9 +396,9 @@ fn discover_elixir_root() -> Option<PathBuf> {
         return None;
     }
 
-    // The `elixir`/`iex` on PATH lives at `<root>/bin/<name>`. Resolve symlinks
-    // (mise shims, asdf), then walk `bin/<name>` -> `bin` -> `<root>`.
-    for name in ["elixir", "iex"] {
+    // The `elixir`/`iex`/`mix` on PATH lives at `<root>/bin/<name>`. Resolve
+    // symlinks (mise shims, asdf), then walk `bin/<name>` -> `bin` -> `<root>`.
+    for name in ["elixir", "iex", "mix"] {
         let Some(bin) = which_on_path(name) else {
             continue;
         };
@@ -390,7 +416,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
 
     eprintln!(
         "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset and \
-         no `elixir`/`iex` with a lib/elixir/ebin is on PATH). Set \
+         no `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH). Set \
          DREAM_ELIXIR_ROOT to an Elixir install root."
     );
     None
@@ -728,6 +754,20 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run the Mix build tool with Elixir's own runtime (CB-3).
+    ///
+    /// A faithful `mix`: equivalent to `elixir -S mix <args>` -- boots the
+    /// emulator with the same `-noshell -elixir_root ... -s elixir start_cli
+    /// -extra -S mix` prefix that `bin/elixir` produces and forwards the
+    /// user's Mix arguments verbatim. Per ADR 0012, DREAM runs Elixir's own
+    /// `.beam` set -- it does not reimplement Mix. Equivalent to invoking the
+    /// `mix` symlink to `dream`.
+    Mix {
+        /// The Mix arguments, forwarded verbatim after `-S mix` (e.g. `test`,
+        /// `compile`, `deps.get`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -757,9 +797,10 @@ enum InspectWhat {
 
 fn main() -> ExitCode {
     // argv[0]-aware OTP-compat dispatch: when the binary is invoked as `erl`,
-    // `iex`, `elixir`, or `mix` (via a symlink), bypass clap subcommands and
-    // feed the entire argv into the OTP-style flag parser that the `daemon`
-    // subcommand already uses for its `-- ERL_FLAGS...` trailing tokens.
+    // `iex`, `elixir`, `mix`, or another OTP-shim name (via a symlink), bypass
+    // clap subcommands and route through the appropriate launcher or OTP-flag
+    // parser that the `daemon` subcommand already uses for its `-- ERL_FLAGS...`
+    // trailing tokens.
     //
     // Decision tree:
     //   - argv[0] basename in OTP_SHIM_NAMES -> OTP-compat parser, no clap
@@ -833,6 +874,16 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl(iex_erl_flags(user_args));
     }
 
+    // CB-3: `mix` launcher. Equivalent to `elixir -S mix <args>`: the `-S`
+    // script-search form locates Mix's escript via `elixir:start_cli/0`'s
+    // plain-arg reader. Verified against `ELIXIR_CLI_DRY_RUN=1 elixir -S mix`.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "mix"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(mix_erl_flags(user_args));
+    }
+
     if is_otp_shim_invocation() {
         // Recursion guard for interactive-shell OTP discovery: when a
         // shell-mode dreamvm queries the `erl` on PATH for
@@ -881,6 +932,7 @@ fn main() -> ExitCode {
         Command::Typer { args } => daemon_cmd::run_as_erl(typer_erl_flags(args)),
         Command::Elixir { args } => daemon_cmd::run_as_erl(elixir_erl_flags(args)),
         Command::Iex { args } => daemon_cmd::run_as_erl(iex_erl_flags(args)),
+        Command::Mix { args } => daemon_cmd::run_as_erl(mix_erl_flags(args)),
     }
 }
 
@@ -1901,6 +1953,78 @@ mod unit_tests {
         assert_eq!(flags[0], "-noshell");
         assert_eq!(flags[1], "-boot");
         assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    // -- CB-3: mix launcher flag assembly --
+    //
+    // `mix` is `elixir -S mix <args>`: the flag vector is identical to
+    // `elixir_erl_flags(["-S", "mix"] + user_args)`. Verified against
+    // `ELIXIR_CLI_DRY_RUN=1 elixir -S mix --version` (see the `mix_erl_flags`
+    // doc-comment for the exact dry-run output).
+
+    #[test]
+    fn mix_is_not_a_passthrough_shim_name() {
+        // `mix` dispatches via a dedicated launcher (`mix_erl_flags`), not the
+        // pass-through `OTP_SHIM_NAMES` set -- it prepends the elixir flag
+        // prefix with `-S mix` injected ahead of the user's args.
+        assert!(!OTP_SHIM_NAMES.contains(&"mix"));
+    }
+
+    #[test]
+    fn mix_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        // `mix` inherits the elixir head: `-noshell -boot no_dot_erlang`.
+        let flags = mix_erl_flags(vec!["test".into()]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn mix_erl_flags_dispatches_start_cli() {
+        // `mix` is `elixir -S mix`, so it uses `start_cli` (not `-user elixir`).
+        let flags = mix_erl_flags(vec![]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+    }
+
+    #[test]
+    fn mix_erl_flags_injects_minus_s_mix_before_user_args() {
+        // `-S mix` is the script-search selector; it must appear immediately
+        // after `-extra` and before the user's Mix subcommand.
+        let flags = mix_erl_flags(vec!["test".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..extra + 3], &["-S", "mix"]);
+        assert_eq!(flags[extra + 3], "test");
+    }
+
+    #[test]
+    fn mix_erl_flags_user_args_forwarded_verbatim() {
+        // The user's Mix args reach `init:get_plain_arguments/0` unchanged after
+        // the injected `-S mix` selector.
+        let flags = mix_erl_flags(vec!["deps.get".into(), "--force".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["-S", "mix", "deps.get", "--force"]);
+    }
+
+    #[test]
+    fn mix_erl_flags_empty_user_args() {
+        // Bare `mix` (no subcommand) assembles the prefix with just `-S mix`.
+        let flags = mix_erl_flags(vec![]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["-S", "mix"]);
+    }
+
+    #[test]
+    fn mix_erl_flags_matches_elixir_erl_flags_with_s_mix_prefix() {
+        // `mix_erl_flags(args)` must be byte-equivalent to
+        // `elixir_erl_flags(["-S", "mix"] + args)` -- the canonical definition
+        // of `elixir -S mix`.
+        let user_args = vec!["compile".to_string(), "--warnings-as-errors".to_string()];
+        let via_mix = mix_erl_flags(user_args.clone());
+        let mut elixir_args = vec!["-S".to_string(), "mix".to_string()];
+        elixir_args.extend(user_args);
+        let via_elixir = elixir_erl_flags(elixir_args);
+        assert_eq!(via_mix, via_elixir);
     }
 
     // -- arg parser (pre-existing tests) --

@@ -434,16 +434,31 @@ surface is still future work.
 
 - **argv[0]-aware OTP-compat dispatch (#erl-1, v0.6).** When the binary
   is invoked under an OTP-shim name (`erl`, `iex`, `elixir`, `mix`) via a
-  filesystem symlink, `main.rs::is_otp_shim_invocation()` detects the
-  invocation and routes the entire argv to `daemon_cmd::run_as_erl`
-  instead of the clap subcommand parser.  All OTP-style flags (`+B`,
-  `-noshell`, `-pa`, `-run`, `-eval`, `-name`, etc.) are accepted without
-  a subcommand prefix.
+  filesystem symlink, argv[0]-aware dispatch routes through the appropriate
+  launcher rather than the clap subcommand parser. All OTP-style flags
+  (`+B`, `-noshell`, `-pa`, `-run`, `-eval`, `-name`, etc.) are accepted
+  without a subcommand prefix.
 
-  The routing decision is purely based on argv[0] basename: if it matches
-  one of the OTP-shim names, skip clap; otherwise run clap as normal.
-  This keeps the `dreamvm-cli daemon ...` / `dreamvm-cli run ...` operator
-  surface completely unchanged.
+  Launcher chain:
+  - `erl` -- pure pass-through shim (`OTP_SHIM_NAMES`); routes entire argv
+    to `daemon_cmd::run_as_erl`.
+  - `erlc` -- dedicated launcher (`erlc_erl_flags`): prepends `-noinput
+    -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra`.
+  - `escript` -- dedicated launcher (`escript_erl_flags`): prepends
+    `-noshell -boot no_dot_erlang -run escript start -extra`.
+  - `dialyzer` -- dedicated launcher (`dialyzer_erl_flags`): prepends
+    `-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra`.
+  - `typer` -- dedicated launcher (`typer_erl_flags`): prepends `-noinput
+    -boot no_dot_erlang -run typer start -extra`.
+  - `elixir` -- dedicated launcher (`elixir_erl_flags`): prepends `-noshell
+    -boot no_dot_erlang -elixir_root <root>/lib -pa <root>/lib/elixir/ebin
+    -s elixir start_cli -extra`.
+  - `iex` -- dedicated launcher (`iex_erl_flags`): the interactive variant
+    (`-user elixir +iex`).
+  - `mix` -- dedicated launcher (`mix_erl_flags`): `elixir -S mix <args>`,
+    i.e. `elixir_erl_flags(["-S", "mix"] + user_args)`. Byte-equivalent to
+    the real `bin/elixir -S mix` invocation (verified via
+    `ELIXIR_CLI_DRY_RUN=1`).
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm-cli`) for

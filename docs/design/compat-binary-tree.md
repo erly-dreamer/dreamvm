@@ -87,7 +87,7 @@ below is cited to the actual `dreamvm-cli` source.
 | release-layout discovery | **DONE** | `release_layout.rs` (`start_erl.data` parse, `autodetect_release_root`, sys.config/vm.args resolution; OTP `erlexec.c::get_start_erl_data` cited). |
 | `.erlang` startup file | **PARTIAL** | `read_erlang_startup_file` (`daemon_cmd.rs:2620`) is a stub on the lazy-load path: stdlib not preloaded, so `c:erlangrc/0` would `{error,nofile}`. The `.boot`-path case works for free (the script ends with `{apply,{c,erlangrc,[]}}`). Blocked on eager-stdlib (Chain C). |
 | `elixir`/`iex` launcher | **DONE (launcher + code path)** | `elixir`/`iex` are now dedicated launchers (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through `OTP_SHIM_NAMES` members. `elixir` assembles `-noshell -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli -extra <args>`; `iex` is the `-user elixir +iex` interactive variant. `discover_elixir_root` resolves `<root>` (`DREAM_ELIXIR_ROOT` or the `elixir`/`iex` on PATH). `-elixir_root` is honoured via `init:get_argument` (`elixir:start/2` `code:add_pathsa`'s the sibling eex/iex/logger/mix ebins), and `configure_code_path` brings kernel/stdlib onto the path for the Elixir `-noshell` launch. Boot reachability: see CB-3 below. |
-| `mix` shim | **PARTIAL** | `mix` is `elixir -S mix`; not yet a dedicated launcher (follow-up after CB-3 boot lands). |
+| `mix` launcher | **DONE (launcher wiring)** | `mix` is a dedicated launcher (`main.rs::mix_erl_flags`), NOT a pass-through `OTP_SHIM_NAMES` member. Assembles `elixir_erl_flags(["-S", "mix"] + user_args)` -- byte-equivalent to `elixir -S mix <args>` (verified via `ELIXIR_CLI_DRY_RUN=1`). Basename dispatch + `dream mix` subcommand both route through `mix_erl_flags`. Boot end-to-end is throughput-constrained (same perf cliff as `elixir`/`iex` CB-3). |
 | `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
 | EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
 | `erlc` | **DONE (compiles end-to-end)** | `dream erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
@@ -445,8 +445,8 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
      `&Term` and clones; should take `Term` by move); (2) `eval_operand`
      bounds-check elision for the hot register-read path.
    No launcher, code-path, or BIF gap remains; the wall is throughput only.
-   After that: un-ignore the DoD test, then add the `mix` launcher
-   (`elixir -S mix`) and the `iex -S mix` flow.
+   After that: un-ignore the DoD test. The `mix` launcher (`elixir -S mix`)
+   is **DONE** (wiring landed; boot is throughput-constrained).
    *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6 acceptance
    first-day flow).
 

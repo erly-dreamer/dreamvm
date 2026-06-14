@@ -631,9 +631,9 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   `application:ensure_all_started(elixir)`, then hits the dispatch/memory
   cliff (OOM-aborts in ~2s under a 3 GB cap -- same root as rebar3 ~90s /
   typer ~10 GB). **CB-3 next step = the dispatch-loop perf lever** (no
-  launcher/code-path/BIF gap remains on the boot path); then un-ignore
-  `dream_elixir_io_puts_matches_system` + add the `mix` launcher (`elixir -S
-  mix`). Unblocks `iex -S mix` / `mix test` / `mix release`.
+  launcher/code-path/BIF gap remains on the boot path; `mix` launcher DONE);
+  then un-ignore `dream_elixir_io_puts_matches_system`.
+  Unblocks `iex -S mix` / `mix test` / `mix release`.
   **Dispatch lever 1 LANDED (cross-module call resolution O(n)->O(1)):**
   every `call_ext` / `call_ext_only` / `apply` / `apply_last` resolved its
   target MFA by an O(functions) linear scan of the target module on EVERY
