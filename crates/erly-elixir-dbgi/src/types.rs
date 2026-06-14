@@ -12,9 +12,10 @@ use erly_symbols::Atom;
 /// Produced by [`crate::parse_module`] from the `metadata` map and `specs`
 /// list that `erly_beam_format::DebugInfo::Elixir` surfaces.
 ///
-/// All 13 keys produced by the Elixir compiler's module-map construction in
-/// `elixir_module.erl:209-223` are surfaced. Keys with complex internal shapes
-/// (see field docs) are carried as raw `Term`.
+/// Surfaces all 13 keys produced by the Elixir compiler's module-map
+/// construction in `elixir_module.erl:209-223`, plus the sibling Dbgi
+/// `version` and decoded declarations from the sibling `specs` term. Keys
+/// with complex internal shapes (see field docs) are carried as raw `Term`.
 #[derive(Debug)]
 pub struct ElixirDbgi {
     /// The BEAM module atom (e.g. `Elixir.MyApp.Server`). The mangled form

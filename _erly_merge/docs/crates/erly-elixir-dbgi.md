@@ -102,7 +102,9 @@ References:
 pub fn parse_module(metadata: Term, specs: Term, version: Atom)
     -> Result<ElixirDbgi, DbgiError>;
 
-// All 13 keys from elixir_module.erl:209-223 are surfaced.
+// Surfaces all 13 ModuleMap keys from elixir_module.erl:209-223, plus the
+// sibling Dbgi `version` and decoded declarations from the sibling `specs`
+// term.
 pub struct ElixirDbgi {
     pub module: Atom,              // e.g. Elixir.A.B.C
     pub version: Atom,             // :elixir_v1
