@@ -242,7 +242,7 @@ this crate; neither requires that this crate know about their runtimes.
       call/cast/info/sys routing, all reply variants including
       `StopNoReply` and `Defer`.
 - [x] Dispatch-internals unit tests (`tests/dispatch_internals.rs`,
-      12 tests): direct coverage of `outcome_from_*` mappers and
+      14 tests): direct coverage of `outcome_from_*` mappers and
       `classify` -- each `SubstrateEvent` variant mapped to the
       expected `Dispatch`, each reply variant mapped to the expected
       `Outcome`.

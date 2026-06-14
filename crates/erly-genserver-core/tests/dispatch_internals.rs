@@ -37,6 +37,13 @@ fn test_envelope() -> GenCallEnvelope {
     }
 }
 
+fn assert_mref_tag(tag: &GenCallTag, expected: &Ref) {
+    match tag {
+        GenCallTag::Mref(actual) => assert_eq!(actual, expected),
+        GenCallTag::Alias(actual) => panic!("expected Mref tag, got Alias({actual:?})"),
+    }
+}
+
 fn normal() -> Term {
     Term::Atom(Atom::known("normal"))
 }
@@ -48,6 +55,31 @@ fn ok() -> Term {
 // ---------------------------------------------------------------------------
 // outcome_from_call_reply tests
 // ---------------------------------------------------------------------------
+
+/// CallReply::Reply propagates envelope, reply, and state into Outcome::Reply.
+#[test]
+fn outcome_from_call_reply_reply_carries_envelope_and_reply() {
+    let envelope = test_envelope();
+    let reply = CallReply::Reply {
+        reply_term: ok(),
+        state: 11u32,
+    };
+    let outcome = outcome_from_call_reply(reply, envelope.clone());
+    match outcome {
+        Outcome::Reply {
+            envelope: env,
+            reply_term,
+            state,
+        } => {
+            assert_eq!(env.from_pid, envelope.from_pid, "from pid propagated");
+            assert_mref_tag(&env.tag, &tag_ref());
+            assert_eq!(env.request, envelope.request, "request propagated");
+            assert_eq!(reply_term, ok());
+            assert_eq!(state, 11u32);
+        }
+        _ => panic!("expected Outcome::Reply"),
+    }
+}
 
 /// CallReply::Stop propagates reply, reason, and state into StopWithReply.
 #[test]
@@ -151,6 +183,33 @@ fn outcome_from_sys_reply_ignore_no_envelope() {
     let tag = GenCallTag::Mref(tag_ref());
     let outcome = outcome_from_sys_reply(reply, pid, tag);
     assert!(matches!(outcome, Outcome::Continue(0u32)));
+}
+
+/// SysReply::Reply reconstructs the reply envelope from the sys call fields.
+#[test]
+fn outcome_from_sys_reply_reply_reconstructs_envelope() {
+    let reply = SysReply::Reply {
+        reply_term: ok(),
+        state: 19u32,
+    };
+    let pid = caller_pid();
+    let expected_tag = tag_ref();
+    let tag = GenCallTag::Mref(expected_tag.clone());
+    let outcome = outcome_from_sys_reply(reply, pid.clone(), tag);
+    match outcome {
+        Outcome::SysReply {
+            envelope,
+            reply_term,
+            state,
+        } => {
+            assert_eq!(envelope.from_pid, pid);
+            assert_mref_tag(&envelope.tag, &expected_tag);
+            assert_eq!(envelope.request, Term::Nil);
+            assert_eq!(reply_term, ok());
+            assert_eq!(state, 19u32);
+        }
+        _ => panic!("expected Outcome::SysReply"),
+    }
 }
 
 // ---------------------------------------------------------------------------
