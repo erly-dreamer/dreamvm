@@ -99,6 +99,20 @@
 //!     (`put_new_existing_different_value_raises_badarg`,
 //!     `get1_absent_key_raises_badarg` -- the harness is value-only). The
 //!     aggregate sweep runs `verify_persistent_term_oracle` in verify-only mode.
+//!   - `gen-counters-oracle`  (counters_oracle.toml) -- PARTIAL regenerator via
+//!     the `otp_expr` harness. A `counters` ref is opaque, so each driveable
+//!     entry's `otp_expr` constructs a fresh counter array, mutates it (add /
+//!     sub / put), and projects a deterministic scalar (a cell value via get/2,
+//!     or `size` / `maps:size` of info/1); the generator authors every
+//!     `expected_value` from OTP via `dream_oracle_fmt:fmt/1`. Covers new/2 (both
+//!     `[atomics]` and `[write_concurrency]` kinds + `[]` default), get / add /
+//!     sub / put (negative deltas + 64-bit two's-complement wraparound), and
+//!     info/1 (backend-specific map shape). Curated carve-outs: the two `info/1`
+//!     `memory` entries (representation-dependent byte count, not a reproducible
+//!     scalar -- the consuming test asserts non-negative-integer only) and the
+//!     four `expected_exception` entries (out-of-range index / non-counter ref
+//!     raise `badarg`; the harness is value-only). The aggregate sweep runs
+//!     `verify_counters_oracle` in verify-only mode.
 //!   - `gen-ets-oracle`       (ets_oracle.toml) -- PARTIAL regenerator via the
 //!     `otp_expr` harness. Entries with `otp_expr` (value entries whose
 //!     `otp_verification` expression projects a single deterministic scalar) are
@@ -130,15 +144,9 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   counters, code_server, pg, application, logger.
+//!   code_server, pg, application, logger.
 //!
 //!   Genuine entanglement reasons (not "we haven't gotten to it"):
-//!   - `counters` / `time_bifs`: no TOML oracle file; the behavioural proof
-//!     lives directly in the consuming Rust tests (`counters_bifs.rs`,
-//!     `time_bifs.rs`). Converting to a full regenerator would require inventing
-//!     a TOML schema AND rewriting the consuming tests -- the value is low since
-//!     all deterministic cases are already exact-value spot-checked. Remain
-//!     spot-check by design.
 //!   - `code_server`, `pg`, `application`, `logger`: require live OTP
 //!     application state (gen_server / pg scopes / kernel) that is not
 //!     reconstructable from a per-entry headless expression. Remain
@@ -193,6 +201,7 @@ pub use bif::gen_bif_oracle;
 pub(crate) use bif::verify_bif_oracle;
 pub use code_server::gen_code_server_oracle;
 pub use counters::gen_counters_oracle;
+pub(crate) use counters::verify_counters_oracle;
 pub use crypto::gen_crypto_oracle;
 pub(crate) use crypto::verify_crypto_oracle;
 pub use distribution::gen_distribution_oracle;

@@ -1529,14 +1529,33 @@ direction already settled.
     consuming zlib_oracle.rs tests pass (7/7). zlib is the first binary-
     output oracle converted (crypto uses hex round-trip; zlib writes raw
     hex directly from OTP binary output).
-  - REMAINING (genuinely-entangled spot-check by design): counters,
-    persistent_term, code_server, ets, pg, application, logger. Specific
-    entanglement reasons documented in `crates/xtask/src/oracle/mod.rs`
-    (spot-check generators section). The xtask oracle module doc carries
-    the live regenerator-vs-spot-check inventory. The `oracle_tag` ->
-    `otp_expr` harness is available for future migrations when/if the
-    entanglement is resolved (e.g., a headless persistent_term harness
-    that runs the full put/get/erase chain in one expression).
+  - RESOLVED (counters): `gen-counters-oracle` is now a PARTIAL regenerator
+    via the `otp_expr` harness (counters_oracle.toml, NEW). A `counters` ref
+    is opaque, so each driveable entry's `otp_expr` constructs a fresh
+    counter array, mutates it (add/sub/put), and projects a deterministic
+    scalar (a cell value via get/2, or `size` / `maps:size` of info/1); the
+    generator authors every `expected_value` from OTP via
+    `dream_oracle_fmt:fmt/1`. Covers new/2 (both `[atomics]` and
+    `[write_concurrency]` kinds + `[]` default), get/add/sub/put (negative
+    deltas + 64-bit two's-complement wraparound, verified against OTP), and
+    info/1 backend-specific map shape (20 otp_expr entries). Curated
+    carve-outs (6): the two info/1 `memory` entries
+    (representation-dependent byte count -- consuming test asserts
+    non-negative-integer only) and the four `badarg` exception entries
+    (out-of-range index / non-counter ref; harness is value-only). NEW
+    consuming test `tests/counters_oracle.rs` maps each `oracle_tag` to the
+    equivalent `BifTable` call sequence (real `Repr::Resource`, no mocking)
+    and asserts DREAM matches the OTP-authored values (26/26 entries).
+    Byte-stable (two runs identical); `verify_counters_oracle` wired into
+    `gen-all-oracles` in verify-only mode. The pre-existing `counters_bifs.rs`
+    unit tests (shape validation + cost registration) are retained as
+    complementary coverage.
+  - REMAINING (genuinely-entangled spot-check by design): code_server, pg,
+    application, logger. Specific entanglement reasons documented in
+    `crates/xtask/src/oracle/mod.rs` (spot-check generators section). The
+    xtask oracle module doc carries the live regenerator-vs-spot-check
+    inventory. The `oracle_tag` -> `otp_expr` harness is available for
+    future migrations when/if the entanglement is resolved.
   - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
     `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
     `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`

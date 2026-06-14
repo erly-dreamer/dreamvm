@@ -1,229 +1,278 @@
-//! `gen-counters-oracle` subcommand: spot-check the v0.5 B4 `counters:*` and
-//! `erlang:` time / `unique_integer` BIFs against the pinned OTP toolchain.
+//! `gen-counters-oracle` subcommand: regenerate the deterministic subset of the
+//! committed `counters:*` BIF oracle by driving the pinned OTP over each entry's
+//! `otp_expr`, and read the curated subset through verbatim.
 //!
-//! # Why these BIFs share one oracle
+//! # The `otp_expr` harness
 //!
-//! Both land in `dreamvm-bif-erlang` in the same chunk (B4) because they block
-//! the Phoenix LiveView acceptance path: the HEEx engine hits `counters:*` on
-//! every render, and the LiveView `mount/3` hits `erlang:system_time/1` +
-//! `erlang:unique_integer/1`. This generator confirms the pinned OTP produces
-//! the values DREAM's implementations are pinned to.
+//! A `counters` ref is opaque, so every entry is fully isolated: a single
+//! Erlang expression `(fun() -> ... end)()` constructs a fresh counter array via
+//! `counters:new/2`, mutates it (add/sub/put), and projects a deterministic
+//! scalar -- a cell value via `get/2`, or a field of `info/1` (`size` /
+//! `maps:size`). These entries carry an `otp_expr`; the generator drives each
+//! through `erl -noshell` and authors `expected_value` from OTP's actual output
+//! via `dream_oracle_fmt:fmt/1`.
 //!
-//! # Spot-check policy
+//! # The curated carve-outs (no `otp_expr`)
 //!
-//! Like the other oracle generators (see `persistent_term.rs`), this runs
-//! representative `erl -noshell -eval` calls and asserts the output matches the
-//! committed expectation. It does NOT regenerate a TOML file; the behavioural
-//! proof lives in `dreamvm-bif-erlang/tests/{counters_bifs,time_bifs}.rs`, which
-//! re-check DREAM against these same OTP-pinned values on every run.
+//! - **`info/1` memory** (`info_atomics_memory`, `info_wc_memory`): the `memory`
+//!   field is a representation-dependent byte count (atomics array allocation
+//!   overhead differs build-to-build); not a reproducible scalar. The consuming
+//!   test asserts only that `memory` is a non-negative integer, matching OTP
+//!   returning an integer.
 //!
-//! The inherently-nondeterministic BIFs (`system_time`, `unique_integer`) are
-//! probed for *properties* (positivity, monotonicity, plausible range), not
-//! exact values -- exactly as the Rust tests assert.
+//! - **Exception entries** (`expected_exception`): out-of-range index and
+//!   non-counter ref raise `badarg`; the `otp_expr` harness is value-only.
+//!
+//! # What is preserved vs authored
+//!
+//! - **Authored from OTP**: every non-curated `expected_value`, rendered via
+//!   `dream_oracle_fmt:fmt/1`.
+//! - **Read through verbatim**: the file header, every per-entry comment block,
+//!   the entry skeletons (`name` / `function` / `arity` / `args` / `oracle_tag`
+//!   / `otp_expr` / `curated` / `curated_reason`), `[provenance].generated_at`,
+//!   and every curated entry in full.
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version};
+use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
 
+/// The committed counters oracle path, relative to the workspace root.
+const COUNTERS_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/counters_oracle.toml";
+
+/// A parsed oracle entry (the fields the generator needs to drive OTP +
+/// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
+struct CountersEntry {
+    name: String,
+    /// The canonical OTP expression: constructs a fresh counter ref, mutates
+    /// it, and projects a deterministic scalar. `None` for curated entries
+    /// (no `otp_expr` field in the TOML).
+    otp_expr: Option<String>,
+}
+
+impl CountersEntry {
+    /// True if this entry has no `otp_expr` (curated; read through verbatim).
+    fn curated(&self) -> bool {
+        self.otp_expr.is_none()
+    }
+}
+
+/// The whole committed oracle, used only to enumerate entries for the OTP drive.
+struct CountersFile {
+    entries: Vec<CountersEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<CountersFile, String> {
+    let value: toml::Value =
+        toml::from_str(committed).map_err(|e| format!("parsing committed counters oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed counters oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let otp_expr = raw
+            .get("otp_expr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(CountersEntry { name, otp_expr });
+    }
+    Ok(CountersFile { entries })
+}
+
+/// Regenerate the deterministic subset of the counters oracle TOML from the
+/// pinned OTP and write it.  Curated entries are read through.
 pub fn gen_counters_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_counters_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-counters-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed counters oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file.  Returns an error (describing the
+/// drift) if they differ, but never writes.  This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub(crate) fn verify_counters_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_counters_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-counters-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "counters oracle drift: regenerating from OTP {otp_version} produces a file that \
+             differs from the committed {}. Run `cargo xtask gen-counters-oracle` to refresh \
+             it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every non-curated entry and render the oracle TOML
+/// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
+/// but writes nothing -- both the write and verify paths build on this.
+fn build_counters_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = super::workspace_root()?;
+    let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
 
-    // --- counters: add/get accumulation ---
-    // OTP: counters.erl new/2 + add/3 + get/2; erl_bif_counters.c.
-    run_spot_check(
-        "counters add/get accumulate",
-        "R = counters:new(3, [atomics]), counters:add(R, 1, 10), \
-         counters:add(R, 1, 5), io:format(\"~p~n\", [counters:get(R, 1)]), halt(0).",
-        "15",
-        &otp_version,
-    )?;
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // --- counters: sub ---
-    run_spot_check(
-        "counters sub",
-        "R = counters:new(2, []), counters:sub(R, 2, 7), \
-         io:format(\"~p~n\", [counters:get(R, 2)]), halt(0).",
-        "-7",
-        &otp_version,
-    )?;
+    // Compile the canonical numeric term formatter (see compile_term_formatter).
+    let fmt_dir = compile_term_formatter()?;
 
-    // --- counters: put overwrite ---
-    run_spot_check(
-        "counters put overwrites",
-        "R = counters:new(1, []), counters:add(R, 1, 42), counters:put(R, 1, 100), \
-         io:format(\"~p~n\", [counters:get(R, 1)]), halt(0).",
-        "100",
-        &otp_version,
-    )?;
+    let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    // --- counters: 64-bit two's-complement wrap on overflow ---
-    // OTP: counters wrap around at overflow (counters.erl moduledoc).
-    run_spot_check(
-        "counters wrap at i64 overflow",
-        "R = counters:new(1, []), counters:put(R, 1, 16#7FFFFFFFFFFFFFFF), \
-         counters:add(R, 1, 1), io:format(\"~p~n\", [counters:get(R, 1)]), halt(0).",
-        "-9223372036854775808",
-        &otp_version,
-    )?;
-
-    // --- counters: out-of-range index is badarg ---
-    run_spot_check(
-        "counters out-of-range index badarg",
-        "R = counters:new(2, []), \
-         try counters:get(R, 3), io:format(\"no_error~n\") \
-         catch error:badarg -> io:format(\"badarg~n\") end, halt(0).",
-        "badarg",
-        &otp_version,
-    )?;
-
-    // --- counters:info atomics backend exposes min/max/size/memory ---
-    run_spot_check(
-        "counters info atomics keys",
-        "I = counters:info(counters:new(5, [atomics])), \
-         io:format(\"~p~n\", [{maps:get(size, I), maps:get(max, I), maps:get(min, I), is_integer(maps:get(memory, I))}]), halt(0).",
-        "{5,9223372036854775807,-9223372036854775808,true}",
-        &otp_version,
-    )?;
-
-    // --- counters:info write_concurrency backend: size + memory only ---
-    run_spot_check(
-        "counters info write_concurrency keys",
-        "I = counters:info(counters:new(5, [write_concurrency])), \
-         io:format(\"~p~n\", [{maps:get(size, I), maps:size(I), maps:is_key(min, I)}]), halt(0).",
-        "{5,2,false}",
-        &otp_version,
-    )?;
-
-    // --- convert_time_unit/3: exact flooring-division rounding ---
-    // OTP source: erlang.erl convert_time_unit/3.
-    run_spot_check(
-        "convert_time_unit positive scale-up",
-        "io:format(\"~p~n\", [erlang:convert_time_unit(1, second, millisecond)]), halt(0).",
-        "1000",
-        &otp_version,
-    )?;
-    run_spot_check(
-        "convert_time_unit positive floor",
-        "io:format(\"~p~n\", [erlang:convert_time_unit(1500, millisecond, second)]), halt(0).",
-        "1",
-        &otp_version,
-    )?;
-    run_spot_check(
-        "convert_time_unit negative floor (not truncate)",
-        "io:format(\"~p~n\", [erlang:convert_time_unit(-1500, millisecond, second)]), halt(0).",
-        "-2",
-        &otp_version,
-    )?;
-    run_spot_check(
-        "convert_time_unit native is 1e9 Hz",
-        "io:format(\"~p~n\", [erlang:convert_time_unit(1, second, native)]), halt(0).",
-        "1000000000",
-        &otp_version,
-    )?;
-
-    // --- system_time/1: plausible recent value (2020..2100 in seconds) ---
-    run_spot_check(
-        "system_time(second) plausible range",
-        "S = erlang:system_time(second), \
-         io:format(\"~p~n\", [S > 1577836800 andalso S < 4102444800]), halt(0).",
-        "true",
-        &otp_version,
-    )?;
-
-    // --- time_offset: integer in native units (DREAM reports 0; OTP reports an
-    // integer). We assert only that OTP returns an integer, since OTP's offset
-    // is nonzero and DREAM's single-node simplification is 0 -- a documented
-    // additive difference, not an oracle-pinned value. ---
-    run_spot_check(
-        "time_offset/1 is an integer",
-        "io:format(\"~p~n\", [is_integer(erlang:time_offset(second))]), halt(0).",
-        "true",
-        &otp_version,
-    )?;
-
-    // --- unique_integer([positive]): strictly positive ---
-    run_spot_check(
-        "unique_integer([positive]) is positive",
-        "io:format(\"~p~n\", [erlang:unique_integer([positive]) > 0]), halt(0).",
-        "true",
-        &otp_version,
-    )?;
-
-    // --- unique_integer([monotonic]): strictly increasing ---
-    run_spot_check(
-        "unique_integer([monotonic]) strictly increases",
-        "A = erlang:unique_integer([monotonic]), B = erlang:unique_integer([monotonic]), \
-         io:format(\"~p~n\", [B > A]), halt(0).",
-        "true",
-        &otp_version,
-    )?;
-
-    // --- unique_integer/0: uniqueness across two calls ---
-    run_spot_check(
-        "unique_integer/0 values differ",
-        "A = erlang:unique_integer(), B = erlang:unique_integer(), \
-         io:format(\"~p~n\", [A =/= B]), halt(0).",
-        "true",
-        &otp_version,
-    )?;
-
-    // --- unique_integer/1: bad modifier is badarg ---
-    run_spot_check(
-        "unique_integer([bogus]) is badarg",
-        "try erlang:unique_integer([bogus]), io:format(\"no_error~n\") \
-         catch error:badarg -> io:format(\"badarg~n\") end, halt(0).",
-        "badarg",
-        &otp_version,
-    )?;
-
-    eprintln!(
-        "gen-counters-oracle: all spot-checks passed against OTP {otp_version}:\n\
-         - counters:add/get/sub/put + 64-bit wrap + out-of-range badarg\n\
-         - counters:info backend-specific map shapes (atomics vs write_concurrency)\n\
-         - erlang:convert_time_unit/3 flooring rounding + native = 1e9 Hz\n\
-         - erlang:system_time/1 plausible range; time_offset/1 integer\n\
-         - erlang:unique_integer positivity / monotonicity / uniqueness / badarg"
-    );
-    eprintln!(
-        "gen-counters-oracle: behavioural proof lives in \
-         dreamvm-bif-erlang/tests/{{counters_bifs,time_bifs}}.rs, re-checked vs DREAM each run. \
-         See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    Ok((toml, otp_version, parsed.entries.len()))
 }
 
-fn run_spot_check(
-    label: &str,
-    erlang_expr: &str,
-    expected_stdout: &str,
-    otp_version: &str,
-) -> Result<(), String> {
-    let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", erlang_expr])
-        .output()
-        .map_err(|e| format!("spawning erl -noshell for {label}: {e}"))?;
+/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// program and record OTP's output keyed by the entry's *position* in the full
+/// entry list.  Positional (not name) keying is robust to any future duplicate
+/// `name` value and keeps the renderer's walk in lock-step with the captured map.
+fn drive_entries(
+    fmt_dir: &std::path::Path,
+    parsed: &CountersFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
+    let mut prog = String::new();
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if e.curated() {
+            continue;
+        }
+        let expr = e.otp_expr.as_deref().ok_or_else(|| {
+            format!(
+                "entry {:?}: non-curated entry has no otp_expr (the harness requires a \
+                 canonical OTP expression for every driveable entry; ADR 0008)",
+                e.name
+            )
+        })?;
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
+            idx = idx,
+            expr = expr,
+        ));
+    }
+    prog.push_str("halt(0).");
 
+    let out = Command::new("mise")
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-pa",
+            &fmt_dir.display().to_string(),
+            "-eval",
+            &prog,
+        ])
+        .output()
+        .map_err(|e| format!("spawning erl -noshell for counters oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "{label} erl -noshell failed (exit {}):\n{}",
+            "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if actual != expected_stdout {
-        return Err(format!(
-            "{label} failed: expected '{expected_stdout}', got '{actual}'\n\
-             The pinned OTP ({otp_version}) may not match the committed B4 behaviour."
-        ));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, term) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, term.to_string());
     }
-    Ok(())
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output.  The header, comment blocks,
+/// entry skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name).
+fn render_toml(
+    committed: &str,
+    parsed: &CountersFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line.  Each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && !entry.curated()
+            && trimmed.starts_with("expected_value = ")
+        {
+            let name = &entry.name;
+            let value = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

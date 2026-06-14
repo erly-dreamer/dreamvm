@@ -32,9 +32,16 @@
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode -- regenerate-in-memory + byte-compare, no
 //!                             write -- so it never dirties the worktree)
-//!   dreamvm-bif-erlang     -- gen-counters-oracle (counters:* + time/unique_integer
-//!                             BIFs; behavioural proof in
-//!                             tests/{counters_bifs,time_bifs}.rs, B4)
+//!   dreamvm-bif-erlang     -- gen-counters-oracle (counters_oracle.toml; PARTIAL
+//!                             regenerator -- drives each entry's otp_expr (fresh
+//!                             counter ref + mutate + deterministic scalar
+//!                             projection: a cell value via get/2, or size /
+//!                             maps:size of info/1) and authors expected_value
+//!                             from OTP. Curated: the two info/1 memory entries
+//!                             (representation-dependent byte count) and the four
+//!                             expected_exception entries (out-of-range index /
+//!                             non-counter ref -> badarg; harness is value-only).
+//!                             The aggregate sweep runs it in verify-only mode)
 //!   dreamvm-interp         -- gen-interp-oracle   (interp_oracle.toml; full
 //!                             regenerator -- loads each committed .beam fixture
 //!                             and evaluates Fixture:Function(Args). The
@@ -128,11 +135,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_jiffy_oracle,
-    gen_logger_oracle, gen_pg_oracle, verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle,
-    verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
-    verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle, verify_persistent_term_oracle,
-    verify_process_oracle, verify_zlib_oracle,
+    gen_application_oracle, gen_code_server_oracle, gen_jiffy_oracle, gen_logger_oracle,
+    gen_pg_oracle, verify_asn1_oracle, verify_bif_oracle, verify_counters_oracle,
+    verify_crypto_oracle, verify_ets_oracle, verify_exception_oracle, verify_gc_oracle,
+    verify_interp_oracle, verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle,
+    verify_persistent_term_oracle, verify_process_oracle, verify_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -170,10 +177,17 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // the aggregate sweep does not dirty the worktree. `gen-bif-oracle`
         // remains the real (writing) regenerator.
         ("gen-bif-oracle", "dreamvm-bif-erlang", verify_bif_oracle),
+        // verify-only: regenerates counters_oracle.toml in memory from OTP
+        // (driving each entry's otp_expr -- fresh counter ref + mutate + scalar
+        // projection) and compares byte-for-byte, never writes, so the aggregate
+        // sweep does not dirty the worktree. `gen-counters-oracle` remains the
+        // real (writing) regenerator. Curated entries (the two info/1 memory
+        // entries -- representation-dependent byte count -- and the four
+        // expected_exception entries) are read through verbatim.
         (
             "gen-counters-oracle",
             "dreamvm-bif-erlang",
-            gen_counters_oracle,
+            verify_counters_oracle,
         ),
         // verify-only: regenerates in memory from OTP (driving the committed
         // .beam fixtures) and compares byte-for-byte, never writes, so the

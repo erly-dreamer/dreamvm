@@ -13,10 +13,14 @@
 //!   per entry through the pinned OTP and rewrite the committed BIF oracle from
 //!   OTP's actual output. Process BIFs (oracle_tag) are the curated carve-out
 //!   (see ADR 0008).
-//! - `gen-counters-oracle` -- spot-check the v0.5 B4 `counters:*` and
-//!   `erlang:` time / `unique_integer` BIFs against the pinned OTP (add/get/
-//!   sub/put + 64-bit wrap, info map shapes, convert_time_unit rounding,
-//!   system_time range, unique_integer properties).
+//! - `gen-counters-oracle` -- regenerate `counters_oracle.toml` by driving each
+//!   entry's `otp_expr` (fresh counter ref + mutate + deterministic scalar
+//!   projection: a cell value via get/2, or size / maps:size of info/1) through
+//!   the pinned OTP and authoring `expected_value` from OTP. Covers new/2 (both
+//!   `[atomics]` and `[write_concurrency]` kinds), get/add/sub/put (negative
+//!   deltas + 64-bit wrap), and info/1 map shape. Curated carve-outs: the two
+//!   info/1 `memory` entries + the four `badarg` exception entries (see ADR
+//!   0008).
 //! - `gen-interp-oracle`  -- FULL regenerator: load each committed `.beam`
 //!   fixture into the pinned OTP, evaluate `Fixture:Function(Args)`, and rewrite
 //!   the committed interp oracle from OTP's actual output (ADR 0008).
@@ -234,9 +238,7 @@ fn usage() {
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
-    eprintln!(
-        "  gen-counters-oracle spot-check counters:* + time/unique_integer BIFs against pinned OTP"
-    );
+    eprintln!("  gen-counters-oracle regenerate the counters:* oracle from pinned OTP (full)");
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle regenerate the mailbox oracle from pinned OTP (full)");
