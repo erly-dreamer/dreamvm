@@ -98,8 +98,11 @@ pub enum InstrumentTokioClientError {
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(erly_rpc::ZeroCreation),
 
-    /// The async driver task exited unexpectedly while the call was in flight.
-    #[error("async driver task ended unexpectedly during {call}")]
+    /// The async driver task ended while the call was in flight.
+    ///
+    /// This can come from a task panic, explicit shutdown, or the command
+    /// channel closing before the pending call received a reply.
+    #[error("async driver task ended during {call}")]
     DriverGone {
         /// The remote call we were waiting for.
         call: &'static str,
@@ -248,6 +251,33 @@ mod tests {
         assert!(
             matches!(err, InstrumentTokioClientError::NodeDown { .. }),
             "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_adapter_maps_to_adapter() {
+        let err: InstrumentTokioClientError =
+            DriveError::Adapter(MockAsyncError("adapter fail")).into();
+        assert!(
+            matches!(err, InstrumentTokioClientError::Adapter(_)),
+            "expected Adapter, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_driver_gone_maps_to_driver_gone() {
+        let err: InstrumentTokioClientError = DriveError::<MockAsyncError>::DriverGone {
+            label: "instrument:allocations",
+        }
+        .into();
+        assert!(
+            matches!(
+                err,
+                InstrumentTokioClientError::DriverGone {
+                    call: "instrument:allocations"
+                }
+            ),
+            "expected DriverGone, got {err:?}"
         );
     }
 

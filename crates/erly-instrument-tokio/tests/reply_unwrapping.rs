@@ -17,6 +17,7 @@
 //! - `carriers()` `{error, _}` non-not_enabled -> `UnexpectedReply`.
 //! - `carriers()` `{badrpc, _}` -> `BadRpc`.
 //! - `NodeDown` (adapter send error in async tier drains wakers).
+//! - `DriverGone` (driver panic while a call is in flight).
 
 use erly_etf::Term;
 use erly_instrument_tokio::{
@@ -40,6 +41,11 @@ fn build_live(replies: Vec<Term>) -> InstrumentTokioClient<MockAsyncAdapter> {
 
 fn build_failing_live() -> InstrumentTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
+    InstrumentTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_panicking_live() -> InstrumentTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::panic_after_n_replies(0, vec![]);
     InstrumentTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
@@ -302,5 +308,21 @@ async fn node_down_surfaces_node_down() {
     assert!(
         matches!(err, InstrumentTokioClientError::NodeDown { .. }),
         "expected NodeDown on adapter send failure, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn driver_panic_surfaces_driver_gone() {
+    let live = build_panicking_live();
+    let result = live.allocations(&AllocationsOptions::default()).await;
+    assert!(
+        matches!(result, Err(InstrumentTokioClientError::DriverGone { .. })),
+        "expected DriverGone from panicked driver, got {result:?}"
+    );
+
+    let shutdown = live.close().await;
+    assert!(
+        !shutdown.clean,
+        "panicked driver task must report unclean close"
     );
 }

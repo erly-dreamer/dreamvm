@@ -178,16 +178,17 @@ pub enum InstrumentTokioClientError {
     NodeDown { call: &'static str, reason: ClosedReason },
     /// `HandshakeIdentity` carried `creation == 0` (ADR 0012).
     ZeroCreation(ZeroCreation),
-    /// The async driver task exited unexpectedly while the call was
-    /// in flight. Surfaces when `AsyncClient`'s internal task drops
-    /// the sender before writing a reply.
+    /// The async driver task ended while the call was in flight.
+    /// Surfaces when `AsyncClient`'s internal task drops the sender
+    /// before writing a reply (panic, explicit shutdown, or command
+    /// channel close).
     DriverGone { call: &'static str },
 }
 ```
 
 `DriverGone` is an async-tier addition absent from the blocking
 sibling. It maps from `DriveError::DriverGone` when the background
-adapter task exits while an RPC is in flight (distinct from
+adapter task ends while an RPC is in flight (distinct from
 `NodeDown`, which is a dist-layer close, and `Adapter`, which is an
 adapter-side I/O error).
 
@@ -289,13 +290,13 @@ oracle file at this tier.
   `HandshakeRole`, `PeerInfo`, `ConnectOptions`.
 - Layer 5 entry confirmed in `crates/xtask/src/main.rs::layer_map`
   with same-layer DAG edge to `erly-erldist-tokio` (ADR 0009).
-- 11 unit tests in `src/error.rs` covering per-variant
+- 13 unit tests in `src/error.rs` covering per-variant
   `Display`, `From<DriveError<_>>` mapping, and `From<SpawnNotNegotiated>`.
-- 13 integration tests in `tests/reply_unwrapping.rs` using
+- 14 integration tests in `tests/reply_unwrapping.rs` using
   `MockAsyncAdapter`: `allocations` and `carriers` success paths,
   `{error, not_enabled}` -> `NotEnabled`, bare-atom and
   other-error-reason -> `UnexpectedReply`, `{badrpc, _}` -> `BadRpc`,
-  and adapter-send-failure -> `NodeDown`.
+  adapter-send-failure -> `NodeDown`, and driver panic -> `DriverGone`.
 - All five gates green (build, test, clippy, fmt, check-layers).
 - Scope-doc Status set to `ready (v0.1)` and the per-crate
   at-a-glance row in `02-roadmap.md` updated.
@@ -326,17 +327,17 @@ typed-error-mapped; no panics on malformed remote responses.
 
 ## Test strategy
 
-- **Unit tests** (11, `src/error.rs`): `Display` strings for each
+- **Unit tests** (13, `src/error.rs`): `Display` strings for each
   error variant include the relevant context (`call` name, adapter
   message); `From<DriveError<_>>` mapping; `From<SpawnNotNegotiated>`
   conversion.
-- **`MockAsyncAdapter`-backed integration tests** (13,
+- **`MockAsyncAdapter`-backed integration tests** (14,
   `tests/reply_unwrapping.rs`): drive the full `AsyncClient` ->
   pre-check -> static-parser path end-to-end for each reply
   shape. Covers `allocations` and `carriers` success paths,
   `NotEnabled`, `UnexpectedReply` (bare atom and unknown error
   reason), `BadRpc`, and `NodeDown` (adapter send failure drains
-  wakers).
+  wakers), and `DriverGone` (driver panic while a call is in flight).
 - **No differential oracle.** Per ADR 0016 (adapter-crate oracle
   carve-out), the format-decoder oracle is owned by
   `erly-instrument`. Wire-encoding golden tests live in
@@ -372,7 +373,7 @@ Deps: `erly-symbols`, `erly-etf`, `erly-instrument`,
    spare the next consumer a debug session. No design change needed.
 2. **`DriverGone` vs `NodeDown` distinguishability.** On adapter
    send failure the driver drains wakers as `NodeDown`; if the
-   driver task exits for another reason, `DriverGone` fires. A
+   driver task ends for another reason, `DriverGone` fires. A
    consumer that catches `NodeDown` does not need a separate
    `DriverGone` arm for reconnect logic; both indicate "connection
    lost, reconnect." Documented; revisit if a consumer needs to
