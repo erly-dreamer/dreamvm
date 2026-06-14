@@ -569,22 +569,21 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   implements the simplified `dist_take_control` / `find_start_node` rule
   through the real AC `.beam` (controlled-app load + start round-trips, no
   Rust AC hook), proven both branches in
-  `crates/dreamvm/tests/r5_dist_app_placement_probe.rs`. **Remaining:
-  R5b, R6, R7.**
-- **R5b -- distributed-app 2-daemon differential.** The full 2-live-daemon
-  `Cluster` boot with a `sys.config`-carried `{distributed,[{my_app,[n1,n2]}]}`
-  + `sync_nodes_mandatory`, asserting `my_app` runs on n1 only, differential
-  vs C BEAM (`application:which_applications/0`). Needs: (1) exclude
-  `{distributed,...}` apps from the pre-barrier `run_start_apps` auto-start
-  (`daemon_cmd.rs:1524`); (2) a post-barrier dist-app start pass (after
-  `wait_sync_nodes`, `daemon_cmd.rs:1824`, so dist_ac sees the connected
-  peers -- otherwise n2 elects itself a second primary pre-barrier); (3) a
-  tiny `dreamvm-cli cluster app-status <app>` RPC probe (model on `cluster
-  status`, `cluster_cmd.rs:284`); (4) a 2-daemon `Cluster` test +
-  `write_sys_config` variant (model on
-  `dreamvm-acceptance/tests/harness/mod.rs:255`); (5) the C BEAM oracle
-  (reproducible escript/erl, pinned OTP 29.0.1). Edits (1)/(2) touch the
-  daemon-boot region -- sequence after the in-flight EPMD-boot lane.
+  `crates/dreamvm/tests/r5_dist_app_placement_probe.rs`. **R5b (the
+  2-daemon differential) is also LANDED** -- the daemon boot path now
+  defers `{distributed,...}` apps past the `sync_nodes` barrier and starts
+  them on the elected primary only; a `dreamvm-cli cluster app-status` RPC
+  probe + the 2-live-daemon
+  `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` assert
+  `r5_dist_app` running on n1 / loaded on n2, byte-identical to the committed
+  C BEAM oracle (`fixtures/r5b/placement.oracle`). **Remaining: R6, R7.**
+- **R6 -- distributed-app failover + takeover.** Kill the primary node;
+  verify failover to the next node in the configured list; bring the primary
+  back; verify `release_handler`/`dist_ac` takeover. Gate: differential on
+  which node runs the app at each step. Builds on R5's placement: needs the
+  cross-node `sync_dacs` agreement + the takeover protocol on `{nodeup, Node}`
+  (DREAM's `dreamvm_dist_ac` currently defers takeover). Rides the
+  already-landed global / net_kernel / erpc seams.
 - **Distributed applications** (failover / takeover, R6). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
   (R6); rides the already-landed global / net_kernel / erpc seams. R5a's

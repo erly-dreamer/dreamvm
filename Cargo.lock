@@ -1089,6 +1089,7 @@ dependencies = [
  "dreamvm-rust-process",
  "dreamvm-term",
  "dreamvm-test-epmd",
+ "dreamvm-test-fixtures",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",

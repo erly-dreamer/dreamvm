@@ -57,6 +57,36 @@ pub enum ClusterWhat {
     /// and uptime. Issues real OTP `rpc:call` requests over the dist
     /// connection (no local scheduler required).
     Status(ProbeArgs),
+    /// Dial a peer and report whether an OTP application is `running` vs
+    /// `loaded`/absent on it. Issues `application:which_applications/0` +
+    /// `application:loaded_applications/0` over `rpc:call`. The R5b probe for
+    /// distributed-application placement: `my_app` must be `running` on the
+    /// primary node and `loaded` (or absent) on the standby.
+    AppStatus(AppStatusArgs),
+}
+
+/// Arguments for `cluster app-status <app> <peer>`.
+#[derive(Args, Debug)]
+pub struct AppStatusArgs {
+    /// The OTP application to query (e.g. `my_app`).
+    pub app: String,
+    /// The peer node name to dial (`name@host`).
+    pub peer: String,
+    /// This prober's own (transient, hidden) node name.
+    #[arg(
+        long = "name",
+        value_name = "NODE",
+        default_value = "dream_probe@127.0.0.1"
+    )]
+    pub name: String,
+    /// The shared distribution cookie. Must match the peer's cookie.
+    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
+    pub cookie: String,
+    /// The EPMD address to resolve the peer's dist port through (`host:port`).
+    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
+    /// against a private / embedded EPMD on a non-standard port (CB-5).
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
 }
 
 /// Shared arguments for the connect-and-report probes.
@@ -94,6 +124,7 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
             ClusterWhat::Ping(p) => probe_ping(p).await,
             ClusterWhat::Nodes(p) => probe_nodes(p).await,
             ClusterWhat::Status(p) => probe_status(p).await,
+            ClusterWhat::AppStatus(p) => probe_app_status(p).await,
         }
     });
     std::process::ExitCode::from(code)
@@ -456,5 +487,144 @@ async fn probe_status(args: ProbeArgs) -> u8 {
     // Shut down the driver task cleanly.
     client.shutdown().await;
 
+    EXIT_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// cluster app-status: distributed-application placement probe (R5b)
+// ---------------------------------------------------------------------------
+
+/// Whether `app_name` appears as the first element of any `{App, _, _}` tuple in
+/// an `application:which_applications/0` / `loaded_applications/0` result list.
+///
+/// OTP returns `[{Application :: atom(), Description :: string(), Vsn ::
+/// string()}]`; we only inspect the first element (the app atom).
+fn app_in_list(term: &Term, app_name: &str) -> bool {
+    let elements = match term {
+        Term::List { elements, .. } => elements,
+        _ => return false,
+    };
+    elements.iter().any(|entry| {
+        matches!(entry, Term::Tuple(t)
+            if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == app_name))
+    })
+}
+
+/// `cluster app-status <app> <peer>`: report whether `<app>` is `running` vs
+/// `loaded`/absent on `<peer>`.
+///
+/// Dials the peer as a transient hidden node and issues
+/// `application:which_applications/0` (running apps) +
+/// `application:loaded_applications/0` (loaded-but-maybe-not-running apps) over
+/// `rpc:call`, then classifies:
+///
+///   * `running` -- the app is in `which_applications/0`.
+///   * `loaded`  -- not running, but present in `loaded_applications/0`.
+///   * `absent`  -- in neither list.
+///
+/// Prints exactly one of `running` / `loaded` / `absent` on stdout (so a test
+/// harness can match it), plus a human note on stderr. This is the external
+/// probe for the R5b distributed-application differential: a `{distributed,
+/// App, [n1, n2]}` app must be `running` on n1 (primary) and `loaded` on n2
+/// (standby) -- exactly C BEAM's behaviour.
+///
+/// OTP refs: `application.erl::which_applications/0` +
+/// `application.erl::loaded_applications/0`.
+async fn probe_app_status(args: AppStatusArgs) -> u8 {
+    let local_name = match NodeName::parse(&args.name) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("error: invalid prober node name {:?}: {e}", args.name);
+            return EXIT_USAGE;
+        }
+    };
+    let peer_name = match NodeName::parse(&args.peer) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("error: invalid peer node name {:?}: {e}", args.peer);
+            return EXIT_USAGE;
+        }
+    };
+
+    let dflags = DFlags::default();
+    let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
+    let mut opts = ConnectOptions::default();
+    if let Some(addr) = &args.epmd_address {
+        match addr.parse() {
+            Ok(sock) => opts.epmd_address = sock,
+            Err(e) => {
+                eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
+                return EXIT_USAGE;
+            }
+        }
+    }
+
+    let conn = match erly_erldist_tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: could not connect to {}: {e}", args.peer);
+            return EXIT_EXCEPTION;
+        }
+    };
+
+    let creation = conn.local_creation();
+    let local_for_rpc = LocalCaller::try_from_raw(conn.local_node_name().clone(), creation)
+        .or_else(|| LocalCaller::try_from_raw(conn.local_node_name().clone(), 1))
+        .expect("creation = 1 is non-zero");
+    let spawn_negotiated = conn.negotiated_flags().contains(DFlag::Spawn);
+    let rpc = Rpc::new(local_for_rpc, spawn_negotiated);
+    let client: AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError> =
+        AsyncClient::spawn(conn, rpc);
+
+    // application:which_applications/0 -- the running apps.
+    let running = match rpc_call(
+        &client,
+        "application",
+        "which_applications",
+        Term::Nil,
+        "application:which_applications/0",
+    )
+    .await
+    {
+        Ok(term) => app_in_list(&term, &args.app),
+        Err(e) => {
+            eprintln!("error: application:which_applications/0 failed: {e}");
+            client.shutdown().await;
+            return EXIT_EXCEPTION;
+        }
+    };
+
+    // application:loaded_applications/0 -- the loaded apps (running or not).
+    let loaded = match rpc_call(
+        &client,
+        "application",
+        "loaded_applications",
+        Term::Nil,
+        "application:loaded_applications/0",
+    )
+    .await
+    {
+        Ok(term) => app_in_list(&term, &args.app),
+        Err(e) => {
+            eprintln!("error: application:loaded_applications/0 failed: {e}");
+            client.shutdown().await;
+            return EXIT_EXCEPTION;
+        }
+    };
+
+    let status = if running {
+        "running"
+    } else if loaded {
+        "loaded"
+    } else {
+        "absent"
+    };
+    println!("{status}");
+    eprintln!(
+        "cluster app-status: {} on {} is {}",
+        args.app, args.peer, status
+    );
+
+    client.shutdown().await;
     EXIT_SUCCESS
 }

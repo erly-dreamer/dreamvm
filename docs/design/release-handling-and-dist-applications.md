@@ -704,8 +704,8 @@ hand-authored term literals.
     `file:write_file/2` (a working DREAM BIF), isolating R4's gate from
     the gap. Filed under the `file_io_server` / Chain A backlog
     (`io:format/3` to a non-raw file device).
-- **R5 -- distributed-app load + `sync_nodes` startup barrier. R5a LANDED;
-  R5b residual.**
+- **R5 -- distributed-app load + `sync_nodes` startup barrier. LANDED
+  (R5a placement + R5b 2-daemon e2e).**
   - **R5a -- boot-time placement. LANDED.** `dreamvm_dist_ac` now implements
     the simplified `dist_take_control` / `find_start_node` placement: at init
     it calls `application_controller:control_application/1` for every
@@ -742,27 +742,80 @@ hand-authored term literals.
       registered; standby node (no reachable listed node) -> app absent +
       supervisor unbound, `application:start` still `ok`. This is the
       single-node, deterministic placement proof.
-  - **R5b -- the 2-daemon differential. RESIDUAL (tracked).** The full
-    2-live-daemon `Cluster` boot with a `sys.config`-carried `{distributed,
-    [{my_app,[n1,n2]}]}` + `sync_nodes_mandatory`, asserting `my_app` runs on
-    n1 only, differential against C BEAM (`application:which_applications/0`).
-    *The remaining work + its blocker:* in the daemon boot path,
-    `run_start_apps` auto-starts the distributed app (`daemon_cmd.rs:1524`)
-    BEFORE the `wait_sync_nodes` barrier (`daemon_cmd.rs:1824`). For
-    deterministic 2-node placement the distributed app must start AFTER the
-    barrier so dist_ac sees the connected peers (otherwise n2 sees only itself
-    pre-barrier and `find_start_node` wrongly elects n2 as a second primary).
-    R5b therefore needs: (1) exclude `{distributed,...}` apps from the
-    pre-barrier `run_start_apps` auto-start; (2) add a post-barrier dist-app
-    start pass; (3) a tiny `dreamvm-cli cluster app-status <app>` RPC probe
-    (model on `cluster status`, `cluster_cmd.rs:284` -- `rpc:call(application,
-    which_applications, [])`); (4) a 2-daemon `Cluster` test + a
-    `write_sys_config` variant (model on
-    `dreamvm-acceptance/tests/harness/mod.rs:255`); (5) the C BEAM oracle
-    (reproducible escript/erl on pinned OTP 29.0.1, the way R3/R4 did). Edits
-    (1)/(2) land in the daemon boot region; sequence after the in-flight
-    EPMD-boot lane to avoid a contested-region collision. Consumes the global /
-    net_kernel / erpc seams (already landed).
+  - **R5b -- the 2-daemon differential. LANDED.** Two REAL `dreamvm-cli
+    daemon` OS processes boot with an identical `sys.config`-carried
+    `{distributed, [{r5_dist_app,[n1,n2]}]}` + `sync_nodes_mandatory`; DREAM
+    places `r5_dist_app` running on n1 (primary) and loaded-not-running on n2
+    (standby), byte/term-identical to C BEAM.
+    - *The boot-reorder (the core fix).* Pre-R5b, `run_start_apps` auto-started
+      every app (incl. distributed ones) BEFORE the `wait_sync_nodes` barrier,
+      so each node ran `find_start_node` over an empty `nodes()` set and elected
+      itself a second primary. The fix lives in `dreamvm-cli/src/daemon_cmd.rs`:
+      1. `run_start_apps` now splits off `{distributed,...}` apps
+         (`distributed_app_names` parses `kernel:distributed`) and returns them
+         to the caller instead of eager-starting them. Non-distributed apps keep
+         their exact pre-barrier start order (proven byte-stable -- see below).
+      2. After `wait_sync_nodes` connects the mandatory peers, the daemon pushes
+         the connected-peer snapshot into the BIF node pool (so `nodes()` reflects
+         the agreed membership) and `run_deferred_distributed_apps` runs
+         `ensure_all_started` for the distributed apps. dist_ac (already
+         controlling each via `control_application` at boot) then elects exactly
+         the first reachable node as primary.
+      3. Two ordering subtleties the daemon path forced (R5a's in-VM probe never
+         hit them because it did not boot the full kernel app): (a) the
+         `kernel:distributed` env is held back from the env seed until AFTER
+         `ensure_all_started(kernel)`, else `kernel_sup::start_dist_ac/0` starts
+         the real OTP `dist_ac` and collides with DREAM's `dreamvm_dist_ac` shim
+         on the `dist_ac` registered name; (b) the `kernel:sync_nodes_*` keys are
+         NEVER seeded into ac_tab -- DREAM's Rust `wait_sync_nodes` is the single
+         barrier; seeding them would make an eagerly-started kernel run a second,
+         crashing `kernel_config` barrier. `kernel` is added to the eager list
+         when the only configured start_apps are distributed, so the node is a
+         live kernel-running node before it dials peers.
+    - *The barrier-accept fix.* `wait_sync_nodes` runs before the serve loop, so
+      nothing was driving the node's acceptor: two daemons each listing the other
+      as a mandatory peer both sat dialing outbound and timed out. The barrier
+      now drains inbound dist handshakes each poll iteration
+      (`node.accept_loop(None, Some(50ms))`), letting the mutual handshake
+      complete. OTP analogue: `net_kernel`'s acceptor is already alive when
+      `kernel_config:sync_nodes/0` runs; DREAM brings the acceptor up lazily, so
+      the barrier must pump it.
+    - *OTP ordering matched.* `dist_ac` takes control of each distributed app at
+      boot; `kernel_config:sync_nodes/0` (the barrier) connects mandatory peers;
+      `dist_ac:sync_dacs/1` (`dist_ac.erl:203`) lets the DACs agree; only then
+      does the boot-script app-start list reach the distributed app, by which
+      point all nodes share the same reachable set. DREAM's simplified dist_ac
+      drops `sync_dacs` but preserves the load-bearing constraint: the
+      distributed app starts strictly after the barrier. Refs:
+      `kernel_config.erl::sync_nodes/0`, `dist_ac.erl:203,1067`,
+      `application_controller.erl:84-122` (the `ac_start_application_*` protocol).
+    - *The app-status RPC.* `dreamvm-cli cluster app-status <app> <peer>`
+      (`cluster_cmd.rs`, modelled on `cluster status`) dials a peer as a hidden
+      node and issues `application:which_applications/0` +
+      `loaded_applications/0` over `rpc:call`, printing `running` / `loaded` /
+      `absent`. Carries `--epmd-address` so it resolves the daemon's embedded
+      EPMD (CB-5).
+    - *Proof (ADR 0008, real 2-daemon boot, no mock):*
+      `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` boots both
+      daemons (sharing one CB-5 embedded EPMD, no external `epmd`), materialises
+      the `r5_dist_app` ebin from the committed `.beam` fixtures, and asserts via
+      the app-status RPC that `r5_dist_app` is `running` on n1 and `loaded` on n2.
+      The **differential gate** is the committed C BEAM oracle
+      `crates/dreamvm-test-fixtures/fixtures/r5b/placement.oracle`
+      (`{placement_oracle, [{n1, running}, {n2, loaded}]}`), generated by
+      `sources/r5b_make_oracle.escript` -- it boots two real OTP 29.0.1 `peer`
+      nodes with the identical config and records placement. The test runs under
+      the default `cargo test -p dreamvm-acceptance` (NOT `cfg(acceptance)`),
+      self-skipping green only when the mise OTP toolchain is absent.
+    - *Non-distributed boot unchanged (regression gate).* The reorder is gated on
+      having deferred distributed apps, so a plain non-distributed boot is
+      byte-identical. Proven by: the AC-boot/start_apps probes
+      (`phase3_otp_ac_kernelprocess_boot`, `phase3_otp_boot`,
+      `bl_stdlib13_application_get_env`, `r2_sys_chain_probe`), the Phoenix boot
+      probe (`phase5_phoenix_boot`), R5a/R3/R4, all 63 `dreamvm-cli` unit tests,
+      and the full 11-test `cfg(acceptance)` `cluster.rs` suite (3 real daemons
+      booting `start_apps=["dream_acceptance"]` + serving the HTTPS endpoint) --
+      all green.
 - **R6 -- distributed-app failover + takeover.** Kill the primary node;
   verify failover to the next node in the list; bring the primary back;
   verify `release_handler`/`dist_ac` takeover. *Gate:* differential on

@@ -170,9 +170,9 @@ R-series sequencing:
    (`crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`). R4 also
    surfaced (filed separately, NOT folded in) that `io:format/3` to a
    non-raw `file:open` device mis-routes to stdout while the
-   `file_io_server` device stays deferred. **R5a (distributed-app
-   boot-time placement) is LANDED; R5b (the 2-daemon differential) is the
-   tracked residual.** R5a put the simplified `dist_take_control` /
+   `file_io_server` device stays deferred. **R5 (distributed-app load +
+   `sync_nodes` startup barrier) is fully LANDED -- R5a placement + R5b the
+   2-daemon e2e.** R5a put the simplified `dist_take_control` /
    `find_start_node` rule in `dreamvm_dist_ac.erl`: at init it registers as
    each `{distributed,...}` app's controller via
    `application_controller:control_application/1`, and its
@@ -182,13 +182,23 @@ R-series sequencing:
    controlled-app protocol (load + start round-trips) with NO Rust AC hook;
    proven both branches through the real AC in
    `crates/dreamvm/tests/r5_dist_app_placement_probe.rs` (OTP rule cited
-   `dist_ac.erl:1067`). R5b (the 2-live-daemon `which_applications`
-   differential vs C BEAM) is residual because the daemon auto-starts the
-   distributed app pre-`wait_sync_nodes`; it needs the dist-app start moved
-   after the barrier + an `app-status` RPC probe + the sys.config 2-daemon
-   harness + the C BEAM oracle, and those daemon-boot edits sequence after
-   the in-flight EPMD-boot lane (see the design doc R5 entry). **R6
-   (distributed-app failover + takeover) is next.** R2
+   `dist_ac.erl:1067`). **R5b** landed the 2-live-daemon differential: the
+   daemon boot path was reordered so `{distributed,...}` apps are excluded
+   from the pre-`wait_sync_nodes` auto-start and started in a post-barrier
+   pass (`run_deferred_distributed_apps`), with the `kernel:distributed` env
+   held back until after `ensure_all_started(kernel)` (else kernel_sup starts
+   the real OTP dist_ac, colliding on the `dist_ac` name) and the
+   `kernel:sync_nodes_*` keys never seeded (DREAM's Rust barrier owns them).
+   `wait_sync_nodes` also now drains inbound dist handshakes each iteration so
+   two mutually-mandatory daemons actually connect. A `dreamvm-cli cluster
+   app-status` RPC probe + the 2-daemon
+   `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` (sharing one
+   CB-5 embedded EPMD, no external `epmd`) assert `r5_dist_app` running on n1
+   / loaded on n2 -- byte-identical to the committed C BEAM oracle
+   (`fixtures/r5b/placement.oracle`, from `r5b_make_oracle.escript` on pinned
+   OTP 29.0.1). Non-distributed boot proven unchanged (the 11-test
+   `cfg(acceptance)` cluster.rs Phoenix suite + the AC-boot/start_apps probes
+   all green). **R6 (distributed-app failover + takeover) is next.** R2
    proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns

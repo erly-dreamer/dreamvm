@@ -1678,7 +1678,14 @@ async fn run_node(
     // `env_tuples` carries the collected env (from `.app` files + sys.config)
     // as raw ETF data; `run_start_apps` emits one Apply(ets:insert) per tuple
     // after the kernelProcess(application_controller) directive.
-    run_start_apps(&mut scheduler, &args, &config, boot_script_ran, &env_tuples)?;
+    //
+    // R5b: distributed apps (those named in `kernel:distributed`) are NOT
+    // started here -- `run_start_apps` returns them so the daemon can start them
+    // AFTER the `sync_nodes` barrier connects the mandatory peers (see the
+    // post-`wait_sync_nodes` call below). On a non-distributed node this list is
+    // always empty and boot is byte-identical to the pre-R5b path.
+    let deferred_distributed_apps =
+        run_start_apps(&mut scheduler, &args, &config, boot_script_ran, &env_tuples)?;
 
     // Bring up the headless kernel IO process tree (`standard_error` + `user`)
     // before any `-s`/`-run`/`-eval` dispatch. OTP's real `standard_error`
@@ -1841,6 +1848,12 @@ async fn run_node(
         } else {
             daemon_enote!("note: no node name configured; running non-distributed");
         }
+        // R5b: a non-distributed node has no `sync_nodes` barrier, so there is
+        // nothing to wait for -- start any deferred distributed apps now (the
+        // configured peer list cannot match the `nonode@nohost` sentinel, so
+        // dist_ac leaves them loaded-not-running, matching C BEAM on a node
+        // started without `-name`/`-sname`).
+        run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
         // Multi-scheduler R6: the BEAM-scheduler count is `+S` (config
         // `scheduler_count`), DEFAULTING TO 1. OTP defaults `+S` to the logical-
         // core count; DREAM defaults to 1 so the deterministic real-`.beam`
@@ -2002,6 +2015,41 @@ async fn run_node(
     // is reachable (peers dialling us can connect during the wait).
     let sync = extract_sync_nodes_config(&args, release_layout.as_ref())?;
     wait_sync_nodes(&mut node, &sync).await?;
+
+    // R5b: post-barrier distributed-application placement.
+    //
+    // The `sync_nodes` barrier above has connected the mandatory peers, so
+    // `nodes()` now reflects the agreed cluster membership. Start the deferred
+    // distributed apps NOW: dist_ac (already running, controlling each app via
+    // `control_application` at boot) sees the start request, runs
+    // `find_start_node` over the real `nodes()` set, and replies `start_it` on
+    // exactly the first reachable node in the configured `[Nodes]` list (the
+    // primary) and `not_started` everywhere else (loaded-not-running standbys).
+    //
+    // This mirrors OTP's ordering: the boot-script app-start list reaches a
+    // distributed app only after `kernel_config:sync_nodes/0` (the barrier) and
+    // `dist_ac:sync_dacs/1` (DAC agreement) have run, so every node decides
+    // placement over the same membership. DREAM's simplified dist_ac drops
+    // `sync_dacs` but keeps the load-bearing constraint: the app starts strictly
+    // after the barrier. OTP refs: `kernel_config.erl::sync_nodes/0`,
+    // `dist_ac.erl:203` (`sync_dacs`), `dist_ac.erl:1067` (`find_start_node`),
+    // `application_controller.erl:84-122` (the `ac_start_application_*` protocol).
+    //
+    // The node must be driven (scheduler slots run) while the placement
+    // handshake completes; `run_deferred_distributed_apps` pumps the BootExecutor
+    // synchronously the same way `run_start_apps` does.
+    //
+    // Push the connected-peer snapshot into the BIF-layer node pool FIRST: the
+    // poll loop that normally keeps it fresh (`update_node_pool` in
+    // `run_until_signal`) has not started yet, so without this push `nodes()`
+    // would read an empty pool and `find_start_node` would mis-elect every node
+    // as its own primary -- exactly the bug R5b fixes. The barrier guarantees
+    // the mandatory peers are connected, so this snapshot is the agreed
+    // membership the placement decision must read.
+    if !deferred_distributed_apps.is_empty() {
+        dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
+    }
+    run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
@@ -3411,7 +3459,7 @@ fn run_start_apps(
     config: &VmConfig,
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
-) -> Result<(), DaemonError> {
+) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
     use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
     use erly_etf::Term as EtfTerm;
@@ -3437,8 +3485,52 @@ fn run_start_apps(
         // all, synthesize the same so a bare `dream erl` gets a REPL.
         apps.push("kernel".to_string());
     }
-    if apps.is_empty() {
-        return Ok(());
+
+    // R5b: split off distributed apps. An app named in `kernel:distributed`
+    // must NOT be started in this pre-barrier auto-start pass -- if it were,
+    // each node would run `find_start_node` before the sync_nodes barrier has
+    // connected the mandatory peers, so every node would see only itself as
+    // reachable and elect itself the primary (two primaries, not one). Instead
+    // the distributed apps are returned to the caller and started AFTER
+    // `wait_sync_nodes` connects the peers, so dist_ac's `find_start_node` reads
+    // the real cluster `nodes()` set and exactly the first-reachable node starts
+    // the app. Non-distributed apps keep their EXACT pre-barrier start order.
+    //
+    // OTP ordering: `dist_ac` (a `kernel_sup` child started only when
+    // `kernel:distributed` is set, kernel.erl::start_dist_ac/0) takes control
+    // of each distributed app at boot, then the `sync_nodes` barrier
+    // (`kernel_config:sync_nodes/0`) connects mandatory peers, then `sync_dacs`
+    // (dist_ac.erl:203) lets the DACs agree, and only then does the boot-script
+    // app-start list reach the distributed app -- by which point all nodes share
+    // the same reachable set. DREAM's simplified dist_ac drops `sync_dacs` but
+    // preserves the load-bearing ordering: the distributed app starts strictly
+    // after the barrier. See `docs/design/release-handling-and-dist-applications.md`.
+    let distributed = distributed_app_names(env_tuples);
+    let deferred: Vec<String> = apps
+        .iter()
+        .filter(|a| distributed.contains(*a))
+        .cloned()
+        .collect();
+    apps.retain(|a| !distributed.contains(a));
+
+    // R5b: kernel is the universal OTP base -- it is always the first app
+    // started (OTP's default `.boot` starts it before anything else). When the
+    // only configured start_apps are distributed (so the eager `apps` list is
+    // now empty), kernel still must be brought fully up in THIS pre-barrier pass
+    // so the daemon is a live, kernel-running node by the time it dials peers:
+    // the deferred distributed app's `ensure_all_started` would otherwise pull
+    // kernel in post-barrier, racing the native `file_server_2` install
+    // (`{already_started, file_server_2}` crashes kernel). Adding kernel here is
+    // idempotent on every other path (it is already first when listed, and
+    // `ensure_all_started(kernel)` is a no-op once kernel is running). It is
+    // gated on having deferred distributed apps so a plain non-distributed boot
+    // with no start_apps stays byte-identical (no synthetic kernel start).
+    if !deferred.is_empty() && !apps.iter().any(|a| a == "kernel") {
+        apps.insert(0, "kernel".to_string());
+    }
+
+    if apps.is_empty() && deferred.is_empty() {
+        return Ok(deferred);
     }
 
     let mut instructions: Vec<BootInstruction> = Vec::new();
@@ -3500,9 +3592,39 @@ fn run_start_apps(
     //
     // OTP reference: `application_controller.erl:927` -- `set_env_l/2` writes
     // `{{env, App, Key}, Val}` into `ac_tab` at runtime. We use the same shape.
-    for (app_name, key_etf, val_etf) in env_tuples {
+    // R5b: the `kernel:distributed` env seed is held back from this first batch.
+    // OTP's `kernel_sup` reads `kernel:distributed` at kernel-start time and, if
+    // present, starts its OWN `dist_ac` child (kernel.erl::start_dist_ac/0). If
+    // we seeded the distributed env before `ensure_all_started(kernel)` runs,
+    // kernel_sup would start the real OTP `dist_ac` -- which collides on the
+    // `dist_ac` registered name with DREAM's `dreamvm_dist_ac` shim
+    // (`{already_started, dist_ac}`, crashing kernel). So we mirror R5a's proven
+    // ordering: start kernel WITHOUT the distributed env visible, THEN seed the
+    // distributed env, THEN start `dreamvm_dist_ac`. All other env is seeded
+    // up-front (it does not influence kernel_sup's child set).
+    let is_kernel_distributed = |app_name: &str, key: &EtfTerm| {
+        app_name == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed")
+    };
+    // DREAM implements the `sync_nodes` barrier in Rust (`wait_sync_nodes`,
+    // driven from `extract_sync_nodes_config`), NOT via OTP's `kernel_config`
+    // child. If these keys were seeded into the env an eagerly-started kernel
+    // reads, `kernel_config:init/1` would run a SECOND barrier at kernel-start
+    // time -- before DREAM's listener + dial loop are up -- and crash with
+    // `{mandatory_nodes_down, _}`. So they are never seeded into ac_tab; the
+    // daemon's Rust barrier is the single source of truth.
+    // OTP refs: `lib/kernel/src/kernel_config.erl` (the barrier we replace).
+    let is_kernel_sync_node = |app_name: &str, key: &EtfTerm| {
+        app_name == "kernel"
+            && matches!(key, EtfTerm::Atom(a)
+                if matches!(a.as_str(),
+                    "sync_nodes_mandatory" | "sync_nodes_optional" | "sync_nodes_timeout"))
+    };
+    let emit_env_insert = |instructions: &mut Vec<BootInstruction>,
+                           app_name: &str,
+                           key_etf: &EtfTerm,
+                           val_etf: &EtfTerm|
+     -> Result<(), DaemonError> {
         let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
-        // Build `{{env, App, Key}, Val}`.
         let env_tuple = EtfTerm::Tuple(vec![
             EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
             EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
@@ -3511,48 +3633,32 @@ fn run_start_apps(
             key_etf.clone(),
         ]);
         let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
-        // `ets:insert(ac_tab, Object)` -- args are [TableName, Object].
         instructions.push(BootInstruction::Apply(ApplyEntry {
             module: Atom::from_utf8(b"ets").expect("static atom"),
             function: Atom::from_utf8(b"insert").expect("static atom"),
             args: vec![ac_tab_atom, object],
         }));
-    }
+        Ok(())
+    };
 
-    // dist_ac: start the DREAM distributed-application controller skeleton when
-    // `kernel:distributed` is present in the effective env.
-    //
-    // In OTP, `dist_ac` is started as a kernel supervisor child only when the
-    // `kernel:distributed` env key is set (kernel.erl::start_dist_ac/0, line 286-293).
-    // DREAM's synthetic boot path must mirror that: emit a
-    // `kernelProcess(dist_ac, dreamvm_dist_ac, start_link, [])` directive only when
-    // the env table has a `{kernel, distributed, _}` entry.
-    //
-    // The directive is placed AFTER the env-seed inserts so that
-    // `dreamvm_dist_ac:init/1`'s `application:get_env(kernel, distributed)` call
-    // reads from the already-populated `ac_tab`.  It is placed BEFORE the logger
-    // preamble so that net_kernel:monitor_nodes/1 (called inside init/1) can succeed
-    // after the net_kernel process is live (which started earlier in the boot script,
-    // or is skipped when running non-distributed).
-    //
-    // OTP reference:
-    //   `lib/kernel/src/kernel.erl::start_dist_ac/0` (line 279-293):
-    //     returns dist_ac child spec only when `kernel:distributed` env is present.
-    //   `lib/kernel/src/dist_ac.erl::start_link/0` (line 108-115):
-    //     registers as `dist_ac`; we use `dreamvm_dist_ac:start_link/0` as the
-    //     BEAM entry point.
-    if !boot_script_ran {
-        let has_distributed = env_tuples.iter().any(|(app, key, _)| {
-            app == "kernel" && matches!(key, erly_etf::Term::Atom(a) if a.as_str() == "distributed")
-        });
-        if has_distributed {
-            instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
-                name: Atom::from_utf8(b"dist_ac").expect("static atom"),
-                module: Atom::from_utf8(b"dreamvm_dist_ac").expect("static atom"),
-                function: Atom::from_utf8(b"start_link").expect("static atom"),
-                args: vec![],
-            }));
+    let has_distributed = !boot_script_ran
+        && env_tuples
+            .iter()
+            .any(|(app, key, _)| is_kernel_distributed(app, key));
+
+    // Seed all NON-distributed env up-front, EXCEPT: the `kernel:distributed`
+    // key is held back (when we control the dist_ac start ordering) and the
+    // `kernel:sync_nodes_*` keys are NEVER seeded (DREAM's Rust barrier owns
+    // them -- seeding them would make an eagerly-started kernel run a second,
+    // crashing barrier).
+    for (app_name, key_etf, val_etf) in env_tuples {
+        if is_kernel_sync_node(app_name, key_etf) {
+            continue;
         }
+        if has_distributed && is_kernel_distributed(app_name, key_etf) {
+            continue;
+        }
+        emit_env_insert(&mut instructions, app_name, key_etf, val_etf)?;
     }
 
     // Logger preamble: depends on whether AC ran (above) -- when AC is in
@@ -3563,6 +3669,8 @@ fn run_start_apps(
         /* include_logger_server = */ !boot_script_ran,
     ));
 
+    // Eagerly start kernel (and any non-distributed app) BEFORE the distributed
+    // env + dreamvm_dist_ac so kernel_sup never starts the real OTP dist_ac.
     for app in &apps {
         let app_atom = Atom::from_utf8(app.as_bytes()).map_err(|e| {
             DaemonError::usage(format!(
@@ -3577,16 +3685,54 @@ fn run_start_apps(
         }));
     }
 
+    // Now seed the held-back `kernel:distributed` env + start DREAM's dist_ac
+    // shim. dist_ac's `init/1` reads `application:get_env(kernel, distributed)`,
+    // so the env insert must precede the start. The shim registers as `dist_ac`
+    // (the name OTP code expects) -- by now kernel is running with NO dist_ac of
+    // its own (the env was invisible at kernel-start), so there is no collision.
+    //
+    // OTP reference:
+    //   `lib/kernel/src/kernel.erl::start_dist_ac/0` -- kernel_sup's dist_ac
+    //     child spec, gated on `kernel:distributed`.
+    //   `lib/kernel/src/dist_ac.erl::start_link/0` -- registers as `dist_ac`;
+    //     DREAM uses `dreamvm_dist_ac:start_link/0` as the BEAM entry point.
+    if has_distributed {
+        for (app_name, key_etf, val_etf) in env_tuples {
+            if is_kernel_distributed(app_name, key_etf) {
+                emit_env_insert(&mut instructions, app_name, key_etf, val_etf)?;
+            }
+        }
+        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+            name: Atom::from_utf8(b"dist_ac").expect("static atom"),
+            module: Atom::from_utf8(b"dreamvm_dist_ac").expect("static atom"),
+            function: Atom::from_utf8(b"start_link").expect("static atom"),
+            args: vec![],
+        }));
+    }
+
+    // (Distributed apps are NOT started here -- they are deferred to the
+    // post-sync_nodes pass; see the `deferred` split above and
+    // `run_deferred_distributed_apps`.)
+
     let script = BootScript {
         name: "start_apps".into(),
         version: "1.0".into(),
         instructions,
     };
 
-    daemon_note!(
-        "dreamvm daemon: auto-starting {} application(s) via ensure_all_started",
-        apps.len()
-    );
+    if deferred.is_empty() {
+        daemon_note!(
+            "dreamvm daemon: auto-starting {} application(s) via ensure_all_started",
+            apps.len()
+        );
+    } else {
+        daemon_note!(
+            "dreamvm daemon: pre-barrier boot starting {} application(s) + dist_ac; \
+             {} distributed application(s) deferred to the post-sync_nodes start pass",
+            apps.len(),
+            deferred.len()
+        );
+    }
 
     BootExecutor::new(scheduler)
         .run(&script)
@@ -3595,7 +3741,108 @@ fn run_start_apps(
     for app in &apps {
         daemon_note!("dreamvm daemon: started application {app}");
     }
+    Ok(deferred)
+}
+
+/// R5b: start the deferred distributed applications after the `sync_nodes`
+/// barrier (or immediately, on a non-distributed node).
+///
+/// Each app is started via `application:ensure_all_started/1`, the same boot
+/// instruction `run_start_apps` uses for non-distributed apps. Because dist_ac
+/// took control of these apps at boot (`control_application/1`), the real
+/// `application_controller` routes the start request through dist_ac, which runs
+/// `find_start_node` over the now-connected `nodes()` set and starts the app
+/// only on the primary (first reachable node in the configured list). On a
+/// standby node dist_ac replies `not_started` and the AC leaves the app
+/// loaded-but-not-running -- so `ensure_all_started` still returns `{ok, _}` on
+/// every node (the placement decision is not an error).
+///
+/// OTP refs: `application_controller.erl:84-122` (the `ac_start_application_*`
+/// protocol), `dist_ac.erl:1067` (`find_start_node`).
+fn run_deferred_distributed_apps(
+    scheduler: &mut Scheduler,
+    apps: &[String],
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    if apps.is_empty() {
+        return Ok(());
+    }
+
+    let mut instructions: Vec<BootInstruction> = Vec::with_capacity(apps.len());
+    for app in apps {
+        let app_atom = Atom::from_utf8(app.as_bytes()).map_err(|e| {
+            DaemonError::usage(format!(
+                "invalid distributed application name {app:?}: {e} \
+                 (OTP atom names must be valid UTF-8 and at most 255 bytes)"
+            ))
+        })?;
+        instructions.push(BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"application").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_all_started").expect("static atom"),
+            args: vec![EtfTerm::Atom(app_atom)],
+        }));
+    }
+
+    let script = BootScript {
+        name: "start_distributed_apps".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+
+    daemon_note!(
+        "dreamvm daemon: post-sync_nodes placement: starting {} distributed application(s) \
+         via ensure_all_started (dist_ac elects the primary)",
+        apps.len()
+    );
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?;
+
+    for app in apps {
+        daemon_note!(
+            "dreamvm daemon: distributed application {app} placement complete \
+             (running on the primary; loaded-not-running on standbys)"
+        );
+    }
     Ok(())
+}
+
+/// Extract the application names listed in the `kernel:distributed` env value.
+///
+/// The `distributed` env carries `[{App, [Node...]} | {App, Time, [Node...]}]`
+/// (OTP `kernel_app(6)` + `dist_ac.erl:1361-1374`). The app names are the first
+/// element of each tuple; we collect them so the daemon boot path can defer
+/// starting those apps until after the `sync_nodes` barrier (R5b).
+///
+/// Only the LAST `kernel:distributed` entry wins (env tuples arrive in
+/// lowest-to-highest precedence order; the final write is the effective value),
+/// mirroring the ETS last-wins seeding `run_start_apps` performs.
+fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
+    use erly_etf::Term as EtfTerm;
+
+    let value = env_tuples.iter().rev().find_map(|(app, key, val)| {
+        (app == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed"))
+            .then_some(val)
+    });
+    let Some(EtfTerm::List { elements, .. }) = value else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter_map(|entry| match entry {
+            // `{App, _Nodes}` or `{App, _Time, _Nodes}` -- App is element 0.
+            EtfTerm::Tuple(t) => match t.first() {
+                Some(EtfTerm::Atom(a)) => Some(a.as_str().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// Register the headless kernel IO process tree (`standard_error` + `user`).
@@ -3919,7 +4166,30 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
     let poll_interval = Duration::from_millis(250);
     let deadline = timeout.map(|t| Instant::now() + t);
 
+    // Bounded inbound-accept budget per poll iteration. The barrier runs BEFORE
+    // `run_until_signal` starts driving the node, so nothing else is running the
+    // acceptor: when two daemons each list the other as a mandatory peer, both
+    // sit in this loop dialing outbound. Without draining inbound handshakes
+    // here, neither node's responder side ever runs and both time out
+    // (mandatory_nodes_down) even though the peer is up and reachable. Accepting
+    // inbound peers each iteration lets the mutual dist handshake complete.
+    //
+    // OTP analogue: `net_kernel`'s acceptor (`inet_tcp_dist:accept/1`) is already
+    // alive when `kernel_config:sync_nodes/0` runs, so inbound connects complete
+    // throughout the barrier wait. DREAM brings the acceptor up lazily in the
+    // serve loop, so the barrier must pump it explicitly.
+    let accept_idle = Duration::from_millis(50);
+
     loop {
+        // Drain any inbound dist handshakes that arrived (the peer dialing us).
+        // Bounded by `accept_idle` so the loop stays responsive; errors are
+        // best-effort (a half-open dial is retried by the peer).
+        if node.is_listening()
+            && let Err(e) = node.accept_loop(None, Some(accept_idle)).await
+        {
+            tracing::debug!(err = %e, "sync_nodes: inbound accept attempt failed (will retry)");
+        }
+
         // Check which mandatory nodes are now in the pool.
         let connected = node.nodes_connected();
         let missing_mandatory: Vec<&str> = sync
