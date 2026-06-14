@@ -128,27 +128,25 @@ remaining work items.
   absolute compute-bound win on both flip states. See c4-copying-collector.md
   9.11.17.
 
-## Arena (C4 copying-collector default-ON blocker)
+## Arena (C4 copying-collector)
 
-- **C4 default-ON blocker: intermittent arena HamtMap UAF
-  (`dreamvm-term/src/arena_kernel.rs`).** Under `--features unsafe-arena`,
-  `dialyzer_debug_info_probe` crashes intermittently (`corrupted double-linked
-  list` / SIGABRT in debug, SIGSEGV in release; ~25% repro rate, reproduces IN
-  ISOLATION and on the clean tree -- pre-existing, surfaced by C14's release-
-  differential pass, 9.11.17). The dialyzer workload (compiler `debug_info` ->
-  Core Erlang lowering) builds structurally-shared maps heavily; the crash
-  signature points at the HamtMap evacuation arm of the Cheney kernel
-  (`arena_kernel.rs` ~235), exactly the section-9.9.2 shared-HAMT-interior UAF
-  the C1.5 tripwire warns about (an arena cons leaking into a shared HAMT
-  interior is invisible to the in-place trace and aliases every clone of the map
-  across processes / ETS / persistent_term). **This is the SOLE remaining C4
-  default-ON gate** (the fib perf blocker is closed). A `dreamvm-term` collector-
-  soundness chunk: either complete the C1.6 construction-path off-heap promotion
-  of HamtMap interiors so no arena cons can reach a shared map, or make the
-  evacuation arm handle shared-HAMT interiors soundly. Reproduce with
-  `cargo test -p dreamvm --features unsafe-arena [--release] --test
-  dialyzer_debug_info_probe` looped ~8x. NOT a dispatch or rootset pass.
-  See c4-copying-collector.md 9.11.17 + 9.9.2.
+- **C4 default-ON blocker: intermittent arena UAF (`dialyzer_debug_info_probe`)
+  -- RESOLVED (C15, 9.11.18); THE FLIP IS DEFAULT-ON.** C14 hypothesised this was
+  the section-9.9.2 shared-HAMT-interior UAF (an arena cons leaking into a shared
+  HAMT node). C15 PROVED that wrong (the C1.6 construction-path off-heap promotion
+  was already complete + sound; the tripwire never fired; a deep-copy-on-copy_into
+  experiment did not change the crash) and root-caused the true bug with
+  AddressSanitizer: a `heap-use-after-free` at `Region::bump`, of a `Region` freed
+  at `exit_process`. The SE-3 post-GC `current_arena` re-install dangled across
+  process exit (context-OUT cleared the arena BEFORE the slot-boundary GC, which
+  then re-installed it; the process exited and freed the `Region`, leaving
+  `current_arena` dangling for the next out-of-slot `Term::cons`). FIXED in
+  `dreamvm-sched::run_loop` with a second context-OUT `exit_arena()` after the GC
+  block. Evidence: dialyzer probe 0/10 debug + 0/10 release (was ~25%), 0/8 poison
+  + 0 missed-root, ASan 0/10 (was 10/10), differential 54/54 single-threaded, Miri
+  UB-clean (gc 22/0, term 18/0), default workspace build green (only the
+  pre-existing `erts_internal_purge_module` v0.5 stub still fails), zero perf
+  impact. `default = ["unsafe-arena"]` on `dreamvm` + `dreamvm-cli`.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

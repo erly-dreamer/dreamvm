@@ -1982,6 +1982,20 @@ impl Scheduler {
             }
         }
 
+        // C4 copying-collector S3a -- context-OUT (post-GC). The slot-boundary GC
+        // above re-installs `current_arena` after every collection (SE-3,
+        // `gc_minor_arena` -> `install_arena`), so the earlier context-OUT clear
+        // (before the GC block) is UNDONE by any collection that ran this slot.
+        // No BEAM code runs after this point in the slot, so a live arena here is
+        // pure hazard: the exit arms below (`match result`) free this process's
+        // `Region` via `exit_process`, leaving `current_arena` dangling at freed
+        // memory -- a UAF the next out-of-slot `Term::cons` (test harness, next
+        // process before its own context-IN install) trips by bumping a freed
+        // `Region`. Re-clear here so the slot ALWAYS ends arena-null regardless of
+        // whether the GC re-installed. Idempotent when no GC ran (line ~768
+        // already cleared). Inert with the feature OFF (`exit_arena` is a no-op).
+        dreamvm_gc::exit_arena();
+
         // Drain spawn intents: create Tasks for all newly-spawned processes.
         self.drain_spawn_intents();
 

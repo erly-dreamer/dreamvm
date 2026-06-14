@@ -103,7 +103,19 @@ identity remains in erly.
 
   **The C4 copying-collector S2 primitives (`arena_kernel.rs`).** A THIRD
   audited `#[allow(unsafe_code)]` module, behind the `unsafe-arena` feature
-  (default OFF; enabled transitively by `dreamvm-gc/unsafe-arena`). It owns the
+  (**DEFAULT-ON as of C15 -- the v0.6 GC-spine perf milestone**; the top-level
+  `dreamvm` / `dreamvm-cli` carry `default = ["unsafe-arena"]`, this crate keeps
+  `default = []` and is enabled transitively, so a flip-OFF reference build is a
+  `--no-default-features` away for the ADR-0008 oracle). The HamtMap interior is
+  ALWAYS off-heap `Box`-RAII (the C1.6 promotion: `hamt_from_sorted_pairs` /
+  `hamt_off_heap` in `term.rs`, wired through every `Term::map_from_*` /
+  `hamt_map` constructor and every map-mutation BIF/opcode), so the
+  `visit_boxed_interior_slots` HamtMap arm's no-op evacuation is sound and its
+  C1.5 tripwire holds non-vacuously under the live arena. (The default-ON gate
+  C14 attributed to a HamtMap interior leak was, per C15/ASan, actually a
+  scheduler arena-lifetime bug -- the SE-3 post-GC `current_arena` re-install
+  dangling across process exit -- fixed in `dreamvm-sched`, not here; the C1.6
+  promotion was already complete + sound.) It owns the
   raw-cons primitives the Cheney copying kernel in `dreamvm-gc` is built on,
   co-located here because they operate on the cons *representation* and reuse
   `tagged.rs`'s provenance idiom: `ConsPtr` (a provenance-carrying `*mut
@@ -119,9 +131,9 @@ identity remains in erly.
   provenance discipline is `tagged.rs`'s exactly: NEVER bit-copy a tagged cons
   `u64` across a relocation -- copy the cell, synthesise the to-space word from
   the fresh pointer's exposed provenance. Gate: `cargo +nightly miri test -p
-  dreamvm-term --features unsafe-arena arena_kernel` GREEN. ISOLATED + NOT wired
-  to the live GC (S3 is the ownership flip). See
-  `docs/design/c4-copying-collector.md` (S2) and ADR 0009.
+  dreamvm-term --features unsafe-arena arena_kernel` GREEN. Wired live to the GC
+  and DEFAULT-ON (C2 + C15). See `docs/design/c4-copying-collector.md` (S2 +
+  9.11.18) and ADR 0009.
 
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The

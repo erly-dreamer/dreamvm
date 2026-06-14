@@ -52,9 +52,9 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**The v0.6 keystones: build the C4 copying collector (still open), and
-boot `file_server_2` through the kernel supervisor (Chain-A AC boot --
-NOW LANDED, item 2).** The substrate arcs (narrow `Term`, multi-scheduler
+**The v0.6 keystones: build the C4 copying collector (SHIPPED DEFAULT-ON,
+C15 -- item 1), and boot `file_server_2` through the kernel supervisor
+(Chain-A AC boot -- LANDED, item 2).** The substrate arcs (narrow `Term`, multi-scheduler
 runtime, the NodeSubstrate seam, the observability surface) substantially
 landed; the v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`)
 is the authoritative inventory of what is done vs what remains. The C4
@@ -118,18 +118,26 @@ R-series sequencing:
    separate ~8-12% absolute compute-bound win on BOTH flip states (it also speeds
    the current default flip-OFF build). Sieve win preserved (~14-41x).
 
-   **BUT C14's release-differential pass surfaced a NEW (pre-existing) default-ON
-   blocker:** `dialyzer_debug_info_probe` intermittently crashes under `--features
-   unsafe-arena` (`corrupted double-linked list` / SIGABRT / SIGSEGV; ~25% repro,
-   reproduces in isolation AND on the clean tree with C14 stashed -- NOT
-   C14-introduced). The signature points at the arena kernel's HamtMap evacuation
-   path (`dreamvm-term/src/arena_kernel.rs` ~235): the dialyzer workload builds
-   structurally-shared maps and exposes the section-9.9.2 shared-HAMT-interior UAF
-   the C1.5 tripwire warns about. **The SOLE remaining default-ON gate is now this
-   arena HamtMap UAF (backlog ## Arena), a `dreamvm-term` collector-soundness
-   chunk -- NOT dispatch.** When it closes, flip `dreamvm/Cargo.toml`
-   `default = ["unsafe-arena"]` and the v0.6 GC-spine perf milestone (sieve
-   ~14-41x, fib at parity) ships.
+   **C15 (`docs/design/c4-copying-collector.md` 9.11.18) CLOSED the sole
+   remaining default-ON gate -- THE FLIP IS DEFAULT-ON, the v0.6 GC-spine perf
+   milestone has SHIPPED.** C14's release-differential pass surfaced an intermittent
+   arena UAF (`dialyzer_debug_info_probe`, ~25% repro, pre-existing) it hypothesised
+   was the section-9.9.2 shared-HAMT-interior hazard. C15 PROVED that wrong (the C1.6
+   HamtMap off-heap promotion was already complete + sound; the tripwire never fired;
+   a deep-copy experiment did not move the crash) and root-caused the true bug with
+   AddressSanitizer: a `heap-use-after-free` at `Region::bump` of a `Region` freed at
+   `exit_process`. The SE-3 post-GC `current_arena` re-install dangled across process
+   exit (context-OUT cleared the arena before the slot-boundary GC; the GC re-
+   installed it; the process exited and freed its `Region`; the next out-of-slot
+   `Term::cons` read the freed region). **Fix:** a second context-OUT `exit_arena()`
+   after the GC block in `dreamvm-sched::run_loop`, so the slot always ends arena-
+   null. Evidence: dialyzer 0/10 debug + 0/10 release (was ~25%), 0/8 poison + 0
+   missed-root, ASan 0/10 (was 10/10), differential 54/54 single-threaded, Miri
+   UB-clean (gc 22/0 + term 18/0), default workspace build green (only the pre-
+   existing `erts_internal_purge_module` v0.5 stub fails), zero perf impact (88ms ==
+   88ms A/B). `default = ["unsafe-arena"]` set on `dreamvm` + `dreamvm-cli`; the
+   flip-OFF reference collector stays a `--no-default-features` build for the
+   ADR-0008 oracle.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

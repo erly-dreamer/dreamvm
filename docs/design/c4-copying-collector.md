@@ -1,6 +1,18 @@
 # C4 cons-cell copying collector -- the GC-spine perf lever
 
-Status: IN PROGRESS. S0 (rootset), S1 (copy-into seam), **S2 (the isolated
+Status: **SHIPPED, DEFAULT-ON (C15, 9.11.18 -- the v0.6 GC-spine perf
+milestone).** The copying collector is the shipped VM's heap model; the sole
+remaining default-ON gate (C14's residual arena UAF in
+`dialyzer_debug_info_probe`) was root-caused (the SE-3 post-GC arena re-install
+left `current_arena` dangling across process exit -- NOT the HamtMap interior
+C14 hypothesised) and CLOSED. ASan-proven UAF closure, 54/54 differential,
+Miri UB-clean, poison-clean, default workspace build green, zero perf impact.
+`default = ["unsafe-arena"]` on `dreamvm` + `dreamvm-cli`; the flip-OFF
+reference collector remains a `--no-default-features` build for the ADR-0008
+oracle. The historical build-out follows.
+
+Historical status (the chunk arc to default-ON): S0 (rootset), S1 (copy-into
+seam), **S2 (the isolated
 Cheney kernel -- `Region` / `evacuate` / the two-cursor scan / `bulk_reclaim`,
 behind `unsafe-arena`, Miri-gated, NOT yet wired)**, **S3a (the scheduler
 arena seam -- each `ProcessHeap` owns a per-process young `Region`, the scheduler
@@ -90,12 +102,14 @@ then used the now-diffable hot loop to localise the real cause: `op_select_val`
 ran `std::env::var_os("DREAMVM_GC_LEAK_POISON")` (its `#[cfg(unsafe-arena)]`
 diagnostic) on EVERY select_val, 2.69M times on fib(30). Fixed by caching the env
 check in a `OnceLock<bool>`; fib flip-ON is now at parity / faster, the dispatch
-split kept for a ~8-12% absolute win on both flip states. **BUT C14's release-
-differential pass surfaced an intermittent arena HamtMap UAF
-(`dialyzer_debug_info_probe`, pre-existing, ~25% repro, `dreamvm-term/
-arena_kernel.rs` HamtMap evacuation -- the section-9.9.2 shared-HAMT-interior
-hazard). The flip STAYS default-OFF until that arena defect closes** (backlog ##
-Arena); it is a `dreamvm-term` collector-soundness chunk, not dispatch.
+split kept for a ~8-12% absolute win on both flip states. **C14's release-
+differential pass surfaced an intermittent arena UAF (`dialyzer_debug_info_probe`,
+pre-existing, ~25% repro) it hypothesised was the section-9.9.2 shared-HAMT-
+interior hazard. C15 (9.11.18) PROVED that hypothesis wrong (the C1.6 HamtMap
+off-heap promotion was already complete + sound) and root-caused the true bug via
+AddressSanitizer: the SE-3 post-GC `current_arena` re-install dangled across
+process exit. FIXED (a second context-OUT `exit_arena()` after the slot-boundary
+GC block); the UAF is ASan-clean and the flip is DEFAULT-ON.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3923,6 +3937,83 @@ unchanged). `cargo test -p dreamvm --features unsafe-arena` GREEN single-threade
 corruption is intermittent, refuted as C14-introduced). Poison + verify
 (`DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1`) GREEN -- the cached flag activates
 the diagnostic correctly. `just gate` GREEN. Criterion fib + sieve tables above.
+
+##### 9.11.18 C15 -- the sole default-ON gate CLOSED: it was NOT the HamtMap interior, it was the SE-3 post-GC arena re-install dangling across process exit. ASan-proven. **THE FLIP IS DEFAULT-ON.**
+
+A focused C15 pass (2026-06-14) drove the SOLE remaining default-ON blocker C14
+named (9.11.17) -- the intermittent arena UAF in `dialyzer_debug_info_probe`
+(`corrupted double-linked list` / `malloc` assertion in debug, SIGSEGV in release;
+~25% repro) -- to a root cause and CLOSED it. The flip is now **DEFAULT-ON**: the
+shipped `dream` binary runs the live copying collector. This is the v0.6 GC-spine
+perf milestone.
+
+**The hypothesis was wrong; the root cause is an arena-lifetime bug, not a HamtMap
+interior leak.** C14 (and this doc's 9.9.2/9.9.6) hypothesised the crash was the
+section-9.9.2 shared-HAMT-interior UAF: an arena cons leaking into a structurally-
+shared HAMT node the no-op evacuation arm cannot rewrite. That hypothesis was
+plausible (dialyzer's compiler path is map-heavy) but FALSE. The C1.6 construction-
+path off-heap promotion (`hamt_from_sorted_pairs` / `hamt_off_heap`, wired through
+every `Term::map_from_*` / `hamt_map` constructor AND the `maps:put`/`take` +
+interp `put_map_assoc`/`put_map_exact` paths) was already complete and sound; the
+C1.5 tripwire never fired; and forcing a full off-heap deep-copy of HamtMap
+interiors at `deep_copy_boxed` (an experiment) did NOT change the crash rate.
+
+**The real root cause (AddressSanitizer-pinpointed).** A `-Zsanitizer=address` build
+named it exactly: a `heap-use-after-free` READ at `Region::bump` (the slabs `Vec`
+backing pointer), of a region freed at `Scheduler::run_one` ->
+`ProcessTable::exit_process` (a process's young `Region` drop). The chain:
+
+1. Context-OUT clears `current_arena` (run_loop, before the GC block).
+2. The SLOT-BOUNDARY GC fires and, per SE-3, RE-INSTALLS `current_arena` after the
+   collection (`gc_minor_arena` -> `install_arena`) -- resurrecting the pointer the
+   context-OUT just cleared.
+3. The process exits normally; `exit_process` drops its `ProcessHeap`, FREEING the
+   young `Region` that `current_arena` now points at.
+4. `current_arena` is left DANGLING. The next out-of-slot `Term::cons` (the test
+   harness building a charlist between probe runs; a sibling process before its own
+   context-IN install) reads the freed `Region`'s `Vec<Slab>` -> UAF -> a stray
+   write corrupts glibc's free-list -> the delayed `malloc`/`free` abort dialyzer's
+   heavy allocation triggered. The corruption was a DELAYED-detection: the stray
+   write happened at `Region::bump`; the abort surfaced at a later unrelated
+   allocation, which is why allocation-site and HamtMap-tripwire instrumentation
+   never caught it and ASan (provenance-tracking) did.
+
+This is a general bug -- it affects EVERY process exit after a slot-boundary GC,
+not just dialyzer; dialyzer's allocation pressure merely made it the loudest repro.
+It is the SE-3 re-install's lifetime, not 9.9.2's HamtMap sharing.
+
+**The fix (`dreamvm-sched::run_loop`).** Add a second context-OUT `exit_arena()`
+AFTER the GC block (no BEAM code runs after it this slot), so the slot ALWAYS ends
+arena-null regardless of whether the GC re-installed. Idempotent when no GC ran
+(the pre-GC clear already fired); inert with the feature OFF (`exit_arena` is an
+empty body). One thread-local store per slot -- A/B perf measured at sieve N=10000:
+flip-without-fix 88ms == flip-with-fix 88ms, zero impact.
+
+**Gates (C15 -- all MET).**
+- **The dialyzer UAF is GONE.** `dialyzer_debug_info_probe` under `--features
+  unsafe-arena`: 0/10 debug + 0/10 release crashes (was ~25%); 0/8 under
+  `DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1` with 0 missed-root reports (was
+  ~7/8 crashes). AddressSanitizer: 0/10 UAF detections WITH the fix (10/10
+  detected the UAF before it).
+- **Differential 54/54.** `cargo test -p dreamvm --features unsafe-arena`
+  single-threaded: 0 failed (the parallel-only `tcp_active_once_probe` flake from
+  9.11.17 does not reproduce single-threaded and passes 0/10 standalone on BOTH the
+  flip and the default build -- a TCP timing artifact, not a flip defect).
+- **Miri UB-clean.** `cargo +nightly miri test -p dreamvm-gc --features unsafe-arena
+  collector` 22/0; `-p dreamvm-term --features unsafe-arena arena` 18/0
+  (`-Zmiri-ignore-leaks`, the documented SE-6 immortal off-heap fallback).
+- **Default build GREEN.** `cargo test --workspace` with the flip default-ON,
+  single-threaded + `--no-fail-fast`: the ONLY failure is the PRE-EXISTING
+  `erts_internal_purge_module_returns_correct_op_shapes` v0.5 stub gap (fails
+  identically on the clean tree, unrelated to the flip). `just gate` GREEN
+  (fmt + clippy `-D warnings` + check-layers).
+- **Flip-OFF path preserved.** `cargo build -p dreamvm --no-default-features` builds
+  the `Box`-RAII reference collector -- the ADR-0008 differential oracle is intact.
+
+**The default-ON change.** `default = ["unsafe-arena"]` on the top-level `dreamvm`
+and `dreamvm-cli` crates; the lower flip crates keep `default = []` so a flip-OFF
+differential build is a `--no-default-features` away. The shipped VM is the
+copying collector; the perf milestone ships.
 
 ---
 

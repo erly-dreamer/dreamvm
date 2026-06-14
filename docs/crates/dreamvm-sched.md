@@ -598,6 +598,22 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   the `statistics(microstate_accounting)` result builder + the OTP state-mapping
   rationale) lives in `dreamvm-bif-erlang::msacc`; this crate owns only the
   slot-phase timing. See `docs/design/beam-observability-surface.md` section 4.
+- **C4 copying-collector arena lifecycle in `run_one` (the `current_arena`
+  thread-local bracket).** Under the now-DEFAULT-ON `unsafe-arena` flip, `run_one`
+  installs the running process's young `Region` as the scheduler thread's
+  `current_arena` at context-IN (`ProcessHeap::install_arena`) so every in-slot
+  `Term::cons` bumps that arena, and clears it at context-OUT
+  (`dreamvm_gc::exit_arena`). **There are TWO clears, not one** (C15, design
+  9.11.18): the first runs after the dispatch block (before the slot-boundary GC);
+  the second runs AFTER the GC block. The second is load-bearing because the GC
+  RE-INSTALLS `current_arena` after every collection (SE-3,
+  `gc_minor_arena -> install_arena`), so without it a process that exits after a
+  slot-boundary GC leaves `current_arena` dangling at the `Region` `exit_process`
+  is about to free -- an ASan-proven use-after-free the next out-of-slot
+  `Term::cons` trips. The second clear makes the slot ALWAYS end arena-null. Both
+  clears are inert with the feature OFF (`exit_arena` is an empty body), one
+  thread-local store each, zero measured perf impact. This was the sole remaining
+  default-ON gate (the `dialyzer_debug_info_probe` intermittent crash).
 - **Mailbox OOM resilience policy (M1-M3).** This crate owns the two mailbox
   growth bounds; the `dreamvm-mailbox` FIFO stays cap-free (OTP's
   `erl_message.c`-enqueue / `erl_gc.c`-kill separation).

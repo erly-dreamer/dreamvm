@@ -93,10 +93,13 @@ erly-epmd-host-tokio = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
 [features]
-# C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to
-# `dreamvm/unsafe-arena` so a release `dreamvm-cli --features unsafe-arena`
-# binary runs the live copying collector -- the binary the criterion sieve/ring
-# delta (ON vs OFF) is measured against. Default OFF (byte-identical).
+# C4 copying-collector flip is DEFAULT-ON as of C15 (the v0.6 GC-spine perf
+# milestone -- ~25x sieve, fib parity per C14). The shipped `dream` binary runs
+# the live copying collector. Build with `--no-default-features` for the
+# `Box`-RAII reference collector (the ADR-0008 differential oracle / a
+# flip-OFF comparison). See `docs/design/c4-copying-collector.md` (9.11.18).
+default = ["unsafe-arena"]
+# Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
 # Enable the OTP-interpreter boot path (loads application_controller.beam
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
