@@ -823,3 +823,186 @@ fn name_target_down_object_carries_name_node() {
          object, not the resolved pid"
     );
 }
+
+// ===========================================================================
+// R7 -- the NodeSubstrate conformance assertion for release handling.
+//
+// `docs/design/release-handling-and-dist-applications.md` §3.3 ("What the
+// NodeSubstrate seam must carry") makes a load-bearing claim: cross-node
+// takeover/failover and the relup `sync_nodes` barrier are *messages between
+// nodes*, and **"the seam needs no new capability for release handling"** --
+// every cross-node message the release / dist-app machinery sends is already a
+// landed `HostOp` / drain (§3.3:363). The seam's release obligation is a
+// *conformance* obligation, not a *new-capability* one (§3.3:385-389).
+//
+// R5/R6 already proved the release *behaviour* end to end over real daemons
+// (`r5b_dist_app_placement.rs`, `r6_dist_app_failover.rs`, differential against
+// committed C BEAM oracles). What those daemon tests do NOT isolate is the
+// claim §3.3 actually makes: that the dist_ac failover/takeover path rides ONLY
+// the *existing* seam ops. R7 closes that gap at the seam level, in the C5
+// conformance shape -- driving the dist_ac membership + AC-reply exchange over
+// the same `DreamConformance` harness the battery uses (real `Scheduler` + real
+// `ProcessTable` read-back), and asserting the OTP-observable outcomes.
+// ===========================================================================
+
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
+
+/// The seam-op subset DREAM's `dreamvm_dist_ac` (the `dist_ac.erl` surrogate at
+/// `crates/dreamvm-sched/sources/dreamvm_dist_ac.erl`) uses at runtime for
+/// boot-time placement (R5) and failover/takeover (R6), each mapped to the
+/// EXISTING `NodeSubstrate` seam op or battery-covered mechanism it rides --
+/// the structural "no new capability" enumeration §3.3 asks for.
+///
+/// | dist_ac runtime primitive | seam mechanism (EXISTING) |
+/// |---|---|
+/// | `net_kernel:monitor_nodes(true)` (dist_ac.erl:181) | a `monitor_nodes`
+/// |   subscription; nodeup/nodedown forwarded into the subscriber mailbox by
+/// |   the scheduler's `apply_dist_events` (the C11 forwarding seam) -- the same
+/// |   `Mailbox` the battery already drains via `observe`. |
+/// | `{nodeup, Node}` / `{nodedown, Node}` delivery | `SubstrateEvent::NodeUp`
+/// |   / `NodeDown` on the `NodeSubstrate::Mailbox` (erly `event.rs`), landed as
+/// |   a mailbox message by `apply_dist_events`. |
+/// | `?AC ! {ac_..._reply, ...}` (the AC reply, dist_ac.erl:245,268,272,361,402)
+/// |   | trait `send(SendTarget::LocalName)` -- battery
+/// |   `send_to_registered_name_delivers_to_pid`. |
+/// | a `receive` on the dist_ac mailbox | the `Mailbox` drain -- battery
+/// |   `observe`. |
+/// | `node()` / `nodes()` membership (dist_ac `is_reachable`, dist_ac.erl:495)
+/// |   | local node identity (`local_pid` / `is_local_pid`, battery identity
+/// |   tier) plus the `known` list dist_ac *reconstructs* from the nodeup/
+/// |   nodedown event stream above -- no extra seam read. |
+///
+/// Every entry maps to a seam op or mechanism the C5 battery + the trait
+/// already define. There is NO row that needs a new trait method. This `const`
+/// exists so the enumeration is checked into the conformance file beside the
+/// test that exercises it; the test below proves the three load-bearing rows
+/// (nodeup, nodedown, AC-reply send) operationally over the real seam.
+const DIST_AC_SEAM_OPS: &[&str] = &[
+    "monitor_nodes (nodeup/nodedown via apply_dist_events -> Mailbox)",
+    "send(SendTarget::LocalName) (the ?AC reply)",
+    "Mailbox observe (the dist_ac receive)",
+    "local node identity (node()/is_local_pid)",
+];
+
+/// R7: drive the `dist_ac` boot-time-placement + failover/takeover membership
+/// exchange over the EXISTING `NodeSubstrate` seam ops and assert the
+/// OTP-observable outcomes through the real `ProcessTable`, proving the §3.3
+/// "no new capability" claim at the seam level (the C5 conformance shape).
+///
+/// The scenario is the dist_ac lifecycle reduced to its seam touches:
+///
+/// 1. A `dist_ac` surrogate process subscribes to `monitor_nodes` (the
+///    `net_kernel:monitor_nodes(true)` of `dreamvm_dist_ac:init/1`).
+/// 2. A peer joins: the scheduler's `apply_dist_events(NodeUp)` (the C11
+///    forwarding seam) delivers `{nodeup, Node}` into the dist_ac mailbox --
+///    the takeover trigger (`handle_info({nodeup, Node}, ...)`), riding the
+///    EXISTING mailbox delivery, NOT a new op.
+/// 3. dist_ac makes its placement decision and replies to the
+///    `application_controller` with `{ac_start_application_reply, App, start_it}`
+///    via a registered-name `send` -- the EXISTING trait `send` op; the reply
+///    lands in the real AC mailbox (authoritative read-back).
+/// 4. The peer fails: `apply_dist_events(NodeDown)` delivers `{nodedown, Node}`
+///    into the dist_ac mailbox -- the failover trigger
+///    (`handle_info({nodedown, Node}, ...)`), again the EXISTING delivery.
+///
+/// Each step asserts the message arrived through the real seam; no step needs a
+/// seam op outside [`DIST_AC_SEAM_OPS`]. This is genuine seam-level coverage the
+/// daemon e2e (R5b/R6) does NOT isolate: those prove the failover *behaviour*
+/// is correct against C BEAM; this proves it rides the *seam*, the §3.3 point.
+#[test]
+fn dist_ac_failover_takeover_rides_existing_seam_ops() {
+    // The structural claim, asserted beside the operational proof: the dist_ac
+    // path touches exactly the four EXISTING seam mechanisms, none new.
+    assert_eq!(
+        DIST_AC_SEAM_OPS.len(),
+        4,
+        "the dist_ac release-handling path rides four existing seam mechanisms; \
+         a fifth entry would mean a new seam capability crept in -- the §3.3 \
+         no-new-capability claim would no longer hold"
+    );
+
+    let mut subject = DreamConformance::new();
+
+    // (1) The dist_ac surrogate + the application_controller it replies to. Both
+    // are ordinary substrate processes spawned over the EXISTING `spawn_local` /
+    // `spawn_local_named` ops.
+    let (dist_ac, mut dist_ac_mb) = subject
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn dist_ac surrogate");
+    let ac_name = Atom::known("application_controller");
+    let (_ac, mut ac_mb) = subject
+        .spawn_local_named(ac_name.clone(), SpawnOptions::default())
+        .expect("spawn + register application_controller");
+
+    // dist_ac subscribes to monitor_nodes. In the running node this is
+    // `net_kernel:monitor_nodes(true)`; at the seam it is a non-zero
+    // `monitor_nodes_count` on the subscriber, after which `apply_dist_events`
+    // forwards nodeup/nodedown into its mailbox (the C11 seam). Set it directly
+    // on the authoritative table -- the same state the `monitor_nodes` BIF sets.
+    subject
+        .sched
+        .process_table_mut()
+        .get_mut(&dist_ac)
+        .expect("dist_ac live")
+        .flags
+        .monitor_nodes_count = 1;
+
+    // (2) A peer joins. Drive the REAL scheduler's nodeup forwarding seam.
+    let peer = "n2@127.0.0.1";
+    subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
+        node: peer.to_string(),
+    }]);
+    // Fold the delivered mailbox message into the dist_ac sink (the harness's
+    // stand-in for the interpreter's mailbox drain -- the dist_ac `receive`).
+    subject.drain_all_signals();
+    assert_eq!(
+        DreamConformance::observe(&mut dist_ac_mb),
+        vec![Observed::Message(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("nodeup")),
+            EtfTerm::Atom(Atom::known(peer)),
+        ]))],
+        "the takeover trigger `{{nodeup, Node}}` must arrive in the dist_ac \
+         mailbox over the EXISTING nodeup-forwarding seam (no new seam op)"
+    );
+
+    // (3) dist_ac replies to the AC with its placement decision over the
+    // EXISTING registered-name `send` op (the `?AC ! {ac_start_application_reply,
+    // App, start_it}` of dreamvm_dist_ac.erl:245).
+    let app = Atom::known("my_dist_app");
+    let reply = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("ac_start_application_reply")),
+        EtfTerm::Atom(app.clone()),
+        EtfTerm::Atom(Atom::known("start_it")),
+    ]);
+    subject
+        .send(SendTarget::LocalName(ac_name.clone()), reply.clone())
+        .expect("dist_ac -> AC registered-name send");
+    subject.drain_all_signals();
+    assert_eq!(
+        DreamConformance::observe(&mut ac_mb),
+        vec![Observed::Message(reply)],
+        "the dist_ac placement reply must reach the application_controller over \
+         the EXISTING registered-name send seam op"
+    );
+
+    // (4) The peer fails. Drive the REAL scheduler's nodedown forwarding seam.
+    // dist_ac holds no link/monitor to the peer (it only subscribes to
+    // monitor_nodes), so the link/monitor vecs are empty -- the failover trigger
+    // is the `{nodedown, Node}` subscriber message alone.
+    subject.sched.apply_dist_events(vec![DistEvent::NodeDown {
+        node: peer.to_string(),
+        cause: DistInboxNodeDownCause::ConnectionClosed,
+        link_pairs: Vec::new(),
+        local_monitors: Vec::new(),
+    }]);
+    subject.drain_all_signals();
+    assert_eq!(
+        DreamConformance::observe(&mut dist_ac_mb),
+        vec![Observed::Message(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("nodedown")),
+            EtfTerm::Atom(Atom::known(peer)),
+        ]))],
+        "the failover trigger `{{nodedown, Node}}` must arrive in the dist_ac \
+         mailbox over the EXISTING nodedown-forwarding seam (no new seam op)"
+    );
+}

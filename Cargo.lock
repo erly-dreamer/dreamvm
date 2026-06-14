@@ -1803,6 +1803,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-mailbox",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
  "erly-etf",

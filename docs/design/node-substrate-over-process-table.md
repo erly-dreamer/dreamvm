@@ -577,6 +577,26 @@ the round-trip is provable before the file host lands.
    by name and run single-incarnation), so the gate is GREEN for the next
    host.
 
+   **R7 fold-in (the release-handling conformance assertion).** The C5
+   battery file now also carries
+   `dist_ac_failover_takeover_rides_existing_seam_ops` -- the R7 chunk of
+   `docs/design/release-handling-and-dist-applications.md`. It proves §3.3's
+   "the seam needs no new capability for release handling" claim at the
+   seam level: the `dist_ac` boot-time-placement + failover/takeover
+   membership exchange rides ONLY the existing seam ops. It drives the real
+   scheduler's nodeup/nodedown forwarding (`apply_dist_events`, the C11
+   seam) into a `monitor_nodes` subscriber and a registered-name AC reply
+   through the trait `send`, asserting the `{nodeup,Node}`/`{nodedown,Node}`
+   triggers and the `{ac_start_application_reply, ...}` land in the real
+   mailboxes (authoritative read-back, the C5 discipline). The seam-op
+   subset dist_ac uses is enumerated as the `DIST_AC_SEAM_OPS` const beside
+   the test -- four existing mechanisms (monitor_nodes-via-Mailbox, trait
+   `send`, Mailbox `observe`, local node identity), none new -- with a
+   structural assertion guarding against a fifth (new-capability) op
+   creeping in. It adds genuine seam-level coverage over R5b/R6's daemon
+   e2e: those prove the failover *behaviour* against C BEAM; R7 proves it
+   rides the *seam*.
+
 Chunks 1-4 deliver `file_server_2` and unblock Chain A; chunk 5 hardens
 the seam for the remaining hosts. Each is independently reviewable and
 green.

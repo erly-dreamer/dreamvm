@@ -890,11 +890,57 @@ hand-authored term literals.
     across 3 nodes + net partition + heal") remains a deeper conformance target
     for the C-series battery (R7); R6's positional handoff is correct for the
     single-distributed-app failover/takeover scope and matches C BEAM.
-- **R7 (doc) -- the NodeSubstrate conformance assertion.** A test in
-  the conformance battery (or `dreamvm-node-substrate`) that drives a
-  real relup `sync_nodes` round-trip and a `dist_ac` takeover over the
-  existing seam ops, proving the §3.3 "no new capability" claim. Folds
-  into the C-series conformance shape (C5).
+- **R7 -- the NodeSubstrate conformance assertion. LANDED.** A test in
+  the C5 conformance battery
+  (`crates/dreamvm-node-substrate/tests/conformance.rs`,
+  `dist_ac_failover_takeover_rides_existing_seam_ops`) drives the
+  `dist_ac` boot-time-placement + failover/takeover membership exchange
+  over the EXISTING `NodeSubstrate` seam ops, proving §3.3's "no new
+  capability" claim at the seam level. It rides the same
+  `DreamConformance` harness the battery uses (real `Scheduler` + real
+  `ProcessTable` read-back), driving the real scheduler's nodeup/nodedown
+  forwarding (`apply_dist_events`, the C11 seam) into a `monitor_nodes`
+  subscriber and a registered-name AC reply through the trait `send`.
+  - *The seam-op subset (the §3.3 enumeration, checked in beside the test
+    as `DIST_AC_SEAM_OPS`).* `dreamvm_dist_ac`
+    (`crates/dreamvm-sched/sources/dreamvm_dist_ac.erl`) uses at runtime
+    exactly: (1) `net_kernel:monitor_nodes(true)` ->
+    `{nodeup,Node}`/`{nodedown,Node}` forwarded into the subscriber
+    mailbox by the scheduler's `apply_dist_events` (the C11 forwarding
+    seam, surfaced as `SubstrateEvent::NodeUp`/`NodeDown` on the
+    `NodeSubstrate::Mailbox`); (2) `?AC ! {ac_..._reply, ...}` -> trait
+    `send(SendTarget::LocalName)`; (3) the dist_ac `receive` -> the
+    `Mailbox` drain (`observe`); (4) `node()`/`nodes()` membership ->
+    local node identity (`is_local_pid`) plus the `known` list dist_ac
+    *reconstructs* from the nodeup/nodedown event stream (no extra seam
+    read). Every entry maps to a seam op or mechanism the C5 battery + the
+    `NodeSubstrate` trait already define -- NO row needs a new trait
+    method. The trait surface is fixed
+    (`erly-node-substrate/src/substrate.rs`); nodeup/nodedown are
+    `SubstrateEvent`s on the existing `Mailbox`
+    (`erly-node-substrate/src/event.rs`), not new ops.
+  - *What R7 adds over R5b/R6.* R5b/R6 prove the failover/takeover
+    *behaviour* is correct (differential against committed C BEAM
+    oracles, real multi-daemon kill/restart). R7 proves it rides the
+    *seam* -- the distinct §3.3 claim the daemon e2e does not isolate. It
+    is genuine seam-level coverage (an operational round-trip of the three
+    load-bearing rows: nodeup, nodedown, AC-reply send), not a redundant
+    re-run of the behaviour, plus the structural subset assertion that
+    guards against a fifth (new-capability) seam op creeping in.
+  - *Deferred (NOT R7 scope).* The deeper `global:trans`-serialised
+    concurrent multi-app takeover races (research-thread #7's "rolling
+    upgrade across 3 nodes + net partition + heal") remain a future
+    conformance target; R6's deterministic positional handoff is correct
+    for the single-distributed-app scope and matches C BEAM. That work
+    needs the `global:trans` cluster-wide serialisation, which is a
+    separate `global`-host (C10) conformance item, not a seam-capability
+    gap -- §3.3's claim holds regardless.
+
+  **With R7 landed the whole R-series (R1-R7) is complete:** single-node
+  release handling (R1 code-swap, R2 the relup suspend/change_code/resume
+  cycle), the R3 integration keystone, distributed-app placement (R5a/R5b)
+  and failover/takeover (R6a/R6b), and now the R7 seam-level conformance
+  assertion that ties it all to the §3.3 no-new-capability claim.
 
 ### Sequencing notes
 

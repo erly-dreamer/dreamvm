@@ -32,6 +32,11 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Reading delivered messages out of a process mailbox (RecvResult) when
 # normalizing the signal-tier observations.
 dreamvm-mailbox    = { path = "../dreamvm-mailbox" }
+# R7 (release-handling-and-dist-applications.md): the DistEvent enum the
+# scheduler's `apply_dist_events` consumes -- the C11 nodeup/nodedown
+# forwarding seam the R7 conformance test drives to prove the §3.3
+# "no new capability" claim for the dist_ac failover/takeover path.
+dreamvm-resources  = { path = "../dreamvm-resources" }
 
 [lints]
 workspace = true

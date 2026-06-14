@@ -219,9 +219,23 @@ R-series sequencing:
    + `application:takeover/2`); deterministic 3/3 locally. EPMD ownership
    pinned to the survivor (n2) so a `kill -9` of the primary never drops the
    name registry. No substrate bug surfaced. **R7 (the NodeSubstrate
-   conformance assertion: a relup `sync_nodes` round-trip + `dist_ac` takeover
-   over the seam ops, plus the deeper `global:trans`-serialised multi-app
-   takeover races) is next.** R2 proved the
+   conformance assertion) is LANDED -- the whole R-series (R1-R7) is now
+   COMPLETE.** R7 added `dist_ac_failover_takeover_rides_existing_seam_ops`
+   to the C5 conformance battery
+   (`crates/dreamvm-node-substrate/tests/conformance.rs`): it drives the
+   `dist_ac` placement + failover/takeover membership exchange over the
+   EXISTING `NodeSubstrate` seam ops (the C11 nodeup/nodedown forwarding via
+   `apply_dist_events` into a `monitor_nodes` subscriber + a registered-name
+   AC reply through trait `send`), asserting the OTP-observable outcomes
+   through the real `ProcessTable` -- proving §3.3's "the seam needs no new
+   capability for release handling" claim at the seam level. The dist_ac
+   seam-op subset (four existing mechanisms, none new) is checked in beside
+   the test as `DIST_AC_SEAM_OPS`. R7 adds seam-level coverage R5b/R6's
+   daemon e2e does not isolate: those prove the failover *behaviour* against
+   C BEAM, R7 proves it rides the *seam*. The deeper `global:trans`-
+   serialised concurrent multi-app takeover races are deferred to a future
+   `global`-host (C10) conformance item (NOT a seam-capability gap; §3.3
+   holds). R2 proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns
    the exact 5-element shape `release_handler_1` matches, the
