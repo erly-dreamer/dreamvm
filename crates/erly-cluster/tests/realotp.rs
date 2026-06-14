@@ -22,7 +22,7 @@ use erly_cluster::{
     app::SupervisorRef,
     ets::{EtsInfoKeys, EtsTableId},
     process::ProcessInfoKeys,
-    system::{StatisticsKey, SystemInfoKey},
+    system::{NodeFilter, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey},
 };
 use erly_erldist_blocking::connect;
 use erly_etf::Term;
@@ -309,6 +309,96 @@ fn cluster_verbs_against_real_otp() {
     assert!(
         !tree.children.is_empty(),
         "kernel_sup should have at least one child"
+    );
+}
+
+/// Cover Session wrapper methods whose sans-io parsers already have unit
+/// coverage but still need a live OTP smoke path.
+#[test]
+fn remaining_session_wrappers_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterwrap")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_applications(&["kernel", "stdlib"], Duration::from_secs(5)),
+        "kernel and stdlib did not register as running within 5s"
+    );
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_wrap", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    let counts = session
+        .count_children(SupervisorRef::Name(Atom::known("kernel_sup")), timeout)
+        .expect("count_children kernel_sup");
+    assert!(
+        counts.specs >= counts.active,
+        "kernel_sup specs should be >= active children: {counts:?}"
+    );
+    assert!(
+        counts.supervisors + counts.workers <= counts.specs,
+        "kernel_sup worker/supervisor counts should fit specs: {counts:?}"
+    );
+
+    let master = session
+        .application_master(Atom::known("kernel"), timeout)
+        .expect("application_master kernel")
+        .expect("kernel application should have a master");
+    let root = session
+        .application_master_child(master, timeout)
+        .expect("application_master_child kernel");
+    assert!(
+        root.is_some(),
+        "kernel application master should report a root supervisor"
+    );
+
+    let info = session
+        .system_info(
+            &[SystemInfoKey::OtpRelease, SystemInfoKey::SchedulersOnline],
+            timeout,
+        )
+        .expect("system_info multi-key wrapper");
+    assert!(
+        info.otp_release.as_ref().is_some_and(|s| !s.is_empty()),
+        "otp_release should be populated: {info:?}"
+    );
+    assert!(
+        info.schedulers_online.is_some_and(|n| n >= 1),
+        "schedulers_online should be populated: {info:?}"
+    );
+
+    let previous = session
+        .system_flag(SystemFlag::SchedulerWallTime(true), timeout)
+        .expect("system_flag scheduler_wall_time");
+    let previous_bool = match previous {
+        SystemFlagPrevious::Boolean(value) => value,
+        other => panic!("scheduler_wall_time previous value should be Boolean, got {other:?}"),
+    };
+    let _ = session
+        .system_flag(SystemFlag::SchedulerWallTime(previous_bool), timeout)
+        .expect("restore scheduler_wall_time");
+
+    let _visible = session
+        .nodes_filtered(NodeFilter::Visible, timeout)
+        .expect("nodes_filtered visible");
+    let _connected = session.nodes_connected(timeout).expect("nodes_connected");
+
+    let loaded = session.code_all_loaded(timeout).expect("code_all_loaded");
+    assert!(
+        loaded.iter().any(|entry| entry.module.as_str() == "erlang"),
+        "code:all_loaded should include preloaded erlang module"
+    );
+
+    let statuses = session
+        .code_module_status_all(timeout)
+        .expect("code_module_status_all");
+    assert!(
+        statuses
+            .iter()
+            .any(|(module, _status)| module.as_str() == "erlang"),
+        "code:module_status/0 should include erlang module"
     );
 }
 
