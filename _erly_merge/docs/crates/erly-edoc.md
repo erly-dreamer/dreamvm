@@ -67,7 +67,8 @@ pub fn extract_docs(source: &str) -> DocSections;
 
 // Cheap format-detection probe per ADR 0018. Returns `true` when
 // `source` contains at least one EDoc comment block with a recognised
-// tag (i.e. when `extract_docs` would return a non-empty sections vec).
+// `@<tag>` marker or the bare `TODO:` shorthand (i.e. when
+// `extract_docs` would return a non-empty sections vec).
 // Suitable as a fast pre-filter before committing to a full scan.
 pub fn probe(source: &str) -> bool;
 
