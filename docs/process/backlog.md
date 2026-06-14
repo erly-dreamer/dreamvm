@@ -1179,14 +1179,19 @@ direction already settled.
     + UTF-8-safe). They are verify-only in `gen-all-oracles`.
   - REMAINING: the spot-check generators (crypto, lists, maps, zlib,
     counters, process, mailbox, gc, persistent_term, code_server, ets,
-    pg, application, logger). Retro-tag the existing jiffy / distribution
-    curated entries with `curated = true` + `curated_reason`. Fold in
-    `gen-jiffy-oracle` (reads a hardcoded list, not the committed TOML;
-    clones unpinned upstream jiffy) and the lists/maps HO oracle drivers
-    (inert `args=[]` rows; need an interp-driven harness to run an HO BIF
-    end-to-end). The xtask oracle module doc
-    (`crates/xtask/src/oracle/mod.rs`) carries the live
+    pg, application, logger). Retro-tag the existing distribution
+    curated entries with `curated = true` + `curated_reason`. The
+    lists/maps HO oracle drivers have inert `args=[]` rows that need an
+    interp-driven harness to run an HO BIF end-to-end. The xtask oracle
+    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
     regenerator-vs-spot-check inventory.
+  - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
+    `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
+    `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`
+    (`b74c78357478237b6eae2c60df3938c71e0cee3e`), and uses
+    `dream_oracle_fmt:fmt/1` for binary-safe decode comparisons. 31/38
+    entries checked, 7 divergent entries verified separately. Byte-stable:
+    same jiffy tag + same TOML = identical pass/fail across runs.
 - **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
   `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
   placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +

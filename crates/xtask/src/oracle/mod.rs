@@ -43,11 +43,16 @@
 //!   crypto, lists, maps, zlib, counters, process, mailbox, gc,
 //!   persistent_term, code_server, ets, pg, application, logger, jiffy.
 //!
-//!   `gen-jiffy-oracle` additionally reads a hardcoded list rather than the
-//!   committed TOML and clones unpinned upstream jiffy -- folding it into the
-//!   committed input set plus a curated tag for its 6 documented divergences is
-//!   tracked in the "Oracle regenerator project" backlog item, which now lists
-//!   the remaining spot-check generators as the residual after bif + interp.
+//!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
+//!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
+//!   (SHA `b74c78357478237b6eae2c60df3938c71e0cee3e`). The DIVERGENT_ENTRIES
+//!   constant lists the 7 oracle entries where DREAM's behavior intentionally
+//!   differs from real jiffy; those entries are verified via a separate
+//!   divergence-documentation check rather than the main entry check. Binary
+//!   terms are compared via `dream_oracle_fmt:fmt/1` (numeric bytes) rather
+//!   than `~p` to avoid OTP's printable-string heuristic. The remaining
+//!   residual in the "Oracle regenerator project" backlog entry is the other
+//!   spot-check generators (crypto, lists, maps, etc.); jiffy is now resolved.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
