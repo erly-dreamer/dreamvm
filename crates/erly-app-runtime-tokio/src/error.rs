@@ -26,6 +26,12 @@ pub enum AppRuntimeClientError {
 
     /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
     ///
+    /// Most async send failures wake pending callers as [`NodeDown`](Self::NodeDown)
+    /// through the driver task. This variant remains part of the public surface
+    /// because `AsyncClient` requires `From<DriveError<A::Error>>`, and
+    /// `DriveError::Adapter` carries the adapter's typed source when that path
+    /// is produced.
+    ///
     /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),

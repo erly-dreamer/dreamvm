@@ -16,7 +16,7 @@
 //!
 //! ```no_run
 //! use erly_app_runtime_tokio::{
-//!     AppRuntimeClient, ApplicationKey, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     AppRuntimeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
 //! };
 //! use erly_symbols::{Atom, NodeName};
 //!

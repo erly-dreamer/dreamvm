@@ -23,6 +23,12 @@ the async connection-driving wrapper:
   constructor for sharing an adapter across BIF families or wiring a
   non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
   unit tests.
+- `AppRuntimeClient::peer(&self) -> &PeerInfo` -- returns the validated
+  remote identity captured at construction.
+- `AppRuntimeClient::close(self).await -> ShutdownResult` -- graceful
+  shutdown of the background driver task. Unlike the blocking sibling's
+  `close(self) -> ()`, the tokio client can report whether the task exited
+  cleanly or panicked.
 - One typed async method per BIF: `which_applications`,
   `which_applications_with_timeout`, `loaded_applications`, `get_all_env`,
   `get_all_key`, `get_application`, and `get_key`. Each encodes via the
@@ -46,6 +52,7 @@ Reference: `lib/kernel/src/application.erl`.
   `get_key`).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
+- `peer(&self) -> &PeerInfo` and `close(self).await -> ShutdownResult`.
 - Async connect via `erly-erldist-tokio`.
 - `AppRuntimeClientError` with `From<DriveError<A::Error>>` and
   `From<AppRuntimeError>`.
@@ -84,7 +91,8 @@ Reference: `lib/kernel/src/application.erl`.
   work end-to-end against a real OTP node (realotp integration
   test in `tests/realotp.rs`).
 - `MockAsyncAdapter`-backed unit tests cover the reply-unwrapping
-  surface (`tests/reply_unwrapping.rs`).
+  surface (`tests/reply_unwrapping.rs`) and lifecycle / driver-boundary
+  surface (`tests/lifecycle.rs`).
 - `From<AppRuntimeError>` flattens each codec variant into the
   matching client error variant.
 - `From<DriveError<E>>` maps every async drive-error variant to
@@ -126,12 +134,11 @@ application-runtime queries per second).
 
 ## Runtime stance
 
-`Send + Sync` (all fields are `Send + Sync`; no interior
-mutability beyond the `AsyncClient` inner driver task). All BIF
-methods take `&self` (the driver task owns the mutable state),
-so shared access across tasks requires wrapping in `Arc` --
-moving an `AppRuntimeClient` to another task is safe without
-additional synchronisation. Matches the rest of the phase-9.5
+The handle is movable across tasks when its adapter type satisfies
+the `A: Send + 'static` bound. The mutable adapter / RPC state lives
+inside the background `AsyncClient` driver task; all BIF methods take
+`&self`, so concurrent shared use is an `Arc<AppRuntimeClient<_>>`
+composition decision for consumers. Matches the rest of the phase-9.5
 tokio family.
 
 ## Notes on design choices
@@ -141,6 +148,10 @@ tokio family.
   for when the background `AsyncClient` driver task exits
   unexpectedly while a call is in flight. The blocking client
   owns the poll loop inline and cannot have this failure mode.
+- **`close()` returns `ShutdownResult`.** The tokio client owns a
+  background driver task, so graceful shutdown has an observable
+  outcome: clean task exit vs panic. The blocking sibling has no
+  background task to join and therefore returns `()`.
 - **`&self` methods.** Unlike the blocking sibling (`&mut self`),
   the async methods take `&self`: the driver task owns the
   mutable RPC state. The tradeoff is `Arc` wrapping for true
@@ -153,4 +164,8 @@ tokio family.
   `From<AppRuntimeError>` flattens 1:1 at the boundary. Call
   sites use `?` naturally. `Connect`, `Adapter`, `RpcTimeout`,
   `NodeDown`, `ZeroCreation`, and `DriverGone` are
-  tokio-client-only variants from the `DriveError` surface.
+  tokio-client-only variants from the `DriveError` surface. Most
+  send failures in the current async driver wake pending callers as
+  `NodeDown`; `Adapter` remains in the public type to preserve the
+  typed source when a `DriveError::Adapter` is produced by the
+  generic drive layer.

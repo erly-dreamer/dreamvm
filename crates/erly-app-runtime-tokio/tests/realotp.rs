@@ -274,5 +274,9 @@ async fn app_runtime_tokio_live_against_real_otp() {
         "bogus pid should return None from get_application"
     );
 
-    live.close().await;
+    let shutdown = live.close().await;
+    assert!(
+        shutdown.clean,
+        "app-runtime tokio driver should shut down cleanly"
+    );
 }

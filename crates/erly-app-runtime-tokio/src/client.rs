@@ -7,7 +7,8 @@ use erly_app_runtime::{
     encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
     encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
     encode_which_applications_with_timeout_call, parse_get_all_env_reply, parse_get_all_key_reply,
-    parse_get_application_reply, parse_get_key_reply, parse_which_applications_reply,
+    parse_get_application_reply, parse_get_key_reply, parse_loaded_applications_reply,
+    parse_which_applications_reply,
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
@@ -24,11 +25,11 @@ use crate::error::AppRuntimeClientError;
 /// `application:get_all_key/1`, `application:get_application/1`, and
 /// `application:get_key/2` via the BEAM distribution protocol.
 ///
-/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
-/// correlation state machine, and the per-call timeout); this type adds the
-/// typed application-query surface. Generic over the control-plane adapter so
-/// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// Wraps [`AsyncClient`] (which owns the adapter task, the RPC correlation
+/// state machine, and the per-call timeout) plus the validated peer identity;
+/// this type adds the typed application-query surface. Generic over the
+/// control-plane adapter so tests can substitute a recording mock; production
+/// code uses the default [`erly_erldist_tokio::DistConnection`] adapter via
 /// [`AppRuntimeClient::connect`].
 pub struct AppRuntimeClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, AppRuntimeClientError>,
@@ -47,11 +48,11 @@ impl AppRuntimeClient<erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, AppRuntimeClientError> {
+        let lc = LocalCaller::try_from(local).map_err(AppRuntimeClientError::ZeroCreation)?;
         let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(AppRuntimeClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(AppRuntimeClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(inner, peer_info))
@@ -157,7 +158,7 @@ impl<A: AsyncAdapter + Send + 'static> AppRuntimeClient<A> {
         &self,
     ) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_loaded_applications_call()).await?;
-        parse_which_applications_reply(reply, "application:loaded_applications").map_err(Into::into)
+        parse_loaded_applications_reply(reply).map_err(Into::into)
     }
 
     // ----- get_all_env -----
