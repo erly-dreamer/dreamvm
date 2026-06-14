@@ -26,11 +26,21 @@ use crate::mailbox::MailboxEvent;
 
 /// Error type for peer connections.
 #[derive(Debug)]
-pub struct PeerConnError(pub String);
+pub struct PeerConnError {
+    message: &'static str,
+}
+
+impl PeerConnError {
+    pub(crate) fn closed() -> Self {
+        Self {
+            message: "peer drive task closed",
+        }
+    }
+}
 
 impl std::fmt::Display for PeerConnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "peer connection error: {}", self.0)
+        write!(f, "peer connection error: {}", self.message)
     }
 }
 

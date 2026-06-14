@@ -762,9 +762,7 @@ impl NodePeerHandle {
     ///
     /// Returns `Err` if the peer's drive task has exited.
     pub fn send_raw(&self, msg: erly_erldist::DistMessage) -> Result<(), PeerConnError> {
-        self.tx
-            .send(msg)
-            .map_err(|_| PeerConnError("peer drive task closed".to_string()))
+        self.tx.send(msg).map_err(|_| PeerConnError::closed())
     }
 
     /// Whether the peer drive task is still running.
