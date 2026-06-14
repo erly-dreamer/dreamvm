@@ -93,34 +93,53 @@ Per `docs/stewardship/scope-and-completeness.md`:
   is ~56x (DREAM single-effective-scheduler vs C BEAM's 32) even though
   serving is now correct. Closing this -- migrating a process WITHOUT
   losing its in-flight async I/O, then re-enabling steal in the daemon --
-  is the headline Gate-2 parallelism lever. The `Stealer` seam
-  (`PriorityQueue::stealers()` / `Pool::stealers()`) + the override
-  directory are in place; what is owed is a migration handoff that
-  preserves a process's pending trap / socket-reader binding, plus the
-  migration-FIFO-flush loom harness. Per ADR 0014 this is the H6
-  port-migration follow-on (ports also pin to their owner scheduler until
-  it lands). See `multi-scheduler-runtime.md` "After R6".
+  is the headline Gate-2 parallelism lever -- BUT see the R6-increment-#2
+  finding below: cross-core placement yields NO throughput on the serving
+  workload (it is dispatch/copy-bound, not run-queue-bound), so this lever
+  is de-prioritised behind dispatch/codegen + per-proc footprint. The
+  `Stealer` seam (`PriorityQueue::stealers()` / `Pool::stealers()`) + the
+  override directory are in place. The remaining genuine blocker is NOT a
+  "socket-reader binding migration" primitive (sockets already follow the
+  process by residency -- see below) but (a) preserving a `TrapWaiting`
+  process's in-flight trap future across a move (ADR 0014 invariant #5,
+  "trap futures never cross schedulers") and (b) the spawn-time
+  migration-race fix below, plus the migration-FIFO-flush loom harness. Per
+  ADR 0014 this is the H6 port-migration follow-on (ports also pin to their
+  owner scheduler until it lands). See `multi-scheduler-runtime.md`
+  "After R6".
   - **Spawn-placement balancing (M6) attempted 2026-06-14 -- mechanism
-    landed, daemon OFF; the cheap-increment hypothesis FAILED for serving.**
-    The hoped-for shortcut was to distribute freshly-spawned children across
-    schedulers at their first enqueue (OTP's emigrate-at-enqueue,
-    `erts_check_emigration_need`), on the premise that a never-run child owns
-    no I/O and so re-homes safely -- sidestepping mid-flight migration. The
-    mechanism is built (`Scheduler::set_spawn_placement_enabled` +
-    round-robin in `drain_spawn_intents`) and proven to spread load
-    (`tests/spawn_placement_balancing.rs`), but it does NOT help serving: a
-    ThousandIsland handler is spawned WITH the accepted connection socket, so
-    re-homing it severs the socket (MEASURED `+S 32`: placement-ON => clients
-    error, 0 roundtrips; OFF => 0 errors). The daemon therefore keeps M6 OFF
-    (`set_spawn_placement_enabled(false)` next to `set_steal_enabled(false)`),
-    saturation stays ~56x. M6 IS a usable load-spreader for workloads whose
-    spawned children inherit no I/O (ring/spawn/compute trees). To unlock
-    serving it needs (next increment) the inherited socket RESOURCE +
-    reactor-registration to migrate with the process to the destination
-    scheduler's tokio context -- the same primitive the mid-flight piece
-    needs. So the sequenced lever is: socket-resource-migration (re-pollable
-    on any scheduler) THEN re-enable both spawn-placement + steal in the
-    daemon.
+    landed, daemon OFF; ROOT CAUSE CORRECTED + NO-WIN (R6 increment #2,
+    2026-06-14).** The mechanism is built
+    (`Scheduler::set_spawn_placement_enabled` + round-robin in
+    `drain_spawn_intents`) and proven to spread load
+    (`tests/spawn_placement_balancing.rs`), but does NOT help serving. The
+    PREVIOUS root cause ("re-homing severs the inherited socket because its
+    reactor registration is bound to the acceptor's scheduler") was investigated
+    and is **WRONG**: the tokio runtime is ONE shared multi-thread runtime that
+    every scheduler only `Handle::enter()`s, all socket reader/accept/recv
+    futures are `handle.spawn`ed onto it (so they run on the IO pool, not a
+    scheduler), and active-mode delivery / async-accept completion / the
+    passive-recv trap all live on VM-wide shared state drained by residency
+    (`ProcessTable::contains(owner)`) -- so sockets FOLLOW the process across a
+    re-home. There is no "reactor-registration-follows-the-process" primitive to
+    build; the only scheduler-bound socket state (an in-flight trap on a
+    `TrapWaiting` process) is already PINNED by `is_migratable()`. What actually
+    breaks M6-ON serving is a **spawn-time migration RACE, not a sever**: errors
+    track concurrency deterministically (3 @ +S4, 7 @ +S8 per run, 32 @ +S32 =
+    collapse; a sever would fail 100% -- instead 4759 trap resumes succeeded @
+    +S4 with 3 failures), and the crash is an Elixir `gen_server` report failing
+    in `Inspect.Reference.inspect/2` (monitor/ref in a bad state during the
+    handoff -- a race in link/monitor/signal forwarding around the M6
+    override-publish window). **M6-ON also gave NO throughput** (291 rt/s @ +S8 <
+    838 baseline @ +S32), confirming the workload is dispatch/copy-bound, not
+    run-queue-bound. **Verdict: no-win, reverted to no shipped change** (daemon
+    stays static, M6 OFF; a `DREAM_SPAWN_PLACEMENT=1` default-OFF env gate is the
+    reproduction harness). The genuine next step is the migration-race hunt
+    (NOT socket-resource migration), and it is **correctly de-prioritised**
+    because closing it yields no throughput on this workload -- the dominant
+    Gate-2 levers are dispatch/codegen + per-proc footprint, not cross-core
+    placement. M6 remains a usable load-spreader for compute trees whose children
+    inherit no I/O.
 - **Per-seam loom harnesses (ADR 0014 DoD).** The harnesses named in the
   design's "loom concurrency-test DoD" (work-stealing deque integration,
   `DistInboxRouter` sharding, `PortTable` notify race,

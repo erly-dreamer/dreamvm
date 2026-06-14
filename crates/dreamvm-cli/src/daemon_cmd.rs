@@ -4501,8 +4501,26 @@ async fn drive_scheduler_until_signal(
     // process -- the same deep migration work as mid-flight steal-on-idle (ADR
     // 0014 "After R6"; see `docs/crates/dreamvm-sched.md` the M6 + R6 plan). Inert
     // at N=1 regardless (no sibling outbox).
+    //
+    // MEASUREMENT ESCAPE HATCH (R6 increment #2, socket-resource migration
+    // investigation). `DREAM_SPAWN_PLACEMENT=1` flips M6 spawn-placement ON for
+    // the serving daemon so the inherited-socket hazard can be RE-MEASURED on the
+    // real rig against the current (post-M6) substrate. Default unset => OFF =>
+    // production behaviour byte-identical to before. This is a diagnostic gate,
+    // not a shipped knob; it stays default-OFF until the +S32 serving scale +
+    // 0-error result proves re-homing is safe (then it folds into the default).
+    let spawn_placement_on = std::env::var_os("DREAM_SPAWN_PLACEMENT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     for s in set_schedulers.iter_mut() {
-        s.set_spawn_placement_enabled(false);
+        s.set_spawn_placement_enabled(spawn_placement_on);
+    }
+    if spawn_placement_on {
+        tracing::warn!(
+            target: "dreamvm_cli::daemon",
+            "DREAM_SPAWN_PLACEMENT=1: M6 spawn-placement ON (diagnostic; \
+             inherited-socket re-homing under measurement)"
+        );
     }
     let mut scheduler = set_schedulers.remove(0); // primary = index 0
     let siblings: Vec<Scheduler> = set_schedulers; // the remaining N-1 (empty at N=1)

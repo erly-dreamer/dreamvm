@@ -338,7 +338,72 @@ acceptance `_build` was found stale (LiveView/Bandit deps un-compiled for prod,
 breaking the WS upgrade on BOTH VMs); `mix compile` in `acceptance/phoenix_app`
 restored it before these measurements. See the Class-1 section below +
 `perf-phoenix-liveview-load-2026-06-14.md` (scheduler-confound section + the two
-new blockers). ADR 0018 is right that the application workloads (not fib) are
+new blockers).
+
+**R6 increment #2 -- socket-resource migration, ROOT CAUSE CORRECTED
+(2026-06-14).** The increment chartered as "make spawn-placement safe by
+migrating the inherited socket resource with the process" was investigated
+end-to-end against the current substrate. Two findings, both evidence-backed:
+
+1. **The previously-recorded M6 root cause is WRONG.** The claim "the inherited
+   socket's reactor registration is bound to the acceptor's scheduler, so
+   re-homing severs it" does not match the code. There is NO per-scheduler
+   reactor registration:
+   - The tokio runtime is ONE shared `Builder::new_multi_thread()` runtime
+     (`daemon_cmd.rs`); every scheduler thread (primary + siblings) only
+     `Handle::enter()`s it -- none owns an I/O driver.
+   - Every socket reader / accept future is `handle.spawn`ed onto that shared
+     runtime (`spawn_socket_reader`, `bif_prim_inet_async_accept_2`,
+     `trap_io`); they run on tokio's IO worker pool, NOT on a scheduler thread.
+   - Active-mode delivery (`socket_delivery_registry`), async-accept completion
+     (`inet_async_inbox`), and the passive-recv trap (`Process.pending_trap`,
+     polled with a noop waker because the `JoinHandle` is already-ready) ALL
+     live on VM-wide shared state and are drained by each scheduler filtered on
+     `ProcessTable::contains(owner)`. So they FOLLOW the process by residency
+     across a re-home -- there is nothing scheduler-bound to "sever."
+   The only genuinely scheduler-bound socket state is the in-flight trap future
+   on a `TrapWaiting` process, and `Process::is_migratable()` already pins those
+   (returns false for `TrapWaiting`), so M6 never re-homes a process mid-trap.
+
+2. **M6-ON still breaks serving -- but as a RACE, not a sever, and with ZERO
+   throughput upside.** Measured on the committed rig
+   (`scripts/perf-phoenix-liveview-load.sh`, M6 flipped on via the
+   `DREAM_SPAWN_PLACEMENT=1` diagnostic gate added to `daemon_cmd.rs`):
+
+   | config (saturation) | DREAM rt/s | errors | note |
+   |---|---|---|---|
+   | M6 OFF, +S32, 32cl/p8 | 838 | 0 | shipped default (box busier than the recorded ~1833) |
+   | M6 ON,  +S32, 32cl/p8 | 0   | 32 | total collapse under saturation |
+   | M6 ON,  +S8,  8cl/p4  | ~291| 7 (x3 runs, stable) | degraded, NOT total |
+   | M6 ON,  +S4,  4cl/p2  | ~317| 3 | degraded, NOT total |
+
+   The error count tracks concurrency DETERMINISTICALLY (3 @ +S4, 7 @ +S8 every
+   run, 32 @ +S32) -- a systematic per-N-connections race, not random noise. A
+   true socket-sever would fail 100% of connections deterministically; instead
+   4759 trap resumes succeeded at +S4 with only 3 failures. The crash signature
+   is an Elixir-side `gen_server` error whose report fails in
+   `Inspect.Reference.inspect/2` (a `#Reference<>`), pointing at a monitor/ref
+   landing in a bad state during the spawn-time handoff -- a migration race in
+   the link/monitor/signal forwarding, NOT a missing "socket migration"
+   primitive. Crucially, **M6-ON did NOT raise throughput** (291 rt/s @ +S8 is
+   WORSE than the 838 baseline @ +S32): re-homing buys no parallelism here
+   because the workload is dispatch/copy-bound, not run-queue-bound -- the
+   honest-ceiling prediction (C BEAM scales only ~2.2x; DREAM recovers only
+   toward the ~26x per-thread floor) holds.
+
+   **Verdict: no-win, reverted to no shipped behaviour change.** The daemon
+   keeps M6 OFF (correct -- serving is 0-error). The `DREAM_SPAWN_PLACEMENT=1`
+   gate is left in place as the default-OFF reproduction harness for the next
+   engineer. The genuine next step is NOT a socket-resource-migration primitive
+   (the sockets already migrate fine); it is hunting the spawn-time migration
+   race in link/monitor/signal forwarding (`apply_cross_sched_signal`
+   forward-on-miss vs the M6 override-publish window) -- and that hunt is
+   correctly DE-PRIORITISED because closing it yields no throughput on this
+   workload. The dominant Gate-2 lever remains dispatch/codegen + per-proc
+   footprint, not cross-core placement.
+
+See the Class-1 section below +
+`perf-phoenix-liveview-load-2026-06-14.md`. ADR 0018 is right that the application workloads (not fib) are
 the gate; the finding is that those application workloads do NOT yet clear the
 bar under load, even after the confound is removed.
 

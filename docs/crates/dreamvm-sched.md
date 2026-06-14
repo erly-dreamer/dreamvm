@@ -511,39 +511,54 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     real `SchedulerSet` with M6 ON and steal OFF, asserting the children land on
     MULTIPLE schedulers, every resident child resolves to its real home via the
     override directory (routing coherent, no drop), and no child is lost.
-  - **DAEMON KEEPS IT OFF -- the inherited-socket hazard (measured 2026-06-14).**
-    The "fresh child owns no I/O" premise is FALSE for the serving
-    connection-handler: ThousandIsland hands the freshly-accepted CONNECTION
-    SOCKET to the handler process it spawns, so that child carries a socket
-    resource whose reactor registration is bound to the acceptor's scheduler.
-    Re-homing it severs the socket and the WS upgrade never completes. Measured at
-    `+S 32` on the Phoenix load rig: **placement-ON => every client errors, 0
-    roundtrips; placement-OFF => 0 errors, serves correctly.** This is the SAME
-    async-I/O-migration hazard that keeps steal-on-idle off the daemon
-    (`daemon_cmd.rs`), surfacing at spawn time because the socket is inherited at
-    spawn. So `drive_scheduler_until_signal` calls
-    `set_spawn_placement_enabled(false)` alongside `set_steal_enabled(false)`:
-    the daemon keeps static placement (a child stays where it spawned, routing
-    coherent via the spawn-time override), which serves at every `+S`.
-  - **The sequenced R6 cross-core plan (the honest ceiling).** (1) *spawn-time
-    distribution for resource-free children* -- LANDED as the M6 mechanism;
-    safe + load-spreading for workloads whose spawned children inherit no I/O
-    (the ring/spawn/compute trees), unsafe for inherited-socket serving children.
-    (2) *socket-resource migration* -- the next increment: to re-home a serving
-    handler the inherited socket resource (and its reactor registration) must
-    move WITH the process to the destination scheduler's tokio context, so the
-    accept/recv future is re-pollable there. This is the same deep work as (3).
-    (3) *mid-flight migration preserving async I/O* -- re-homing a `TrapWaiting`
-    process (steal-on-idle for serving): its trap future was `handle.spawn`ed and
-    is polled only by its current scheduler (ADR 0014 invariant #5, "trap futures
-    never cross schedulers"); migrating it loses that future. Both (2) and (3)
-    need the reactor-registration-follows-the-process primitive. **Ceiling
-    (honest):** even perfect cross-core parallelism recovers DREAM only toward the
-    ~26x-per-thread dispatch floor under saturation, NOT to 1.5x, because C BEAM
-    itself scales only ~2.2x on this workload (DREAM 1833 rt/s vs C BEAM ~102k at
-    `+S 32`; the ~56x widening past the ~26x `+S 1` floor is the non-scaling this
-    lane targets). This lane is scaling-hygiene + not-widening, not Gate-2 closure
-    (the dispatch cliff is the dominant lever, escalated separately).
+  - **DAEMON KEEPS IT OFF -- M6-ON breaks serving (measured 2026-06-14).**
+    Measured at `+S 32` on the Phoenix load rig: **placement-ON => every client
+    errors, 0 roundtrips; placement-OFF => 0 errors, serves correctly.** So
+    `drive_scheduler_until_signal` calls `set_spawn_placement_enabled(false)`
+    alongside `set_steal_enabled(false)`: the daemon keeps static placement (a
+    child stays where it spawned, routing coherent via the spawn-time override),
+    which serves at every `+S`. A `DREAM_SPAWN_PLACEMENT=1` env gate
+    (default-OFF, byte-identical to before) flips M6 ON for measurement.
+  - **R6 increment #2 -- root cause CORRECTED + no-win verdict (2026-06-14).**
+    The break above was previously attributed to "the inherited socket's reactor
+    registration is bound to the acceptor's scheduler; re-homing severs it." That
+    is **WRONG** -- there is no per-scheduler reactor binding to sever:
+    - ONE shared `Builder::new_multi_thread()` tokio runtime; every scheduler
+      thread only `Handle::enter()`s it. No scheduler owns an I/O driver.
+    - Every socket reader / accept / recv future is `handle.spawn`ed onto that
+      shared runtime (`spawn_socket_reader`, `bif_prim_inet_async_accept_2`,
+      `trap_io`) and runs on tokio's IO pool, independent of any scheduler.
+    - Active-mode delivery (`socket_delivery_registry`, on the shared
+      `Arc<Environment>`), async-accept completion (`inet_async_inbox`), and the
+      passive-recv trap (`Process.pending_trap`) all live on VM-wide shared
+      state and are drained by each scheduler filtered on
+      `ProcessTable::contains(owner)`. They FOLLOW the process by residency
+      across a re-home. The only scheduler-bound socket state is an in-flight
+      trap on a `TrapWaiting` process, which `is_migratable()` already PINS.
+
+    So the sockets already migrate fine. **What actually breaks is a spawn-time
+    migration RACE, not a sever.** The error count tracks concurrency
+    deterministically (3 @ +S4, 7 @ +S8 every run, 32 @ +S32 = collapse) -- a
+    sever would fail 100% deterministically; instead 4759 trap resumes succeeded
+    @ +S4 with only 3 failures. The crash is an Elixir `gen_server` report that
+    fails in `Inspect.Reference.inspect/2` -- a monitor/ref in a bad state during
+    the handoff, i.e. a race in link/monitor/signal forwarding around the M6
+    override-publish window (`apply_cross_sched_signal` forward-on-miss), NOT a
+    missing socket-migration primitive. **And M6-ON gave NO throughput** (291
+    rt/s @ +S8 < 838 baseline @ +S32): re-homing buys no parallelism because the
+    workload is dispatch/copy-bound, not run-queue-bound. **Verdict: no-win,
+    reverted to no shipped change** (daemon stays static, M6 OFF). The genuine
+    next step (de-prioritised, because it yields no throughput) is the
+    migration-race hunt, not socket-resource migration.
+  - **The honest ceiling (unchanged).** Even perfect cross-core parallelism
+    recovers DREAM only toward the ~26x-per-thread dispatch floor under
+    saturation, NOT to 1.5x, because C BEAM itself scales only ~2.2x on this
+    workload. This lane is scaling-hygiene + not-widening, not Gate-2 closure
+    (the dispatch cliff + per-proc footprint are the dominant levers, escalated
+    separately). Steal-on-idle for serving (re-homing a `TrapWaiting` process)
+    remains genuinely blocked by ADR 0014 invariant #5 ("trap futures never cross
+    schedulers" -- a `handle.spawn`ed trap is polled only by its current
+    scheduler), but is moot for the same no-throughput reason.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from
