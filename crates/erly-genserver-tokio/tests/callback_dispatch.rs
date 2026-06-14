@@ -12,8 +12,9 @@ use erly_genserver_tokio::{
     AsyncGenServer, CallReply, CastReply, GenServerError, InfoReply, SysReply,
 };
 use erly_node_tokio::{
-    GenCallEnvelope, GenCallTag, MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeError,
-    NodeMode, SendTarget, SystemMessage, decode_gen_call,
+    GenCallEnvelope, GenCallTag, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
+    MonitorTarget, Node, NodeConfig, NodeError, NodeMode, SendTarget, SystemMessage,
+    decode_gen_call,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -65,6 +66,13 @@ fn gen_call_term(request: Term, from_pid: Pid, tag_ref: Ref) -> Term {
 
 fn gen_cast_term(msg: Term) -> Term {
     Term::Tuple(vec![Term::Atom(Atom::known("$gen_cast")), msg])
+}
+
+fn gen_call_envelope(node: &Node, request: Term) -> GenCallEnvelope {
+    let caller_pid = test_pid(node);
+    let tag_ref = test_ref();
+    let raw = gen_call_term(request, caller_pid, tag_ref);
+    GenCallEnvelope::try_from_term(&raw).expect("valid gen_call")
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +193,53 @@ impl AsyncGenServer for ProbeServer {
 }
 
 // ---------------------------------------------------------------------------
+// InfoRecordingServer: records exact handle_info terms on an async channel.
+// ---------------------------------------------------------------------------
+
+type InfoSender = tokio::sync::mpsc::UnboundedSender<Term>;
+
+thread_local! {
+    static INFO_SENDER: std::cell::RefCell<Option<InfoSender>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+struct InfoRecordingServer;
+
+struct InfoRecordingState {
+    tx: InfoSender,
+}
+
+impl AsyncGenServer for InfoRecordingServer {
+    type State = InfoRecordingState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        INFO_SENDER.with(|slot| {
+            let tx = slot
+                .borrow()
+                .clone()
+                .expect("info sender must be set before init");
+            Ok(InfoRecordingState { tx })
+        })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        state.tx.send(msg).expect("test receiver should stay open");
+        InfoReply::Continue { state }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // StopServer: stops on the atom 'stop' and records the terminate reason.
 //
 // `STOP_TERMINATE_REASON` is written from `terminate(reason, _)`; the
@@ -237,6 +292,139 @@ impl AsyncGenServer for StopServer {
 
     async fn terminate(reason: Term, _state: Self::State) {
         *stop_terminate_reason().lock().unwrap() = Some(reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CastStopServer: stops from handle_cast and records terminate.
+// ---------------------------------------------------------------------------
+
+type TerminateSink = std::sync::Arc<std::sync::Mutex<Option<Term>>>;
+
+thread_local! {
+    static CAST_STOP_SINK: std::cell::RefCell<Option<TerminateSink>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+struct CastStopServer;
+
+struct CastStopState {
+    sink: TerminateSink,
+}
+
+impl AsyncGenServer for CastStopServer {
+    type State = CastStopState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        CAST_STOP_SINK.with(|slot| {
+            let sink = slot
+                .borrow()
+                .clone()
+                .expect("cast stop sink must be set before init");
+            Ok(CastStopState { sink })
+        })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Stop {
+            reason: term_atom("cast_stop"),
+            state,
+        }
+    }
+
+    async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    async fn terminate(reason: Term, state: Self::State) {
+        *state.sink.lock().unwrap() = Some(reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CallVariantServer: exercises Defer, Stop, and StopNoReply from handle_call.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum CallVariantMode {
+    Defer,
+    Stop,
+    StopNoReply,
+}
+
+#[derive(Default)]
+struct CallVariantRecord {
+    calls: u32,
+    terminate_reason: Option<Term>,
+}
+
+type CallVariantSink = std::sync::Arc<std::sync::Mutex<CallVariantRecord>>;
+
+thread_local! {
+    static CALL_VARIANT_CONFIG: std::cell::RefCell<Option<(CallVariantMode, CallVariantSink)>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+struct CallVariantServer;
+
+struct CallVariantState {
+    mode: CallVariantMode,
+    sink: CallVariantSink,
+}
+
+impl AsyncGenServer for CallVariantServer {
+    type State = CallVariantState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        CALL_VARIANT_CONFIG.with(|slot| {
+            let (mode, sink) = slot
+                .borrow()
+                .clone()
+                .expect("call variant config must be set before init");
+            Ok(CallVariantState { mode, sink })
+        })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        state.sink.lock().unwrap().calls += 1;
+        match state.mode {
+            CallVariantMode::Defer => CallReply::Defer { envelope, state },
+            CallVariantMode::Stop => CallReply::Stop {
+                reply_term: term_atom("call_stop_reply"),
+                reason: term_atom("call_stop"),
+                state,
+            },
+            CallVariantMode::StopNoReply => CallReply::StopNoReply {
+                reason: term_atom("call_stop_no_reply"),
+                state,
+            },
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
+            InfoReply::Stop {
+                reason: term_atom("normal"),
+                state,
+            }
+        } else {
+            InfoReply::Continue { state }
+        }
+    }
+
+    async fn terminate(reason: Term, state: Self::State) {
+        state.sink.lock().unwrap().terminate_reason = Some(reason);
     }
 }
 
@@ -608,6 +796,94 @@ async fn local_gen_call_term_routes_to_handle_info() {
 }
 
 #[tokio::test]
+async fn drive_loop_routes_mailbox_exit_to_handle_info() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    INFO_SENDER.with(|slot| *slot.borrow_mut() = Some(tx));
+
+    let node = test_node();
+    let name = Atom::known("exit_info_server");
+    let server_pid = erly_genserver_tokio::spawn_genserver::<InfoRecordingServer>(
+        &node,
+        name.clone(),
+        Term::Nil,
+    )
+    .await
+    .expect("spawn succeeds");
+
+    let from = test_pid(&node);
+    let reason = term_atom("shutdown");
+    let delivered = node
+        ._test_inject_mailbox_event(
+            &server_pid,
+            MailboxEvent::Exit {
+                from: from.clone(),
+                reason: reason.clone(),
+            },
+        )
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
+
+    let msg = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+        .await
+        .expect("handle_info should receive EXIT")
+        .expect("info channel should stay open");
+    let expected = Term::Tuple(vec![term_atom("EXIT"), Term::Pid(from), reason]);
+    assert_eq!(
+        msg, expected,
+        "MailboxEvent::Exit must dispatch as {{'EXIT', From, Reason}}"
+    );
+    assert_eq!(
+        node.whereis(&name).await,
+        Some(server_pid),
+        "Exit routed through handle_info should not stop a continuing server"
+    );
+}
+
+#[tokio::test]
+async fn drive_loop_routes_monitor_down_to_handle_info() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    INFO_SENDER.with(|slot| *slot.borrow_mut() = Some(tx));
+
+    let node = test_node();
+    let name = Atom::known("monitor_info_server");
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<InfoRecordingServer>(&node, name, Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let target_options = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+    let (target_pid, _target_mailbox) = node.spawn_local(target_options).await;
+    let monitor_ref = node
+        .monitor(server_pid.clone(), MonitorTarget::Pid(target_pid.clone()))
+        .await
+        .expect("monitor succeeds");
+
+    let reason = term_atom("crash");
+    node.exit(target_pid.clone(), reason.clone())
+        .await
+        .expect("exit succeeds");
+
+    let msg = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+        .await
+        .expect("handle_info should receive DOWN")
+        .expect("info channel should stay open");
+    let expected = Term::Tuple(vec![
+        term_atom("DOWN"),
+        Term::Reference(monitor_ref),
+        term_atom("process"),
+        Term::Pid(target_pid),
+        reason,
+    ]);
+    assert_eq!(
+        msg, expected,
+        "MailboxEvent::MonitorDown must dispatch as {{'DOWN', Ref, process, Object, Reason}}"
+    );
+}
+
+#[tokio::test]
 async fn stop_server_exits_on_stop_reply() {
     let node = test_node();
     let name = Atom::known("stop_server");
@@ -650,6 +926,135 @@ async fn stop_server_exits_on_stop_reply() {
     assert!(
         node.whereis(&name).await.is_some(),
         "name stays registered after Stop (scope-doc deferred item)"
+    );
+}
+
+#[tokio::test]
+async fn cast_stop_runs_terminate_through_drive_loop() {
+    let sink: TerminateSink = std::sync::Arc::new(std::sync::Mutex::new(None));
+    CAST_STOP_SINK.with(|slot| *slot.borrow_mut() = Some(sink.clone()));
+
+    let node = test_node();
+    let name = Atom::known("cast_stop_server");
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<CastStopServer>(&node, name, Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let cast_msg = gen_cast_term(term_atom("stop"));
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::Message(cast_msg))
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let recorded = sink.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        Some(term_atom("cast_stop")),
+        "CastReply::Stop must terminate the async drive loop with its reason"
+    );
+}
+
+#[tokio::test]
+async fn call_defer_continues_drive_loop() {
+    let sink: CallVariantSink =
+        std::sync::Arc::new(std::sync::Mutex::new(CallVariantRecord::default()));
+    CALL_VARIANT_CONFIG.with(|slot| {
+        *slot.borrow_mut() = Some((CallVariantMode::Defer, sink.clone()));
+    });
+
+    let node = test_node();
+    let name = Atom::known("call_defer_server");
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<CallVariantServer>(&node, name, Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let envelope = gen_call_envelope(&node, term_atom("defer"));
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::GenCall { envelope })
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    node.send(SendTarget::LocalPid(server_pid), term_atom("stop"))
+        .await
+        .expect("send stop succeeds");
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let record = sink.lock().unwrap();
+    assert_eq!(record.calls, 1, "handle_call must run once");
+    assert_eq!(
+        record.terminate_reason,
+        Some(term_atom("normal")),
+        "CallReply::Defer must continue the loop so a later stop is processed"
+    );
+}
+
+#[tokio::test]
+async fn call_stop_runs_terminate_through_drive_loop() {
+    let sink: CallVariantSink =
+        std::sync::Arc::new(std::sync::Mutex::new(CallVariantRecord::default()));
+    CALL_VARIANT_CONFIG.with(|slot| {
+        *slot.borrow_mut() = Some((CallVariantMode::Stop, sink.clone()));
+    });
+
+    let node = test_node();
+    let name = Atom::known("call_stop_server");
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<CallVariantServer>(&node, name, Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let envelope = gen_call_envelope(&node, term_atom("stop"));
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::GenCall { envelope })
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let record = sink.lock().unwrap();
+    assert_eq!(record.calls, 1, "handle_call must run once");
+    assert_eq!(
+        record.terminate_reason,
+        Some(term_atom("call_stop")),
+        "CallReply::Stop must terminate before the drive loop sends its reply"
+    );
+}
+
+#[tokio::test]
+async fn call_stop_no_reply_runs_terminate_through_drive_loop() {
+    let sink: CallVariantSink =
+        std::sync::Arc::new(std::sync::Mutex::new(CallVariantRecord::default()));
+    CALL_VARIANT_CONFIG.with(|slot| {
+        *slot.borrow_mut() = Some((CallVariantMode::StopNoReply, sink.clone()));
+    });
+
+    let node = test_node();
+    let name = Atom::known("call_stop_no_reply_server");
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<CallVariantServer>(&node, name, Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let envelope = gen_call_envelope(&node, term_atom("stop_no_reply"));
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::GenCall { envelope })
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let record = sink.lock().unwrap();
+    assert_eq!(record.calls, 1, "handle_call must run once");
+    assert_eq!(
+        record.terminate_reason,
+        Some(term_atom("call_stop_no_reply")),
+        "CallReply::StopNoReply must terminate without sending a reply"
     );
 }
 

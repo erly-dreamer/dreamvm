@@ -11,8 +11,8 @@
 //!   substrate seam, calls `G::init`, spawns the drive loop as a tokio task).
 //!
 //! All other public items -- the reply enums ([`CallReply`], [`CastReply`],
-//! [`InfoReply`], [`SysReply`]), dispatch helpers, and error type -- are
-//! re-exported from `erly-genserver-core` so consumers of
+//! [`InfoReply`], [`SysReply`]), routing types, mapper helpers, and error
+//! type -- are re-exported from `erly-genserver-core` so consumers of
 //! `erly-genserver-tokio` get them without an extra dep.
 //!
 //! ## Parity with the blocking sibling
@@ -54,6 +54,6 @@ mod drive;
 pub use drive::{AsyncGenServer, handle_node_event, spawn_genserver};
 pub use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
-    SystemMessage, apply_outcome, classify, dispatch_event, outcome_from_call_reply,
-    outcome_from_cast_reply, outcome_from_info_reply, outcome_from_sys_reply,
+    SystemMessage, apply_outcome, classify, outcome_from_call_reply, outcome_from_cast_reply,
+    outcome_from_info_reply, outcome_from_sys_reply,
 };

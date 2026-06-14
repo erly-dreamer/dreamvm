@@ -56,7 +56,7 @@ All other public items are re-exported from `erly-genserver-core`.
   `fn handle_info`, `fn handle_sys` (default: ignore), `fn terminate` --
   all returning `impl Future + Send`.
 - Reply types re-exported from core: `CallReply<S>` (`Reply`, `Defer`,
-  `Stop`), `CastReply<S>` (`Continue`, `Stop`), `InfoReply<S>`
+  `Stop`, `StopNoReply`), `CastReply<S>` (`Continue`, `Stop`), `InfoReply<S>`
   (`Continue`, `Stop`), `SysReply<S>` (`Reply`, `Ignore`).
 - `spawn_genserver::<G>(node, name, init_args)` -- async entry point.
   Returns `Pid` on success, `GenServerError<NodeError>` on failure.
@@ -166,7 +166,7 @@ Deferred benchmarks per ADR 0015.
       stringified).
 - [x] `handle_node_event` free-function helper, with 3 tests in
       `tests/handle_node_event.rs`.
-- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (16
+- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (22
       callback_dispatch tests + 3 handle_node_event tests).
 - [x] `cargo build --workspace` clean (no downstream breakage).
 

@@ -308,12 +308,20 @@ async fn run_drive_loop<G: AsyncGenServer>(
                     G::terminate(reason, stopped).await;
                     return;
                 }
-                ApplyResult::StopWithReply { .. } => {
+                ApplyResult::StopWithReply {
+                    envelope,
+                    reply_term,
+                    reason,
+                    state: stopped,
+                } => {
                     // NodeUp / NodeDown events never yield StopWithReply
                     // (they route to handle_info, which returns InfoReply --
                     // neither cast nor info replies carry a gen_call envelope).
-                    // This arm is unreachable in practice; treat it as a
-                    // plain stop to stay exhaustive and safe.
+                    // If that ever changes, preserve the same lifecycle
+                    // ordering as the mailbox path.
+                    G::terminate(reason, stopped).await;
+                    let mut sub = node.substrate().await;
+                    let _ = sub.reply_gen_call(&envelope, reply_term);
                     return;
                 }
             }
