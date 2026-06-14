@@ -1207,6 +1207,27 @@ fn resolve_vm_config(
     Ok(cfg)
 }
 
+/// Map the resolved `[logging]` config into a `dreamvm-logging` file target.
+///
+/// `dreamvm-config` owns the precedence fold (`DREAM_LOG_FILE` env >
+/// `dream.toml [logging] file` > stdout) and the rotation knobs; this is the
+/// thin-shell translation from the config types into the logging crate's
+/// `FileTarget`. `None` means stdout (no file rung resolved).
+pub(crate) fn logging_file_target(
+    logging: &dreamvm_config::LoggingConfig,
+) -> Option<dreamvm_logging::FileTarget> {
+    logging
+        .file
+        .as_ref()
+        .map(|path| dreamvm_logging::FileTarget {
+            path: path.clone(),
+            rotation: logging.rotation.map(|r| dreamvm_logging::Rotation {
+                max_no_bytes: r.max_no_bytes,
+                max_no_files: r.max_no_files,
+            }),
+        })
+}
+
 /// Resolve the `run` target to a concrete `.beam` file path.
 ///
 /// If `arg` names an existing file, it is used directly (the v0.1 behaviour).
@@ -1241,6 +1262,26 @@ fn cmd_run(
             return ExitCode::from(EXIT_USAGE);
         }
     };
+
+    // 0b. Install the tracing subscriber on the run path. Without this, the
+    //     daemon path was the ONLY one that installed a subscriber, so
+    //     `dream run` dropped every Rust-side `tracing` event regardless of
+    //     `DREAM_LOG` / `DREAM_LOG_FILE`. `init_with_target` is idempotent: a
+    //     no-op if a global subscriber is already set (e.g. in tests). The
+    //     file target + rotation come from the resolved `[logging]` config
+    //     (env > dream.toml > stdout).
+    {
+        let format = if vm_config.logging.format.eq_ignore_ascii_case("json") {
+            dreamvm_logging::Format::Json
+        } else {
+            dreamvm_logging::Format::Text
+        };
+        dreamvm_logging::init_with_target(
+            format,
+            &vm_config.logging.level,
+            logging_file_target(&vm_config.logging),
+        );
+    }
 
     // 1. Parse MFA.
     let (module, function, arity) = match parse_mfa(mfa) {

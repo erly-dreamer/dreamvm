@@ -813,14 +813,6 @@ Items the design deliberately does NOT own (kept here):
     DREAM's own callers -- coordinate if ever wired.
   - **`erts_internal:get_creation/0`** -- DREAM returns `1` for a
     non-distributed node; OTP returns `undefined`. Deferred.
-- **`DREAM_LOG_FILE` residuals.** No
-  `dream.toml [logging] file` rung (env-only, consistent with
-  `DREAM_LOG`; config-file parity would belong in `dreamvm-config`'s
-  precedence chain); no rotation / size cap on the file target (fine
-  for trace sessions, matters for long-lived daemon logging);
-  `dream run` never installs a tracing subscriber at all -- only the
-  daemon path calls `dreamvm_logging::init`, so run-path Rust-side
-  tracing goes nowhere regardless of target.
 - **Fixture-shape audit sweep for case-identity folding.** OTP 29
   erlc folds `case Call of V -> V end` into a tail call and
   known-fun invocations into direct calls; the d1c suite was proving

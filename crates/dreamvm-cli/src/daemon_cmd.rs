@@ -609,7 +609,14 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         } else {
             &config.logging.level
         };
-        dreamvm_logging::init(format, default_directive);
+        // The file target + rotation come from the resolved `[logging]` config
+        // (DREAM_LOG_FILE env > dream.toml [logging] file > stdout). Passing it
+        // explicitly lets the file rung work, not just the env var.
+        dreamvm_logging::init_with_target(
+            format,
+            default_directive,
+            crate::logging_file_target(&config.logging),
+        );
     }
 
     // 2c. Install the panic hook: capture a crashdump on a Rust-level panic

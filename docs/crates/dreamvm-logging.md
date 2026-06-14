@@ -89,14 +89,33 @@ The original OTP severity is preserved as a `tracing` field
   preserved `otp.level` field.
 - `tracing-subscriber` initialization: install a default subscriber (env-filter
   honoured) at VM start, overridable by the operator. Idempotent; a no-op if a
-  global subscriber is already set (library-friendly). `DREAM_LOG_FILE=<path>`
-  routes the fmt layer to a file (append-or-create, matching OTP
-  `logger_std_h`'s default `[raw,append,delayed_write]` modes; no ANSI);
-  unset means stdout, and an unwritable path warns on stderr and falls back
-  to stdout (degrade, never crash, on operator config). The file target
-  exists so pty-hosted interactive shells can be traced without the trace
-  mixing with shell output / throttling the VM through the pty line
-  discipline.
+  global subscriber is already set (library-friendly). Two entry points:
+  `init(format, default_directive)` resolves the file target from
+  `DREAM_LOG_FILE` alone; `init_with_target(format, default_directive, file)`
+  takes a resolved `FileTarget` (the CLI builds it from `VmConfig`, so the
+  `dream.toml [logging] file` rung is honoured, not just the env var).
+  - **File target.** `DREAM_LOG_FILE=<path>` (env rung) or `[logging] file`
+    (file rung) routes the fmt layer to a file (append-or-create, matching OTP
+    `logger_std_h`'s default `[raw,append,delayed_write]` modes; no ANSI);
+    unset means stdout, and an unwritable path warns on stderr and falls back
+    to stdout (degrade, never crash, on operator config). The file target
+    exists so pty-hosted interactive shells can be traced without the trace
+    mixing with shell output / throttling the VM through the pty line
+    discipline, and so long-lived daemons can persist their Rust-side log.
+  - **Size-based rotation** (`rolling` module). Optional, default OFF
+    (unbounded single file -- the historical behaviour, fine for trace
+    sessions). `[logging] max_no_bytes` + `[logging] max_no_files` (OTP
+    `logger_std_h` wrap-log knob names) arm it: when the active file reaches
+    `max_no_bytes`, it rolls (`vm.log` -> `vm.log.1` -> ... ), keeping at most
+    `max_no_files` files total (oldest deleted). A single record larger than
+    the cap is written whole (never split). `max_no_files = 1` truncates in
+    place (no archive). Both knobs come only from `dream.toml` (a
+    deployment-tuning value); `DREAM_LOG_FILE` alone stays unrotated.
+  - **Run-path coverage.** Both `dream run` and the `daemon` subcommand install
+    the subscriber (the run path was previously the daemon's job only, so
+    run-path Rust-side `tracing` went nowhere). The CLI resolves the
+    file/rotation from the precedence-folded `VmConfig.logging` and passes it
+    to `init_with_target`.
 - In-memory log ring buffer: bounded `VecDeque` of recent formatted events for
   CLI inspection and crashdump capture; capacity from `dreamvm-config`.
 - `gen_event` exercise: a `gen_event`-based handler path so OTP code that adds
@@ -313,13 +332,17 @@ move. See `docs/crates/dreamvm-cli.md`.
       handler chain -> `dream_log_handler:log/2` -> ring buffer + tracing.
 - [x] 8-level OTP -> 5-level `tracing` map with `otp.level` field preserved
       (`level.rs::to_tracing`, captured by the bridge test).
-- [x] `tracing-subscriber` init (`subscriber::init`): text/JSON, idempotent
-      (no-op if a global subscriber is set), `DREAM_LOG` > `RUST_LOG` >
-      default env filter. `DREAM_LOG_FILE=<path>` file target
-      (append-or-create, stdout fallback on an unwritable path); covered
-      end-to-end by `tests/log_file_target.rs` (re-exec child-process
-      pattern, since `init` is process-global and the workspace forbids
-      `set_var`) plus env-free `open_log_file` unit tests.
+- [x] `tracing-subscriber` init (`subscriber::init` / `init_with_target`):
+      text/JSON, idempotent (no-op if a global subscriber is set), `DREAM_LOG` >
+      `RUST_LOG` > default env filter. File target (`DREAM_LOG_FILE` env >
+      `[logging] file` file rung > stdout; append-or-create, stdout fallback on
+      an unwritable path) with optional size-based rotation (`rolling` module,
+      `[logging] max_no_bytes`/`max_no_files`, default OFF). Covered end-to-end
+      by `tests/log_file_target.rs` (re-exec child-process pattern, since `init`
+      is process-global and the workspace forbids `set_var`) -- happy path,
+      unwritable-path fallback, and a rotation roll -- plus env-free
+      `open_log_file` + `rolling` unit tests. The run-path install is covered by
+      `dreamvm-cli`'s `run_path_installs_tracing_subscriber_and_routes_to_dream_log_file`.
 - [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024,
       with `backend::configure` wired to the resolved `VmConfig` by both
       `dreamvm-cli` entry points (see above).

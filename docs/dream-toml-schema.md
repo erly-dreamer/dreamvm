@@ -95,6 +95,47 @@ and env rungs override this.
 The recent-event ring-buffer capacity. No CLI or env rung -- this
 is a deployment tuning value set in the file.
 
+### `[logging] format`
+
+- **Type:** string
+- **Legal values:** `text`, `json`
+- **Default:** `"text"`
+- **Required:** no
+- **Env override:** `DREAM_LOG_FORMAT`
+
+Output format for the Rust-side `tracing` subscriber. `json` selects
+one JSON object per event for log shippers. The env rung overrides
+this; an unrecognised value falls back to `text` (a typo never
+prevents startup).
+
+### `[logging] file`
+
+- **Type:** string (filesystem path)
+- **Default:** none (stdout)
+- **Required:** no
+- **Env override:** `DREAM_LOG_FILE`
+
+Routes the Rust-side `tracing` log to a file (append-or-create, no
+ANSI) instead of stdout. The env rung `DREAM_LOG_FILE` overrides this
+(mirroring `DREAM_LOG` / `DREAM_LOG_FORMAT`). An unwritable path warns
+on stderr and falls back to stdout -- it never crashes or mutes the VM.
+Honoured on both `dream run` and the `daemon` subcommand.
+
+### `[logging] max_no_bytes` / `[logging] max_no_files`
+
+- **Type:** positive integers
+- **Default:** none (unbounded single file -- no rotation)
+- **Required:** no (file rung only; no CLI/env override)
+
+Optional size-based rotation for the file target, using OTP
+`logger_std_h`'s wrap-log knob names. When the active file reaches
+`max_no_bytes`, it rolls (`vm.log` -> `vm.log.1` -> ...), keeping at
+most `max_no_files` files total (oldest deleted). **Both** must be
+present and `> 0` to arm rotation; a half-spec or a zero in either
+resolves to OFF (unbounded), so a partial config never silently bounds
+the log. Default OFF keeps trace sessions unchanged; rotation matters
+for long-lived daemon logging.
+
 ## `[crashdump]` table
 
 ### `[crashdump] enabled`

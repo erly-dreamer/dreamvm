@@ -68,6 +68,52 @@ fn run_arith_add_exits_0_and_prints_7() {
 }
 
 // ---------------------------------------------------------------------------
+// `run` subcommand: run-path tracing subscriber (DREAM_LOG_FILE residuals)
+// ---------------------------------------------------------------------------
+
+/// `dream run` must install a tracing subscriber so Rust-side `tracing` events
+/// go somewhere. Before the fix only the daemon path called
+/// `dreamvm_logging::init`, so `DREAM_LOG` / `DREAM_LOG_FILE` were ignored on
+/// the run path entirely. With the subscriber installed and `DREAM_LOG_FILE`
+/// set, the VM's trace events land in the file (which only exists because the
+/// run path opened it).
+#[test]
+fn run_path_installs_tracing_subscriber_and_routes_to_dream_log_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "dream-run-trace-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mk temp dir");
+    let log = dir.join("vm.log");
+
+    dreamvm_cli()
+        .args([
+            "run",
+            fixture_path("factorial").to_str().unwrap(),
+            "factorial:fact/1",
+            "5",
+        ])
+        // trace level guarantees the interpreter emits events during the run.
+        .env("DREAM_LOG", "trace")
+        .env("DREAM_LOG_FILE", &log)
+        .assert()
+        .success();
+
+    assert!(
+        log.exists(),
+        "run path must open DREAM_LOG_FILE (proves the subscriber was installed)"
+    );
+    let contents = std::fs::read_to_string(&log).expect("read log file");
+    assert!(
+        !contents.is_empty(),
+        "run-path tracing events must reach the file; got empty file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // `run` subcommand: error paths
 // ---------------------------------------------------------------------------
 

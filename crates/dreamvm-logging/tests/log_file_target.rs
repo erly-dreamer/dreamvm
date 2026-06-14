@@ -92,6 +92,78 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
     );
 }
 
+/// The child for the rotation test: install a subscriber with a small byte cap
+/// and a 2-file keep, then emit enough events to force at least one roll. The
+/// target path is passed via env so the parent can locate the rolled files.
+fn child_emit_with_rotation() {
+    let path = std::env::var("DREAM_LOG_ROTATE_PATH").expect("rotate path env");
+    let target = dreamvm_logging::FileTarget {
+        path: PathBuf::from(&path),
+        rotation: Some(dreamvm_logging::Rotation {
+            max_no_bytes: 64,
+            max_no_files: 2,
+        }),
+    };
+    let installed =
+        dreamvm_logging::init_with_target(dreamvm_logging::Format::Text, "info", Some(target));
+    assert!(installed, "child must install the global subscriber");
+    // Each event is well over a couple bytes; 50 of them blow past the 64-byte
+    // cap many times, forcing rolls.
+    for i in 0..50 {
+        tracing::info!(iter = i, "{PROBE}");
+    }
+}
+
+#[test]
+fn file_target_rotation_rolls_at_the_byte_cap() {
+    if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {
+        child_emit_with_rotation();
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("dream-log-rotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mk rotate dir");
+    let path = dir.join("vm.log");
+
+    let output = child_command("file_target_rotation_rolls_at_the_byte_cap")
+        .env("DREAM_LOG_FILE_TEST_CHILD", "1")
+        .env("DREAM_LOG_ROTATE_PATH", &path)
+        .output()
+        .expect("spawn child test process");
+    assert!(
+        output.status.success(),
+        "child failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The active file plus exactly one archive (max_no_files = 2): vm.log.2 and
+    // beyond must NOT exist.
+    let active = path.clone();
+    let archive1 = dir.join("vm.log.1");
+    let archive2 = dir.join("vm.log.2");
+    assert!(active.exists(), "active log file must exist");
+    assert!(
+        archive1.exists(),
+        "a roll must have produced vm.log.1; dir: {:?}",
+        std::fs::read_dir(&dir).map(|r| r.count())
+    );
+    assert!(
+        !archive2.exists(),
+        "max_no_files = 2 keeps only the active file + vm.log.1; vm.log.2 must not exist"
+    );
+    // Each kept file stays at or below the cap (modulo a single oversized line,
+    // which our events are not).
+    let active_len = std::fs::metadata(&active).expect("active meta").len();
+    assert!(
+        active_len <= 64 + 200,
+        "active file should be bounded near the cap; got {active_len}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unwritable_dream_log_file_falls_back_to_stdout() {
     if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {

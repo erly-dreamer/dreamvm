@@ -23,12 +23,14 @@
 //! line discipline.
 
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
+
+use crate::rolling::RollingFile;
 
 /// Output format for the default subscriber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,29 +42,69 @@ pub enum Format {
     Json,
 }
 
+/// Size-based rotation policy for a [`FileTarget`].
+///
+/// Knob names mirror OTP's `logger_std_h` wrap-log mode. Both fields must be
+/// `> 0` to mean anything; the resolver in `dreamvm-config` only constructs
+/// this when both knobs are present and positive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rotation {
+    /// Roll the active file once it reaches this many bytes.
+    pub max_no_bytes: u64,
+    /// Keep at most this many files total (active + archives).
+    pub max_no_files: u32,
+}
+
+/// A resolved file target for the tracing fmt layer.
+///
+/// Built by `dreamvm-cli` from the resolved `VmConfig` (the env >
+/// `dream.toml` > default fold lives in `dreamvm-config`). `rotation = None`
+/// is an unbounded single append file (the historical behaviour);
+/// `Some(_)` arms size-based rolling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTarget {
+    /// The active log file path (append-or-create).
+    pub path: PathBuf,
+    /// Optional size-based rotation. `None` = unbounded single file.
+    pub rotation: Option<Rotation>,
+}
+
+/// Initialise the global `tracing` subscriber with no explicit file target.
+///
+/// Convenience wrapper over [`init_with_target`] that resolves the file target
+/// from `DREAM_LOG_FILE` alone (no `dream.toml` rung). Callers that have a
+/// resolved `VmConfig` should use [`init_with_target`] so the `[logging] file`
+/// rung is honoured.
+pub fn init(format: Format, default_directive: &str) -> bool {
+    init_with_target(format, default_directive, None)
+}
+
 /// Initialise the global `tracing` subscriber.
 ///
 /// - `format` selects text or JSON output.
 /// - `default_directive` is the env-filter directive used when neither
 ///   `DREAM_LOG` nor `RUST_LOG` is set (e.g. `"info"`).
-/// - `DREAM_LOG_FILE=<path>` routes output to that file (append-or-create,
-///   no ANSI); unset means stdout, and an unwritable path warns and falls
-///   back to stdout (see the module docs).
+/// - `file` is the resolved file target (built by the CLI from `VmConfig`,
+///   which folds `DREAM_LOG_FILE` > `dream.toml [logging] file` > stdout).
+///   `None` falls back to reading `DREAM_LOG_FILE` directly so callers without
+///   a resolved config (and the legacy env-only path) still route to a file.
+///   An unwritable path warns and falls back to stdout (degrade, never crash).
+///   When the target carries a rotation policy, the file is size-rolled.
 ///
 /// Returns `true` if this call installed the subscriber, `false` if a global
 /// subscriber was already set (idempotent no-op). Never panics on the
 /// already-set case, so embedders that install their own subscriber are
 /// unaffected.
-pub fn init(format: Format, default_directive: &str) -> bool {
+pub fn init_with_target(format: Format, default_directive: &str, file: Option<FileTarget>) -> bool {
     let filter = build_filter(default_directive);
     let registry = tracing_subscriber::registry().with(filter);
 
-    let file = file_target_from_env();
+    let target = file.or_else(file_target_from_env);
     // ANSI escapes are for terminals; a file target gets plain text. The
     // stdout path keeps the fmt layer's default (ANSI on), unchanged.
-    let ansi = file.is_none();
-    let writer = match file {
-        Some(f) => BoxMakeWriter::new(f),
+    let ansi = target.is_none();
+    let writer = match target {
+        Some(t) => open_writer(&t),
         None => BoxMakeWriter::new(std::io::stdout),
     };
 
@@ -81,16 +123,48 @@ pub fn init(format: Format, default_directive: &str) -> bool {
     result.is_ok()
 }
 
-/// Resolve `DREAM_LOG_FILE` into an opened log-file target, if configured.
+/// Open the resolved [`FileTarget`] into a boxed `MakeWriter`.
 ///
-/// Unset or empty: `None` (stdout). Set but unwritable: warn on stderr and
-/// `None` (stdout fallback) -- degrade, never crash, on operator config.
-fn file_target_from_env() -> Option<Arc<File>> {
+/// With a rotation policy, a [`RollingFile`] size-rolls the target; without
+/// one, a plain append `Arc<File>` (the historical unbounded behaviour). An
+/// unwritable path degrades to stdout with a warning -- a bad operator path
+/// must not crash or mute the VM.
+fn open_writer(target: &FileTarget) -> BoxMakeWriter {
+    match target.rotation {
+        Some(Rotation {
+            max_no_bytes,
+            max_no_files,
+        }) => match RollingFile::new(&target.path, max_no_bytes, max_no_files) {
+            Ok(roller) => BoxMakeWriter::new(roller),
+            Err(e) => {
+                eprintln!(
+                    "dreamvm: log file {} is not writable ({e}); logging to stdout instead",
+                    target.path.display()
+                );
+                BoxMakeWriter::new(std::io::stdout)
+            }
+        },
+        None => match open_log_file(&target.path) {
+            Some(f) => BoxMakeWriter::new(f),
+            None => BoxMakeWriter::new(std::io::stdout),
+        },
+    }
+}
+
+/// Resolve `DREAM_LOG_FILE` into an unrotated file target, if configured.
+///
+/// Unset or empty: `None` (stdout). The env rung never carries rotation
+/// (rotation is a `dream.toml`-only deployment knob), so the legacy
+/// `DREAM_LOG_FILE` quick-knob stays an unbounded single file -- unchanged.
+fn file_target_from_env() -> Option<FileTarget> {
     let path = std::env::var_os("DREAM_LOG_FILE")?;
     if path.is_empty() {
         return None;
     }
-    open_log_file(Path::new(&path))
+    Some(FileTarget {
+        path: PathBuf::from(path),
+        rotation: None,
+    })
 }
 
 /// Open `path` append-or-create for the fmt layer.

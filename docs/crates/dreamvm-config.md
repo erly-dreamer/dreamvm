@@ -94,6 +94,26 @@ remain supported for OTP-release compatibility and are parsed here too.
   OFF keeps the mailbox path byte-for-byte C BEAM; the daemon wires the resolved
   value into the scheduler at boot. Design + OTP citations:
   `docs/design/mailbox-oom-resilience.md`.
+- **`[logging]` table -> `LoggingConfig`.** `level`, `ring_capacity`, `format`,
+  plus the file target and its rotation:
+  - `level` (OTP primary level, default `notice`): CLI `--log-level` >
+    `DREAM_LOG_LEVEL` > `[logging] level` > default.
+  - `format` (`text` | `json`, default `text`): `DREAM_LOG_FORMAT` >
+    `[logging] format` > default (no CLI rung yet).
+  - `ring_capacity` (default 1024): file rung or default (a deployment-tuning
+    value, no CLI/env knob).
+  - `file` (the tracing file target, default `None` = stdout): `DREAM_LOG_FILE`
+    (env rung) > `[logging] file` > stdout. The env rung mirrors `DREAM_LOG` /
+    `DREAM_LOG_FORMAT` -- an operator routes the VM log to a file without
+    touching `dream.toml`.
+  - `rotation` (size-based, default OFF = unbounded single file): `[logging]
+    max_no_bytes` + `max_no_files` (OTP `logger_std_h` wrap-log knob names).
+    File rung only. **Both** must be present and `> 0` to arm; a half-spec or a
+    zero in either resolves to OFF (the same zero=unset stance as the
+    resilience caps), so a partial config never silently bounds the log. The
+    knobs are consumed by `dreamvm-logging`'s rolling-file target; the daemon +
+    `dream run` paths pass the resolved `file`/`rotation` to
+    `dreamvm_logging::init_with_target`.
 - Precedence resolution, highest wins: CLI flags > environment variables >
   `dream.toml` > built-in defaults. One documented merge order; each field
   resolves independently.

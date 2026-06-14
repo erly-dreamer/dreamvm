@@ -346,6 +346,44 @@ pub struct LoggingConfig {
     /// rung) or `dream.toml [logging] format = "json"` (file rung). The
     /// `tracing-subscriber` JSON feature is compiled in unconditionally.
     pub format: String,
+    /// File target for the `tracing` subscriber. `None` (the default) routes
+    /// output to stdout. `Some(path)` routes the fmt layer to that file
+    /// (append-or-create, no ANSI), the same target `DREAM_LOG_FILE` selects.
+    ///
+    /// Precedence: `DREAM_LOG_FILE` (env rung) > `dream.toml [logging] file`
+    /// (file rung) > `None` (stdout). The env rung mirrors `DREAM_LOG` /
+    /// `DREAM_LOG_FORMAT` -- an operator can route the VM log to a file
+    /// without disturbing a `dream.toml`.
+    pub file: Option<PathBuf>,
+    /// Optional size-based rotation for the file target. `None` (the default)
+    /// means an unbounded single file -- the historical behaviour, fine for
+    /// trace sessions. `Some(_)` arms size-based rolling for long-lived daemon
+    /// logging. Only meaningful when `file` is `Some`; ignored for stdout.
+    ///
+    /// Knob names mirror OTP's `logger_std_h` (`max_no_bytes`,
+    /// `max_no_files`, see `lib/kernel/src/logger_h_common.erl`).
+    pub rotation: Option<LogRotation>,
+}
+
+/// Size-based rotation policy for the file log target.
+///
+/// Mirrors OTP `logger_std_h`'s wrap-log knobs: when the active file reaches
+/// `max_no_bytes`, it is rolled aside and a fresh file opened, keeping at most
+/// `max_no_files` rolled files (oldest deleted). Both must be `> 0` to arm
+/// rotation; a zero in either field is treated as "unset" by the resolver
+/// (rotation OFF) so a half-specified `dream.toml` never silently bounds the
+/// log in a surprising way.
+///
+/// Reference: OTP `lib/kernel/src/logger_std_h.erl` `{max_no_bytes,
+/// max_no_files}` (the `logger_std_h` file handler's wrap mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogRotation {
+    /// Roll the active file once it reaches this many bytes. OTP analogue:
+    /// `max_no_bytes`.
+    pub max_no_bytes: u64,
+    /// Keep at most this many rolled files (the active file plus this many
+    /// `.1`, `.2`, ... archives). OTP analogue: `max_no_files`.
+    pub max_no_files: u32,
 }
 
 /// The format in which a crashdump is written to disk.
@@ -1014,6 +1052,8 @@ impl Default for LoggingConfig {
             level: "notice".to_string(),
             ring_capacity: 1024,
             format: "text".to_string(),
+            file: None,
+            rotation: None,
         }
     }
 }
@@ -1157,6 +1197,19 @@ pub struct CodeTable {
 }
 
 /// `[logging]` table.
+///
+/// ```toml
+/// [logging]
+/// level = "info"
+/// format = "json"
+/// # Route the Rust-side tracing log to a file (append-or-create). The env
+/// # rung `DREAM_LOG_FILE` overrides this. Absent: stdout.
+/// file = "/var/log/dream/vm.log"
+/// # Optional size-based rotation (OTP logger_std_h knob names). Both must be
+/// # > 0 to arm rotation; absent / zero = unbounded single file (the default).
+/// max_no_bytes = 10485760
+/// max_no_files = 5
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LoggingTable {
@@ -1166,6 +1219,15 @@ pub struct LoggingTable {
     pub ring_capacity: Option<usize>,
     /// `format = "json"` -- structured JSON output for log shippers.
     pub format: Option<String>,
+    /// `file = "/var/log/dream/vm.log"` -- route the tracing log to a file.
+    /// The env rung `DREAM_LOG_FILE` takes precedence over this.
+    pub file: Option<PathBuf>,
+    /// `max_no_bytes = 10485760` -- roll the file once it reaches this size.
+    /// Only armed when both this and `max_no_files` are `> 0`.
+    pub max_no_bytes: Option<u64>,
+    /// `max_no_files = 5` -- keep at most this many rolled files.
+    /// Only armed when both this and `max_no_bytes` are `> 0`.
+    pub max_no_files: Option<u32>,
 }
 
 /// `[crashdump]` table.
@@ -1422,6 +1484,13 @@ pub struct EnvOverrides {
     /// future CLI `--log-format` flag). Unrecognised values are silently
     /// ignored (keep the current format rather than failing startup).
     pub log_format: Option<String>,
+    /// `DREAM_LOG_FILE` -> route the tracing log to this file path.
+    ///
+    /// Sits at the env rung (above `dream.toml [logging] file`). Mirrors
+    /// `DREAM_LOG` / `DREAM_LOG_FORMAT`: an operator quick-knob that overrides
+    /// the file-level config. Unset / empty -> `None` (stdout, or the file
+    /// rung if it supplies one).
+    pub log_file: Option<PathBuf>,
     /// `ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` -> EPMD daemon address override.
     ///
     /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
@@ -1568,6 +1637,12 @@ impl EnvOverrides {
             .ok()
             .filter(|s| !s.is_empty());
 
+        // DREAM_LOG_FILE: env-rung override for the tracing file target.
+        // `std::env::var_os` (not `var`) so a non-UTF-8 path survives.
+        let log_file = std::env::var_os("DREAM_LOG_FILE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
         let heart_command = std::env::var("HEART_COMMAND")
             .ok()
             .filter(|s| !s.is_empty());
@@ -1609,6 +1684,7 @@ impl EnvOverrides {
             erl_dist_port,
             release_distribution,
             log_format,
+            log_file,
             heart_command,
             health_bind: std::env::var("DREAM_HEALTH_BIND")
                 .ok()
@@ -1755,6 +1831,29 @@ pub fn resolve(
         [&None::<String>, &env.log_format, &file.logging.format],
         defaults.logging.format,
     );
+    // Log file target: env rung (`DREAM_LOG_FILE`) > file rung (`[logging]
+    // file`) > default (None = stdout). Mirrors `DREAM_LOG_FORMAT`. There is
+    // no CLI rung yet (an operator routing to a file does it via env or
+    // dream.toml, consistent with `DREAM_LOG`).
+    let log_file = env
+        .log_file
+        .clone()
+        .or_else(|| file.logging.file.clone())
+        .or(defaults.logging.file);
+    // Rotation comes only from the file rung (`[logging] max_no_bytes` +
+    // `max_no_files`): it is a deployment-tuning value, not an operator
+    // runtime switch (the same stance ring_capacity takes). Both knobs must be
+    // present and `> 0` to arm rotation; otherwise None (unbounded single
+    // file, the historical behaviour). A file target is required for rotation
+    // to mean anything, but we resolve it unconditionally and let the file
+    // target gate it -- a `[logging]` with rotation but no file is a no-op.
+    let rotation = match (file.logging.max_no_bytes, file.logging.max_no_files) {
+        (Some(bytes), Some(files)) if bytes > 0 && files > 0 => Some(LogRotation {
+            max_no_bytes: bytes,
+            max_no_files: files,
+        }),
+        _ => defaults.logging.rotation,
+    };
 
     // Crashdump path precedence: env (ERL_CRASH_DUMP) > file > default.
     // The file rung carries its own `enabled` knob; the env var only overrides
@@ -1979,6 +2078,8 @@ pub fn resolve(
             level,
             ring_capacity,
             format: log_format,
+            file: log_file,
+            rotation,
         },
         crashdump,
         scheduler,
@@ -2467,6 +2568,112 @@ mod tests {
             &VmFlags::default(),
         );
         assert_eq!(cfg.logging.ring_capacity, 1024);
+    }
+
+    // -- [logging] file target + rotation (DREAM_LOG_FILE residuals) ----------
+
+    #[test]
+    fn log_file_resolves_from_the_file_rung() {
+        let file = DreamToml::parse("[logging]\nfile = \"/var/log/dream/vm.log\"\n").unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(
+            cfg.logging.file,
+            Some(PathBuf::from("/var/log/dream/vm.log"))
+        );
+        // No rotation knobs -> unbounded single file (the historical default).
+        assert_eq!(cfg.logging.rotation, None);
+    }
+
+    #[test]
+    fn dream_log_file_env_beats_the_file_rung() {
+        // env > file, mirroring DREAM_LOG / DREAM_LOG_FORMAT precedence.
+        let file = DreamToml::parse("[logging]\nfile = \"/etc/dream/file.log\"\n").unwrap();
+        let env = EnvOverrides {
+            log_file: Some(PathBuf::from("/run/dream/env.log")),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
+        assert_eq!(cfg.logging.file, Some(PathBuf::from("/run/dream/env.log")));
+    }
+
+    #[test]
+    fn log_file_default_is_none_stdout() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.logging.file, None, "no file rung -> stdout");
+    }
+
+    #[test]
+    fn rotation_arms_only_when_both_knobs_are_positive() {
+        let file = DreamToml::parse(
+            "[logging]\nfile = \"vm.log\"\nmax_no_bytes = 1048576\nmax_no_files = 5\n",
+        )
+        .unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(
+            cfg.logging.rotation,
+            Some(LogRotation {
+                max_no_bytes: 1_048_576,
+                max_no_files: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn half_specified_or_zero_rotation_is_off() {
+        // Only max_no_bytes: rotation OFF (a half-spec must not silently bound).
+        let file = DreamToml::parse("[logging]\nmax_no_bytes = 1048576\n").unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.logging.rotation, None);
+
+        // Both present but a zero: OFF (zero = unset, the resilience-cap stance).
+        let file = DreamToml::parse("[logging]\nmax_no_bytes = 0\nmax_no_files = 5\n").unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.logging.rotation, None);
+    }
+
+    #[test]
+    fn parses_full_logging_section() {
+        let toml = r#"
+            [logging]
+            level = "info"
+            format = "json"
+            file = "/var/log/dream/vm.log"
+            max_no_bytes = 10485760
+            max_no_files = 3
+        "#;
+        let parsed = DreamToml::parse(toml).expect("parses");
+        assert_eq!(parsed.logging.format.as_deref(), Some("json"));
+        assert_eq!(
+            parsed.logging.file,
+            Some(PathBuf::from("/var/log/dream/vm.log"))
+        );
+        assert_eq!(parsed.logging.max_no_bytes, Some(10_485_760));
+        assert_eq!(parsed.logging.max_no_files, Some(3));
     }
 
     #[test]

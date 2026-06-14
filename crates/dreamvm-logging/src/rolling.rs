@@ -1,0 +1,267 @@
+//! Size-based rolling file target for the `tracing` fmt layer.
+//!
+//! The default file target ([`subscriber`](crate::subscriber)) is an unbounded
+//! single file -- fine for trace sessions, but a long-lived daemon writing to
+//! it forever fills the disk. This module adds an OPTIONAL size cap: when the
+//! active file reaches `max_no_bytes`, it is rolled aside (`vm.log` ->
+//! `vm.log.1`, the existing `vm.log.1` -> `vm.log.2`, ...) and a fresh active
+//! file opened, keeping at most `max_no_files` total files (the oldest beyond
+//! the cap is deleted).
+//!
+//! The knob names mirror OTP's `logger_std_h` wrap-log mode (`max_no_bytes`,
+//! `max_no_files`, see `lib/kernel/src/logger_std_h.erl`). Rotation is
+//! opt-in: with no rotation configured the plain append target is used, so a
+//! trace session's behaviour is unchanged.
+//!
+//! No `unsafe`. The writer serialises through a `Mutex`: tracing's fmt layer
+//! can emit from multiple scheduler threads, and a roll (rename + reopen) must
+//! be atomic with respect to the byte accounting.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use tracing_subscriber::fmt::MakeWriter;
+
+/// A size-based rolling file writer.
+///
+/// Construct with [`RollingFile::new`]; install via [`MakeWriter`] (the type
+/// is wrapped in an `Arc` by the subscriber). Each `write` checks the running
+/// byte count and rolls before the write that would cross `max_no_bytes`,
+/// matching OTP's "roll when the file would exceed the limit" stance.
+#[derive(Debug)]
+pub struct RollingFile {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    path: PathBuf,
+    file: File,
+    /// Bytes written to the current active file (its on-disk length, including
+    /// any pre-existing content opened in append mode).
+    written: u64,
+    max_no_bytes: u64,
+    /// Total files kept (active + archives). Always `>= 1`.
+    max_no_files: u32,
+}
+
+impl RollingFile {
+    /// Open `path` for size-based rolling.
+    ///
+    /// `max_no_bytes` is the per-file size cap (must be `> 0`); `max_no_files`
+    /// is the total file count kept including the active file (clamped to a
+    /// minimum of 1). The active file is opened append-or-create, so a restart
+    /// extends the current log rather than truncating it (the same stance as
+    /// the non-rolling target and OTP's `[raw,append]` modes); its current
+    /// length seeds the byte accounting.
+    ///
+    /// Returns an `io::Error` if the path cannot be opened, so the caller can
+    /// surface a clear failure rather than silently dropping logs.
+    pub fn new(path: &Path, max_no_bytes: u64, max_no_files: u32) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(RollingFile {
+            inner: Mutex::new(Inner {
+                path: path.to_path_buf(),
+                file,
+                written,
+                max_no_bytes: max_no_bytes.max(1),
+                max_no_files: max_no_files.max(1),
+            }),
+        })
+    }
+}
+
+impl Inner {
+    /// Roll the active file aside and open a fresh one.
+    ///
+    /// `vm.log` -> `vm.log.1`, shifting existing archives up and dropping any
+    /// beyond `max_no_files - 1` archives. Best-effort on the rename/remove
+    /// syscalls: a failure to shift one archive must not lose the active
+    /// write, so errors on the housekeeping renames are swallowed (the worst
+    /// case is one extra/old archive lingering, never a dropped log line).
+    fn roll(&mut self) -> io::Result<()> {
+        let archives = self.max_no_files.saturating_sub(1);
+        if archives == 0 {
+            // Only the active file is kept: truncate-by-reopen (drop the old
+            // content rather than archive it).
+            self.file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            self.written = 0;
+            return Ok(());
+        }
+
+        // Drop the oldest archive that would fall off the end.
+        let oldest = archive_path(&self.path, archives);
+        let _ = fs::remove_file(&oldest);
+
+        // Shift vm.log.(n-1) -> vm.log.n, down to vm.log.1.
+        for n in (1..archives).rev() {
+            let from = archive_path(&self.path, n);
+            let to = archive_path(&self.path, n + 1);
+            if from.exists() {
+                let _ = fs::rename(&from, &to);
+            }
+        }
+
+        // Active file -> vm.log.1, then reopen a fresh active file.
+        let first = archive_path(&self.path, 1);
+        fs::rename(&self.path, &first)?;
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.written = 0;
+        Ok(())
+    }
+}
+
+/// `vm.log` + `1` -> `vm.log.1`. Appends the suffix to the full file name so a
+/// dotted path (`vm.log`) becomes `vm.log.1`, matching OTP's wrap-file naming.
+fn archive_path(base: &Path, n: u32) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
+}
+
+impl Write for Inner {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Roll BEFORE a write that would cross the cap, so each file stays at
+        // or below max_no_bytes (except a single line larger than the cap,
+        // which is always written whole -- we never split a log record).
+        if self.written > 0 && self.written + buf.len() as u64 > self.max_no_bytes {
+            self.roll()?;
+        }
+        let n = self.file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// A locked handle to the rolling file, returned by [`MakeWriter`]. Holds the
+/// mutex guard for the duration of one event write so byte accounting and a
+/// possible roll stay atomic with the write itself.
+pub struct RollingWriter<'a>(std::sync::MutexGuard<'a, Inner>);
+
+impl Write for RollingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a> MakeWriter<'a> for RollingFile {
+    type Writer = RollingWriter<'a>;
+    fn make_writer(&'a self) -> Self::Writer {
+        // A poisoned lock means a previous writer panicked mid-write; recover
+        // the guard rather than propagate the panic into the logging path
+        // (logging must never be the thing that takes down the VM).
+        RollingWriter(self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dream-rolling-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mk temp dir");
+        dir
+    }
+
+    #[test]
+    fn rolls_at_the_byte_cap_and_keeps_max_no_files() {
+        let dir = temp_dir("cap");
+        let path = dir.join("vm.log");
+        // Cap = 10 bytes, keep 3 files total (active + .1 + .2).
+        let roller = RollingFile::new(&path, 10, 3).expect("open");
+
+        // Each write is 6 bytes ("aaaaa\n"). The first fills the active file to
+        // 6; the second would reach 12 > 10, so it rolls first.
+        for _ in 0..6 {
+            let mut w = roller.make_writer();
+            w.write_all(b"aaaaa\n").expect("write");
+        }
+
+        // active (vm.log) + vm.log.1 + vm.log.2 exist; vm.log.3 must NOT (capped).
+        assert!(path.exists(), "active file must exist");
+        assert!(archive_path(&path, 1).exists(), "vm.log.1 must exist");
+        assert!(archive_path(&path, 2).exists(), "vm.log.2 must exist");
+        assert!(
+            !archive_path(&path, 3).exists(),
+            "vm.log.3 must NOT exist (capped at max_no_files=3)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_roll_below_the_cap() {
+        let dir = temp_dir("below");
+        let path = dir.join("vm.log");
+        let roller = RollingFile::new(&path, 1024, 5).expect("open");
+        for _ in 0..3 {
+            let mut w = roller.make_writer();
+            w.write_all(b"line\n").expect("write");
+        }
+        assert!(path.exists());
+        assert!(
+            !archive_path(&path, 1).exists(),
+            "no archive may appear below the cap"
+        );
+        let contents = fs::read_to_string(&path).expect("read");
+        assert_eq!(contents, "line\nline\nline\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_larger_than_the_cap_is_written_whole() {
+        let dir = temp_dir("big");
+        let path = dir.join("vm.log");
+        let roller = RollingFile::new(&path, 4, 3).expect("open");
+        let big = b"this single line is much larger than four bytes\n";
+        {
+            let mut w = roller.make_writer();
+            w.write_all(big).expect("write");
+        }
+        // The active file holds the whole oversized line (never split).
+        let contents = fs::read(&path).expect("read");
+        assert_eq!(contents, big, "an oversized record must be written whole");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_no_files_one_truncates_in_place() {
+        let dir = temp_dir("one");
+        let path = dir.join("vm.log");
+        // Keep only the active file: a roll truncates rather than archives.
+        let roller = RollingFile::new(&path, 8, 1).expect("open");
+        for _ in 0..4 {
+            let mut w = roller.make_writer();
+            w.write_all(b"12345\n").expect("write");
+        }
+        assert!(
+            !archive_path(&path, 1).exists(),
+            "max_no_files=1 keeps no archive"
+        );
+        let len = fs::metadata(&path).expect("meta").len();
+        assert!(len <= 8 + 6, "active file stays bounded; got {len}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

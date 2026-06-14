@@ -75,6 +75,7 @@ pub mod handler;
 pub mod level;
 pub mod report;
 pub mod ring;
+pub mod rolling;
 
 // Re-export the registry surface the way `dreamvm` consumes the other BIF
 // crates (`BIF_REGISTRY` + `BifFn`).
@@ -94,7 +95,7 @@ pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};
 
 pub mod subscriber;
-pub use subscriber::{Format, init};
+pub use subscriber::{FileTarget, Format, Rotation, init, init_with_target};
 
 /// The DREAM OTP logger handler module (`dream_log_handler.beam`), embedded
 /// at build time.
