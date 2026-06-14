@@ -25,7 +25,13 @@ use crate::mailbox::{AsyncMailbox, MailboxOptions, MailboxOverflowPolicy};
 /// driver, never behind a trait method, so one sync trait serves blocking,
 /// tokio, and BYO runtimes (ADR 0034).
 pub struct NodeSubstrateGuard<'a> {
-    pub(crate) core: MutexGuard<'a, NodeCore>,
+    core: MutexGuard<'a, NodeCore>,
+}
+
+impl<'a> NodeSubstrateGuard<'a> {
+    pub(crate) fn new(core: MutexGuard<'a, NodeCore>) -> Self {
+        Self { core }
+    }
 }
 
 /// Translate substrate-neutral spawn options into the Node's mailbox options.

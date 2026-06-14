@@ -511,9 +511,7 @@ impl Node {
     /// guard holds the lock for its lifetime; keep it short and drop it before
     /// awaiting other futures.
     pub async fn substrate(&self) -> crate::substrate_impl::NodeSubstrateGuard<'_> {
-        crate::substrate_impl::NodeSubstrateGuard {
-            core: self.core.lock().await,
-        }
+        crate::substrate_impl::NodeSubstrateGuard::new(self.core.lock().await)
     }
 
     // -----------------------------------------------------------------------
