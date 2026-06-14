@@ -80,6 +80,13 @@ erly-etf = { workspace = true }
 # Same test-only dev-dep stance as the runtime crates above.
 erly-erldist-tokio = { workspace = true }
 erly-erldist = { workspace = true }
+# Live 2-daemon outbound exit/link/unlink differential (`dist_exit_link_e2e.rs`):
+# the probe drives each daemon via `rpc:call` with the same AsyncClient machinery
+# `dreamvm-cli::cluster_cmd` uses, capturing pid terms from one daemon and acting
+# on them from the other. Same test-only dev-dep stance as the crates above.
+erly-rpc = { workspace = true }
+erly-rpc-tokio = { workspace = true }
+thiserror = { workspace = true }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 # R5b 2-daemon distributed-app placement probe: the committed `r5_dist_app`
 # `.beam` fixtures are materialised into an ebin the spawned daemons load.

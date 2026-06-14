@@ -315,12 +315,48 @@ remaining work items.
   remote-pid unit tests in `dreamvm-bif-erlang`. OTP verified:
   `dist.c::erts_dsig_send_{link,unlink,exit2}`, `bif.c::{link_opt,
   unlink_1,exit_2}`, `erl_proc_sig_queue.c:6752` (initiator ack removal).
-  Residual: a live two-daemon differential against C BEAM (delivery +
-  mailbox ordering) is still worth pinning, but the wire + local
-  bookkeeping is byte-compatible with OTP and proven against the shared
-  codec. The unreachable-peer `link/1` path leaves the inert local link
+  The unreachable-peer `link/1` path leaves the inert local link
   half in place; `exit/2` to an unreachable peer is silently dropped
   (OTP-equivalent best-effort).
+- **Live 2-daemon outbound exit/link/unlink differential -- PINNED
+  (the residual above is resolved).** `dreamvm-acceptance/tests/
+  dist_exit_link_e2e.rs` boots two real `dreamvm-cli daemon` processes
+  loading the `dist_exit_link_drv` fixture and drives the live round-trips
+  over `rpc:call` (n1 acts on a pid hosted by n2), asserting each observable
+  against the committed C BEAM oracle `fixtures/dist_exit_link/
+  exit_link.oracle` (`sources/dist_exit_link_make_oracle.escript`, two real
+  OTP `peer` nodes, pinned OTP 29.0.1). Two outbound paths pinned GREEN vs C
+  BEAM: **exit2** (n1 `exit(TargetOnN2, kill)` kills the n2 target) and
+  **nodedown link-exit** (n1 links a n2 pid, n2 is `kill -9`'d, n1 gets
+  `{'EXIT', Target, noconnection}`). The differential surfaced one real bug
+  (next entry).
+- **Remote-process-death link-exit back-propagation NOT wired -- OPEN
+  (real divergence, found by the live 2-daemon differential).** When a
+  process dies on the TARGET node while a remote node holds a dist link to
+  it, no reverse `DOP_EXIT` is sent back, so the remote trap_exit linker
+  never sees `{'EXIT', Target, Reason}`. Root cause:
+  `dreamvm_process::ProcessTable::exit_process` walks the dying process's
+  `links` and only delivers `Signal::Exit` to LOCAL processes
+  (`self.processes.get_mut(link_pid)`); an EXTERNAL (remote) pid in the link
+  set is skipped, so no `PendingDistExit` is queued and no `DOP_EXIT` goes
+  out. C BEAM's `erts_proc_exit_handle_link` (erl_process.c) sends
+  `DOP_EXIT {3, Child, Requester, Reason}` for the dist-proc link half. The
+  inbound `DOP_LINK` already records the link half on the target (interp
+  `Signal::Link` -> `proc.links.insert`); the missing piece is the OUTBOUND
+  `DOP_EXIT` on that target's death. Fix sketch: in `exit_process`'s
+  link-propagation loop, detect external link pids (the `Pid` carries a
+  non-local node) and queue a `PendingDistExit { from: dying_pid, to:
+  remote_pid, reason }` instead of (or alongside) the local-only delivery;
+  the daemon's `flush_pending_dist_exits` already routes it via
+  `DreamNode::send_exit2`. Note: `exit_process` lives in `dreamvm-process`,
+  but the queue+flush seam touches the distribution send path -- coordinate
+  with the distribution owner. Live differential: DREAM delivers `none`
+  where C BEAM delivers `boom`. Captured by the `#[ignore]`'d
+  `dist_remote_link_exit_propagation_matching_c_beam` (failing-test-before-
+  fix; un-ignore once the propagation lands). The `unlink` step of that probe
+  cannot be trusted as a gate until this is fixed -- it returns `none`
+  (matching C BEAM) only because the link-exit never propagates at all, not
+  because the unlink severed it.
 - **Cross-node timer delivery (`start_timer`/`send_after` to a remote
   pid) -- RESOLVED; the filed premise was wrong about OTP.** The Gate-1
   2-daemon lane saw a remote-pid timer fire but the message go nowhere and

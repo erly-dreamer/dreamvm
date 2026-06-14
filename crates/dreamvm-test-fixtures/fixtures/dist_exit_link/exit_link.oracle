@@ -1,0 +1,4 @@
+{exit_link_oracle,[{exit2,target_died},
+                   {link_die,boom},
+                   {unlink,none},
+                   {nodedown,noconnection}]}.

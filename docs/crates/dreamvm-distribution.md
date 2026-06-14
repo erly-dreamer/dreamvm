@@ -210,10 +210,43 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   the id; `erl_proc_sig_queue.c:6752`). Proof: `tests/outbound_exit_link.rs`
   round-trips each outbound op through the shared codec and feeds the decoded
   message back through the inbound handler, asserting the correct receiver
-  signal + UNLINK_ID_ACK reply. Residual: the unreachable-peer path delivers a
-  local `noconnection` link-exit for `link/1` (daemon-side) but leaves the inert
-  local link half in place; exit/2 to an unreachable peer is silently dropped
-  (OTP-equivalent best-effort, `exit/2` always returns `true`).
+  signal + UNLINK_ID_ACK reply.
+
+  **Live 2-daemon differential -- PINNED (the wire-codec residual is closed).**
+  `dreamvm-acceptance/tests/dist_exit_link_e2e.rs` boots two real
+  `dreamvm-cli daemon` OS processes loading the `dist_exit_link_drv` fixture and
+  drives the live round-trips over `rpc:call` (n1 is the actor, acting on a pid
+  hosted by n2), asserting each observable against the committed C BEAM oracle
+  `fixtures/dist_exit_link/exit_link.oracle`
+  (`sources/dist_exit_link_make_oracle.escript`, two real OTP `peer` nodes,
+  pinned OTP 29.0.1). The differential surfaced one real DREAM divergence (see
+  the residual below). Two outbound paths are pinned green vs C BEAM:
+  - **exit2:** n1 `exit(TargetOnN2, kill)` -> the n2 target dies (the outbound
+    `DOP_EXIT2` reaches the peer and kills the target).
+  - **nodedown link-exit:** n1 holds a dist link to a n2 pid; n2 is `kill -9`'d
+    -> n1 receives `{'EXIT', Target, noconnection}` (the outbound `DOP_LINK`
+    recorded the link in n1's connection `dist_links`, and `nodedown_fanout` over
+    `links_on_nodedown` synthesises the `noconnection` link-exit).
+
+  Residuals:
+  - The unreachable-peer path delivers a local `noconnection` link-exit for
+    `link/1` (daemon-side) but leaves the inert local link half in place; exit/2
+    to an unreachable peer is silently dropped (OTP-equivalent best-effort,
+    `exit/2` always returns `true`).
+  - **Remote-process-death link-exit back-propagation NOT wired (real
+    divergence, filed -- see backlog ## Distribution).** When a process dies on
+    the *target* node while a remote node holds a dist link to it, no reverse
+    `DOP_EXIT` is sent back: `dreamvm_process::ProcessTable::exit_process` walks
+    the dying process's `links` and only delivers `Signal::Exit` to LOCAL
+    processes (`self.processes.get_mut(link_pid)`); an EXTERNAL (remote) pid in
+    the link set is skipped, so no `PendingDistExit` is queued. C BEAM's
+    `erts_proc_exit_handle_link` sends `DOP_EXIT {3, Child, Requester, Reason}`
+    for the dist-proc link half. The inbound `DOP_LINK` already records the link
+    half on the target (interp `Signal::Link` -> `proc.links.insert`); the
+    missing piece is the OUTBOUND `DOP_EXIT` on that target's death. The live
+    differential observes DREAM delivering `none` where C BEAM delivers `boom`;
+    `dist_remote_link_exit_propagation_matching_c_beam` is `#[ignore]`'d (the
+    failing-test-before-fix), un-ignore once the propagation lands.
 
 - **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
   `DFLAG_FRAGMENTS`). DONE (#67).** erly-erldist now advertises

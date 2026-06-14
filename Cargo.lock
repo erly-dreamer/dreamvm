@@ -1093,10 +1093,13 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-rpc",
+ "erly-rpc-tokio",
  "erly-symbols",
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
 ]
