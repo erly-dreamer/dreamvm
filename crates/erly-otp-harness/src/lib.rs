@@ -1277,6 +1277,11 @@ impl OtpFixture {
         &self.cookie
     }
 
+    /// Requested OTP version for the spawned peer, when pinned.
+    pub fn otp_version(&self) -> Option<&str> {
+        self.otp_version.as_deref()
+    }
+
     /// Default `ConnectOptions` pointing at this fixture's EPMD /
     /// dist pair, with 5-second connect / read / write timeouts.
     pub fn connect_options(&self) -> ConnectOptions {
@@ -2223,20 +2228,17 @@ where
     C: Fn(&E) -> bool,
 {
     let attempts = attempts.max(1);
-    let mut last_err: Option<E> = None;
     for attempt in 0..attempts {
         if attempt > 0 {
             thread::sleep(delay);
         }
         match op() {
             Ok(t) => return Ok(t),
-            Err(e) if attempt + 1 < attempts && classifier(&e) => {
-                last_err = Some(e);
-            }
+            Err(e) if attempt + 1 < attempts && classifier(&e) => {}
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.expect("attempts >= 1 guarantees at least one error if we reached here"))
+    unreachable!("attempts is at least 1 and the final attempt returns")
 }
 
 /// Retry `op` until `predicate(&result)` is true OR `deadline` is reached.

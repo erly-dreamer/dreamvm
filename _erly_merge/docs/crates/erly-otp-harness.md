@@ -246,6 +246,7 @@ impl OtpFixture {
     /// Full node name, e.g. `processinfotest@127.0.0.1`.
     pub fn node_name(&self) -> &str;
     pub fn cookie(&self) -> &str;
+    pub fn otp_version(&self) -> Option<&str>;
 
     /// Default `ConnectOptions` pointing at this fixture's
     /// EPMD / dist pair, with 5-second connect / read /
@@ -474,6 +475,7 @@ pub struct OtpClusterFixture { /* private */ }
 impl OtpClusterFixture {
     /// Ordered slice of booted nodes. Index 0 is the connect driver.
     pub fn nodes(&self) -> &[OtpFixture];
+    pub fn size(&self) -> usize;
     /// Port of the shared EPMD instance all nodes registered with.
     pub fn epmd_port(&self) -> u16;
 }
@@ -636,6 +638,10 @@ impl MockAsyncAdapter {
     pub fn closing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+    pub fn panic_after_n_replies(
+        n: usize,
+        replies: Vec<Term>,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     pub fn inject_then_reply(
         injected: Vec<DistEvent>,
         replies: Vec<Term>,
@@ -1029,7 +1035,7 @@ completes within one or two iterations (50-100ms).
 
 ## Test strategy
 
-- **Integration tests in `tests/`.** Five self-skipping
+- **Integration tests in `tests/`.** Six self-skipping
   integration tests (via `OtpFixture::start` returning
   `None` when the toolchain is absent) exercise
   harness-specific features that consumer tests cannot
@@ -1048,6 +1054,9 @@ completes within one or two iterations (50-100ms).
     `OtpNodeSpec::with_coverage_support`; verifies the
     fixture starts and is `Some` on a standard OTP 29
     build.
+  - `tests/concurrent_start.rs` -- exercises concurrent
+    fixture startup so isolated EPMD allocation and node-name
+    generation remain independent under parallel test load.
   - `tests/companion_library.rs` -- exercises
     `OtpNodeSpec::with_companion_library`; verifies the
     companion `.beam` lands on the peer's code path at

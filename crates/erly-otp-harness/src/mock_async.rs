@@ -528,6 +528,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failing_mode_poll_yields_no_events() {
+        let (mut adapter, _sent) = MockAsyncAdapter::failing();
+        let events = adapter.poll().await.expect("poll ok");
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inject_then_reply_prepends_injected_events() {
+        let injected = DistEvent::Closed {
+            reason: erly_erldist::NodeDownReason::ConnectionClosed,
+        };
+        let reply = Term::Atom(atom("ok"));
+        let (mut adapter, _sent) = MockAsyncAdapter::inject_then_reply(vec![injected], vec![reply]);
+        let mut rpc = mock_rpc();
+
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).await.expect("send ok");
+        let events = adapter.poll().await.expect("poll ok");
+
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], DistEvent::Closed { .. }));
+        assert!(matches!(events[1], DistEvent::Message(_)));
+
+        let events = adapter.poll().await.expect("second poll");
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
     async fn closing_mode_first_poll_yields_closed() {
         let (mut adapter, _sent) = MockAsyncAdapter::closing();
         let events = adapter.poll().await.expect("poll ok");

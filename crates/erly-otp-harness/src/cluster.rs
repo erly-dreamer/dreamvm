@@ -132,7 +132,7 @@ impl OtpClusterSpec {
             .iter()
             .map(|s| s.readiness_timeout)
             .max()
-            .unwrap_or(DEFAULT_READINESS_TIMEOUT);
+            .expect("non-empty specs have a readiness timeout");
         Self {
             node_specs: specs,
             cookie,
@@ -230,6 +230,11 @@ impl OtpClusterFixture {
     /// test assertions; the ordering is an implementation detail.
     pub fn nodes(&self) -> &[OtpFixture] {
         &self.nodes
+    }
+
+    /// Number of booted nodes in the cluster.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Port of the shared EPMD instance all cluster nodes registered
