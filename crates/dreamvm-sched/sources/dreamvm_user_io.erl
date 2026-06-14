@@ -136,28 +136,28 @@ loop(Opts, Device) ->
     receive
         %% -- output requests --------------------------------------------------
 
-        {io_request, _From, ReplyAs, {put_chars, _Encoding, Chars}} ->
+        {io_request, From, ReplyAs, {put_chars, _Encoding, Chars}} ->
             write_chars(Device, Chars),
-            reply(ReplyAs, ok),
+            reply(From, ReplyAs, ok),
             loop(Opts, Device);
 
-        {io_request, _From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
+        {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
             try apply(Mod, Fun, Args) of
                 Chars when is_list(Chars); is_binary(Chars) ->
                     write_chars(Device, Chars),
-                    reply(ReplyAs, ok);
+                    reply(From, ReplyAs, ok);
                 _ ->
-                    reply(ReplyAs, {error, request})
+                    reply(From, ReplyAs, {error, request})
             catch
                 _:_ ->
-                    reply(ReplyAs, {error, request})
+                    reply(From, ReplyAs, {error, request})
             end,
             loop(Opts, Device);
 
         %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
-        {io_request, _From, ReplyAs, {put_chars, Chars}} ->
+        {io_request, From, ReplyAs, {put_chars, Chars}} ->
             write_chars(Device, Chars),
-            reply(ReplyAs, ok),
+            reply(From, ReplyAs, ok),
             loop(Opts, Device);
 
         %% Batch requests
@@ -167,20 +167,20 @@ loop(Opts, Device) ->
 
         %% -- option requests --------------------------------------------------
 
-        {io_request, _From, ReplyAs, {setopts, NewOpts}} ->
+        {io_request, From, ReplyAs, {setopts, NewOpts}} ->
             Merged = merge_opts(NewOpts, Opts),
-            reply(ReplyAs, ok),
+            reply(From, ReplyAs, ok),
             loop(Merged, Device);
 
-        {io_request, _From, ReplyAs, getopts} ->
-            reply(ReplyAs, Opts),
+        {io_request, From, ReplyAs, getopts} ->
+            reply(From, ReplyAs, Opts),
             loop(Opts, Device);
 
         %% -- geometry / terminal state ----------------------------------------
 
-        {io_request, _From, ReplyAs, {get_geometry, _What}} ->
+        {io_request, From, ReplyAs, {get_geometry, _What}} ->
             %% DREAM is headless; no terminal dimensions.
-            reply(ReplyAs, {error, enotsup}),
+            reply(From, ReplyAs, {error, enotsup}),
             loop(Opts, Device);
 
         %% -- input requests (headless: eof) -----------------------------------
@@ -193,26 +193,26 @@ loop(Opts, Device) ->
         %% `shell =:= noshell` the group responds to get_line with eof after the
         %% buffer is exhausted.
 
-        {io_request, _From, ReplyAs, {get_line, _Encoding, _Prompt}} ->
-            reply(ReplyAs, eof),
+        {io_request, From, ReplyAs, {get_line, _Encoding, _Prompt}} ->
+            reply(From, ReplyAs, eof),
             loop(Opts, Device);
 
-        {io_request, _From, ReplyAs, {get_chars, _Encoding, _Prompt, _N}} ->
-            reply(ReplyAs, eof),
+        {io_request, From, ReplyAs, {get_chars, _Encoding, _Prompt, _N}} ->
+            reply(From, ReplyAs, eof),
             loop(Opts, Device);
 
-        {io_request, _From, ReplyAs, {get_until, _Encoding, _Prompt, _M, _F, _As}} ->
-            reply(ReplyAs, eof),
+        {io_request, From, ReplyAs, {get_until, _Encoding, _Prompt, _M, _F, _As}} ->
+            reply(From, ReplyAs, eof),
             loop(Opts, Device);
 
-        {io_request, _From, ReplyAs, {get_password, _Encoding}} ->
-            reply(ReplyAs, eof),
+        {io_request, From, ReplyAs, {get_password, _Encoding}} ->
+            reply(From, ReplyAs, eof),
             loop(Opts, Device);
 
         %% -- unknown request --------------------------------------------------
 
-        {io_request, _From, ReplyAs, _Unknown} ->
-            reply(ReplyAs, {error, request}),
+        {io_request, From, ReplyAs, _Unknown} ->
+            reply(From, ReplyAs, {error, request}),
             loop(Opts, Device);
 
         %% -- EXIT from a linked process ---------------------------------------
@@ -236,8 +236,8 @@ loop(Opts, Device) ->
 %% as the From so ACKs from those are discarded; the last one carries the
 %% real From/ReplyAs. We mirror that by handling each inline and only replying
 %% once, at the end. Returns (possibly updated) Opts.
-handle_requests([], _From, ReplyAs, Opts, _Device) ->
-    reply(ReplyAs, ok),
+handle_requests([], From, ReplyAs, Opts, _Device) ->
+    reply(From, ReplyAs, ok),
     Opts;
 handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
     Merged = merge_opts(NewOpts, Opts),
@@ -252,11 +252,22 @@ handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
     %% Unknown sub-request: skip, continue.
     handle_requests(Rest, From, ReplyAs, Opts, Device).
 
-%% Send the io_reply ACK back to the caller.
-%% OTP's io.erl::execute_request/3 sends `{io_request, self(), Mref, ...}`
-%% and receives `{io_reply, Mref, Reply}`. ReplyAs here is that Mref.
-reply(ReplyAs, Reply) ->
-    try ReplyAs ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
+%% Send the io_reply ACK back to the *caller pid* (`From`), tagged with
+%% `ReplyAs`. This mirrors OTP's `group:io_reply/3`
+%% (`From ! {io_reply, ReplyAs, Reply}`, lib/kernel/src/group.erl:690) and
+%% `io:execute_request/3`, which sends `{io_request, self(), Mref, Req}` and
+%% then `receive {io_reply, Mref, Reply}`.
+%%
+%% The reply MUST target `From` (the caller pid), NOT `ReplyAs` (the opaque
+%% ref tag). DREAM's `io:format` BIF registers the reply rendezvous keyed by
+%% the ref under the *caller's* process entry (`io_reply_waiters`), and
+%% `ProcessTable::send_with_token` intercepts an `{io_reply, Ref, _}` addressed
+%% to that pid and fills the trap slot. A reply sent to the bare ref instead
+%% routes through the alias table (where the ref is not registered) and is
+%% silently dropped -- the caller's io trap never resolves and any process tree
+%% doing io:format under this server wedges (the B-CT-GL boot symptom).
+reply(From, ReplyAs, Reply) ->
+    try From ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
 
 %% Write IoData (binary, charlist, iolist) to the configured host sink.

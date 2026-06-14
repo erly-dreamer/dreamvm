@@ -1366,6 +1366,34 @@ reduction-accounting cluster (see the K3 deferral below).
     socket feed must wake it in well under 5 s, not at the 30 s retry-sleep
     budget).
 
+  - **Boot-process group leader == `user` (B-CT-GL).** `BootExecutor::run`
+    spawns the `dreamvm_boot_driver` process parentless, so it lands with no
+    group leader and `group_leader/0` self-falls-back to its own pid. That is
+    wrong for the OTP `-run`/`-s` boot-MFA process: under C BEAM its
+    `group_leader()` is `whereis(user)` (the `user`/`user_drv` io server),
+    inherited from `init`, which OTP starts *after* the kernel io tree is up.
+    The self-GL is not cosmetic: the driver runs every `apply` directive inline
+    (stable `self()`), so a directive that spawns a child which `io:format`s
+    hands that child the driver's pid as its inherited GL; the child's
+    io_request then targets a non-io-server pid that never replies and the tree
+    wedges (the dominant Common Test blocker, and the old "B-RUN-DRAIN"
+    symptom). **Invariant:** after the spawn, `BootExecutor::run` resolves
+    `whereis(user)` (helper `resolve_user_io_server`) and sets the driver's
+    `group_leader` to it. When `user` is not yet registered -- notably the
+    `dreamvm_user_io:ensure_kernel_io` bring-up boot that *establishes* `user`
+    -- the GL is left unset so the self-fallback (-> stdout fast path) holds;
+    the daemon's `register_kernel_io_processes` runs that bring-up *before*
+    dispatching `-run`/`-s`, mirroring OTP's io-server-before-`-run` boot order.
+    The headless io server itself is `dreamvm_user_io` (a `Scheduler::new`
+    fixture): its `reply/3` sends `{io_reply, ReplyAs, Reply}` to the **caller
+    pid `From`** (not the ref tag `ReplyAs`), matching OTP `group:io_reply/3`,
+    so `ProcessTable::send_with_token`'s `io_reply_waiters` interception fills
+    the caller's trap slot (a reply to the bare ref routes through the alias
+    table, misses the waiter, and is dropped -- the second half of the wedge).
+    Regression tests: `boot_executor::tests::boot_process_group_leader_is_user`,
+    `boot_process_child_io_format_does_not_wedge_under_user_gl`,
+    `kernel_io_bring_up_boot_succeeds_with_no_user_yet`.
+
 - **Blocking-I/O BIF trap/resume (K1).** `run_one` gains an
   `InterpError::Trapped { resume_ip }` arm: a process that called a blocking
   I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`) is parked in the **distinct

@@ -2387,15 +2387,16 @@ C BEAM and run both ways:
   framework server tree** -- `ct_util_server`, `ct_event`,
   `ct_config_server`, `ct_default_gl`, `ct_logs`, `test_server_io`,
   `cth_log_redirect`, the two `file_io_server` log fds -- before
-  deadlocking at the *next* blocker, **B-CT-GL** (the boot-MFA process's
-  group leader is self, not `user`, so the first `io:format` in CT's
-  spawned runner tree posts an `io_request` to a process that is not an
-  io server and never gets a reply). The previously-named "B-RUN-DRAIN"
-  wedge IS this deadlock's symptom on the CT path: once every CT process
-  is parked waiting on an io reply that never arrives, the run queue
-  drains and the boot executor reports "run queue drained while boot
-  driver still alive". See **B-CT-GL** below. This is the current CT
-  gate.
+  deadlocking at what was the *next* blocker, **B-CT-GL** (now RESOLVED).
+  B-CT-GL was the boot-MFA process's group leader being self, not `user`,
+  so the first `io:format` in CT's spawned runner tree posted an
+  `io_request` to a process that is not an io server and never replied
+  (compounded by `dreamvm_user_io` replying to the ref tag rather than
+  the caller pid, so even with GL fixed the reply was dropped). The
+  previously-named "B-RUN-DRAIN" wedge IS this deadlock's symptom on the
+  CT path. Both halves are now fixed (see **B-CT-GL** below); the
+  remaining CT gate is **B-CT-TRAP** (top-level tail-call BIF trap,
+  `dreamvm-interp`).
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
@@ -2453,7 +2454,48 @@ C BEAM and run both ways:
   which now exists, so the prior `badarg` is gone. (Repro:
   `dream erl -noshell -pa <d> -run <mod> go` where `<mod>` flattens those
   two formats; both match the C BEAM oracle.)
-- **B-CT-GL (NEW, the current CT gate; crate: `dreamvm-sched`
+- **B-CT-GL (RESOLVED 2026-06-14 cont'd; crate: `dreamvm-sched`
+  boot_executor + `dreamvm-sched` `dreamvm_user_io` io-server fixture).
+  Also closes B-RUN-DRAIN (its CT-path symptom).** Two distinct bugs
+  had to be fixed for a boot-process io tree to work end-to-end:
+  **(1) boot-MFA group leader was self, not `user`.** Fixed in
+  `boot_executor.rs::BootExecutor::run`: after spawning the
+  `dreamvm_boot_driver` process, resolve `whereis(user)` and set the
+  driver's `group_leader` to it (the daemon brings the kernel io tree up
+  via `register_kernel_io_processes` *before* dispatching `-run`/`-s`, so
+  `user` is registered by then). When `user` is not yet registered --
+  notably the `dreamvm_user_io:ensure_kernel_io` bring-up boot itself --
+  the GL is left unset so the self-fallback (-> stdout fast path) holds.
+  New helper `resolve_user_io_server`. **(2) `dreamvm_user_io.erl`
+  replied to the wrong target.** Its `reply/2` sent
+  `ReplyAs ! {io_reply, ReplyAs, Reply}` to the *ref* tag; DREAM routes a
+  ref-target send through the alias table (where the io-reply ref is not
+  registered, since `io:format`'s trap registers it under the caller's
+  `io_reply_waiters`), so the reply was silently dropped and the caller's
+  io trap never resolved -- the tree wedged even with GL inheritance
+  correct. Fixed to `From ! {io_reply, ReplyAs, Reply}` (the caller pid),
+  matching OTP `group:io_reply/3` (`From ! {io_reply,ReplyAs,Reply}`,
+  `lib/kernel/src/group.erl:690`); `ProcessTable::send_with_token`
+  intercepts the `{io_reply, Ref, _}` addressed to that pid and fills the
+  trap slot. Fixture `dreamvm_user_io.beam` recompiled from the updated
+  source against the `mise.toml` OTP. **OTP-verified oracle:** under
+  C BEAM the `-run`/`-s` boot-MFA process's `group_leader()` IS
+  `whereis(user)` with `{registered_name, user}`. **Failing-first proof
+  + regression:** `boot_executor.rs` tests
+  `boot_process_group_leader_is_user` (GL == `whereis(user)`),
+  `boot_process_child_io_format_does_not_wedge_under_user_gl` (a boot
+  child's `io:format` reaches `user` and returns), and
+  `kernel_io_bring_up_boot_succeeds_with_no_user_yet` (the `None`-branch:
+  the bring-up boot runs before `user` exists). All three fail with the
+  fix(es) disabled, pass with them on, in both flip states. **Verified
+  on the real binary:** `dream daemon -- -noshell -pa <d> -run gltest go`
+  where `go/0` spawns a child that `io:format`s then signals the parent
+  prints both child + parent output and exits 0 (previously wedged).
+  *Residual:* a child whose `io:format` is in **tail position**
+  (`CallExtOnly`) still panics on **B-CT-TRAP** (below, `dreamvm-interp`,
+  separate lane) -- the GL/io-reply path is correct, the interp
+  tail-call-trap gap is orthogonal.
+- **B-CT-GL (historical detail, RESOLVED above; crate: `dreamvm-sched`
   boot_executor + `dreamvm-process` spawn-GL fallback / interp `user`
   registration).** The process that runs the boot MFA (`-s`/`-run`, and
   the `ct_run:script_start` chain underneath the launcher) has its
@@ -2498,9 +2540,14 @@ C BEAM and run both ways:
   and the scheduler turns it into a `PANIC` (catch-all at
   `dreamvm-sched/src/run_loop/mod.rs:2593`). Already documented by
   `crates/dreamvm/tests/top_level_trapping_tail_call.rs`. This surfaces
-  on the CT runner path too (testcase bodies tail-call into io), so it
-  must be closed alongside B-CT-GL for CT to complete -- fixing B-CT-GL
-  alone removes the io *deadlock* but a tail-call io trap still panics.
+  on the CT runner path too (testcase bodies tail-call into io). With
+  B-CT-GL now RESOLVED, this is the **sole remaining CT gate** -- the io
+  *deadlock* is gone (boot GL is `user` and the io-reply reaches the
+  caller), but a tail-call io trap still panics. **Confirmed live
+  (2026-06-14 cont'd):** `dream daemon -- -noshell -pa <d> -run gltest go`
+  where `go/0` spawns a child whose body ends in `io:format(...)` (tail
+  position) panics `trap_from_top_level_tail_call`; the same child with a
+  non-tail `io:format` (followed by `Parent ! done`) prints and exits 0.
   Source: `crates/dreamvm-interp/src/lib.rs:10436,10452,12598,12748,12765`.
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
@@ -2520,13 +2567,19 @@ run as live host pids), so the log-write substrate is ready once CT
 clears B-CT-GL/B-CT-TRAP.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-GL** (DOMINANT) -- boot-MFA GL must be `user`, not self.
-   `dreamvm-sched` boot_executor + `dreamvm-process` spawn-GL fallback.
-   Closes the io_request deadlock that drains the run queue.
-2. **B-CT-TRAP** (paired) -- top-level tail-call BIF trap must not panic.
-   `dreamvm-interp`. CT testcase bodies tail-call into io; both 1 and 2
-   are required for any io-producing testcase to complete.
-3. With 1+2 closed, **DT-CT-2** (the MVP differential) should run: a
+1. **B-CT-GL** (RESOLVED 2026-06-14 cont'd) -- boot-MFA GL is now `user`,
+   not self (`dreamvm-sched` boot_executor), and `dreamvm_user_io`'s
+   `reply` now targets the caller pid `From` not the ref `ReplyAs`
+   (`dreamvm-sched` fixture), so the io_request round-trip completes
+   instead of draining the run queue. The boot-process io deadlock is
+   closed (B-RUN-DRAIN too). See the B-CT-GL entry above.
+2. **B-CT-TRAP** (NOW DOMINANT) -- top-level tail-call BIF trap must not
+   panic. `dreamvm-interp`. CT testcase bodies tail-call into io; with
+   B-CT-GL closed, this is the remaining gate for any io-producing
+   testcase to complete. Confirmed live on the real binary: a boot child
+   whose `io:format` is in tail position panics
+   `trap_from_top_level_tail_call` while a non-tail `io:format` works.
+3. With B-CT-TRAP closed, **DT-CT-2** (the MVP differential) should run: a
    prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
    a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce
    `{2,2,{0,0}}` + the timestamped logdir tree, matching the captured
@@ -2534,10 +2587,9 @@ clears B-CT-GL/B-CT-TRAP.
    all_runs.html, per-suite ctlog.html, ct_default.css + jquery,
    totals.info). Then **DT-CT-3** (log/HTML sanity, GAP-2/GAP-3).
 
-Trigger: B-DIST + B-CT-AC + B-CT-IOLIB are RESOLVED. The new gating
-fixes are **B-CT-GL** (boot-MFA group leader) and **B-CT-TRAP**
-(top-level tail-call trap), both sibling-crate (sched/interp/process).
-DT-CT-2 runs as soon as those clear.
+Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + **B-CT-GL** are RESOLVED. The
+sole remaining gating fix is **B-CT-TRAP** (top-level tail-call BIF trap,
+`dreamvm-interp`). DT-CT-2 runs as soon as it clears.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

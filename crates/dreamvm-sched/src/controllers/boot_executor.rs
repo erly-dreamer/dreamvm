@@ -283,6 +283,42 @@ impl<'a> BootExecutor<'a> {
             SpawnOpts::default(),
         );
 
+        // Boot-process group leader == `user`.
+        //
+        // `Scheduler::spawn` is parentless, so the boot driver lands with no
+        // group leader and `group_leader/0` self-falls-back to the driver's
+        // own pid (`ProcessTable::spawn_impl` GL-inheritance comment). That is
+        // wrong for the OTP `-run` / `-s` boot-MFA process: under C BEAM its
+        // `group_leader()` is `whereis(user)` (the `user`/`user_drv` io server),
+        // inherited from `init`, which OTP starts AFTER the kernel io tree is up
+        // (`erts/preloaded/src/init.erl::do_boot/3` runs the `-run`/`-s` entries
+        // last; `user`/`user_drv` is a kernel-supervised child started earlier).
+        //
+        // The self-GL is not merely cosmetic: the boot driver runs every
+        // `apply` directive inline (stable `self()`), so a directive that
+        // `io:format`s from a *spawned child* hands that child the driver's pid
+        // as its inherited GL. The child's io_request then targets a pid that
+        // is not an io server and never replies -- the child parks, the run
+        // queue drains, and `drive_until_exit` reports the wedge. (This is the
+        // B-CT-GL Common-Test blocker and the old B-RUN-DRAIN symptom.)
+        //
+        // Mirror OTP: when `user` is already registered (the daemon brings the
+        // kernel io tree up via `register_kernel_io_processes` *before*
+        // dispatching `-run`/`-s`), adopt it as the boot driver's GL. When it
+        // is not yet registered -- notably the `dreamvm_user_io:ensure_kernel_io`
+        // bring-up boot itself, which is what *establishes* `user` -- leave the
+        // GL unset so the self-fallback (-> stdout fast path) holds. The fallback
+        // stays the defensive default for genuinely GL-less processes.
+        //
+        // OTP source: `erts/emulator/beam/bif.c::group_leader_0` reads
+        // `BIF_P->group_leader`; `erts/preloaded/src/init.erl` (boot order:
+        // io server before `-run`/`-s`).
+        if let Some(user_pid) = resolve_user_io_server(scheduler)
+            && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
+        {
+            driver_proc.group_leader = Some(user_pid);
+        }
+
         match drive_until_exit(scheduler, &driver_pid, apply_slot_budget) {
             DriveOutcome::Returned(_value) => Ok(()),
             DriveOutcome::HaltRequested(code) => Err(BootExecError::HaltRequested(code)),
@@ -309,6 +345,21 @@ impl<'a> BootExecutor<'a> {
                 Err(BootExecError::SpawnLoopSuspected { process_count, cap })
             }
         }
+    }
+}
+
+/// Resolve `whereis(user)` to a local pid, if a `user` io server is registered.
+///
+/// Returns `None` when `user` is not interned, not registered, or registered to
+/// a port rather than a process. Used to set the boot-MFA driver's group leader
+/// to the `user` io server (OTP `-run`/`-s` boot-process GL parity); the `None`
+/// case keeps the GL self-fallback for the kernel-io bring-up boot that runs
+/// before `user` exists.
+fn resolve_user_io_server(scheduler: &Scheduler) -> Option<ErlPid> {
+    let user_idx = scheduler.atom_table().intern("user").ok()?;
+    match scheduler.process_table().whereis_name(&user_idx) {
+        Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+        _ => None,
     }
 }
 
@@ -723,7 +774,187 @@ mod tests {
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
     use dreamvm_term::Pid as TermPid;
 
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+
     use crate::EntryPoint;
+
+    /// Build a minimal single-`apply` boot script targeting `mod:fun/0`.
+    fn apply_script(module: &str, function: &str) -> BootScript {
+        BootScript {
+            name: "gl_test".into(),
+            version: "1.0".into(),
+            instructions: vec![BootInstruction::Apply(ApplyEntry {
+                module: Atom::from_utf8(module.as_bytes()).expect("ascii module"),
+                function: Atom::from_utf8(function.as_bytes()).expect("ascii function"),
+                args: vec![],
+            })],
+        }
+    }
+
+    /// Register the headless `user` io server (`dreamvm_user_io` is a preloaded
+    /// `Scheduler::new` fixture) by running its `ensure_kernel_io/0` bring-up
+    /// through the boot executor -- exactly what the daemon does before it
+    /// dispatches `-run`/`-s`. After this, `whereis(user)` is a live pid.
+    fn bring_up_user_io(sched: &mut Scheduler) -> ErlPid {
+        BootExecutor::new(sched)
+            .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
+            .expect("dreamvm_user_io:ensure_kernel_io must register user");
+        let user_idx = sched.atom_table().intern("user").expect("intern user");
+        match sched.process_table().whereis_name(&user_idx) {
+            Some(dreamvm_process::RegName::Pid(pid)) => pid,
+            other => panic!("user must be registered to a pid after bring-up, got {other:?}"),
+        }
+    }
+
+    /// B-CT-GL regression: the `-run`/`-s` boot-MFA process must run under the
+    /// `user` io server as its group leader, not under its own pid (the parentless
+    /// `Scheduler::spawn` self-fallback).
+    ///
+    /// The self-GL bug is not cosmetic: the boot driver runs every `apply`
+    /// directive inline (stable `self()`), so a directive that spawns a child
+    /// which calls `io:format` hands that child the driver's pid as its inherited
+    /// GL. The child's io_request then targets a pid that is not an io server and
+    /// never replies -- the child parks, the run queue drains, and the executor
+    /// reports a wedge. This is the dominant Common-Test blocker (B-CT-GL) and the
+    /// old B-RUN-DRAIN symptom.
+    ///
+    /// With the fix the boot driver adopts `whereis(user)` as its GL, the child
+    /// inherits it, the io_request reaches the live `user` server and is answered,
+    /// and the boot returns normally -- matching C BEAM's `erl -run mod go`.
+    ///
+    /// Real boot, no mocks: a real `user` io server (`dreamvm_user_io`) is brought
+    /// up first, then a real `erlc`-compiled `.beam` is driven through the real
+    /// `BootExecutor` / `Scheduler` path.
+    #[test]
+    fn boot_process_child_io_format_does_not_wedge_under_user_gl() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("gl-child-io");
+
+        // go/0 spawns a child that calls io:format, then blocks until the child
+        // signals completion. The child's io:format inherits go/0's GL; if that
+        // GL is the boot driver's own pid (the bug), the io_request never gets a
+        // reply and the whole tree wedges. A monitor + receive makes go/0 wait
+        // for the child rather than racing ahead to a normal return.
+        compile(
+            &erlc,
+            &dir,
+            "gltest_child_io",
+            "-module(gltest_child_io).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 Parent = self(),\n\
+                 {_C, Ref} = spawn_monitor(fun() ->\n\
+                     io:format(\"hi from child~n\"),\n\
+                     Parent ! child_done\n\
+                 end),\n\
+                 receive child_done -> ok after 10000 -> exit(child_io_wedged) end,\n\
+                 receive {'DOWN', Ref, process, _, _} -> ok after 10000 -> ok end,\n\
+                 ok.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let user_pid = bring_up_user_io(&mut sched);
+
+        let module = load_beam(&mut sched, &dir, "gltest_child_io");
+        sched.register_module(Arc::new(module));
+
+        // Drive the boot. Without the fix this surfaces a wedge (the child's
+        // io_request is stranded on the non-io-server boot driver pid); with the
+        // fix the child reaches the live `user` server and the boot returns Ok.
+        BootExecutor::new(&mut sched)
+            .with_apply_slot_budget(2_000_000)
+            .run(&apply_script("gltest_child_io", "go"))
+            .expect(
+                "boot-process child io:format must reach the user io server and return \
+                 (B-CT-GL: boot driver GL must be `user`, not self)",
+            );
+
+        // The user io server must still be alive (the child's io_request was
+        // answered by it, not stranded on a dead pid).
+        assert!(
+            sched.process_table().get(&user_pid).is_some(),
+            "user io server must remain live after serving the boot child io_request"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-CT-GL, direct GL-identity proof: `group_leader()` observed by the
+    /// boot-MFA process must equal `whereis(user)`, matching OTP's `-run`/`-s`
+    /// boot process (whose GL is `whereis(user)`, inherited from `init`).
+    ///
+    /// go/0 reads its own `group_leader()` and `whereis(user)`; if they differ it
+    /// `exit({gl_mismatch, GL, User})`, turning the BEAM-level invariant into a
+    /// boot failure the executor surfaces. Under the bug GL is go/0's own (the
+    /// driver's) pid, so the match fails; under the fix they are equal and the
+    /// boot returns Ok.
+    #[test]
+    fn boot_process_group_leader_is_user() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("gl-is-user");
+
+        compile(
+            &erlc,
+            &dir,
+            "gltest_gl_user",
+            "-module(gltest_gl_user).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 GL = group_leader(),\n\
+                 User = whereis(user),\n\
+                 case GL =:= User of\n\
+                     true -> ok;\n\
+                     false -> exit({gl_mismatch, GL, User})\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let _user_pid = bring_up_user_io(&mut sched);
+
+        let module = load_beam(&mut sched, &dir, "gltest_gl_user");
+        sched.register_module(Arc::new(module));
+
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("gltest_gl_user", "go"))
+            .expect("boot-process group_leader() must equal whereis(user) (B-CT-GL)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The kernel-io bring-up boot (`dreamvm_user_io:ensure_kernel_io/0`) runs
+    /// *before* `user` exists -- it is what registers it. The GL resolution must
+    /// gracefully no-op in that window (leave the boot driver's GL unset so the
+    /// self-fallback / stdout fast path holds) rather than failing. This proves
+    /// the `None` branch of `resolve_user_io_server`.
+    #[test]
+    fn kernel_io_bring_up_boot_succeeds_with_no_user_yet() {
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let user_idx = sched.atom_table().intern("user").expect("intern user");
+        // Precondition: no `user` registered yet.
+        assert!(
+            sched.process_table().whereis_name(&user_idx).is_none(),
+            "user must be unregistered before the bring-up boot"
+        );
+
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
+            .expect("kernel-io bring-up must succeed even though user is not yet registered");
+
+        // Postcondition: the bring-up registered `user`.
+        assert!(
+            matches!(
+                sched.process_table().whereis_name(&user_idx),
+                Some(dreamvm_process::RegName::Pid(_))
+            ),
+            "ensure_kernel_io must register user"
+        );
+    }
 
     /// Locate the `mise`-pinned OTP `erlc`. Returns `None` when not installed --
     /// the calling test skips cleanly (same idiom as `tests/boot_executor.rs`).
