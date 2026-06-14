@@ -254,9 +254,10 @@ on which constructor was used.
     way as `block_call`.
 - `pub fn Rpc::cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage`
   -- builds the fire-and-forget cast variant. Same `RegSend`
-  envelope, payload `{'$gen_cast', {cast, M, F, A, SelfPid}}`.
-  Returns no `PendingId`; the state machine has nothing to
-  match.
+  envelope, payload `{'$gen_cast', {cast, M, F, A, Gleader}}`.
+  `Gleader` is the pid configured by `set_default_gleader`, or
+  `SelfPid` when no override is configured. Returns no
+  `PendingId`; the state machine has nothing to match.
 - `pub fn Rpc::server_call(&mut self, server_name: Atom, reply_wrapper: Term, msg: Term) -> (PendingId, DistMessage)`
   -- direct send to a named process with the OTP `rpc:server_call`
   shape, *not* a `$gen_call` envelope. Per `rpc.erl:627-641`, the
@@ -270,9 +271,11 @@ on which constructor was used.
     message: {self_pid, msg} }`
   - The match arm watches for `Send { to: self_pid, message:
     {reply_wrapper, peer_node, reply} }` rather than the
-    alias-mref envelope. The recorded `PendingId` carries the
-    `reply_wrapper` and the expected peer node so the match
-    parser can identify it.
+    alias-mref envelope. The pending entry stores the
+    `reply_wrapper` so the match parser can identify the reply;
+    the peer node field is accepted as part of the OTP
+    `rpc:server_call` reply shape but is not stored in the
+    pending entry.
   - Note: the legacy gen_server / `$gen_call` variant that was
     previously documented here is *not* what `rpc:server_call`
     does -- a tool targeting an arbitrary gen_server by name
@@ -292,7 +295,7 @@ on which constructor was used.
     message: {'$gen_call', {self_pid, [alias | Mref]},
                           Request} }`
   - For `GenServerTarget::Pid(pid)`:
-    `Send { from: self_pid, to_pid: pid,
+    `Send { to: pid,
     message: {'$gen_call', {self_pid, [alias | Mref]},
                           Request} }`
   - Returns `(PendingId, DistMessage)` and is polled the same
@@ -806,7 +809,8 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
     `{send_stdout_to_caller, p}` (`rpc.erl:179-189`).
   - Outbound `cast`: `RegSend { from: self_pid, to_name:
     atom("rex"), message: {'$gen_cast', {cast, M, F, A,
-    self_pid}} }`.
+    Gleader}} }`, where `Gleader` is the configured default
+    group leader or `self_pid`.
   - Outbound `server_call`: `RegSend { from: self_pid, to_name:
     server_name, message: {self_pid, Msg} }` per `rpc.erl:633`
     (the raw `{Name, Node} ! {self(), Msg}` shape, not the
@@ -814,8 +818,8 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   - Outbound `gen_server_call(Named, _)`: `RegSend { from:
     self_pid, to_name: name, message: {'$gen_call', {self_pid,
     [alias | Mref]}, Request} }`.
-  - Outbound `gen_server_call(Pid, _)`: `Send { from: self_pid,
-    to_pid: pid, message: {'$gen_call', {self_pid,
+  - Outbound `gen_server_call(Pid, _)`: `Send { to: pid,
+    message: {'$gen_call', {self_pid,
     [alias | Mref]}, Request} }`.
   - Outbound `erpc_call`: `SpawnRequest { request_id, from:
     self_pid, group_leader: self_pid, module: atom("erpc"),

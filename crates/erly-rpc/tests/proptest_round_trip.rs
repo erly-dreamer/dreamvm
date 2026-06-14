@@ -170,6 +170,29 @@ fn extract_alias_from_reg_send(msg: &DistMessage) -> Ref {
     ref_.clone()
 }
 
+/// Extract the alias Ref from the `{'$gen_call', {Pid, [alias|Ref]}, ...}`
+/// envelope inside a Send.
+fn extract_alias_from_send(msg: &DistMessage) -> Result<Ref, TestCaseError> {
+    let DistMessage::Send { message, .. } = msg else {
+        return Err(TestCaseError::fail(format!(
+            "expected Send for Pid target, got {msg:?}"
+        )));
+    };
+    let Term::Tuple(top) = message else {
+        return Err(TestCaseError::fail("envelope not a tuple".to_owned()));
+    };
+    let Term::Tuple(from_with_alias) = &top[1] else {
+        return Err(TestCaseError::fail("top[1] not a tuple".to_owned()));
+    };
+    let Term::List { tail, .. } = &from_with_alias[1] else {
+        return Err(TestCaseError::fail("alias tag not a list".to_owned()));
+    };
+    let Term::Reference(alias) = tail.as_ref() else {
+        return Err(TestCaseError::fail("tail not a Reference".to_owned()));
+    };
+    Ok(alias.clone())
+}
+
 // ---------------------------------------------------------------------------
 // Property: Rpc::call reply-term preservation via AliasSend
 // ---------------------------------------------------------------------------
@@ -299,28 +322,34 @@ proptest! {
     ) {
         let mut rpc = Rpc::new(test_local_caller(), false);
         let (id, msg) = rpc.gen_server_call(GenServerTarget::Pid(target), request);
-
-        // gen_server_call with Pid target emits DistMessage::Send, not RegSend.
-        let DistMessage::Send { message, .. } = &msg else {
-            return Err(TestCaseError::fail(
-                format!("expected Send for Pid target, got {msg:?}")
-            ));
-        };
-        let Term::Tuple(top) = message else {
-            return Err(TestCaseError::fail("envelope not a tuple".to_owned()));
-        };
-        let Term::Tuple(from_with_alias) = &top[1] else {
-            return Err(TestCaseError::fail("top[1] not a tuple".to_owned()));
-        };
-        let Term::List { tail, .. } = &from_with_alias[1] else {
-            return Err(TestCaseError::fail("alias tag not a list".to_owned()));
-        };
-        let Term::Reference(alias) = tail.as_ref() else {
-            return Err(TestCaseError::fail("tail not a Reference".to_owned()));
-        };
-        let alias = alias.clone();
+        let alias = extract_alias_from_send(&msg)?;
 
         let event = alias_send_event(&alias, reply.clone());
+        let matched = rpc.on_event(&event);
+        prop_assert_eq!(matched, Some(id));
+
+        match rpc.poll(id) {
+            Status::Ready(got) => prop_assert_eq!(got, reply),
+            other => return Err(TestCaseError::fail(
+                format!("expected Ready, got {other:?}")
+            )),
+        }
+    }
+
+    /// `Rpc::gen_server_call` (Pid target) + modern `AltactSigSend` reply:
+    /// same direct-pid request shape as the legacy property above, but via
+    /// the OTP-28+ alias signal path.
+    #[test]
+    fn gen_server_call_pid_target_altact_reply_preserved(
+        target in arb_pid(),
+        request in arb_term(2),
+        reply in arb_term(2),
+    ) {
+        let mut rpc = Rpc::new(test_local_caller(), false);
+        let (id, msg) = rpc.gen_server_call(GenServerTarget::Pid(target), request);
+        let alias = extract_alias_from_send(&msg)?;
+
+        let event = altact_alias_send_event(&alias, reply.clone());
         let matched = rpc.on_event(&event);
         prop_assert_eq!(matched, Some(id));
 

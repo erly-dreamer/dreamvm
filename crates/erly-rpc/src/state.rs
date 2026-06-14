@@ -346,7 +346,7 @@ pub struct Rpc {
     /// The atom `noproc`, reused for synthesised `MONITOR_P_EXIT`
     /// reasons.
     noproc_atom: Atom,
-    /// Optional default group-leader pid used for the `Gleader` slot of
+    /// Optional group-leader override used for the `Gleader` slot of
     /// `call` / `block_call` envelopes when the caller does not supply
     /// one via `_with_gleader`. When `None`, the slot falls back to
     /// `self_pid` (the historical default).
@@ -364,7 +364,7 @@ pub struct Rpc {
     /// mechanism.
     ///
     /// Mutated via [`Rpc::set_default_gleader`].
-    default_gleader: Option<Pid>,
+    gleader_override: Option<Pid>,
 
     /// `Some(reason)` once the underlying transport has emitted a
     /// `DistEvent::Closed`. Set inside [`Rpc::on_event`] and never cleared
@@ -463,7 +463,7 @@ impl Rpc {
             spawn_index: HashMap::new(),
             outbound: VecDeque::new(),
             noproc_atom: Atom::known("noproc"),
-            default_gleader: None,
+            gleader_override: None,
             close_reason: None,
         }
     }
@@ -505,7 +505,7 @@ impl Rpc {
     /// `eprof.erl:789-792` (the dual-write that exposes the inherited
     /// GL).
     pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
-        self.default_gleader = gleader;
+        self.gleader_override = gleader;
     }
 
     /// Encode an `rpc:call` request.
@@ -654,11 +654,13 @@ impl Rpc {
     /// Wire shape:
     /// ```text
     /// RegSend { from: self_pid, to_name: atom("rex"),
-    ///           message: {'$gen_cast', {cast, M, F, A, self_pid}} }
+    ///           message: {'$gen_cast', {cast, M, F, A, Gleader}} }
     /// ```
+    /// `Gleader` is the value set via [`Rpc::set_default_gleader`], or
+    /// `self_pid` when no override is configured.
     pub fn cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage {
         let gl_pid = self
-            .default_gleader
+            .gleader_override
             .clone()
             .unwrap_or_else(|| self.self_pid.clone());
         let request = Term::Tuple(vec![
@@ -1298,7 +1300,7 @@ impl Rpc {
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
         let gl_term = gleader
-            .or_else(|| self.default_gleader.clone().map(GleaderSlot::Pid))
+            .or_else(|| self.gleader_override.clone().map(GleaderSlot::Pid))
             .map(GleaderSlot::into_term)
             .unwrap_or_else(|| Term::Pid(self.self_pid.clone()));
         let request = Term::Tuple(vec![
@@ -1344,7 +1346,7 @@ impl Rpc {
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
         let gl_term = gleader
-            .or_else(|| self.default_gleader.clone().map(GleaderSlot::Pid))
+            .or_else(|| self.gleader_override.clone().map(GleaderSlot::Pid))
             .map(GleaderSlot::into_term)
             .unwrap_or_else(|| Term::Pid(self.self_pid.clone()));
         let request = Term::Tuple(vec![
