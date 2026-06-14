@@ -272,12 +272,13 @@ declaration shapes per ecosystem:
 - **Gleam (`gleam.toml`).** The `[dependencies]` and
   `[dev-dependencies]` tables are read via the `toml` crate. Per
   entry: a version-requirement string
-  (`gleam_stdlib = ">= 0.34.0 and < 2.0.0"`), a path inline-table
-  (`foo = { path = "../foo" }`), or a git inline-table
-  (`foo = { git = "url", ref = "v1.0" }`). Dev-dependencies are
-  included in the enumeration; the `Dep` shape does not currently
-  carry a dev/runtime flag (a `dev: bool` field is a candidate
-  refinement if a consumer needs the split).
+  (`gleam_stdlib = ">= 0.34.0 and < 2.0.0"`), a registry
+  inline-table (`foo = { version = ">= 1.0.0 and < 2.0.0" }`),
+  a path inline-table (`foo = { path = "../foo" }`), or a git
+  inline-table (`foo = { git = "url", ref = "v1.0" }`).
+  Dev-dependencies are included in the enumeration; the `Dep`
+  shape does not currently carry a dev/runtime flag (a `dev: bool`
+  field is a candidate refinement if a consumer needs the split).
 
 ### Deferred (with engineering reason)
 
@@ -453,7 +454,7 @@ genuine I/O failure).
   (every supported dep shape against the fixture manifests).
 - **`tests/unit.rs`** (19 tests). Per-component unit tests with
   hand-built inputs.
-- **`src/gleam.rs` inline tests** (12 tests). Gleam detector path
+- **`src/gleam.rs` inline tests** (13 tests). Gleam detector path
   parsing, version extraction, fallback behaviour, and
   `[dependencies]` / `[dev-dependencies]` extraction.
 - **`src/rebar3.rs` inline tests** (24 tests). rebar3 multi-app

@@ -160,6 +160,7 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
 /// Each entry's value is one of:
 ///
 /// - A version-requirement string: `gleam_stdlib = ">= 0.34.0 and < 2.0.0"`.
+/// - A registry inline-table: `foo = { version = ">= 1.0.0 and < 2.0.0" }`.
 /// - A path inline-table: `foo = { path = "../foo" }`.
 /// - A git inline-table: `foo = { git = "url", ref = "v1.0" }`.
 ///
@@ -198,6 +199,14 @@ fn dep_from_value(name: &str, value: &toml::Value) -> Option<Dep> {
         }),
         // Inline table: path or git source.
         toml::Value::Table(t) => {
+            if let Some(req) = t.get("version").and_then(|v| v.as_str()) {
+                return Some(Dep {
+                    name: name.to_string(),
+                    requirement: Some(req.to_string()),
+                    source: DepSource::Registry,
+                    root: None,
+                });
+            }
             if let Some(p) = t.get("path").and_then(|v| v.as_str()) {
                 return Some(Dep {
                     name: name.to_string(),
@@ -258,6 +267,15 @@ mod tests {
             deps[0].requirement.as_deref(),
             Some(">= 0.34.0 and < 2.0.0")
         );
+        assert_eq!(deps[0].source, DepSource::Registry);
+    }
+
+    #[test]
+    fn parse_deps_registry_inline_table() {
+        let deps = deps_of("[dependencies]\nfoo = { version = \">= 1.0.0 and < 2.0.0\" }\n");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "foo");
+        assert_eq!(deps[0].requirement.as_deref(), Some(">= 1.0.0 and < 2.0.0"));
         assert_eq!(deps[0].source, DepSource::Registry);
     }
 

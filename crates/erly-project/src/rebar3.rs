@@ -352,11 +352,11 @@ enum Term {
 /// Parse the `{deps, [...]}` list from `rebar.config` content into `Dep`s.
 ///
 /// Returns an empty vec when there is no `{deps, ...}` term, when it is an
-/// empty list, or when the content cannot be tokenized into terms. A malformed
-/// individual entry is skipped, not fatal: dependency extraction degrades to
-/// "the entries we could read" rather than failing the whole detection (this
-/// crate's trust model treats `rebar.config` as user-supplied-but-own input;
-/// detection never panics or errors on odd content).
+/// empty list, or when every entry is malformed. A malformed individual entry
+/// is skipped, not fatal: dependency extraction degrades to "the entries we
+/// could read" rather than failing the whole detection (this crate's trust
+/// model treats `rebar.config` as user-supplied-but-own input; detection never
+/// panics or errors on odd content).
 fn parse_deps(content: &str) -> Vec<Dep> {
     let tokens = tokenize(content);
     let terms = parse_top_level_terms(&tokens);
