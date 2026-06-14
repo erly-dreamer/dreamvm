@@ -169,47 +169,21 @@ remaining work items.
 
 ## Distribution
 
-- **Outbound dist FRAGMENTATION nests a spurious `131 'D'` dist-header
-  inside the FRAG_HEADER -> ERLY-OWNED** (v0.6-IN; surfaced by the
-  Class-3 `perf-dist-throughput.sh` rig, 2026-06-13; ownership +
-  root-cause confirmed). Ownership: erly's shared codec, NOT DREAM
-  proper. DREAM advertises `DFLAG_FRAGMENTS`
-  (`dreamvm-distribution/src/client.rs`) and delegates fragment
-  encode/reassembly to `erly-erldist`; the `dist_storm` driver itself
-  goes straight through `erly-erldist-tokio`. Root cause:
-  `erly-erldist/src/connection.rs::encode_fragmented` takes the body
-  that `encode_dist_header` already prefixed with `[131, 'D'(68), N,
-  ...]` and prepends `[131, 'E'(69), seq(8), frag(8)]` to the first
-  chunk, so the first fragment is `131 'E' seq frag | 131 'D' N ...`.
-  OTP's START frame replaces the `DIST_HEADER('D')` tag with
-  `DIST_FRAG_HEADER('E')` and follows the 8-byte FragmentId DIRECTLY
-  with `NumberOfAtomCacheRefs` -- no nested `131 'D'`
-  (`erl_ext_dist.md` §Fragments; `external.c:448-460`
-  `erts_encode_ext_dist_header_setup`, the `'E'` vs `'D'` branch is
-  mutually exclusive). Evidence: a C BEAM peer logs `got a corrupted
-  distribution header` and kills the channel at exactly 65536 bytes
-  (32 KiB round-trips clean -- no fragmentation; 64 KiB+ engages the
-  frag path and drops). erly<->erly passes because the matching
-  `decode_reassembled` REQUIRES that same wrong `131 'D'` prefix, so
-  both halves are symmetrically broken vs C BEAM (a silent
-  BEAM-divergence, ADR 0008). ERLY FIX SPEC (route via the erly
-  agent-pool; do NOT edit erly from a dreamvm worktree): in
-  `encode_fragmented`, strip the leading `VERSION_MAGIC + DIST_HEADER`
-  (2 bytes) from `body` before chunking; the FRAG_HEADER tag already
-  carries the version magic and replaces the dist-header tag.
-  Symmetrically, `decode_reassembled` must stop requiring/skipping the
-  `131 'D'` prefix -- the reassembled atom-cache header starts directly
-  at `NumberOfAtomCacheRefs`. Regenerate erly's own frag round-trip
-  fixtures after the fix (the current ones encode the wrong shape).
-  DREAM-side regression (failing-test-first, `#[ignore]`d-pending-erly,
-  runs in `cargo test` with no live node):
-  `crates/dreamvm-distribution/tests/dist_fragmentation_wire_format.rs`
-  -- drives the shared `erly-erldist` encoder and asserts the OTP wire
-  layout (`first_fragment_matches_otp_wire_format` FAILS today on the
-  spurious `131` after the 18-byte frag header). End-to-end repro:
-  `scripts/perf-dist-throughput.sh` large leg (`PAYLOAD_LARGE` >=
-  65536). Un-`#[ignore]` the regression once the erly fix lands and the
-  rig's large leg completes.
+- **Dist fragmentation wire-format defect -- FIXED (erly + DREAM
+  consumer).** The 64 KiB+ frag path nested a spurious `131 'D'`
+  dist-header inside the FRAG_HEADER (a silent BEAM-divergence, ADR
+  0008: a C BEAM peer logged `got a corrupted distribution header` and
+  killed the channel at exactly 65536 bytes). Fixed in erly's shared
+  codec (`erly-erldist::encode_fragmented`/`decode_reassembled` now emit
+  the OTP START frame `131 'E' seq frag | NumberOfAtomCacheRefs ...`
+  with no nested `131 'D'`, proven vs real OTP-29). DREAM consumes it
+  via the path-dep; the wire-format regression
+  (`crates/dreamvm-distribution/tests/dist_fragmentation_wire_format.rs`)
+  is now un-`#[ignore]`'d and green. Residual: run the end-to-end
+  `scripts/perf-dist-throughput.sh` large leg (`PAYLOAD_LARGE >= 65536`)
+  against a live C BEAM peer to confirm the throughput rig completes
+  (needs the live-peer rig; the wire-format correctness is already
+  proven by the regression test + erly's OTP differential).
 - **Distributed-spawn residuals.**
   - **DREAM-as-INITIATOR + true two-DREAM-daemon.** DREAM driving
     `spawn_request/4` as the initiator end to end from inside a running

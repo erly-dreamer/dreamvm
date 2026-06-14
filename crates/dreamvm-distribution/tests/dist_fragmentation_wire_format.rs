@@ -93,8 +93,6 @@ fn encode_large_reg_send() -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "fails until erly-erldist::encode_fragmented stops nesting the \
-            131/'D' dist-header inside the FRAG_HEADER (erly-owned fix)"]
 fn first_fragment_matches_otp_wire_format() {
     let wire = encode_large_reg_send();
 
@@ -132,8 +130,6 @@ fn first_fragment_matches_otp_wire_format() {
 }
 
 #[test]
-#[ignore = "fails until erly-erldist::encode_fragmented stops nesting the \
-            131/'D' dist-header inside the FRAG_HEADER (erly-owned fix)"]
 fn continuation_fragments_are_bare_frag_cont() {
     let wire = encode_large_reg_send();
 
