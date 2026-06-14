@@ -163,5 +163,9 @@ fn members_and_local_members_differ_only_in_function() {
 #[test]
 fn rpc_envelope_is_clone() {
     let env: RpcEnvelope = encode_which_groups_call(atom("pg"));
-    let _clone = env.clone();
+    let clone = env.clone();
+    assert_eq!(clone.module, env.module);
+    assert_eq!(clone.function, env.function);
+    assert_eq!(clone.args, env.args);
+    assert_eq!(clone.label, env.label);
 }

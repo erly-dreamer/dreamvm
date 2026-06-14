@@ -5,7 +5,7 @@
 //! - `get_members` / `get_local_members` list: empty, pid elements, non-pid
 //!   elements, non-list shape.
 //! - Shared decoder: `parse_get_local_members_reply` is the same function as
-//!   `parse_get_members_reply` (re-export verified).
+//!   `parse_get_members_reply`, re-exported under a local-members name.
 //!
 //! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
 //! in the codec crate and call `parse_*_reply` directly with hand-built
@@ -190,6 +190,22 @@ fn get_local_members_non_pid_is_decode_member() {
     );
 }
 
+#[test]
+fn get_local_members_non_list_is_unexpected_reply() {
+    let reply = atom_term("error");
+    let err = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            PgError::UnexpectedReply {
+                call: "pg:get_local_members",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // TermDescription coverage (via DecodeMember paths)
 // ---------------------------------------------------------------------------
@@ -347,6 +363,25 @@ fn get_members_improper_list_surfaces_unexpected_reply() {
     let err = parse_get_members_reply(reply, GET_MEMBERS).unwrap_err();
     assert!(
         matches!(err, PgError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn get_local_members_improper_list_surfaces_unexpected_reply() {
+    let reply = Term::List {
+        elements: vec![],
+        tail: Box::new(atom_term("not_nil")),
+    };
+    let err = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PgError::UnexpectedReply {
+                call: "pg:get_local_members",
+                ..
+            }
+        ),
         "expected UnexpectedReply, got {err:?}"
     );
 }
