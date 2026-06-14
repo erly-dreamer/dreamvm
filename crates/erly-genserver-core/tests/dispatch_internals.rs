@@ -333,11 +333,13 @@ fn classify_spawn_request_returns_ignore() {
         opts: SpawnOpts {
             link: false,
             monitor: false,
-            other: vec![],
+            ..SpawnOpts::default()
         },
         trace_token: None,
     };
-    let event = SubstrateEvent::SpawnRequest { request };
+    let event = SubstrateEvent::SpawnRequest {
+        request: Box::new(request),
+    };
     assert!(matches!(classify(event), Dispatch::Ignore));
 }
 

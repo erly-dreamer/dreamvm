@@ -267,7 +267,7 @@ API in `docs/crates/erly-node-blocking.md`):
   largest extension: an entire inbound sub-protocol.* erpc is coupled to the
   `SPAWN_REQUEST` path -- decode the request, decide accept/refuse, reply -- none
   of which was on the seam. It crosses now as an **event**:
-  `SubstrateEvent::SpawnRequest { request: SpawnRequest }` carries the
+  `SubstrateEvent::SpawnRequest { request: Box<SpawnRequest> }` carries the
   fully-decoded request, and `reply_spawn_request(&Ref, &Pid, SpawnResponse)`
   answers it by ref, routing the reply to the requester pid (`request.from`,
   OTP's `DOP_SPAWN_REPLY` `To`, unrecoverable from the ref alone so a stash-free
@@ -306,7 +306,13 @@ API in `docs/crates/erly-node-blocking.md`):
   spawn-request types `SpawnMfa` / `SpawnOpts` / `SpawnRequest` /
   `SpawnResponse` (carried by `SubstrateEvent::SpawnRequest` and
   `reply_spawn_request`, lifted from `erly-node-blocking` for the erpc
-  retrofit, ADR 0035), and the sys-message helpers:
+  retrofit, ADR 0035). `SpawnRequest::group_leader` carries the dedicated
+  control-tuple group-leader pid; `SpawnOpts` carries the opts-list
+  flags (`link`, `monitor`) plus structured OTP-known option keys
+  (`priority`, `async_dist`, `message_queue_data`, heap and scheduler
+  knobs, `reply`, `reply_tag`, and tuple-form link / monitor options),
+  with unrecognized or malformed option terms preserved in `other`. The
+  sys-message helpers:
   - `SystemMessageEnvelope` -- the decoded envelope returned by
     `try_decode_system_message`; carries the from-pid, tag, and the
     decoded `SystemMessage` payload. The return-type carrier that

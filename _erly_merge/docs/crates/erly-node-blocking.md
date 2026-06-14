@@ -917,6 +917,18 @@ pub struct SpawnMfa {
 pub struct SpawnOpts {
     pub link: bool,
     pub monitor: bool,
+    pub priority: Option<Atom>,
+    pub async_dist: Option<bool>,
+    pub message_queue_data: Option<Atom>,
+    pub min_heap_size: Option<u64>,
+    pub max_heap_size: Option<Term>,
+    pub min_bin_vheap_size: Option<u64>,
+    pub fullsweep_after: Option<u64>,
+    pub scheduler: Option<u64>,
+    pub reply: Option<Atom>,
+    pub reply_tag: Option<Term>,
+    pub link_options: Option<Term>,
+    pub monitor_options: Option<Term>,
     pub other: Vec<Term>,                          // unknown opts pass-through
 }
 

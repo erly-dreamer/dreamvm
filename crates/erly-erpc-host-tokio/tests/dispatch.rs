@@ -94,7 +94,7 @@ fn erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: true,
-            other: vec![],
+            ..SpawnOpts::default()
         },
         trace_token: None,
     }
@@ -114,7 +114,7 @@ fn non_erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: false,
-            other: vec![],
+            ..SpawnOpts::default()
         },
         trace_token: None,
     }
@@ -142,7 +142,7 @@ async fn non_erpc_mfa_is_refused() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: non_erpc_spawn_request(),
+            request: Box::new(non_erpc_spawn_request()),
         },
     )
     .expect("handle_event");
@@ -160,7 +160,7 @@ async fn erpc_execute_call_is_accepted() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: erpc_spawn_request(),
+            request: Box::new(erpc_spawn_request()),
         },
     )
     .expect("handle_event");
@@ -177,8 +177,13 @@ async fn wrong_arity_is_refused() {
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Nil });
     let mut req = erpc_spawn_request();
     req.mfa.arity = 3;
-    host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request: req })
-        .expect("handle_event");
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(req),
+        },
+    )
+    .expect("handle_event");
     assert_eq!(
         find_reply(&stub),
         Some(false),
@@ -192,8 +197,13 @@ async fn wrong_module_is_refused() {
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Nil });
     let mut req = erpc_spawn_request();
     req.mfa.module = Atom::known("rpc");
-    host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request: req })
-        .expect("handle_event");
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(req),
+        },
+    )
+    .expect("handle_event");
     assert_eq!(
         find_reply(&stub),
         Some(false),
@@ -216,7 +226,7 @@ async fn erpc_request_dispatches_and_drains() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: erpc_spawn_request(),
+            request: Box::new(erpc_spawn_request()),
         },
     )
     .expect("handle_event");
@@ -247,7 +257,7 @@ async fn panicking_handler_still_drains_error_result() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: erpc_spawn_request(),
+            request: Box::new(erpc_spawn_request()),
         },
     )
     .expect("handle_event");
@@ -309,7 +319,7 @@ async fn custom_reply_channel_capacity_accepts_and_drains() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: erpc_spawn_request(),
+            request: Box::new(erpc_spawn_request()),
         },
     )
     .expect("handle_event");

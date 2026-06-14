@@ -1278,7 +1278,7 @@ The seam additions to `erly-node-substrate` were additive (only
 - Value types `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` lifted
   from `erly-node-blocking` into `erly-node-substrate` and re-exported by
   `erly-node-blocking` (the `SendTarget` precedent).
-- `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
+- `SubstrateEvent::SpawnRequest { request: Box<SpawnRequest> }`.
 - Trait op `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse) -> Result<(), Self::Error>`.
 
 `erly-node-blocking` was changed to auto-defer every inbound `SPAWN_REQUEST`,

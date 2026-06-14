@@ -2863,38 +2863,9 @@ impl NodeCore {
         options: Vec<erly_erldist::SpawnOption>,
         trace_token: Option<Term>,
     ) {
-        // Decode SpawnOpts from the options list.
-        let mut link = false;
-        let mut monitor = false;
-        let mut other_opts: Vec<Term> = Vec::new();
-        for opt in options {
-            match opt {
-                erly_erldist::SpawnOption::Link => link = true,
-                erly_erldist::SpawnOption::Monitor => monitor = true,
-                erly_erldist::SpawnOption::GroupLeader(p) => {
-                    other_opts.push(Term::Tuple(vec![
-                        Term::Atom(Atom::known("group_leader")),
-                        Term::Pid(p),
-                    ]));
-                }
-                erly_erldist::SpawnOption::Priority(a) => {
-                    other_opts.push(Term::Atom(a));
-                }
-                erly_erldist::SpawnOption::MaxHeapSize(n) => {
-                    other_opts.push(u64_to_term(n));
-                }
-                erly_erldist::SpawnOption::Other(t) => {
-                    other_opts.push(t);
-                }
-                _ => {}
-            }
-        }
-
-        let opts = SpawnOpts {
-            link,
-            monitor,
-            other: other_opts,
-        };
+        let opts = SpawnOpts::from_erldist_options(options);
+        let link = opts.link;
+        let monitor = opts.monitor;
         let request = SpawnRequest {
             from: from.clone(),
             ref_: request_id.clone(),
@@ -4057,10 +4028,7 @@ fn make_handshake_identity(config: &NodeConfig) -> HandshakeIdentity {
     )
 }
 
-/// Encode a `u64` as the minimal `Term` integer / BigInt. Values above
-/// `i32::MAX` flow through `BigInt` so `SpawnOption::MaxHeapSize` is not
-/// truncated when folded into `SpawnOpts::other`. Mirrors the tokio
-/// sibling's `u64_to_term` in `erly-node-tokio/src/core.rs`.
+/// Encode a `u64` as the minimal `Term` integer / BigInt.
 fn u64_to_term(n: u64) -> Term {
     if n <= i32::MAX as u64 {
         return Term::Integer(n as i32);

@@ -51,7 +51,7 @@ host implementation.
   (`SpawnRequestHandle`, `DeferredReply`, `NodeReplyHandle`) stays
   node-internal -- the substrate owns the deferred slot; the host replies
   by ref.
-- `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
+- `SubstrateEvent::SpawnRequest { request: Box<SpawnRequest> }`.
 - `NodeSubstrate::reply_spawn_request(&mut self, request_ref: &Ref,
   requester: &Pid, response: SpawnResponse) -> Result<(), Self::Error>`,
   keyed by the request ref, routing the reply to `requester` (see the

@@ -531,7 +531,7 @@ fn spawn_request(peer_node: &str) -> SubstrateEvent {
     let from = Pid::new(Atom::known(peer_node), 11, 0, 1);
     let ref_ = Ref::new(Atom::known(peer_node), 1, &[3, 0, 0]).expect("valid ref");
     SubstrateEvent::SpawnRequest {
-        request: SpawnRequest {
+        request: Box::new(SpawnRequest {
             from: from.clone(),
             ref_,
             group_leader: from,
@@ -544,10 +544,10 @@ fn spawn_request(peer_node: &str) -> SubstrateEvent {
             opts: SpawnOpts {
                 link: false,
                 monitor: true,
-                other: Vec::new(),
+                ..SpawnOpts::default()
             },
             trace_token: None,
-        },
+        }),
     }
 }
 

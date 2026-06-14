@@ -172,7 +172,7 @@ impl ErpcHost {
         event: SubstrateEvent,
     ) -> Result<(), SubErr<S>> {
         if let SubstrateEvent::SpawnRequest { request } = event {
-            self.dispatch_spawn_request(substrate, request)?;
+            self.dispatch_spawn_request(substrate, *request)?;
         }
         Ok(())
     }
@@ -195,7 +195,7 @@ impl ErpcHost {
                 self.handle_event(
                     substrate,
                     SubstrateEvent::SpawnRequest {
-                        request: request.as_ref().clone(),
+                        request: Box::new(request.as_ref().clone()),
                     },
                 )?;
             }
@@ -578,7 +578,7 @@ mod tests {
             opts: SpawnOpts {
                 link: false,
                 monitor: true,
-                other: vec![],
+                ..SpawnOpts::default()
             },
             trace_token: None,
         }

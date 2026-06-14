@@ -166,7 +166,7 @@ pub enum SubstrateEvent {
     /// in its own event loop.
     SpawnRequest {
         /// The fully-decoded request; reply by `request.ref_`.
-        request: SpawnRequest,
+        request: Box<SpawnRequest>,
     },
     /// A peer node came up (the substrate established a connection).
     NodeUp(NodeName),

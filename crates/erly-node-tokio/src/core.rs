@@ -9,10 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use erly_erldist::{
-    DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
-};
-use erly_etf::{BigInt, Sign, Term};
+use erly_erldist::{DFlag, DFlags, DistMessage, MonitorTarget, SpawnReplyFlags, SpawnResult};
+use erly_etf::Term;
 #[cfg(test)]
 use erly_node_substrate::monitor_target_to_term;
 use erly_node_substrate::{SendTarget, monitor_target_to_down_target};
@@ -727,7 +725,9 @@ impl NodeCore {
             return;
         };
 
-        let (opts, link, monitor) = decode_spawn_opts(options);
+        let opts = SpawnOpts::from_erldist_options(options);
+        let link = opts.link;
+        let monitor = opts.monitor;
         let request = SpawnRequest {
             from: from.clone(),
             ref_: request_id.clone(),
@@ -1697,72 +1697,6 @@ impl Drop for NodeCore {
     }
 }
 
-/// Encode a `u64` as an ETF `Term`, choosing the smallest lossless
-/// representation.
-///
-/// - Values that fit in `i32::MAX` (31-bit signed) are emitted as
-///   `Term::Integer`, which the OTP wire encoder maps to `SMALL_INTEGER_EXT`
-///   or `INTEGER_EXT` depending on magnitude.
-/// - Larger values are emitted as `Term::BigInt` (little-endian base-256
-///   digits, positive sign), which the encoder maps to `SMALL_BIG_EXT` or
-///   `LARGE_BIG_EXT`. OTP accepts arbitrary-precision integers for
-///   `max_heap_size`, so both paths are valid on the peer.
-fn u64_to_term(n: u64) -> Term {
-    if n <= i32::MAX as u64 {
-        return Term::Integer(n as i32);
-    }
-    let mut digits = n.to_le_bytes().to_vec();
-    // Strip trailing zero bytes (most-significant end in LE representation)
-    // so the BigInt digits are in canonical form.
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    Term::BigInt(BigInt {
-        sign: Sign::Positive,
-        digits,
-    })
-}
-
-/// Decode `SpawnOption`s into `SpawnOpts`.
-///
-/// Returns `(opts, link, monitor)` -- the link/monitor flags are extracted
-/// separately because `send_spawn_reply` and `SpawnRequestHandle` need them
-/// independently of the opts struct. Priority and MaxHeapSize are unknown to
-/// the substrate; fold them into `other` as `Term::Atom` / integer term
-/// per OTP wire semantics (mirrors `erly-node-blocking`'s inline decoding at
-/// node.rs:2318-2333). `MaxHeapSize` uses `u64_to_term` so values above
-/// `i32::MAX` are encoded as `BigInt` rather than silently truncated.
-fn decode_spawn_opts(options: Vec<SpawnOption>) -> (SpawnOpts, bool, bool) {
-    let mut link = false;
-    let mut monitor = false;
-    let mut other: Vec<Term> = Vec::new();
-
-    for opt in options {
-        match opt {
-            SpawnOption::Link => link = true,
-            SpawnOption::Monitor => monitor = true,
-            SpawnOption::GroupLeader(p) => other.push(Term::Tuple(vec![
-                Term::Atom(Atom::known("group_leader")),
-                Term::Pid(p),
-            ])),
-            SpawnOption::Priority(atom) => other.push(Term::Atom(atom)),
-            SpawnOption::MaxHeapSize(n) => other.push(u64_to_term(n)),
-            SpawnOption::Other(t) => other.push(t),
-            _ => {}
-        }
-    }
-
-    (
-        SpawnOpts {
-            link,
-            monitor,
-            other,
-        },
-        link,
-        monitor,
-    )
-}
-
 /// Parse the node atom of a `Pid` as a `NodeName`.
 ///
 /// Returns `None` if the atom does not parse as `name@host` (e.g. `nonode@nohost`
@@ -2430,65 +2364,6 @@ mod tests {
                 "expected plain Exit (op 3) for non-ExitPayload peer; got PayloadExit (op 24)"
             ),
             other => panic!("expected Exit, got {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // MaxHeapSize u64 -> Term encoding
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn max_heap_size_small_fits_integer() {
-        // Values at or below i32::MAX must emit as Term::Integer (no BigInt).
-        assert_eq!(u64_to_term(0), Term::Integer(0));
-        assert_eq!(u64_to_term(1), Term::Integer(1));
-        assert_eq!(u64_to_term(i32::MAX as u64), Term::Integer(i32::MAX));
-    }
-
-    #[test]
-    fn max_heap_size_large_emits_bigint_not_truncated() {
-        // Values above i32::MAX must NOT truncate to a negative integer.
-        // u64::MAX folded as `n as i32` would wrap to -1; the fix emits BigInt.
-        let got = u64_to_term(u64::MAX);
-        match &got {
-            Term::BigInt(b) => {
-                assert_eq!(b.sign, Sign::Positive, "BigInt must be positive");
-                // Reconstruct the u64 from the LE digits and verify round-trip.
-                let mut bytes = [0u8; 8];
-                let len = b.digits.len().min(8);
-                bytes[..len].copy_from_slice(&b.digits[..len]);
-                assert_eq!(
-                    u64::from_le_bytes(bytes),
-                    u64::MAX,
-                    "BigInt digits must round-trip to u64::MAX"
-                );
-            }
-            Term::Integer(n) => {
-                panic!("u64::MAX must not truncate to Term::Integer({n}); expected BigInt")
-            }
-            other => panic!("expected BigInt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decode_spawn_opts_max_heap_size_u64_max_does_not_truncate() {
-        // Regression: SpawnOption::MaxHeapSize(u64::MAX) must fold to a BigInt
-        // term in SpawnOpts::other, not to a small negative integer.
-        let opts = vec![SpawnOption::MaxHeapSize(u64::MAX)];
-        let (spawn_opts, _link, _monitor) = decode_spawn_opts(opts);
-        assert_eq!(
-            spawn_opts.other.len(),
-            1,
-            "expected exactly one other option"
-        );
-        match &spawn_opts.other[0] {
-            Term::BigInt(b) => {
-                assert_eq!(b.sign, Sign::Positive, "BigInt must be positive");
-            }
-            Term::Integer(n) => {
-                panic!("MaxHeapSize(u64::MAX) must not truncate to Term::Integer({n})")
-            }
-            other => panic!("expected BigInt term, got {other:?}"),
         }
     }
 }

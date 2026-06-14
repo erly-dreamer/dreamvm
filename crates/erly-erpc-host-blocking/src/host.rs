@@ -180,7 +180,7 @@ impl ErpcHost {
     ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
         let mut events = Vec::new();
         if let SubstrateEvent::SpawnRequest { request } = event {
-            self.dispatch_spawn_request(substrate, request, &mut events)?;
+            self.dispatch_spawn_request(substrate, *request, &mut events)?;
         }
         Ok(events)
     }
@@ -202,7 +202,7 @@ impl ErpcHost {
                 let mut evs = self.handle_event(
                     node,
                     SubstrateEvent::SpawnRequest {
-                        request: request.as_ref().clone(),
+                        request: Box::new(request.as_ref().clone()),
                     },
                 )?;
                 out.append(&mut evs);
@@ -451,7 +451,7 @@ mod tests {
             opts: SpawnOpts {
                 link: false,
                 monitor: true,
-                other: vec![],
+                ..SpawnOpts::default()
             },
             trace_token: None,
         }

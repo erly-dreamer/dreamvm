@@ -98,7 +98,7 @@ fn erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: true,
-            other: vec![],
+            ..SpawnOpts::default()
         },
         trace_token: None,
     }
@@ -118,7 +118,7 @@ fn non_erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: false,
-            other: vec![],
+            ..SpawnOpts::default()
         },
         trace_token: None,
     }
@@ -130,8 +130,13 @@ fn non_erpc_spawn_request() -> SpawnRequest {
 fn reply_for(request: SpawnRequest) -> Option<bool> {
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("ok")), 1);
-    host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request })
-        .expect("handle_event");
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(request),
+        },
+    )
+    .expect("handle_event");
     stub.ops().into_iter().find_map(|op| match op {
         StubSubstrateOp::SpawnReply {
             request_ref,
@@ -168,8 +173,13 @@ fn reply_routes_to_request_from_as_requester() {
 
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("ok")), 1);
-    host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request })
-        .expect("handle_event");
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(request),
+        },
+    )
+    .expect("handle_event");
 
     let routed = stub.ops().into_iter().find_map(|op| match op {
         StubSubstrateOp::SpawnReply {
@@ -230,7 +240,7 @@ fn erpc_request_dispatches_and_drains() {
         .handle_event(
             &mut stub,
             SubstrateEvent::SpawnRequest {
-                request: erpc_spawn_request(),
+                request: Box::new(erpc_spawn_request()),
             },
         )
         .expect("handle_event");
@@ -258,7 +268,7 @@ fn panicking_handler_still_drains_error_result() {
     host.handle_event(
         &mut stub,
         SubstrateEvent::SpawnRequest {
-            request: erpc_spawn_request(),
+            request: Box::new(erpc_spawn_request()),
         },
     )
     .expect("handle_event");
