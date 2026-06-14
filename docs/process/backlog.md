@@ -484,22 +484,27 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `zip_2_nonlist_right`, `zip3_3_unequal`, `zip3_3_nonlist`,
   `unzip_1_nontuple_elem`, `unzip_1_wrong_arity_elem`,
   `unzip3_1_nontuple_elem`), generator-validated against live OTP.
-- **FILED (dreamvm-term, NOT this crate -- `~p`/Display heuristic):**
-  DREAM renders a list of integers as a string literal whenever every
-  element is a valid Unicode codepoint, but OTP's `~p` only does so for
-  printable **Latin-1** (<= 255, printable range). Repro:
-  `io:format("~p~n",[[256]])` -> OTP `[256]`, DREAM `"Ā"`;
-  `[97,776]` (combining diaeresis) -> OTP `[97,776]`, DREAM `"ä"`.
-  Surfaced via `string:to_graphemes/1`, `string:titlecase/1`,
-  `string:lexemes/2` on non-Latin-1 text. VALUES are byte-identical
-  (`=:=` true in both); display-only. OTP map `~p` order is also
-  internal-hash-order vs DREAM's key-sorted SortedMap order -- benign,
-  OTP leaves map print/iteration order unspecified. Both are
-  `dreamvm-term` Display concerns; benign (values equal), but the
-  codepoint heuristic is a genuine `~p` divergence. Fix lives in
-  `dreamvm-term`'s list-printability predicate (clamp to Latin-1
-  printable per OTP `io_lib_pretty`/`erl_lint`). Not a data-structure
-  BIF gap.
+- **RESOLVED (`~p` printable-list heuristic -- the fix was in
+  `erly-io-lib`, NOT `dreamvm-term`):** DREAM rendered an integer list
+  as a string literal whenever every element was a valid Unicode
+  codepoint, but OTP's `~p` does so only for printable **Latin-1** under
+  the host `printable_range` (default `latin1`, the `+pc` flag). Repro
+  was `io:format("~p~n",[[256]])` -> OTP `[256]`, DREAM `"Ā"`;
+  `[97,776]` -> OTP `[97,776]`, DREAM `"ä"`. The original backlog note
+  guessed the fix lived in `dreamvm-term`'s Display, but the
+  `io:format("~p")` path runs through `dreamvm-bif-erlang::io_format ->
+  erly_io_lib::format -> write::as_printable_codepoints`, which was using
+  the unicode predicate instead of `printable_latin1_list/1`. Fixed: the
+  pretty path now uses the latin1 predicate (`0x20..=0x7E`, `0xA0..=0xFF`,
+  named escapes `\t\n\v\f\r\b\e`); `io:printable_range/0` corrected to
+  return `latin1` (was `unicode`). Differential oracle regenerated vs
+  OTP 29.0.1 with the boundary table; `dreamvm-bif-erlang` io_format
+  tests assert the same through the real `format_to_string` path. (The
+  separate `dreamvm-term` Display predicate is conservative
+  ASCII-only -- it never over-renders -- so it was not the bug; map `~p`
+  iteration-order is benign per OTP leaving it unspecified.) A
+  `+pc unicode` runtime flag remains a follow-up; the
+  latin1-vs-unicode predicate split is already in place.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,

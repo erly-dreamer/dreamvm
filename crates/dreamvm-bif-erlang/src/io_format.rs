@@ -944,19 +944,24 @@ pub fn bif_io_put_chars_1(chars: Term) -> Result<Term, Exception> {
 }
 
 /// `io:printable_range/0` -- return the host's printable-character range,
-/// either `unicode` or `latin1`.
+/// either `latin1` or `unicode`.
 ///
-/// OTP exposes this as a NIF stub (`lib/stdlib/src/io.erl:243`,
-/// `printable_range() -> erlang:nif_error(undefined).`). DREAM is a
-/// UTF-8 host (the BIF crate already treats charlists as Unicode), so
-/// return `unicode`. Consumers: OTP's `io_lib:write_string/2` and
-/// `Elixir.Inspect.Algebra` formatter use the range to decide whether to
-/// quote-escape high code points or print them raw -- crash reports + log
-/// formatting on the Phoenix path call this.
+/// OTP exposes this as a NIF (`lib/stdlib/src/io.erl`, `printable_range() ->
+/// erlang:nif_error(undefined).`) backed by the VM's `+pc` startup flag, which
+/// **defaults to `latin1`** (`erts/emulator/beam/erl_init.c`; verified against
+/// OTP 29.0.1: `io:printable_range()` returns `latin1` out of box). The range
+/// governs the `~tp`/`~ts` string-vs-list and quote-escape decisions
+/// (`io_lib:printable_list/1`) and `Elixir.Inspect.Algebra`. DREAM has no
+/// `+pc` flag wired, so it returns the OTP default `latin1`; this keeps `~p`
+/// output (logs, error reports, crash dumps) byte-for-byte OTP-faithful.
+///
+/// Follow-up: wire a real `+pc unicode` runtime flag if a consumer needs the
+/// unicode codepoint range; `io_lib`'s latin1-vs-unicode predicate split is
+/// already in place (`erly-io-lib::write`).
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
     Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(b"unicode").expect("unicode is valid atom"),
+        erly_symbols::Atom::from_utf8(b"latin1").expect("latin1 is valid atom"),
     ))
 }
 
@@ -1859,6 +1864,52 @@ mod tests {
     fn tilde_p_printable_list_renders_as_string() {
         // A printable char-code list renders as a quoted string under ~p.
         assert_eq!(fmt("~p", vec![estr("hi")]).unwrap(), "\"hi\"");
+    }
+
+    #[test]
+    fn tilde_p_printable_range_is_latin1() {
+        // OTP's `~p` uses the host `printable_range` (default `latin1`,
+        // verified against OTP 29.0.1) to decide string-vs-list: a list
+        // renders as a string ONLY if every element is a printable latin1
+        // char (0x20..=0x7E, 0xA0..=0xFF, plus \t\n\v\f\r\b\e). A codepoint
+        // above 0xFF keeps the list as `[N]`. The pre-fix heuristic rendered
+        // any valid-codepoint list as a string (`[256]` -> "Ā").
+        let l = |xs: Vec<i64>| elist(xs.into_iter().map(Term::from).collect());
+
+        // Non-latin1 codepoints stay integer lists.
+        assert_eq!(fmt("~p", vec![l(vec![256])]).unwrap(), "[256]");
+        assert_eq!(fmt("~p", vec![l(vec![97, 776])]).unwrap(), "[97,776]");
+        assert_eq!(fmt("~p", vec![l(vec![1024])]).unwrap(), "[1024]");
+
+        // Plain ASCII still a string.
+        assert_eq!(fmt("~p", vec![estr("hello")]).unwrap(), "\"hello\"");
+
+        // Control codes outside the named-escape set -> list.
+        assert_eq!(fmt("~p", vec![l(vec![0])]).unwrap(), "[0]");
+        assert_eq!(fmt("~p", vec![l(vec![31])]).unwrap(), "[31]");
+
+        // Named-escape controls (tab/nl/cr) ARE printable -> escaped string.
+        assert_eq!(
+            fmt("~p", vec![l(vec![9, 10, 13])]).unwrap(),
+            "\"\\t\\n\\r\""
+        );
+
+        // Latin1 high range 0xA0..=0xFF IS printable latin1 -> string.
+        assert_eq!(
+            fmt("~p", vec![l(vec![160, 255])]).unwrap(),
+            "\"\u{a0}\u{ff}\""
+        );
+
+        // `~tp` (unicode modifier) is also latin1 under the default range.
+        assert_eq!(fmt("~tp", vec![l(vec![256])]).unwrap(), "[256]");
+    }
+
+    #[test]
+    fn io_printable_range_returns_latin1() {
+        // OTP default (+pc latin1, verified against OTP 29.0.1); the BIF must
+        // not return `unicode`, or the `~tp`/Inspect paths that consult it
+        // diverge from C BEAM. `_inner` is the macro-generated plain-fn body.
+        assert_eq!(bif_io_printable_range_0_inner().unwrap(), atom("latin1"));
     }
 
     // --- ~s ---------------------------------------------------------------

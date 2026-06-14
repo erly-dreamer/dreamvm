@@ -614,6 +614,23 @@ flattens the args list, converts each arg through
 lines of in-tree directive parsing + ~w / ~p / ~s / ~b / ~c / ~f / ~e / ~g /
 width / precision / `~t` modifier / `~i` / `~~` / `~n` rendering are gone.
 
+### `~p` printable-list heuristic + `printable_range` (latin1 default)
+
+`~p`/`~P` decide string-vs-list rendering with the host `printable_range`
+(`io:printable_range/0`, the `+pc` startup flag), which **defaults to
+`latin1`** (verified against OTP 29.0.1). A char-code list renders as a quoted
+string ONLY when every element is a printable latin1 char -- `0x20..=0x7E`,
+`0xA0..=0xFF`, plus the named escapes `\t \n \v \f \r \b \e`
+(`io_lib:printable_latin1_list/1`). Codepoints above `0xFF` keep the list as
+`[N, ...]`: `~p` of `[256]` is `[256]`, `[97,776]` is `[97,776]`. The
+predicate lives in `erly-io-lib::write` (`as_printable_codepoints`); under the
+default `+pc latin1`, `~tp` (the `t`/unicode modifier) is also latin1 because
+its `io_lib_pretty` clause defers to `io:printable_range/0`. The detection had
+been over-eager (any valid Unicode codepoint rendered as a string); fixed to
+the latin1 default. `io:printable_range/0` returns `latin1` to match (no `+pc`
+flag is wired -- a `+pc unicode` runtime flag is a follow-up; the
+latin1-vs-unicode predicate split is already in place in `erly-io-lib`).
+
 **Not retired in this chunk.** `dreamvm-term::float_fmt` still backs the
 `Display for Term` impl (`Term::fmt -> display_term -> float_fmt::format_float`).
 Routing Display through `erly-io-lib` would require a `dreamvm-term ->
