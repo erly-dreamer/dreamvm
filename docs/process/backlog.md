@@ -351,18 +351,6 @@ remaining work items.
   DREAM; would undef on any call.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
-- `ets:tab2file/2` write side -- **ERLY-OWNED disk_log halt-log writer**
-  (`:cover`, dialyzer PLT, operator warm-cache scripts). `file2tab/1` now
-  reads the OTP-faithful `disk_log` halt-log format via `erly-ets-snapshot`
-  (landed). `tab2file/2` still emits the DREAM-native ETF format; making it
-  interoperable with C BEAM requires an erly-owned `disk_log` halt-log writer
-  (`erly-disk-log` + `erly-ets-snapshot` write surface). The framing is fully
-  specified by the existing read parser, so the writer is a bounded small crate.
-  Output is whole-file `std::fs` -- not Chain-A-blocked. Until the writer lands,
-  `tab2file/2` keeps the native format behind a loud divergence note in
-  `shim_tab2file_2`; the native format is removed when the writer arrives
-  (no dual-format pre-1.0). Full rationale + OTP source cites in
-  `docs/crates/dreamvm-ets.md` (*tab2file/file2tab on-disk format -- DECIDED*).
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
   `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
   `code:reset_coverage/1`, `code:set_coverage_mode/1` -- real

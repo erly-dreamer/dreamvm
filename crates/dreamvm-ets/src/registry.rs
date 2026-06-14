@@ -33,6 +33,36 @@ use crate::table::{
     AccessMode, CounterOp, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term,
 };
 
+/// Structured table metadata for `ets:tab2file`, collected under a single read
+/// lock by [`EtsRegistry::tab2file_meta`].
+///
+/// Mirrors the typed header fields `erly_ets_snapshot::EtsHeader` needs plus
+/// the concurrency flags the on-disk header carries so `file2tab` restores
+/// them. The shim translates this into the format-crate header without the
+/// registry depending on any ETF/snapshot crate.
+#[derive(Debug, Clone)]
+pub struct Tab2FileMeta {
+    /// The table's name atom term, when it was created `named_table` (or
+    /// renamed); `None` for an unnamed table.
+    pub name: Option<Term>,
+    /// The table type (`set` / `bag` / `duplicate_bag` / `ordered_set`).
+    pub table_type: TableType,
+    /// The access protection (`public` / `protected` / `private`).
+    pub access: AccessMode,
+    /// Whether the table was created with the `named_table` option.
+    pub named_table: bool,
+    /// The 1-based key position.
+    pub keypos: usize,
+    /// Object count captured under the read lock (the dump's `size`).
+    pub size: u64,
+    /// `{read_concurrency, _}` flag, restored by `file2tab`.
+    pub read_concurrency: bool,
+    /// `{write_concurrency, _}` flag, restored by `file2tab`.
+    pub write_concurrency: bool,
+    /// `{decentralized_counters, _}` flag, restored by `file2tab`.
+    pub decentralized_counters: bool,
+}
+
 // ---------------------------------------------------------------------------
 // EtsTableSnapshot -- a plain-data crashdump snapshot of one ETS table
 // ---------------------------------------------------------------------------
@@ -808,6 +838,41 @@ impl EtsRegistry {
         t.check_read(caller)?;
         let objects = t.tab2list();
         Ok(vec_to_list(objects))
+    }
+
+    /// Collect the structured metadata and objects needed to serialise a table
+    /// via `ets:tab2file`, in a single read-locked pass.
+    ///
+    /// The returned [`Tab2FileMeta`] carries the typed header fields (name,
+    /// type, protection, named_table, keypos, size) plus the concurrency flags
+    /// the on-disk header round-trips; `objects` is the table's contents in
+    /// `tab2list` order. The shim turns this into an `erly_ets_snapshot`
+    /// header + object stream. Keeping the erly/ETF conversion in the shim
+    /// keeps the registry free of format-crate dependencies.
+    ///
+    /// `size` is the object count captured under the same read lock, matching
+    /// OTP's `ets:info(Tab)` snapshot taken before the dump (`ets.erl:2880`).
+    pub fn tab2file_meta(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+    ) -> Result<(Tab2FileMeta, Vec<Term>), EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let objects = t.tab2list();
+        let meta = Tab2FileMeta {
+            name: t.name.clone(),
+            table_type: t.options.table_type,
+            access: t.options.access,
+            named_table: t.options.named_table,
+            keypos: t.options.keypos,
+            size: objects.len() as u64,
+            read_concurrency: t.options.read_concurrency,
+            write_concurrency: t.options.write_concurrency,
+            decentralized_counters: t.options.decentralized_counters,
+        };
+        Ok((meta, objects))
     }
 
     // -----------------------------------------------------------------------

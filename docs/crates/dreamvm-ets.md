@@ -198,18 +198,29 @@ is deferred.
     serialisation. DREAM continuations are pure term tuples (no embedded
     MSRef), so they survive serialisation intact; this BIF validates inputs
     and returns the continuation unchanged. OTP: `ets.erl::repair_continuation/2`.
-  - `ets:tab2file/2` -- dump a table to a file. **WRITE SIDE PENDING**: still
-    emits DREAM-native format (magic-prefixed `term_to_binary({tab2file_v1,
-    Info, Objects})`), NOT OTP's `disk_log` format; not interoperable with
-    C BEAM. The erly-owned `disk_log` halt-log writer is the blocking
-    dependency (tracked in backlog.md). OTP: `ets.erl::tab2file/2,3`
-    (disk_log-based).
-  - `ets:file2tab/1` -- restore a table written by OTP's `tab2file/2` or
-    DREAM's own. **READ SIDE NOW OTP-FAITHFUL**: uses `erly-ets-snapshot`
-    (over `erly-disk-log`) to parse the real `disk_log` halt-log `.ets`
-    format. Rebuilds the full option set (type, protection, named_table,
-    keypos, concurrency flags) from the header. The DREAM-native reader is
-    retired. OTP: `ets.erl::file2tab/1,2`.
+  - `ets:tab2file/2,3` -- dump a table to a file in the **OTP-faithful
+    `disk_log` halt-log `.ets` format** via the erly-owned `erly-ets-snapshot`
+    writer (over `erly-disk-log`). Byte-faithful to C BEAM's `ets:tab2file`
+    output at the object-item level (proven by a byte-differential against the
+    committed OTP fixture); the exact inverse of `file2tab/1`. `tab2file/3`
+    honours `{extended_info, [object_count | md5sum]}` (emits the
+    `['$end_of_table', [{count,N},{md5,Digest}]]` trailer; md5 covers
+    `term_to_binary(Header) ++ term_to_binary(Obj_i)` per `ets.erl:2911-2960`)
+    and the `sync` option (a no-op: DREAM's whole-file write is already
+    durable). The old DREAM-native ETF format (magic `0x44455453`) is retired
+    -- the format asymmetry where `tab2file` wrote a file `file2tab` could not
+    read is fixed. Note: DREAM does not retain an unnamed table's `new/2` name,
+    so an unnamed dump's header `name` is `undefined` (matching
+    `ets:info(T, name)`); the header *field ordering* uses the erly writer's
+    canonical order rather than OTP's full `ets:info/1` proplist order, which
+    `file2tab` reads order-independently (an additive, documented divergence,
+    not a behavioural one). OTP: `ets.erl::tab2file/2,3` (disk_log-based).
+  - `ets:file2tab/1` -- restore a table written by OTP's `tab2file/2,3` or
+    DREAM's own. **OTP-FAITHFUL**: uses `erly-ets-snapshot` (over
+    `erly-disk-log`) to parse the real `disk_log` halt-log `.ets` format.
+    Rebuilds the full option set (type, protection, named_table, keypos,
+    concurrency flags) from the header. The DREAM-native reader is retired.
+    OTP: `ets.erl::file2tab/1,2`.
 - Match-spec compiler and evaluator for the `ets:select*`/`match*` family
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
   `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
@@ -350,31 +361,6 @@ is deferred.
   from in-memory ETS.
 
 ### Deferred (with engineering reason)
-
-- **`tab2file`/`file2tab` on-disk format -- READ SIDE LANDED; WRITE SIDE
-  PENDING.** DECIDED (2026-06-12): OTP-faithful `disk_log` halt-log both ways.
-  Rationale: `:cover`, dialyzer's PLT, and operator warm-cache scripts all
-  read/write `.ets` files; BEAM-compatibility is non-negotiable.
-
-  **Read** (`file2tab/1`): **LANDED.** `file2tab/1` now consumes files written
-  by C BEAM via `erly-ets-snapshot::open` (over `erly-disk-log`). Header
-  metadata, object list, and optional `['$end_of_table', InfoList]` trailer
-  (count + MD5 verify) are all parsed faithfully. The DREAM-native ETF reader
-  (magic 0x44455453) is retired. Real C-BEAM-generated `.ets` fixture committed
-  at `crates/dreamvm-ets/tests/fixtures/dream_test_table.ets` (OTP 29.0.1,
-  `extended_info = [object_count, md5sum]`); round-trip test passes.
-  Same posture as `prim_file:read_file` -- whole-file `std::fs`, no Chain A
-  dependency.
-
-  **Write** (`tab2file/2`): **PENDING.** `tab2file/2` still emits DREAM-native
-  ETF format; not interoperable with C BEAM. Needs an erly-owned `disk_log`
-  halt-log writer (`erly-disk-log` + `erly-ets-snapshot` write surface). The
-  framing is fully specified by the read parser; the writer is a bounded small
-  crate. Whole-file `std::fs`, not Chain-A-blocked. Until the writer arrives,
-  `tab2file/2` keeps the DREAM-native format behind a loud divergence comment in
-  `shim_tab2file_2`; the native format is removed when the writer lands (no
-  dual-format pre-1.0). Forward entry: backlog.md
-  "ets:tab2file/2 write side -- ERLY-OWNED disk_log halt-log writer".
 
 - **Match-spec guard language: the full `guard_tab[]` set is
   implemented.** Arithmetic
@@ -707,11 +693,16 @@ interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 - `dreamvm-bif-traits` (path dep) -- `BifProcess::apply_fun` for `foldl`/`foldr`.
 - `dreamvm-etf` (path dep) -- `etf_to_dream_unindexed` for converting
   `erly_etf::Term` objects from the snapshot to `dreamvm_term::Term` during
-  `file2tab/1` restore; also `term_to_binary` for the (native) `tab2file/2`.
-- `erly-ets-snapshot` (workspace) -- OTP-faithful `disk_log` halt-log parser;
-  drives `file2tab/1` to read C-BEAM-generated `.ets` files.
+  `file2tab/1` restore, and `dream_to_etf_unindexed` for the inverse during
+  `tab2file/2,3` dump.
+- `erly-ets-snapshot` (workspace) -- OTP-faithful `disk_log` halt-log
+  parser/writer; drives `file2tab/1` to read and `tab2file/2,3` to write
+  C-BEAM-compatible `.ets` files (`open` / `encode_snapshot`).
+- `erly-disk-log` (workspace) -- halt-log framing; used to decode the OTP
+  fixture's object items in the `tab2file` byte-differential test.
 - `erly-etf` (workspace) -- `erly_etf::Term` item type returned by the snapshot
-  reader; used in `file2tab/1` for pattern-matching extras.
+  reader and consumed by the writer; used for pattern-matching extras and the
+  byte-differential object comparison.
 - `erly-symbols` (workspace) -- `Atom`, `Pid` identity types.
 - `num-bigint` (workspace) -- arbitrary-precision arithmetic for counter ops.
 

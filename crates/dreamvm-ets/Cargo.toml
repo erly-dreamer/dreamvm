@@ -17,6 +17,7 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-etf = { path = "../dreamvm-etf" }
+erly-disk-log = { workspace = true }
 erly-etf = { workspace = true }
 erly-ets-snapshot = { workspace = true }
 erly-symbols = { workspace = true }
