@@ -353,7 +353,7 @@ async fn reset_ok_reply_succeeds() {
 
 #[tokio::test]
 async fn reset_unexpected_reply_surfaces_unexpected_reply() {
-    // `code:reset_coverage/1` never produces `{error, Reason}` -- it returns
+    // `code:reset_coverage/1` never produces `{error, Reason}`. It returns
     // `ok` or raises `badarg` (surfaced as `{badrpc, {'EXIT', {badarg, _}}}`).
     // An `{error, _}` shape is therefore `UnexpectedReply`, not a dedicated
     // `ResetFailed` variant (which no longer exists).
@@ -377,6 +377,16 @@ async fn reset_unexpected_reply_surfaces_unexpected_reply() {
 // ---------------------------------------------------------------------------
 // snapshot_and_reset
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snapshot_and_reset_not_begun_returns_session_not_begun() {
+    let client = build_client(vec![]);
+    let err = client.snapshot_and_reset().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::SessionNotBegun { .. }),
+        "expected SessionNotBegun when session not begun, got {err:?}"
+    );
+}
 
 #[tokio::test]
 async fn snapshot_and_reset_returns_snapshot_and_zeroes() {
@@ -453,6 +463,33 @@ async fn end_then_begin_again_is_allowed() {
     client.begin(config.clone()).await.unwrap();
     client.end().await.unwrap();
     client.begin(config).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// between
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn between_runs_operation_and_returns_final_snapshot() {
+    let fn_entry = fn_coverage_entry("run", 0, true);
+    let replies = vec![
+        atom_term("true"),           // coverage_support
+        atom_term("function"),       // set_coverage_mode (begin)
+        atom_list(&["my_mod"]),      // erlang:loaded
+        proper_list(vec![fn_entry]), // get_coverage (snapshot in end)
+        atom_term("none"),           // set_coverage_mode(none) in end
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    let (value, snap) = client
+        .between(config, || async { "operation-result" })
+        .await
+        .expect("between");
+    assert_eq!(value, "operation-result");
+    assert_eq!(snap.modules.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.function.as_str(), "run");
+    assert_eq!(f.hit, Some(true));
 }
 
 // ---------------------------------------------------------------------------

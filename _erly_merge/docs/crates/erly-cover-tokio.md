@@ -17,7 +17,7 @@ resolves as follows: `Branch` -> `FormPatch` (deferred in v0.1);
 
 The async tokio control plane for BEAM native-path code coverage. A tool
 builder points it at a connected peer and asks "what code is executing right
-now?"; the crate handles the rest -- probing capability, setting the
+now?"; the crate handles the rest: probing capability, setting the
 coverage mode, per-module counter survey, lifecycle.
 
 This is the async (tokio) half of the `erly-cover` capability triplet
@@ -31,7 +31,7 @@ and `ClusterCoverSession` multi-peer fan-out are deferred; see
 *Out of scope -> Deferred*.
 
 The crate is **single-crate lifecycle-oriented** per AGENTS.md guidance.
-ADR 0017's sans-io / `-live` split does not apply -- the codec lives in
+ADR 0017's sans-io / `-live` split does not apply; the codec lives in
 `erly-cover` (sans-io); the value-add here is async composition + lifecycle
 (capability probe / mode install / counter survey), not BIF wrapping. Same
 shape as `erly-eprof-tokio`, `erly-fprof-tokio`.
@@ -92,7 +92,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     // bespoke). Bypasses connect; also backs MockAsyncAdapter tests.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
-    // -- Session lifecycle --
+    // Session lifecycle
 
     /// Probe, resolve path, set_coverage_mode, record module set.
     pub async fn begin(
@@ -114,12 +114,12 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Final snapshot + cleanup. Client can call begin() again after.
     pub async fn end(&mut self) -> Result<CoverageSnapshot, CoverTokioClientError>;
 
-    // -- Standalone BIF --
+    // Standalone BIF
 
     /// Probe code:coverage_support/0 directly.
     pub async fn coverage_support(&self) -> Result<bool, CoverTokioClientError>;
 
-    // -- Recipe --
+    // Recipe
 
     /// begin -> run closure -> end. Returns (R, CoverageSnapshot).
     pub async fn between<F, Fut, R>(
@@ -131,7 +131,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = R>;
 
-    // -- Accessors --
+    // Accessors
 
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
@@ -139,7 +139,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Resolved path (Native/FormPatch); CoverPath::Auto if session not begun.
     pub fn path(&self) -> CoverPath;
 
-    // -- Shutdown --
+    // Shutdown
 
     pub async fn close(self);
 }
@@ -170,7 +170,7 @@ pub enum CoverTokioClientError {
     CoverageSupportUndef,
     Backend { source: Box<dyn Error + Send + Sync + 'static> },
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     DriverGone { call: &'static str },
     ZeroCreation(ZeroCreation),
 }
@@ -199,7 +199,7 @@ module (no duplication).
 `CoverConfig::anchor_policy` is accepted for API parity with the blocking
 sibling but has no effect at v0.1. Anchor integration is deferred along
 with the form-patch path (the anchor is primarily needed for cleanup
-of instrumented modules; native-path cleanup is stateless -- stopping
+of instrumented modules; native-path cleanup is stateless. Stopping
 coverage mode on the peer is sufficient).
 
 ## Out of scope
@@ -242,7 +242,7 @@ coverage mode on the peer is sufficient).
   *Engineering reason:* the `OtpFixture` harness requires `erl` in `PATH`
   and a networked BEAM. The mock-based reply-unwrapping suite covers the
   full encode/decode path; the live differential (OTP oracle) is deferred
-  with the same trigger as the blocking sibling -- a CI environment with
+  with the same trigger as the blocking sibling: a CI environment with
   the pinned BEAM toolchain available. Pattern: when the pinned toolchain
   is present, the test self-skips if absent (same as `erly-cover-blocking`
   via `OtpFixture`). No `#[ignore]`-gating per project discipline.
@@ -309,5 +309,5 @@ Tokio async throughout. `CoverTokioClient: Send` (no lifetime parameters,
 no `Rc`/`RefCell`). Uses `AsyncClient` from `erly-rpc-tokio` which spawns
 a driver task; the handle communicates via mpsc + oneshot channels. No
 `tokio::sync::Mutex` in the client handle (state is split between the
-handle and the driver task -- the borrow-checker hazard from the blocking
+handle and the driver task; the borrow-checker hazard from the blocking
 sibling does not arise here). No logging.
