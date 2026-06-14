@@ -619,10 +619,66 @@ fn options_incompatible(details: Vec<Term>) -> Term {
 /// built from `{verify, verify_peer}` + CA roots (see `resolve_client_verifier`).
 /// `None` keeps the historical `with_no_client_auth()` stance (verify_none /
 /// default) -- no client cert requested.
+/// Parse an ALPN protocol-name list (`[binary()]`) from an option value term.
+///
+/// Shared by the server `{alpn_preferred_protocols, _}` and the client
+/// `{alpn_advertised_protocols, _}` paths. Each element must be a binary; any
+/// non-binary element is skipped (OTP validates `is_list/1` then each element,
+/// but DREAM's BIF surface does not raise on a malformed element here -- the
+/// stricter `validate_protocols/3` check lives above the rustls boundary).
+///
+/// OTP: `lib/ssl/src/ssl_config.erl:1192` (`get_opt_list(alpn_preferred_protocols
+/// ...)`), the client mirror at `alpn_advertised_protocols`.
+fn parse_alpn_protocols(value: &Term) -> Vec<Vec<u8>> {
+    let mut protos = Vec::new();
+    let mut cur = value;
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(c_h, c_t) => {
+                if let ReprView::Binary(b) = c_h.view() {
+                    protos.push(b.to_vec());
+                }
+                cur = c_t;
+            }
+            _ => break,
+        }
+    }
+    protos
+}
+
+/// Parse the server-side `{alpn_preferred_protocols, [binary()]}` option from
+/// an `ssl:listen/2` options list.
+///
+/// Returns the ordered protocol list the server advertises/selects from; an
+/// empty vec when the option is absent. OTP: `lib/ssl/src/ssl.erl:1805`
+/// (server option), `ssl_config.erl:1192` (`alpn_preferred_protocols`).
+fn parse_listen_alpn(opts: &Term) -> Vec<Vec<u8>> {
+    let mut current = opts;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 2
+                    && let ReprView::Atom(k) = elems[0].view()
+                    && k.atom().as_str() == "alpn_preferred_protocols"
+                {
+                    return parse_alpn_protocols(&elems[1]);
+                }
+                current = cell_t;
+            }
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
 fn load_server_config(
     cert_path: &str,
     key_path: &str,
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    alpn_protocols: &[Vec<u8>],
 ) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -651,12 +707,20 @@ fn load_server_config(
         .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
 
     let builder = ServerConfig::builder();
-    let config = match client_verifier {
+    let mut config = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
     }
     .with_single_cert(certs, private_key)
     .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+
+    // Server-side ALPN: advertise the configured protocol list so a client
+    // offering e.g. <<"h2">> negotiates HTTP/2. rustls selects the first
+    // server protocol that matches a client-offered one, matching OTP's
+    // "first in the list that matches" rule (ssl.erl:1805). Empty = no ALPN.
+    if !alpn_protocols.is_empty() {
+        config.alpn_protocols = alpn_protocols.to_vec();
+    }
 
     Ok(config)
 }
@@ -692,6 +756,7 @@ fn load_server_config_sni(
     sni_hosts: Vec<(String, String, String)>, // (hostname, cert_path, key_path)
     default_cert_key: Option<(String, String)>,
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    alpn_protocols: &[Vec<u8>],
 ) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -721,11 +786,16 @@ fn load_server_config_sni(
     }
 
     let builder = ServerConfig::builder();
-    let config = match client_verifier {
+    let mut config = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
     }
     .with_cert_resolver(Arc::new(resolver));
+
+    // Server-side ALPN (shared with the single-cert path above).
+    if !alpn_protocols.is_empty() {
+        config.alpn_protocols = alpn_protocols.to_vec();
+    }
 
     Ok(config)
 }
@@ -989,12 +1059,18 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         Err(err_term) => return Ok(err_term),
     };
 
+    // Server-side ALPN: `{alpn_preferred_protocols, [binary()]}`. The server
+    // advertises this list and selects the first match against the client's
+    // offered protocols (the HTTP/2 `h2` negotiation path Phoenix/Bandit drive).
+    // OTP: server option `lib/ssl/src/ssl.erl:1805`.
+    let alpn_protocols = parse_listen_alpn(&opts_term);
+
     // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
     // resolver path; otherwise fall back to the single-cert path.
     let server_config = if !sni_hosts.is_empty() {
         // Optional default cert alongside sni_hosts.
         let default_ck = extract_certkey_paths(&opts_term).ok();
-        match load_server_config_sni(sni_hosts, default_ck, client_verifier) {
+        match load_server_config_sni(sni_hosts, default_ck, client_verifier, &alpn_protocols) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -1004,7 +1080,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Ok(pair) => pair,
             Err(err_term) => return Ok(err_term),
         };
-        match load_server_config(&cert_path, &key_path, client_verifier) {
+        match load_server_config(&cert_path, &key_path, client_verifier, &alpn_protocols) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -1895,7 +1971,9 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
 ///   `{cacertfile, Path}` (PEM CA bundle) to succeed for non-public CAs.
 /// - `{cacertfile, Path}` -- PEM CA cert bundle for peer verification.
 /// - `{server_name_indication, HostString}` -- SNI override (default: Host).
-/// - `{alpn_preferred_protocols, [Binary]}` -- ALPN protocol list.
+/// - `{alpn_advertised_protocols, [Binary]}` -- client-side ALPN protocol list
+///   (OTP `ssl.erl:1409`; the server-side counterpart is
+///   `{alpn_preferred_protocols, _}` on `ssl:listen/2`).
 /// - `{certfile, Path}` -- PEM client cert chain (mTLS).
 /// - `{keyfile, Path}` -- PEM client private key (mTLS, paired with certfile).
 /// - `{password, Pwd}` -- password for an encrypted PEM key file.
@@ -2144,22 +2222,16 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                                 result.sni_override = Some(a.atom().as_str().to_string());
                             }
                         }
-                        "alpn_preferred_protocols" => {
-                            let mut protos = Vec::new();
-                            let mut cur = &elems[1];
-                            loop {
-                                match cur.view() {
-                                    ReprView::Nil => break,
-                                    ReprView::Cons(c_h, c_t) => {
-                                        if let ReprView::Binary(b) = c_h.view() {
-                                            protos.push(b.to_vec());
-                                        }
-                                        cur = c_t;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            result.alpn_protocols = protos;
+                        // OTP's CLIENT-side ALPN option is
+                        // `alpn_advertised_protocols` (server-side is
+                        // `alpn_preferred_protocols`; OTP `ssl_config.erl:1200`
+                        // `assert_client_only(alpn_advertised_protocols, _)`
+                        // rejects the server name on a client). DREAM previously
+                        // matched the server name here, silently dropping a real
+                        // OTP client's ALPN list -- a BEAM divergence breaking
+                        // HTTP/2 over `ssl:connect`. OTP: `ssl.erl:1409`.
+                        "alpn_advertised_protocols" => {
+                            result.alpn_protocols = parse_alpn_protocols(&elems[1]);
                         }
                         // --- client cert: file form ---
                         "certfile" => {
@@ -4445,6 +4517,171 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Server-side ALPN -- ssl:listen/2 {alpn_preferred_protocols, [...]}
+    // -----------------------------------------------------------------------
+
+    /// Spawn a rustls TLS client that offers the given ALPN protocol list and
+    /// completes a handshake against `port`. Returns a ready receiver the test
+    /// waits on (the client holds the connection open until the test drops the
+    /// returned guard by letting the thread join naturally).
+    ///
+    /// Modeled on `spawn_tls_client` but with ALPN advertised on the client
+    /// `ClientConfig`, so a DREAM server with `{alpn_preferred_protocols, _}`
+    /// has something to negotiate against.
+    fn spawn_tls_client_with_alpn(port: u16, alpn: Vec<Vec<u8>>) -> std::sync::mpsc::Receiver<()> {
+        use tokio::io::AsyncWriteExt;
+        use tokio_rustls::TlsConnector;
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut cfg = (*insecure_client_config()).clone();
+        cfg.alpn_protocols = alpn;
+        let client_config = std::sync::Arc::new(cfg);
+
+        std::thread::spawn(move || {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("client thread runtime");
+            rt.block_on(async move {
+                let addr = std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                );
+                let tcp = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("client tcp connect");
+                let connector = TlsConnector::from(client_config);
+                let server_name = rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("valid server name");
+                let mut tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .expect("client tls handshake");
+                ready_tx.send(()).expect("ready send");
+                // Hold the connection open briefly so the server side can read
+                // the negotiated protocol before the socket tears down.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let _ = tls_stream.shutdown().await;
+            });
+        });
+
+        ready_rx
+    }
+
+    /// Drive a DREAM `ssl:listen` server through a real handshake against a
+    /// rustls client offering `client_alpn`, returning the connected server
+    /// socket term plus the listener term (for cleanup).
+    fn accept_with_listen_opts(opts: Term, client_alpn: Vec<Vec<u8>>) -> (Term, Term) {
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(
+            is_ok_tuple(&listen_result),
+            "listen must return {{ok, ListenSocket}}: {listen_result:?}"
+        );
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let ready_rx = spawn_tls_client_with_alpn(port, client_alpn);
+
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept_result),
+            "accept must return {{ok, SslSocket}}: {accept_result:?}"
+        );
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+        (server_rref_t, listener_rref_t)
+    }
+
+    /// A DREAM server that advertises `h2` via `{alpn_preferred_protocols, ...}`
+    /// negotiates `h2` with a client that offers it, observable through
+    /// `ssl:negotiated_protocol/1` returning `{ok, <<"h2">>}`.
+    ///
+    /// Failing-first: before the server-side ALPN wiring, `load_server_config`
+    /// never set `config.alpn_protocols`, so the server offered no protocol and
+    /// this returned `{error, protocol_not_negotiated}`.
+    ///
+    /// OTP: `{alpn_preferred_protocols, [<<"h2">>]}` server option
+    /// (`lib/ssl/src/ssl.erl:1805`); `ssl:negotiated_protocol/1`.
+    #[test]
+    fn listen_alpn_preferred_protocols_negotiates_h2_server_side() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-alpn-srv", &cert_pem);
+        let key_path = write_temp_pem("key-alpn-srv", &key_pem);
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![
+                atom_term("alpn_preferred_protocols"),
+                list(vec![binary(b"h2"), binary(b"http/1.1")]),
+            ]),
+        ]);
+
+        let (server_rref_t, listener_rref_t) = accept_with_listen_opts(opts, vec![b"h2".to_vec()]);
+
+        let neg = bif_negotiated_protocol_1_inner(server_rref_t.clone())
+            .expect("negotiated_protocol must not raise");
+        match neg.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected {{ok, _}}, got {neg:?}"
+                );
+                match elems[1].view() {
+                    ReprView::Binary(b) => {
+                        assert_eq!(b.to_vec(), b"h2".to_vec(), "server must negotiate h2");
+                    }
+                    _ => panic!("expected binary protocol, got {neg:?}"),
+                }
+            }
+            _ => panic!("expected {{ok, <<\"h2\">>}}, got {neg:?}"),
+        }
+
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// A DREAM server WITHOUT `{alpn_preferred_protocols, ...}` negotiates no
+    /// protocol even when the client offers ALPN -- `negotiated_protocol/1`
+    /// returns `{error, protocol_not_negotiated}`. Pins that the option is the
+    /// gate (no ALPN advertised => no negotiation), matching OTP.
+    #[test]
+    fn listen_without_alpn_does_not_negotiate_server_side() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-noalpn-srv", &cert_pem);
+        let key_path = write_temp_pem("key-noalpn-srv", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let (server_rref_t, listener_rref_t) = accept_with_listen_opts(opts, vec![b"h2".to_vec()]);
+
+        let neg = bif_negotiated_protocol_1_inner(server_rref_t.clone())
+            .expect("negotiated_protocol must not raise");
+        match neg.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                    "expected {{error, protocol_not_negotiated}}, got {neg:?}"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "protocol_not_negotiated"),
+                    "expected protocol_not_negotiated, got {neg:?}"
+                );
+            }
+            _ => panic!("expected {{error, protocol_not_negotiated}}, got {neg:?}"),
+        }
+
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
     // ssl:peercert/1 -- no peercert for unauthenticated client
     // -----------------------------------------------------------------------
 
@@ -5959,7 +6196,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-sweep", &cert_pem);
         let key_path = write_temp_pem("key-sweep", &key_pem);
-        let server_config = load_server_config(&cert_path, &key_path, None)
+        let server_config = load_server_config(&cert_path, &key_path, None, &[])
             .expect("server config from self-signed");
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 

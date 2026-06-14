@@ -327,7 +327,9 @@ options:
 - `{verify, verify_peer}` (default) + `{cacertfile, Path}` -- verify
   server cert chain against a PEM CA bundle.
 - `{server_name_indication, HostString}` -- SNI override.
-- `{alpn_preferred_protocols, [Binary]}` -- ALPN protocol list.
+- `{alpn_advertised_protocols, [Binary]}` -- client-side ALPN protocol list
+  (the server-side counterpart is `{alpn_preferred_protocols, _}` on
+  `ssl:listen/2`; see the ALPN section below).
 
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).
@@ -474,6 +476,42 @@ required. If both `sni_fun` and `sni_hosts` are present,
 matching OTP's mutual-exclusion rule (`lib/ssl/src/ssl.erl:1836`).
 Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 
+### ALPN -- server `{alpn_preferred_protocols, _}` + client `{alpn_advertised_protocols, _}`
+
+ALPN (Application-Layer Protocol Negotiation, RFC 7301) is wired on both
+sides, with the OTP-correct, side-specific option names:
+
+- **Server (`ssl:listen/2`): `{alpn_preferred_protocols, [binary()]}`.** The
+  server advertises this ordered list and selects the first protocol that
+  matches one offered by the client (rustls's `ServerConfig.alpn_protocols`
+  matches OTP's "first in the list that matches" rule). This is the HTTP/2
+  `h2` negotiation path a real Phoenix/Bandit HTTPS server drives. Threaded
+  through `bif_listen_2` -> `parse_listen_alpn` -> `load_server_config` /
+  `load_server_config_sni`. The negotiated protocol is read back via
+  `ssl:negotiated_protocol/1`. Absent option => no ALPN advertised =>
+  `{error, protocol_not_negotiated}`. OTP: server option
+  `lib/ssl/src/ssl.erl:1805`, `ssl_config.erl:1192`.
+
+- **Client (`ssl:connect/3,4`): `{alpn_advertised_protocols, [binary()]}`.**
+  The client offers this list; the server picks one. OTP enforces
+  `alpn_advertised_protocols` is client-only (`assert_client_only/2`,
+  `ssl_config.erl:1200`) and `alpn_preferred_protocols` is server-only.
+  OTP: client option `lib/ssl/src/ssl.erl:1409`.
+
+**Bug fixed (BEAM divergence):** previously the *client* path matched the
+*server* option name (`alpn_preferred_protocols`), so a real OTP client
+passing `{alpn_advertised_protocols, ...}` had its ALPN list silently
+dropped (no negotiation -- HTTP/2 over `ssl:connect` broke). And the
+*server* (`ssl:listen/2`) parsed no ALPN option at all, so a Phoenix
+HTTPS server could never negotiate `h2`. Both are now wired with the
+correct side-specific names. Covered by
+`listen_alpn_preferred_protocols_negotiates_h2_server_side` (DREAM server,
+real rustls client offering `h2`, asserts `negotiated_protocol/1` =>
+`{ok, <<"h2">>}`; failing-first proven by neutralising the server parse),
+`listen_without_alpn_does_not_negotiate_server_side` (no option => no
+negotiation), and the client side by `tls_handshake_oracle` H-0009 (DREAM
+client with `alpn_advertised_protocols` against a rustls `h2` server).
+
 ### Server-side mutual TLS -- client certificate verification
 
 `ssl:listen/2` now honours `{verify, verify_peer}` for full server-side
@@ -592,6 +630,10 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
 - `ssl:getopts/2`:                      `lib/ssl/src/ssl.erl:getopts/2`
 - `ssl:connection_information/1,2`:     `lib/ssl/src/ssl.erl:connection_information/1,2`
 - `ssl:cipher_suites/2,3`:             `lib/ssl/src/ssl.erl:cipher_suites/2,3`
+- `ssl:negotiated_protocol/1`:          `lib/ssl/src/ssl.erl:negotiated_protocol/1`
+- ALPN server opt (`alpn_preferred_protocols`):  `lib/ssl/src/ssl.erl:1805`
+- ALPN client opt (`alpn_advertised_protocols`): `lib/ssl/src/ssl.erl:1409`
+- ALPN client-only assertion:           `lib/ssl/src/ssl_config.erl:1200`
 - `ssl:filter_cipher_suites/2`:         `lib/ssl/src/ssl.erl:filter_cipher_suites/2`
 - `ssl:listen/2` `verify_peer` opts:    `lib/ssl/src/ssl_config.erl:opt_verification/3`
 - `fail_if_no_peer_cert` semantics:     `lib/ssl/src/ssl.erl:2088` + `ssl_config.erl:708-712`

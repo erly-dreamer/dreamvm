@@ -916,6 +916,20 @@ Items the design deliberately does NOT own (kept here):
 
 ### TLS hardening (single-tenant)
 
+- **ALPN -- server `{alpn_preferred_protocols}` + client option name (RESOLVED).**
+  A real-Phoenix/TLS sweep found two BEAM divergences in the ALPN surface, both
+  closed in `dreamvm-bif-ssl`: (1) `ssl:listen/2` parsed no ALPN option at all,
+  so a Phoenix/Bandit HTTPS server could never negotiate `h2`
+  (`ssl:negotiated_protocol/1` always returned `protocol_not_negotiated`); (2)
+  the *client* `ssl:connect` path matched the *server* option name
+  (`alpn_preferred_protocols`) instead of OTP's client-only
+  `alpn_advertised_protocols`, silently dropping a real OTP client's ALPN list.
+  Now wired with the correct side-specific names (server advertises +
+  first-match-selects; client offers), differential-tested vs OTP 29.0.1.
+  See `docs/crates/dreamvm-bif-ssl.md` "ALPN" section. OTP: `ssl.erl:1805`
+  (server), `ssl.erl:1409` (client), `ssl_config.erl:1200`
+  (`assert_client_only`).
+
 - **OCSP stapling** -- knob landed; full implementation deferred.
 
   The `[tls] stapling = true` knob and `{stapling, ...}` SSL option

@@ -181,9 +181,10 @@ expected_peercert = "present"
 # ---------------------------------------------------------------------------
 # H-0009: ALPN negotiation -- server advertises h2, client requests h2
 #
-# OTP: ssl:connect with {alpn_preferred_protocols, [<<"h2">>]} against a server
-# that advertises <<"h2">> via {alpn_preferred_protocols, [<<"h2">>]} results
-# in ssl:negotiated_protocol(Socket) -> {ok, <<"h2">>}.
+# OTP: ssl:connect with {alpn_advertised_protocols, [<<"h2">>]} (the client-side
+# option name) against a server that advertises <<"h2">> via
+# {alpn_preferred_protocols, [<<"h2">>]} results in
+# ssl:negotiated_protocol(Socket) -> {ok, <<"h2">>}.
 # OTP: lib/ssl/src/ssl.erl:negotiated_protocol/1.
 # ---------------------------------------------------------------------------
 [[entries]]

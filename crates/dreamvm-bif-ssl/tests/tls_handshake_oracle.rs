@@ -397,8 +397,11 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
 
         "alpn_h2" => list(vec![
             Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            // Client-side ALPN uses `alpn_advertised_protocols` (OTP
+            // `ssl.erl:1409`); `alpn_preferred_protocols` is server-only and
+            // OTP's `assert_client_only/2` rejects it on a client.
             Term::tuple(vec![
-                atom_term("alpn_preferred_protocols"),
+                atom_term("alpn_advertised_protocols"),
                 list(vec![binary(b"h2")]),
             ]),
         ]),
