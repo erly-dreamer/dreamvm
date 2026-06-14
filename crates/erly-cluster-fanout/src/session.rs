@@ -1,35 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_cluster::{Session, SessionError};
 use erly_dist_pool_blocking::{FanOutError, FanOutResult, Pool, SkipReason};
 use erly_symbols::{Atom, NodeName};
-
-// ---------------------------------------------------------------------------
-// Arc<dyn Error> -> Box<dyn Error> adapter (for pool-level failures)
-// ---------------------------------------------------------------------------
-
-/// Wraps an `Arc<dyn Error>` so it can be boxed into `Box<dyn Error>`.
-struct ArcWrappedError(Arc<dyn std::error::Error + Send + Sync + 'static>);
-
-impl std::fmt::Debug for ArcWrappedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&*self.0, f)
-    }
-}
-
-impl std::fmt::Display for ArcWrappedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&*self.0, f)
-    }
-}
-
-impl std::error::Error for ArcWrappedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
 
 use crate::error::{FleetError, session_error_to_fleet_error};
 use crate::fingerprint::HealthFingerprint;
@@ -133,25 +107,6 @@ where
                 // `NodeDownReason`). Keep the two apart so a consumer can tell
                 // "peer was already gone" from "connection dropped mid-RPC."
                 FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
-                FanOutError::AdapterError { source } => {
-                    // The pool hands us an `Arc<dyn Error>`; wrap it so it can
-                    // live in `FleetError::Adapter`'s `Box<dyn Error>` slot.
-                    // `ArcWrappedError` forwards `Debug` / `Display` /
-                    // `source()` to the inner `Arc`, so the typed source chain
-                    // is preserved -- no stringification.
-                    FleetError::Adapter(Box::new(ArcWrappedError(source)))
-                }
-                // The closure returns `Result<R, SessionError<A::Error>>`, so
-                // a `ClosureError` is a boxed `SessionError`. Route it through
-                // the same translation the per-peer success path uses
-                // (`session_error_to_fleet_error`) so a `BadReply` / `BadRpc`
-                // is not misclassified as a raw `Adapter` error.
-                FanOutError::ClosureError(boxed) => {
-                    match boxed.downcast::<SessionError<A::Error>>() {
-                        Ok(session_err) => session_error_to_fleet_error(*session_err),
-                        Err(other) => FleetError::Adapter(other),
-                    }
-                }
             };
             failures.push((node, fleet_err));
         }
@@ -378,40 +333,10 @@ mod tests {
     use super::*;
     use erly_dist_pool_blocking::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
     use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
-    use std::error::Error;
     use std::sync::{Arc, Mutex};
 
     fn node(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name in test")
-    }
-
-    #[derive(Debug)]
-    struct OuterError(std::io::Error);
-
-    impl std::fmt::Display for OuterError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "outer adapter error")
-        }
-    }
-
-    impl Error for OuterError {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[test]
-    fn arc_wrapped_error_preserves_source_chain() {
-        let inner = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "inner reset");
-        let wrapped = ArcWrappedError(Arc::new(OuterError(inner)));
-        let fleet_error = FleetError::Adapter(Box::new(wrapped));
-
-        let wrapper_source = fleet_error.source().expect("wrapper source");
-        assert_eq!(wrapper_source.to_string(), "outer adapter error");
-        let adapter_source = wrapper_source.source().expect("adapter source");
-        assert_eq!(adapter_source.to_string(), "outer adapter error");
-        let inner_source = adapter_source.source().expect("inner source");
-        assert_eq!(inner_source.to_string(), "inner reset");
     }
 
     /// With the ADR 0030 thread-per-peer pool, the Rpc lives on the worker thread.

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use erly_dist_pool_blocking::Pool;
 use erly_dist_pool_blocking::{
-    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerState, PoolConfig, PoolEvent,
-    ReconnectPolicy, SkipReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerState, PoolConfig, PoolError,
+    PoolEvent, ReconnectPolicy, SkipReason,
 };
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::NodeName;
@@ -372,6 +372,34 @@ fn with_peer_unknown_returns_no_such_peer() {
         ),
         "expected NoSuchPeer; got {result:?}"
     );
+}
+
+/// `with_peer` on a registered peer that is not Up returns `PeerUnavailable`.
+#[test]
+fn with_peer_registered_non_up_returns_peer_unavailable() {
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, local, |_| {
+        Err(ConnectError::Underlying("refused".to_owned()))
+    });
+    let n = node("unavailable@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_gave_up, BUDGET);
+
+    let result = pool.with_peer(&n, |_adapter, _rpc| 0u32);
+    match result {
+        Err(PoolError::PeerUnavailable { node, state }) => {
+            assert_eq!(node, n);
+            assert!(matches!(state, PeerState::Failed { .. }));
+        }
+        other => panic!("expected PeerUnavailable; got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

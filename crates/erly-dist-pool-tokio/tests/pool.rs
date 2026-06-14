@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use erly_dist_pool_tokio::{
-    ConnectError, FanOutError, LocalCaller, PeerDownReason, Pool, PoolConfig, PoolEvent,
-    PoolLayout, SkipReason,
+    ConnectError, FanOutError, LocalCaller, PeerDownReason, PeerState, Pool, PoolConfig, PoolError,
+    PoolEvent, PoolLayout, SkipReason,
 };
 use erly_dist_pool_types::ReconnectPolicy;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
@@ -55,6 +55,19 @@ fn mock_pool_multiplexed() -> Pool<MockAsyncAdapter> {
     mock_pool_with_layout(PoolLayout::Multiplexed {
         peers_per_task: std::num::NonZeroUsize::new(4).unwrap(),
     })
+}
+
+fn failing_pool_with_layout(layout: PoolLayout) -> Pool<MockAsyncAdapter> {
+    Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        layout,
+        |_node| {
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                ConnectError::Underlying("refused".to_owned()),
+            ))
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +149,48 @@ async fn with_peer_no_such_peer() {
         err,
         erly_dist_pool_tokio::PoolError::NoSuchPeer { .. }
     ));
+}
+
+async fn assert_with_peer_registered_non_up_returns_peer_unavailable(layout: PoolLayout) {
+    let pool = failing_pool_with_layout(layout);
+    let node = test_node("unavailable@localhost");
+    pool.add_peer(node.clone()).await;
+
+    let mut observed_failed = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(snapshot) = pool.peers().into_iter().find(|peer| peer.node == node)
+            && matches!(snapshot.state, PeerState::Failed { .. })
+        {
+            observed_failed = true;
+            break;
+        }
+    }
+    assert!(observed_failed, "peer should have reached Failed state");
+
+    let result = pool
+        .with_peer(&node, |_a, _r| Box::pin(async move { 42u32 }))
+        .await;
+    match result {
+        Err(PoolError::PeerUnavailable { node: got, state }) => {
+            assert_eq!(got, node);
+            assert!(matches!(state, PeerState::Failed { .. }));
+        }
+        other => panic!("expected PeerUnavailable; got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn with_peer_registered_non_up_returns_peer_unavailable_task_per_peer() {
+    assert_with_peer_registered_non_up_returns_peer_unavailable(PoolLayout::TaskPerPeer).await;
+}
+
+#[tokio::test]
+async fn with_peer_registered_non_up_returns_peer_unavailable_multiplexed() {
+    assert_with_peer_registered_non_up_returns_peer_unavailable(PoolLayout::Multiplexed {
+        peers_per_task: std::num::NonZeroUsize::new(4).unwrap(),
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

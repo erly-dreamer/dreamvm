@@ -51,7 +51,8 @@ pub struct PoolConfig {
     /// the thread-per-peer model internally.
     pub tick_interval: Duration,
     pub max_pending_events: usize,
-    /// When true, fan_out waits for Connecting peers to reach Up.
+    /// Retained for API compatibility with the tokio sibling.
+    /// The blocking pool does not read this field.
     pub fan_out_wait_connecting: bool,
     /// Seed for deterministic jitter in ExponentialBackoff tests.
     pub jitter_seed: Option<u64>,
@@ -117,14 +118,11 @@ pub struct FanOutResult<R, E> {
 pub enum FanOutError {
     Timeout,
     PeerGone,
-    AdapterError {
-        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
-    },
-    ClosureError(Box<dyn std::error::Error + Send + Sync>),
 }
 
 pub enum PoolError {
     NoSuchPeer { node: NodeName },
+    PeerUnavailable { node: NodeName, state: PeerState },
     PeerExited { node: NodeName },
 }
 

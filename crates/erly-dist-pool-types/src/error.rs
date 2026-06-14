@@ -2,6 +2,8 @@
 
 use erly_symbols::NodeName;
 
+use crate::types::PeerState;
+
 // ---------------------------------------------------------------------------
 // ConnectError
 // ---------------------------------------------------------------------------
@@ -35,16 +37,23 @@ pub enum PoolError {
         node: NodeName,
     },
 
+    /// The named peer is registered, but it is not currently `Up`.
+    #[error("peer is not up: {node} ({state:?})")]
+    PeerUnavailable {
+        /// The node name that was looked up.
+        node: NodeName,
+        /// The peer state observed at lookup time.
+        state: PeerState,
+    },
+
     /// The peer was registered and `Up` at lookup time but its actor exited
     /// before the operation could be delivered (the peer left between the
     /// internal lookup and the channel send).
     ///
-    /// Distinct from [`PoolError::NoSuchPeer`] (the peer was never
-    /// registered or was not `Up`): a caller observing `PeerExited` knows
-    /// the peer was healthy when it looked, so the failure is churn, not a
-    /// stale node name. Mirrors OTP, where a `gen_server:call` to a remote
-    /// pid that dies mid-call surfaces a `nodedown` / `'EXIT'` reason
-    /// distinct from a never-resolvable name.
+    /// Distinct from [`PoolError::NoSuchPeer`] and
+    /// [`PoolError::PeerUnavailable`]: a caller observing `PeerExited`
+    /// knows the peer was healthy when it looked, so the failure is churn,
+    /// not a stale node name or a peer already in a down state.
     #[error("peer exited mid-call: {node}")]
     PeerExited {
         /// The node whose actor exited during the call.

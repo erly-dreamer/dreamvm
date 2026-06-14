@@ -1130,7 +1130,6 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "erly-dist-pool-types",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-otp-harness",

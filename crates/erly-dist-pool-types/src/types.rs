@@ -431,9 +431,6 @@ pub struct FanOutResult<R, E> {
 
 /// Error emitted per peer in `FanOutResult::failures` when the pool itself
 /// (not the user closure) cannot deliver the operation to the peer.
-///
-/// User-closure errors use the `E` type parameter on [`FanOutResult`]
-/// directly.
 #[derive(Debug)]
 pub enum FanOutError {
     /// The per-peer deadline elapsed before the operation completed.
@@ -444,17 +441,6 @@ pub enum FanOutError {
     /// produces `PeerGone`, and a consumer tuning `per_peer_timeout` to
     /// chase these is chasing the wrong signal.
     PeerGone,
-    /// An adapter-level transport error prevented delivery.
-    ///
-    /// `source` carries the typed adapter error so consumers can downcast
-    /// to the concrete error type. The source chain is preserved per the
-    /// resilience discipline.
-    AdapterError {
-        /// The typed error from the adapter.
-        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
-    },
-    /// The user-supplied closure returned an error (boxed for object safety).
-    ClosureError(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Display for FanOutError {
@@ -462,19 +448,13 @@ impl std::fmt::Display for FanOutError {
         match self {
             FanOutError::Timeout => write!(f, "fan-out timed out"),
             FanOutError::PeerGone => write!(f, "peer left the pool before dispatch"),
-            FanOutError::AdapterError { source } => write!(f, "adapter error: {source}"),
-            FanOutError::ClosureError(e) => write!(f, "closure error: {e}"),
         }
     }
 }
 
 impl std::error::Error for FanOutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            FanOutError::AdapterError { source } => Some(source.as_ref()),
-            FanOutError::ClosureError(e) => Some(e.as_ref()),
-            _ => None,
-        }
+        None
     }
 }
 

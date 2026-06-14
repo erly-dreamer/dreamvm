@@ -576,7 +576,13 @@ where
                     state: PeerInternalState::Up { cmd_tx, .. },
                     ..
                 }) => cmd_tx.clone(),
-                _ => {
+                Some(entry) => {
+                    return Err(PoolError::PeerUnavailable {
+                        node: node.clone(),
+                        state: entry.snapshot(node.clone()).state,
+                    });
+                }
+                None => {
                     return Err(PoolError::NoSuchPeer { node: node.clone() });
                 }
             }
@@ -699,13 +705,15 @@ where
                     {
                         Ok(r) => Outcome::Success(r),
                         // `with_peer` failed to deliver: the peer was either
-                        // not `Up` at dispatch (`NoSuchPeer`) or its actor
-                        // exited mid-call (`PeerExited`). Both mean the peer
-                        // left between the snapshot and dispatch -- report as
-                        // churn, not a timeout.
-                        Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. }) => {
-                            Outcome::Failure(FanOutError::PeerGone)
-                        }
+                        // gone, no longer `Up`, or its actor exited mid-call.
+                        // All mean the peer left the usable set between the
+                        // snapshot and dispatch -- report as churn, not a
+                        // timeout.
+                        Err(
+                            PoolError::NoSuchPeer { .. }
+                            | PoolError::PeerUnavailable { .. }
+                            | PoolError::PeerExited { .. },
+                        ) => Outcome::Failure(FanOutError::PeerGone),
                     }
                 })
                 .await;

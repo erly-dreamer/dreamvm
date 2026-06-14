@@ -333,7 +333,12 @@ where
         });
         match result {
             Ok(Ok(cs)) => successes.push((node, cs)),
-            Ok(Err(_)) | Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. }) => {
+            Ok(Err(_))
+            | Err(
+                PoolError::NoSuchPeer { .. }
+                | PoolError::PeerUnavailable { .. }
+                | PoolError::PeerExited { .. },
+            ) => {
                 failures.push(node);
             }
         }
@@ -682,8 +687,6 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
             // Pool churn (peer gone before dispatch) is distinct from a
             // dist-layer mid-call disconnect; surface it as `PeerGone`.
             FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
-            FanOutError::AdapterError { source } => FleetError::Adapter(Box::new(ArcError(source))),
-            FanOutError::ClosureError(e) => FleetError::Adapter(e),
         };
         failures.push((node, fleet_err));
     }
@@ -697,27 +700,6 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
         successes,
         failures,
         skipped,
-    }
-}
-
-/// Wraps Arc<dyn Error> so it can be boxed.
-struct ArcError(Arc<dyn std::error::Error + Send + Sync + 'static>);
-
-impl std::fmt::Debug for ArcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&*self.0, f)
-    }
-}
-
-impl std::fmt::Display for ArcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&*self.0, f)
-    }
-}
-
-impl std::error::Error for ArcError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
     }
 }
 

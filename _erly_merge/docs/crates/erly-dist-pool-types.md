@@ -55,9 +55,16 @@ pub struct FanOutResult<R, E> {
     pub failures: Vec<(NodeName, E)>,
     pub skipped: Vec<(NodeName, SkipReason)>,
 }
-pub enum FanOutError { /* ... */ }
+pub enum FanOutError {
+    Timeout,
+    PeerGone,
+}
 pub enum SkipReason { /* ... */ }
-pub enum PoolError { /* ... */ }
+pub enum PoolError {
+    NoSuchPeer { node: NodeName },
+    PeerUnavailable { node: NodeName, state: PeerState },
+    PeerExited { node: NodeName },
+}
 pub enum ConnectError {
     Underlying(String),
 }
