@@ -393,23 +393,29 @@ pub fn cmd_verify_fixtures() -> Result<(), String> {
         stems.sort();
 
         for stem in &stems {
-            let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
-            if !erl_path.exists() {
+            // Resolve the source: prefer `.erl`, fall back to `.S` (hand-crafted
+            // assembly fixtures that no current OTP compiler emits directly).
+            // This mirrors `check-fixture-provenance`; without the `.S` fallback
+            // `verify-fixtures` falsely reports `.S`-backed fixtures (e.g.
+            // `bs_test_tail2_fixture`) as MISSING even though their provenance
+            // hash is current.
+            let Some((source_path, source_ext)) = resolve_fixture_source(&loc.sources_dir, stem)
+            else {
                 mismatches.push(format!(
-                    "MISSING source [{}]: {stem}.erl (recorded in provenance but not found in {})",
+                    "MISSING source [{}]: {stem}.erl (or {stem}.S) (recorded in provenance but not found in {})",
                     loc.label,
                     loc.sources_dir.display()
                 ));
                 continue;
-            }
-            let actual = sha256_of_file(&erl_path)?;
+            };
+            let actual = sha256_of_file(&source_path)?;
             let expected = &recorded[*stem];
             if &actual == expected {
-                eprintln!("verify-fixtures [{}]: ok  {stem}.erl", loc.label);
+                eprintln!("verify-fixtures [{}]: ok  {stem}.{source_ext}", loc.label);
                 ok_count += 1;
             } else {
                 mismatches.push(format!(
-                    "HASH MISMATCH [{}]: {stem}.erl\n  provenance: {expected}\n  actual:     {actual}\n  \
+                    "HASH MISMATCH [{}]: {stem}.{source_ext}\n  provenance: {expected}\n  actual:     {actual}\n  \
                      (source was edited without running `cargo xtask gen-fixtures`)",
                     loc.label
                 ));
@@ -831,13 +837,8 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
 
             // Locate the source: prefer .erl, fall back to .S (hand-crafted
             // assembly fixtures that no current OTP compiler emits directly).
-            let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
-            let asm_path = loc.sources_dir.join(format!("{stem}.S"));
-            let (source_path, source_ext) = if erl_path.exists() {
-                (erl_path, "erl")
-            } else if asm_path.exists() {
-                (asm_path, "S")
-            } else {
+            let Some((source_path, source_ext)) = resolve_fixture_source(&loc.sources_dir, &stem)
+            else {
                 errors.push(format!(
                     "MISSING SOURCE [{label}]: {stem}.erl (or {stem}.S) not found in {} \
                      (provenance entry exists but source is gone)",
@@ -1010,6 +1011,30 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
     );
 
     Ok(())
+}
+
+/// Resolve a fixture stem to its source file under `sources_dir`.
+///
+/// Prefers `{stem}.erl` (the compiled source of record); falls back to
+/// `{stem}.S` (hand-crafted BEAM assembly fixtures whose `.beam` is committed
+/// pre-built -- no current OTP compiler emits them directly, e.g.
+/// `bs_test_tail2_fixture`). Returns the source path and its extension label
+/// (`"erl"` or `"S"`), or `None` if neither exists.
+///
+/// Both `verify-fixtures` and `check-fixture-provenance` resolve sources the
+/// same way; keeping the logic in one place prevents the two passes from
+/// drifting (the original `verify-fixtures` hardcoded `.erl` and falsely
+/// flagged every `.S`-backed fixture as MISSING).
+fn resolve_fixture_source(sources_dir: &Path, stem: &str) -> Option<(PathBuf, &'static str)> {
+    let erl_path = sources_dir.join(format!("{stem}.erl"));
+    if erl_path.exists() {
+        return Some((erl_path, "erl"));
+    }
+    let asm_path = sources_dir.join(format!("{stem}.S"));
+    if asm_path.exists() {
+        return Some((asm_path, "S"));
+    }
+    None
 }
 
 /// Collect all `.beam` files in `fixtures_dir`, skipping the `otp/` subdirectory.
@@ -1414,6 +1439,57 @@ arith     = \"cafebabe\"\n\
         .collect();
         let computed = vec![("a".to_string(), "h1".to_string())];
         assert!(source_hashes_changed(&existing, &computed));
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_fixture_source -- .erl/.S source resolution
+    // -----------------------------------------------------------------------
+
+    /// A stem backed only by a `.S` file resolves to that `.S` source.
+    ///
+    /// Regression guard: `verify-fixtures` previously hardcoded `{stem}.erl`
+    /// and reported every `.S`-backed fixture (e.g. `bs_test_tail2_fixture`)
+    /// as MISSING, failing the whole pass even though the provenance hash was
+    /// current. The `.S` fallback fixes that.
+    #[test]
+    fn resolve_fixture_source_falls_back_to_asm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = dir.path();
+        std::fs::write(sources.join("bs_test_tail2_fixture.S"), b"{module, x}.\n")
+            .expect("write .S must succeed");
+
+        let resolved = resolve_fixture_source(sources, "bs_test_tail2_fixture");
+        let (path, ext) = resolved.expect("a .S-only stem must resolve to its .S source");
+        assert_eq!(ext, "S", "must report the .S extension");
+        assert_eq!(
+            path.file_name().unwrap(),
+            "bs_test_tail2_fixture.S",
+            "must resolve to the .S file"
+        );
+    }
+
+    /// `.erl` wins when both `.erl` and `.S` exist for the same stem (the
+    /// `.erl` is the compiled source of record).
+    #[test]
+    fn resolve_fixture_source_prefers_erl_over_asm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = dir.path();
+        std::fs::write(sources.join("dual.erl"), b"-module(dual).\n").expect("write .erl");
+        std::fs::write(sources.join("dual.S"), b"{module, dual}.\n").expect("write .S");
+
+        let (path, ext) = resolve_fixture_source(sources, "dual").expect("must resolve");
+        assert_eq!(ext, "erl", ".erl must take precedence over .S");
+        assert_eq!(path.file_name().unwrap(), "dual.erl");
+    }
+
+    /// A stem with neither source resolves to `None`.
+    #[test]
+    fn resolve_fixture_source_missing_returns_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            resolve_fixture_source(dir.path(), "ghost").is_none(),
+            "a stem with no source must resolve to None"
+        );
     }
 
     /// `check-fixture-provenance` succeeds when .beam, .erl source, and

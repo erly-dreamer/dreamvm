@@ -1319,6 +1319,17 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
+- **RESOLVED: `verify-fixtures` ignored `.S` assembly sources.**
+  `cargo xtask verify-fixtures` hardcoded `{stem}.erl` when resolving
+  each provenance entry's source, so every hand-crafted `.S` fixture
+  (`bs_test_tail2_fixture`) was reported MISSING and the whole pass
+  exited 1 (silently, since verify-fixtures is not in `just gate`).
+  `gen-fixtures` and `check-fixture-provenance` already understood `.S`
+  sources; the `.S` fallback was simply never added to `verify-fixtures`
+  when the rest of the `.S` support landed. Fix: extracted a shared
+  `resolve_fixture_source` (`.erl` preferred, `.S` fallback) used by
+  both passes. The fixture/provenance/`.beam` were all correct -- this
+  was a tooling gap, not a stale fixture or an exec bug.
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
