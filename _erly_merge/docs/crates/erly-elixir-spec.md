@@ -74,9 +74,9 @@ atom, from `ElixirDbgi.module`).
 For each `dbgi.specs` / `dbgi.types` / `dbgi.callbacks` entry:
 - Parse the raw `Term` body via the matching `erly-erl-ast` entry
   (`parse_function_type` for spec/callback clauses,
-  `parse_type_expr` + `parse_type_constraint` for type declarations and
-  bounded clauses). Two-pass constraint binding where the form is a
-  `bounded_fun` (bind constraint variable names, then lift bounds).
+  `parse_type_expr` for type declarations). `bounded_fun`
+  constraints are handled inside `erly-erl-ast::parse_function_type`;
+  this adapter delegates once per clause.
 - Key it by `FunctionRef` / `TypeRef` against the Elixir `ModuleRef`.
 - Map `dbgi`'s `TypeDef.visibility` (`Type`/`Typep`/`Opaque`) onto
   `TypeDeclKind` and the `SpecDb.exported_types` set (public `@type` /
