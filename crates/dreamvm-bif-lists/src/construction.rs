@@ -833,21 +833,32 @@ pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:zip/2` -- zip two equal-length lists into a list of 2-tuples.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:739` `zip(Xs, Ys) -> zip(Xs, Ys, fail)`.
-/// Raises `badarg` if lists are not the same length or are not proper lists.
+/// OTP: `lib/stdlib/src/lists.erl:786-800` (the `zip/3` body reached via
+/// `zip(Xs, Ys) -> zip(Xs, Ys, fail)`). Since OTP 26 `zip` is pure Erlang
+/// whose only matching clauses for the default `fail` mode are
+/// `zip([X|Xs],[Y|Ys],_)` and `zip([],[],fail)`. ANY other shape -- unequal
+/// lengths, an improper tail, or a non-list argument -- matches no clause and
+/// raises `function_clause`, NOT `badarg`. We mirror that by walking both
+/// spines in lockstep and raising `function_clause` the moment a clause-match
+/// would fail.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip", arity = 2, cost = 3)]
 pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
-    let xs_vec = term_to_vec(&xs).ok_or_else(Exception::badarg_no_interner)?;
-    let ys_vec = term_to_vec(&ys).ok_or_else(Exception::badarg_no_interner)?;
-    if xs_vec.len() != ys_vec.len() {
-        return Err(Exception::badarg_no_interner());
+    let mut pairs = Vec::new();
+    let mut cx: &Term = &xs;
+    let mut cy: &Term = &ys;
+    loop {
+        match (cx.view(), cy.view()) {
+            (ReprView::Cons(xh, xt), ReprView::Cons(yh, yt)) => {
+                pairs.push(Term::tuple(vec![xh.clone(), yh.clone()]));
+                cx = xt;
+                cy = yt;
+            }
+            (ReprView::Nil, ReprView::Nil) => return Ok(vec_to_list(pairs)),
+            // Unequal length, improper tail, or non-list arg: no zip clause
+            // matches -> function_clause (OTP lists.erl:786-800).
+            _ => return Err(Exception::function_clause_no_interner()),
+        }
     }
-    let pairs: Vec<Term> = xs_vec
-        .into_iter()
-        .zip(ys_vec)
-        .map(|(x, y)| Term::tuple(vec![x, y]))
-        .collect();
-    Ok(vec_to_list(pairs))
 }
 
 // ---------------------------------------------------------------------------
@@ -856,28 +867,31 @@ pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
 
 /// `lists:unzip/1` -- unzip a list of 2-tuples into two lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:823` `unzip(Ts) -> unzip(Ts, [], [])`.
-/// Returns `{List1, List2}` where List1 contains the first elements
-/// and List2 the second. Raises `badarg` on non-list input or if any
-/// element is not a 2-tuple.
+/// OTP: `lib/stdlib/src/lists.erl:825-826`. The only matching clauses are
+/// `unzip([{X,Y}|Ts],Xs,Ys)` and `unzip([],Xs,Ys)`. A non-list argument, an
+/// improper tail, or an element that is not a 2-tuple matches no clause and
+/// raises `function_clause`, NOT `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "unzip", arity = 1, cost = 3)]
 pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    let mut xs = Vec::with_capacity(elems.len());
-    let mut ys = Vec::with_capacity(elems.len());
-    for elem in elems {
-        match elem.into_repr_owned() {
-            ReprOwned::Tuple(v) if v.len() == 2 => {
-                let mut it = v.into_iter();
-                xs.push(it.next().unwrap());
-                ys.push(it.next().unwrap());
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut cur: &Term = &list;
+    loop {
+        match cur.view() {
+            ReprView::Nil => {
+                return Ok(Term::tuple(vec![vec_to_list(xs), vec_to_list(ys)]));
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            ReprView::Cons(head, tail) => match head.view() {
+                ReprView::Tuple(v) if v.len() == 2 => {
+                    xs.push(v[0].clone());
+                    ys.push(v[1].clone());
+                    cur = tail;
+                }
+                _ => return Err(Exception::function_clause_no_interner()),
+            },
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
-    let list_xs = vec_to_list(xs);
-    let list_ys = vec_to_list(ys);
-    Ok(Term::tuple(vec![list_xs, list_ys]))
 }
 
 // ---------------------------------------------------------------------------
@@ -886,23 +900,31 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:zip3/3` -- zip three equal-length lists into a list of 3-tuples.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:838` `zip3(Xs, Ys, Zs) -> zip3(Xs, Ys, Zs, fail)`.
-/// Raises `badarg` if lists are not the same length.
+/// OTP: `lib/stdlib/src/lists.erl:871-873` (the `zip3/4` body reached via
+/// `zip3(Xs, Ys, Zs) -> zip3(Xs, Ys, Zs, fail)`). As with `zip/2`, the only
+/// clauses matching the default `fail` mode are `zip3([X|Xs],[Y|Ys],[Z|Zs],_)`
+/// and `zip3([],[],[],fail)`. Unequal lengths, an improper tail, or a non-list
+/// argument match no clause and raise `function_clause`, NOT `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip3", arity = 3, cost = 3)]
 pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
-    let xs_vec = term_to_vec(&xs).ok_or_else(Exception::badarg_no_interner)?;
-    let ys_vec = term_to_vec(&ys).ok_or_else(Exception::badarg_no_interner)?;
-    let zs_vec = term_to_vec(&zs).ok_or_else(Exception::badarg_no_interner)?;
-    if xs_vec.len() != ys_vec.len() || xs_vec.len() != zs_vec.len() {
-        return Err(Exception::badarg_no_interner());
+    let mut triples = Vec::new();
+    let mut cx: &Term = &xs;
+    let mut cy: &Term = &ys;
+    let mut cz: &Term = &zs;
+    loop {
+        match (cx.view(), cy.view(), cz.view()) {
+            (ReprView::Cons(xh, xt), ReprView::Cons(yh, yt), ReprView::Cons(zh, zt)) => {
+                triples.push(Term::tuple(vec![xh.clone(), yh.clone(), zh.clone()]));
+                cx = xt;
+                cy = yt;
+                cz = zt;
+            }
+            (ReprView::Nil, ReprView::Nil, ReprView::Nil) => return Ok(vec_to_list(triples)),
+            // Unequal length, improper tail, or non-list arg: no zip3 clause
+            // matches -> function_clause (OTP lists.erl:871-873).
+            _ => return Err(Exception::function_clause_no_interner()),
+        }
     }
-    let triples: Vec<Term> = xs_vec
-        .into_iter()
-        .zip(ys_vec)
-        .zip(zs_vec)
-        .map(|((x, y), z)| Term::tuple(vec![x, y, z]))
-        .collect();
-    Ok(vec_to_list(triples))
 }
 
 // ---------------------------------------------------------------------------
@@ -911,28 +933,35 @@ pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
 
 /// `lists:unzip3/1` -- unzip a list of 3-tuples into three lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:938` `unzip3(Ts) -> unzip3(Ts, [], [], [])`.
-/// Returns `{List1, List2, List3}`. Raises `badarg` on non-list input or
-/// if any element is not a 3-tuple.
+/// OTP: `lib/stdlib/src/lists.erl` `unzip3([{X,Y,Z}|Ts],...)` /
+/// `unzip3([],...)`. A non-list argument, an improper tail, or an element that
+/// is not a 3-tuple matches no clause and raises `function_clause`, NOT
+/// `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "unzip3", arity = 1, cost = 3)]
 pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    let mut xs = Vec::with_capacity(elems.len());
-    let mut ys = Vec::with_capacity(elems.len());
-    let mut zs = Vec::with_capacity(elems.len());
-    for elem in elems {
-        match elem.into_repr_owned() {
-            ReprOwned::Tuple(v) if v.len() == 3 => {
-                let mut it = v.into_iter();
-                xs.push(it.next().unwrap());
-                ys.push(it.next().unwrap());
-                zs.push(it.next().unwrap());
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut zs = Vec::new();
+    let mut cur: &Term = &list;
+    loop {
+        match cur.view() {
+            ReprView::Nil => {
+                return Ok(Term::tuple(vec![
+                    vec_to_list(xs),
+                    vec_to_list(ys),
+                    vec_to_list(zs),
+                ]));
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            ReprView::Cons(head, tail) => match head.view() {
+                ReprView::Tuple(v) if v.len() == 3 => {
+                    xs.push(v[0].clone());
+                    ys.push(v[1].clone());
+                    zs.push(v[2].clone());
+                    cur = tail;
+                }
+                _ => return Err(Exception::function_clause_no_interner()),
+            },
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
-    let list_xs = vec_to_list(xs);
-    let list_ys = vec_to_list(ys);
-    let list_zs = vec_to_list(zs);
-    Ok(Term::tuple(vec![list_xs, list_ys, list_zs]))
 }

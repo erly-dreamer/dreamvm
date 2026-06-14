@@ -456,6 +456,64 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 `observer`, `runtime_tools`, `inet_db`, `mnesia`, `dets`, `logger`,
 `dialyzer`/`typer`.
 
+### Stdlib data-structure differential sweep (2026-06-14)
+
+Empirical differential sweep of the collection/data-structure surface
+against OTP 29.0.1 through the FULL dispatch path (real `.beam` compiled
+by OTP `erlc`, run via `dreamvm-cli run --pa <stdlib>/ebin`, output
+diffed against `erl -noshell`). Exercised: `lists` (foldl/foldr/
+mapfoldl/keyfind/keystore/keytake/keysort/usort/uniq/flatten/zip/zip3/
+unzip/splitwith/partition/split/sublist/search/enumerate/join/merge/
+merge3/umerge/subtract/seq + the key* family + mixed-type term-ordering
+sort), `maps` (fold/map/filter/filtermap/foreach/merge_with/intersect/
+intersect_with/groups_from_list 2+3/from_keys/update_with/take/with/
+without/iterator+next/badkey classes/from_list-dedup/merge-right-wins),
+`sets`/`ordsets`/`orddict`/`dict`/`gb_trees`/`gb_sets`/`queue`/
+`proplists`/`array`/`calendar` core + edge ops, `string` (lexemes/split/
+trim/pad/uppercase/lowercase/casefold/to_graphemes/length/slice/find/
+replace/titlecase/equal-ci/take + nth_lexeme/concat/chr/str), `binary`
+(split/replace/matches/match/copy/part/encode_hex 2-arity/decode_hex/
+first/last/at/bin_to_list/longest_common_prefix/trim_all).
+
+- **RESOLVED (this crate, dreamvm-bif-lists):** `lists:zip/2`, `zip3/3`,
+  `unzip/1`, `unzip3/1` raised `badarg` on unequal-length / improper /
+  non-list / wrong-tuple-shape input; OTP raises `function_clause` (the
+  native BIFs short-circuited where OTP's pure-Erlang clause match fails).
+  Fixed to lockstep clause-faithful traversal; pinned by new exception
+  oracle entries (`zip_2_unequal_*`, `zip_2_empty_vs_full`,
+  `zip_2_nonlist_right`, `zip3_3_unequal`, `zip3_3_nonlist`,
+  `unzip_1_nontuple_elem`, `unzip_1_wrong_arity_elem`,
+  `unzip3_1_nontuple_elem`), generator-validated against live OTP.
+- **FILED (dreamvm-term, NOT this crate -- `~p`/Display heuristic):**
+  DREAM renders a list of integers as a string literal whenever every
+  element is a valid Unicode codepoint, but OTP's `~p` only does so for
+  printable **Latin-1** (<= 255, printable range). Repro:
+  `io:format("~p~n",[[256]])` -> OTP `[256]`, DREAM `"Ā"`;
+  `[97,776]` (combining diaeresis) -> OTP `[97,776]`, DREAM `"ä"`.
+  Surfaced via `string:to_graphemes/1`, `string:titlecase/1`,
+  `string:lexemes/2` on non-Latin-1 text. VALUES are byte-identical
+  (`=:=` true in both); display-only. OTP map `~p` order is also
+  internal-hash-order vs DREAM's key-sorted SortedMap order -- benign,
+  OTP leaves map print/iteration order unspecified. Both are
+  `dreamvm-term` Display concerns; benign (values equal), but the
+  codepoint heuristic is a genuine `~p` divergence. Fix lives in
+  `dreamvm-term`'s list-printability predicate (clamp to Latin-1
+  printable per OTP `io_lib_pretty`/`erl_lint`). Not a data-structure
+  BIF gap.
+- **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
+  auto-discover the OTP stdlib `ebin` on the default code path, so a
+  module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
+  `lists:foldl/3` -- which are NOT native HO BIFs; the native HO set is
+  only sort/2,usort/2,merge/3,umerge/3,filtermap/2,zipwith/3,zipwith3/4)
+  returns `undef` unless `--pa <stdlib>/ebin` is supplied. The daemon /
+  `erl` / acceptance paths resolve it; only the bare `run` convenience
+  default is affected. Low priority CLI default-codepath polish.
+
+Result: the collection/data-structure stdlib surface is OTP-faithful.
+One real compat gap found + fixed in-crate (zip/unzip error class);
+the remaining diffs are display-only (`~p` heuristic, term crate) with
+byte-identical values.
+
 ## Network / TLS
 
 - **Ranch echo round-trip probe** -- static investigation complete;

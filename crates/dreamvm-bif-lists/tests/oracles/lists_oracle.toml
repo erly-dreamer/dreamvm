@@ -704,6 +704,37 @@ function = "zip"
 args = ["[]", "[]"]
 expected_value = "[]"
 
+# Unequal-length / improper / non-list zip/2 matches no clause in the pure-
+# Erlang zip body (OTP lib/stdlib/src/lists.erl:786-800) -> function_clause,
+# NOT badarg. Verified against OTP 29.0.1.
+[[entries]]
+name = "zip_2_unequal_longer_left"
+function = "zip"
+args = ["[1, 2, 3]", "[a, b]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "zip_2_unequal_longer_right"
+function = "zip"
+args = ["[1, 2]", "[a, b, c]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "zip_2_empty_vs_full"
+function = "zip"
+args = ["[]", "[a]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "zip_2_nonlist_right"
+function = "zip"
+args = ["[1, 2]", "bar"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
 # ---------------------------------------------------------------------------
 # lists:unzip/1 -- OTP lib/stdlib/src/lists.erl:823
 # Verified against OTP 29.0.1:
@@ -723,6 +754,22 @@ function = "unzip"
 args = ["[]"]
 expected_value = "{[],[]}"
 
+# A non-2-tuple element or non-list arg matches no unzip clause (OTP
+# lib/stdlib/src/lists.erl:825-826) -> function_clause, NOT badarg.
+[[entries]]
+name = "unzip_1_nontuple_elem"
+function = "unzip"
+args = ["[{1, a}, foo]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "unzip_1_wrong_arity_elem"
+function = "unzip"
+args = ["[{1, a, b}]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
 # ---------------------------------------------------------------------------
 # lists:zip3/3 -- OTP lib/stdlib/src/lists.erl:838
 # Verified against OTP 29.0.1:
@@ -735,6 +782,22 @@ function = "zip3"
 args = ["[a, b]", "[1, 2]", "[x, y]"]
 expected_value = "[{a,1,x},{b,2,y}]"
 
+# Unequal-length / non-list zip3/3 matches no clause in the pure-Erlang zip3
+# body (OTP lib/stdlib/src/lists.erl:871-873) -> function_clause, NOT badarg.
+[[entries]]
+name = "zip3_3_unequal"
+function = "zip3"
+args = ["[1, 2, 3]", "[a, b]", "[x, y, z]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "zip3_3_nonlist"
+function = "zip3"
+args = ["[1]", "foo", "[a]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
 # ---------------------------------------------------------------------------
 # lists:unzip3/1 -- OTP lib/stdlib/src/lists.erl:938
 # Verified against OTP 29.0.1:
@@ -746,6 +809,14 @@ name = "unzip3_1_basic"
 function = "unzip3"
 args = ["[{a, 1, x}, {b, 2, y}]"]
 expected_value = "{[a,b],[1,2],[x,y]}"
+
+# A non-3-tuple element matches no unzip3 clause -> function_clause, NOT badarg.
+[[entries]]
+name = "unzip3_1_nontuple_elem"
+function = "unzip3"
+args = ["[{a, 1, x}, foo]"]
+expected_exception = "error"
+expected_reason = "function_clause"
 
 # ---------------------------------------------------------------------------
 # Error cases (class AND reason atom)

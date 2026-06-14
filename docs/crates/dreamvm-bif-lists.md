@@ -42,6 +42,13 @@ numerically-equal `Int`/`Float` keep OTP's input-order representative.
   load and run correctly under DREAM at v0.3.
 - `#[bif]`-annotated implementations; no hand-written dispatch table entries.
 - BEAM-faithful error semantics: `badarg` on wrong arity or wrong type, matching C BEAM.
+  Exceptions where OTP's pure-Erlang body raises a *clause-match* failure rather
+  than `badarg` are mirrored exactly: `zip/2`, `zip3/3`, `unzip/1`, `unzip3/1`
+  raise `function_clause` (NOT `badarg`) on unequal lengths, an improper tail, a
+  non-list argument, or an element of the wrong tuple shape -- matching the
+  recursive clauses in OTP `lib/stdlib/src/lists.erl:786-800` (zip), `871-873`
+  (zip3), `825-826` (unzip). Pinned by the `zip_2_unequal_*`, `zip3_3_*`,
+  `unzip_1_*`, `unzip3_1_*` exception entries in the differential oracle.
 - Differential oracle entries for each BIF (ADR 0008).
 
 ## Out of scope
