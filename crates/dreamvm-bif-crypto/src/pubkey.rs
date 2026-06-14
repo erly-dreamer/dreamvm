@@ -45,7 +45,7 @@ use dreamvm_term::{ReprView, Term};
 use num_bigint::{BigUint, Sign};
 use num_traits::Zero;
 
-use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
+use crate::hash::{atom_badarg, atom_notsup, digest_fixed, flatten_iodata};
 
 // ---------------------------------------------------------------------------
 // key_integer() helpers
@@ -524,13 +524,19 @@ fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
 ///
 /// OTP validates `{digest, Bin}` against `EVP_MD_size(md)` and raises `badarg`
 /// on a size mismatch (`lib/crypto/c_src/pkey.c:get_pkey_sign_digest`).
+///
+/// Covers the full fixed-length digest set OTP accepts for sign/verify (probed
+/// against OTP 29.0.1 via `byte_size(crypto:hash(D, <<>>))`). `none` and any
+/// unrecognised atom return `None`, so the length check is skipped -- matching
+/// raw RSA (`crypto:sign(rsa, none, ...)`), where there is no fixed size.
 fn digest_len(digest_type: &str) -> Option<usize> {
     match digest_type {
-        "sha" | "sha1" => Some(20),
-        "sha224" => Some(28),
-        "sha256" => Some(32),
-        "sha384" => Some(48),
-        "sha512" => Some(64),
+        "md4" | "md5" => Some(16),
+        "ripemd160" | "sha" | "sha1" => Some(20),
+        "sha224" | "sha512_224" | "sha3_224" => Some(28),
+        "sha256" | "sha512_256" | "sha3_256" | "blake2s" | "sm3" => Some(32),
+        "sha384" | "sha3_384" => Some(48),
+        "sha512" | "sha3_512" | "blake2b" => Some(64),
         _ => None,
     }
 }
@@ -1077,23 +1083,21 @@ fn rsa_verify_with_options(
 /// ECDSA's message digest is **independent of the curve**: OTP/OpenSSL hash the
 /// message with whatever digest the caller (or the certificate's signature
 /// algorithm) names, then run the curve operation over the resulting digest
-/// (truncating to the field bit-length per SEC1 / RFC 6979). Verified against
-/// OTP 29.0.1: `crypto:verify(ecdsa, Dg, ...)` accepts `sha`, `sha224`,
-/// `sha256`, `sha384`, `sha512` on both secp256r1 and secp384r1.
+/// (truncating to the field bit-length per SEC1 / RFC 6979).
 ///
-/// Returns `None` for a digest type ECDSA does not support (the caller maps it
-/// to `notsup`, matching OTP's behaviour on an unbuilt digest).
+/// The accepted digest set is exactly OTP's `crypto:hash/2` set -- ECDSA places
+/// no constraint of its own on the digest (probed against OTP 29.0.1:
+/// `crypto:verify(ecdsa, D, ...)` returns `false` for *any* built digest --
+/// `md4`, `md5`, `ripemd160`, `sha`..`sha512`, `sha3_*`, `blake2b/s`, `sm3` --
+/// and raises `badarg` "Bad digest type" only for `none` / unknown atoms). So
+/// this delegates to the shared `digest_fixed` helper rather than carrying a
+/// narrower curve-specific subset.
+///
+/// Returns `None` for a digest type that is not a built fixed-length digest
+/// (`none`, the XOF atoms, or any unknown atom); the caller maps `None` to
+/// `badarg` "Bad digest type" (`lib/crypto/c_src/pkey.c:278`), matching OTP.
 fn ecdsa_digest(digest_type: &str, msg: &[u8]) -> Option<Vec<u8>> {
-    use digest::Digest;
-    let out = match digest_type {
-        "sha" | "sha1" => sha1::Sha1::digest(msg).to_vec(),
-        "sha224" => sha2::Sha224::digest(msg).to_vec(),
-        "sha256" => sha2::Sha256::digest(msg).to_vec(),
-        "sha384" => sha2::Sha384::digest(msg).to_vec(),
-        "sha512" => sha2::Sha512::digest(msg).to_vec(),
-        _ => return None,
-    };
-    Some(out)
+    digest_fixed(digest_type, msg)
 }
 
 /// Resolve the ECDSA `Data` argument to the digest bytes that the curve
@@ -1104,13 +1108,27 @@ fn ecdsa_digest(digest_type: &str, msg: &[u8]) -> Option<Vec<u8>> {
 ///   named digest (OTP's `get_pkey_sign_digest` `EVP_MD_size` check) and use it
 ///   directly.
 ///
-/// Returns `notsup` for an unsupported digest type, `badarg` for a `{digest,_}`
+/// Both forms validate the digest *type* first: an unrecognised digest atom
+/// (`none`, a XOF atom, or any unknown atom) raises `badarg` "Bad digest type"
+/// (`lib/crypto/c_src/pkey.c:278`), ahead of the key check and ahead of the
+/// `{digest,_}` length check. Probed against OTP 29.0.1: `verify(ecdsa,
+/// notadigest, {digest,H}, ...)` and `verify(ecdsa, notadigest, Msg, ...,
+/// [Pub, bogus_curve])` both raise "Bad digest type"; a `{digest,_}` length
+/// mismatch (`pkey.c:338` "Bad binary size") in turn dominates a bogus curve.
+///
+/// Returns `badarg` for an unrecognised digest type and for a `{digest,_}`
 /// length mismatch -- both matching OTP.
 fn ecdsa_prehash(digest_type: &str, input: &SignInput) -> Result<Vec<u8>, Exception> {
     match input {
         SignInput::Plaintext(msg) => ecdsa_digest(digest_type, msg)
-            .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone()))),
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone()))),
         SignInput::Prehashed(prehash) => {
+            // OTP validates the digest type even for the pre-hashed form. An
+            // unrecognised digest has no fixed length, so `check_prehash_len`
+            // would silently pass it; reject it up front as "Bad digest type".
+            if digest_fixed(digest_type, &[]).is_none() {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
             check_prehash_len(digest_type, prehash)?;
             Ok(prehash.clone())
         }
@@ -1136,6 +1154,129 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
     let mut padded = vec![0u8; width - scalar.len()];
     padded.extend_from_slice(scalar);
     Ok(padded)
+}
+
+/// Map a curve atom DREAM does not have an ECDSA backend for to the OTP-faithful
+/// error class.
+///
+/// OTP, given an unbuildable key, raises `error:badarg` ("Couldn't get ECDSA
+/// {public,private} key", `lib/crypto/c_src/pkey.c:511,703`) -- a *bad argument*,
+/// because no EC key could be constructed for the named curve from the given
+/// point/scalar (probed: `bogus_curve`, `ed25519`, `x25519`, and even a real
+/// curve label with mismatched point bytes all raise this badarg).
+///
+/// DREAM wires only `secp256r1`/`prime256v1` and `secp384r1`. For every other
+/// curve atom we must pick a class:
+/// - A name that is **not** a recognised EC curve (true garbage like
+///   `bogus_curve`) -> `badarg`, matching OTP's "Couldn't get key" -- the curve
+///   argument itself is bad.
+/// - A name that **is** a real EC curve OTP supports but DREAM has no Rust
+///   backend for (`secp521r1`, `secp192r1`, the brainpool/binary families,
+///   etc.) -> honest `notsup`: DREAM cannot perform the operation. This is a
+///   loud backend gap, never a silent wrong answer (per the crypto scope doc).
+///
+/// The recognised-curve set is OTP 29.0.1's `crypto:supports(curves)`, narrowed
+/// to the curves that carry ECDSA keys (the prime and binary EC families); the
+/// Edwards/Montgomery curves (`ed25519`/`ed448`/`x25519`/`x448`) are *not* ECDSA
+/// curves and so fall through to `badarg`, matching the probe above.
+fn unwired_ecdsa_curve_error(curve: &str) -> Exception {
+    const ECDSA_CURVES: &[&str] = &[
+        // NIST / SEC prime curves
+        "secp112r1",
+        "secp112r2",
+        "secp128r1",
+        "secp128r2",
+        "secp160k1",
+        "secp160r1",
+        "secp160r2",
+        "secp192k1",
+        "secp192r1",
+        "secp224k1",
+        "secp224r1",
+        "secp256k1",
+        "secp256r1",
+        "secp384r1",
+        "secp521r1",
+        // X9.62 prime curves (prime256v1 is an alias of secp256r1)
+        "prime192v1",
+        "prime192v2",
+        "prime192v3",
+        "prime239v1",
+        "prime239v2",
+        "prime239v3",
+        "prime256v1",
+        // Brainpool
+        "brainpoolP160r1",
+        "brainpoolP160t1",
+        "brainpoolP192r1",
+        "brainpoolP192t1",
+        "brainpoolP224r1",
+        "brainpoolP224t1",
+        "brainpoolP256r1",
+        "brainpoolP256t1",
+        "brainpoolP320r1",
+        "brainpoolP320t1",
+        "brainpoolP384r1",
+        "brainpoolP384t1",
+        "brainpoolP512r1",
+        "brainpoolP512t1",
+        // Binary (characteristic-2) curves
+        "sect113r1",
+        "sect113r2",
+        "sect131r1",
+        "sect131r2",
+        "sect163k1",
+        "sect163r1",
+        "sect163r2",
+        "sect193r1",
+        "sect193r2",
+        "sect233k1",
+        "sect233r1",
+        "sect239k1",
+        "sect283k1",
+        "sect283r1",
+        "sect409k1",
+        "sect409r1",
+        "sect571k1",
+        "sect571r1",
+        "c2pnb163v1",
+        "c2pnb163v2",
+        "c2pnb163v3",
+        "c2pnb176v1",
+        "c2tnb191v1",
+        "c2tnb191v2",
+        "c2tnb191v3",
+        "c2pnb208w1",
+        "c2tnb239v1",
+        "c2tnb239v2",
+        "c2tnb239v3",
+        "c2pnb272w1",
+        "c2pnb304w1",
+        "c2tnb359v1",
+        "c2pnb368w1",
+        "c2tnb431r1",
+        // WTLS / IPsec EC curves
+        "wtls1",
+        "wtls3",
+        "wtls4",
+        "wtls5",
+        "wtls6",
+        "wtls7",
+        "wtls8",
+        "wtls9",
+        "wtls10",
+        "wtls11",
+        "wtls12",
+        "ipsec3",
+        "ipsec4",
+    ];
+    if ECDSA_CURVES.contains(&curve) {
+        // Real ECDSA curve, no DREAM backend: honest notsup.
+        Exception::error(Term::atom(atom_notsup().clone()))
+    } else {
+        // Not an EC curve at all: OTP raises badarg ("Couldn't get key").
+        Exception::error(Term::atom(atom_badarg().clone()))
+    }
 }
 
 /// ECDSA sign. The digest type is independent of the curve (see `ecdsa_digest`):
@@ -1184,7 +1325,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             sig.to_der().as_bytes().to_vec()
         }
-        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        other => return Err(unwired_ecdsa_curve_error(other)),
     };
     Ok(Term::binary(der))
 }
@@ -1199,8 +1340,10 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
 /// Error semantics match OTP 29.0.1 (probed): a malformed EC public key (point
 /// that is not a valid curve element) raises `badarg` ("Couldn't get ECDSA
 /// public key"); a bad / unparseable / wrong signature verifies as `false`
-/// (fail closed, never a spurious `true`); an unsupported curve raises `notsup`;
-/// a `{digest,_}` length mismatch raises `badarg`.
+/// (fail closed, never a spurious `true`); a bogus (non-curve) atom raises
+/// `badarg` and a real-but-unwired curve raises `notsup` (see
+/// `unwired_ecdsa_curve_error`); an unrecognised digest type raises `badarg`
+/// ("Bad digest type"); a `{digest,_}` length mismatch raises `badarg`.
 fn ecdsa_verify(
     digest_type: &Term,
     data: &Term,
@@ -1252,7 +1395,7 @@ fn ecdsa_verify(
             };
             Ok(vk.verify_prehash(&prehash, &sig).is_ok())
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        other => Err(unwired_ecdsa_curve_error(other)),
     }
 }
 

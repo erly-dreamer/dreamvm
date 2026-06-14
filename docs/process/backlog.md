@@ -768,18 +768,20 @@ Items the design deliberately does NOT own (kept here):
   per consumer: ed448 / Ed25519ph cert chains need a maintained ed448 /
   prehash-Ed25519 verify backend; ML-DSA needs a PQC backend. Out of
   immediate v0.6 web-PKI scope.
-- **`crypto:verify(ecdsa, ...)` narrow error-parity residuals (pre-existing,
-  loud, never silent-wrong).** Probed against OTP 29.0.1: (a) an unknown/bogus
-  curve atom -> OTP raises `error:badarg` ("Could not get ECDSA public key"),
-  DREAM raises `error:notsup`; (b) an `md5` digest -> OTP hashes and returns
-  `false` (md5 is a built digest), DREAM raises `error:notsup` (md5 absent from
-  `ecdsa_digest`); (c) error *ordering* when both curve and digest are bad --
-  OTP resolves the key first (badarg dominates), DREAM checks the digest first.
-  All three are loud errors, not a silent wrong `true`/`false`, and exercise no
-  real web-PKI cert (md5/bogus-curve ECDSA certs do not occur). Promote only if
-  a differential-oracle parity sweep flags them. Curve coverage beyond
-  secp256r1/secp384r1 (secp521r1 is actually built in OTP-29) tracks under the
-  existing "ECDSA with curves beyond secp256r1/secp384r1" deferred item.
+- **`crypto:verify/sign(ecdsa, ...)` error-class parity -- RESOLVED.** Aligned
+  to OTP 29.0.1 (`tests/ecdsa_error_parity.rs`): (a) a bogus (non-curve) atom now
+  raises `error:badarg` ("Couldn't get ECDSA key", `pkey.c:511,703`), not
+  `notsup`; (b) `md5` (and the full `crypto:hash/2` digest set) now hashes +
+  verifies `false` / round-trips, via the shared `digest_fixed` helper, instead
+  of `notsup`; an unrecognised digest raises `badarg` "Bad digest type"
+  (`pkey.c:278`); (c) the resolution order matches OTP -- digest type, then
+  `{digest,_}` length, then the key. **Residual (a real backend gap, not a class
+  bug):** a real ECDSA curve DREAM has no Rust backend for (secp521r1,
+  secp192r1, the brainpool/binary families, ...) raises an honest `error:notsup`
+  where OTP succeeds. This is the existing "ECDSA with curves beyond
+  secp256r1/secp384r1" deferred item; promoting it needs a Rust backend for the
+  additional curves (`unwired_ecdsa_curve_error` already classifies them so the
+  day a backend lands, only the wired-curve match arms change).
 - **PKCS#8 der_decode residuals.**
   - **Intermediate cipher-info shape divergence (documented, niche).**
     DREAM's `pem_decode/1` returns an encrypted entry's cipher-info as

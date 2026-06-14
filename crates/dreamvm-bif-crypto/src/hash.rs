@@ -182,87 +182,99 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
     let bytes = bytes.as_slice();
 
-    let digest_bytes: Vec<u8> = match algo.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            // ring-backed SHA-1 (canonical OTP atom: `sha`).
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha1 path.
-            // `-type sha1() :: sha.` -- crypto.erl:704.
-            "sha" | "sha1" => {
-                let d = ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
-                d.as_ref().to_vec()
-            }
-            // SHA-2 family via sha2 crate (ring only exposes 256 and 512).
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha224 path. OTP 24+.
-            "sha224" => Sha224::digest(bytes).to_vec(),
-            // ring-backed SHA-256.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha256 path.
-            "sha256" => {
-                let d = ring_digest::digest(&ring_digest::SHA256, bytes);
-                d.as_ref().to_vec()
-            }
-            // SHA-384 via sha2 crate (ring exposes 256/512 only).
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha384 path.
-            "sha384" => Sha384::digest(bytes).to_vec(),
-            // ring-backed SHA-512.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha512 path.
-            "sha512" => {
-                let d = ring_digest::digest(&ring_digest::SHA512, bytes);
-                d.as_ref().to_vec()
-            }
-            // SHA-512/224 truncation. OTP 24+.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha512_224 path.
-            "sha512_224" => Sha512_224::digest(bytes).to_vec(),
-            // SHA-512/256 truncation. OTP 24+.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha512_256 path.
-            "sha512_256" => Sha512_256::digest(bytes).to_vec(),
-            // SHA-3 family via sha3 crate (NIST FIPS 202). OTP 26+.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sha3_224 path.
-            "sha3_224" => Sha3_224::digest(bytes).to_vec(),
-            "sha3_256" => Sha3_256::digest(bytes).to_vec(),
-            "sha3_384" => Sha3_384::digest(bytes).to_vec(),
-            "sha3_512" => Sha3_512::digest(bytes).to_vec(),
-            // RIPEMD-160.
-            // OTP: lib/crypto/c_src/hash.c, EVP_ripemd160 path.
-            "ripemd160" => Ripemd160::digest(bytes).to_vec(),
-            // SM3 (Chinese national standard GM/T 0004-2012). OTP 25+.
-            // OTP: lib/crypto/c_src/hash.c, EVP_sm3 path.
-            "sm3" => Sm3::digest(bytes).to_vec(),
-            // md-5 crate: RustCrypto compatible, same bytes as OpenSSL MD5.
-            // OTP: lib/crypto/c_src/hash.c, EVP_md5 path.
-            "md5" => {
-                use digest::Digest as _;
-                Md5::digest(bytes).to_vec()
-            }
-            // md4 crate: RustCrypto digest-0.10-compatible MD4 (RFC 1320).
-            // OTP: lib/crypto/c_src/hash.c, EVP_md4 path.
-            // Deprecated in OTP 24+ but still present in the OTP crypto library.
-            "md4" => Md4::digest(bytes).to_vec(),
-            // BLAKE2b-512 and BLAKE2s-256.
-            // OTP: lib/crypto/src/crypto.erl, -type blake2() :: blake2b | blake2s.
-            // OTP 22+: lib/crypto/c_src/hash.c EVP_blake2b512 / EVP_blake2s256.
-            // blake2 crate (RustCrypto): Blake2b512 = 64-byte output,
-            //   Blake2s256 = 32-byte output (matching OpenSSL EVP defaults).
-            "blake2b" => Blake2b512::digest(bytes).to_vec(),
-            "blake2s" => Blake2s256::digest(bytes).to_vec(),
-            // SHAKE128/256 are XOF algorithms -- variable-length output.
-            // OTP uses crypto:hash_xof/3 for these; crypto:hash/2 raises notsup.
-            // OTP source: lib/crypto/src/crypto.erl, hash_algorithm() type does
-            // not include sha3_xof(); those go through hash_xof_algorithm().
-            "shake128" | "shake256" => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
-            }
-            // Any other atom: not supported.
-            _ => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
-            }
-        },
-        _ => {
-            // Algorithm is not an atom at all.
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
+    let algo_name = match algo.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        // Algorithm is not an atom at all.
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
+    // SHAKE128/256 are XOF algorithms -- variable-length output. OTP uses
+    // crypto:hash_xof/3 for these; crypto:hash/2 raises notsup. Any other
+    // unknown atom is likewise notsup. `digest_fixed` returns None for both;
+    // crypto:hash/2 maps the None to notsup (matching OTP's hash_algorithm()
+    // type, which excludes the XOF set and any unknown atom).
+    let digest_bytes = digest_fixed(&algo_name, bytes)
+        .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone())))?;
+
     Ok(Term::binary(digest_bytes))
+}
+
+/// Compute a fixed-length digest by OTP algorithm-atom name, shared by
+/// `crypto:hash/2` and the ECDSA/RSA Plaintext-hash paths.
+///
+/// Returns the digest bytes for any recognised fixed-length algorithm, or
+/// `None` for the XOF algorithms (`shake128`/`shake256`, which are crypto:
+/// hash_xof/3 only) and for any unrecognised atom. The set mirrors OTP's
+/// `hash_algorithm()` type (`lib/crypto/src/crypto.erl`) -- exactly the digests
+/// `crypto:hash/2` accepts.
+///
+/// Callers map the `None` to the class their context demands: `crypto:hash/2`
+/// raises `notsup`; the ECDSA verify/sign path raises `badarg` ("Bad digest
+/// type", `lib/crypto/c_src/pkey.c:278`), matching OTP's behaviour for each.
+pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    let out = match algo {
+        // ring-backed SHA-1 (canonical OTP atom: `sha`).
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha1 path.
+        // `-type sha1() :: sha.` -- crypto.erl:704.
+        "sha" | "sha1" => {
+            let d = ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
+            d.as_ref().to_vec()
+        }
+        // SHA-2 family via sha2 crate (ring only exposes 256 and 512).
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha224 path. OTP 24+.
+        "sha224" => Sha224::digest(bytes).to_vec(),
+        // ring-backed SHA-256.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha256 path.
+        "sha256" => {
+            let d = ring_digest::digest(&ring_digest::SHA256, bytes);
+            d.as_ref().to_vec()
+        }
+        // SHA-384 via sha2 crate (ring exposes 256/512 only).
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha384 path.
+        "sha384" => Sha384::digest(bytes).to_vec(),
+        // ring-backed SHA-512.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha512 path.
+        "sha512" => {
+            let d = ring_digest::digest(&ring_digest::SHA512, bytes);
+            d.as_ref().to_vec()
+        }
+        // SHA-512/224 truncation. OTP 24+.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha512_224 path.
+        "sha512_224" => Sha512_224::digest(bytes).to_vec(),
+        // SHA-512/256 truncation. OTP 24+.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha512_256 path.
+        "sha512_256" => Sha512_256::digest(bytes).to_vec(),
+        // SHA-3 family via sha3 crate (NIST FIPS 202). OTP 26+.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sha3_224 path.
+        "sha3_224" => Sha3_224::digest(bytes).to_vec(),
+        "sha3_256" => Sha3_256::digest(bytes).to_vec(),
+        "sha3_384" => Sha3_384::digest(bytes).to_vec(),
+        "sha3_512" => Sha3_512::digest(bytes).to_vec(),
+        // RIPEMD-160.
+        // OTP: lib/crypto/c_src/hash.c, EVP_ripemd160 path.
+        "ripemd160" => Ripemd160::digest(bytes).to_vec(),
+        // SM3 (Chinese national standard GM/T 0004-2012). OTP 25+.
+        // OTP: lib/crypto/c_src/hash.c, EVP_sm3 path.
+        "sm3" => Sm3::digest(bytes).to_vec(),
+        // md-5 crate: RustCrypto compatible, same bytes as OpenSSL MD5.
+        // OTP: lib/crypto/c_src/hash.c, EVP_md5 path.
+        "md5" => Md5::digest(bytes).to_vec(),
+        // md4 crate: RustCrypto digest-0.10-compatible MD4 (RFC 1320).
+        // OTP: lib/crypto/c_src/hash.c, EVP_md4 path.
+        // Deprecated in OTP 24+ but still present in the OTP crypto library.
+        "md4" => Md4::digest(bytes).to_vec(),
+        // BLAKE2b-512 and BLAKE2s-256.
+        // OTP: lib/crypto/src/crypto.erl, -type blake2() :: blake2b | blake2s.
+        // OTP 22+: lib/crypto/c_src/hash.c EVP_blake2b512 / EVP_blake2s256.
+        // blake2 crate (RustCrypto): Blake2b512 = 64-byte output,
+        //   Blake2s256 = 32-byte output (matching OpenSSL EVP defaults).
+        "blake2b" => Blake2b512::digest(bytes).to_vec(),
+        "blake2s" => Blake2s256::digest(bytes).to_vec(),
+        // SHAKE128/256 are XOF algorithms (crypto:hash_xof/3 only); any other
+        // atom is unrecognised. Both yield None -- the caller decides the class.
+        _ => return None,
+    };
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------

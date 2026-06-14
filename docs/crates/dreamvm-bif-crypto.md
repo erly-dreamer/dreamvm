@@ -172,9 +172,14 @@ implements an algorithm.
   ECDSA public keys: `[Point, Curve]`. `Data` accepts the same `iodata()` /
   `{digest, Binary}` forms as `sign/4`; a `{digest, H}` signature verifies
   against the plaintext message and vice versa (OTP invariant). The ECDSA digest
-  is **independent of the curve** -- any of `sha`/`sha224`/`sha256`/`sha384`/
-  `sha512` pairs with `secp256r1` or `secp384r1` (verified against OTP 29.0.1).
-  See "The `crypto:verify/5` -> `pkix_path_validation/3` chain" below.
+  is **independent of the curve** -- ECDSA places no constraint of its own on the
+  digest, so *any* built `crypto:hash/2` digest pairs with `secp256r1` /
+  `secp384r1` (probed against OTP 29.0.1: `md4`, `md5`, `ripemd160`, the `sha`
+  family, `sha3_*`, `blake2b`/`blake2s`, `sm3` all hash + verify; `none` and any
+  unknown atom raise `error:badarg` "Bad digest type"). The accepted set is
+  exactly OTP's `hash_algorithm()` -- the ECDSA path now shares the
+  `digest_fixed` helper with `crypto:hash/2` rather than carrying a narrower
+  subset. See "The `crypto:verify/5` -> `pkix_path_validation/3` chain" below.
   **EdDSA (Ed25519):** `crypto:verify(eddsa, none, Msg, Sig, [PubKey, ed25519])`.
   See "EdDSA (Ed25519) sign/verify" below.
 - **`crypto:verify/6`** -- `verify/5` with the RSA `Options` proplist (the
@@ -226,11 +231,35 @@ over- and under-sized digests -- KAT-verified against OTP 29.0.1.)
 
 **Error semantics (probed against OTP 29.0.1, fail-closed):** a bad / wrong /
 unparseable signature verifies as `false` (never a spurious `true`); a malformed
-EC public-key point (not a curve element) raises `error:badarg` ("Could not get
-ECDSA public key"); an unsupported curve raises `error:notsup`; a `{digest, H}`
-whose length mismatches the named digest raises `error:badarg`. A wrong `true`
-on an invalid signature would be a security defect; the implementation fails
-closed throughout.
+EC public-key point (not a curve element) raises `error:badarg` ("Couldn't get
+ECDSA public key", `pkey.c:703`). A wrong `true` on an invalid signature would
+be a security defect; the implementation fails closed throughout.
+
+**ECDSA error-class parity (aligned to OTP 29.0.1; `tests/ecdsa_error_parity.rs`,
+covering both `sign/4` and `verify/5`):** the resolution order and class match
+OTP exactly. OTP validates the digest *type* first, then the key:
+
+1. **Digest type.** An unrecognised digest atom (`none`, the XOF atoms, or any
+   unknown atom) raises `error:badarg` "Bad digest type" (`pkey.c:278`) -- ahead
+   of the key check. A *built* digest (incl. `md5`) passes; `md5` then hashes and
+   verifies as `false` / round-trips `true` (md5 is a real digest, not a `notsup`).
+2. **`{digest, H}` length.** A pre-hashed digest whose length mismatches the
+   named digest raises `error:badarg` "Bad binary size" (`pkey.c:338`) -- ahead
+   of the key check.
+3. **Key / curve.** A **bogus (non-curve) atom** raises `error:badarg`
+   ("Couldn't get ECDSA {public,private} key", `pkey.c:511,703`): OTP cannot
+   build an EC key, so the curve argument is bad. A **real ECDSA curve DREAM has
+   no Rust backend for** (`secp521r1`, `secp192r1`, the brainpool/binary
+   families, ...) raises `error:notsup` -- a loud, honest backend gap, never a
+   silent wrong answer (`unwired_ecdsa_curve_error` keys off OTP 29.0.1's
+   `crypto:supports(curves)` set narrowed to the ECDSA-capable curves). OTP would
+   succeed for these wired-on-its-side curves; that divergence is the documented
+   backend residual below.
+
+This replaced an earlier blanket `notsup` for bogus curves and for md5/unknown
+digests, which diverged from OTP's `badarg`. The only remaining ECDSA divergence
+is the `notsup` for real curves DREAM does not back (a backend gap, not a class
+bug).
 
 **In scope here:** the `crypto:verify/{5,6}` leaf for RSA and ECDSA cert
 signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic
