@@ -5,10 +5,11 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-14T11:24:13Z"
-git_commit   = "6aa741473f039d86ffb06fc9b70cdd1d472d9487"
+generated_at = "2026-06-14T12:09:31Z"
+git_commit   = "c6a31da8384a7f122cff3ca90ebeb354751375bd"
 
 [sources]
+alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 b1_app_driver = "8e3866385ed51fe8850f231a8476aebc9f9e16d2fc2c4aa80faab73063c3a82f"
 b1_simple_app = "f40dfb0c021436a8b5b88e4f9f3c9b176b1388bc3c20faf34cc6e0943da86c43"

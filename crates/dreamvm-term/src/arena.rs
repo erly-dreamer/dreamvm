@@ -141,6 +141,97 @@ thread_local! {
     /// scheduler arena seam `docs/design/c4-copying-collector.md` section 5
     /// specifies and the S3-BLOCKED analysis (section 8) found was never built.
     static CURRENT_ARENA: Cell<*mut ()> = const { Cell::new(std::ptr::null_mut()) };
+
+    /// Allocation-pressure soft cap on the running process's young cons
+    /// `Region`, in cells (K3 alloc-pressure trigger). The scheduler publishes
+    /// the running process's `young_limit` here at context-IN
+    /// (`set_young_alloc_cap`); the arena `cons_alloc` path bumps
+    /// [`YOUNG_ALLOC_COUNT`] on every in-slot cons and trips [`ALLOC_PRESSURE`]
+    /// when the count reaches this cap. `0` means "no cap installed" (outside a
+    /// process slot, or the snapshot collector where cons does not bump the
+    /// arena) and disables the trip entirely.
+    static YOUNG_ALLOC_CAP: Cell<usize> = const { Cell::new(0) };
+
+    /// Cons cells bumped into the current process's young `Region` since the
+    /// cap was last (re)installed. An O(1) running counter so the per-cons
+    /// pressure test never re-walks the region's slabs. Reset to zero on
+    /// context-IN and after every collection (`set_young_alloc_cap`), so it
+    /// tracks the CURRENT young region's occupancy, not a lifetime total.
+    static YOUNG_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+
+    /// Set once the young region's cell count reaches [`YOUNG_ALLOC_CAP`]
+    /// mid-slot (K3 alloc-pressure). The interpreter's dispatch loop polls
+    /// [`young_alloc_pressure`] at its reduction-boundary check and forces an
+    /// early yield when it is set, so the scheduler's slot-boundary GC fires
+    /// immediately and bounds the young generation -- the DREAM analogue of C
+    /// BEAM running `erts_garbage_collect` from the `test_heap`/`HAlloc`
+    /// overflow path (`erl_gc.c`, driven by `beam_common.c`'s heap-need check)
+    /// rather than waiting on the reduction budget.
+    static ALLOC_PRESSURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Publish the running process's young-generation soft cap (in cons cells) for
+/// the mid-slot allocation-pressure trigger, resetting the per-slot bump count
+/// and clearing any stale pressure flag (K3 alloc-pressure).
+///
+/// The scheduler calls this at context-IN (and the GC re-arms it after a
+/// collection) with `ProcessHeap::young_limit()`. With the cap installed, the
+/// arena `cons_alloc` path counts in-slot cons allocations and trips
+/// [`young_alloc_pressure`] once the count reaches the cap. Passing `0`
+/// disables the trip (no process slot, or the snapshot collector where cons
+/// does not bump the arena).
+#[inline]
+pub fn set_young_alloc_cap(cap: usize) {
+    YOUNG_ALLOC_CAP.with(|c| c.set(cap));
+    YOUNG_ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_PRESSURE.with(|c| c.set(false));
+}
+
+/// Clear the young-generation soft cap and pressure flag (context-OUT).
+///
+/// Restores the no-cap state so a `Term::cons` outside a process slot does not
+/// trip the pressure flag. Paired with [`set_young_alloc_cap`].
+#[inline]
+pub fn clear_young_alloc_cap() {
+    YOUNG_ALLOC_CAP.with(|c| c.set(0));
+    YOUNG_ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_PRESSURE.with(|c| c.set(false));
+}
+
+/// Account one in-slot arena cons allocation against the young soft cap,
+/// tripping [`ALLOC_PRESSURE`] when the running count reaches the cap (K3
+/// alloc-pressure). Called from `cons_alloc`'s arena branch on every in-slot
+/// cons. O(1): a single counter increment and compare, no region walk.
+///
+/// A no-op when no cap is installed (cap `0`): outside a process slot, and
+/// under the snapshot collector where cons does not bump the arena.
+///
+/// Gated to the arena cons path (`unsafe-arena`, no `safe-cons-box`): that is
+/// its only caller, and the snapshot/box builds never bump the arena so they
+/// never account against the cap.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn account_young_alloc() {
+    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
+    if cap == 0 {
+        return;
+    }
+    let count = YOUNG_ALLOC_COUNT.with(|c| {
+        let n = c.get() + 1;
+        c.set(n);
+        n
+    });
+    if count >= cap {
+        ALLOC_PRESSURE.with(|c| c.set(true));
+    }
+}
+
+/// Whether the running process has crossed its young-generation soft cap
+/// mid-slot and should yield so the slot-boundary GC bounds its young gen (K3
+/// alloc-pressure). Polled by the interpreter's reduction-boundary yield check.
+#[inline]
+pub fn young_alloc_pressure() -> bool {
+    ALLOC_PRESSURE.with(Cell::get)
 }
 
 /// A non-null sentinel used by the [`Term::copy_into`](crate::Term::copy_into)

@@ -1,0 +1,159 @@
+//! K3 allocation-pressure GC trigger -- the mid-slot heap-overflow trip.
+//!
+//! # What this guards
+//!
+//! C BEAM runs `erts_garbage_collect` immediately when a heap allocation would
+//! overflow the young generation (`test_heap`/`HAlloc`, driven by
+//! `beam_common.c`'s heap-need check against `HEAP_LIMIT(p)`), not only at the
+//! reduction-yield point. DREAM's slot-boundary GC alone leaves a process that
+//! allocates a large list/binary *within one slot* growing its young region
+//! unbounded until the slot yields on the reduction budget (~4000 reductions ==
+//! thousands of cons cells, ~17x the 233-word young default).
+//!
+//! The K3 trigger arms a per-slot soft cap at `young_limit` and trips a
+//! thread-local pressure flag once in-slot cons allocation reaches it; the
+//! interpreter's reduction-boundary check polls the flag and forces an early
+//! yield, so the scheduler's slot-boundary GC fires immediately and bounds the
+//! young gen mid-slot.
+//!
+//! # Why this lives at the unit level too
+//!
+//! The full behavioural path (a real `.beam` building a list, observing the
+//! mid-slot GC via `process_info(minor_gcs)`) is covered by
+//! `dreamvm-sched/tests/alloc_pressure_oracle.rs` against a committed fixture.
+//! This file pins the *mechanism* directly through the public trigger API so a
+//! regression in the cap/flag plumbing is caught without the full VM stack, and
+//! so the contract holds under BOTH the default copying collector
+//! (`unsafe-arena`) and the `--no-default-features` snapshot collector.
+//!
+//! # OTP citation
+//!
+//! `erts/emulator/beam/erl_gc.c::erts_garbage_collect` (the GC-on-overflow
+//! entry) + `erts/emulator/beam/beam_common.c` `test_heap` need-check.
+
+use dreamvm_gc::{arm_alloc_pressure_cap, exit_arena, young_alloc_pressure};
+
+/// The flag starts low and the cap arms cleanly: arming resets the count and
+/// clears any stale pressure. Holds under both feature legs (no allocation
+/// involved -- pure trigger-state plumbing).
+#[test]
+fn arming_the_cap_clears_pressure() {
+    arm_alloc_pressure_cap(8);
+    assert!(
+        !young_alloc_pressure(),
+        "a freshly armed cap must start with no pressure"
+    );
+    exit_arena();
+    assert!(
+        !young_alloc_pressure(),
+        "clearing the cap (context-OUT) must leave no pressure"
+    );
+}
+
+/// Under the default copying collector, building cons cells into the running
+/// process's young `Region` past the armed soft cap trips the pressure flag
+/// mid-slot, and a subsequent collection (which re-arms the cap over the fresh
+/// region) drops it back -- the bound C BEAM enforces at `test_heap`/`HAlloc`.
+#[cfg(feature = "unsafe-arena")]
+#[test]
+fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
+    use dreamvm_gc::{ProcessHeap, Rootset};
+    use dreamvm_term::Term;
+
+    // A small cap so the test allocates a handful of cells, not thousands.
+    const CAP: usize = 8;
+
+    let mut heap = ProcessHeap::with_capacity(CAP);
+    heap.install_arena();
+    // The scheduler arms the cap at context-IN with `young_limit`.
+    arm_alloc_pressure_cap(heap.young_limit());
+
+    // Build a list one cons at a time into the young region (the in-slot
+    // allocation C BEAM would test_heap-check). No pressure until the cap.
+    let mut list = Term::nil();
+    let mut tripped_at = None;
+    for n in 0..(CAP as i64 * 2) {
+        list = Term::cons(Term::from(n), list);
+        if young_alloc_pressure() && tripped_at.is_none() {
+            tripped_at = Some(n as usize + 1);
+        }
+    }
+
+    let tripped_at = tripped_at.expect("pressure must trip once in-slot cons reaches the cap");
+    assert!(
+        tripped_at >= CAP,
+        "pressure must not trip BEFORE the cap (tripped at {tripped_at} cells, cap {CAP})"
+    );
+    assert!(
+        tripped_at <= CAP + 2,
+        "pressure must trip at-or-just-past the cap, not far beyond \
+         (tripped at {tripped_at} cells, cap {CAP})"
+    );
+
+    // The young region grew past the cap mid-slot (this is the unbounded growth
+    // the trigger exists to interrupt): the slot would have kept allocating to
+    // the reduction budget without it.
+    let young_before_gc = heap.young_len();
+    assert!(
+        young_before_gc >= CAP,
+        "young region must hold the in-slot allocations before the bounding GC \
+         (held {young_before_gc}, cap {CAP})"
+    );
+
+    // The collection that the pressure trip drives: the scheduler runs the
+    // slot-boundary GC and re-arms the cap over the fresh young region. Here we
+    // run it directly (the `list` is the sole root) and re-arm as the scheduler
+    // does after the boundary GC.
+    exit_arena();
+    {
+        let mut roots = Rootset::with_capacity(1);
+        roots.push(&mut list);
+        heap.gc_minor_roots(&mut roots, None);
+    }
+    arm_alloc_pressure_cap(heap.young_limit());
+
+    assert!(
+        !young_alloc_pressure(),
+        "re-arming over the freshly-collected young region must clear pressure"
+    );
+
+    // The survivor list is intact after the bounding GC (the trigger does not
+    // corrupt the live data -- GC stays transparent, BEAM-compat).
+    let mut cur = list;
+    let mut count = 0;
+    while let Some((_, tl)) = cur.as_cons() {
+        count += 1;
+        let next = tl.clone();
+        cur = next;
+    }
+    assert_eq!(
+        count,
+        CAP * 2,
+        "every consed element must survive the bounding collection"
+    );
+}
+
+/// Under the snapshot collector (`--no-default-features`), cons does not bump
+/// the arena, so in-slot allocation never advances the cap counter and the
+/// pressure flag never trips. The young gen is bounded there by construction
+/// (it is populated only from the rootset snapshot at each slot boundary, then
+/// immediately collected), so the trigger is correctly inert.
+#[cfg(not(feature = "unsafe-arena"))]
+#[test]
+fn snapshot_collector_never_trips_pressure() {
+    use dreamvm_term::Term;
+
+    arm_alloc_pressure_cap(4);
+    // Build well past the armed cap. Under the snapshot model these cons cells
+    // go through the RAII pool, not the arena, so the cap counter never moves.
+    let mut list = Term::nil();
+    for n in 0..64_i64 {
+        list = Term::cons(Term::from(n), list);
+    }
+    assert!(
+        !young_alloc_pressure(),
+        "the snapshot collector does not bump the arena, so allocation must \
+         never trip the pressure flag"
+    );
+    exit_arena();
+}

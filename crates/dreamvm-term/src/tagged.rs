@@ -360,6 +360,11 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
         let cp = unsafe {
             crate::arena_kernel::region_bump(arena, head.into_raw_forget(), tail.into_raw_forget())
         };
+        // K3 alloc-pressure: count this in-slot cons against the young soft cap
+        // and trip the pressure flag at the cap, so a process that allocates a
+        // large list within one slot forces an early yield -> slot-boundary GC
+        // (the DREAM analogue of C BEAM's `test_heap`/`HAlloc` GC-on-overflow).
+        crate::arena::account_young_alloc();
         cp.retag_word()
     }
 }

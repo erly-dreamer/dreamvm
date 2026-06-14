@@ -81,6 +81,19 @@ Per `docs/stewardship/scope-and-completeness.md`:
   generate yield-safe suspension points. Per ADR 0014 this does NOT
   block multi-scheduler; it slots into the same `Yielded`
   machinery when the JIT becomes a headline execution path.
+- **`fairness_redistribution_oracle` push-rebalance test is flaky.**
+  `producer_consumer_redistributes_under_push_rebalance`
+  (`dreamvm-sched/tests/fairness_redistribution_oracle.rs`) intermittently
+  fails with "0 moved off scheduler 0" -- the M5 periodic push-rebalance
+  does not always shed scheduler 0's backlog within the test's bounded
+  8000-iteration `run_one` budget. Pre-existing (reproduces on clean main
+  ~1-in-8 runs; NOT caused by the K3 alloc-pressure trigger, which was
+  ruled out by stashing it and still observing the flake). Likely the
+  `REBALANCE_INTERVAL_SLOTS` cadence vs the imbalance-watermark/cooldown
+  pins race against the iteration budget. Fix: make the assertion drive
+  `run_one` until a deterministic rebalance-fired condition (or bound by
+  rebalance count, not raw iterations) rather than a fixed iteration cap.
+
 ## GC + reduction model (K3 cluster)
 
 The reduction-charging fidelity arc (target, gaps, ordered chunks,
@@ -104,10 +117,29 @@ remaining work items.
   now return `GcStats`; `GcStats::hibernate_reduction_cost()` uses
   `gc_cost(total_kept, total_kept)` (OTP `erl_gc.c:1094,1101`); charged
   at both run_loop hibernate sites and in `SignalDispatch::hibernate`.
-- **Allocation-pressure GC trigger -- `need` parameter + inline
-  allocate-path trigger.** Best landed with GC reduction charging; not
-  required for correctness because the young generation is a
-  grow-on-demand `Vec`.
+- **Allocation-pressure GC trigger -- mid-slot trigger DONE; `need`
+  parameter + per-BIF budget RESIDUAL.** C BEAM also collects mid-
+  execution on allocation pressure (`test_heap`/`HAlloc` runs
+  `erts_garbage_collect` when an allocation would overflow the young gen
+  against `HEAP_LIMIT(p)`), not only at the reduction-yield point. DONE:
+  a per-slot soft cap armed at `young_limit`
+  (`dreamvm_gc::arm_alloc_pressure_cap`, set at context-IN + re-armed
+  after the boundary GC); `cons_alloc`'s arena branch counts in-slot cons
+  (O(1)) and trips a thread-local flag at the cap; the interpreter's
+  reduction-boundary check polls `young_alloc_pressure()` and forces an
+  early yield, so the existing slot-boundary GC fires immediately and
+  bounds the young gen. Does NOT move where `gc_minor` runs, so the K3
+  Gap A `reduction_cost()` charge accounts a mid-slot pressure GC with no
+  new wiring. Inert under the snapshot collector. Gated by
+  `dreamvm-gc/tests/alloc_pressure_trigger.rs` (mechanism, both legs,
+  failing-test-first) + `dreamvm-sched/tests/alloc_pressure_oracle.rs`
+  (full-VM composition over `alloc_pressure_probe.beam`). See
+  reduction-cost-model.md "Chunk 1 Residual 2". *Residual:* the `need`
+  parameter on `gc_minor`/`gc_major` (Open question #4 -- exact "GC enough
+  to fit N words" sizing, not needed for correctness given grow-on-demand
+  sizing); and a per-BIF allocation budget (a single mega-allocating BIF
+  like `lists:seq/2` builds its list atomically, mirroring OTP's in-BIF
+  `HAlloc`; the dispatch-loop trigger cannot interrupt mid-BIF).
 - **Live-tagged x_reg root subset (flip-OFF default only).** The
   flip-OFF default GC root set still includes all 1024 x_regs; OTP
   narrows to the `live` operand only. Over-conserves binaries in dead

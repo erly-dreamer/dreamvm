@@ -599,6 +599,15 @@ impl Scheduler {
         // no-op) -- the live VM is byte-identical.
         if let Some(proc) = self.table.get_mut(&erl_pid) {
             proc.heap.install_arena();
+            // K3 alloc-pressure: arm the young-generation soft cap for this slot
+            // so a process that allocates a large list/binary within one slot
+            // trips the pressure flag at `young_limit` cells and forces an early
+            // yield -> slot-boundary GC, bounding the young gen mid-slot (the
+            // DREAM analogue of C BEAM's GC-on-overflow at `test_heap`/`HAlloc`).
+            // Feature-agnostic: a no-op-shaped reset under the snapshot build,
+            // where cons does not bump the arena (the young gen is already
+            // bounded by the per-boundary rootset snapshot there).
+            dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
             // C9 cross-process leak diagnostic: register this process's live
             // region ranges so a per-op foreign-pointer check can attribute a
             // dangling cons pointer to the producing process. Gated behind the
@@ -1716,6 +1725,16 @@ impl Scheduler {
                         .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
                         / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
                     proc.reductions = proc.reductions.saturating_add(scaled);
+                }
+
+                // K3 alloc-pressure: the boundary GC just reset the young region
+                // (and may have grown `young_limit`). Re-arm the soft cap against
+                // the fresh region so the next slot's in-slot cons allocations
+                // count from zero against the current limit. (`gc_minor_arena`
+                // re-installs the arena pointer; this re-installs the matching
+                // cap.) Inert under the snapshot build.
+                if did_gc_cell.get() {
+                    dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
                 }
 
                 // C9 missed-root finder: after a GC that freed this process's

@@ -469,6 +469,104 @@ Gates (all green):
 OTP citation: `erl_gc.c:1094` `return gc_cost(final_size, final_size)`;
 `erl_gc.c:1100-1101` `int reds = garbage_collect_hibernate(p, 1); BUMP_REDS(p, reds)`.
 
+### Chunk 1 Residual 2 -- Allocation-pressure GC trigger (K3) -- LANDED
+
+Landed `feat(gc,sched,interp): allocation-pressure mid-slot GC trigger (K3)`.
+
+The gap Chunk 1 named but left out of Gap A scope (see the note at the end
+of "Chunk 1": *"OTP charges within the current quantum because its GC runs
+mid-slot on heap exhaustion ... A true mid-slot debit would require moving
+the collector off the slot boundary"*). C BEAM runs `erts_garbage_collect`
+immediately when a heap allocation would overflow the young generation --
+the `test_heap`/`HAlloc` path against `HEAP_LIMIT(p)`
+(`erts/emulator/beam/erl_gc.c::erts_garbage_collect`, driven by
+`beam_common.c`'s heap-need check) -- not only at the reduction-yield point.
+
+DREAM previously collected ONLY at the slot boundary. Under the default
+copying collector (`unsafe-arena`), `cons_alloc` bumps the running process's
+young `Region` on every cons mid-slot with no bound, so a process that
+builds a large list/binary within one slot grows its young region unbounded
+until the slot yields on the reduction budget (`CONTEXT_REDS = 4000` cells
+== ~17x the 233-word young default), overshooting the heap limit before any
+collection.
+
+What shipped -- an ADDITIONAL trigger; the slot-boundary GC is unchanged:
+
+- **`dreamvm-term`** (`arena.rs`): a per-thread allocation-pressure soft cap
+  alongside the `current_arena` seam. `set_young_alloc_cap(cap)` publishes
+  the running process's `young_limit` (and resets a per-slot bump count +
+  the pressure flag); `account_young_alloc()` -- called from `cons_alloc`'s
+  arena branch on every in-slot cons (O(1): one counter increment + compare,
+  no region walk) -- trips a thread-local `ALLOC_PRESSURE` flag once the
+  count reaches the cap; `young_alloc_pressure()` reads it. Gated to the
+  arena cons path (`unsafe-arena`); the snapshot/box builds never bump the
+  arena, so the counter never advances there.
+- **`dreamvm-gc`** (`lib.rs`): `arm_alloc_pressure_cap(young_limit)` and
+  `young_alloc_pressure()` wrappers (the GC-facing surface, like
+  `install_arena`/`exit_arena`); `exit_arena` also clears the cap. The
+  threshold lives where `young_limit` lives.
+- **`dreamvm-interp`** (the dispatch loop, ~`lib.rs:6708`): the
+  reduction-boundary yield check becomes
+  `should_yield(fcalls) || young_alloc_pressure()`. A pressure trip forces
+  an early yield through the SAME path as a reduction-exhaustion yield
+  (`dispatch_module` saved, `Yielded` returned), so the scheduler's
+  slot-boundary GC fires immediately with a sound rootset and bounds the
+  young gen. The poll is a single `Cell::get`; under the snapshot collector
+  it is always false, so the default build pays one always-false branch per
+  reduction boundary.
+- **`dreamvm-sched`** (`run_loop/mod.rs`): arms the cap at context-IN
+  (next to `install_arena`) with `proc.heap.young_limit()`, and re-arms it
+  after the slot-boundary GC (the collection reset the young region and may
+  have grown the limit), so the next slot counts from zero against the
+  current limit.
+
+**How it composes with the slot-boundary GC + the Gap A reduction charge.**
+The trigger does NOT move where `gc_minor` runs; it only forces the slot to
+end early so the EXISTING slot-boundary collection fires under pressure.
+That collection charges its `GcStats::reduction_cost()` (Gap A) exactly as a
+budget-exhaustion one does -- so a mid-slot pressure GC is accounted with no
+new wiring. This is the DREAM analogue of OTP's mid-quantum
+`BUMP_REDS(p, gc_cost(...))` after a heap-overflow GC, achieved without
+moving the collector off the slot boundary.
+
+**Domain + limits (honest scope).** The trigger bounds *bytecode* cons
+allocation (e.g. a `PutList` loop). It cannot interrupt a single
+mega-allocating BIF (`lists:seq/2` builds its whole list atomically before
+returning) -- that mirrors OTP, where the BIF's own `HAlloc` is the only
+in-BIF GC point; a per-BIF allocation budget is a separate concern. With
+`PutList` costing one reduction per cell, the trigger is decisive precisely
+while the young heap is small relative to the slot's allocation rate (it
+collects at `young_len ~= young_limit` instead of overshooting to ~2x);
+once `young_limit` grows past the slot's allocation, the reduction-budget
+yield bounds the slot first, exactly as in OTP.
+
+**Gates (all green):**
+
+- `crates/dreamvm-gc/tests/alloc_pressure_trigger.rs` -- the load-bearing
+  proof. Under `unsafe-arena`: building cons cells into a real
+  `ProcessHeap`'s young region past the armed cap trips the flag at-or-just-
+  past the cap (asserts `tripped_at` in `[CAP, CAP+2]`), the young region
+  held the in-slot allocations, the bounding GC keeps every element alive,
+  and re-arming over the fresh region clears the flag. Under
+  `--no-default-features` (snapshot): a separate test asserts the flag NEVER
+  trips (cons does not bump the arena there). Verified failing-test-first:
+  disabling the trip makes the arena test panic at "pressure must trip".
+- `crates/dreamvm-sched/tests/alloc_pressure_oracle.rs` -- full-VM
+  composition over the real `alloc_pressure_probe.beam` fixture (OTP 29.0.1):
+  building a 20000-cell list in one tail-recursive burst survives the
+  mid-build collections intact (no truncation/corruption -- GC stays
+  transparent) and drives collections during the build. Explicitly a
+  composition guard, not the trigger proof (the minor_gcs delta is the same
+  with the trigger on or off because `PutList` is 1 reduction/cell; the
+  trigger's distinct effect is on peak young occupancy, pinned by the unit
+  test above).
+- `just gate` green; `cargo test -p dreamvm-gc -p dreamvm-sched` green
+  (default flip-ON); `cargo test -p dreamvm-gc --no-default-features` green.
+
+OTP citation: `erts/emulator/beam/erl_gc.c::erts_garbage_collect` (the
+GC-on-heap-overflow entry) + `erts/emulator/beam/beam_common.c` `test_heap`
+need-check against `HEAP_LIMIT(p)`.
+
 ### Chunk 2 -- Size-proportional BIF costs (Gap B) -- LANDED
 
 Landed `feat(interp): size-proportional BIF reduction costs (K3 Gap B)`.

@@ -83,7 +83,10 @@ pub mod resource;
 mod tagged;
 mod term;
 
-pub use arena::{Arena, OffHeapScope, clear_current_arena, current_arena_ptr, set_current_arena};
+pub use arena::{
+    Arena, OffHeapScope, clear_current_arena, clear_young_alloc_cap, current_arena_ptr,
+    set_current_arena, set_young_alloc_cap, young_alloc_pressure,
+};
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub use arena::{
     FREED_OWNER, addr_foreign_owner, clear_freeing_owner, record_freed_range, record_owner_ranges,

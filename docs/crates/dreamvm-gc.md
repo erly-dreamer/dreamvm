@@ -192,6 +192,15 @@ the `ResourceInner` destructor for the leftover allocation.
   payloads (large binaries/maps) behind a `Term` are not separately
   word-walked (DREAM has no flat word-addressed heap), so the count is a
   lower bound on byte-level reclamation for those. See the module docs.
+- `install_arena` / `exit_arena`: context-IN/OUT of the per-process young
+  `Region` arena seam (the C4 copying-collector flip). `exit_arena` also
+  clears the allocation-pressure cap.
+- `arm_alloc_pressure_cap(young_limit)` / `young_alloc_pressure()`: the K3
+  mid-slot allocation-pressure trigger surface. The scheduler arms the cap
+  at context-IN (and re-arms after the boundary GC); `cons_alloc` trips the
+  flag at the cap; the interpreter polls `young_alloc_pressure()` to force
+  an early yield so the slot-boundary GC bounds the young gen. Feature-
+  agnostic for callers (inert under the snapshot collector).
 
 ## Out of scope
 
@@ -335,24 +344,48 @@ the `ResourceInner` destructor for the leftover allocation.
   `SignalDispatch::hibernate`. Full coverage: snapshot and arena paths,
   and the BIF-dispatch path.
 - **Allocation-pressure GC trigger.** K3. **Slot-boundary trigger
-  landed; `need` parameter still deferred.** The scheduler now fires
-  `gc_minor` only when the young generation reaches its occupancy limit
-  (`ProcessHeap::young_full()`), not at every slot boundary -- matching
-  C BEAM's heap-full model (`beam_emu.c OpCase(test_heap)`,
-  `erl_gc.c:728`). The previous per-slot trigger (`young_len() > 0`)
-  churned the generational promotion path on every allocating slot; on
-  `sieve:run(2000)` it fired ~123 `gc_minor` calls vs 8 under the
-  heap-pressure gate (15x fewer). Heap-full safety holds because DREAM's
-  young generation is a grow-on-demand `Vec<Term>` -- `young_limit` is a
-  GC *trigger* threshold, not a hard capacity -- so a deferred collection
-  cannot overflow or corrupt the heap; the Vec accumulates root snapshots
-  until `young_full()` at a later slot boundary, where the collection
-  then runs. Guarded by `sieve_via_scheduler_survives_heap_pressure_gc`
-  (`dreamvm-sched/tests/gc_accounting_oracle.rs`). *Still deferred:* the
-  `need` parameter on `gc_minor`/`gc_major` (Open question #4) and an
-  inline allocate-path trigger -- neither is required for correctness
-  given the grow-on-demand backing store, and both are best landed with
-  the GC reduction-charging work so the oracle can validate them.
+  landed; mid-slot allocation-pressure trigger LANDED; `need` parameter
+  still deferred.** The scheduler fires `gc_minor` when the young
+  generation reaches its occupancy limit (`ProcessHeap::young_full()`),
+  not at every slot boundary -- matching C BEAM's heap-full model
+  (`beam_emu.c OpCase(test_heap)`, `erl_gc.c:728`). The previous per-slot
+  trigger (`young_len() > 0`) churned the generational promotion path on
+  every allocating slot; on `sieve:run(2000)` it fired ~123 `gc_minor`
+  calls vs 8 under the heap-pressure gate (15x fewer). Heap-full safety
+  holds because DREAM's young generation is grow-on-demand --
+  `young_limit` is a GC *trigger* threshold, not a hard capacity -- so a
+  deferred collection cannot overflow or corrupt the heap. Guarded by
+  `sieve_via_scheduler_survives_heap_pressure_gc`
+  (`dreamvm-sched/tests/gc_accounting_oracle.rs`).
+
+  *Mid-slot allocation-pressure trigger (LANDED).* C BEAM ALSO collects
+  mid-execution on allocation pressure: `test_heap`/`HAlloc` runs
+  `erts_garbage_collect` immediately when an allocation would overflow the
+  young generation against `HEAP_LIMIT(p)`
+  (`erl_gc.c::erts_garbage_collect`, `beam_common.c` need-check), not only
+  at the reduction-yield point. Under the copying collector (`unsafe-arena`)
+  `cons_alloc` bumps the per-process young `Region` on every in-slot cons
+  with no bound, so a process building a large list within one slot grew
+  its young region unbounded until the reduction-budget yield
+  (`CONTEXT_REDS = 4000` cells). The trigger arms a per-slot soft cap at
+  `young_limit` (`dreamvm_gc::arm_alloc_pressure_cap`, set at context-IN
+  and re-armed after the boundary GC); `cons_alloc`'s arena branch counts
+  in-slot allocations (O(1)) and trips a thread-local pressure flag at the
+  cap; the interpreter's reduction-boundary check polls
+  `young_alloc_pressure()` and forces an early yield, so the existing
+  slot-boundary GC fires immediately and bounds the young gen. It does NOT
+  move where `gc_minor` runs (the slot-boundary path is unchanged), so the
+  K3 Gap A `reduction_cost()` charge accounts a mid-slot pressure GC with
+  no new wiring. Inert under the snapshot collector (cons does not bump the
+  arena there; the young gen is already bounded by the per-boundary rootset
+  snapshot). Guarded by `dreamvm-gc/tests/alloc_pressure_trigger.rs` (the
+  load-bearing mechanism proof, both feature legs, failing-test-first
+  verified) + `dreamvm-sched/tests/alloc_pressure_oracle.rs` (full-VM
+  composition over a real `.beam`). *Still deferred:* the `need` parameter
+  on `gc_minor`/`gc_major` (Open question #4) -- an exact "GC enough to fit
+  N words" sizing input, not required for correctness given grow-on-demand
+  sizing; and a per-BIF allocation budget (a single mega-allocating BIF
+  like `lists:seq/2` builds atomically, mirroring OTP's in-BIF `HAlloc`).
 - **Live-tagged root subset vs full x_regs.** K3-adjacent. v0.6-IN.
   C BEAM scans only the `live`-tagged prefix of the register file as GC
   roots (`beam_common.c:1325,1386,1654`). DREAM's flip-OFF default still

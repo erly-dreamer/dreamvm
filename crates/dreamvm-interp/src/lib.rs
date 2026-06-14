@@ -6705,9 +6705,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let cost = P::CostModel::cost(instr);
             self.process.fcalls = self.process.fcalls.saturating_sub(cost as i32);
 
+            // K3 alloc-pressure: yield the slot when the reduction budget is
+            // spent OR the running process has crossed its young-generation
+            // soft cap mid-slot. The latter is the DREAM analogue of C BEAM
+            // running `erts_garbage_collect` from the `test_heap`/`HAlloc`
+            // overflow path (`erl_gc.c`, driven by `beam_common.c`'s heap-need
+            // check): a process that allocates a large list/binary within one
+            // slot must not grow its young region unbounded waiting on the
+            // reduction budget. Forcing the yield here routes through the same
+            // path as a reduction-exhaustion yield -- `dispatch_module` is
+            // saved and `Yielded` returned -- so the scheduler's slot-boundary
+            // GC fires immediately with a sound rootset and bounds the young
+            // gen. `young_alloc_pressure()` reads a thread-local bool (a single
+            // `Cell::get`), and under the snapshot collector it is always false
+            // (cons does not bump the arena there), so the default build pays
+            // one predictable, always-false branch per reduction boundary.
             if self.preemptible
                 && P::ALLOW_PREEMPTION
-                && P::YieldStrategy::should_yield(self.process.fcalls)
+                && (P::YieldStrategy::should_yield(self.process.fcalls)
+                    || dreamvm_gc::young_alloc_pressure())
             {
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     let caller_erl_pid = self.process.pid.inner().clone();

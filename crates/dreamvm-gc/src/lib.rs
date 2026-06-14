@@ -78,6 +78,38 @@ pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
 pub fn exit_arena() {
     #[cfg(feature = "unsafe-arena")]
     dreamvm_term::clear_current_arena();
+    // K3 alloc-pressure: drop the young soft cap when the process leaves its
+    // slot so a `Term::cons` outside any slot cannot trip the pressure flag.
+    // Feature-agnostic: under the snapshot build `set_young_alloc_cap` is never
+    // armed, so this clear is a cheap no-op-shaped reset.
+    dreamvm_term::clear_young_alloc_cap();
+}
+
+/// Arm the running process's young-generation allocation-pressure soft cap for
+/// the upcoming slot (K3 alloc-pressure). The scheduler calls this at
+/// context-IN with [`ProcessHeap::young_limit`]; the arena `cons_alloc` path
+/// then counts in-slot cons allocations and trips [`young_alloc_pressure`] once
+/// the count reaches the cap, so a heavily-allocating process forces an early
+/// yield and the slot-boundary GC bounds its young gen mid-slot -- the DREAM
+/// analogue of C BEAM's GC-on-heap-overflow at `test_heap`/`HAlloc`.
+///
+/// Feature-agnostic for callers: under the default snapshot collector cons does
+/// not bump the arena, so the counter is never advanced and the trip never
+/// fires -- the young gen is already bounded there (it is populated only from
+/// the rootset snapshot at each slot boundary, then immediately collected). The
+/// cap therefore has teeth only under the `unsafe-arena` copying collector,
+/// where cons allocation grows the young region unbounded mid-slot.
+#[inline]
+pub fn arm_alloc_pressure_cap(young_limit: usize) {
+    dreamvm_term::set_young_alloc_cap(young_limit);
+}
+
+/// Whether the running process crossed its young-generation soft cap mid-slot
+/// and should yield so the slot-boundary GC bounds its young gen (K3
+/// alloc-pressure). Polled by the interpreter's reduction-boundary yield check.
+#[inline]
+pub fn young_alloc_pressure() -> bool {
+    dreamvm_term::young_alloc_pressure()
 }
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::{record_gc, totals as gc_totals};
