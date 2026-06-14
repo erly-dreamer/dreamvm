@@ -841,9 +841,13 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   differential vs prebuilt PLT (DONE: `dream_dialyzer_diff.rs`, byte-exact
   vs OTP 29.0.1 under `--no_indentation`; closed the `erlang:phash/2`,
   `ets:give_away/3`-delivery, and `ets:info(_,memory|owner|heir|id|node)`
-  gaps en route) -> DT-3a default-indent warning byte-exactness (residual:
-  the `pp_spec`/`sig` indent path falls back on DREAM) -> DT-4 PLT-build
-  on DREAM (write path + staleness) -> DT-5 typer source mode
+  gaps en route) -> DT-3a default-indent warning byte-exactness (**root
+  cause FOUND 2026-06-14 = GAP-8: `re:run` rejects iolist subjects,
+  `dreamvm-bif-erlang/src/re.rs::term_to_string`; FILED**) -> DT-4
+  PLT-build on DREAM (write path + staleness; **BLOCKED 2026-06-14 on
+  GAP-9 `--build_plt --apps erts` UB-panic in interp/gc unsafe-arena +
+  GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)` interp
+  process-registration; both FILED**) -> DT-5 typer source mode
   (`compile:noenv_file`); DT-6 full-PLT perf deferred), CB-10 `ct_run`
   (own sub-design
   `docs/design/ct-run-compat.md`: launcher reuses the multi-`-s` seam
@@ -1996,8 +2000,42 @@ Trigger: after Chain A `file_server_2` lands.
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
 runtime. Static dependency analysis landed at
-`docs/process/dialyzer-empirical-investigation.md`.
+`docs/process/dialyzer-empirical-investigation.md`; the launcher +
+sequence + readiness in `docs/design/dialyzer-typer-compat.md`.
 Trigger: after dialyzer scoping pass lands.
+
+State (empirical loop 2026-06-14, OTP 29.0.1): **dialyzer builds nothing
+new but the READ path is a drop-in.** `dream dialyzer --plt <prebuilt>
+<mod.beam>` boots OTP's `dialyzer.beam`, reads a C-BEAM-built classic
+PLT, analyses, and emits warnings + exit codes byte-exact with C BEAM
+under `--no_indentation` (clean -> exit 0 `done (passed successfully)`;
+spec/typing discrepancy -> exit 2 with identical warning text). DT-1/2/3
+are green. Three runtime-crate gaps found by pushing past DT-3 (all FILED
+in the design doc; none is a `dreamvm-cli` gap -- the launcher is
+faithful):
+
+- **GAP-8 (closes DT-3a): `re:run/2,3` reject iolist subjects.** Crate
+  `dreamvm-bif-erlang`, `src/re.rs::term_to_string` (+ `term_to_bytes`):
+  the `Cons` arm requires every list element to be an `Int` codepoint, so
+  a deep `iodata()` iolist (the kind `erl_pp:form` returns) raises
+  `badarg`. OTP `re:run` subject is `iodata() | unicode:charlist()`
+  (`re.erl:293,803`). This is the entire DT-3a default-indentation
+  residual: dialyzer's `sig/2` -> `pp_spec` -> `re:run(<iolist>, ...)`
+  hits it, falls into `catch _:_ -> Src`, and emits the unwrapped form.
+  Fix = flatten iodata in the subject coercion.
+- **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
+  Crate(s) `dreamvm-interp`/`dreamvm-gc` (unsafe-arena copying
+  collector). Non-unwinding abort `slice::from_raw_parts_mut requires the
+  pointer to be aligned and non-null` early in the build fan-out
+  (crashdump 0 processes). Single-tenant resilience defect.
+- **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
+  `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
+  a `gen_server:call` target resolves to the caller's own pid
+  (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
+
+Next levers: fix GAP-8 (1-spot, closes DT-3a byte-exact); fix GAP-9+GAP-10
+(unblocks DT-4 PLT build on DREAM); then DT-5 typer source mode. DT-6
+full-PLT perf stays deferred.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`

@@ -266,11 +266,29 @@ pure-Erlang paths* that only a real run flushes out:
   deterministic word estimate -- intrinsically implementation-specific;
   the rest faithful).
 
+- **GAP-8: `re:run/2,3` reject iolist (deep-list) subjects. -- FILED
+  (`dreamvm-bif-erlang`).** The DT-3a default-indentation root cause:
+  `erl_pp:form` returns a deep iolist that dialyzer's `pp_spec` feeds
+  straight to `re:run`; DREAM's `term_to_string` (`re.rs`) accepts only a
+  flat charlist or a binary, so it raises `badarg` and `sig/2` falls back
+  to the unwrapped form. Full analysis in the DT-3a section below + the
+  DT-4/DT-5 next list. Closing GAP-8 closes DT-3a.
+- **GAP-9: `--build_plt --apps erts` aborts with a Rust UB panic
+  (`slice::from_raw_parts_mut` alignment) early in the build fan-out.
+  -- FILED (`dreamvm-interp`/`dreamvm-gc`, unsafe-arena).** Surfaced by
+  the DT-4 empirical attempt; details in the DT-4 section.
+- **GAP-10: `--build_plt <single.beam>` raises `exit(calling_self)` where
+  OTP exits 0. -- FILED (`dreamvm-interp`, process registration).** A
+  registered server name resolves to the caller's own pid on DREAM;
+  details in the DT-4 section.
+
 The investigation's "Blocker 1/3" and the iplt `term_to_binary`
 uncertainty are **retired** -- closed in code, verified above. GAP-5/6/7
-are the *new* gaps a real DT-3 run flushed out that no static BIF audit
-predicted -- the dividend of running the analyzer end-to-end rather than
-inventorying its call graph.
+were the *new* gaps the DT-3 run flushed out; GAP-8/9/10 are the dividend
+of pushing past DT-3 into the default-indent path (DT-3a) and the
+PLT-build write path (DT-4) -- all three are runtime-crate gaps the
+launcher cannot reach, filed for their owners. The dialyzer *launcher*
+(`dreamvm-cli`) is faithful and DT-1/DT-2/DT-3 stay green.
 
 ## 3. The launcher decision
 
@@ -386,18 +404,54 @@ verified against OTP source):
    implementation-specific per the OTP docs -- an additive, documented
    divergence), the rest are faithful.
 
-**Residual (cosmetic, tracked here):** under dialyzer's *default*
-indentation (`indent_opt = true`), OTP wraps the success-typing signature
-across lines via `dialyzer.erl:sig/2`'s pretty path. On DREAM that path
-falls into its own `catch _:_ -> Src` fallback and emits the unwrapped
-single-line form, so the default-mode warning text differs by line-
-wrapping only. The *analysis result, the type content, and the exit codes
-are identical*; `--no_indentation` makes the text byte-exact on both VMs.
-The fallback's trigger is not `erl_scan`/`erl_parse`/`erl_pp`/`re:run`
-(each verified working in isolation on DREAM via `escript` probes) -- it
-is somewhere in dialyzer's `pp_spec`/`sig` indent path on the *real*
-inferred `Src`. Chasing it to byte-exact default-mode output is a
-bounded follow-up (DT-3a).
+**DT-3a residual -- ROOT CAUSE FOUND (2026-06-14), NOT a cosmetic
+unknown.** Under dialyzer's *default* indentation (`indent_opt = true`),
+OTP wraps the success-typing signature across lines via
+`dialyzer.erl:sig/2`'s pretty path. On DREAM that path falls into its own
+`catch _:_ -> Src` fallback and emits the unwrapped single-line form, so
+the default-mode warning text differs by (a) line-wrapping and (b) the
+intra-tuple spacing (`{'tuple','here'}` on the fallback vs
+`{'tuple', 'here'}` from `erl_pp`). `--no_indentation` pins the text to
+the single-line form on *both* VMs and is byte-exact today.
+
+The fallback's trigger was isolated step-by-step (escript probes through
+the *real* `-run M F` path -- note the `-eval`/`-s` boot path has its own
+unrelated `erl_prim_loader:get_loader_config/0 badarg`, see the DT-4
+findings; use `-run` to drive probes):
+
+1. `erl_scan:string` / `erl_parse:parse_form` -- work on DREAM.
+2. `erl_pp:form(Form, [{quote_singleton_atom_types,true}])` -- produces
+   **byte-identical** output on both VMs (`"-spec a:b() -> {'tuple',
+   'here'}.\n"`). NOT the gap.
+3. `pp_spec/1`'s **`re:run(Sig, RE, [{capture,all_but_first,list},
+   dotall, unicode])` raises `error:badarg` on DREAM** because
+   `erl_pp:form` returns a **deep iolist** (`unicode:chardata()`) and
+   DREAM's `re:run` rejects an iolist subject. OTP `re:run/2,3` accept
+   `Subject :: iodata() | unicode:charlist()` (`re.erl:293,803`); DREAM
+   accepts only a *flat* charlist or a binary.
+
+**GAP-8 (the DT-3a root cause): `re:run/2,3` reject iolist (deep-list)
+subjects. -- FILED, crate `dreamvm-bif-erlang`.** Root cause is
+`crates/dreamvm-bif-erlang/src/re.rs::term_to_string` (line ~123): its
+`Cons` arm walks the list expecting every element to be an `Int`
+codepoint and returns `None` (-> `badarg`) on any nested list or binary
+element. OTP's subject is `iodata()`, so a deep iolist with nested
+binaries is valid. `term_to_bytes` (line ~153) shares the defect (it
+delegates to `term_to_string`). Minimal repro (both VMs, via `-run`):
+
+```erlang
+RE   = <<"-spec a:b\\s*(.*)\\.\\n*">>,
+Opts = [{capture, all_but_first, list}, dotall, unicode],
+re:run("-spec a:b() -> {'tuple', 'here'}.\n", RE, Opts).            %% DREAM+OTP: {match,...}
+re:run(["-spec a:b",[],[["() -> "],[["{"],["'tuple'",", ","'here'"],["}"]]],".\n"], RE, Opts). %% OTP: {match,...}  DREAM: badarg
+```
+
+The fix (sibling-owned) is to flatten `iodata()` subjects (nested lists +
+binary elements) the way OTP's subject coercion does, not only proper
+charlists. Closing GAP-8 closes DT-3a end-to-end: with `re:run` accepting
+the iolist, `pp_spec` returns the wrapped signature and DREAM's
+default-indent warning text becomes byte-exact with OTP. No
+`dreamvm-cli` change is needed -- the launcher is already faithful.
 
 **DT-4 -- PLT build on DREAM (gate: DREAM-built PLT == C-BEAM-built
 PLT for the same app, and analysis with it matches).** Build the same
@@ -409,6 +463,50 @@ path. *Note:* exact-byte PLT equality is **not** required (dict/set
 iteration order, timestamps) -- equality is *behavioural* (same
 warnings) per BEAM-compat doctrine. *Gate:* DREAM-built-PLT analysis
 matches the oracle.
+
+**DT-4 empirical attempt (2026-06-14) -- BLOCKED on two runtime gaps,
+both FILED (not `dreamvm-cli` gaps).** A real `--build_plt` run on DREAM
+against the same OTP 29.0.1 install surfaced two blockers (the DT-3 read
+path stays green throughout):
+
+- **GAP-9: `dialyzer --build_plt --apps erts` aborts with a Rust UB
+  panic. -- FILED, crate(s) `dreamvm-interp` / `dreamvm-gc`
+  (unsafe-arena copying collector).** The process aborts (non-unwinding,
+  no Erlang stack) with `unsafe precondition(s) violated:
+  slice::from_raw_parts_mut requires the pointer to be aligned and
+  non-null ...` (`alloc/src/vec/mod.rs:1669`). It dies *early* (before
+  any "Creating PLT"/"Proceeding" progress line) and the crashdump shows
+  **0 processes** -- i.e. during the PLT-build setup / multi-process
+  `spawn_monitor` fan-out across the ~hundreds of `erts` modules, while
+  the GC is moving terms. The `from_raw_parts_mut` alignment violation +
+  the heavy concurrent allocation strongly implicate the default-ON
+  unsafe-arena copying collector under the build fan-out. Repro:
+  `dream dialyzer --build_plt --output_plt p.plt --apps erts` against the
+  pinned OTP root. The fix owner should reproduce with the safe
+  reference build (`--no-default-features`, flip-OFF) to confirm whether
+  it is the arena, and capture under ASan/Miri the way the C-series GC
+  blockers were closed. This is a single-tenant resilience defect (a
+  crashing VM, not a typed error) per resilience.md.
+- **GAP-10: `dialyzer --build_plt <single.beam>` raises
+  `exit(calling_self)`. -- FILED, crate `dreamvm-interp`
+  (process registration / `whereis`-resolves-to-self).** OTP builds a
+  single-module PLT cleanly (exit 0, PLT written, only "Unknown
+  functions" warnings). DREAM raises `error:calling_self` at
+  `dialyzer.erl:685` (`doit/1`). `calling_self` is OTP's `gen.erl:231`
+  guard (`do_call(Process,...) when Process =:= self() -> exit(calling_self)`):
+  a `gen_server:call` whose target pid equals the caller's own pid. So
+  during the single-beam build, a registered name (the codeserver /
+  PLT-manager) resolves to the *calling* process's pid on DREAM -- either
+  a spawned server got the caller's pid, or a `whereis`/`register`
+  divergence makes a name resolve to self. Repro:
+  `dream dialyzer --build_plt --output_plt p.plt dt_clean.beam`
+  (vs OTP, which exits 0). This is independent of GAP-9 (different code
+  path: no `--apps`, no fan-out abort).
+
+Until GAP-9/GAP-10 are closed, DT-4 stays open: the write path
+(`term_to_binary([compressed])` + `beam_lib:all_chunks` + `erlang:md5`)
+cannot be exercised end-to-end on DREAM. The DT-3 *read* path (consuming
+a C-BEAM-built PLT) is unaffected and green.
 
 **DT-5 -- typer (gate: annotation matches OTP).** typer needs the
 source-compile path (GAP-2 fully). *Oracle:* `typer <mod>.erl` on C BEAM
@@ -428,9 +526,21 @@ MVP (DT-3) is green and a real consumer needs a full PLT.
   warnings + exit codes on a small app with a known type error. This is
   the smallest end-to-end proof that dialyzer works as a drop-in, and it
   is green (byte-exact under `--no_indentation`; see DT-3's residual).
-- **Next:** DT-3a (byte-exact default-indentation warning text -- chase
-  the `pp_spec`/`sig` indent-path fallback), DT-4 (PLT build on DREAM)
-  + DT-5 (typer source mode).
+- **Next (root causes now found + FILED, 2026-06-14):**
+  - **DT-3a** -- root cause is **GAP-8** (`re:run` rejects iolist
+    subjects, `dreamvm-bif-erlang`). No longer a hunt; the one fix in
+    `re.rs::term_to_string`/`term_to_bytes` (accept `iodata()`, not only
+    flat charlists) makes the default-indent warning byte-exact. Verify
+    by re-running `dream dialyzer` (no `--no_indentation`) on `dt_bad` and
+    diffing against the OTP default-indent reference captured in the DT-3a
+    section.
+  - **DT-4** -- BLOCKED on **GAP-9** (`--build_plt --apps erts` UB-panic,
+    `dreamvm-interp`/`dreamvm-gc` unsafe-arena) and **GAP-10**
+    (`--build_plt <single.beam>` -> `exit(calling_self)`,
+    `dreamvm-interp` process registration). Both must close before the
+    write path (`term_to_binary([compressed])` + `beam_lib:all_chunks` +
+    `erlang:md5`) can be exercised on DREAM.
+  - **DT-5** (typer source mode) -- unchanged below.
   - **DT-4 (PLT build on DREAM)** now needs: building a classic PLT *on
     DREAM* (`--build_plt`), exercising `term_to_binary([compressed])` +
     `beam_lib:all_chunks` + the `erlang:md5` write path + the
