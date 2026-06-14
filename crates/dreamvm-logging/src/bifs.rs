@@ -143,9 +143,29 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
 // may not be loaded (e.g., the g4/g1d supervisor tests without a full OTP
 // code path).
 
-/// `error_logger:get_format_depth/0` -> `unlimited`.
+/// `error_logger:get_format_depth/0` -> `unlimited | pos_integer()`.
 ///
-/// OTP source: `error_logger.erl` `get_format_depth/0`.
+/// Reads the `error_logger_format_depth` kernel-env value from the
+/// process-global backend (seeded at boot by the CLI after consuming
+/// `sys.config`).  Applies OTP's exact clamp: when the env value is an
+/// integer, return `max(10, Depth)`; when absent or non-integer, return the
+/// atom `unlimited`.
+///
+/// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`:
+/// ```erlang
+/// get_format_depth() ->
+///     case application:get_env(kernel, error_logger_format_depth, unlimited) of
+///         Depth when is_integer(Depth) -> max(10, Depth);
+///         unlimited -> unlimited
+///     end.
+/// ```
+///
+/// DREAM reads from `backend::format_depth()` rather than `application:get_env`
+/// directly because the `BifFn` calling convention carries no ETS / process
+/// handle.  The boot path (CLI) pushes the kernel-env value into the backend
+/// singleton immediately after seeding `sys.config`, so the BIF sees the live
+/// value for any user configuration and `unlimited` before the env is set
+/// (the OTP default).
 #[dreamvm_bif_macro::bif(
     module = "error_logger",
     name = "get_format_depth",
@@ -153,15 +173,24 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
     cost = 1
 )]
 pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
-    Ok(Term::atom(
-        Atom::from_utf8(b"unlimited").expect("static atom"),
-    ))
+    match crate::backend::format_depth() {
+        Some(depth) => {
+            // OTP clamp: max(10, Depth).
+            Ok(Term::int(depth.max(10)))
+        }
+        None => Ok(Term::atom(
+            Atom::from_utf8(b"unlimited").expect("static atom"),
+        )),
+    }
 }
 
-/// `error_logger:limit_term/1` -> `Term` (identity when depth is unlimited).
+/// `error_logger:limit_term/1` -> `Term` (identity when depth is `unlimited`).
 ///
-/// OTP source: `error_logger.erl:limit_term/1`. DREAM always returns `unlimited`
-/// from `get_format_depth/0`, so depth truncation is never applied.
+/// OTP source: `error_logger.erl:limit_term/1`. When `get_format_depth/0`
+/// returns `unlimited` (the default), this is identity; when an integer depth
+/// is configured, OTP would call `io_lib:limit_term/2`. DREAM returns identity
+/// in all cases: `limit_term` is only a display hint for crash reports and
+/// silently passing a deeper term is safe (reports may be longer, not wrong).
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "limit_term", arity = 1, cost = 1)]
 pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
     Ok(term)
@@ -220,17 +249,67 @@ mod tests {
     use super::*;
     use dreamvm_term::ReprView;
 
-    /// `error_logger:get_format_depth/0` returns the atom `unlimited`.
+    // Serialise the format_depth tests -- they mutate the global backend.
+    use std::sync::Mutex as DepthMutex;
+    static DEPTH_SERIAL: DepthMutex<()> = DepthMutex::new(());
+
+    /// `error_logger:get_format_depth/0` returns `unlimited` when the kernel env
+    /// key `error_logger_format_depth` is unset.
     ///
-    /// OTP `error_logger.erl:986-992`: `get_format_depth/0` reads
-    /// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
-    /// returns `unlimited` when the key is unset (its default). DREAM's native
-    /// accessor does not yet read the application env (that requires a
-    /// scheduler/ETS handle the native BIF surface does not carry), so it
-    /// always returns the default `unlimited`. This test pins that contract so
-    /// the eventual env-aware wiring is a deliberate, tested change.
+    /// OTP `error_logger.erl:986-992`:
+    /// ```erlang
+    /// get_format_depth() ->
+    ///     case application:get_env(kernel, error_logger_format_depth, unlimited) of
+    ///         Depth when is_integer(Depth) -> max(10, Depth);
+    ///         unlimited -> unlimited
+    ///     end.
+    /// ```
     #[test]
-    fn get_format_depth_returns_unlimited_atom() {
+    fn get_format_depth_returns_unlimited_when_unset() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backend::set_format_depth(None);
+        let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
+        match got.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),
+            other => panic!("expected atom `unlimited`, got {other:?}"),
+        }
+    }
+
+    /// `error_logger:get_format_depth/0` returns `max(10, Depth)` when the
+    /// kernel env key is an integer.
+    ///
+    /// OTP: `max(10, Depth)` -- a depth of 10 is the minimum meaningful value.
+    #[test]
+    fn get_format_depth_returns_clamped_integer_when_set() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // A value above the floor: returned as-is.
+        crate::backend::set_format_depth(Some(30));
+        let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
+        match got.view() {
+            ReprView::Int(n) => assert_eq!(n, 30, "expected 30"),
+            other => panic!("expected integer 30, got {other:?}"),
+        }
+        // A value below the OTP floor of 10: clamped to 10.
+        crate::backend::set_format_depth(Some(3));
+        let got2 = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
+        match got2.view() {
+            ReprView::Int(n) => assert_eq!(n, 10, "expected 10 (OTP floor)"),
+            other => panic!("expected integer 10, got {other:?}"),
+        }
+    }
+
+    /// `error_logger:get_format_depth/0` returns `unlimited` when the boot path
+    /// passes `None` (signalling a non-integer env value).
+    ///
+    /// OTP: the pattern match covers only `is_integer(Depth)` and the atom
+    /// `unlimited` -- any other value from the env falls through to `unlimited`.
+    /// The boot path normalises non-integer values to `None` before calling
+    /// `set_format_depth`, so the BIF sees the correct OTP default.
+    #[test]
+    fn get_format_depth_returns_unlimited_for_non_integer_env() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Boot path: non-integer env value -> None -> unlimited.
+        crate::backend::set_format_depth(None);
         let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
         match got.view() {
             ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),

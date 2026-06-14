@@ -1328,10 +1328,6 @@ direction already settled.
 - **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
   `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
   overload-protection supervision in the scheduler/boot substrate.
-- **`error_logger:get_format_depth/0` should read kernel env** (LOW -- deprecated
-  since OTP 21). Hardcodes `unlimited`; OTP reads `application:get_env(kernel,
-  error_logger_format_depth)` and returns `max(10, Depth)`. Needs ETS access
-  from the native BIF surface.
 
 ### Test-infra + oracle discipline (ADR 0008)
 

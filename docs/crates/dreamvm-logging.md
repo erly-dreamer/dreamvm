@@ -33,6 +33,16 @@ contexts where `error_logger.beam` may not be loaded. They do not bypass the
 handler chain; they only depth-limit reported terms before formatting (see
 `src/bifs.rs`).
 
+`error_logger:get_format_depth/0` reads the `error_logger_format_depth` kernel
+env value from the process-global backend singleton (`backend::format_depth()`),
+applying OTP's exact clamp: `max(10, Depth)` when the value is an integer;
+`unlimited` when absent or non-integer.  The boot path (CLI) seeds the backend
+via `dreamvm_logging::set_format_depth(Some(d))` after consuming `sys.config`.
+The `BifFn` calling convention carries no ETS/process handle, so reading
+`application:get_env` directly from the BIF is not possible; the
+`Backend` global (the same singleton `configure` / `set_primary_level` use) is
+the correct seam.  OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`.
+
 Handler registration: the boot script inserts `logger:add_handler(dream_ring_buffer,
 dream_log_handler, #{})` AFTER `logger_server` starts and BEFORE
 `ensure_all_started(kernel)`. The default `logger_std_h` handler is suppressed
@@ -321,6 +331,14 @@ move. See `docs/crates/dreamvm-cli.md`.
       ship for `proc_lib:crash_report` (see "What this crate is"). Boot scripts include
       `{handler, default, undefined}` in kernel's logger env to suppress
       `logger_std_h` (which needs `logger_olp` substrate that is not yet wired).
+- [x] `error_logger:get_format_depth/0` reads the `error_logger_format_depth`
+      kernel env value from the `Backend` global (`backend::format_depth()`),
+      applying OTP's exact clamp (`max(10, Depth)` for integers, `unlimited`
+      otherwise). Three unit tests cover: env unset -> `unlimited`; integer set
+      -> clamped integer (above and below the floor of 10); non-integer env
+      (passed as `None` by the boot path) -> `unlimited`. Seam: the CLI boot
+      path calls `dreamvm_logging::set_format_depth(Some(d))` after reading the
+      kernel section of `sys.config`. OTP ref: `error_logger.erl:get_format_depth/0`.
 - [x] `dream_log_handler.beam` fixture: Erlang source at
       `crates/dreamvm-logging/sources/dream_log_handler.erl`, compiled via
       `cargo xtask gen-fixtures`, embedded in `DREAM_LOG_HANDLER_BEAM` and

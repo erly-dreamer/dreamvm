@@ -82,7 +82,7 @@ pub mod rolling;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 
 // Re-export the operator-facing surface: subscriber init, ring read, config.
-pub use backend::{configure, recent_events, set_primary_level};
+pub use backend::{configure, recent_events, set_format_depth, set_primary_level};
 // Re-export the crashdump surface (Z2): the model + writer/reader/JSON render
 // that `dreamvm-cli`'s `crashdump` subcommand consumes.
 pub use boot_preamble::make_logger_preamble;
