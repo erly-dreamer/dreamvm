@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+#
+# soak.sh -- DREAM stress / soak empirical loop (backlog section 11).
+#
+# WHAT THIS IS
+#   Runs DREAM under sustained, varied churn on the shipped flip-ON default
+#   build and surfaces stability / correctness defects that only appear under
+#   load: memory leaks, GC corruption, lost messages, lost DOWN/EXIT signals,
+#   scheduler wedges, process-table leaks.  It is the empirical companion to
+#   `docs/process/stress-soak-plan.md` (which targets a full Phoenix cluster);
+#   this script exercises the VM core directly via committed `.beam` fixtures
+#   through the headless `dream run` path, so it runs in minutes and needs no
+#   cluster.
+#
+# WORKLOADS (all committed `.beam` fixtures, same input on DREAM and OTP)
+#   1. spawn churn      soak_spawn_churn:run/2  -- millions of short-lived
+#                       spawn_monitor children; checks DOWN delivery + process
+#                       table returns to baseline (no zombie leak).
+#   2. mailbox flood    soak_mailbox:run/2      -- many-to-one message flood;
+#                       checks no message loss + per-sender FIFO ordering.
+#   3. ETS churn        soak_ets_churn:run/2    -- bounded set/ordered_set/bag
+#                       insert/delete/lookup churn; checks round-trip integrity
+#                       + bounded residency (no leaked tuples).
+#   4. GC churn         soak_gc_churn:run/2     -- build + discard large
+#                       lists/maps/binaries; checks data integrity across many
+#                       collections + that GC actually fired.
+#
+# CORRECTNESS DISCIPLINE (ADR 0008 / BEAM-compat)
+#   Each workload's return value is a deterministic anchor.  The script runs
+#   the SAME fixture + args on the mise-pinned OTP `erl` and asserts DREAM's
+#   output matches, except for fields documented as VM-internal (the GC count
+#   delta and process-count drift transient -- see per-workload notes).  A
+#   mismatch is a CORRECTNESS defect; a non-zero exit / hang / abort is a
+#   STABILITY defect.  Both are reported loud.
+#
+# LEAK DETECTION
+#   For each workload the script runs the fixture at scale REPEATS times back
+#   to back in a SINGLE long-lived VM is not possible (`dream run` is one MFA
+#   per process), so leak detection samples peak RSS (VmHWM) at an increasing
+#   problem size: if per-unit RSS is flat across the size ladder the VM is
+#   reclaiming; if it grows super-linearly that is a leak.  Within a single
+#   run, RSS is sampled on a fixed interval to /proc/<pid>/status (VmRSS), and
+#   the max is reported.
+#
+# USAGE
+#   scripts/soak.sh                 # build (if needed) + run all workloads
+#   SCALE=quick scripts/soak.sh     # fast smoke (small N)
+#   SCALE=full  scripts/soak.sh     # heavier churn (default)
+#   DREAM_BIN=/path/to/dreamvm-cli scripts/soak.sh
+#
+# ENV OVERRIDES
+#   SCALE      quick | full (default full).
+#   DREAM_BIN  path to release dreamvm-cli (default: build it).
+#   FIXTURES   dir holding the committed `.beam` fixtures.
+#
+# EXIT STATUS
+#   0   all workloads passed (correct output, clean exit, no leak signal).
+#   1   setup failure (toolchain / build / missing fixture).
+#   2   one or more workloads surfaced a defect (mismatch / crash / leak).
+#
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCALE="${SCALE:-full}"
+FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
+
+fail() { echo "soak: $*" >&2; exit 1; }
+
+command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the pinned erl)"
+mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
+[ -d "$FIXTURES" ] || fail "fixtures dir not found: $FIXTURES"
+[ -f /proc/self/status ] || fail "/proc/self/status not readable -- harness requires Linux"
+
+# Resolve / build the DREAM release binary.
+if [ -n "${DREAM_BIN:-}" ]; then
+  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
+else
+  echo "soak: building release dreamvm-cli (cold build can take a minute)..." >&2
+  ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
+    || fail "release build of dreamvm-cli failed"
+  TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+fi
+
+OTP_REL="$(mise exec -- erl -noshell -eval \
+  'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
+
+# Scale parameters.  `full` is sized to push real churn (millions of spawns,
+# hundreds of thousands of messages) while staying within a few minutes and a
+# considerate memory footprint.
+if [ "$SCALE" = quick ]; then
+  SPAWN_BATCHES=20;  SPAWN_PER=200      # 4k spawns
+  MBOX_PROD=20;      MBOX_PER=2000      # 40k messages
+  ETS_ROUNDS=20;     ETS_KEYS=500       # 30k ops/table
+  GC_ROUNDS=20;      GC_SIZE=2000
+  LADDER="200 400"                      # leak-ladder spawn batch sizes
+else
+  SPAWN_BATCHES=200; SPAWN_PER=500      # 100k spawns per run
+  MBOX_PROD=50;      MBOX_PER=5000      # 250k messages
+  ETS_ROUNDS=200;    ETS_KEYS=1000      # 600k ops/table
+  GC_ROUNDS=300;     GC_SIZE=4000
+  LADDER="500 1000 2000"                # leak-ladder spawn batch sizes
+fi
+
+PASS=0; FAIL=0
+note_pass() { echo "  RESULT: PASS -- $*"; PASS=$((PASS+1)); }
+note_fail() { echo "  RESULT: FAIL -- $*" >&2; FAIL=$((FAIL+1)); }
+
+# ---------------------------------------------------------------------------
+# run_dream FIXTURE MFA ARGS...  -> sets DREAM_OUT, DREAM_RC, DREAM_RSS_KB
+#   Backgrounds the VM, samples VmRSS to peak while it runs, captures output.
+# ---------------------------------------------------------------------------
+run_dream() {
+  local beam="$1"; local mfa="$2"; shift 2
+  local out; out=$(mktemp)
+  "$DREAM_BIN" run "$beam" "$mfa" "$@" >"$out" 2>&1 &
+  local pid=$!
+  local peak=0
+  while kill -0 "$pid" 2>/dev/null; do
+    local rss
+    rss=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null)
+    if [ -n "$rss" ] && [ "$rss" -gt "$peak" ] 2>/dev/null; then peak=$rss; fi
+    sleep 0.05
+  done
+  wait "$pid"; DREAM_RC=$?
+  DREAM_OUT=$(cat "$out"); rm -f "$out"
+  DREAM_RSS_KB=$peak
+}
+
+# run_otp FIXTURE_STEM MFA_CALL  -> sets OTP_OUT
+run_otp() {
+  local stem="$1"; local call="$2"
+  OTP_OUT=$(mise exec -- erl -noshell -pa "$FIXTURES" \
+    -eval "io:format(\"~p\", [$call]), halt()." 2>&1)
+}
+
+echo
+echo "soak: DREAM stress/soak loop (flip-ON default build)"
+echo "  bin      : $DREAM_BIN"
+echo "  erl      : mise OTP $OTP_REL"
+echo "  fixtures : $FIXTURES"
+echo "  scale    : $SCALE"
+echo "  host     : $(uname -sm), $(nproc) CPUs"
+echo
+
+# ===========================================================================
+# 1. SPAWN CHURN
+# ===========================================================================
+echo "[1] spawn churn -- soak_spawn_churn:run($SPAWN_BATCHES, $SPAWN_PER)"
+echo "    ($((SPAWN_BATCHES*SPAWN_PER)) short-lived spawn_monitor children)"
+run_dream "$FIXTURES/soak_spawn_churn.beam" 'soak_spawn_churn:run/2' "$SPAWN_BATCHES" "$SPAWN_PER"
+run_otp soak_spawn_churn "soak_spawn_churn:run($SPAWN_BATCHES, $SPAWN_PER)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "spawn churn: DREAM exited rc=$DREAM_RC (abort/crash) -- $DREAM_OUT"
+elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
+  note_pass "spawn churn: DOWN count + process-drift match OTP exactly ($DREAM_OUT)"
+else
+  note_fail "spawn churn: output mismatch vs OTP. DREAM=$DREAM_OUT OTP=$OTP_OUT"
+fi
+echo
+
+# ===========================================================================
+# 2. MAILBOX FLOOD
+# ===========================================================================
+echo "[2] mailbox flood -- soak_mailbox:run($MBOX_PROD, $MBOX_PER)"
+echo "    ($((MBOX_PROD*MBOX_PER)) messages many-to-one, FIFO checked)"
+run_dream "$FIXTURES/soak_mailbox.beam" 'soak_mailbox:run/2' "$MBOX_PROD" "$MBOX_PER"
+run_otp soak_mailbox "soak_mailbox:run($MBOX_PROD, $MBOX_PER)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "mailbox flood: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
+elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
+  note_pass "mailbox flood: no message loss + FIFO held, matches OTP ($DREAM_OUT)"
+else
+  note_fail "mailbox flood: output mismatch vs OTP. DREAM=$DREAM_OUT OTP=$OTP_OUT"
+fi
+echo
+
+# ===========================================================================
+# 3. ETS CHURN
+# ===========================================================================
+echo "[3] ETS churn -- soak_ets_churn:run($ETS_ROUNDS, $ETS_KEYS)"
+echo "    ($((ETS_ROUNDS*ETS_KEYS)) ops/table over set/ordered_set/bag)"
+run_dream "$FIXTURES/soak_ets_churn.beam" 'soak_ets_churn:run/2' "$ETS_ROUNDS" "$ETS_KEYS"
+run_otp soak_ets_churn "soak_ets_churn:run($ETS_ROUNDS, $ETS_KEYS)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "ETS churn: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
+elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
+  note_pass "ETS churn: checksum + bounded residency match OTP ($DREAM_OUT)"
+else
+  note_fail "ETS churn: output mismatch vs OTP. DREAM=$DREAM_OUT OTP=$OTP_OUT"
+fi
+echo
+
+# ===========================================================================
+# 4. GC CHURN
+#   GcDelta (the minor_gcs count) is VM-internal and need not match OTP; we
+#   assert the CHECKSUM matches (data integrity across GC) and GcDelta > 0
+#   (GC actually fired).  So we compare the leading {ok, Checksum, _} prefix.
+# ===========================================================================
+echo "[4] GC churn -- soak_gc_churn:run($GC_ROUNDS, $GC_SIZE)"
+echo "    (build + discard large list/map/binary each round; many collections)"
+run_dream "$FIXTURES/soak_gc_churn.beam" 'soak_gc_churn:run/2' "$GC_ROUNDS" "$GC_SIZE"
+run_otp soak_gc_churn "soak_gc_churn:run($GC_ROUNDS, $GC_SIZE)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+# Extract checksum (2nd element) and GcDelta (3rd) from {ok,Checksum,GcDelta}.
+DREAM_CK=$(echo "$DREAM_OUT" | sed -nE 's/^\{ok,([0-9]+),([0-9-]+)\}$/\1/p')
+OTP_CK=$(echo "$OTP_OUT"   | sed -nE 's/^\{ok,([0-9]+),([0-9-]+)\}$/\1/p')
+DREAM_GC=$(echo "$DREAM_OUT" | sed -nE 's/^\{ok,([0-9]+),([0-9-]+)\}$/\2/p')
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "GC churn: DREAM exited rc=$DREAM_RC (arena UAF / abort?) -- $DREAM_OUT"
+elif [ -z "$DREAM_CK" ] || [ "$DREAM_CK" != "$OTP_CK" ]; then
+  note_fail "GC churn: checksum mismatch (corruption across GC). DREAM=$DREAM_OUT OTP=$OTP_OUT"
+elif [ -z "$DREAM_GC" ] || [ "$DREAM_GC" -le 0 ] 2>/dev/null; then
+  note_fail "GC churn: GcDelta=$DREAM_GC -- no collection fired during the run"
+else
+  note_pass "GC churn: checksum matches OTP across $DREAM_GC collections ($DREAM_CK)"
+fi
+echo
+
+# ===========================================================================
+# 5. SPAWN LEAK LADDER -- per-process RSS slope across an increasing burst.
+#   A flat per-process marginal across the ladder = reclaiming correctly; a
+#   growing marginal = leak.  We measure peak RSS holding N idle processes
+#   (spawn_idle), then the marginal kB/proc; the ladder should be ~constant.
+# ===========================================================================
+echo "[5] spawn leak ladder -- spawn_idle peak RSS marginal across ladder"
+declare -A LADDER_RSS
+BASE_RSS=0
+run_dream "$FIXTURES/spawn_idle.beam" 'spawn_idle:run/2' 0 1500
+BASE_RSS=$DREAM_RSS_KB
+echo "    N=0 baseline peakRSS=${BASE_RSS}kB"
+LEAK_FAIL=0
+PREV_MARG=""
+for N in $LADDER; do
+  run_dream "$FIXTURES/spawn_idle.beam" 'spawn_idle:run/2' "$N" 1500
+  if [ "$DREAM_RC" -ne 0 ]; then
+    note_fail "leak ladder: spawn_idle N=$N exited rc=$DREAM_RC -- $DREAM_OUT"
+    LEAK_FAIL=1; break
+  fi
+  MARG=$(awk -v r="$DREAM_RSS_KB" -v b="$BASE_RSS" -v n="$N" 'BEGIN{printf "%.2f",(r-b)/n}')
+  echo "    N=$N peakRSS=${DREAM_RSS_KB}kB  marginal=${MARG}kB/proc"
+  if [ -n "$PREV_MARG" ]; then
+    # Flag if the marginal grew by >50% step-to-step (super-linear = leak).
+    GROWN=$(awk -v c="$MARG" -v p="$PREV_MARG" 'BEGIN{print (p>0 && c>1.5*p)?1:0}')
+    if [ "$GROWN" = 1 ]; then
+      note_fail "leak ladder: per-proc marginal jumped ${PREV_MARG}->${MARG} kB/proc (super-linear; possible leak)"
+      LEAK_FAIL=1
+    fi
+  fi
+  PREV_MARG=$MARG
+done
+[ "$LEAK_FAIL" = 0 ] && note_pass "spawn leak ladder: per-proc marginal stable across ladder (no leak signal)"
+echo
+
+# ===========================================================================
+# Verdict.
+# ===========================================================================
+echo "soak: SUMMARY -- $PASS passed, $FAIL failed"
+if [ "$FAIL" -eq 0 ]; then
+  echo "soak: VERDICT -- CLEAN. Runtime stable under sustained churn; correctness matches OTP."
+  exit 0
+else
+  echo "soak: VERDICT -- $FAIL DEFECT(S) surfaced. See FAIL lines above for repros." >&2
+  exit 2
+fi

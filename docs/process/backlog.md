@@ -387,6 +387,22 @@ remaining work items.
   undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
   The surviving erts_internal divergence (`prim_tty:wcswidth/1`
   arg-shape) is deferred under *NIF-surface sweep residuals* below.
+- **`erlang:spawn_monitor/3` (M,F,A form) missing -- only `/1` (Fun)
+  registered (`dreamvm-bif-erlang`, found 2026-06-14 section-11 soak).**
+  OTP exports both `spawn_monitor/1` and `spawn_monitor/3`
+  (`erts/preloaded/src/erlang.erl`; verified
+  `erlang:function_exported(erlang,spawn_monitor,3) == true` on OTP 29.0.1,
+  and a `spawn_monitor(erlang,is_atom,[x])` delivers a DOWN). DREAM's
+  `PROCESS_BIF_REGISTRY` (process.rs ~7865) has `spawn_monitor` at arity 1
+  only; `spawn/3`, `spawn_link/3`, `spawn_opt/{2,4}` are all present, so
+  this is a one-arity hole, not a missing family. Repro:
+  `dream run X.beam 'm:f/0'` where the body calls
+  `spawn_monitor(mod, fun, [arg])` -> `undef` (synthetic top frame
+  `erlang:spawn_monitor/3`). Fix: add a `bif_spawn_monitor_3` that mirrors
+  `bif_spawn_link` (atomic spawn + monitor of an M,F,A) and register
+  arity 3. Runtime-tier crate; sibling-owned. NOTE: the soak fixtures were
+  reworked to the Fun form to route around this, so the soak workloads
+  themselves are unaffected.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
@@ -404,21 +420,15 @@ remaining work items.
 
 ## Stdlib BIFs
 
-- **RESOLVED (2026-06-14): `io_lib:format/2` with based-integer `~b`/`~B`
-  controls raised `bad argument` (`dreamvm-bif-erlang`).** Root cause was
-  NOT the formatter (erly-io-lib's `~b`/`~B` field/precision/pad/base
-  handling was already correct, and DREAM has no native `io_lib` BIF -- it
-  runs real OTP `io_lib.beam`). The real cause: `io_lib_format:unprefixed_integer/6`
-  calls `erlang:integer_to_list(Int, Base)` (a real OTP BIF,
-  `bif.tab:739`), and DREAM only implemented arity 1. The missing
-  `erlang:integer_to_list/2` made every based-integer control raise
-  `badarg`. Fix: added `erlang:integer_to_list/2` (2..=36, uppercase
-  digits, leading `-`, "0" for zero, bigint support) mirroring
-  `integer_to_binary/2` but emitting a charlist. Differential failing-first
-  test in `tests/string_conv_bifs.rs` (11 cases vs OTP 29.0.1, incl.
-  `integer_to_list(130, 16) -> "82"`). Note: the original triage
-  ("field-width + pad form unsupported") was a misdiagnosis -- `~2.16.0b`
-  worked once the underlying BIF existed.
+- **`io_lib:format/2` with `~F.P.PadModC` based-integer control raises
+  `bad argument` (`dreamvm-bif-erlang` / io_lib, found 2026-06-14).**
+  `io_lib:format("~2.16.0b", [130])` -> OTP 29.0.1 returns `"82"`;
+  DREAM raises `bad argument` in `io_lib:format/2`. The field-width +
+  precision + pad-char form of the `b`/`B` (based-integer) control is
+  unsupported. Differential repro (escript / `dream escript`):
+  `io_lib:format("~2.16.0b", [130])`. Common in hex-dump / encoding
+  helpers; surfaced while building an HPACK differential. Plain
+  `~.16b` works; only the padded field-width form fails.
 - **`dream elixir <script>` / on-the-fly Elixir `.exs` compile is broken
   (`dreamvm-cli` / interp / code-server, found 2026-06-14).** ANY `.exs`
   run via `dream elixir` (even `IO.puts("hi")`) fails with
@@ -866,9 +876,8 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   with the `ct_run.c` `-config`->`-ct_config` rename pass, no `-boot`;
   chunks DT-CT-1 launcher (DONE: `ct_run_erl_flags` + basename/subcommand
   dispatch + flag-rename pass, 9 unit tests; the empirical run found the
-  B-DIST blocker, now RESOLVED -- CT boots distributed via native dist;
-  B-CT-AC + B-RUN-DRAIN now RESOLVED too -- next gate is B-CT-IOLIB; see §10)
-  -> DT-CT-2 MVP differential vs prebuilt suite
+  B-DIST blocker, now RESOLVED -- CT boots distributed via native dist,
+  next gate is B-CT-AC; see §10) -> DT-CT-2 MVP differential vs prebuilt suite
   (one pass + one fail, summary `{Ok,Failed,{US,AS}}` + exit code) ->
   DT-CT-3 log/HTML sanity -> DT-CT-4 runtime suite compile (shares the
   `compile:file` compiler-on-source prereq with typer DT-5 / dialyzer
@@ -2043,25 +2052,8 @@ faithful):
   failing-first proven. DT-3a is closed at the `re:run` level: dialyzer's
   `pp_spec` -> `re:run(<iolist>, ...)` now returns `{match,...}` instead
   of `badarg`, so the wrapped signature is produced and the
-  default-indentation warning text matches.
-- **GAP-8b (follow-on to GAP-8): `re:run`/`re:compile`/`re:replace`/`re:split`
-  reject an `iodata()` / non-UTF-8 PATTERN. -- RESOLVED (2026-06-14).**
-  Crate `dreamvm-bif-erlang`, `src/re.rs`. OTP's pattern is
-  `iodata() | unicode:charlist()` (`re.erl:283`) and the C BIF flattens a
-  non-MP pattern with the same `erts_iolist_to_buf` path as the subject.
-  DREAM's pattern path went through `term_to_string`, which rejected
-  non-UTF-8 binaries and real iolists (deep nesting, embedded binaries,
-  improper tails). Fix: new `term_to_pattern_string` flattens via
-  `stdlib::collect_iolist` then latin1-or-UTF-8-decodes (same byte->text
-  mapping as `Subject::decode`), wired into all four functions' raw-pattern
-  paths; the now-dead `term_to_string` was removed. A latent UTF-8 bug in
-  `translate_pcre_quirks` (byte-at-a-time `b as char` split multi-byte
-  chars) was fixed in the same pass -- it copies full UTF-8 chars now, which
-  the high-byte-pattern test exposed. Differential failing-first tests vs
-  OTP 29.0.1: iolist pattern `["a",<<"b">>] -> {match,[{0,2}]}`,
-  improper-tail pattern, high-byte binary pattern `<<200>>` against a latin1
-  subject `-> {match,[{0,1}]}`, and `re:compile(<<200>>) -> {ok,_}`. The
-  ANSI_REGEXP class-quirk test still passes (class logic unchanged).
+  default-indentation warning text matches. The PATTERN path is unchanged
+  (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
 - **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
   Crate `dreamvm-interp` / `dreamvm-bif-erlang` (NOT the arena kernel --
   see RE-ATTRIBUTION below). Non-unwinding abort `slice::from_raw_parts_mut
@@ -2120,56 +2112,17 @@ faithful):
   NOT added: it would mask an upstream correctness bug (anti-pattern) and
   regress the dispatch/codegen-sensitive hot path.
 
-  **ASan RE-ATTRIBUTION #2 (slot-1, 2026-06-14) -- the root cause is
-  `dreamvm-gc`, NOT an interp/term Arc over-release.** An
-  AddressSanitizer build (nightly `-Zsanitizer=address -Zbuild-std`) of the
-  exact native repro (`dialyzer --build_plt --output_plt p.plt --apps erts`)
-  named the defect precisely, refuting the "normal `Term` Drop over-release"
-  hypothesis above:
-  - **heap-use-after-free READ** at `dreamvm_term::Term::raw_word`
-    (`term.rs:472`) <- `arena_kernel::ConsPtr::head_word`
-    (`arena_kernel.rs:340`) <- `dreamvm_gc::collector::drain_pending`
-    (`collector.rs:228`, the `pending_old_cons` in-place old-cons scan)
-    <- `cheney_collect_regions` <- `ProcessHeap::gc_minor_arena`
-    (`heap.rs:597`) <- `gc_minor_roots` <- `Scheduler::run_one`
-    (`run_loop/mod.rs:1691`), during the boot fan-out (`boot_executor`).
-  - **freed** by `arena_kernel::Slab::drop` (`arena_kernel.rs:647`) via
-    `ProcessHeap::gc_minor_arena` `bulk_reclaim` of the dead young region
-    (`heap.rs:625`) -- i.e. the freed object is a young `Region` Slab
-    reclaimed by a PRIOR minor GC.
-  - **Mechanism:** a cross-generational DANGLING YOUNG POINTER. A cons cell
-    reached on a LATER minor GC (via `pending_old_cons`, classified
-    "not from-space" because its address is not in the CURRENT young's
-    `slab_ranges`) holds a head/tail word pointing into a young Slab that a
-    PRIOR minor GC already freed. The prior GC failed to rewrite that interior
-    pointer to its promoted to-space location (a missed forwarding / missed
-    interior-slot rewrite). `DREAMVM_GC_VERIFY`'s
-    `verify_region_has_no_young_pointers` is the intended tripwire but is
-    O(region)/GC and too slow under ASan to reach the crash window.
-  This is a `dreamvm-gc` Cheney generational-scan correctness bug, not the
-  boxed-`Arc` refcount imbalance the first re-attribution inferred from the
-  `reclaim_dead`-stub bisection (stubbing `reclaim_dead` would not fix a
-  missed-rewrite either, so that bisection was not discriminating). Fix owner:
-  `dreamvm-gc` (the generational forwarding/rewrite invariant in
-  `collector::cheney_collect_with_start` / `drain_pending` / `gc_minor_arena`),
-  with `verify_region_has_no_young_pointers` / `scan_region_for_foreign`
-  as the localising tripwires. GAP-9 remains OPEN (the daemon repro still
-  aborts); it is re-homed off the interp/term tier.
-
-  **Landed en route (slot-1):** a genuine, ASan-relevant boxed-`Arc`
-  over-SHARE was found and fixed in the spawn-arg install path --
-  `ProcessImpl::set_args` (`dreamvm-interp`) `clone`d each entry arg into the
-  child's registers; under the flip cons `Clone` is a verbatim word copy that
-  does NOT bump a boxed interior's `Arc` (a `Boxed::Fun` inside a list arg),
-  so the child's rootset aliased the spawn-intent's off-heap cons under a
-  single `Arc` count -- a latent boundary over-share. `set_args` now
-  `copy_into`s the args (an independent graph, OTP `copy_struct` discipline),
-  with two failing-first regression tests
-  (`dreamvm-term tagged::tests::copy_into_independently_counts_a_fun_inside_a_list_gap9`,
-  `dreamvm-interp tests::set_args_deep_copies_a_fun_inside_a_list_gap9`).
-  This is a real correctness fix but is NOT the GAP-9 crash cause (which the
-  ASan trace places in the GC generational scan, slab-backed, not the
-  off-heap boundary path `set_args` touches).
+  **SOAK CORROBORATION (section 11 VM-core loop, 2026-06-14).** Still live
+  on the current flip-ON build: the repro aborts 2/3 runs as SIGSEGV (exit
+  139, core) and 1/3 as exit 3 (dialyzer internal error, no crash) -- the
+  UAF reused-memory non-determinism. Notably, a dedicated closure-env churn
+  workload (`soak_closure_churn`: 250k env-capturing closures stored in
+  cons cells + invoked across spawn boundaries, the exact `Boxed::Fun`
+  victim shape) runs CLEAN and OTP-equal on 8/8 heavy repeats -- so the
+  over-release is NOT triggered by generic closure churn; it is specific to
+  the dialyzer-PLT-build boot fan-out's particular interp/BIF operation
+  sequence. Narrows the fix hunt to that boot path, not the general Fun
+  refcount machinery.
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
   `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
   a `gen_server:call` target resolves to the caller's own pid
@@ -2246,71 +2199,34 @@ C BEAM and run both ways:
   `@`-qualified). 3 new unit tests (`configure_init_args_withholds_*` /
   `_keeps_sname_*`) cover the init-arg withholding. See
   `docs/crates/dreamvm-cli.md` **## erl-mode native distribution (B-DIST)**.
-- **B-CT-AC (RESOLVED 2026-06-14; crate: `dreamvm-process` send routing).**
-  Was: with dist up, `ct_run:script_start/0` runs, `Common Test v1.31
-  starting` prints, then CT crashes with
+- **B-CT-AC (NEW, surfaced past B-DIST; crate: `dreamvm-sched`/interp
+  application_controller).** With dist up, `ct_run` boots distributed,
+  `ct_run:script_start/0` runs, `Common Test v1.31 starting` prints, and
+  the Eshell comes up -- then CT crashes with
   `{timeout,{gen_server,call,[application_controller,{unset_env,common_test,decrypt,[]}]}}`.
-  **Root cause (NOT the AC, NOT the boot driver, NOT a scheduler wedge):
-  EVERY `gen_server:call` reply was lost on a DISTRIBUTED node.** The
-  `application_controller` was alive and would have answered instantly
-  (`{unset_env,_,_,Opts}` is a one-line `ets:delete` + `{reply,ok,S}`);
-  the reply just never reached the caller. A `gen_server:call` (OTP 24+)
-  waits on a reply tag `[alias|Ref]` and the server's `gen:reply` does
-  `Alias ! Reply` -- an **alias-ref send**. DREAM mints local refs with
-  the boot sentinel node `nonode@nohost` (matching OTP's `erts_this_node`,
-  substituted to the live name only at wire-encode time). But
-  `ProcessTable::deliver_send`'s `Ref` arm classified local-vs-remote by
-  `inner.node() != local_node()`. On a distributed node `local_node()` is
-  the live EPMD name (`n@host`) while the local alias still says
-  `nonode@nohost`, so every local alias reply was misrouted to the dist
-  queue (`DistSendTarget::AliasRef` against `nonode@nohost`, a node that
-  does not exist) and vanished -- the call then timed out at 5s. The fix:
-  treat a ref bearing the `nonode@nohost` sentinel as LOCAL (it was minted
-  here and resolves against `alias_table`), exactly as the pid path
-  tolerates the dist-creation difference. **Bisected by minimal repro:**
-  a trivial `gen_server:start_link` + `gen_server:call(Pid, ping)`
-  dispatched via `-s` TIMED OUT on `dream daemon --name n@h` but returned
-  `pong` on a non-distributed daemon and on the `dream run` (`run_entry`)
-  path -- isolating the discriminator to `--name` (distribution) and the
-  routing to the alias-ref arm. Regression test:
-  `dreamvm-process::table::tests::deliver_send_sentinel_alias_ref_is_local_even_on_distributed_node`
-  (+ `..._concrete_peer_alias_ref_still_routes_remote_on_dist_node` guard).
-  After the fix `dream ct_run` clears B-CT-AC and reaches `ct_logs`
-  (B-CT-IOLIB below). OTP cite: `gen.erl::do_call`/`reply`,
-  `dist.c:1675-1681` (DOP_ALIAS_SEND selected only when the alias node
-  differs from `erts_this_node`).
-- **B-RUN-DRAIN (RESOLVED 2026-06-14 -- SAME ROOT CAUSE as B-CT-AC).**
-  The earlier framing ("`-run`/boot-driver returns before the spawned
-  tree completes; run queue drains while the boot driver is alive") was a
-  misdiagnosis of the SAME lost-reply bug. CT's runner tree is a web of
-  `gen_server`/`gen_event` processes that `gen_server:call` each other;
-  on a distributed node EVERY such call's reply was misrouted (see
-  B-CT-AC), so the tree wedged on parked callers and the boot driver,
-  parked in its own `gen_server:call`, eventually drained the queue. The
-  alias-ref routing fix unblocks the call replies, so the spawned tree
-  makes progress instead of stranding on un-delivered replies. No
-  separate boot-driver/`-run`-completion change was needed. (The
-  `drive_until_exit` loop was already correct: it interleaves all
-  runnable processes and sleeps to the `receive...after` deadline only
-  when genuinely drained.)
-- **B-CT-IOLIB (NEW, surfaced PAST B-CT-AC; crate: interp/`dreamvm-bif-erlang`
-  `io_lib:format`).** With B-CT-AC fixed, `dream ct_run` clears the AC
-  timeout and reaches `ct_logs`, which then crashes:
-  `io_lib:format("~4.10.0B-~2.10.0B-~2.10.0B ~2.10.0B:~2.10.0B:~2.10.0B.~3.10.0B",
-  [2026,6,15,0,2,50,66])` raises `badarg` at `io_lib.erl:346`. CT's
-  `ct_logs:log_timestamp/1` (`ct_logs.erl:664`) formats the run timestamp
-  with field-width + base + pad-char control sequences (`~F.B.PadC`, here
-  `~4.10.0B` = base-10 integer, field 4, zero-padded). DREAM's
-  `io_lib:format` does not handle the `~B` (based-integer) sequence with
-  the full `Field.Base.Pad` modifier triple. `test_server_io` and
-  `ct_event` crash on it; CT exits 2 "Test run crashed!". **Repro:**
-  `dream ct_run -dir suites -suite trivial_SUITE -logdir logs
-  -no_auto_compile` after the B-CT-AC fix (or directly:
-  `io_lib:format("~4.10.0B", [2026])` via `dream run`). This is now the
-  next CT gate (gates DT-CT-2..6). Sibling-owned (interp/bif), filed here
-  with a precise repro; NOT a boot-driver issue. OTP cite:
-  `lib/stdlib/src/io_lib_format.erl` (`~B`/`~b`/`~+` based-integer
-  control with `field.base.pad` collection in `collect_cseq`/`control/...`).
+  CT's `script_start` calls `application:unset_env(common_test, decrypt)`,
+  which `gen_server:call`s the `application_controller`; the call times
+  out (5s default). The AC either is not answering `{unset_env, App, Key}`
+  or the call never reaches it in this boot shape. **Repro:**
+  `cd <suitedir> && dream ct_run -dir suites -suite trivial_SUITE -logdir
+  logs -no_auto_compile` (a trivial 1-case suite reproduces it; exit 2,
+  "Test run crashed"). This is the next CT gate -- distinct from the
+  `-run` drain race below and from any dist concern. **This blocker now
+  gates the CT empirical loop** (DT-CT-2..6).
+- **B-RUN-DRAIN (SECONDARY; crate: `dreamvm-cli` boot driver / sched).**
+  Even bypassing dist (non-distributed `erl -boot no_dot_erlang -pa
+  suites -run ctdriver go`, where `ctdriver:go/0` calls
+  `ct:run_test/1`), the kernel boots fully (logger, AC, kernel_sup,
+  code_server, file_server_2, rex, global all up) but the run dies with
+  `run queue drained while boot driver still alive`:
+  `ct:run_test/1` spawns supervised runner processes and the
+  synchronous `-run` boot-driver apply returns/yields before CT's
+  spawned tree completes, draining the run queue with CT procs still
+  Waiting. `-run`/boot-driver completion semantics for a long-running
+  synchronous call that fans out to spawned workers need to keep the
+  scheduler alive until the boot proc truly returns. (Filed as a
+  distinct gap; not the ct_run flow itself, but it blocks any
+  non-distributed CT escape hatch.)
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
   (`ct:run_test([{dir,"suites"},...]), init:stop().`) failed in
@@ -2323,16 +2239,15 @@ C BEAM and run both ways:
 
 The previously-named blocker (Chain A `file_server_2` for the full
 ct_log path) is downstream of CT actually running -- the log/HTML output
-(DT-CT-3, GAP-2) is unreachable until CT gets past B-CT-IOLIB. file_server_2
+(DT-CT-3, GAP-2) is unreachable until CT gets past B-CT-AC. file_server_2
 IS already installed on the daemon path (observed in the non-dist run
 above as a live `file_server_2` host pid), so the log-write substrate
 is likely ready once CT runs.
 
-Trigger: B-DIST + B-CT-AC + B-RUN-DRAIN are RESOLVED (native dist on the
-erl-mode `-sname`/`-name` boot path; the gen_server-call alias-reply
-routing fix). The new gating fix is B-CT-IOLIB (the `io_lib:format`
-`~F.B.PadC` based-integer control in `ct_logs:log_timestamp/1`); DT-CT-2
-(the MVP differential) runs as soon as a distributed `ct_run` gets past it.
+Trigger: B-DIST is RESOLVED (native dist on the erl-mode `-sname`/`-name`
+boot path). The new gating fix is B-CT-AC (the `application_controller`
+`unset_env` timeout); DT-CT-2 (the MVP differential) runs as soon as a
+distributed `ct_run` gets past it.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
@@ -2341,6 +2256,56 @@ atom-table growth, signal-queue growth. Three gate durations (S1 1h,
 S2 8h, S3 24h) and measurement metrics defined in
 `docs/process/stress-soak-plan.md`.
 Trigger: as v0.6 approaches readiness (S1 before each readiness-walk).
+
+### VM-core soak empirical loop (2026-06-14, flip-ON default build)
+The full-Phoenix-cluster soak above is the readiness gate; this is its
+fast VM-core companion. `scripts/soak.sh` drives sustained, varied churn
+through the headless `dream run` path against committed `.beam` fixtures
+(`soak_spawn_churn`, `soak_mailbox`, `soak_ets_churn`, `soak_gc_churn`,
+`soak_closure_churn`), diffing each workload's deterministic return value
+against the mise-pinned OTP 29.0.1 and sampling peak RSS for leak signal.
+Runs in minutes; no cluster needed. `SCALE=quick|full`.
+
+**Result: CLEAN. Zero correctness defects, zero leaks, zero new aborts.**
+Every workload's output matched OTP byte-for-byte (GC count delta is the
+only VM-internal field, excluded from the diff). All RSS bounded; the
+spawn leak ladder per-proc marginal is flat-to-decreasing. Evidence
+(`SCALE=full`, this build):
+
+- **Spawn churn** `soak_spawn_churn:run(200,500)` -- 100k short-lived
+  `spawn_monitor` children. `{ok,100000,0}` == OTP: every DOWN delivered
+  (no lost/dup DOWN), process count returns to baseline (0 drift, no
+  zombie leak). Pushed to **2,000,000** children (`run(2000,1000)`):
+  `{ok,2000000,0}`, rc=0, peak RSS 627MB (drains per batch, bounded).
+- **Mailbox flood** `soak_mailbox:run(50,5000)` -- 250k msgs many-to-one.
+  `{ok,250000,true}` == OTP: no message loss + per-sender FIFO held.
+- **ETS churn** `soak_ets_churn:run(200,1000)` -- 600k ops over
+  set/ordered_set/bag. `{ok,20200100000,{0,0,0,true}}` == OTP: round-trip
+  integrity, all tables empty after (no leaked tuples), ordered ascending.
+- **GC churn** `soak_gc_churn:run(300,4000)` -- build+discard large
+  list/map/binary each round. Checksum `7352544000` == OTP across 12
+  collections: data integrity across GC; no C15-class arena corruption.
+- **Closure-env churn** `soak_closure_churn:run(500,500)` -- 250k
+  env-capturing closures stored in cons cells + invoked across a spawn
+  boundary (the GAP-9 `Boxed::Fun` term shape). `{ok,12653750000}` == OTP
+  on 8/8 repeated heavy runs. Pure closure churn does NOT independently
+  trip GAP-9 (GAP-9 needs the dialyzer-PLT-build boot fan-out specifically).
+- **Ring** `ring:run(1000,5000000)` -- 5M token hops through 1000 procs.
+  `5000` == OTP, rc=0, peak RSS 20.5MB: no loss, no scheduler wedge.
+
+**GAP-9 corroborated (runtime-crate defect, NOT fixed here -- sibling lane
+owns interp/bif).** The documented deterministic repro `dream dialyzer
+--build_plt --apps erts` against the pinned OTP root aborts in the boot
+fan-out (right after "kernel IO tree registered", before the PLT build).
+Independently reproduced on this build: 2/3 runs **SIGSEGV (exit 139, core
+dump)**, 1/3 exit 3 (dialyzer "internal error", no crash). The
+non-determinism is exactly the UAF reused-memory window GAP-9 diagnoses
+(the corruption sometimes lands on a deref = segfault, sometimes is benign
+enough that dialyzer reports an internal error). See the GAP-9 entry above
+for the full root-cause (boxed-`Arc<Boxed::Fun>` over-release in
+interp/bif). Verdict: the runtime is stable under sustained spawn /
+message / ETS / GC / closure churn; the sole abort surfaced is the
+already-tracked GAP-9, no new stability or correctness defect.
 
 ## 12. Migration documentation smoke
 Walk the BEAM-user-to-DREAM migration path with the

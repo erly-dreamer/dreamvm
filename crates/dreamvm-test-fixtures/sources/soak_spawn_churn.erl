@@ -1,0 +1,73 @@
+%% soak_spawn_churn.erl -- spawn/monitor/link churn soak fixture.
+%%
+%% PURPOSE
+%%   Drive sustained spawn churn from a single coordinator and verify the
+%%   churn-sensitive correctness invariants:
+%%     * every spawned child runs to completion (no lost spawn),
+%%     * every monitor delivers exactly one DOWN (no lost / duplicated DOWN),
+%%     * the process table returns to baseline after each batch drains
+%%       (no zombie / never-reaped processes),
+%%     * the VM survives millions of short-lived processes without abort.
+%%
+%%   The external soak harness samples /proc/<pid>/status VmRSS while this
+%%   runs; a leak shows as monotonic RSS growth across batches even though
+%%   every batch fully drains back to the baseline process count.
+%%
+%% API (via `dream run`):
+%%   soak_spawn_churn:run(Batches, PerBatch) -> {ok, TotalDowns, PcDrift}
+%%     Spawn `PerBatch` monitored children per batch for `Batches` batches.
+%%     Each child does a trivial bit of work then exits normal.  After each
+%%     batch the coordinator collects exactly `PerBatch` DOWN messages before
+%%     starting the next batch (bounded mailbox -- no unbounded growth).
+%%     Returns the total DOWN count (must == Batches*PerBatch) and the
+%%     process-count drift (process_count at end minus at start; must be 0
+%%     once every batch has drained).
+%%
+%% Correctness anchor for the harness:
+%%   TotalDowns == Batches * PerBatch  AND  PcDrift == 0.
+-module(soak_spawn_churn).
+-export([run/2, child/1]).
+
+run(Batches, PerBatch) when Batches > 0, PerBatch > 0 ->
+    PcStart = erlang:system_info(process_count),
+    TotalDowns = batches(Batches, PerBatch, 0),
+    %% Give any still-exiting children a brief moment, then read drift.
+    receive after 50 -> ok end,
+    PcEnd = erlang:system_info(process_count),
+    {ok, TotalDowns, PcEnd - PcStart}.
+
+batches(0, _PerBatch, Acc) ->
+    Acc;
+batches(B, PerBatch, Acc) when B > 0 ->
+    spawn_batch(PerBatch),
+    Got = collect_downs(PerBatch, 0),
+    batches(B - 1, PerBatch, Acc + Got).
+
+%% Spawn PerBatch monitored children.  Each child computes then exits normal,
+%% which delivers a {'DOWN', Ref, process, Pid, normal} to the coordinator.
+%% Uses the fun form `spawn_monitor/1` so the workload runs on the minimal
+%% headless `dream run` path (no OTP stdlib auto-load needed).
+spawn_batch(0) ->
+    ok;
+spawn_batch(N) when N > 0 ->
+    {_Pid, _Ref} = spawn_monitor(fun() -> child(N) end),
+    spawn_batch(N - 1).
+
+%% Block until exactly Want DOWN messages have arrived.  Selective receive on
+%% the DOWN tuple only -- proves DOWN delivery is intact and not reordered into
+%% loss.  A missing DOWN would hang here (the harness times the run, so a hang
+%% is itself a detected defect).
+collect_downs(Want, Want) ->
+    Want;
+collect_downs(Want, Got) when Got < Want ->
+    receive
+        {'DOWN', _Ref, process, _Pid, _Reason} ->
+            collect_downs(Want, Got + 1)
+    end.
+
+%% Child body: a trivial bounded computation then normal exit.  The small
+%% sum prevents the compiler from optimising the body to a bare return and
+%% exercises a real (if tiny) heap allocation + GC-rootset per child.
+child(N) ->
+    _ = lists:sum(lists:seq(1, N rem 64 + 1)),
+    ok.

@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-14T20:43:05Z"
-git_commit   = "3ba10ac0dc8917b92a31161d0277d0eb12a5686f"
+generated_at = "2026-06-14T21:54:37Z"
+git_commit   = "034f33b5faef574d134582bb398b38a4ba5a71be"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -150,6 +150,11 @@ ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78cc6c9"
 seq_trace_events = "66e064dcb9efc1609908c041544fd1e34bf56e2fb8d9a0e53aff2090719a8a78"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
+soak_closure_churn = "4af66cf3d1dddb91fee39b4a413fb732ac4a08a43283048f9633f4a4643158ff"
+soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64ddb"
+soak_gc_churn = "14b7a47b92f7980bd0a6705d1f8acff4b5cf40ffc13df308a928d5496bbd1dde"
+soak_mailbox = "e2a4d6657f2e491211cde57aac14d9f283d8d8524554fcff5fa959aba53b6abf"
+soak_spawn_churn = "85e86938c052ca4755309f13bec3964ac8d9bd65ef8872287a54c7369f4decb1"
 spawn_idle = "9e942229809922dd18493247d63a8ded0c0ce595d71c6127dde0a4071b225cf2"
 stacktrace_fidelity = "6416379f5ae4ea4ece35ec76280dd961b4bbe3398914a7a238e0813766d17370"
 statistics_profile_probe = "bc609d08d559c23424f4fa4c6c9746ea488a336db7c2caf71421366b44708d55"
