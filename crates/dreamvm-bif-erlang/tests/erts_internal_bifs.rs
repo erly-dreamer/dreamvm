@@ -436,39 +436,31 @@ fn cmp_term_equal() {
 // erts_internal:get_creation/0
 //
 // OTP source: dist.c:5570 erts_internal_get_creation_0.
-// On a non-distributed node: creation=0 -> returns `undefined` (atom).
+// On a non-distributed node: creation=0 -> returns the atom `undefined`.
 // On a distributed node: returns a pos_integer.
 //
-// NOTE: DREAM returns 1 for non-distributed nodes (non-zero), which diverges
-// from OTP.  This is a deferred BEAM-compat gap documented below.  The test
-// here pins the DREAM behavior as-is; the deferred fix entry is in
-// docs/crates/dreamvm-bif-erlang.md.
+// OTP C source (dist.c:5570-5582):
+//   Uint32 cr = erts_this_dist_entry->creation;
+//   if (cr == 0) ret = am_undefined;
+//   else { erts_bld_uint(..., cr); ret = erts_bld_uint(&hp, ...); }
 // ---------------------------------------------------------------------------
 
-/// `get_creation/0` on a non-distributed DREAM node returns a non-negative integer.
+/// `get_creation/0` on a non-distributed DREAM node returns `undefined`.
 ///
-/// **OTP 29.0.1 behavior:** `erts_internal:get_creation()` returns the atom
-/// `undefined` for a non-distributed node (creation == 0 in OTP C source:
-/// `dist.c:5577: if (cr == 0) ret = am_undefined`).
-///
-/// **DREAM behavior (v0.6):** returns 1 (the pre-EPMD placeholder).
-///
-/// This test pins DREAM's current behavior.  The divergence from OTP is noted
-/// as a deferred gap in docs/crates/dreamvm-bif-erlang.md because dist_util.erl
-/// only calls `get_creation()` on live dist connections where the real creation
-/// is always >= 1, so the non-distributed-node divergence is not observable on
-/// any boot path.
+/// OTP 29.0.1: `erts_internal_get_creation_0` in `dist.c:5570` returns
+/// `am_undefined` when `erts_this_dist_entry->creation == 0` (non-distributed
+/// node).  DREAM matches this exactly.
 #[test]
 fn get_creation_returns_integer_on_non_distributed_node() {
     let t = BifTable::new();
     let result = ei_call(&t, "get_creation", &[]).expect("get_creation");
-    // DREAM returns 1 (not `undefined` as OTP does) for a non-distributed node.
-    // Both are acceptable from dist_util's perspective since it only calls this
-    // on live connections.
+    // Non-distributed node: must be the atom `undefined` (OTP behaviour).
     match result.view() {
-        ReprView::Int(n) => assert!(n >= 0, "get_creation must be non-negative, got {n}"),
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {} // OTP shape -- also valid
-        _ => panic!("get_creation returned unexpected shape: {:?}", result),
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {}
+        other => panic!(
+            "erts_internal:get_creation/0 on a non-distributed node must return `undefined`, got {:?}",
+            other
+        ),
     }
 }
 

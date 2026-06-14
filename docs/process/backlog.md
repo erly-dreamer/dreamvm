@@ -291,9 +291,10 @@ remaining work items.
   the missing `prim_file:list_dir_all/1`, and documented the swept-clean
   status in `docs/crates/dreamvm-bif-file.md` (the `list_dir/1`
   undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
-  The two surviving erts_internal divergences (`prim_tty:wcswidth/1`
-  arg-shape, `erts_internal:get_creation/0`) are deferred under
-  *NIF-surface sweep residuals* below.
+  The surviving erts_internal divergence (`prim_tty:wcswidth/1`
+  arg-shape) is deferred under *NIF-surface sweep residuals* below.
+  `erts_internal:get_creation/0` now returns `undefined` for
+  non-distributed nodes (FIXED).
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
@@ -804,8 +805,6 @@ Items the design deliberately does NOT own (kept here):
     4-byte-LE wchar_t; DREAM takes a codepoint-integer list. Not on any
     boot path (internal uses go through wcwidth); fixing would break
     DREAM's own callers -- coordinate if ever wired.
-  - **`erts_internal:get_creation/0`** -- DREAM returns `1` for a
-    non-distributed node; OTP returns `undefined`. Deferred.
 - **Fixture-shape audit sweep for case-identity folding.** OTP 29
   erlc folds `case Call of V -> V end` into a tail call and
   known-fun invocations into direct calls; the d1c suite was proving
@@ -1369,9 +1368,6 @@ direction already settled.
 - **`float_to_list_scientific20` duplication.** `dreamvm-bif-lists::construction.rs`
   duplicates the exponent fix-up in `dreamvm-bif-erlang::stdlib::format_scientific_otp`;
   hoist one copy into `dreamvm-term` (shared dep).
-- **`erlang:raise/2` is vestigial** (`bif-erlang/stdlib.rs:664`) -- OTP has no
-  `raise/2`; the BEAM `raise` instruction only ever supplies error/exit/throw.
-  Grep for interp callers; delete pre-1.0 if dead.
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto

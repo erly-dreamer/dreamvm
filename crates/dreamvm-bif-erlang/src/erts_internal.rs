@@ -1254,26 +1254,29 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
 // erts_internal:get_creation/0
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:get_creation() -> pos_integer()`.
+/// `erts_internal:get_creation() -> pos_integer() | undefined`.
 ///
 /// Returns the node's creation number (a counter incremented each time a
 /// new connection is created; prevents stale pids from old incarnations of
 /// this node from being accepted as live).
 ///
-/// Returns the EPMD-assigned creation after `DreamNode::listen()` completes.
-/// Returns `1` on a non-distributed node (pre-EPMD placeholder) to satisfy
-/// the `pos_integer()` spec; `dist_util.erl` only calls this on live dist
-/// connections, at which point the real creation is always >= 1.
+/// Returns the EPMD-assigned `pos_integer()` creation after
+/// `DreamNode::listen()` completes. Returns the atom `undefined` on a
+/// non-distributed node (creation == 0), exactly matching OTP's behaviour.
 ///
-/// OTP source: `erts/preloaded/src/dist_util.erl:697` ->
-/// `erts_internal:get_creation()`.
+/// OTP source: `erts/emulator/beam/dist.c::erts_internal_get_creation_0`:
+///   `cr = erts_this_dist_entry->creation; if (cr == 0) ret = am_undefined;`
+/// Called by `dist_util.erl:697`; only reaches the distributed path in
+/// practice, at which point the real creation is always >= 1.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_creation", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
     let creation = crate::lifecycle::node_creation_value();
-    // Spec: pos_integer(). On a non-distributed node creation=0; return 1
-    // as the pre-EPMD placeholder (dist_util only calls this on live dist).
-    let value = if creation == 0 { 1 } else { creation };
-    Ok(Term::int(value as i64))
+    // OTP: `erts_this_dist_entry->creation == 0` -> `am_undefined` (dist.c:5574).
+    if creation == 0 {
+        Ok(atom_undefined())
+    } else {
+        Ok(Term::int(creation as i64))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3230,9 +3233,38 @@ mod tests {
     // ---- get_creation ----
 
     #[test]
-    fn get_creation_is_positive() {
+    fn get_creation_non_distributed_returns_undefined() {
+        // OTP: `erts_internal_get_creation_0` in `dist.c` -- when
+        // `erts_this_dist_entry->creation == 0` (non-distributed node),
+        // returns `am_undefined`, not an integer.
+        //
+        // The unit test context has no seeded creation, so creation == 0.
         let r = bif_erts_internal_get_creation_inner().unwrap();
-        assert!(matches!(r.view(), ReprView::Int(n) if n > 0));
+        assert_eq!(
+            r,
+            atom_undefined(),
+            "erts_internal:get_creation/0 on a non-distributed node must return undefined"
+        );
+    }
+
+    #[test]
+    fn get_creation_distributed_returns_integer() {
+        // When a real creation has been seeded (EPMD assigned), the BIF
+        // returns a pos_integer(). Simulate by seeding a VmRegistries.
+        use crate::lifecycle::seed_node_creation;
+        use crate::{VmRegistries, clear_current_vm, set_current_vm};
+        use std::sync::Arc;
+
+        let vm = Arc::new(VmRegistries::new());
+        seed_node_creation(&vm, 5);
+        set_current_vm(Arc::clone(&vm));
+        let r = bif_erts_internal_get_creation_inner().unwrap();
+        clear_current_vm();
+        assert_eq!(
+            r,
+            int(5),
+            "erts_internal:get_creation/0 after seed must return the integer creation"
+        );
     }
 
     // ---- get_dflags ----

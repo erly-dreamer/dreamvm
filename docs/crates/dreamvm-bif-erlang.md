@@ -1512,7 +1512,10 @@ Added `erly-beam-format = { workspace = true }` to Cargo.toml.
   in the dist layer and are negotiated at connection time. Engineering note:
   wire up to the dist-flags struct when the multi-scheduler refactor supplies
   the per-VM handle seam.
-- `erts_internal:get_creation/0` -- returns 1 (static creation counter).
+- `erts_internal:get_creation/0` -- returns the atom `undefined` for a
+  non-distributed node (creation == 0); returns the EPMD-assigned
+  `pos_integer()` after `seed_node_creation` is called. Matches OTP
+  `dist.c:5570` exactly.
 
 ### Landed: trace session stubs (OTP 27+, `kernel:trace`)
 
@@ -1928,15 +1931,6 @@ for non-binary iolist elements; the difference is noted here for
 completeness.
 
 ### Deferred gaps found
-
-**`erts_internal:get_creation/0`** returns the atom `undefined` in
-OTP for a non-distributed node (`dist.c:5577: if (cr == 0) ret =
-am_undefined`). DREAM returns `1`. Both OTP and DREAM return a
-positive integer for a distributed node. The divergence is safe
-because `dist_util.erl` only calls `get_creation()` on live dist
-connections (`dist_util.erl:697,716`) where the real creation is
-always >= 1. The test in `tests/erts_internal_bifs.rs` accepts either
-shape. v0.6-backlog: fix to return `undefined` when not distributed.
 
 **`erts_internal:no_aux_work_threads/0`** returns `n_schedulers + 1 +
 dirty_alloc_instances` in OTP (33 on a 32-core host). DREAM returns 1.
