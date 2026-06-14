@@ -88,14 +88,15 @@ remote-pid routing, multi-name opt-in, non-atom term names, `send`
 semantics, `PidAlreadyRegistered`, idempotent unregister, and
 `NotRegistered` on dead-pid send.
 
-Five blocking scenarios are not yet present in the tokio suite:
-`register_two_different_pids_under_different_names_succeeds`,
+Three blocking scenarios are not yet present in the tokio suite:
 `whereis_name_returns_pid_after_subscribe`,
-`send_distinguishes_same_name_different_creation_as_remote`,
-`distinct_term_names_do_not_collide`, and
-`multi_name_rejected_by_default`. These are deferred; the core
+`send_distinguishes_same_name_different_creation_as_remote`, and
+`distinct_term_names_do_not_collide`. These are deferred; the core
 semantics they exercise are covered by the blocking sibling and the
-cross-substrate battery.
+cross-substrate battery. The blocking sibling's different-pids /
+different-names and default multi-name rejection scenarios are covered
+here by `registered_names_and_count` / `multi_name_allowed_with_opt_in`
+and `pid_already_registered_default`.
 
 The cross-substrate behavioural proof lives in
 `erly-global-host-core/tests/cross_substrate.rs`.
@@ -136,7 +137,7 @@ substrate guard; `unregister_name` / `registered_names` /
   liveness gating, dead-pid overwrite, remote routing, multi-name
   opt-in, non-atom term names, `PidAlreadyRegistered`, idempotent
   unregister, `NotRegistered` on dead-pid send.
-- Five blocking scenarios deferred (not yet in tokio suite): see
+- Three blocking scenarios deferred (not yet in tokio suite): see
   Test strategy for the list.
 
 ---

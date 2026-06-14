@@ -2,7 +2,7 @@
 //!
 //! These are a subset of the blocking sibling's surface tests, exercising
 //! the same semantics over `erly-node-tokio` (via `Node::substrate().await`).
-//! Five blocking-side scenarios are deferred here; see
+//! Three blocking-side scenarios are deferred here; see
 //! `docs/crates/erly-global-host-tokio.md` ("Test strategy") for the list
 //! and rationale. The cross-substrate behavioural coverage lives in
 //! `erly-global-host-core` (it runs over `StubSubstrate`); the registry
