@@ -481,6 +481,92 @@ async fn killed_during_one_for_all_group_restart_drains_cleanly() {
 }
 
 #[tokio::test]
+async fn drive_pending_completes_one_for_all_group_restart() {
+    let node = test_node();
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForAll, 5, 60)
+        .await
+        .expect("with_node");
+
+    let pid_a = sup
+        .start_child(
+            &node,
+            child_spec(
+                "a",
+                counting_start_fn(Arc::clone(&counter)),
+                RestartType::Permanent,
+            ),
+        )
+        .await
+        .expect("start a")
+        .expect("started a");
+    sup.start_child(
+        &node,
+        child_spec(
+            "b",
+            counting_start_fn(Arc::clone(&counter)),
+            RestartType::Permanent,
+        ),
+    )
+    .await
+    .expect("start b");
+    sup.start_child(
+        &node,
+        child_spec(
+            "c",
+            counting_start_fn(Arc::clone(&counter)),
+            RestartType::Permanent,
+        ),
+    )
+    .await
+    .expect("start c");
+    let _ = sup.take_events();
+    assert_eq!(*counter.lock().unwrap(), 3, "initial starts");
+
+    node.exit(pid_a, abnormal_reason()).await.expect("exit a");
+    let event = sup.mailbox().recv().await.expect("mailbox alive");
+    sup.handle_mailbox_event(event, &node)
+        .await
+        .expect("handle a's exit");
+    assert!(
+        sup.has_pending_termination(),
+        "OneForAll is awaiting remaining siblings"
+    );
+
+    sup.drive_pending(&node)
+        .await
+        .expect("group restart completes");
+
+    assert!(
+        !sup.has_pending_termination(),
+        "termination sequence drained"
+    );
+    assert_eq!(
+        *counter.lock().unwrap(),
+        6,
+        "A, B, and C restarted after group termination"
+    );
+    let counts = sup.count_children();
+    assert_eq!(counts.active, 3, "all children running after restart");
+    assert_eq!(counts.specs, 3, "all specs retained");
+}
+
+#[tokio::test]
+async fn drive_pending_without_pending_termination_returns_ok() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    assert!(!sup.has_pending_termination());
+    sup.drive_pending(&node)
+        .await
+        .expect("empty drive_pending succeeds");
+    assert!(!sup.has_pending_termination());
+    assert!(sup.take_events().is_empty(), "no events produced");
+}
+
+#[tokio::test]
 async fn terminate_child_completes_synchronously_via_drive_pending() {
     let node = test_node();
     let counter = Arc::new(Mutex::new(0u32));

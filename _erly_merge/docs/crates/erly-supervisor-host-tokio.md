@@ -17,15 +17,16 @@ behaviour, design notes, and event surface.
 `erly-node-tokio` (concrete `Node`, `AsyncMailbox`, `MailboxEvent`,
 `MailboxOptions`, `MailboxOverflowPolicy`, `NodeError`),
 `erly-node-substrate` (`NodeSubstrate` seam, `SubstrateEvent`),
-`erly-symbols` (`Atom`, `Pid`, `Ref`), `erly-etf` (`Term`),
-`tokio` (features: `sync`, `rt`, `macros`, `time`).
+`erly-symbols` (`Atom`, `Pid`, `Ref`), `tokio` (features: `sync`,
+`rt`, `macros`, `time`). `erly-etf` is a dev-dependency only, used by
+tests to construct `Term` values.
 
 `erly-supervisor-host-tokio` is a thin convenience layer. It wraps
 `erly_supervisor_host_core::SupervisorHost<AsyncMailbox>` and adds:
 
 - A user-facing **`ChildSpec`** that bundles the metadata-only core spec with
   an async `StartFn` closure
-  (`Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, _>>>`).
+  (`Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, StartError>>>`).
 - A **`SupervisorHost`** wrapper that stores each child's `start_fn` in a
   `HashMap` keyed by spec id (plus a `dynamic_spec` slot holding the shared
   `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
@@ -93,8 +94,9 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 - `with_node_dynamic(&Node, max_restarts, max_seconds, shared_spec)
   -> impl Future<Output = Result<Self, _>>` -- the `SimpleOneForOne`
   constructor. The shared spec is set once at construction, mirroring OTP
-  `supervisor.erl:2249-2272`'s single `#child{}` record; per-instance
-  differentiation is encoded via the closure's captured state.
+  `supervisor.erl:1072-1078` and `get_dynamic_child/1` at 1921-1924,
+  where each dynamic child uses the single shared `#child{}` record;
+  per-instance differentiation is encoded via the closure's captured state.
 - All read-only passthrough delegates: `self_pid()`, `mailbox()`,
   `take_events()`, `which_children()`, `count_children()`,
   `has_pending_termination()`, `pending_await()`, `has_pending_retries()`.
@@ -132,8 +134,10 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
     - Arms `tokio::time::timeout` when `info.shutdown == Timeout(ms) && !info.escalated`.
     - Awaits `recv_with_timeout(mailbox, duration)` -> `RecvOutcome`
       (`Event(Box<MailboxEvent>)` / `Closed` / `Timeout`).
-    - On `Event(Killed)` or `Closed`: synthesises the awaited DOWN as
-      `killed` and dispatches (sequence completes).
+    - On `Event(Killed)`: calls `drain_in_flight_on_death`, then returns
+      `Err(SupervisorTerminated { reason })` so the caller stops.
+    - On `Closed`: calls `drain_in_flight_on_death`, then returns
+      `Err(SupervisorTerminated { reason: killed_term() })`.
     - On `Event(other)`: dispatches via `handle_event`.
     - On `Timeout` (slice elapsed): loops to re-check the deadline.
     - Once deadline elapses for a `Timeout` child: calls
@@ -167,7 +171,7 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 - `StartFn`: the async start-closure alias.
 - Re-exports from `erly-supervisor-host-core`: `AutoShutdown`, `ChildCounts`,
   `ChildStatus`, `ChildType`, `Modules`, `PendingAwait`, `RestartStrategy`,
-  `RestartType`, `Shutdown`, `SupervisorEvent`, `WhichChild`.
+  `RestartType`, `Shutdown`, `StartOutcome`, `SupervisorEvent`, `WhichChild`.
 
 ### Drive-loop sketch
 
@@ -221,8 +225,7 @@ needs "the child returned normally" must call `terminate_local`, not
 | `erly-node-substrate` | 6 | `NodeSubstrate` trait, `SubstrateEvent` |
 | `erly-node-tokio` | 7 | Concrete tokio driver: `Node`, `AsyncMailbox`, `MailboxEvent`, `NodeError` |
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref` |
-| `erly-etf` | 2 | `Term` (exit reasons) |
-| `tokio` | -- | `sync`, `rt`, `macros`, `time` features |
+| `tokio` | n/a | `sync`, `rt`, `macros`, `time` features |
 
 ---
 
@@ -253,54 +256,81 @@ machine:
 
 ## Test coverage
 
-`tests/strategies.rs` -- async integration tests (`#[tokio::test]`) against
+`tests/strategies.rs`: async integration tests (`#[tokio::test]`) against
 a real `erly-node-tokio` node. These focus on tokio-bridge-specific
 behaviour; substrate-generic state-machine coverage lives in
 `erly-supervisor-host-core/tests/cross_substrate.rs`.
 
-- `with_node_allocates_supervisor_pid` -- constructor round-trip; supervisor
+- `with_node_allocates_supervisor_pid`: constructor round-trip; supervisor
   gets a unique local pid.
-- `start_child_registers_and_returns_pid` -- named start; child appears in
+- `start_child_registers_and_returns_pid`: named start; child appears in
   `which_children` and `count_children`.
-- `start_child_duplicate_id_fails` -- `ChildAlreadyRegistered` on duplicate.
-- `count_children_reflects_specs_and_active` -- worker/supervisor counts.
-- `one_for_one_restarts_on_async_down` -- permanent child crash fires a
+- `start_child_duplicate_id_fails`: `ChildAlreadyRegistered` on duplicate.
+- `count_children_reflects_specs_and_active`: worker/supervisor counts.
+- `one_for_one_restarts_on_async_down`: permanent child crash fires a
   `MonitorDown` through `handle_mailbox_event`; child is restarted.
-- `temporary_child_not_restarted_on_async_exit` -- temporary child exits;
+- `temporary_child_not_restarted_on_async_exit`: temporary child exits;
   no restart; spec removed.
-- `killed_event_intercepted_not_routed_as_exit` -- a synthesised
+- `killed_event_intercepted_not_routed_as_exit`: a synthesised
   `MailboxEvent::Killed` is intercepted before the `From` conversion; the
   bridge returns `Err(SupervisorTerminated { reason })` and no restart logic
   fires. The dead supervisor leaves its children in `which_children` for the
   caller to clean up. Pins the Killed-vs-Exit intercept + SupervisorTerminated
   surfacing.
-- `terminate_child_completes_synchronously_via_drive_pending` -- `terminate_child`
+- `killed_during_one_for_all_group_restart_drains_cleanly`: a
+  `MailboxEvent::Killed` arriving while a `OneForAll` group restart is in
+  progress drains cleanly and returns `Err(SupervisorTerminated { reason })`.
+- `drive_pending_completes_one_for_all_group_restart`: `drive_pending`
+  completes a `OneForAll` group restart across multiple awaited children.
+- `drive_pending_without_pending_termination_returns_ok`: the public pump
+  returns `Ok(())` immediately when no termination or buffered event exists.
+- `terminate_child_completes_synchronously_via_drive_pending`: `terminate_child`
   returns only after the child's DOWN is consumed.
-- `auto_shutdown_any_significant_triggers_on_significant_down` --
+- `terminate_child_with_brutal_kill_completes_synchronously_via_drive_pending`:
+  `BrutalKill` termination returns after the DOWN is consumed.
+- `terminate_child_with_infinity_shutdown_completes_synchronously_via_drive_pending`:
+  `Infinity` termination returns after the clean DOWN is consumed.
+- `auto_shutdown_any_significant_triggers_on_significant_down`:
   significant transient child exits normally via `node.terminate_local`;
   `handle_mailbox_event` returns `Err(AutoShutdownTriggered)` and the
   `AutoShutdownTriggered` observability event is emitted.
-- `significant_under_never_rejected_at_spec_validation` -- `auto_shutdown`
+- `significant_under_never_rejected_at_spec_validation`: `auto_shutdown`
   validation: a significant child under `Never` is rejected.
-- `start_failure_defers_retry_via_drive_retries` -- a start_fn failure during
+- `start_failure_defers_retry_via_drive_retries`: a start_fn failure during
   restart marks the child `ChildStatus::Restarting`; `has_pending_retries`
   holds.
-- `simple_one_for_one_rejects_plain_with_node` -- `with_node` rejects
+- `simple_one_for_one_rejects_plain_with_node`: `with_node` rejects
   `SimpleOneForOne` (requires `with_node_dynamic`).
-- `simple_one_for_one_rejects_start_child` -- named `start_child` rejected on
+- `simple_one_for_one_rejects_start_child`: named `start_child` rejected on
   a `with_node_dynamic`-constructed supervisor.
-- `simple_one_for_one_dynamic_children_share_starter` -- multiple
+- `simple_one_for_one_dynamic_children_share_starter`: multiple
   `start_dynamic_child(&node)` calls all use the shared spec stashed at
   `with_node_dynamic` time; `which_children` reports `id = undefined`.
-- `simple_one_for_one_terminate_child_by_id_rejected` -- `terminate_child`
+- `simple_one_for_one_terminate_child_by_id_rejected`: `terminate_child`
   by id on `SimpleOneForOne` returns `SimpleOneForOneTerminateByPid`.
-- `killed_during_one_for_all_group_restart_drains_cleanly` -- a
-  `MailboxEvent::Killed` arriving while a `OneForAll` group restart is
-  in progress drains cleanly; returns
-  `Err(SupervisorTerminated { reason })` after completing the in-flight
-  drain. This is a distinct scenario from
-  `killed_event_intercepted_not_routed_as_exit` (which tests the simple
-  case with no in-flight restart).
+- `start_child_ignored_outcome_registers_via_register_ignored_child`:
+  named `StartOutcome::Ignored` retains a non-temporary spec as not running.
+- `start_dynamic_child_ignored_outcome_returns_ok_none`: dynamic
+  `StartOutcome::Ignored` returns `Ok(None)` and records no child entry.
+- `shutdown_timeout_escalates_to_kill_for_trapping_child`: a trapping child
+  survives shutdown until the timeout escalates to `kill`.
+- `supervisor_killed_mid_drive_pending_returns_supervisor_terminated`:
+  supervisor death while the pump waits returns `SupervisorTerminated` with
+  the explicit kill reason.
+- `supervisor_mailbox_closed_mid_drive_pending_returns_supervisor_terminated`:
+  mailbox close while the pump waits returns `SupervisorTerminated` with the
+  synthetic `killed` reason.
+- `intensity_exceeded_stops_supervisor`: restart intensity overflow returns
+  `MaxRestartIntensityExceeded`.
+
+`tests/events.rs`: async integration tests for `handle_node_event`.
+
+- `handle_node_event_peer_connected_returns_ok`: peer-up events route into
+  the core event path.
+- `handle_node_event_peer_disconnected_returns_ok`: peer-down events route
+  into the core event path with the lowered reason term.
+- `handle_node_event_other_variants_are_silently_ignored`: non-peer node
+  events return `Ok(())` without emitting supervisor events.
 
 ---
 
