@@ -82,4 +82,4 @@ pub fn exit_arena() {
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::{record_gc, totals as gc_totals};
 pub use rootset::Rootset;
-pub use stats::GcStats;
+pub use stats::{GcStats, gc_cost};

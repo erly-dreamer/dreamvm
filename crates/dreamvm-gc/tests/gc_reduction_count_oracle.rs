@@ -1,12 +1,13 @@
-//! GC reduction-count oracle scaffold -- blocked on K3 (reduction model).
+//! GC reduction-count oracle -- K3 Gap A (reduction model).
 //!
 //! # Purpose
 //!
 //! OTP charges reductions for GC work so that a process performing
 //! many large GC passes does not starve other processes on the scheduler.
-//! DREAM does not yet implement reduction charging for GC (K3 cluster item).
-//! These tests pin the OTP formula and the expected DREAM behaviour so that
-//! when K3 lands the oracle is ready to verify correctness.
+//! DREAM charges this via [`GcStats::reduction_cost`], computed by the
+//! gc crate's `gc_cost` helper and deducted at the scheduler's
+//! slot-boundary GC site (dreamvm-sched `run_loop`). These tests pin the
+//! OTP formula against the value `reduction_cost()` returns.
 //!
 //! # OTP reduction accounting (ADR 0008 reference)
 //!
@@ -36,16 +37,13 @@
 //!   `reductions = max(1, L/10 + L/100)` (resize_moved = final_size per
 //!   `erl_gc.c:1539`: `gc_cost(size_after, size_after)` when adjusted).
 //!
-//! # K3 implementation contract
+//! # K3 Gap A contract (landed)
 //!
-//! When K3 lands, `ProcessHeap::gc_minor` and `ProcessHeap::gc_major` must
-//! return a reduction cost alongside `GcStats`. The scheduler deducts this
-//! from the process reduction budget (equivalent to OTP's `fcalls` decrease).
-//! These tests verify the cost formula is applied correctly.
-//!
-//! Tests are `#[ignore]` until K3 lands. Do not remove the ignore; activate
-//! them by implementing the `reduction_cost` helper in `GcStats` and wiring
-//! the charge in the scheduler.
+//! `GcStats::reduction_cost()` returns OTP's `gc_cost(total_kept, 0)` for a
+//! completed collection. The scheduler charges it to `proc.reductions` at
+//! the slot-boundary GC site (the DREAM analogue of OTP's `BUMP_REDS(p,
+//! reds)` after `garbage_collect`). These tests verify the cost formula is
+//! applied correctly.
 
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::Term;
@@ -73,22 +71,17 @@ fn otp_gc_cost(live_words: usize, resize_words: usize) -> usize {
 ///
 /// OTP formula: `max(1, 0/10 + 0/100) = 1`.
 ///
-/// BLOCKED: K3 -- `ProcessHeap::gc_minor` does not yet return a reduction cost.
-/// When K3 lands, `GcStats` will carry a `reduction_cost: usize` field and
-/// this assertion becomes the first K3 acceptance criterion.
+/// K3 Gap A: `GcStats::reduction_cost()` returns this charge.
 #[test]
-#[ignore = "blocked on K3: GC reduction charging not yet implemented"]
 fn minor_gc_empty_heap_charges_one_reduction() {
     let mut heap = ProcessHeap::new();
     // No allocations -- empty heap, empty root set.
     let stats = heap.gc_minor(&[], None);
 
-    // When K3 lands: stats.reduction_cost must equal otp_gc_cost(0, 0) = 1.
-    // Replace this assert once GcStats carries reduction_cost.
+    // stats.reduction_cost() must equal otp_gc_cost(0, 0) = 1.
     let expected = otp_gc_cost(0, 0);
     assert_eq!(expected, 1, "formula sanity: min cost is 1");
-    // TODO(K3): assert_eq!(stats.reduction_cost, expected);
-    let _ = stats; // suppress unused until K3.
+    assert_eq!(stats.reduction_cost(), expected);
 }
 
 /// A minor GC that keeps 10 live terms charges `max(1, 10/10) = 1` reduction.
@@ -96,9 +89,8 @@ fn minor_gc_empty_heap_charges_one_reduction() {
 /// OTP formula for minor GC with 10 live words and no resize:
 ///   `max(1, 10/10 + 0/100) = max(1, 1) = 1`.
 ///
-/// BLOCKED: K3.
+/// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-#[ignore = "blocked on K3: GC reduction charging not yet implemented"]
 fn minor_gc_ten_live_terms_charges_one_reduction() {
     let mut heap = ProcessHeap::new();
     let roots: Vec<Term> = (0..10).map(Term::from).collect();
@@ -111,17 +103,15 @@ fn minor_gc_ten_live_terms_charges_one_reduction() {
     // 10 live words / 10 = 1, no resize -> cost = max(1, 1) = 1.
     let expected = otp_gc_cost(10, 0);
     assert_eq!(expected, 1, "formula sanity");
-    // TODO(K3): assert_eq!(stats.reduction_cost, expected);
-    let _ = stats;
+    assert_eq!(stats.reduction_cost(), expected);
 }
 
 /// A minor GC that keeps 100 live terms charges `max(1, 100/10) = 10` reductions.
 ///
 /// OTP formula: `max(1, 100/10 + 0/100) = 10`.
 ///
-/// BLOCKED: K3.
+/// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-#[ignore = "blocked on K3: GC reduction charging not yet implemented"]
 fn minor_gc_hundred_live_terms_charges_ten_reductions() {
     let mut heap = ProcessHeap::new();
     let roots: Vec<Term> = (0..100).map(Term::from).collect();
@@ -134,8 +124,7 @@ fn minor_gc_hundred_live_terms_charges_ten_reductions() {
     // 100 live words / 10 = 10, no resize -> cost = 10.
     let expected = otp_gc_cost(100, 0);
     assert_eq!(expected, 10, "formula sanity");
-    // TODO(K3): assert_eq!(stats.reduction_cost, expected);
-    let _ = stats;
+    assert_eq!(stats.reduction_cost(), expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -148,9 +137,8 @@ fn minor_gc_hundred_live_terms_charges_ten_reductions() {
 /// Source: `erl_gc.c:1539`: full-sweep calls `gc_cost(size_after, size_after)`
 /// when the heap was resized (adjusted=true).
 ///
-/// BLOCKED: K3.
+/// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-#[ignore = "blocked on K3: GC reduction charging not yet implemented"]
 fn major_gc_empty_heap_charges_one_reduction() {
     let mut heap = ProcessHeap::new();
     let stats = heap.gc_major(&[], None);
@@ -158,8 +146,7 @@ fn major_gc_empty_heap_charges_one_reduction() {
     // size_after = 0 live terms; gc_cost(0, 0) = 1.
     let expected = otp_gc_cost(0, 0);
     assert_eq!(expected, 1, "formula sanity");
-    // TODO(K3): assert_eq!(stats.reduction_cost, expected);
-    let _ = stats;
+    assert_eq!(stats.reduction_cost(), expected);
 }
 
 /// A major GC that keeps 50 live terms charges `max(1, 50/10 + 50/100) = 5`.
@@ -167,9 +154,8 @@ fn major_gc_empty_heap_charges_one_reduction() {
 /// OTP: `gc_cost(size_after=50, size_after=50)` when adjusted:
 ///   `50/10 + 50/100 = 5 + 0 = 5`.
 ///
-/// BLOCKED: K3.
+/// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-#[ignore = "blocked on K3: GC reduction charging not yet implemented"]
 fn major_gc_fifty_live_terms_charges_five_reductions() {
     let mut heap = ProcessHeap::new();
     let roots: Vec<Term> = (0..50).map(Term::from).collect();
@@ -182,8 +168,7 @@ fn major_gc_fifty_live_terms_charges_five_reductions() {
     // gc_cost(50, 50) = 50/10 + 50/100 = 5 + 0 = 5.
     let expected = otp_gc_cost(50, 50);
     assert_eq!(expected, 5, "formula sanity");
-    // TODO(K3): assert_eq!(stats.reduction_cost, expected);
-    let _ = stats;
+    assert_eq!(stats.reduction_cost(), expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -230,5 +215,51 @@ fn gc_cost_formula_live_word_divisor_is_ten() {
         let words = multiple * 10;
         let cost = otp_gc_cost(words, 0);
         assert_eq!(cost, multiple, "gc_cost({words}, 0) should be {multiple}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K3 Gap A: GcStats::reduction_cost is proportional to live heap
+// ---------------------------------------------------------------------------
+
+/// `GcStats::reduction_cost()` grows with the live data the collection kept,
+/// matching OTP's `gc_cost(size_after, 0)` proportionality
+/// (`erl_gc.c:1539` / `:1928`).
+///
+/// This is the K3 Gap A acceptance test at the collector level: a collection
+/// that keeps more live words charges strictly more reductions (in the
+/// proportional region, above the floor of 1), so a GC-heavy process is paced
+/// against an allocation-light one. The exact charge for each size is pinned
+/// by the per-size tests above; this one pins the *monotone-in-live-data*
+/// shape end to end through the real collector, not just the formula helper.
+#[test]
+fn reduction_cost_is_proportional_to_live_heap() {
+    // Sizes chosen above the floor (>= 10 kept => cost >= 1, and each +100
+    // kept adds +10 to the charge) so the proportional region is exercised.
+    let sizes = [10usize, 100, 250, 500];
+    let mut prev_cost = 0usize;
+    let mut prev_size = 0usize;
+    for &n in &sizes {
+        let mut heap = ProcessHeap::new();
+        let roots: Vec<Term> = (0..n as i64).map(Term::from).collect();
+        for t in &roots {
+            heap.alloc(t.clone());
+        }
+        let stats = heap.gc_minor(&roots, None);
+        assert_eq!(stats.young_kept, n, "all {n} roots are live and kept");
+
+        let cost = stats.reduction_cost();
+        assert_eq!(
+            cost,
+            otp_gc_cost(n, 0),
+            "reduction_cost() must equal OTP gc_cost({n}, 0)"
+        );
+        assert!(
+            cost > prev_cost,
+            "reduction_cost must increase with live heap: kept {n} charged {cost}, \
+             kept {prev_size} charged {prev_cost}"
+        );
+        prev_cost = cost;
+        prev_size = n;
     }
 }

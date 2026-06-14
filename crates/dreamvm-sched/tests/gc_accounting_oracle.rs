@@ -34,17 +34,21 @@
 //! - `process_info(reductions)` delta ~= 176000.
 //! - `erlang:statistics(garbage_collection)` = `{412, 568464, 0}` for the run.
 //!
-//! DREAM currently (pre-K3) cannot exactly match the reduction delta because
-//! GC reduction cost is not yet charged (K3 items in gc_reduction_count_oracle.rs
-//! are `#[ignore]`). The `reductions_delta_minimum = 500` lower bound is
-//! conservative; DREAM's actual delta is much larger (test failure = real bug).
+//! DREAM does not match OTP's reduction delta exactly: the per-instruction
+//! lowering granularity differs (design `reduction-cost-model.md` 3.2 --
+//! match yielding *behaviour*, not exact integers). K3 Gap A landed: GC
+//! reduction cost is now charged via `GcStats::reduction_cost()` at the
+//! scheduler GC site, so a GC-heavy process's delta reflects the
+//! collection work. The `reductions_delta_minimum = 500` lower bound stays
+//! conservative; DREAM's actual delta is much larger (test failure = real
+//! bug).
 //!
 //! # Relationship to other oracle files
 //!
 //! - `oracle_gc.rs` / `gc_stress_oracle.toml`: pins gc_stress correctness at
 //!   the harness level (slot-boundary GC does not corrupt terms).
 //! - `gc_reduction_count_oracle.rs` (in dreamvm-gc): pins the OTP gc_cost
-//!   formula (`L/10 + R/100`) and K3 scaffolding (currently `#[ignore]`).
+//!   formula (`L/10 + R/100`) and the K3 Gap A `reduction_cost()` charge.
 //! - This file: pins GC + reduction *accounting* observables via process_info,
 //!   exercised through the full VM stack (`Harness::run_scheduled`).
 //!
@@ -203,9 +207,12 @@ fn gc_stats_probe_reductions_increase_during_computation() {
 /// at the OTP counting granularity). DREAM's value is expected to be
 /// comparable; this lower bound (500) just ensures the counter is live.
 ///
-/// **K3 note**: when K3 lands (GC reduction charging), the delta will
-/// increase by `gc_cost(live_words, resize_words)` per GC call. The new
-/// delta should be documented in gc_accounting_oracle.toml.
+/// **K3 Gap A (landed)**: GC reduction charging now adds
+/// `gc_cost(live_words, 0)` per collection to this delta. The gc_stress
+/// workload keeps little live data per GC (a tail-recursive accumulator),
+/// so the GC contribution is small relative to the instruction baseline;
+/// the proportional charge is pinned directly at the collector level in
+/// `gc_reduction_count_oracle.rs`.
 #[test]
 fn gc_stats_probe_reductions_delta_exceeds_minimum() {
     let (_, _, _, reds_before, reds_after) = run_gc_stats_probe();

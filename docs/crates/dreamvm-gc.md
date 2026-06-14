@@ -176,7 +176,9 @@ the `ResourceInner` destructor for the leftover allocation.
   (old-gen full OR counter saturation).
 - `hibernate`: collapses the heap to the minimal root footprint
   (matching `erlang:hibernate/3` semantics).
-- `GcStats`: per-collection diagnostic counters + elapsed time.
+- `GcStats`: per-collection diagnostic counters + elapsed time;
+  `reduction_cost()` returns OTP's `gc_cost(total_kept, 0)` charge for
+  the scheduler to debit (K3 Gap A). `gc_cost` is also exported free.
 - `node_accounting`: node-wide GC aggregate (`record_gc` / `gc_totals`)
   feeding `erlang:statistics(garbage_collection) -> {NumGcs,
   WordsReclaimed, 0}`. `dreamvm-sched` calls `record_gc(&stats)` at the
@@ -294,20 +296,39 @@ the `ResourceInner` destructor for the leftover allocation.
   today; the cons-arena win above is on the ALLOCATION path, not the
   promotion path. The promotion-path cost is quantified separately if the
   GC-stress criterion harness surfaces it.
-- **GC reduction-cost charging into the scheduler.** The
-  reduction-accounting sub-project (K3). v0.6-IN. C BEAM charges GC
-  work against the process reduction budget: `gc_moved_live_words / 10`
-  per collection plus hibernate's full-sweep cost, applied via
-  `BUMP_REDS` (`erl_gc.c:219-230`, `erl_gc.c:961-962`,
-  `erl_gc.c:1098-1102`). DREAM's `gc_minor`/`gc_major`/`hibernate`
-  do not yet return a reduction cost for the scheduler to debit from
-  `Task.interp.fcalls`. Engineering reason: GC reduction charging is
-  one half of a single mechanism whose other half is the scheduler's
-  fcalls carry-forward across slots (`dreamvm-sched` F-0003, also K3).
-  Charging GC cost while fcalls still resets every slot would produce a
-  half-built accounting model. The two land together so the
-  reduction-count oracle can validate the whole path at once. Until then
-  GC is zero-cost, a known documented fairness divergence.
+- **GC reduction-cost charging into the scheduler (K3 Gap A) -- LANDED.**
+  C BEAM charges GC work against the process reduction budget:
+  `gc_cost(size_after, resize) = max(1, size_after/10 + resize/100)` per
+  collection, applied via `BUMP_REDS(p, reds)` after `garbage_collect`
+  (`erl_gc.c:219-230` the formula, `:962` the charge; minor return
+  `:1539`, major return `:1928`). DREAM mirrors it: the free
+  `gc_cost(live_words, resize_words)` helper (`stats.rs`) reproduces the
+  formula exactly, and `GcStats::reduction_cost()` returns
+  `gc_cost(total_kept, 0)` -- `total_kept` (`young_kept + old_kept`) is
+  the DREAM analogue of OTP's post-GC `size_after`; `resize_words` is 0
+  because DREAM reclaims into a fresh region rather than running OTP's
+  separate resize-move, and that term never changes the dominant
+  `size_after/10` component (`gc_cost(50, 50) == gc_cost(50, 0) == 5`).
+  **Charge site:** the scheduler's slot-boundary GC
+  (`dreamvm-sched/src/run_loop/mod.rs`, the `gc_minor_roots` call). The
+  cost is carried out of the GC closure via a `Cell` and added to
+  `proc.reductions` once the `proc.heap` borrow releases. It is added to
+  the per-process reduction tally rather than debited from
+  `Task.interp.fcalls` because DREAM runs the GC at the slot *boundary*,
+  after the slot's `spent` (`SLOT_BUDGET - fcalls`) has already folded
+  into `proc.reductions` and before the next slot resets `fcalls`; a
+  `fcalls` debit there would be discarded by the reset. The observable
+  effect matches OTP's `BUMP_REDS`: a GC-heavy process's reduction count
+  reflects the collection work, so it is paced against allocation-light
+  processes and `process_info(reductions)` shows the proportionality
+  observers expect. The charge applies under both collectors (default
+  snapshot and `unsafe-arena` Cheney) -- both report `young_kept`/
+  `old_kept`. Pinned by `gc_reduction_count_oracle.rs` (exact per-size
+  charge + proportional-to-live-heap monotonicity, both builds).
+  *Residual:* the hibernate full-sweep path (`hibernate_roots`) discards
+  its `GcStats` and is not yet charged (OTP charges it at `:1101`);
+  small, separate from the slot-boundary headline, tracked in the K3
+  backlog cluster.
 - **Allocation-pressure GC trigger.** K3. **Slot-boundary trigger
   landed; `need` parameter still deferred.** The scheduler now fires
   `gc_minor` only when the young generation reaches its occupancy limit

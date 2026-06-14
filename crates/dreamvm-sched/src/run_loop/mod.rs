@@ -1476,6 +1476,11 @@ impl Scheduler {
             // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
             // path can read it after the borrow releases.
             let did_gc_cell = std::cell::Cell::new(false);
+            // K3 Gap A: the reduction cost of this slot's collection,
+            // carried out of the GC closure (which borrows `proc.heap`) so
+            // it can be charged to `proc.reductions` once that borrow
+            // releases.
+            let gc_reds_cell = std::cell::Cell::new(0usize);
             // C4 flip: the PEAK heap occupancy (young + old cons cells) just
             // BEFORE the slot's collection. `max_heap_size` is checked against
             // this peak, not the post-GC occupancy: a real copying collector
@@ -1670,12 +1675,48 @@ impl Scheduler {
                         // major sweep internally; either way it is one observable
                         // pass.
                         dreamvm_gc::record_gc(&stats);
+                        // K3 Gap A: GC is not free. C BEAM charges the
+                        // running process reductions proportional to the
+                        // live data the collection moved (`erl_gc.c:962`
+                        // `BUMP_REDS(p, reds)` after `garbage_collect`,
+                        // where `reds = gc_cost(...)`), so a GC-heavy
+                        // process yields the scheduler sooner instead of
+                        // out-competing allocation-light processes.
+                        // `GcStats::reduction_cost` is OTP's `gc_cost` over
+                        // the live words this pass kept; charged to
+                        // `proc.reductions` below, once the `proc.heap`
+                        // borrow releases.
+                        gc_reds_cell.set(stats.reduction_cost());
                         did_gc_cell.set(true);
                     }
                     should_gc
                 };
                 gc_elapsed = gc_start.elapsed();
                 gc_did_run = should_gc;
+
+                // K3 Gap A: charge the collection's reduction cost to the
+                // process now that the GC closure's `proc.heap` borrow has
+                // released. DREAM runs the GC at the slot boundary -- after
+                // the slot's per-instruction `spent` has already folded into
+                // `proc.reductions` (the overshoot-carry block above) and
+                // before the next slot resets `task.interp.fcalls` to
+                // `SLOT_BUDGET`. So the faithful charge is added directly to
+                // the process reduction tally rather than to `fcalls` (which
+                // the reset would discard). The effect matches OTP's
+                // `BUMP_REDS(p, gc_cost(...))`: the GC-heavy process's
+                // reduction count reflects the collection work, pacing it
+                // against allocation-light processes and matching the
+                // proportionality `process_info(reductions)` observers
+                // expect. Scaled by the policy cost multiplier (1:1 under
+                // `LatencyPolicy`) to stay consistent with every other
+                // charge.
+                let gc_reds = gc_reds_cell.get();
+                if gc_reds > 0 {
+                    let scaled = (gc_reds as u64)
+                        .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+                        / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                    proc.reductions = proc.reductions.saturating_add(scaled);
+                }
 
                 // C9 missed-root finder: after a GC that freed this process's
                 // young region, scan EVERY Term-bearing process field for a cons

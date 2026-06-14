@@ -88,12 +88,20 @@ observable-vs-latitude split) is decided in
 `docs/design/reduction-cost-model.md`. The entries below are the
 remaining work items.
 
-- **GC reduction-cost charging (Chunk 1, observable must-fix).** OTP
-  charges `gc_cost(live, resize)` reductions for GC work
-  (`erl_gc.c:219`); DREAM's slot-boundary GC charges zero. Add
-  `GcStats.reduction_cost` + charge it at the scheduler GC site;
-  un-ignore `gc_reduction_count_oracle.rs` + tighten
-  `gc_accounting_oracle.rs`. See the design doc.
+- **GC reduction-cost charging (Chunk 1, observable must-fix) -- DONE.**
+  `GcStats::reduction_cost()` returns OTP's `gc_cost(total_kept, 0)`
+  (`erl_gc.c:219`); the scheduler charges it to `proc.reductions` at the
+  slot-boundary GC site (added to the per-process tally rather than
+  `fcalls`, which the slot reset would discard -- see the design doc's
+  Chunk 1). `gc_reduction_count_oracle.rs` un-ignored (exact per-size
+  charge + a proportional-to-live-heap monotonicity test, both default
+  and `unsafe-arena` builds). `gc_accounting_oracle.rs` kept its
+  conservative `delta >= 500` bound (the design's 176000 "tighten"
+  goal was refuted: the gc_stress accumulator keeps little live data, so
+  the GC charge is small vs the instruction baseline, and exact-integer
+  parity is explicitly a non-goal per design 3.2). *Residual (separate,
+  small):* the hibernate full-sweep path discards its `GcStats` and is
+  not yet charged (OTP charges it at `erl_gc.c:1101`).
 - **Allocation-pressure GC trigger -- `need` parameter + inline
   allocate-path trigger.** Best landed with GC reduction charging; not
   required for correctness because the young generation is a

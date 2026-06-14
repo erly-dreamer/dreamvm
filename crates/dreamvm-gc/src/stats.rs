@@ -2,6 +2,39 @@
 
 use std::time::Duration;
 
+/// OTP `gc_cost` -- the reduction cost of a completed collection.
+///
+/// Reproduces `erts/emulator/beam/erl_gc.c:219-230` exactly:
+///
+/// ```c
+/// static ERTS_INLINE int
+/// gc_cost(Uint gc_moved_live_words, Uint resize_moved_words)
+/// {
+///     Sint reds;
+///     reds = gc_moved_live_words/10;
+///     reds += resize_moved_words/100;
+///     if (reds < 1) return 1;
+///     if (reds > INT_MAX) return INT_MAX;
+///     return (int) reds;
+/// }
+/// ```
+///
+/// `live_words` is the live heap size after the collection (OTP's
+/// `size_after`, passed by both the minor return at `erl_gc.c:1539`
+/// -- `gc_cost(size_after, adjust_size)` -- and the major return at
+/// `:1928` -- `gc_cost(size_after, adjusted ? size_after : 0)`).
+/// `resize_words` is the words moved by a heap resize/grow (OTP's
+/// `adjust_size`; zero when the heap was not resized).
+///
+/// The floor of 1 matches OTP's `if (reds < 1) return 1`; OTP's `int`
+/// ceiling (`INT_MAX`) is not reproduced because DREAM's reduction
+/// budget is `usize`-wide and a single collection cannot move more than
+/// `usize::MAX` words.
+#[must_use]
+pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
+    (live_words / 10 + resize_words / 100).max(1)
+}
+
 // ---------------------------------------------------------------------------
 // GcStats
 // ---------------------------------------------------------------------------
@@ -50,5 +83,33 @@ impl GcStats {
     /// Total number of terms that were freed.
     pub fn total_dropped(&self) -> usize {
         self.young_dropped + self.old_dropped
+    }
+
+    /// Reduction cost to charge the process for this collection (K3 Gap A).
+    ///
+    /// Matches C BEAM: a GC is not free, it is charged to the running
+    /// process's reduction budget proportional to the live data it moved,
+    /// so a GC-heavy process yields the scheduler sooner instead of
+    /// out-competing allocation-light processes
+    /// (`erts/emulator/beam/erl_gc.c:962` `BUMP_REDS(p, reds)` after
+    /// `garbage_collect`).
+    ///
+    /// `live_words` is taken as [`total_kept`](Self::total_kept) -- the
+    /// terms that survived into the next generation, the DREAM analogue of
+    /// OTP's post-GC `size_after`. `resize_words` is 0: DREAM's collector
+    /// reclaims into a fresh region rather than performing OTP's separate
+    /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
+    /// distinct resize-word count to charge (design:
+    /// `reduction-cost-model.md` 3.3). This stays faithful in OTP's
+    /// proportionality: where OTP charges the resize term, that term is at
+    /// most `size_after/100` and never changes the dominant `size_after/10`
+    /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
+    ///
+    /// The cost is independent of which collector is active: the default
+    /// snapshot collector and the `unsafe-arena` Cheney collector both
+    /// report `young_kept`/`old_kept`, so each is charged its own faithful
+    /// live-word count.
+    pub fn reduction_cost(&self) -> usize {
+        gc_cost(self.total_kept(), 0)
     }
 }
