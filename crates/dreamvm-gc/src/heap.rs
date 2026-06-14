@@ -2013,4 +2013,112 @@ mod tests {
         // the heap, freeing the cells' backing memory.
         std::mem::forget(list);
     }
+
+    // ------------------------------------------------------------------
+    // fullsweep_after escalation under the SHIPPED arena collector
+    //
+    // The snapshot collector has `minor_gc_escalates_to_major_when_counter_
+    // saturates` + `gc_major_resets_minor_gc_counter` above. The default
+    // `unsafe-arena` collector (the binary DREAM actually ships) runs a
+    // different minor/major path (`gc_minor_arena` / `gc_major_arena`), so it
+    // needs its OWN proof that the `fullsweep_after` wire promotes the (K+1)th
+    // collection to a fullsweep and resets the counter.
+    //
+    // OTP source: `erl_gc.c:800` (minor only while `GEN_GCS(p) < MAX_GEN_GCS(p)`),
+    // `:694` (`major = ... || GEN_GCS(p) >= MAX_GEN_GCS(p)`), `:1480` (`GEN_GCS++`
+    // after a minor), `:1912` (`GEN_GCS = 0` in `major_collection`).
+    // ------------------------------------------------------------------
+
+    /// With `fullsweep_after = K`, the first K `gc_minor` calls stay minor
+    /// (the counter climbs 1..=K), and the (K+1)th call is promoted to a
+    /// fullsweep that resets the counter to 0 -- the OTP `GEN_GCS(p) >=
+    /// MAX_GEN_GCS(p)` escalation, driven through the real arena collector.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_minor_gc_escalates_to_major_after_fullsweep_after_minors() {
+        const K: u16 = 3;
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(K);
+        heap.install_arena();
+
+        // K minor GCs: each one stays minor and bumps the counter.
+        for expected in 1..=K {
+            // A fresh young allocation each pass so the minor scan has real work.
+            let mut transient = Term::cons(int(i64::from(expected)), Term::nil());
+            crate::exit_arena();
+            {
+                let mut roots = Rootset::with_capacity(1);
+                roots.push(&mut transient);
+                heap.gc_minor_roots(&mut roots, None);
+            }
+            assert_eq!(
+                heap.minor_gc_count, expected,
+                "the {expected}th minor GC must stay minor (counter climbs)"
+            );
+            crate::exit_arena();
+            std::mem::forget(transient);
+        }
+
+        // The (K+1)th call: counter == K >= max == K, so it escalates to a
+        // fullsweep, which resets the counter to 0.
+        let mut transient = Term::cons(int(99), Term::nil());
+        crate::exit_arena();
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut transient);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+        assert_eq!(
+            heap.minor_gc_count, 0,
+            "the (K+1)th collection must be promoted to a fullsweep and reset the counter"
+        );
+        crate::exit_arena();
+        std::mem::forget(transient);
+    }
+
+    /// `fullsweep_after = 0` makes EVERY collection a fullsweep: the very first
+    /// `gc_minor` call sees `0 >= 0` and escalates, never advancing the counter.
+    /// OTP: `process_flag(fullsweep_after, 0)` -> `MAX_GEN_GCS(p) == 0`, so
+    /// `GEN_GCS(p) >= MAX_GEN_GCS(p)` holds on the first GC (`erl_gc.c:800`).
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_fullsweep_after_zero_makes_every_gc_a_fullsweep() {
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(0);
+        heap.install_arena();
+
+        for _ in 0..3 {
+            let mut transient = Term::cons(int(7), Term::nil());
+            crate::exit_arena();
+            {
+                let mut roots = Rootset::with_capacity(1);
+                roots.push(&mut transient);
+                heap.gc_minor_roots(&mut roots, None);
+            }
+            assert_eq!(
+                heap.minor_gc_count, 0,
+                "with fullsweep_after=0 every collection is a fullsweep; counter never climbs"
+            );
+            crate::exit_arena();
+            std::mem::forget(transient);
+        }
+    }
+
+    /// `fullsweep_after = 0` snapshot-collector counterpart: the reference
+    /// build must agree that N=0 forces a fullsweep on the first GC.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))]
+    fn fullsweep_after_zero_makes_every_gc_a_fullsweep() {
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(0);
+
+        for _ in 0..3 {
+            heap.alloc(int(7));
+            heap.gc_minor(&[int(7)], None);
+            assert_eq!(
+                heap.minor_gc_count, 0,
+                "with fullsweep_after=0 every collection is a fullsweep; counter never climbs"
+            );
+        }
+    }
 }

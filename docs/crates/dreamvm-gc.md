@@ -43,14 +43,27 @@ concurrent phases.
   in practice are triggered by heap pressure (old-gen full), not by the
   counter alone. `set_max_minor_gcs` lets tests and spawn options
   override this (equivalent to `{fullsweep_after, N}` in OTP).
-- **Escalation semantics.** Minor GC increments `minor_gc_count`; when
-  the count at the START of a gc_minor call is `>= max_minor_gcs`, the
-  call escalates to a full major GC instead. This matches OTP's
-  `erl_gc.c` check pattern: check-before-increment, reset on fullsweep.
-  A full sweep is also triggered when the old generation is full *at
-  the start of a minor-GC call*. Promotion that pushes old past its
-  limit mid-minor-GC grows the limit instead of escalating (single-pass
-  minor is simpler and correct at v0.2 scale).
+- **Escalation semantics (`fullsweep_after` wire).** Minor GC
+  increments `minor_gc_count`; when the count at the START of a gc_minor
+  call is `>= max_minor_gcs`, the call escalates to a full major GC
+  instead, and the major resets the counter to 0. This matches OTP's
+  `erl_gc.c` exactly: `major = (F_NEED_FULLSWEEP) || GEN_GCS(p) >=
+  MAX_GEN_GCS(p)` (`:694`), minor only while `GEN_GCS(p) <
+  MAX_GEN_GCS(p)` (`:800`), `GEN_GCS(p)++` after a minor (`:1480`),
+  `GEN_GCS(p) = 0` in `major_collection` (`:1912`). `max_minor_gcs` is
+  the live wire for the `{fullsweep_after, N}` process flag:
+  `process_flag(fullsweep_after, N)` / spawn-default propagation calls
+  `set_max_minor_gcs(N)`, so `N=0` makes every collection a fullsweep
+  (`0 >= 0` on the first GC). Both the snapshot and the shipped
+  `unsafe-arena` collectors honour the wire and reset on the major; the
+  escalation + reset + `N=0` cases are proven by driven-GC tests for
+  each path (`minor_gc_escalates_to_major_when_counter_saturates` /
+  `arena_minor_gc_escalates_to_major_after_fullsweep_after_minors` and
+  the `*_zero_makes_every_gc_a_fullsweep` pair). A full sweep is also
+  triggered when the old generation is full *at the start of a minor-GC
+  call*. Promotion that pushes old past its limit mid-minor-GC grows the
+  limit instead of escalating (single-pass minor is simpler and correct
+  at v0.2 scale).
 - **Post-fullsweep heap resize (grow + shrink).** After a major GC
   compacts survivors, `old_limit` (DREAM's analogue of OTP's post-sweep
   `HEAP_SIZE`) is recalibrated to occupancy, mirroring

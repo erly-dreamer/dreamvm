@@ -1053,8 +1053,23 @@ Items the design deliberately does NOT own (kept here):
 
 ## Process-level resource caps
 
-- **`fullsweep_after` process flag wire to `ProcessHeap::set_max_minor_gcs`.**
-  Mechanism exists in GC; wire from flag storage is absent.
+- ~~**`fullsweep_after` process flag wire to
+  `ProcessHeap::set_max_minor_gcs`.** Mechanism exists in GC; wire from
+  flag storage is absent.~~ RESOLVED. `process_flag(fullsweep_after, N)`
+  (`dreamvm-bif-erlang::process::bif_process_flag_2`) stores the value on
+  `ProcessFlags::fullsweep_after`, returns the OLD value (OTP
+  `bif.c:2100`), and calls `proc.heap.set_max_minor_gcs(N)`. Spawn-time
+  inherits the VM-wide default (`SpawnDefaults::fullsweep_after`, OTP
+  `erl_process.c:12247,12564`); `system_flag(fullsweep_after, N)` updates
+  that default. The GC heap escalates a minor to a fullsweep when
+  `minor_gc_count >= max_minor_gcs` and resets the counter on the major
+  (OTP `erl_gc.c:694,800,1480,1912`); `N=0` => every GC is a fullsweep.
+  `process_info(Pid, garbage_collection)` reports `max_minor_gcs()` as
+  `fullsweep_after`. Escalation + reset proven by driven-GC tests under
+  BOTH collectors (snapshot: `minor_gc_escalates_to_major_when_counter_
+  saturates`; shipped arena:
+  `arena_minor_gc_escalates_to_major_after_fullsweep_after_minors` +
+  the `*_zero_makes_every_gc_a_fullsweep` pair).
 
 ## Production monitor hooks
 
