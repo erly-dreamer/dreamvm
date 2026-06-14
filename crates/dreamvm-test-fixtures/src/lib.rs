@@ -546,6 +546,11 @@ static G6_STATEM_TIMEOUTS_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_ti
 // max_heap_size flag.
 // ---------------------------------------------------------------------------
 
+/// Closure-spawn scheduling regression: a `spawn(fun)` / `spawn_link(fun)`
+/// child must be enqueued on the run queue and run its closure body. Isolates
+/// the "closure child actually runs" behaviour from the unlink machinery.
+static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spawn_runs.beam");
+
 /// Async unlink protocol: link/unlink with concurrent exit; verifies ack semantics.
 /// OTP `bif.c::unlink_1` + `erl_proc_sig_queue.c` UNLINK / UNLINK_ACK drain.
 static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_protocol.beam");
@@ -1147,6 +1152,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Phoenix-feature follow-on: attach_many/4 + detach/1 round-trip.
         "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
         // v0.6 process-model fixtures.
+        "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
@@ -1393,6 +1399,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cfg_reload_cb_v2",
         "cfg_reload_driver",
         "cfg_reload_driver_v2",
+        "closure_spawn_runs",
         "compare",
         "cons_ops_test",
         "conv_bif_oracle",

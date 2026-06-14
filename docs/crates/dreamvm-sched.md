@@ -404,6 +404,27 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     regression's hang into a `Drained` panic).
     `spawn_opt_monitor_present_mfa_delivers_normal_down` guards the normal-exit
     path against the wake change.
+- **Closure-spawn children schedule and run via the MFA path.** A
+  `spawn(fun() -> ... end)` / `spawn_link/1` / `spawn_opt/2` over a fun is NOT a
+  distinct spawn-intent variant: the layer-6 BIF decomposes the `FunClosure`
+  `(module, function, fun_arity, env)` and records a `SpawnIntent::mfa(module,
+  function, env)` -- the closure's compiler-generated function as the entry, its
+  captured environment as the args. `drain_spawn_intents` then resolves and
+  enqueues it exactly like an `spawn(M, F, A)` child (front-insertion, the
+  process's priority, `initial_call` recorded), so the closure body runs under
+  reductions on the child's first slot. (An arity != 0 fun is the one exception:
+  it becomes `SpawnIntent::BadArityFun` and crashes `{badarity, {Fun, []}}` on
+  its first slot, matching OTP's `spawn_opt(F, O) -> spawn_opt(erlang, apply,
+  [F, []], O)` lowering.) Because the closure child rides the same MFA drain, the
+  lost-wake fix above covers it too.
+  - **DoD:** `tests/process_model_flags.rs::closure_spawned_child_runs_its_body`
+    drives the real scheduler over the `closure_spawn_runs` `.beam`: the parent
+    captures `self()` in a fun, `spawn`s (then `spawn_link`s) it, and the child
+    sends a reply back. The parent's `receive` has NO `after` clause, so a
+    regression that fails to schedule the child turns into a `Drained` panic
+    rather than a silent pass. `unlink_ack_protocol_passes` (closure-spawned B)
+    and the MFA-spawn tests in `local_spawn_request.rs` pin the path from the
+    other directions.
 - **Scheduler fairness oracle (multi-scheduler M4).** The deterministic
   redistribution / no-starvation / bounded-migration oracle over a real
   `SchedulerSet`, the real-`.beam` restatement that makes the multicore

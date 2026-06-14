@@ -108,6 +108,33 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Closure-spawn scheduling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn closure_spawned_child_runs_its_body() {
+    // A `spawn(fun() -> ... end)` / `spawn_link(fun() -> ... end)` child must
+    // be enqueued on the run queue and run its closure body under reductions,
+    // exactly like an `spawn(M, F, A)` child. The earlier bug created the
+    // closure child (it held a pid) but never enqueued it, so its body never
+    // executed and the parent's `receive` hung. The fixture captures `Self` in
+    // the closure and has the child send a reply back to the parent; if the
+    // child were never scheduled the parent's `receive` would block forever and
+    // the harness would report a drained scheduler. It returns `pass` only when
+    // BOTH the plain-`spawn` and the `spawn_link` closure children ran.
+    //
+    // This isolates the "closure child actually runs" behaviour from the unlink
+    // machinery in `unlink_ack_protocol` -- a regression in closure scheduling
+    // fails here, directly at the cause.
+    //
+    // OTP: `erlang.erl` `spawn/1` -> `spawn_opt(erlang, apply, [F, []], [])`;
+    // DREAM resolves the fun's generated function directly into a spawn intent
+    // drained by `drain_spawn_intents`.
+    let result = run_fixture("closure_spawn_runs");
+    assert_pass(&result, "closure_spawn_runs");
+}
+
+// ---------------------------------------------------------------------------
 // Unlink async protocol
 // ---------------------------------------------------------------------------
 

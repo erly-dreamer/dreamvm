@@ -81,17 +81,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   generate yield-safe suspension points. Per ADR 0014 this does NOT
   block multi-scheduler; it slots into the same `Yielded`
   machinery when the JIT becomes a headline execution path.
-- **Closure-spawn child not scheduled.** After landing
-  `erlang:spawn/1`, `unlink_ack_protocol_passes` still fails --
-  parent's `receive {b_exiting, B}` times the scheduler-drain test
-  out. SpawnIntent::Mfa is set with the closure's defining function
-  + args=env; scheduler enqueues but child does not run. Suspect:
-  env-only args pushed to x_regs but the closure entry expects them
-  at offset != 0, OR child enqueued but the Unlink + 'go'
-  signal/message race somewhere. Reproduce:
-  `cargo test -p dreamvm-sched --test process_model_flags unlink_ack
-  -- --include-ignored --nocapture` + trace child status across slots.
-
 ## GC + reduction model (K3 cluster)
 
 The reduction-charging fidelity arc (target, gaps, ordered chunks,
