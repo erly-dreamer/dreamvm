@@ -212,6 +212,19 @@ pub(crate) fn classify(w: u64) -> Tag {
     }
 }
 
+/// Does this word name a heap payload (boxed or cons) that a cross-boundary copy
+/// must deep-copy, vs. an immediate that copies as a bare word?
+///
+/// The boxed (`0b000`) and cons (`0b001`) tags are the only two heap shapes;
+/// every other primary tag is an immediate (small int / nil / non_value).
+/// Equivalent to `!is_immed(obj)` in OTP's `copy_object_x`
+/// (`erts/emulator/beam/copy.c:54`), the guard that short-circuits the
+/// size-then-copy work for immediates. Pure bit op; no `unsafe`, no deref.
+#[inline]
+pub(crate) fn is_heap_word(w: u64) -> bool {
+    matches!(w & TAG_MASK, TAG_BOXED | TAG_CONS)
+}
+
 // ---------------------------------------------------------------------------
 // Immediate encode/decode (no `unsafe`; pure bit ops, here for locality).
 // ---------------------------------------------------------------------------
@@ -766,7 +779,10 @@ pub(crate) fn deep_copy_word(w: u64) -> u64 {
         TAG_CONS => {
             // Collect deep-copied heads down the original spine, then fold from
             // the terminal back up, allocating fresh cells into the installed
-            // dest arena.
+            // dest arena. This is OTP's single forward pass over the source
+            // (`copy_struct`, `erts/emulator/beam/copy.c`); the iterative spine
+            // walk mirrors the same non-recursive discipline `clone_word` uses
+            // so a long list cannot overflow the stack.
             let mut heads: Vec<Term> = Vec::new();
             let mut cur = w;
             while cur & TAG_MASK == TAG_CONS {

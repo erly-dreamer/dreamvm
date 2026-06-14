@@ -114,6 +114,31 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation")
   + `docs/crates/dreamvm-sched.md` / `dreamvm-process.md`.
 
+- **Per-message `Term::copy_into` immediate fast path -- DONE (2026-06-14,
+  `dreamvm-term` lane).** The first half of the redirected ring/gen_server
+  copy lever above. `copy_into` (the cross-boundary deep copy a message send
+  pays into the receiver's arena -- OTP's `copy_object_x`/`copy_struct`,
+  `erts/emulator/beam/copy.c`) was front-gating EVERY copy on a
+  `CurrentArena::enter` thread-local read+replace + RAII restore, even for an
+  immediate term that needs no heap copy. Added `tagged::is_heap_word` and a
+  front short-circuit mirroring OTP's `is_immed(obj)` guard (`copy.c:54`):
+  immediates (small int / nil / non_value -- and DREAM's boxed-identity
+  layout's non-heap words) return a bare-word copy with no scope setup. New
+  criterion `term_copy` bench (`crates/dreamvm-term/benches/term_copy.rs`,
+  `--features unsafe-arena`): immediate copy **~2.3 ns -> ~1.0 ns (~52-56%)**,
+  heap shapes (tuple/cons-list/binary) unchanged. Byte-identical under both
+  flip states (an immediate has no payload to share); proven green flip-ON +
+  flip-OFF on `dreamvm-term` / `dreamvm-gc` / `dreamvm-process` / `dreamvm-sched`
+  (the live message path) + Miri `copy_into` clean (`-Zmiri-ignore-leaks`, the
+  flip-ON cons-no-op-Drop convention). The cons-spine deep copy was left on the
+  iterative collect-then-fold path: a recursive forward-order rebuild was
+  measured (won tiny shapes, regressed real lists ~2-4x) and REVERTED as a
+  no-win. **Remaining half of the lever:** the dispatch-loop opcodes
+  (`dreamvm-interp`, ADR-0018) + the boxed-message arena-bump cost on the live
+  region path (the bench measures the `Box`-fallback allocator, not
+  `region_bump`). See `docs/crates/dreamvm-term.md` (the `copy_into` immediate
+  fast path block).
+
 ## GC + reduction model (K3 cluster)
 
 The reduction-charging fidelity arc (target, gaps, ordered chunks,

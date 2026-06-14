@@ -44,6 +44,15 @@ imbl = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+criterion = { workspace = true }
+
+# Per-message term-copy cost (the Gate-2 messaging lever): measures
+# `Term::copy_into` -- the cross-boundary deep copy a message send pays into the
+# receiver's arena -- across representative message shapes. Run under
+# `--features unsafe-arena` to instrument the shipped copying-collector path.
+[[bench]]
+name = "term_copy"
+harness = false
 
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =

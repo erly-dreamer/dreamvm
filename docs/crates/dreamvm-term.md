@@ -135,6 +135,27 @@ identity remains in erly.
   and DEFAULT-ON (C2 + C15). See `docs/design/c4-copying-collector.md` (S2 +
   9.11.18) and ADR 0009.
 
+  **`Term::copy_into` immediate fast path (Gate-2 messaging lever).**
+  `copy_into` is the cross-boundary deep copy a message send pays into the
+  receiver's arena (OTP's `copy_object_x` -> `copy_struct`,
+  `erts/emulator/beam/copy.c`). It is now front-gated by an immediate check --
+  `tagged::is_heap_word` -- that mirrors OTP's `is_immed(obj)` short-circuit
+  (`copy.c:54`): an immediate term (small int / nil / non_value -- and, in
+  DREAM's boxed-identity layout, anything that is not a boxed/cons heap word)
+  returns a bare-word copy with NO `CurrentArena` scope setup and NO deep walk.
+  This skips the thread-local read+replace + RAII restore on every immediate
+  message (gen_server reply tokens, counters, the ring token) -- the criterion
+  `term_copy` bench (`benches/term_copy.rs`, run `--features unsafe-arena`)
+  measures the immediate copy at **~2.3 ns -> ~1.0 ns, ~52-56%** off, with the
+  heap shapes (tuple / cons-list / binary) unchanged. The bare-word result is
+  independent by construction (an immediate has no heap payload to share), so it
+  is byte-identical to the full path under BOTH flip states; cross-crate proof is
+  `dreamvm-process` / `dreamvm-sched` (the live message send/receive path) green
+  flip-ON and flip-OFF. The cons-spine copy itself remains the iterative
+  collect-then-fold (OTP's single forward pass); a recursive forward-order build
+  was measured and REVERTED -- it won on tiny shapes but regressed real lists
+  ~2-4x (per-frame cost dominates the tight loop), a clear no-win.
+
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
   reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`

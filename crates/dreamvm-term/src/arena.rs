@@ -536,6 +536,19 @@ impl Term {
     /// already pointing at the right destination.
     #[inline]
     pub fn copy_into(&self, dest: &mut Arena) -> Term {
+        // Immediate fast path -- OTP's `is_immed(obj)` short-circuit in
+        // `copy_object_x` (`erts/emulator/beam/copy.c:54`): an immediate term
+        // (small int / nil / non_value -- and, in DREAM's boxed-identity layout,
+        // anything that is not a heap word) copies as a bare word with NO
+        // destination-arena setup and NO deep copy. Skipping `CurrentArena::enter`
+        // here avoids a thread-local read+replace + RAII restore on every
+        // immediate message (gen_server reply tokens, counters, the ring token),
+        // which the message path pays per send. The bare-word result is
+        // independent by construction (no heap payload to share), so this is
+        // byte-identical to the full path for immediates under BOTH flip states.
+        if !crate::tagged::is_heap_word(self.raw_word()) {
+            return Term::from_raw_word(self.raw_word());
+        }
         let _scope = CurrentArena::enter(dest);
         // Under RAII (default / safe-cons-box) the clone routes cons allocation
         // through the thread-local pool (== `dest`'s arena, there being one per
