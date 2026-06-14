@@ -273,7 +273,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - Cancellation-state-safe: dropping a drive future releases the mutex;
   pending entries may leak from `Rpc` state but no panic and no UB.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
-- Mock-adapter unit tests (`tests/lifecycle.rs`, 36 tests) covering:
+- Mock-adapter unit tests (`tests/lifecycle.rs`, 37 tests) covering:
   lifecycle invariants (`peer`, `close`, `set_timeout`);
   round-trip probe and process_list;
   outbound auto-reply drain (MONITOR_P_EXIT);
@@ -308,7 +308,7 @@ total call latency on a localhost peer.
 
 ## Test strategy
 
-- **Mock-async-adapter tests** (`tests/lifecycle.rs`, 36 tests): lifecycle
+- **Mock-async-adapter tests** (`tests/lifecycle.rs`, 37 tests): lifecycle
   invariants, round-trip calls, outbound-drain verification, all error paths,
   all five `drive_codec` methods, deadline path, cancellation safety.
   Uses `erly_otp_harness::mock_async::MockAsyncAdapter`.
