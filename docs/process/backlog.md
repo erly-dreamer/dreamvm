@@ -2136,11 +2136,80 @@ as `AppStatusArgs` already does. Low risk; operator-ergonomics only.
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Static BIF
-cliff map landed (`docs/process/rebar3-empirical-investigation.md`).
-Hard blocker on all commands: `file:consult/1` for `rebar.config`
-(needs Chain A `file_server_2`). Use `REBAR_OFFLINE=1` for initial
-testing post-Chain A.
-Trigger: after Chain A `file_server_2` lands.
+cliff map + the historical cliff arc (5/9 closed: set_primary_archive,
+file:consult, compile:file/2, beam_lib:chunks, phash/2, run_aux) in
+`docs/process/rebar3-empirical-investigation.md`. The launcher
+(`dream escript <rebar3>`) is faithful -- no `dreamvm-cli` gap.
+
+**EMPIRICAL RE-RUN (2026-06-14, OTP 29.0.1, the bundled OTP-29 rebar3
+3.25.1 escript run on both VMs):**
+
+- `rebar3 version` -- **GREEN, byte-exact.** `rebar 3.25.1 on
+  Erlang/OTP 29 Erts 17.0.1`, exit 0, ~2.7s wall (down from the ~12s /
+  ~90s in the historical doc -- the dispatch/ReturnFrame perf work
+  landed since). Matches C BEAM.
+- `rebar3 new lib mylib` -- **BLOCKED by GAP-R1 (zlib inflate
+  truncation).** C BEAM writes 6 files (exit 0); DREAM raises
+  `{"rebar/ebin/rebar.app",{"rebar/ebin/rebar.app",bad_crc}}` from the
+  `new` provider (`rebar_core:do/2`). The `new` provider reads its
+  templates out of the escript archive via OTP `zip:foldl` /
+  `prim_zip` -> `zlib:inflate/2` (raw, window `-?MAX_WBITS`), unlike
+  `version` which used `erl_prim_loader:read_file/1`.
+- `rebar3 compile` (run on a C-BEAM-pre-generated `mylib`, to step past
+  GAP-R1) -- gets impressively far (Found top-level apps, install_deps,
+  lock, compile provider, hooks all GREEN) then **BLOCKED by GAP-R2**:
+  `{badfun,"<appdir>"}` raised in `rebar_compiler:analyze_all/2`
+  ("Analyzing applications..." phase), before any `erlc` runs.
+
+So: **rebar3 does NOT yet compile a project on DREAM.** Roadmap is two
+runtime-crate gaps (both FILED below; neither is a `dreamvm-cli` item):
+
+- **GAP-R1 -- `zlib:inflate/2,3` truncates output at the first output
+  buffer boundary (~4096 B). Crate: `dreamvm-bif-erlang`,
+  `src/zlib_mod.rs::decompress_with_dec`.** The loop breaks on
+  `status == BufError || offset >= input.len()` (line ~1376). But
+  `flate2::Decompress::decompress_vec` only fills the spare capacity of
+  `out` and returns `Status::Ok` (not `StreamEnd`) when `out` fills
+  while input is exhausted -- zlib still has buffered output to flush.
+  Breaking on `offset >= input.len()` truncates at the first chunk
+  (`chunk = 4096.max(input.len()*4)`). Minimal differential repro
+  (escript, identical on both VMs except the result): raw
+  deflate/inflate roundtrip of 5400 bytes -- C BEAM inflates 5400 B
+  (`match=true`); DREAM inflates only **4096 B** (`match=false`). The
+  existing `streaming_deflate_inflate_roundtrip` test uses a 19-byte
+  input, below the 4096 threshold -- a "passes while broken" gap.
+  `crc32` is NOT implicated (both VMs agree on the original-data CRC).
+  FIX (failing-first, ~2 lines): loop until `status == StreamEnd`,
+  growing `out` each iteration; do NOT break solely because input is
+  consumed -- only `BufError` *with no output progress AND no input
+  remaining* is a genuine stall. Add a >4096-byte inflate roundtrip
+  test (the historical "cliff 9 / zlib gap / `safeInflate`" entry is
+  this same family; `safeInflate`'s chunked contract is separate and
+  was not re-verified this run). Unblocks `rebar3 new` and every
+  archive-template path.
+- **GAP-R2 -- `rebar3 compile` raises `{badfun,<appdir>}` in
+  `rebar_compiler:analyze_all/2`.** Likely crate: `dreamvm-interp` /
+  `dreamvm-bif-erlang` (fun / external-fun resolution in the
+  DAG-analysis path; the app dir string flows into a site that calls it
+  as a fun). Repro: `dream escript <rebar3> compile` in a pre-built
+  `rebar3 new lib mylib` project (generate it under C BEAM to bypass
+  GAP-R1); fails after "Analyzing applications..." with stack
+  `[{rebar_core,do,2,...line 168},{rebar3,run_aux,2},...]` and payload
+  `{badfun,"<absolute appdir>"}`. digraph + ordinary `fun` apply work
+  in isolation (probed), so it is specific to `rebar_compiler`'s
+  analyze path (`gather_contexts` / `rebar_compiler_dag` prune /
+  propagate_stamps / compile_order). Needs a finer interp error trace
+  to pin the inner frame; not reproduced by a minimal digraph+fun
+  program. Blocks `compile`, and downstream `eunit`/`ct`/`release`.
+
+REMAINING (forward-looking, unchanged from the historical doc, gated
+behind R1+R2): `open_port use_stdio` for `rebar_utils:sh` (compile
+shell-out -- doc says wired but not re-verified this run since R2 fires
+first), interactive `rebar3 shell` REPL (io_server), inets/httpc for
+online hex dep fetch (network may be sandbox-unavailable; use
+`REBAR_OFFLINE=1`), zip *compressed-create* mode for `release`.
+Trigger: fix GAP-R1 (zlib inflate, ~2-line + test) -> re-run `rebar3
+new` + `compile`; then GAP-R2.
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the

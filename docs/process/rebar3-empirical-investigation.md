@@ -17,6 +17,46 @@
 
 **STATUS: PARTIAL (verified current for open items)**
 
+## Empirical re-run 2026-06-14 (OTP 29.0.1, bundled OTP-29 rebar3 3.25.1)
+
+Ran the actual OTP-29 rebar3 escript on both VMs (C BEAM `escript` vs
+`dream escript`) and diffed output / artifacts / exit codes. Headline:
+**rebar3 does NOT yet compile a project on DREAM** -- two runtime-crate
+gaps stand in the way (full repros + fix recipes in `backlog.md` §8 as
+GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
+
+| Command | C BEAM | DREAM | Gap |
+| ------- | ------ | ----- | --- |
+| `rebar3 version` | `rebar 3.25.1 ...` exit 0 | identical, exit 0, ~2.7s | none (perf cliff much improved: ~90s->~12s->~2.7s as dispatch work landed) |
+| `rebar3 new lib mylib` | 6 files, exit 0 | `bad_crc` on `rebar/ebin/rebar.app`, exit 1 | **GAP-R1** |
+| `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,<appdir>}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** |
+
+- **GAP-R1: `zlib:inflate/2,3` truncates at ~4096 B.**
+  `dreamvm-bif-erlang::zlib_mod::decompress_with_dec` breaks the inflate
+  loop on `offset >= input.len()` (all input consumed) but `flate2`'s
+  `decompress_vec` returns `Status::Ok` (not `StreamEnd`) when the
+  output buffer fills before the stream ends -- zlib still has buffered
+  output. Minimal differential repro: raw deflate then inflate of 5400
+  bytes -- C BEAM returns 5400 B, DREAM returns 4096 B. rebar3's `new`
+  provider reads templates via `zip:foldl`/`prim_zip` ->
+  `zlib:inflate(Z, Compressed)` with `inflateInit(Z, -?MAX_WBITS)`
+  (`zip.erl:2452`, `prim_zip.erl:207`), so the truncated bytes fail the
+  archive CRC check -> `bad_crc`. This is the historical "cliff 9 /
+  zlib gap" surfacing in a non-`release` path. ~2-line fix + a
+  >4096-byte roundtrip test; the existing 19-byte test never tripped it.
+- **GAP-R2: `rebar3 compile` -> `{badfun,<appdir>}`.** After R1 is
+  bypassed (project pre-built under C BEAM), `compile` clears
+  install_deps/lock/compile-provider/hooks and fails in
+  `rebar_compiler:analyze_all/2` ("Analyzing applications...") with the
+  app dir string raised as a `badfun`. Specific to rebar_compiler's
+  analyze path (digraph + plain fun apply work in isolation); needs a
+  finer interp error trace. Likely `dreamvm-interp` fun resolution.
+
+Both gaps are FILED (not fixed here -- this was the cli-launcher slot;
+the gaps are sibling runtime crates). Fix GAP-R1 first (cheap), then
+re-run `new` + `compile`, then chase GAP-R2.
+
+
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the
 "Cliff summary" table). The `{ok, rebar3_loaded}` live probe is green.
 The open items -- `open_port use_stdio`, `inets/httpc` online fetch,
