@@ -4074,3 +4074,40 @@ this section before any default-flip.
   half is specified here). The GC's correctness-model change is ADR-0008-
   governed (the differential bar, section 7). No new top-level ADR is needed --
   the decisions compose from 0008/0009/0013, which is the simpler shape.
+
+---
+
+## 12. Shipped-default-ON perf vs C BEAM (the Gate-2 numbers)
+
+The section 10 / ADR-0009 table above is the **internal** ON-vs-OFF criterion
+(DREAM-flip-OFF vs DREAM-flip-ON), which proves the `>=20%` graduation bar.
+This section records the **DREAM-vs-C-BEAM** named-workload numbers from the
+shipped default-ON build, i.e. the perf-bar (Gate 2) measurement. Source:
+`docs/process/perf-bar-measurement-flip-on-2026-06-14.md` (the committed
+`scripts/perf-throughput.sh` + `scripts/perf-spawn-rss.sh` rigs, mise-pinned
+OTP 29.0.1, release `dreamvm-cli` with `default = ["unsafe-arena"]`).
+
+Ratio = DREAM-compute / C-BEAM-compute; **lower is better; <= 1.5 PASSES the
+1.5x bar; > 1.5 means DREAM is that-many-times slower than C BEAM.** (Distinct
+from the section-10 table, which is DREAM-vs-DREAM.)
+
+| workload   | flip-OFF (vs C BEAM) | SHIPPED flip-ON (vs C BEAM) | verdict | note |
+|------------|----------------------|-----------------------------|---------|------|
+| sieve      | ~1043x               | **~8-13x**                  | FAIL (>1.5x) | the GC-spine outlier collapsed ~100x -- this lever's headline; residual is pure dispatch |
+| fib        | ~69x                 | ~51x                        | FAIL (>1.5x) | fib never GCs -- improved via the C14 dispatch work, not the heap model |
+| gen_server | ~19x                 | ~10x                        | FAIL (>1.5x) | dispatch + mailbox |
+| ring       | ~95x                 | ~99-109x                    | FAIL (>1.5x) | spawn/scheduler-bound; C4 is flat by design |
+| factorial  | ~0.49x               | ~0.32x                      | **PASS** | DREAM faster than C BEAM (bignum) |
+
+Per-proc RSS (`perf-spawn-rss.sh`, N=10k idle): **~174.2 kB vs C BEAM
+~2.5 kB (~70x)** -- flat vs the flip-OFF ~168.9 kB. C4 is a GC-reclaim lever,
+not a register-file footprint lever; per-proc RSS is gated by the
+X-register-file-scale CONTINGENT item, not by this collector.
+
+The headline: the copying collector did exactly what it was built to do on
+its target workload -- sieve's ~1043x-vs-C-BEAM outlier (cons-allocate +
+GC-reclaim) collapsed by two orders of magnitude. The remaining bar misses
+are **not GC-bound** -- they are interpreter dispatch (sieve/fib/gen_server)
+and spawn/footprint (ring), tracked as the dispatch/codegen cliff and the
+X-reg-scale item respectively. All five workloads produced output identical
+to C BEAM (the rig's correctness guard passed -- no BEAM-compat divergence).
