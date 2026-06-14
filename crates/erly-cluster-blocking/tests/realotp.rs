@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use erly_cluster_blocking::{
     ClusterClient, ClusterClientError, EtsFixation, EtsInfoKeys, EtsTableId, NetTicktime,
-    ProcessInfoKeys, SessionError, StartedKind, StatisticsKey, StatisticsValue, SupervisorRef,
-    SystemInfoKey, SystemInfoValue,
+    NodeFilter, ProcessInfoKeys, SessionError, StartedKind, StatisticsKey, StatisticsValue,
+    SupervisorRef, SystemFlag, SystemFlagPrevious, SystemInfoKey, SystemInfoValue,
 };
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
@@ -141,9 +141,28 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- application_master ---");
-    let _master = live
+    let master = live
         .application_master(Atom::known("kernel"))
-        .expect("application_master kernel");
+        .expect("application_master kernel")
+        .expect("kernel should have an application master");
+
+    eprintln!("--- application_master_child ---");
+    let master_child = live
+        .application_master_child(master)
+        .expect("application_master_child kernel master");
+    assert!(
+        master_child.is_some(),
+        "kernel application master should have a child"
+    );
+
+    eprintln!("--- count_children ---");
+    let child_counts = live
+        .count_children(SupervisorRef::Name(Atom::known("kernel_sup")))
+        .expect("count_children kernel_sup");
+    assert!(
+        child_counts.specs > 0,
+        "kernel_sup should have child specs, got: {child_counts:?}"
+    );
 
     eprintln!("--- ets_all ---");
     let tables = live.ets_all().expect("ets_all");
@@ -213,8 +232,33 @@ fn cluster_live_verbs_against_real_otp() {
     let sched = live.schedulers_online().expect("schedulers_online");
     assert!(sched >= 1, "schedulers_online should be >= 1, got: {sched}");
 
+    eprintln!("--- system_flag ---");
+    let previous_backtrace = live
+        .system_flag(SystemFlag::BacktraceDepth(8))
+        .expect("system_flag backtrace_depth");
+    match previous_backtrace {
+        SystemFlagPrevious::UnsignedInteger(previous) => {
+            let _ = live
+                .system_flag(SystemFlag::BacktraceDepth(previous))
+                .expect("restore system_flag backtrace_depth");
+        }
+        other => panic!("backtrace_depth previous value should be integer, got: {other:?}"),
+    }
+
     eprintln!("--- nodes ---");
     let _peers = live.nodes().expect("nodes");
+
+    eprintln!("--- nodes_connected ---");
+    let connected = live.nodes_connected().expect("nodes_connected");
+
+    eprintln!("--- nodes_filtered ---");
+    let filtered = live
+        .nodes_filtered(NodeFilter::Connected)
+        .expect("nodes_filtered connected");
+    assert_eq!(
+        filtered, connected,
+        "nodes_filtered(connected) should match nodes_connected"
+    );
 
     eprintln!("--- net_kernel_state ---");
     let state = live.net_kernel_state().expect("net_kernel_state");
