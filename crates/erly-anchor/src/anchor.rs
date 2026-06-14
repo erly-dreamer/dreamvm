@@ -50,7 +50,10 @@ pub fn min_cleanup_timeout(action_count: usize) -> Duration {
     // `DISPATCH_MARGIN_MS`. Bumping either side without the other
     // breaks the size-correctly contract; the values are duplicated
     // here deliberately so the helper has no Erlang-side dependency.
-    Duration::from_secs(5) * (action_count as u32) + Duration::from_secs(1)
+    let count = u32::try_from(action_count).unwrap_or(u32::MAX);
+    Duration::from_secs(5)
+        .saturating_mul(count)
+        .saturating_add(Duration::from_secs(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +297,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     pub fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
         let anchor_pid = self.anchor_pid.clone();
         let action_count = self.action_count;
+        let args = args_cleanup_anchor(&anchor_pid, action_count)?;
         let minimum = min_cleanup_timeout(action_count);
         if timeout < minimum {
             return Err(AnchorError::CleanupTimeoutTooShort {
@@ -302,7 +306,6 @@ impl<'a, A: Adapter> Anchor<'a, A> {
                 minimum,
             });
         }
-        let args = args_cleanup_anchor(&anchor_pid, action_count)?;
         let (pending_id, msg) = self
             .rpc
             .call(atom("erly_companion"), atom("cleanup_anchor"), args);
@@ -579,4 +582,25 @@ fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
     let min = beams.iter().map(|b| b.otp_major).min().unwrap_or(0);
     let max = beams.iter().map(|b| b.otp_major).max().unwrap_or(0);
     (min, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_cleanup_timeout;
+
+    use std::time::Duration;
+
+    #[test]
+    fn min_cleanup_timeout_does_not_truncate_large_action_count() {
+        assert_eq!(min_cleanup_timeout(0), Duration::from_secs(1));
+        assert_eq!(min_cleanup_timeout(2), Duration::from_secs(11));
+
+        let capped = Duration::from_secs(5)
+            .saturating_mul(u32::MAX)
+            .saturating_add(Duration::from_secs(1));
+
+        assert_eq!(min_cleanup_timeout(u32::MAX as usize), capped);
+        assert_eq!(min_cleanup_timeout((u32::MAX as usize) + 1), capped);
+        assert_eq!(min_cleanup_timeout(usize::MAX), capped);
+    }
 }

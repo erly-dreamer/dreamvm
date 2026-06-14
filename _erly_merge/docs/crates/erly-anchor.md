@@ -413,9 +413,10 @@ exported functions).
   worker forwards that reply to the consumer.
 - `erly_companion:ping_anchor(AnchorPid)` -> `pong |
   {error, Reason}`. Liveness probe.
-- `erly_companion:cleanup_anchor(AnchorPid)` -> `ok |
-  {error, Reason}`. Runs the registered actions
-  synchronously, then terminates the anchor process.
+- `erly_companion:cleanup_anchor(AnchorPid, ActionCount)` ->
+  `ok | {error, Reason}`. Runs the registered actions
+  synchronously, using `ActionCount` to size the companion-side
+  reply window, then terminates the anchor process.
 - `erly_companion:dismiss_anchor(AnchorPid)` -> `ok |
   {error, Reason}`. Terminates the anchor process WITHOUT
   running its actions. The graceful-completion counterpart
