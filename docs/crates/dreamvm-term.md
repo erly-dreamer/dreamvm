@@ -211,6 +211,39 @@ identity remains in erly.
   (`imbl::HashMap` structural share, ~30 ns flat), and a small `Map` (sorted Vec)
   is an OTP on-heap map that is correctly copied per-pair -- no waste to remove.
 
+  **The word-ownership invariant (boxed `Arc` refcount discipline, flip-ON).**
+  Under `unsafe-arena` every LIVE boxed `Term` word (tag `0b000`) owns exactly
+  ONE `Arc<Boxed>` strong reference. The two operations that must keep this
+  balanced (`tagged.rs`):
+  - **Duplicating a boxed word into another slot** (a register, a cons head, a
+    tuple element, a message, a spawn arg) goes through `clone_word`, whose
+    `TAG_BOXED` arm is `boxed_clone_word` = `Arc::increment_strong_count`. One
+    new live slot, one new strong ref.
+  - **Dropping a boxed word slot** goes through `drop_word` -> `boxed_drop` =
+    one `Arc` decrement; the payload (and its inner `Resource` / `BitBinary`
+    `Arc`, SE-12) frees only at strong-count zero.
+
+  The hazard the invariant guards is the **cons-`Clone`-is-a-word-copy** seam
+  (section 9.3.3): cloning a cons word is a verbatim copy that does NOT recurse
+  into the spine or bump a boxed interior's `Arc`. That is correct INTRA-process
+  -- both word-copies alias one arena cell the GC owns and reclaims collectively.
+  It is WRONG across a process / off-heap boundary: a boxed interior reached
+  through an aliased cons would then be shared by two independent owners under a
+  single `Arc` count, and the first to drop frees it under the other (a
+  use-after-free the GC trace later trips on via
+  `arena_kernel::visit_boxed_interior_slots` -> `boxed_mut`). So any path that
+  hands a term to a NEW owner that will independently drop it must DEEP-COPY
+  (`Term::copy_into`, which `deep_copy_word`s each boxed interior into its own
+  allocation), never `clone`. The spawn-arg install (`ProcessImpl::set_args`,
+  `dreamvm-interp`) is one such boundary -- it `copy_into`s, not `clone`s, the
+  child's entry arguments (OTP's `copy_struct` into the new process); the
+  flip-ON-gated regression
+  `tagged::tests::copy_into_independently_counts_a_fun_inside_a_list_gap9`
+  pins the contrast (clone aliases a fun-in-a-list without bumping it;
+  `copy_into` makes an independent count that survives the source's drop). Under
+  flip-OFF `copy_into` is behaviourally `clone`, so the shipped default build is
+  byte-identical.
+
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
   reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`

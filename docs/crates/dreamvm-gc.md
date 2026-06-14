@@ -546,6 +546,35 @@ are not the scheduler may be sans-io.
 
 ## Open questions
 
+0. **KNOWN DEFECT -- GAP-9: cross-generational dangling young pointer
+   (flip-ON minor GC).** AddressSanitizer (slot-1, 2026-06-14) pinned a
+   heap-use-after-free in the generational minor-GC scan during the
+   `dialyzer --build_plt --apps erts` boot fan-out: a **READ** at
+   `ConsPtr::head_word` (`arena_kernel.rs:340`) inside
+   `collector::drain_pending` (`collector.rs:228`, the `pending_old_cons`
+   in-place old-cons scan), of a young `Region` **Slab** (`Slab::drop`,
+   `arena_kernel.rs:647`) freed by a PRIOR minor GC's `bulk_reclaim`
+   (`heap.rs:625`). A cons cell reached on a later minor GC -- classified
+   "not from-space" because its address is not in the CURRENT young's
+   `slab_ranges` (`collector.rs:290-291`) -- still holds an interior word
+   pointing into a young Slab a prior minor GC freed, i.e. the prior GC
+   missed rewriting that interior pointer to its promoted to-space location
+   (a missed forwarding / missed interior-slot rewrite). The intended
+   tripwires are `verify_region_has_no_young_pointers` (cons interiors) and
+   `scan_region_for_foreign` (incl. boxed interiors), both
+   `DREAMVM_GC_VERIFY`-gated; they are O(region)/GC and too slow under ASan
+   to reach the crash window, so the missed-rewrite source is not yet
+   isolated to a specific path. This is a `dreamvm-gc` correctness bug, NOT
+   the interp/term boxed-`Arc` over-release earlier hypothesized for GAP-9
+   (the ASan trace is slab-backed, in the GC scan, not a refcount imbalance;
+   see `docs/process/backlog.md` GAP-9 and `docs/design/dialyzer-typer-compat.md`).
+   Next step: drive the `DREAMVM_GC_VERIFY` tripwire on a lighter repro to
+   name the cell whose interior the trace skips, then audit
+   `cheney_collect_with_start` / `drain_pending` / `gc_minor_arena` for the
+   forwarding gap (candidate: a boxed `Arc`-shared payload reached on one GC
+   whose interior is later not re-scanned while it still names a since-freed
+   young cell).
+
 1. **`unsafe` raw-pointer copying for the promotion path.** At v0.2,
    "copying" a live term is moving the Rust-owned `Term` value from the
    young `Vec` to the old `Vec`. This is correct and safe. A BEAM-faithful

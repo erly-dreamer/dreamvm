@@ -5208,12 +5208,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Called before `run()` to place the entry-point arguments where the
     /// BEAM calling convention expects them.
+    ///
+    /// The arguments are DEEP-COPIED (`copy_into` an off-heap arena), not
+    /// `clone`d, into the child's registers. This is a cross-process boundary:
+    /// the args originate in the spawner's term graph (a `SpawnIntent`'s
+    /// off-heap cons spine, or a caller-supplied `EntryPoint`), and the child
+    /// must receive an INDEPENDENT graph it solely owns -- exactly OTP's
+    /// `copy_struct` of the spawn args into the new process
+    /// (`erl_create_process`, `erts/emulator/beam/erl_process.c`).
+    ///
+    /// Why `clone` is wrong under the C4 copying collector (`unsafe-arena`):
+    /// cons `Clone` is a verbatim WORD COPY (design section 9.3.3) -- it does
+    /// NOT recurse into the cons spine or bump the `Arc<Boxed>` of a boxed
+    /// interior (e.g. a `Boxed::Fun` in the list head). `clone`ing an arg that
+    /// is a list-containing-a-fun therefore hands the child a word ALIASING the
+    /// source cons cell whose boxed interior still has strong count 1. Two
+    /// independent holders (the source's off-heap spine and the child's
+    /// rootset) then share ONE `Arc` count: when either drops the boxed
+    /// interior the `Arc` frees while the other still references it, and the
+    /// next GC scan of the survivor's off-heap cons reaches the freed box via
+    /// `visit_boxed_interior_slots` -> `boxed_mut` -- the GAP-9 use-after-free
+    /// (`docs/process/backlog.md`, `docs/crates/dreamvm-term.md`). `copy_into`
+    /// rebuilds the spine into a fresh off-heap graph and `deep_copy_word`s
+    /// each boxed interior into its own allocation, so the child's count is
+    /// independent and the word-ownership invariant (one live boxed word slot
+    /// owns exactly one `Arc` strong-ref) holds. Under flip-OFF `copy_into` is
+    /// behaviourally `clone`, so the shipped default build is byte-identical.
     pub fn set_args(&mut self, args: &[Term]) {
         if !args.is_empty() {
             self.ensure_x(args.len() - 1);
         }
         for (i, arg) in args.iter().enumerate() {
-            self.x_regs[i] = arg.clone();
+            self.x_regs[i] = arg.copy_into(&mut dreamvm_term::Arena::off_heap());
         }
     }
 
@@ -21990,6 +22016,80 @@ mod tests {
             process.fcalls < initial_fcalls,
             "fcalls must have decreased: initial={initial_fcalls}, final={}",
             process.fcalls
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // GAP-9 regression: set_args deep-copies a spawn arg (no boxed-Arc share)
+    //
+    // The triggering shape is spawn/spawn_monitor of a fun whose captured
+    // environment (the child's arg list) contains a Boxed::Fun inside a LIST.
+    // `set_args` used to `clone()` each arg into the child's registers; under
+    // the C4 copying collector cons Clone is a verbatim WORD COPY that does NOT
+    // bump the head fun's Arc, so the child's register aliased the source's
+    // off-heap cons cell and the two shared ONE Arc count for the fun -- the
+    // use-after-free GAP-9 bisected to the normal Drop path. `set_args` now
+    // routes args through `copy_into`, giving the child an INDEPENDENT graph.
+    //
+    // This is the integration end of the regression: it drives the real
+    // `set_args` and asserts the child's fun survives the source's drop intact
+    // (under the old alias the box could free out from under it -- the UAF).
+    // The refcount-level failing-first proof (clone aliases vs copy_into makes
+    // an independent count) lives crate-internally in
+    // `dreamvm-term::tagged::tests::copy_into_independently_counts_a_fun_inside_a_list_gap9`,
+    // where `boxed_strong_count` is reachable.
+    // -----------------------------------------------------------------------
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn set_args_deep_copies_a_fun_inside_a_list_gap9() {
+        use dreamvm_term::FunKind;
+
+        fn an_atom_index(s: &str) -> AtomIndex {
+            AtomIndex::pack(s.parse().expect("valid atom string"), 0, 0)
+        }
+        let a_fun = || {
+            Term::fun(FunClosure {
+                module: an_atom_index("gap9_mod"),
+                function: an_atom_index("gap9_fun"),
+                arity: 0,
+                fun_label: 0,
+                env: vec![],
+                index: 0,
+                old_uniq: 0,
+                new_uniq: None,
+                kind: FunKind::Local,
+                creator: None,
+            })
+        };
+
+        // The spawn arg: a one-element list holding a boxed fun (the shape
+        // `closure.env.clone()` produces when a fun captures a fun in a list).
+        let arg_list = Term::cons(a_fun(), Term::nil());
+
+        let mut process = Process::new(test_pid());
+        process.set_args(std::slice::from_ref(&arg_list));
+
+        // X[0] holds the child's copy of the arg list. Its head is a fun.
+        assert!(
+            matches!(
+                process.x_regs[0].as_cons().expect("reg cons").0.view(),
+                ReprView::Fun(_)
+            ),
+            "X[0] holds the child's copy of the [Fun] arg"
+        );
+
+        // Dropping the source must leave the child's fun live and readable -- no
+        // premature free of a shared box, the UAF an alias caused. Under the old
+        // `clone()` the register aliased the source's off-heap cons; deep-copy
+        // makes it independent.
+        drop(arg_list);
+        assert!(
+            matches!(
+                process.x_regs[0].as_cons().expect("reg cons").0.view(),
+                ReprView::Fun(_)
+            ),
+            "the child's fun survives the source's drop intact (no use-after-free)"
         );
     }
 

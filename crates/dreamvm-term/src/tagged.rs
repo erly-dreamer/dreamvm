@@ -1237,4 +1237,104 @@ mod tests {
             "the shared bytes survive the source's drop"
         );
     }
+
+    /// GAP-9 regression: the boxed-`Arc` over-release in the spawn-arg copy path.
+    ///
+    /// The triggering shape is `spawn`/`spawn_monitor` of a fun whose captured
+    /// environment (the child's argument list) contains a boxed `Boxed::Fun` in a
+    /// LIST -- e.g. an arg `[Fun]`. `set_args` used to `clone()` each arg into the
+    /// child's registers. Under the C4 copying collector cons `Clone` is a
+    /// verbatim WORD COPY (section 9.3.3): cloning `[Fun]` produces a word
+    /// ALIASING the same cons cell and does NOT bump the head `Boxed::Fun`'s
+    /// `Arc` strong count. The source's off-heap spine and the child's rootset
+    /// then share ONE `Arc` count for the fun; whichever drops it first frees the
+    /// box while the other still references it -> the next GC scan of the
+    /// survivor's cons reaches the freed fun via `visit_boxed_interior_slots` ->
+    /// `boxed_mut` (the `0x0`/null-deref abort). The fix routes spawn args
+    /// through `copy_into` (deep copy), giving the child an INDEPENDENT graph.
+    ///
+    /// This test pins the refcount contract directly: cloning a list-with-a-fun
+    /// is a share that does NOT bump the fun (the bug's enabling condition),
+    /// while `copy_into` produces a fresh, independently-counted fun that
+    /// survives the source's drop -- the word-ownership invariant restored.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn copy_into_independently_counts_a_fun_inside_a_list_gap9() {
+        use crate::FunKind;
+
+        fn an_atom_index(s: &str) -> AtomIndex {
+            AtomIndex::pack(s.parse().expect("valid atom string"), 0, 0)
+        }
+
+        fn a_fun() -> Term {
+            Term::fun(FunClosure {
+                module: an_atom_index("gap9_mod"),
+                function: an_atom_index("gap9_fun"),
+                arity: 0,
+                fun_label: 0,
+                env: vec![],
+                index: 0,
+                old_uniq: 0,
+                new_uniq: None,
+                kind: FunKind::Local,
+                creator: None,
+            })
+        }
+
+        // The "spawn arg": a one-element list holding a boxed fun, exactly the
+        // shape `closure.env.clone()` produces when a fun captures another fun in
+        // a list. A fresh fun box starts at strong count 1.
+        let list = Term::cons(a_fun(), Term::nil());
+        let fun_word = list.as_cons().expect("cons").0.raw_word();
+        assert_eq!(fun_word & TAG_MASK, TAG_BOXED, "head is a boxed fun");
+        assert_eq!(boxed_strong_count(fun_word), 1, "fresh fun box starts at 1");
+
+        // The OLD `set_args` path -- `clone()` -- is a verbatim cons word copy
+        // that does NOT bump the head fun's Arc. Both the source list and the
+        // clone now reference the SAME fun box at strong count 1: the over-share
+        // that GAP-9 turned into a use-after-free.
+        let aliased = list.clone();
+        assert_eq!(
+            boxed_strong_count(fun_word),
+            1,
+            "cloning a list-with-a-fun ALIASES the fun without bumping its Arc \
+             (the GAP-9 enabling condition)"
+        );
+        drop(aliased);
+
+        // The FIXED `set_args` path -- `copy_into` -- deep-copies the spine and
+        // `deep_copy_word`s the head fun into its OWN allocation. The source's
+        // fun is untouched (still a fresh, independent box); the copy holds a
+        // separate fun the destination solely owns.
+        let copied = list.copy_into(&mut crate::Arena::off_heap());
+        let copied_fun_word = copied.as_cons().expect("cons").0.raw_word();
+        assert_ne!(
+            copied_fun_word, fun_word,
+            "copy_into gives the destination an INDEPENDENT fun box, not an alias"
+        );
+        assert_eq!(
+            boxed_strong_count(fun_word),
+            1,
+            "the source fun is unshared after copy_into"
+        );
+        assert_eq!(
+            boxed_strong_count(copied_fun_word),
+            1,
+            "the copied fun is unshared (its own allocation)"
+        );
+
+        // Dropping the source must NOT free the copy's fun: the independent
+        // counts mean no premature free, no double-free -- the invariant the
+        // UAF violated.
+        drop(list);
+        assert_eq!(
+            boxed_strong_count(copied_fun_word),
+            1,
+            "the copied fun survives the source's drop intact (no UAF)"
+        );
+        assert!(
+            matches!(copied.as_cons().expect("cons").0.view(), ReprView::Fun(_)),
+            "the copied fun is still a live, readable closure after the source drops"
+        );
+    }
 }

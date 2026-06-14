@@ -2119,6 +2119,57 @@ faithful):
   flip-ON daemon. A masking guard in the arena hot path was deliberately
   NOT added: it would mask an upstream correctness bug (anti-pattern) and
   regress the dispatch/codegen-sensitive hot path.
+
+  **ASan RE-ATTRIBUTION #2 (slot-1, 2026-06-14) -- the root cause is
+  `dreamvm-gc`, NOT an interp/term Arc over-release.** An
+  AddressSanitizer build (nightly `-Zsanitizer=address -Zbuild-std`) of the
+  exact native repro (`dialyzer --build_plt --output_plt p.plt --apps erts`)
+  named the defect precisely, refuting the "normal `Term` Drop over-release"
+  hypothesis above:
+  - **heap-use-after-free READ** at `dreamvm_term::Term::raw_word`
+    (`term.rs:472`) <- `arena_kernel::ConsPtr::head_word`
+    (`arena_kernel.rs:340`) <- `dreamvm_gc::collector::drain_pending`
+    (`collector.rs:228`, the `pending_old_cons` in-place old-cons scan)
+    <- `cheney_collect_regions` <- `ProcessHeap::gc_minor_arena`
+    (`heap.rs:597`) <- `gc_minor_roots` <- `Scheduler::run_one`
+    (`run_loop/mod.rs:1691`), during the boot fan-out (`boot_executor`).
+  - **freed** by `arena_kernel::Slab::drop` (`arena_kernel.rs:647`) via
+    `ProcessHeap::gc_minor_arena` `bulk_reclaim` of the dead young region
+    (`heap.rs:625`) -- i.e. the freed object is a young `Region` Slab
+    reclaimed by a PRIOR minor GC.
+  - **Mechanism:** a cross-generational DANGLING YOUNG POINTER. A cons cell
+    reached on a LATER minor GC (via `pending_old_cons`, classified
+    "not from-space" because its address is not in the CURRENT young's
+    `slab_ranges`) holds a head/tail word pointing into a young Slab that a
+    PRIOR minor GC already freed. The prior GC failed to rewrite that interior
+    pointer to its promoted to-space location (a missed forwarding / missed
+    interior-slot rewrite). `DREAMVM_GC_VERIFY`'s
+    `verify_region_has_no_young_pointers` is the intended tripwire but is
+    O(region)/GC and too slow under ASan to reach the crash window.
+  This is a `dreamvm-gc` Cheney generational-scan correctness bug, not the
+  boxed-`Arc` refcount imbalance the first re-attribution inferred from the
+  `reclaim_dead`-stub bisection (stubbing `reclaim_dead` would not fix a
+  missed-rewrite either, so that bisection was not discriminating). Fix owner:
+  `dreamvm-gc` (the generational forwarding/rewrite invariant in
+  `collector::cheney_collect_with_start` / `drain_pending` / `gc_minor_arena`),
+  with `verify_region_has_no_young_pointers` / `scan_region_for_foreign`
+  as the localising tripwires. GAP-9 remains OPEN (the daemon repro still
+  aborts); it is re-homed off the interp/term tier.
+
+  **Landed en route (slot-1):** a genuine, ASan-relevant boxed-`Arc`
+  over-SHARE was found and fixed in the spawn-arg install path --
+  `ProcessImpl::set_args` (`dreamvm-interp`) `clone`d each entry arg into the
+  child's registers; under the flip cons `Clone` is a verbatim word copy that
+  does NOT bump a boxed interior's `Arc` (a `Boxed::Fun` inside a list arg),
+  so the child's rootset aliased the spawn-intent's off-heap cons under a
+  single `Arc` count -- a latent boundary over-share. `set_args` now
+  `copy_into`s the args (an independent graph, OTP `copy_struct` discipline),
+  with two failing-first regression tests
+  (`dreamvm-term tagged::tests::copy_into_independently_counts_a_fun_inside_a_list_gap9`,
+  `dreamvm-interp tests::set_args_deep_copies_a_fun_inside_a_list_gap9`).
+  This is a real correctness fix but is NOT the GAP-9 crash cause (which the
+  ASan trace places in the GC generational scan, slab-backed, not the
+  off-heap boundary path `set_args` touches).
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
   `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
   a `gen_server:call` target resolves to the caller's own pid
