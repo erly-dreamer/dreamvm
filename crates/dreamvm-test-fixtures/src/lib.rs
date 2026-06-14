@@ -811,6 +811,16 @@ static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_pro
 // ---------------------------------------------------------------------------
 static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.beam");
 
+// HO BIF differential oracle EXPANSION fixture (ADR 0008). Companion to
+// ho_bif_oracle: comprehensively covers the fun-driven lists/maps surface plus
+// the stress behaviours where native HO BIFs most easily diverge from C BEAM --
+// a fun that raises (exact class+reason propagation), a fun that returns the
+// wrong shape (OTP-transformed reasons), the empty case, a large collection
+// (forces preemption / yield mid-fold via trap/resume), and ordering
+// (foldl/foldr, sort/usort stability, mapfoldl/r). Requires otp/lists.beam and
+// otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.1.
+static HO_BIF_ORACLE_EXT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle_ext.beam");
+
 // #54 preemption + park-survival pins for the yieldable native HO BIFs.
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
@@ -1246,6 +1256,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_sos_events" => TRACE_SOS_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
+        "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
@@ -1443,6 +1454,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gen_event_probe",
         "guards",
         "ho_bif_oracle",
+        "ho_bif_oracle_ext",
         "ho_bif_preempt",
         "inets_probe",
         "inets_with_active_check",

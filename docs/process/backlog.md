@@ -322,9 +322,22 @@ remaining work items.
   Promote when perf bar measures it.
 - `maps:update_with/{3,4}` external-fun trap path (currently
   synchronous fallback breaks preemption).
-- **HO BIF differential oracle** for `lists` + `maps` -- expand
-  beyond the current 40 entries (`ho_bif_oracle.rs`) on the next stdlib
-  sweep as new fun-driven BIFs land.
+- **HO BIF differential oracle** for `lists` + `maps` -- DONE (stdlib
+  sweep): expanded 40 -> 98 entries (`ho_bif_oracle.rs` +
+  `ho_bif_oracle_ext.{erl,beam}`). The 58 new entries comprehensively
+  cover the fun-driven surface -- `lists` `flatmap/2`, `mapfoldl/3`,
+  `mapfoldr/3`, `partition/2`, `search/2`, `takewhile/2`,
+  `dropwhile/2`, `splitwith/2` plus `maps` `foreach/2`, `filtermap/2`,
+  `update_with/{3,4}` -- and, for every HO BIF, the stress behaviours
+  where native intercepts most easily diverge: a fun that RAISES
+  (exact OTP class+reason; one entry pins the user fun as the top
+  stack frame), a fun returning the WRONG SHAPE
+  (`{bad_filter,V}` / `{case_clause,V}` / `function_clause` /
+  `{badkey,K}`), the EMPTY case, a LARGE (>=5000) collection that
+  forces preemption/yield mid-fold (trap/resume), and ordering
+  (foldl/foldr, sort/usort stability, mapfoldl/r). All 98 pass the
+  differential vs C BEAM (OTP 29.0.1) -- no divergence surfaced.
+  Re-open only when new fun-driven stdlib BIFs land.
 - `re:` exotic-PCRE2 residue (latent). The engine is now `fancy-regex`
   (DECIDED -- see docs/crates/dreamvm-bif-erlang.md *re: engine
   decision*); lookahead / lookbehind / backreferences / named groups

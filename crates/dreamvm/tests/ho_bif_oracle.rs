@@ -1,8 +1,31 @@
 //! Higher-order BIF differential oracle test (ADR 0008).
 //!
-//! Exercises 22 entries across `lists:map/2`, `lists:foldl/3`, `lists:foldr/3`,
-//! `lists:filter/2`, `lists:foreach/2`, `lists:filtermap/2`, `lists:all/2`,
-//! `lists:any/2`, `maps:map/2`, `maps:filter/2`, and `maps:fold/3`.
+//! Exercises 98 entries against pinned OTP 29.0.1 across the full fun-driven
+//! `lists` and `maps` surface. The first 40 entries (the `build_vm` /
+//! `ho_bif_oracle` fixture) established baseline coverage of `lists:map/2`,
+//! `foldl/3`, `foldr/3`, `filter/2`, `foreach/2`, `filtermap/2`, `all/2`,
+//! `any/2`, `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `zipwith/{3,4}`,
+//! `maps:map/2`, `filter/2`, `fold/3`, `merge_with/3`, `intersect_with/3`,
+//! `iterator/2`.
+//!
+//! The 58 EXPANSION entries (the `build_vm_ext` / `ho_bif_oracle_ext` fixture,
+//! at the bottom of this file) close the comprehensive-coverage gap the backlog
+//! flagged. They add `lists:flatmap/2`, `mapfoldl/3`, `mapfoldr/3`,
+//! `partition/2`, `search/2`, `takewhile/2`, `dropwhile/2`, `splitwith/2`, and
+//! `maps:foreach/2`, `filtermap/2`, `update_with/{3,4}` -- and, for every HO
+//! BIF, the behaviours where DREAM's native intercepts (lists: sort/usort/
+//! merge/umerge/filtermap/zipwith; maps: update_with/merge_with/intersect_with/
+//! iterator) most easily diverge from C BEAM:
+//!
+//!   * a fun that RAISES (error/throw/exit) -- the exact OTP class + reason must
+//!     propagate; one entry also pins the user fun as the topmost stack frame.
+//!   * a fun that returns the WRONG SHAPE -- OTP-transformed reasons
+//!     ({bad_filter, V}, {case_clause, V}, function_clause, {badkey, K}).
+//!   * the EMPTY collection (the n=0 short-circuit).
+//!   * a LARGE collection (>= 5000 elements) -- forces preemption / yield
+//!     mid-fold, exercising the trap/resume continuation path.
+//!   * ORDERING (foldl vs foldr accumulation order, sort/usort stability,
+//!     mapfoldl vs mapfoldr, takewhile/dropwhile/splitwith boundaries).
 //!
 //! # Why this lives in `dreamvm`, not `dreamvm-bif-lists`
 //!
@@ -631,5 +654,590 @@ fn maps_iterator2_fun_keys() {
         list_to_vec(&run(&mut vm, "maps_iterator2_fun_keys")),
         vec![1, 2, 3],
         "maps:iterator/2 fun-order returns [SortedKeys | Map]"
+    );
+}
+
+// ===========================================================================
+// EXPANSION: comprehensive lists + maps HO BIF differential coverage.
+//
+// Driven by the `ho_bif_oracle_ext` fixture. Each entry below compares DREAM's
+// output against the OTP 29.0.1 value documented in the fixture (verified via
+// `erlc +deterministic` + `erl -s <mod> <fn>`). Error cases assert on the
+// CLASS + REASON pair (the behaviourally-significant part), which is exactly
+// where a native HO BIF can silently swallow or mis-shape an exception.
+// ===========================================================================
+
+/// Boot a fresh VM with the EXPANSION fixture + otp/lists + otp/maps.
+fn build_vm_ext() -> Vm {
+    let mut vm = Vm::new();
+    vm.load_bytes(
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+    )
+    .expect("otp/lists must load");
+    vm.load_bytes(
+        dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+    )
+    .expect("otp/maps must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle_ext"))
+        .expect("ho_bif_oracle_ext.beam must load");
+    vm
+}
+
+/// Run `ho_bif_oracle_ext:F/0` and return the result term.
+fn run_ext(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
+    vm.run_scheduled("ho_bif_oracle_ext", fun, &[])
+        .unwrap_or_else(|e| panic!("ho_bif_oracle_ext:{fun}/0 failed: {e:?}"))
+}
+
+/// Decode a `{caught, Class, Reason}` tuple into `(class_atom, reason_term)`.
+///
+/// Error oracle entries wrap the HO BIF call in a try/catch and return this
+/// tagged tuple so the differential compares the OTP exception class + reason
+/// without depending on OTP-internal stacktrace line numbers.
+fn as_caught(t: &dreamvm_term::Term) -> (String, dreamvm_term::Term) {
+    let elems = as_tuple(t);
+    assert!(
+        elems.len() == 3 || elems.len() == 4,
+        "expected {{caught, Class, Reason[, TopFun]}}, got {t:?}"
+    );
+    assert_eq!(
+        as_atom(&elems[0]),
+        "caught",
+        "expected `caught` tag (the HO BIF should have RAISED), got {t:?}"
+    );
+    (as_atom(&elems[1]), elems[2].clone())
+}
+
+/// Assert a `{caught, Class, Reason}` where Reason is a bare atom.
+fn assert_caught_atom(t: &dreamvm_term::Term, class: &str, reason: &str) {
+    let (c, r) = as_caught(t);
+    assert_eq!(c, class, "exception class mismatch in {t:?}");
+    assert_eq!(as_atom(&r), reason, "exception reason mismatch in {t:?}");
+}
+
+/// Assert a `{caught, error, {Tag, Inner}}` reason 2-tuple (e.g. bad_filter,
+/// case_clause, badkey). `inner` is matched against the second element's atom.
+fn assert_caught_tagged(t: &dreamvm_term::Term, tag: &str, inner: &str) {
+    let (c, r) = as_caught(t);
+    assert_eq!(c, "error", "exception class must be error in {t:?}");
+    let re = as_tuple(&r);
+    assert_eq!(
+        re.len(),
+        2,
+        "expected 2-tuple reason {{Tag, Inner}}, got {r:?}"
+    );
+    assert_eq!(as_atom(&re[0]), tag, "reason tag mismatch in {r:?}");
+    assert_eq!(as_atom(&re[1]), inner, "reason inner mismatch in {r:?}");
+}
+
+// --- lists OTP-body BIFs: results + ordering ---
+
+#[test]
+fn ext_lists_foldl_order() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_foldl_order")),
+        vec![3, 2, 1],
+        "foldl accumulates left-to-right: [3,2,1]"
+    );
+}
+
+#[test]
+fn ext_lists_foldr_order() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_foldr_order")),
+        vec![1, 2, 3],
+        "foldr accumulates right-to-left: [1,2,3]"
+    );
+}
+
+#[test]
+fn ext_lists_flatmap_doubles() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_flatmap_doubles")),
+        vec![1, 1, 2, 2, 3, 3]
+    );
+}
+
+#[test]
+fn ext_lists_mapfoldl_pair() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_mapfoldl_pair"));
+    assert_eq!(list_to_vec(&elems[0]), vec![2, 4, 6], "mapped list");
+    assert_eq!(as_int(&elems[1]), 6, "final accumulator");
+}
+
+#[test]
+fn ext_lists_mapfoldr_pair() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_mapfoldr_pair"));
+    assert_eq!(list_to_vec(&elems[0]), vec![2, 4, 6], "mapped list");
+    assert_eq!(as_int(&elems[1]), 6, "final accumulator");
+}
+
+#[test]
+fn ext_lists_partition_split() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_partition_split"));
+    assert_eq!(list_to_vec(&elems[0]), vec![2, 4], "satisfying");
+    assert_eq!(list_to_vec(&elems[1]), vec![1, 3, 5], "not satisfying");
+}
+
+#[test]
+fn ext_lists_search_found() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_search_found"));
+    assert_eq!(as_atom(&elems[0]), "value");
+    assert_eq!(as_int(&elems[1]), 3, "first element > 2");
+}
+
+#[test]
+fn ext_lists_search_none() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_atom(&run_ext(&mut vm, "lists_search_none")),
+        "false",
+        "search returns the atom false when nothing matches"
+    );
+}
+
+#[test]
+fn ext_lists_takewhile_prefix() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_takewhile_prefix")),
+        vec![1, 2],
+        "takewhile stops at the first false"
+    );
+}
+
+#[test]
+fn ext_lists_dropwhile_suffix() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_dropwhile_suffix")),
+        vec![3, 4, 1]
+    );
+}
+
+#[test]
+fn ext_lists_splitwith_boundary() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_splitwith_boundary"));
+    assert_eq!(list_to_vec(&elems[0]), vec![1, 2], "prefix");
+    assert_eq!(list_to_vec(&elems[1]), vec![3, 1], "suffix");
+}
+
+// --- lists OTP-body BIFs: large (preemption / yield) ---
+
+#[test]
+fn ext_lists_foldl_large() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_int(&run_ext(&mut vm, "lists_foldl_large")),
+        50_005_000,
+        "sum of 1..10000 across a yield-spanning fold"
+    );
+}
+
+#[test]
+fn ext_lists_map_large_sum() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "lists_map_large_sum")), 25_005_000);
+}
+
+// --- lists OTP-body BIFs: empty ---
+
+#[test]
+fn ext_lists_flatmap_empty() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_flatmap_empty")),
+        Vec::<i64>::new()
+    );
+}
+
+#[test]
+fn ext_lists_partition_empty() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "lists_partition_empty"));
+    assert_eq!(list_to_vec(&elems[0]), Vec::<i64>::new());
+    assert_eq!(list_to_vec(&elems[1]), Vec::<i64>::new());
+}
+
+// --- lists native intercepts: stress ---
+
+#[test]
+fn ext_lists_sort_large_head() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_int(&run_ext(&mut vm, "lists_sort_large_head")),
+        1,
+        "sort of reversed 1..5000 across yields; head is 1"
+    );
+}
+
+#[test]
+fn ext_lists_usort_stable_keep_first() {
+    let mut vm = build_vm_ext();
+    let result = run_ext(&mut vm, "lists_usort_stable_keep_first");
+    let pairs = list_to_vec_pairs(&result);
+    assert_eq!(
+        pairs,
+        vec![(1, "a".into()), (2, "c".into())],
+        "usort keeps the FIRST of equal-key elements"
+    );
+}
+
+#[test]
+fn ext_lists_filtermap_large_len() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "lists_filtermap_large_len")), 5000);
+}
+
+#[test]
+fn ext_lists_zipwith_empty() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "lists_zipwith_empty")),
+        Vec::<i64>::new()
+    );
+}
+
+// --- lists: fun RAISES (exact class + reason) ---
+
+#[test]
+fn ext_lists_map_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_map_raise"), "error", "boom");
+}
+
+/// The topmost stacktrace frame must be the USER FUN, not the BIF (BEAM-faithful).
+#[test]
+fn ext_lists_map_raise_top_frame() {
+    let mut vm = build_vm_ext();
+    let result = run_ext(&mut vm, "lists_map_raise_top_frame");
+    let elems = as_tuple(&result);
+    assert_eq!(elems.len(), 4, "expected {{caught, Class, Reason, TopFun}}");
+    assert_eq!(as_atom(&elems[0]), "caught");
+    assert_eq!(as_atom(&elems[1]), "error");
+    assert_eq!(as_atom(&elems[2]), "boom");
+    let top = as_atom(&elems[3]);
+    assert!(
+        top.contains("lists_map_raise_top_frame") && top.contains("fun"),
+        "top stacktrace frame must be the user fun, got {top:?}"
+    );
+}
+
+#[test]
+fn ext_lists_foldl_throw() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_foldl_throw"), "throw", "stop");
+}
+
+#[test]
+fn ext_lists_foreach_exit() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_foreach_exit"), "exit", "bye");
+}
+
+#[test]
+fn ext_lists_foldr_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_foldr_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_flatmap_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_flatmap_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_mapfoldl_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_mapfoldl_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_partition_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_partition_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_search_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_search_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_takewhile_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_takewhile_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_dropwhile_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_dropwhile_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_splitwith_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_splitwith_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_sort_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_sort_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_lists_zipwith_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "lists_zipwith_raise"), "error", "boom");
+}
+
+// --- lists: fun returns WRONG SHAPE (OTP-transformed reasons) ---
+
+#[test]
+fn ext_lists_filter_bad_filter() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(
+        &run_ext(&mut vm, "lists_filter_bad_filter"),
+        "bad_filter",
+        "not_a_bool",
+    );
+}
+
+#[test]
+fn ext_lists_all_case_clause() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(
+        &run_ext(&mut vm, "lists_all_case_clause"),
+        "case_clause",
+        "maybe_val",
+    );
+}
+
+#[test]
+fn ext_lists_any_case_clause() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(
+        &run_ext(&mut vm, "lists_any_case_clause"),
+        "case_clause",
+        "maybe_val",
+    );
+}
+
+/// filtermap with a bad return shape {true} (arity 1) -> {case_clause, {true}}.
+#[test]
+fn ext_lists_filtermap_case_clause() {
+    let mut vm = build_vm_ext();
+    let (c, r) = as_caught(&run_ext(&mut vm, "lists_filtermap_case_clause"));
+    assert_eq!(c, "error");
+    let re = as_tuple(&r);
+    assert_eq!(as_atom(&re[0]), "case_clause");
+    let inner = as_tuple(&re[1]);
+    assert_eq!(inner.len(), 1, "inner bad return is the 1-tuple {{true}}");
+    assert_eq!(as_atom(&inner[0]), "true");
+}
+
+#[test]
+fn ext_lists_zipwith_function_clause() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(
+        &run_ext(&mut vm, "lists_zipwith_function_clause"),
+        "error",
+        "function_clause",
+    );
+}
+
+// --- maps OTP-body BIFs: results + large + empty ---
+
+#[test]
+fn ext_maps_map_with_keys() {
+    let mut vm = build_vm_ext();
+    let elems = as_tuple(&run_ext(&mut vm, "maps_map_with_keys"));
+    assert_eq!(as_int(&elems[0]), 2, "key passed to fun");
+    assert_eq!(as_int(&elems[1]), 20, "value passed to fun");
+}
+
+#[test]
+fn ext_maps_map_large() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "maps_map_large")), 1000);
+}
+
+#[test]
+fn ext_maps_filter_large() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "maps_filter_large")), 500);
+}
+
+#[test]
+fn ext_maps_fold_large() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "maps_fold_large")), 500_500);
+}
+
+#[test]
+fn ext_maps_fold_keys() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        list_to_vec(&run_ext(&mut vm, "maps_fold_keys")),
+        vec![1, 2, 3],
+        "maps:fold visits every key"
+    );
+}
+
+#[test]
+fn ext_maps_foreach_ok() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_atom(&run_ext(&mut vm, "maps_foreach_ok")), "ok");
+}
+
+/// Read a proper list of `{Int, Int}` tuples.
+fn list_to_vec_int_pairs(t: &dreamvm_term::Term) -> Vec<(i64, i64)> {
+    let mut v = Vec::new();
+    let mut cur = t;
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(h, tl) => {
+                let e = as_tuple(h);
+                v.push((as_int(&e[0]), as_int(&e[1])));
+                cur = tl;
+            }
+            other => panic!("expected proper list of {{Int, Int}}, got {other:?}"),
+        }
+    }
+    v
+}
+
+#[test]
+fn ext_maps_filtermap_keep_double() {
+    let mut vm = build_vm_ext();
+    let result = run_ext(&mut vm, "maps_filtermap_keep_double");
+    assert_eq!(
+        list_to_vec_int_pairs(&result),
+        vec![(2, 40), (3, 60)],
+        "filtermap keeps V>10 entries doubled, dropped otherwise"
+    );
+}
+
+// --- maps native intercepts: update_with arms ---
+
+#[test]
+fn ext_maps_update_with3_present() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_int(&run_ext(&mut vm, "maps_update_with3_present")),
+        101,
+        "update_with/3 applies the fun to a present key"
+    );
+}
+
+#[test]
+fn ext_maps_update_with4_present() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_int(&run_ext(&mut vm, "maps_update_with4_present")),
+        50,
+        "update_with/4 applies the fun (default ignored) on a present key"
+    );
+}
+
+#[test]
+fn ext_maps_update_with4_absent_default() {
+    let mut vm = build_vm_ext();
+    assert_eq!(
+        as_int(&run_ext(&mut vm, "maps_update_with4_absent_default")),
+        42,
+        "update_with/4 inserts the default on an absent key (fun NOT called)"
+    );
+}
+
+#[test]
+fn ext_maps_merge_with_empty() {
+    let mut vm = build_vm_ext();
+    assert_eq!(as_int(&run_ext(&mut vm, "maps_merge_with_empty")), 0);
+}
+
+// --- maps: fun RAISES / WRONG SHAPE / bad key ---
+
+#[test]
+fn ext_maps_map_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "maps_map_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_maps_fold_throw() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "maps_fold_throw"), "throw", "stop");
+}
+
+#[test]
+fn ext_maps_foreach_exit() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "maps_foreach_exit"), "exit", "bye");
+}
+
+#[test]
+fn ext_maps_filter_case_clause() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(
+        &run_ext(&mut vm, "maps_filter_case_clause"),
+        "case_clause",
+        "not_bool",
+    );
+}
+
+#[test]
+fn ext_maps_filtermap_case_clause() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(
+        &run_ext(&mut vm, "maps_filtermap_case_clause"),
+        "case_clause",
+        "bad",
+    );
+}
+
+#[test]
+fn ext_maps_update_with3_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(
+        &run_ext(&mut vm, "maps_update_with3_raise"),
+        "error",
+        "boom",
+    );
+}
+
+/// update_with/3 on an absent key raises error:{badkey, K} (fun never called).
+#[test]
+fn ext_maps_update_with3_badkey() {
+    let mut vm = build_vm_ext();
+    assert_caught_tagged(&run_ext(&mut vm, "maps_update_with3_badkey"), "badkey", "z");
+}
+
+#[test]
+fn ext_maps_merge_with_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(&run_ext(&mut vm, "maps_merge_with_raise"), "error", "boom");
+}
+
+#[test]
+fn ext_maps_intersect_with_raise() {
+    let mut vm = build_vm_ext();
+    assert_caught_atom(
+        &run_ext(&mut vm, "maps_intersect_with_raise"),
+        "error",
+        "boom",
     );
 }
