@@ -86,7 +86,8 @@ use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{
-    ExitReason, PendingDistMonitor, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal,
+    ExitReason, MonitorRef, PendingDistMonitor, PidGenerator, ProcessTable, SpawnOpts,
+    signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 use dreamvm_term::{Pid as DvmPid, ReprView, Term};
@@ -175,6 +176,18 @@ impl MonitorNode {
             }
         }
         None
+    }
+
+    /// Count the pending signals in a process's signal queue WITHOUT draining
+    /// them. Used by the `[flush]` test to assert the queued cross-node DOWN is
+    /// present before the flush and gone after. In that test the watcher's only
+    /// pending signal is the single inbound DOWN, so the count is a faithful
+    /// proxy for "is the cross-node DOWN still queued?".
+    fn pending_signal_count(&self, pid: &ErlPid) -> usize {
+        self.proc_table
+            .get(pid)
+            .map(|proc| proc.signal_queue.len())
+            .unwrap_or(0)
     }
 
     /// Poll the peer pool until `pred` returns `true` or `max_iters` is
@@ -427,6 +440,178 @@ async fn demonitor_with_flush_suppresses_down() {
     assert!(
         n1.take_down_signal(&watcher).is_none(),
         "no DOWN must arrive after demonitor cancelled the monitor before the target exited"
+    );
+
+    // Teardown.
+    for peer in n1.node.nodes_connected() {
+        n1.node.disconnect(&peer).await;
+    }
+    n1.node.stop_listening();
+    for peer in n2.node.nodes_connected() {
+        n2.node.disconnect(&peer).await;
+    }
+    n2.node.stop_listening();
+}
+
+// ---------------------------------------------------------------------------
+// Test 2b: demonitor(Ref, [flush]) scrubs an ALREADY-DELIVERED cross-node DOWN
+// ---------------------------------------------------------------------------
+
+/// `demonitor(Ref, [flush])` scrubs a `{'DOWN', ...}` that a remote target's
+/// exit already delivered into the watcher's signal queue.
+///
+/// # The gap this closes (vs `demonitor_with_flush_suppresses_down`)
+///
+/// `demonitor_with_flush_suppresses_down` cancels the monitor BEFORE the target
+/// exits, so there is never a DOWN to scrub -- it pins the outbound
+/// `DOP_DEMONITOR_P` race-suppression leg. This test pins the *other* half of
+/// the `[flush]` contract: the target exits FIRST, the inbound
+/// `DOP_MONITOR_P_EXIT` is routed into the watcher's signal queue as a real
+/// `Signal::Down` (the same wire path `remote_process_exit_delivers_down`
+/// proves), and a LATER `demonitor(Ref, [flush])` must scrub that queued DOWN.
+///
+/// This is the `gen_server:call` timeout-safety pattern over a dist link: the
+/// caller monitors the remote callee, the callee dies, the `{'DOWN', ...}`
+/// races into the mailbox/signal queue, and the post-call
+/// `demonitor(Mref, [flush])` must remove it so the caller's next `receive`
+/// never sees a stray DOWN.
+///
+/// # Why this is a faithful cross-node differential
+///
+/// Once the inbound `DOP_MONITOR_P_EXIT` is routed to a `Signal::Down`, the
+/// flush-scrub itself (`ProcessTable::demonitor(.., flush = true)` ->
+/// `scrub_down` -> `SignalQueue::flush_down_signal`) is identical to the
+/// single-node case (unit-pinned in `dreamvm-process`
+/// `demonitor_dead_target_with_flush_clears_observer_state_and_scrubs_down`).
+/// The cross-node-specific part
+/// this test pins is the *composition*: a DOWN that arrived over the wire (with
+/// the EPMD-stamped, wire-round-tripped ref) is the same ref the watcher's
+/// `monitors_out` holds, so the dead-target arm of `demonitor` finds it and
+/// scrubs it. A ref-shape mismatch between the minted monitor ref and the
+/// inbound `DOP_MONITOR_P_EXIT` ref would leave the DOWN un-scrubbed -- exactly
+/// the class of cross-node bug the differential discipline (ADR 0008) exists to
+/// catch.
+///
+/// # OTP reference (the observable C BEAM produces)
+///
+/// `erts/emulator/beam/bif.c` `demonitor_2` (lines 636-643): with `[flush]`,
+/// demonitor traps to `erts_internal:flush_monitor_messages/3`
+/// unconditionally, including when the monitor is already deactivated by a
+/// fired DOWN. `erl_proc_sig_queue.c` `erts_proc_sig_send_demonitor` plus the
+/// flush walk remove the `{'DOWN', Ref, process, Pid, Reason}` message. On a
+/// dist monitor the DOWN is `am_noconnection` on nodedown or the remote exit
+/// reason on `DOP_MONITOR_P_EXIT` -- either way `demonitor(Ref, [flush])`
+/// scrubs it. The C BEAM observable: after the flushing demonitor, the
+/// watcher's mailbox holds no DOWN for that ref.
+#[tokio::test(flavor = "multi_thread")]
+async fn demonitor_flush_scrubs_already_delivered_remote_down() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("monitor-flush-scrub", NODE_NAMES.len());
+
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MonitorNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MonitorNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+
+    link(&mut n1, &mut n2).await;
+
+    let target = n2.spawn();
+    let watcher = n1.spawn();
+    let ref_ = make_ref(NODE_NAMES[0], 3);
+
+    // Leg 1: record the outbound monitor on n1's pool entry for n2, AND record
+    // the watcher's `monitors_out[ref] = target` mapping -- exactly what the
+    // real `erlang:monitor(process, RemotePid)` BIF does (its remote arm both
+    // queues a `PendingDistMonitor` and inserts into the caller's
+    // `monitors_out`). The flush BIF reads `monitors_out` to find the target,
+    // so without this mapping the dead-target scrub arm would never run.
+    let sent = n1
+        .node
+        .send_monitor_p(NODE_NAMES[1], &watcher, &target, ref_.clone())
+        .await
+        .expect("send_monitor_p must not error");
+    assert!(
+        sent,
+        "send_monitor_p must return true when peer is connected"
+    );
+    n1.proc_table
+        .get_mut(&watcher)
+        .expect("watcher process exists")
+        .monitors_out
+        .insert(ref_.clone(), target.clone());
+
+    // Let n2 absorb the DOP_MONITOR_P so it records the reverse monitor.
+    for _ in 0..50 {
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The target exits on n2 (abnormal reason so the DOWN carries it). n2's
+    // `exit_local_process` walks `dist_monitors` and sends DOP_MONITOR_P_EXIT
+    // back to n1.
+    let boom = Term::atom_indexed(n2.atoms.intern("boom").expect("intern boom"));
+    n2.node
+        .exit_local_process(&target, ExitReason::Abnormal(boom), &mut n2.proc_table)
+        .await
+        .expect("exit_local_process must succeed");
+
+    // n1 polls until the inbound DOP_MONITOR_P_EXIT is routed into the
+    // watcher's signal queue as a Signal::Down. We must NOT consume it (that is
+    // what the real receive does); we only need it queued so the flush can
+    // scrub it.
+    let arrived = n1
+        .poll_until(200, |mn| mn.pending_signal_count(&watcher) > 0)
+        .await;
+    assert!(
+        arrived,
+        "the remote target's exit must deliver a Signal::Down into the watcher's \
+         signal queue (DOP_MONITOR_P_EXIT -> route_events)"
+    );
+    assert_eq!(
+        n1.pending_signal_count(&watcher),
+        1,
+        "exactly one cross-node DOWN must be queued before the flush"
+    );
+
+    // Now the watcher calls demonitor(Ref, [flush]). The target is remote
+    // (absent from n1's process table), so this hits the dead-target arm:
+    // clears monitors_out[ref] and scrubs the queued Signal::Down.
+    let ok = n1
+        .proc_table
+        .demonitor(&watcher, &target, &MonitorRef(ref_.clone()), true);
+    assert!(
+        ok,
+        "demonitor on a live watcher must return true even when the target is remote/dead"
+    );
+
+    // The differential observable: the queued cross-node DOWN is gone, and the
+    // monitor bookkeeping is clear -- matching C BEAM's demonitor(Ref, [flush]).
+    assert_eq!(
+        n1.pending_signal_count(&watcher),
+        0,
+        "demonitor(Ref, [flush]) must scrub the already-delivered cross-node DOWN \
+         from the watcher's signal queue (matching C BEAM demonitor_2 [flush])"
+    );
+    assert!(
+        n1.proc_table
+            .get(&watcher)
+            .expect("watcher process exists")
+            .monitors_out
+            .is_empty(),
+        "monitors_out must be cleared by the dead-target demonitor arm"
+    );
+    // And a fresh drain confirms no DOWN survives anywhere on the watcher.
+    assert!(
+        n1.take_down_signal(&watcher).is_none(),
+        "no DOWN may survive the flush"
     );
 
     // Teardown.

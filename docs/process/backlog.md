@@ -205,17 +205,73 @@ remaining work items.
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
   reconnects. Promote when a real consumer hits it.
-- **Cross-node `{alias, demonitor}` 2-node daemon differential.** A
-  true two-node daemon test that mints a real alias/monitor, bounces the
-  ref through a live peer, and asserts cross-node demonitor + alias-send
-  against C BEAM (pairs with the timer-ref two-node residual below).
-- **Timer surface residuals.** No two-node acceptance test bounces a
-  timer ref through a peer and cancels (candidate when the acceptance
-  harness next grows); `TimerWheel::set_node` has no production caller
-  (dead-ish pre-1.0 API; only matters if dynamic dist-up via
+- **Cross-node `{alias, demonitor}` 2-node daemon differential.**
+  PARTIALLY PINNED. Cross-node `demonitor(Ref, [flush])` is now
+  differentially pinned end-to-end over a real TLS-dist wire:
+  `multi_peer_remote_monitor.rs`
+  `demonitor_flush_scrubs_already_delivered_remote_down` drives a real
+  `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT` round-trip so a genuine
+  `Signal::Down` lands queued, then proves `demonitor(Ref, [flush])`'s
+  dead-target arm scrubs it (the wire-round-tripped ref matches
+  `monitors_out`, so the scrub fires) -- matching C BEAM `demonitor_2`
+  `[flush]` (`bif.c:636-643`). The flush-scrub itself has NO
+  cross-node-specific code path: once routed to `Signal::Down`, scrubbing
+  is identical to the single-node unit-pinned case, so a 2-OS-daemon
+  variant would only re-test composition of three already-pinned legs.
+  Cross-node alias-send (`DOP_ALIAS_SEND`) is wired both directions and
+  implicitly exercised by every `cluster status`/`app-status` RPC (the
+  `gen_server:call`/`rpc:call` reply path uses it); a dedicated
+  user-`alias/1` 2-node differential is the only remaining residual here.
+- **Timer surface residuals.** `TimerWheel::set_node` has no production
+  caller (dead-ish pre-1.0 API; only matters if dynamic dist-up via
   `net_kernel:start/1` ever lands, at which point DREAM's pre-dist
   sentinel-keyed timers would epoch-split where OTP's internal refs
-  survive `setnode`).
+  survive `setnode`). See also the NEW cross-node-timer-delivery gap
+  below (`start_timer`/`send_after` to a remote pid drops the message --
+  a real implementation gap, not just a missing test).
+- **Cross-node `exit/2` (DOP_EXIT2) + standalone `link/1` (DOP_LINK)
+  outbound not wired** (Gate-1 gap, found during the cross-node
+  differential assess). The INBOUND side is complete -- `router.rs`
+  decodes `DOP_EXIT2`/`PAYLOAD_EXIT2` (`link_exit: false`, EXIT2
+  semantics) and `DOP_EXIT`/`DOP_LINK`. The OUTBOUND side is missing:
+  - `erlang:exit(RemotePid, Reason)`: `shim_exit_2` -> `do_exit_2`
+    (`dreamvm-bif-erlang/src/process.rs`) only pushes into the LOCAL
+    signal queue and, for a pid that is not in the local table (a remote
+    pid), takes the dead-target arm and silently returns `true` -- no
+    `DOP_EXIT2` is emitted over the wire. OTP `bif.c` `exit_2` ->
+    `erts_proc_sig_send_exit` routes to the dist signal sender for a
+    remote target.
+  - `erlang:link(RemotePid)`: `bif_link` (same file) checks
+    `is_alive(&target_erl)` against the LOCAL table; a remote pid is not
+    alive locally, so it synthesises an immediate `noproc` exit to the
+    caller instead of sending `DOP_LINK`. Only the `spawn_request([link])`
+    reverse-link path is wired (proven by `dist_spawn_link_monitor.rs`).
+  There is NO `PendingDistExit` / `PendingDistLink` / `PendingDistUnlink`
+  variant in `dreamvm-process` (only `PendingDist{Monitor,Demonitor,Send,
+  SpawnReply,SpawnRequest}`), confirming the outbound drain plumbing was
+  never built for these. Fix: add the pending-op variants + node drain
+  methods (mirror `send_monitor_p`/`send_demonitor_p`) and the remote-pid
+  arms in `bif_link`/`shim_exit_2`. Then a 2-node differential can pin
+  `exit(RemotePid, Reason)` and `link(RemotePid)` -> `{'EXIT', ...}`
+  delivery + ordering against C BEAM. NOT built speculatively here (it is
+  a feature, not a localized fix). OTP: `dist.c` `DOP_EXIT2` (op 8) /
+  `DOP_LINK` (op 1); `erl_process.c` link/exit signal senders.
+- **Cross-node timer delivery (`start_timer`/`send_after` to a remote
+  pid) drops the message** (Gate-1 gap, found during the same assess).
+  `bif_start_timer_3`/`bif_send_after_3` store `dest` as-is in the wheel
+  and resolve at fire time (OTP-faithful). But `ProcessTable::expire_timers`
+  (`dreamvm-process/src/table.rs`) delivers via `self.send(&target, ...)`,
+  and `ProcessTable::send` returns `false` for any pid not in the LOCAL
+  table -- a remote-pid timer fires and the timeout message is silently
+  dropped instead of routed over dist. OTP `erl_hl_timer.c` enqueues the
+  timer's message to the destination via the normal message-arrival path,
+  which for a remote pid is the dist sender. Fix: `expire_timers` must
+  route a remote `dest` through the same `pending_dist_sends` path the
+  `!` BIF uses for remote pids, rather than calling the local-only
+  `send`. NOT built speculatively here. (Distinct from the timer-ref
+  cancel residual above, which is about `cancel_timer`/`read_timer`
+  ref-shape normalization, already handled by
+  `normalize_timer_ref_for_lookup`.)
 
 ## Process model + signals
 
