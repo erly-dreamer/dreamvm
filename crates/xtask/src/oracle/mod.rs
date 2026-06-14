@@ -55,6 +55,18 @@
 //!     The 6 `ho_skip` entries are the curated carve-out (their `fun` is not in
 //!     the TOML; spot-checked against OTP -- same residual as the lists
 //!     `ho_only` rows).
+//!   - `gen-process-oracle`   (process_oracle.toml) -- PARTIAL regenerator via
+//!     the same `oracle_tag` -> `otp_expr` harness as maps. Each driveable entry
+//!     spins up an ISOLATED subject process, runs the exact lifecycle (spawn /
+//!     link / monitor / trap_exit / demonitor-flush), and projects the BEAM-
+//!     observable equivalent the consuming test compares (a mailbox message
+//!     count, a DOWN-message count, or an aliveness boolean); the generator
+//!     authors those `expected_value`s from OTP via `dream_oracle_fmt:fmt/1`. The
+//!     2 `curated` status entries are the carve-out: their DREAM-side projection
+//!     is the `ProcessStatus::Exiting` variant (plus the kill case's no-message
+//!     invariant), which `is_process_alive/1` flattens to a lossy boolean, so
+//!     authoring them from OTP would weaken the assertion -- read through
+//!     verbatim, manually verified against `erl_proc_sig_queue.c`.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
 //!
@@ -65,7 +77,7 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   zlib, counters, process, mailbox, gc, persistent_term, code_server,
+//!   zlib, counters, mailbox, gc, persistent_term, code_server,
 //!   ets, pg, application, logger, jiffy.
 //!
 //!   The `oracle_tag` -> `otp_expr` harness (landed in `gen-maps-oracle`) is the
@@ -148,6 +160,7 @@ pub(crate) use maps::verify_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;
 pub use pg::gen_pg_oracle;
 pub use process::gen_process_oracle;
+pub(crate) use process::verify_process_oracle;
 pub use trace::{check_trace_oracle, gen_trace_oracle};
 pub use zlib::gen_zlib_oracle;
 

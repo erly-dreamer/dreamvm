@@ -16,6 +16,21 @@
 //! - `"pid_in_table"`: spawned process exists in the `ProcessTable`.
 //! - `"status"`: process's `ProcessStatus` matches the named variant.
 //! - `"mailbox_len"`: process's mailbox message count matches the value.
+//! - `"signal_down_count"`: queued `Signal::Down` count on the observer.
+//!
+//! # The `oracle_tag` -> `otp_expr` harness
+//!
+//! The driveable entries (those that project to a BEAM-observable scalar: a
+//! mailbox message count, a DOWN-message count, or an aliveness boolean) carry
+//! an `otp_expr` -- a complete Erlang expression that spins up an isolated
+//! subject process, runs the exact lifecycle this test models in Rust, and
+//! projects the same scalar. `cargo xtask gen-process-oracle` drives every
+//! `otp_expr` through OTP and authors that entry's `expected_value`, so the Rust
+//! projection below and OTP are driven over the same canonical lifecycle (the
+//! per-entry comment block in the TOML pairs each driver with its `otp_expr`).
+//! The two `status` entries are the `curated` carve-out: their `ProcessStatus`
+//! projection (plus the kill case's no-message invariant) has no BEAM-observable
+//! one-liner equivalent, so they are hand-verified against OTP source.
 //!
 //! See ADR 0008 for the oracle curation policy.
 
@@ -48,6 +63,18 @@ struct ProcessOracleEntry {
     description: String,
     expected_kind: String,
     expected_value: String,
+    /// The `oracle_tag` routing key: `curated` marks the non-deterministic
+    /// carve-out (a `ProcessStatus` projection no BEAM one-liner can capture);
+    /// any other tag marks a driveable entry whose `expected_value` OTP authors.
+    oracle_tag: String,
+    /// The canonical OTP expression: spins up the subject, runs the lifecycle,
+    /// and projects the comparable scalar this test mirrors in Rust. `None` for
+    /// curated entries. Read for documentation only -- the test dispatches by
+    /// `name` and constructs the lifecycle in Rust, not by re-parsing this -- but
+    /// `gen-process-oracle` drives it to author `expected_value`, so the Rust
+    /// driver and `otp_expr` must stay in lock-step.
+    #[allow(dead_code)]
+    otp_expr: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -422,6 +449,24 @@ fn process_oracle_passes() {
     let at = atom_table();
 
     for entry in &oracle.entries {
+        // Harness invariant: a curated entry has no otp_expr (its projection is
+        // not BEAM-observable); a driveable entry must carry one (gen-process-
+        // oracle authors its expected_value from it). Keeps the Rust driver and
+        // the generator from silently drifting apart (ADR 0008).
+        if entry.oracle_tag == "curated" {
+            assert!(
+                entry.otp_expr.is_none(),
+                "curated entry {:?} must not carry an otp_expr",
+                entry.name
+            );
+        } else {
+            assert!(
+                entry.otp_expr.is_some(),
+                "driveable entry {:?} (tag {:?}) must carry an otp_expr",
+                entry.name,
+                entry.oracle_tag
+            );
+        }
         run_entry(entry, &at);
     }
 

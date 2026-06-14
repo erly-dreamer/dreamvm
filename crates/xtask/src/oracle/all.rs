@@ -31,7 +31,13 @@
 //!                             regenerator -- loads each committed .beam fixture
 //!                             and evaluates Fixture:Function(Args). The
 //!                             aggregate sweep runs it in verify-only mode)
-//!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml)
+//!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml; partial
+//!                             regenerator -- drives each driveable entry's
+//!                             otp_expr (the oracle_tag -> canonical-lifecycle/
+//!                             projection harness) per entry. The aggregate sweep
+//!                             runs it in verify-only mode. The 2 curated status
+//!                             entries are the carve-out -- their ProcessStatus
+//!                             projection is not BEAM-observable from a one-liner)
 //!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml)
 //!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml)
 //!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
@@ -91,9 +97,9 @@
 use super::{
     gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
     gen_gc_oracle, gen_jiffy_oracle, gen_logger_oracle, gen_mailbox_oracle,
-    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
-    verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle,
-    verify_interp_oracle, verify_lists_oracle, verify_maps_oracle,
+    gen_persistent_term_oracle, gen_pg_oracle, gen_zlib_oracle, verify_asn1_oracle,
+    verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle, verify_interp_oracle,
+    verify_lists_oracle, verify_maps_oracle, verify_process_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -134,7 +140,17 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // aggregate sweep does not dirty the worktree. `gen-interp-oracle`
         // remains the real (writing) regenerator.
         ("gen-interp-oracle", "dreamvm-interp", verify_interp_oracle),
-        ("gen-process-oracle", "dreamvm-process", gen_process_oracle),
+        // verify-only: regenerates in memory from OTP (driving each driveable
+        // entry's otp_expr) and compares byte-for-byte, never writes, so the
+        // aggregate sweep does not dirty the worktree. `gen-process-oracle`
+        // remains the real (writing) regenerator. The 2 curated status entries
+        // are the carve-out -- their ProcessStatus projection is not BEAM-
+        // observable, so they are read through verbatim.
+        (
+            "gen-process-oracle",
+            "dreamvm-process",
+            verify_process_oracle,
+        ),
         ("gen-mailbox-oracle", "dreamvm-mailbox", gen_mailbox_oracle),
         ("gen-gc-oracle", "dreamvm-sched", gen_gc_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's

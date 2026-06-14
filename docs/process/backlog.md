@@ -1185,8 +1185,8 @@ direction already settled.
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **Oracle regenerator project (PARTIAL -- exception + bif + interp +
-  crypto + lists + maps done; the `oracle_tag` -> `otp_expr` harness now
-  unlocks the runtime-shaped spot-checkers).** Make the remaining
+  crypto + lists + maps + process done; the `oracle_tag` -> `otp_expr`
+  harness now unlocks the runtime-shaped spot-checkers).** Make the remaining
   Required-tier generators FULL regenerators driving OTP over the entire
   committed input set (matching `gen-asn1-oracle`), with the
   `curated = true` + `curated_reason` carve-out from ADR 0008's Amendments
@@ -1231,9 +1231,30 @@ direction already settled.
     TOML; spot-checked against OTP -- same residual as the lists `ho_only`
     rows). Byte-stable (two runs identical); consuming test passes;
     verify-only in `gen-all-oracles`.
-  - REMAINING: the runtime-shaped spot-checkers (zlib, counters, process,
+  - RESOLVED (process, PARTIAL): `gen-process-oracle` is now a partial
+    regenerator on the same `oracle_tag` -> `otp_expr` harness as maps. Six
+    of the eight entries are driveable: each `otp_expr` spins up an ISOLATED
+    subject process, runs the exact lifecycle the consuming test models
+    (spawn / trap_exit + linked abnormal exit / silent-consume / monitor-DOWN
+    / demonitor-flush / trap_exit + normal exit), and projects the BEAM-
+    observable scalar the test compares -- a mailbox message count
+    (`process_info(self(), message_queue_len)`), a DOWN-message count, or an
+    aliveness boolean (`is_process_alive/1`). The generator authors those
+    `expected_value`s from OTP via `dream_oracle_fmt:fmt/1`. The 2 `status`
+    entries (`linked_abnormal_exit_kills_non_trapping`,
+    `kill_signal_bypasses_trap_exit`) are the `curated` carve-out: their
+    DREAM-side projection is the `ProcessStatus::Exiting` variant plus, for
+    the kill case, the "no EXIT message delivered" invariant, which
+    `is_process_alive/1` flattens to a lossy boolean (both lethal paths read
+    `false`), so authoring them from OTP would WEAKEN the assertion -- read
+    through verbatim, hand-verified against `erl_proc_sig_queue.c`. Byte-
+    stable (two runs identical sha256); consuming test passes; verify-only
+    in `gen-all-oracles`.
+  - REMAINING: the runtime-shaped spot-checkers (zlib, counters,
     mailbox, gc, persistent_term, code_server, ets, pg, application,
-    logger). Retro-tag the existing distribution curated entries with
+    logger). `mailbox` and `gc` are the next harness targets (same
+    `oracle_tag` -> `otp_expr` shape as maps + process). Retro-tag the
+    existing distribution curated entries with
     `curated = true` + `curated_reason`. The `oracle_tag` -> `otp_expr`
     harness (landed in `gen-maps-oracle`) is the reusable unlock for the
     ones whose tests compare a projection of a non-term-notation input:
