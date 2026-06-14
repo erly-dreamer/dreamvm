@@ -1748,6 +1748,97 @@ impl DreamNode {
         }
     }
 
+    /// Send `DOP_LINK` to the peer owning `target_node` and record the
+    /// `(local, remote)` reverse-link in the connection's `dist_links` table.
+    ///
+    /// Called by the daemon's `flush_pending_dist_links` when `erlang:link/1,2`
+    /// parks a `PendingDistLink` for a remote target. Returns `false` when the
+    /// peer is not connected -- the daemon then delivers an immediate local
+    /// `noconnection` link-exit to the linker (OTP
+    /// `erts_proc_sig_send_link_exit_noconnection`, `bif.c:339`).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_link`: `{DOP_LINK, Local,
+    /// Remote}`.
+    pub async fn send_link(
+        &mut self,
+        target_node: &str,
+        local: &ErlPid,
+        remote: &ErlPid,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_link(local, remote, local_id.as_ref())
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Send `DOP_EXIT2` to the peer owning `target_node` (a remote
+    /// `erlang:exit/2`). Returns `false` when the peer is not connected -- the
+    /// signal is then silently dropped (OTP `exit/2` always returns `true`;
+    /// remote delivery is best-effort).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/bif.c::exit_2` -> `erts_dsig_send_exit2`:
+    /// `{DOP_EXIT2, From, To, Reason}`.
+    pub async fn send_exit2(
+        &mut self,
+        target_node: &str,
+        from: &ErlPid,
+        to: &ErlPid,
+        reason: &Term,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let atom_table = Arc::clone(&self.atom_table);
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_exit2(from, to, reason, local_id.as_ref(), &atom_table)
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Send `DOP_UNLINK_ID` to the peer owning `target_node` and remove the
+    /// `(local, remote)` entry from the connection's `dist_links` table.
+    ///
+    /// Called by the daemon's `flush_pending_dist_unlinks` when `erlang:unlink/1`
+    /// parks a `PendingDistUnlink` for a remote target. Returns `false` when
+    /// the peer is not connected (no ack will arrive; the link is torn down by
+    /// the eventual nodedown `noconnection` path).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_unlink`: `{DOP_UNLINK_ID, Id,
+    /// Local, Remote}`.
+    pub async fn send_unlink(
+        &mut self,
+        target_node: &str,
+        id: u64,
+        local: &ErlPid,
+        remote: &ErlPid,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_unlink(id, local, remote, local_id.as_ref())
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Reply to a `DOP_MONITOR_P` whose target (pid or registered name) does
     /// not resolve to a live local process.
     ///

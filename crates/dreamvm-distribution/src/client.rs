@@ -875,6 +875,111 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send `DOP_LINK` to the peer and record the dist-side reverse link.
+    ///
+    /// Leg 1 of the outbound dist link path: when a local process (`local`)
+    /// calls `erlang:link(RemotePid)`, DREAM sends `{DOP_LINK, Local, Remote}`
+    /// so the peer registers the reverse link on its target process. The
+    /// connection-level `dist_links` record `(local, remote)` drives the
+    /// reverse `DOP_EXIT` (`notify_local_exit`) when the local linker later
+    /// exits, and the `noconnection` EXIT fan-out (`links_on_nodedown`) if the
+    /// peer drops first. The BIF has already recorded the local link half
+    /// (`Process.links`) so an inbound `DOP_EXIT` from the peer propagates.
+    ///
+    /// `local_id` resolves the locally-minted `local` pid to the registered
+    /// node + creation before it goes on the wire (C4c), matching OTP's
+    /// `enc_internal_pid`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_link` (line 1453):
+    /// `{DOP_LINK, Local, Remote}`. The dist-side link entry is created via
+    /// `erts_link_dist_insert` in `bif.c::link_opt`.
+    pub async fn send_link(
+        &mut self,
+        local: &ErlPid,
+        remote: &ErlPid,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let wire_local = resolve_local_pid(local.clone(), local_id);
+        self.conn
+            .send(DistMessage::Link {
+                from: wire_local,
+                to: remote.clone(),
+            })
+            .await?;
+        // Record after a successful send so a send failure leaves no stale entry.
+        self.dist_links.insert(local.clone(), remote.clone());
+        Ok(())
+    }
+
+    /// Send `DOP_EXIT2` to the peer (a direct `erlang:exit/2` to a remote pid).
+    ///
+    /// The wire op is `{DOP_EXIT2, From, To, Reason}` (or the
+    /// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated --
+    /// the encoder picks the opcode). `exit/2` is NOT link-propagated and
+    /// creates no connection-level bookkeeping: it is a one-directional exit
+    /// signal. `local_id` resolves the locally-minted `from` pid (C4c).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/bif.c::exit_2` (line 1862) -> `erts_dsig_send_exit2`
+    /// (`dist.c:1787`): `{DOP_EXIT2, FromPid, ToPid, Reason}`.
+    pub async fn send_exit2(
+        &mut self,
+        from: &ErlPid,
+        to: &ErlPid,
+        reason: &Term,
+        local_id: Option<&LocalNodeIdentity>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<(), DistError> {
+        let wire_from = resolve_local_pid(from.clone(), local_id);
+        let reason_etf = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        self.conn
+            .send(DistMessage::Exit2 {
+                from: wire_from,
+                to: to.clone(),
+                reason: reason_etf,
+                trace_token: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Send `DOP_UNLINK_ID` to the peer and remove the dist-side link entry.
+    ///
+    /// The OTP-23.1+ async unlink protocol: `{DOP_UNLINK_ID, Id, Local,
+    /// Remote}`. The peer replies `DOP_UNLINK_ID_ACK`, which the initiator's
+    /// `Signal::UnlinkAck` drain uses to clear the local link half (keyed on
+    /// `id`). Removing the `(local, remote)` pair from `dist_links` here stops
+    /// the local linker's later exit from sending a now-stale reverse
+    /// `DOP_EXIT` to a peer it has unlinked from. `local_id` resolves the
+    /// locally-minted `local` pid (C4c).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_unlink` (line 1460):
+    /// `{DOP_UNLINK_ID, Id, Local, Remote}`. `bif.c::unlink_1` (line 1213).
+    pub async fn send_unlink(
+        &mut self,
+        id: u64,
+        local: &ErlPid,
+        remote: &ErlPid,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let wire_local = resolve_local_pid(local.clone(), local_id);
+        self.conn
+            .send(DistMessage::UnlinkId {
+                id,
+                from: wire_local,
+                to: remote.clone(),
+            })
+            .await?;
+        // Remove the connection-level record after a successful send.
+        self.dist_links.remove(local, remote);
+        Ok(())
+    }
+
     /// Reply to an inbound `DOP_MONITOR_P` whose target pid is absent.
     ///
     /// Sends `DOP_MONITOR_P_EXIT reason=noproc` back to the remote watcher and

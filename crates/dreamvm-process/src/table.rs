@@ -475,6 +475,87 @@ pub struct PendingDistMonitor {
     pub ref_: ErlRef,
 }
 
+/// One pending outbound `DOP_LINK` to a remote pid.
+///
+/// Produced by `erlang:link/1,2` when the target pid lives on a remote node.
+/// The BIF only sees `&mut ProcessTable`, so it parks the link intent here;
+/// the daemon drains the queue and calls `DreamNode::send_link`, which both
+/// emits the wire `{DOP_LINK, Local, Remote}` and records the
+/// `(local, remote)` pair in the connection's `dist_links` table (so a later
+/// reverse `DOP_EXIT` fires when the local linker exits, and a `nodedown`
+/// delivers a local `noconnection` EXIT).
+///
+/// The BIF has ALREADY added `target` to the caller's local `links` set (the
+/// local link half), so a subsequent inbound `DOP_EXIT` from the peer (remote
+/// process death) propagates the EXIT locally without any further bookkeeping.
+/// If the peer is unreachable at drain time, the daemon delivers an immediate
+/// local `noconnection` link-exit to the linker, matching OTP's
+/// `erts_proc_sig_send_link_exit_noconnection` (`bif.c:339`).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_link`
+/// (`{DOP_LINK, Local, Remote}`); the local-side link entry is created via
+/// `erts_link_external_tree_lookup_create` in `bif.c::link_opt`.
+#[derive(Debug, Clone)]
+pub struct PendingDistLink {
+    /// The remote node's name. Resolved at drain time against the peer pool.
+    pub target_node: String,
+    /// The local linking process (the `link/1` caller).
+    pub local: ErlPid,
+    /// The remote process being linked to.
+    pub remote: ErlPid,
+}
+
+/// One pending outbound `DOP_EXIT2` to a remote pid.
+///
+/// Produced by `erlang:exit/2` when the target pid lives on a remote node.
+/// The BIF parks the exit intent here; the daemon drains the queue and calls
+/// `DreamNode::send_exit2`, which emits `{DOP_EXIT2, From, To, Reason}` (or the
+/// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated -- the
+/// encoder picks the opcode). `exit/2` is NOT link-propagated and creates no
+/// local bookkeeping: the signal is one-directional, mirroring OTP's
+/// `erts_dsig_send_exit2` (`dist.c:1787`), which `exit_2` (`bif.c:1862`) routes
+/// through for an external pid. If the peer is unreachable the signal is
+/// silently dropped (OTP `exit/2` always returns `true`; remote delivery is
+/// best-effort).
+///
+/// OTP source: `erts/emulator/beam/bif.c::exit_2` -> `erts_dsig_send_exit2`.
+#[derive(Debug, Clone)]
+pub struct PendingDistExit {
+    /// The remote node's name. Resolved at drain time against the peer pool.
+    pub target_node: String,
+    /// The signalling process (the `exit/2` caller).
+    pub from: ErlPid,
+    /// The remote process receiving the exit2 signal.
+    pub to: ErlPid,
+    /// The exit reason term (in-VM form; ETF-encoded at send time).
+    pub reason: Term,
+}
+
+/// One pending outbound `DOP_UNLINK_ID` to a remote pid.
+///
+/// Produced by `erlang:unlink/1` when the target pid lives on a remote node.
+/// The BIF parks the unlink intent here (after recording the in-flight `id` in
+/// the caller's `links_unlinking` map); the daemon drains the queue and calls
+/// `DreamNode::send_unlink`, which emits `{DOP_UNLINK_ID, Id, Local, Remote}`
+/// and removes the `(local, remote)` pair from the connection's `dist_links`
+/// table. The link stays in the caller's `links` set until the matching
+/// inbound `DOP_UNLINK_ID_ACK` arrives, so an exit from the peer in the
+/// meantime still propagates (OTP async-unlink protocol, OTP 23.1+).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_unlink`
+/// (`{DOP_UNLINK_ID, Id, Local, Remote}`); `bif.c::unlink_1` (`bif.c:1213`).
+#[derive(Debug, Clone)]
+pub struct PendingDistUnlink {
+    /// The remote node's name. Resolved at drain time against the peer pool.
+    pub target_node: String,
+    /// The unlink sequence identifier (matches the later `UNLINK_ID_ACK`).
+    pub id: u64,
+    /// The local unlinking process (the `unlink/1` caller).
+    pub local: ErlPid,
+    /// The remote process being unlinked from.
+    pub remote: ErlPid,
+}
+
 /// One pending outbound `DOP_SPAWN_REPLY` produced by the scheduler when it
 /// handles an incoming `DistEvent::SpawnRequest` via the inbox-drain path.
 ///
@@ -646,6 +727,25 @@ pub struct ProcessTable {
     /// `erlang:demonitor/{1,2}` when the monitor's target is a remote
     /// pid. Mirrors `pending_dist_monitors`.
     pub pending_dist_demonitors: Vec<PendingDistDemonitor>,
+
+    /// Pending outbound `DOP_LINK` requests accumulated by `erlang:link/1,2`
+    /// when the target pid lives on a remote node. The BIF has already added
+    /// the local link half (`caller.links`); the daemon drains this via
+    /// [`ProcessTable::take_pending_dist_links`] and routes each via
+    /// `DreamNode::send_link` (wire frame + connection `dist_links` insert).
+    pub pending_dist_links: Vec<PendingDistLink>,
+
+    /// Pending outbound `DOP_EXIT2` requests accumulated by `erlang:exit/2`
+    /// when the target pid lives on a remote node. Mirrors
+    /// `pending_dist_links`; drained via
+    /// [`ProcessTable::take_pending_dist_exits`].
+    pub pending_dist_exits: Vec<PendingDistExit>,
+
+    /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
+    /// `erlang:unlink/1` when the target pid lives on a remote node. The link
+    /// stays in the caller's `links` set until the inbound `UNLINK_ID_ACK`
+    /// arrives. Drained via [`ProcessTable::take_pending_dist_unlinks`].
+    pub pending_dist_unlinks: Vec<PendingDistUnlink>,
 
     /// Pending outbound `DOP_SPAWN_REQUEST` requests accumulated by
     /// `erts_internal:dist_spawn_request/4` when the target is a remote
@@ -821,6 +921,9 @@ impl ProcessTable {
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
+            pending_dist_links: Vec::new(),
+            pending_dist_exits: Vec::new(),
+            pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
@@ -862,6 +965,9 @@ impl ProcessTable {
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
+            pending_dist_links: Vec::new(),
+            pending_dist_exits: Vec::new(),
+            pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
@@ -949,6 +1055,31 @@ impl ProcessTable {
     /// `local_monitors` table.
     pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
         std::mem::take(&mut self.pending_dist_demonitors)
+    }
+
+    /// Drain accumulated `PendingDistLink` entries. Daemon-side counterpart to
+    /// `take_pending_dist_monitors`: each entry is routed through
+    /// `DreamNode::send_link` to emit `DOP_LINK` on the wire and record the
+    /// `(local, remote)` pair in the connection's `dist_links` table (driving
+    /// the reverse `DOP_EXIT` on local exit / `noconnection` on nodedown).
+    pub fn take_pending_dist_links(&mut self) -> Vec<PendingDistLink> {
+        std::mem::take(&mut self.pending_dist_links)
+    }
+
+    /// Drain accumulated `PendingDistExit` entries. Daemon-side counterpart:
+    /// each entry is routed through `DreamNode::send_exit2` to emit
+    /// `DOP_EXIT2` on the wire. No local bookkeeping (exit/2 is not
+    /// link-propagated).
+    pub fn take_pending_dist_exits(&mut self) -> Vec<PendingDistExit> {
+        std::mem::take(&mut self.pending_dist_exits)
+    }
+
+    /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
+    /// each entry is routed through `DreamNode::send_unlink` to emit
+    /// `DOP_UNLINK_ID` on the wire and remove the `(local, remote)` pair from
+    /// the connection's `dist_links` table.
+    pub fn take_pending_dist_unlinks(&mut self) -> Vec<PendingDistUnlink> {
+        std::mem::take(&mut self.pending_dist_unlinks)
     }
 
     /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side

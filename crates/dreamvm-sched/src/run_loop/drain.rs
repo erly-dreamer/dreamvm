@@ -1614,6 +1614,22 @@ impl Scheduler {
                     }
                 }
 
+                // UnlinkAck -- DOP_UNLINK_ID_ACK: the peer acked a local-initiated
+                // unlink. Push Signal::UnlinkAck; drain_signals removes `from` from
+                // `to`'s links iff `links_unlinking[from] == id` (replay-safe).
+                //
+                // OTP: `dist.c case DOP_UNLINK_ID_ACK`; initiator removal at
+                // `erl_proc_sig_queue.c:6752`.
+                DistEvent::UnlinkAck { to, from, id } => {
+                    let signal = Signal::UnlinkAck { from, id };
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                    // Initiator gone: silent drop.
+                }
+
                 // SetGroupLeader -- DOP_GROUP_LEADER: update a process's group
                 // leader. Queue Signal::SetGroupLeader; drain_signals applies.
                 //

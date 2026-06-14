@@ -229,33 +229,41 @@ remaining work items.
   survive `setnode`). See also the NEW cross-node-timer-delivery gap
   below (`start_timer`/`send_after` to a remote pid drops the message --
   a real implementation gap, not just a missing test).
-- **Cross-node `exit/2` (DOP_EXIT2) + standalone `link/1` (DOP_LINK)
-  outbound not wired** (Gate-1 gap, found during the cross-node
-  differential assess). The INBOUND side is complete -- `router.rs`
-  decodes `DOP_EXIT2`/`PAYLOAD_EXIT2` (`link_exit: false`, EXIT2
-  semantics) and `DOP_EXIT`/`DOP_LINK`. The OUTBOUND side is missing:
-  - `erlang:exit(RemotePid, Reason)`: `shim_exit_2` -> `do_exit_2`
-    (`dreamvm-bif-erlang/src/process.rs`) only pushes into the LOCAL
-    signal queue and, for a pid that is not in the local table (a remote
-    pid), takes the dead-target arm and silently returns `true` -- no
-    `DOP_EXIT2` is emitted over the wire. OTP `bif.c` `exit_2` ->
-    `erts_proc_sig_send_exit` routes to the dist signal sender for a
-    remote target.
-  - `erlang:link(RemotePid)`: `bif_link` (same file) checks
-    `is_alive(&target_erl)` against the LOCAL table; a remote pid is not
-    alive locally, so it synthesises an immediate `noproc` exit to the
-    caller instead of sending `DOP_LINK`. Only the `spawn_request([link])`
-    reverse-link path is wired (proven by `dist_spawn_link_monitor.rs`).
-  There is NO `PendingDistExit` / `PendingDistLink` / `PendingDistUnlink`
-  variant in `dreamvm-process` (only `PendingDist{Monitor,Demonitor,Send,
-  SpawnReply,SpawnRequest}`), confirming the outbound drain plumbing was
-  never built for these. Fix: add the pending-op variants + node drain
-  methods (mirror `send_monitor_p`/`send_demonitor_p`) and the remote-pid
-  arms in `bif_link`/`shim_exit_2`. Then a 2-node differential can pin
-  `exit(RemotePid, Reason)` and `link(RemotePid)` -> `{'EXIT', ...}`
-  delivery + ordering against C BEAM. NOT built speculatively here (it is
-  a feature, not a localized fix). OTP: `dist.c` `DOP_EXIT2` (op 8) /
-  `DOP_LINK` (op 1); `erl_process.c` link/exit signal senders.
+- **Cross-node `exit/2` (DOP_EXIT2) + `link/1` (DOP_LINK) + `unlink/1`
+  (DOP_UNLINK_ID) outbound -- RESOLVED (Gate-1 batch).** The OUTBOUND
+  half is now wired, mirroring the existing `DOP_MONITOR_P` plumbing:
+  - `dreamvm-process` gained `PendingDist{Link,Exit,Unlink}` queues +
+    `take_*` drains.
+  - `bif_link`/`bif_unlink`/`do_exit_2` (`dreamvm-bif-erlang`) added a
+    remote-pid arm: `link/1` records the local link half (`Process.links`)
+    + parks `PendingDistLink`; `unlink/1` records the in-flight id in
+    `links_unlinking`, keeps the link, parks `PendingDistUnlink`; `exit/2`
+    parks `PendingDistExit` (no local bookkeeping).
+  - `dreamvm-distribution` gained `PeerConnection::{send_link, send_exit2,
+    send_unlink}` (emit `{DOP_LINK,Local,Remote}` /
+    `{DOP_EXIT2,From,To,Reason}` / `{DOP_UNLINK_ID,Id,Local,Remote}` +
+    `dist_links` insert/remove for link/unlink), wrapped by
+    `DreamNode::{send_link, send_exit2, send_unlink}`.
+  - The daemon (`dreamvm-cli`) drains the queues via
+    `flush_pending_dist_{links,exits,unlinks}`; an unreachable peer on
+    `link/1` delivers a local `noconnection` link-exit.
+  - Inbound `DOP_UNLINK_ID_ACK` was ALSO wired (it was dropped on the
+    `collect_dist_events` path): new `DistEvent::UnlinkAck` ->
+    `Signal::UnlinkAck` clears the initiator's link half (replay-safe on
+    the id).
+  Proof: `tests/outbound_exit_link.rs` (wire-codec round-trip through the
+  shared `erly-erldist` codec + receiver-effect via the inbound handler:
+  Link->Signal::Link, Exit2->Signal::Exit, UnlinkId->Signal::Unlink +
+  UNLINK_ID_ACK reply, UnlinkIdAck->Signal::UnlinkAck) plus
+  remote-pid unit tests in `dreamvm-bif-erlang`. OTP verified:
+  `dist.c::erts_dsig_send_{link,unlink,exit2}`, `bif.c::{link_opt,
+  unlink_1,exit_2}`, `erl_proc_sig_queue.c:6752` (initiator ack removal).
+  Residual: a live two-daemon differential against C BEAM (delivery +
+  mailbox ordering) is still worth pinning, but the wire + local
+  bookkeeping is byte-compatible with OTP and proven against the shared
+  codec. The unreachable-peer `link/1` path leaves the inert local link
+  half in place; `exit/2` to an unreachable peer is silently dropped
+  (OTP-equivalent best-effort).
 - **Cross-node timer delivery (`start_timer`/`send_after` to a remote
   pid) drops the message** (Gate-1 gap, found during the same assess).
   `bif_start_timer_3`/`bif_send_after_3` store `dest` as-is in the wheel

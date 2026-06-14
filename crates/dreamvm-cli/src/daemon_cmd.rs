@@ -5056,6 +5056,9 @@ async fn run_until_signal(
         flush_pending_dist_sends(node, scheduler).await;
         flush_pending_dist_monitors(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
+        flush_pending_dist_links(node, scheduler).await;
+        flush_pending_dist_exits(node, scheduler).await;
+        flush_pending_dist_unlinks(node, scheduler).await;
         flush_pending_dist_noproc_replies(node, scheduler).await;
         flush_pending_dist_spawn_requests(node, scheduler).await;
         flush_pending_dist_spawn_req_replies(node, scheduler).await;
@@ -5563,6 +5566,121 @@ async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Sch
                     target_node = %entry.target_node,
                     error = %e,
                     "send_demonitor_p transport error; remote monitors_in may be dirty"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_links` and route each via `DreamNode::send_link`
+/// (which emits `DOP_LINK` AND records the `(local, remote)` pair in the
+/// connection's `dist_links` table).
+///
+/// The BIF (`erlang:link/1,2`) has already recorded the local link half
+/// (`Process.links`). If the peer is not connected (`Ok(false)`) the daemon
+/// delivers an immediate local `noconnection` link-exit to the linker,
+/// matching OTP's `erts_proc_sig_send_link_exit_noconnection` (`bif.c:339`):
+/// the linker either traps it as `{'EXIT', Remote, noconnection}` or dies with
+/// reason `noconnection`. The stale local link half is left in place; it is
+/// inert (the remote is unreachable) and would be cleared by a later relink or
+/// process exit.
+async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::signal_queue::Signal;
+    use dreamvm_process::{ExitReason, ProcessStatus};
+    use dreamvm_term::Pid as DreamPid;
+
+    let pending = scheduler.process_table_mut().take_pending_dist_links();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        // Skip if the linker has already exited between the BIF queue and this
+        // drain -- its exit-cleanup already walked its links, and there is no
+        // dist_links entry yet to clean up (this PendingDistLink never reached
+        // the wire). Mirrors the `flush_pending_dist_monitors` dead-watcher skip.
+        if !scheduler.process_table_mut().is_alive(&entry.local) {
+            continue;
+        }
+        let delivered = matches!(
+            node.send_link(&entry.target_node, &entry.local, &entry.remote)
+                .await,
+            Ok(true)
+        );
+        if !delivered {
+            // Peer unreachable: synthesise a local noconnection link-exit to
+            // the linker. `link_exit: true` routes it through the trap_exit /
+            // link-propagation path.
+            let noconnection = dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(b"noconnection")
+                    .expect("noconnection is a valid atom"),
+            );
+            let table = scheduler.process_table_mut();
+            if let Some(linker) = table.get_mut(&entry.local) {
+                linker.push_signal(Signal::Exit {
+                    from: DreamPid::new(entry.remote.clone()),
+                    reason: ExitReason::Abnormal(noconnection),
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                });
+                if linker.status == ProcessStatus::Waiting {
+                    table.pending_wakeups.push(entry.local.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`
+/// (which emits `DOP_EXIT2`). `exit/2` is not link-propagated and has no local
+/// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
+/// (OTP `exit/2` is best-effort and always returned `true` to the caller).
+async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        match node
+            .send_exit2(&entry.target_node, &entry.from, &entry.to, &entry.reason)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_exit",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_exit2 transport error; remote exit signal not delivered"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_unlinks` and route each via `DreamNode::send_unlink`
+/// (which emits `DOP_UNLINK_ID` AND removes the `(local, remote)` pair from the
+/// connection's `dist_links` table). The local link half stays in
+/// `Process.links` until the inbound `DOP_UNLINK_ID_ACK` clears it. An
+/// unreachable peer (`Ok(false)`) drops the frame; no ack arrives and the link
+/// is torn down by the eventual nodedown `noconnection` path.
+async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_unlinks();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        match node
+            .send_unlink(&entry.target_node, entry.id, &entry.local, &entry.remote)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_unlink",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_unlink transport error; remote link half may be dirty"
                 );
             }
         }

@@ -181,6 +181,39 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   `user` process, remote IO group leader for `rpc:call` output capture) remains
   deferred: that requires the `user` process and `group_leader/2` to be wired to
   an actual IO device. See `dreamvm-node.md` deferred section.
+- **Outbound cross-node exit/link/unlink -- DONE (v0.6 Gate-1 batch).** A
+  2-daemon differential lane filed the gap that `erlang:exit(RemotePid,Reason)`,
+  `erlang:link(RemotePid)` and `erlang:unlink(RemotePid)` only touched the local
+  process table and never emitted the outbound dist op. INBOUND decode already
+  existed; this closes the OUTBOUND half, mirroring the `DOP_MONITOR_P` wiring.
+  The wire-emission surface lives here as
+  `PeerConnection::{send_link, send_exit2, send_unlink}` (each calls the shared
+  `erly-erldist` codec via `conn.send(DistMessage::{Link, Exit2, UnlinkId})`),
+  with `DreamNode::{send_link, send_exit2, send_unlink}` (L9) wrapping them and
+  the daemon's `flush_pending_dist_{links,exits,unlinks}` draining the
+  `ProcessTable::pending_dist_{links,exits,unlinks}` queues the BIFs park.
+  Wire shapes (verified against `erts/emulator/beam/dist.c`):
+  `erts_dsig_send_link` -> `{DOP_LINK, Local, Remote}`;
+  `erts_dsig_send_exit2` -> `{DOP_EXIT2, From, To, Reason}` (NOT
+  link-propagated, no local bookkeeping);
+  `erts_dsig_send_unlink` -> `{DOP_UNLINK_ID, Id, Local, Remote}` (OTP-23.1+
+  async unlink-id protocol). Local-side bookkeeping mirrors OTP's
+  `bif.c::link_opt` (is_external_pid branch): `link/1` records the local link
+  half in `Process.links` AND the `(local, remote)` pair in the connection's
+  `dist_links` table (so the reverse `DOP_EXIT` fires on the linker's later
+  exit, and `noconnection` on nodedown); `unlink/1` keeps the link half until
+  the peer's `DOP_UNLINK_ID_ACK` arrives, removing the `dist_links` entry on
+  send. The inbound `DOP_UNLINK_ID_ACK` was also wired (it was previously
+  dropped on the `collect_dist_events` path): `collect_dist_events` ->
+  `DistEvent::UnlinkAck` -> `apply_events_to_table` / scheduler drain ->
+  `Signal::UnlinkAck`, which clears the initiator's link half (replay-safe on
+  the id; `erl_proc_sig_queue.c:6752`). Proof: `tests/outbound_exit_link.rs`
+  round-trips each outbound op through the shared codec and feeds the decoded
+  message back through the inbound handler, asserting the correct receiver
+  signal + UNLINK_ID_ACK reply. Residual: the unreachable-peer path delivers a
+  local `noconnection` link-exit for `link/1` (daemon-side) but leaves the inert
+  local link half in place; exit/2 to an unreachable peer is silently dropped
+  (OTP-equivalent best-effort, `exit/2` always returns `true`).
 
 - **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
   `DFLAG_FRAGMENTS`). DONE (#67).** erly-erldist now advertises

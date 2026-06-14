@@ -887,6 +887,26 @@ pub fn collect_dist_events(
         }
 
         // -------------------------------------------------------------------
+        // UNLINK_ID_ACK (op 36) -- the peer acknowledges a local-initiated
+        // unlink. `to` is OUR local initiator; the drain clears the link iff
+        // the id matches the pending `links_unlinking` entry.
+        //
+        // OTP: `dist.c case DOP_UNLINK_ID_ACK` -> `erts_proc_sig_send_unlink_ack`
+        // -> initiator removal at `erl_proc_sig_queue.c:6752`.
+        // -------------------------------------------------------------------
+        DistMessage::UnlinkIdAck { id, from, to } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return Ok(false); // stale pid: drop silently
+            };
+            inbox.push(DistEvent::UnlinkAck {
+                to: normalized_to.into(),
+                from: from.clone().into(),
+                id: *id,
+            });
+            Ok(true)
+        }
+
+        // -------------------------------------------------------------------
         // GROUP_LEADER (op 7) -- update a process's group leader.
         //
         // Wire shape: {7, LeaderPid, MemberPid}.
@@ -1481,6 +1501,21 @@ pub fn apply_events_to_table(
                     }
                 }
                 // Dead pid: silent drop, no ack.
+            }
+
+            DistEvent::UnlinkAck { to, from, id } => {
+                // Initiator-side: the peer acked our outbound DOP_UNLINK_ID.
+                // `Signal::UnlinkAck` drain removes `from` from `to`'s links
+                // iff `links_unlinking[from] == id` (replay-safe). `from` is
+                // `dreamvm_term::Pid`; `Signal::UnlinkAck.from` is the same.
+                let signal = Signal::UnlinkAck { from, id };
+                let key = to.into_inner();
+                if let Some(proc) = table.get_mut(&key) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
+                }
+                // Initiator gone: nothing to clear.
             }
 
             // SetGroupLeader -- DOP_GROUP_LEADER: update the member's GL.

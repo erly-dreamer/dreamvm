@@ -2149,6 +2149,40 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         return Ok(cached_atom!("true"));
     }
 
+    // Remote target: link to a process on another node. OTP `bif.c::link_opt`
+    // (the `is_external_pid` branch, line 263): create the LOCAL link half
+    // (`erts_link_external_tree_lookup_create`, ERTS_LNK_TYPE_DIST_PROC) on the
+    // caller, then send `{DOP_LINK, Local, Remote}` over the connection
+    // (`erts_dsig_send_link`). The local link half is what makes a later
+    // inbound `DOP_EXIT` (peer process death) propagate the EXIT to the caller,
+    // and what drives the local `noconnection` EXIT on nodedown.
+    //
+    // The BIF only sees `&mut ProcessTable`, so it records the local half here
+    // and parks a `PendingDistLink`; the daemon drains the queue, emits the
+    // wire frame, and records the `(local, remote)` pair in the connection's
+    // `dist_links` table (the reverse-`DOP_EXIT` source). If the peer is
+    // unreachable at drain time the daemon delivers an immediate local
+    // `noconnection` link-exit, matching OTP's
+    // `erts_proc_sig_send_link_exit_noconnection` (`bif.c:339`).
+    if target_erl.node() != table.local_node() {
+        if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            // Local link half: one-directional insert on the linker (the
+            // remote side records its half when it drains the DOP_LINK).
+            // A pending unlink to the same remote target is superseded by a
+            // fresh link (OTP `link_opt` clears `elnk->unlinking`).
+            caller_proc.links.insert(target_erl.clone());
+            caller_proc.links_unlinking.remove(&target_erl);
+        }
+        table
+            .pending_dist_links
+            .push(dreamvm_process::PendingDistLink {
+                target_node: target_erl.node().as_str().to_string(),
+                local: caller_erl.clone(),
+                remote: target_erl.clone(),
+            });
+        return Ok(cached_atom!("true"));
+    }
+
     // Dead target: deliver an immediate noproc exit signal to the caller.
     // OTP: `link_1` in `bif.c:424` calls `erts_proc_sig_send_link`; when the
     // target PID does not exist, a noproc exit signal is sent back to the
@@ -2381,6 +2415,42 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         return Ok(cached_atom!("true"));
     }
 
+    // Remote target: `unlink/1` of a process on another node uses the OTP-23.1+
+    // async unlink-id protocol. OTP `bif.c::unlink_1` (the `is_external_pid`
+    // branch) generates a fresh id, marks the link `unlinking`, and sends
+    // `{DOP_UNLINK_ID, Id, Local, Remote}` (`erts_dsig_send_unlink`). The link
+    // stays in the caller's `links` set until the matching inbound
+    // `DOP_UNLINK_ID_ACK` clears it (`Signal::UnlinkAck` drain), so an EXIT
+    // from the peer in the meantime still propagates.
+    //
+    // The BIF records the in-flight id in `links_unlinking` and parks a
+    // `PendingDistUnlink`; the daemon emits the wire frame and removes the
+    // `(local, remote)` pair from the connection's `dist_links` table (so the
+    // local linker's later exit no longer sends a reverse `DOP_EXIT` to a peer
+    // it has unlinked from). If the peer is unreachable the wire frame is
+    // dropped and no ack arrives; the link is then torn down by the eventual
+    // nodedown `noconnection` path, matching OTP.
+    if target_erl.node() != table.local_node() {
+        let id = {
+            let caller_proc = table
+                .get(&caller_erl)
+                .ok_or_else(Exception::badarg_no_interner)?;
+            caller_proc.next_unlink_id()
+        };
+        if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            caller_proc.links_unlinking.insert(target_erl.clone(), id);
+        }
+        table
+            .pending_dist_unlinks
+            .push(dreamvm_process::PendingDistUnlink {
+                target_node: target_erl.node().as_str().to_string(),
+                id,
+                local: caller_erl.clone(),
+                remote: target_erl.clone(),
+            });
+        return Ok(cached_atom!("true"));
+    }
+
     // Dead target: the ack will never come, so remove the link immediately on
     // the caller's side. OTP `bif.c::unlink_1` line 1232-1237: when
     // `erts_proc_sig_send_unlink` returns 0 (signal delivery failed because
@@ -2495,6 +2565,32 @@ pub fn do_exit_2(
     signal_wakeups: &mut Vec<ErlPid>,
 ) -> Result<Term, Exception> {
     let exit_reason = term_to_exit_reason(&reason_term);
+
+    // Remote target: `exit/2` to a process on another node sends a
+    // `DOP_EXIT2` (`{DOP_EXIT2, From, To, Reason}`) over the connection.
+    // OTP `bif.c::exit_2` (line 1862) routes an external pid through
+    // `erts_dsig_send_exit2` (`dist.c:1787`). The signal is NOT
+    // link-propagated and creates no local bookkeeping -- it is purely a
+    // one-directional exit signal. The reason term goes on the wire verbatim
+    // (`kill` keeps its kill semantics on the remote node's decode).
+    //
+    // The BIF parks a `PendingDistExit`; the daemon drains it, ETF-encodes the
+    // reason, and emits the wire frame. If the peer is unreachable the signal
+    // is silently dropped -- `exit/2` always returns `true` and remote
+    // delivery is best-effort (OTP drops the signal when the dist entry is not
+    // connected). A self-targeted exit cannot be remote (the caller is local),
+    // so the `normal_kills` quirk below never applies to this path.
+    if target.node() != table.local_node() {
+        table
+            .pending_dist_exits
+            .push(dreamvm_process::PendingDistExit {
+                target_node: target.node().as_str().to_string(),
+                from: caller.inner().clone(),
+                to: target.clone(),
+                reason: reason_term,
+            });
+        return Ok(cached_atom!("true"));
+    }
 
     // The exit/2 self-exit quirk: when a process sends an exit signal to
     // itself, OTP sets the ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS flag
@@ -9400,6 +9496,151 @@ mod tests {
             pt.get(&b_erl).unwrap().links.len(),
             1,
             "double link must produce a single entry on the target"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Outbound cross-node exit/link/unlink (Gate-1 gap):
+    // link/1, unlink/1, exit/2 to a REMOTE pid park a PendingDist* entry for
+    // the daemon to flush as DOP_LINK / DOP_UNLINK_ID / DOP_EXIT2, and
+    // maintain the local link-table half so a later peer death delivers EXIT.
+    // OTP: `bif.c::link_opt` (is_external_pid branch), `bif.c::unlink_1`,
+    // `bif.c::exit_2` -> `erts_dsig_send_{link,unlink,exit2}`.
+    // -----------------------------------------------------------------------
+
+    fn remote_pid(num: u32) -> erly_symbols::Pid {
+        let remote_node: erly_symbols::Atom = "n2@host".parse().unwrap();
+        erly_symbols::Pid::new(remote_node, num, 0, 1)
+    }
+
+    #[test]
+    fn link_remote_pid_records_local_half_and_queues_dop_link() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let remote = remote_pid(42);
+        let remote_term = Term::pid(Pid::new(remote.clone()));
+
+        let result = bif_link_inner(&a, remote_term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"), "link/1 returns true");
+
+        // Local link half recorded so an inbound DOP_EXIT propagates.
+        assert!(
+            pt.get(&a_erl).unwrap().links.contains(&remote),
+            "linker must record the remote pid in its local link set"
+        );
+
+        // Outbound DOP_LINK parked for the daemon to flush.
+        let pending = pt.take_pending_dist_links();
+        assert_eq!(pending.len(), 1, "one PendingDistLink must be queued");
+        assert_eq!(pending[0].local, a_erl);
+        assert_eq!(pending[0].remote, remote);
+        assert_eq!(pending[0].target_node, "n2@host");
+
+        // No local Signal::Link / wakeup -- the link half is on the wire.
+        assert_eq!(
+            pt.take_pending_wakeups().len(),
+            0,
+            "remote link must not wake a local target"
+        );
+    }
+
+    #[test]
+    fn exit_2_remote_pid_queues_dop_exit2() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let remote = remote_pid(43);
+        let reason = cached_atom!("kill");
+
+        let mut wakeups = Vec::new();
+        let result = do_exit_2(&a, &remote, reason, &mut pt, &mut wakeups).unwrap();
+        assert!(is_atom_named(&result, "true"), "exit/2 returns true");
+
+        // exit/2 is not link-propagated: no local bookkeeping.
+        assert!(
+            pt.get(&a_erl).unwrap().links.is_empty(),
+            "exit/2 must not create any link entry"
+        );
+        assert!(
+            wakeups.is_empty(),
+            "remote exit must not wake a local target"
+        );
+
+        let pending = pt.take_pending_dist_exits();
+        assert_eq!(pending.len(), 1, "one PendingDistExit must be queued");
+        assert_eq!(pending[0].from, a_erl);
+        assert_eq!(pending[0].to, remote);
+        assert_eq!(pending[0].target_node, "n2@host");
+        assert!(
+            is_atom_named(&pending[0].reason, "kill"),
+            "the exit reason must be carried verbatim for the wire"
+        );
+    }
+
+    #[test]
+    fn unlink_remote_pid_keeps_link_until_ack_and_queues_dop_unlink_id() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let remote = remote_pid(44);
+        let remote_term = Term::pid(Pid::new(remote.clone()));
+
+        // Establish the outbound link half first (as link/1 to a remote does).
+        bif_link_inner(&a, remote_term.clone(), &mut pt).unwrap();
+        let _ = pt.take_pending_dist_links();
+
+        let result = bif_unlink_inner(&a, remote_term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"), "unlink/1 returns true");
+
+        // Async protocol: the link stays until the UNLINK_ID_ACK clears it.
+        assert!(
+            pt.get(&a_erl).unwrap().links.contains(&remote),
+            "initiator keeps the remote link until the ack arrives"
+        );
+        let pending_id = pt
+            .get(&a_erl)
+            .unwrap()
+            .links_unlinking
+            .get(&remote)
+            .copied();
+        assert!(
+            pending_id.is_some(),
+            "initiator must record the in-flight unlink id"
+        );
+
+        let pending = pt.take_pending_dist_unlinks();
+        assert_eq!(pending.len(), 1, "one PendingDistUnlink must be queued");
+        assert_eq!(pending[0].local, a_erl);
+        assert_eq!(pending[0].remote, remote);
+        assert_eq!(pending[0].target_node, "n2@host");
+        assert_eq!(
+            Some(pending[0].id),
+            pending_id,
+            "the parked unlink id must match the links_unlinking entry"
+        );
+    }
+
+    #[test]
+    fn unlink_remote_pid_idempotent_while_pending() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let remote = remote_pid(45);
+        let remote_term = Term::pid(Pid::new(remote.clone()));
+
+        bif_link_inner(&a, remote_term.clone(), &mut pt).unwrap();
+        let _ = pt.take_pending_dist_links();
+
+        bif_unlink_inner(&a, remote_term.clone(), &mut pt).unwrap();
+        assert_eq!(pt.take_pending_dist_unlinks().len(), 1);
+
+        // Second unlink while the first is in flight: no additional frame.
+        bif_unlink_inner(&a, remote_term, &mut pt).unwrap();
+        assert_eq!(
+            pt.take_pending_dist_unlinks().len(),
+            0,
+            "a second unlink while one is pending must not queue another DOP_UNLINK_ID"
         );
     }
 

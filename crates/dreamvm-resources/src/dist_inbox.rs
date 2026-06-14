@@ -180,6 +180,21 @@ pub enum DistEvent {
         /// The OTP `UNLINK_ID` correlation id.
         id: u64,
     },
+    /// A remote node acknowledged a local-initiated unlink (OTP
+    /// `UNLINK_ID_ACK`). The local initiator (`to`) drains this as
+    /// `Signal::UnlinkAck`, which removes `from` from its `links` set iff the
+    /// `id` matches the pending `links_unlinking` entry.
+    ///
+    /// OTP reference: `dist.c` case `DOP_UNLINK_ID_ACK`; the initiator-side
+    /// removal is `erl_proc_sig_queue.c:6752`.
+    UnlinkAck {
+        /// The local pid that initiated the unlink (receives the ack).
+        to: ErlPid,
+        /// The remote pid that is acknowledging.
+        from: ErlPid,
+        /// The OTP `UNLINK_ID` correlation id being acknowledged.
+        id: u64,
+    },
     /// A remote process requested a monitor on a local pid.
     MonitorP {
         /// The local pid being monitored.

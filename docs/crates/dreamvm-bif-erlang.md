@@ -272,13 +272,25 @@ in `ProcessBifTable` bridge the interp dispatch path.
 - `erlang:link/1` -- establishes bidirectional link; pushes `Signal::Link`
   into target's signal queue. Dead target pushes `Signal::Exit { reason:
   noproc }` into caller's queue. OTP `bif.c:424` `link_1`.
-  `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK`.
+  `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK`. **Remote target
+  (cross-node, Gate-1 batch):** records the local link half in `Process.links`
+  and parks a `PendingDistLink` for the daemon to emit `{DOP_LINK, Local,
+  Remote}` + insert the connection's `dist_links` entry. OTP `bif.c::link_opt`
+  is_external_pid branch -> `erts_dsig_send_link`.
 - `erlang:unlink/1` -- removes link; pushes `Signal::Unlink`.
-  OTP `bif.c` `unlink_1`. `erl_proc_sig_queue.h:182`.
+  OTP `bif.c` `unlink_1`. `erl_proc_sig_queue.h:182`. **Remote target:** uses
+  the OTP-23.1+ async unlink-id protocol -- records the in-flight id in
+  `links_unlinking`, keeps the link half until the peer's `DOP_UNLINK_ID_ACK`
+  arrives, and parks a `PendingDistUnlink` for the daemon to emit
+  `{DOP_UNLINK_ID, Id, Local, Remote}`. OTP `bif.c::unlink_1` is_external_pid
+  branch -> `erts_dsig_send_unlink`.
 - `erlang:exit/2` -- pushes `Signal::Exit` into target's signal queue;
   adds target to `signal_wakeups`. `kill` atom -> `ExitReason::Kill`.
   OTP `bif.c` `exit_2`. `erl_proc_sig_queue.h:176` -- `ERTS_SIG_Q_OP_EXIT`.
-  `erl_proc_sig_queue.c:1762` -- EXIT message shape.
+  `erl_proc_sig_queue.c:1762` -- EXIT message shape. **Remote target:** parks a
+  `PendingDistExit` for the daemon to emit `{DOP_EXIT2, From, To, Reason}` (not
+  link-propagated, no local bookkeeping). OTP `bif.c::exit_2` ->
+  `erts_dsig_send_exit2`.
 - `erlang:monitor/2` -- generates fresh `Ref`; records monitor;
   pushes `Signal::Monitor`. Dead target delivers immediate DOWN (`noproc`).
   OTP `bif.c` `monitor_2`. `erl_proc_sig_queue.h:179`.
