@@ -143,9 +143,9 @@ What this crate adds on top of the codec:
 - All four methods (`nodename`, `get_state`, `get_net_ticktime`, `allowed`)
   work end-to-end against a real OTP node (realotp integration test).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
-  envelopes on drop, connection remains usable after a decoder error,
-  `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the
-  `Status::Unknown -> NodeDown` routing path is exercised).
+  envelopes on drop, connection remains usable after a BadRpc decode-path
+  error for every method, `MockAdapter::dropping_after_send` surfaces as
+  `NodeDown` (the `Status::Unknown -> NodeDown` routing path is exercised).
 - Reply-unwrapping tests cover the happy and malformed paths for each
   BIF.
 - `From<NetKernelError>` flattens each codec variant into the matching
@@ -173,8 +173,8 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
   `tests/reply_unwrapping.rs`): drive each blocking method through
   `erly_otp_harness::mock::MockAdapter` with canned replies; assert
-  lifecycle invariants and reply-shape envelopes. Pure decoder
-  edge-cases live next to the codec in
+  lifecycle invariants, reply-shape envelopes, and BadRpc recovery for
+  each method. Pure decoder edge-cases live next to the codec in
   `erly-net-kernel::tests::decoding`; this crate covers the
   live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`): self-skips when

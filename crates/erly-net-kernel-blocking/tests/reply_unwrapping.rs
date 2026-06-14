@@ -1,7 +1,7 @@
 //! Reply-unwrapping tests and live-only failure-path coverage.
 //!
 //! The live wrapper's encode -> send -> decode chain connects end-to-end
-//! for the three reply shapes. Per-decoder edge cases live in
+//! for each reply shape. Per-decoder edge cases live in
 //! `erly-net-kernel`'s `tests/decoding.rs`; drive-loop reentrancy and
 //! decode-error-recovery guarantees live in `tests/lifecycle.rs`. What
 //! stays here:

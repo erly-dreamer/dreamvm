@@ -20,8 +20,9 @@ pub(crate) use erly_net_kernel::{DistState, NetTicktime};
 
 /// A live connection to a remote BEAM node for querying `net_kernel` state.
 ///
-/// Wraps `net_kernel:nodename/0`, `net_kernel:get_state/0`, and
-/// `net_kernel:get_net_ticktime/0` via the BEAM distribution protocol.
+/// Wraps `net_kernel:nodename/0`, `net_kernel:get_state/0`,
+/// `net_kernel:get_net_ticktime/0`, and `net_kernel:allowed/0` via the
+/// BEAM distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
