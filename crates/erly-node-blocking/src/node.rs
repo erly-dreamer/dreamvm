@@ -292,6 +292,7 @@ pub struct Node {
 /// `Node` API ergonomic while letting an internal handle share access.
 pub(crate) struct NodeCore {
     name: NodeName,
+    name_atom: Atom,
     creation: u32,
     mode: NodeMode,
     peer_registry: PeerRegistry,
@@ -423,7 +424,7 @@ impl Node {
         let dflags = mode_dflags(config.mode);
         let node_atom = Atom::from_utf8(config.name.as_str().as_bytes())
             .expect("NodeName::parse already validated UTF-8");
-        let process_registry = ProcessRegistry::new(node_atom, config.creation);
+        let process_registry = ProcessRegistry::new(node_atom.clone(), config.creation);
         let pending_outbounds: Arc<Mutex<HashSet<NodeName>>> = Arc::new(Mutex::new(HashSet::new()));
         listener.set_accept_predicate(make_accept_predicate(
             config.name.clone(),
@@ -431,6 +432,7 @@ impl Node {
         ));
         let core = NodeCore {
             name: config.name.clone(),
+            name_atom: node_atom.clone(),
             creation: config.creation,
             mode: config.mode,
             peer_registry: PeerRegistry::new(),
@@ -3195,10 +3197,7 @@ impl NodeCore {
     /// `{init_connect, {Vsn, HisTag}, ...}` message.
     /// `my_tag` = a fresh term identifying this sync session.
     fn send_global_init_connect_ack(&mut self, peer: &NodeName, his_tag: Term, my_tag: Term) {
-        let our_node = Term::Atom(
-            Atom::from_utf8(self.name.as_str().as_bytes())
-                .expect("NodeName already validated UTF-8"),
-        );
+        let our_node = Term::Atom(self.name_atom.clone());
         let ack_atom = Atom::known("init_connect_ack");
         let global_ns_atom = Atom::known("global_name_server");
         // Message: bare {init_connect_ack, OurNode, HisTag, MyTag} -- no
@@ -3219,10 +3218,7 @@ impl NodeCore {
     /// Send `{in_sync, OurNode, true}` as a gen_cast to `global_name_server`
     /// on `peer`.
     fn send_global_in_sync(&mut self, peer: &NodeName) {
-        let our_node = Term::Atom(
-            Atom::from_utf8(self.name.as_str().as_bytes())
-                .expect("NodeName already validated UTF-8"),
-        );
+        let our_node = Term::Atom(self.name_atom.clone());
         let gen_cast_atom = Atom::known("$gen_cast");
         let in_sync_atom = Atom::known("in_sync");
         let global_ns_atom = Atom::known("global_name_server");
@@ -3484,10 +3480,7 @@ impl NodeCore {
                             }
                             (erly_symbols::MonitorTarget::Name(a), None) => Term::Tuple(vec![
                                 Term::Atom(a.clone()),
-                                Term::Atom(
-                                    Atom::from_utf8(self.name.as_str().as_bytes())
-                                        .expect("NodeName already validated UTF-8"),
-                                ),
+                                Term::Atom(self.name_atom.clone()),
                             ]),
                         };
                         Some(Term::Tuple(vec![Term::Atom(process_atom), target_term]))
@@ -4004,9 +3997,7 @@ impl NodeCore {
 
     /// Check whether `pid` was issued by this node (same node atom + creation).
     pub(crate) fn is_local_pid(&self, pid: &Pid) -> bool {
-        let node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
-            .expect("NodeName already validated UTF-8");
-        pid.node() == &node_atom && pid.creation() == self.creation
+        pid.node() == &self.name_atom && pid.creation() == self.creation
     }
 
     /// Whether `pid` is locally known to this node, by any means.
