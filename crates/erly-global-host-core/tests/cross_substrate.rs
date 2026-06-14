@@ -89,6 +89,44 @@ fn dead_local_pid_is_free_over_foreign_substrate() {
     assert_eq!(global.whereis_name(&stub, &name("svc")), Some(pid2));
 }
 
+/// OTP eagerly removes dead pids from `global_pid_names`, so `check_dupname`
+/// no longer blocks a dead local pid from registering the same or another
+/// name. This host keeps stale entries lazily, but the duplicate-pid gate must
+/// still ignore those dead local entries.
+#[test]
+fn dead_local_pid_does_not_trigger_duplicate_pid_gate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("svc"), pid.clone(), &stub)
+        .expect("register");
+
+    stub.terminate_local(&pid);
+    assert!(
+        global.whereis_name(&stub, &name("svc")).is_none(),
+        "the stale name must read as unavailable"
+    );
+
+    global
+        .register_name(name("svc"), pid.clone(), &stub)
+        .expect("the dead pid may re-register the same stale name");
+    global
+        .register_name(name("other"), pid.clone(), &stub)
+        .expect("the dead pid may register a different name");
+
+    assert_eq!(
+        global.registered_count(),
+        2,
+        "lazy cleanup leaves raw stale entries until overwritten or unregistered"
+    );
+    assert!(
+        global.whereis_name(&stub, &name("other")).is_none(),
+        "the new dead-pid registration is also hidden by liveness checks"
+    );
+}
+
 /// A non-local (remote) pid is returned by whereis WITHOUT a local liveness
 /// check -- proving the `is_local_pid` / `is_process_alive` interplay over the
 /// foreign substrate (the owning node is authoritative for remote liveness, so

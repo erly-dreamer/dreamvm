@@ -74,7 +74,8 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   has died is treated as free and overwritten, mirroring OTP's
   `where(Name) =:= undefined` gate (`global.erl:454-456`,
   `global.erl:2070-2082`). Takes `&S` for the liveness check
-  (`is_process_alive`).
+  (`is_process_alive`). The duplicate-pid check also ignores stale entries
+  for dead local pids, matching OTP's eager cleanup of `global_pid_names`.
 - `unregister_name(name: &Term)`
   -- remove a name. **Idempotent**: a no-op whether or not the name was
   registered, matching OTP `global:unregister_name/1`
@@ -233,7 +234,7 @@ local registry; no shared state, no thread-ownership model.
 - `global_multi_name_action = allow` escape hatch via
   `new_allowing_multi_name`.
 - `GlobalHostError<E>` generic over substrate error.
-- 6-test cross-substrate suite over `StubSubstrate`
+- 7-test cross-substrate suite over `StubSubstrate`
   (`tests/cross_substrate.rs`).
 
 ---

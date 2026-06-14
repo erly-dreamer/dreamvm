@@ -135,6 +135,7 @@ impl GlobalHost {
         }
         if !self.allow_multi_name
             && let Some((existing_name, _)) = self.registry.iter().find(|(_, v)| **v == pid)
+            && substrate.is_process_alive(&pid)
         {
             return Err(GlobalHostError::PidAlreadyRegistered {
                 pid,
