@@ -1557,7 +1557,15 @@ async fn run_node(
     // same `--vm-args` file + inline forward-compat tokens that feed the
     // code-path assembly drive this; reusing the same source keeps the
     // two surfaces in lockstep.
-    configure_init_args(&mut scheduler, &args, effective_vm_args)?;
+    // B-DIST: DREAM owns native distribution exactly when a node name resolved
+    // (the `let Some(node_name) = config.node` branch below brings up the native
+    // `DreamNode` acceptor + EPMD). When it does, withhold `-name`/`-sname`/
+    // `-proto_dist` from the OTP init args so `erl_distribution:start_link/0`
+    // returns `ignore` and OTP's `net_kernel` (which hits the deliberate
+    // `prim_inet` `eafnosupport` stub) never starts. This mirrors the
+    // `daemon --name` path, where the clap flag never reaches the BEAM init args.
+    let native_dist_owns = config.node.is_some();
+    configure_init_args(&mut scheduler, &args, effective_vm_args, native_dist_owns)?;
 
     // Parse `+`-prefixed VM-capacity flags from the same vm.args / erl_flags
     // sources and apply them to the scheduler. Unrecognised flags are
@@ -1901,6 +1909,22 @@ async fn run_node(
             drive_scheduler_until_signal(scheduler, scheduler_count, args.shutdown_time).await;
         daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
+    };
+
+    // B-DIST: qualify a bare node name (`-sname x` / a short `--name x`) into the
+    // `name@host` form the native `DreamNode` requires. OTP's `net_kernel`
+    // qualifies a short `-sname` name with the local short hostname and a long
+    // `-name` name with the FQDN (`lib/kernel/src/net_kernel.erl::create_name/3`
+    // via `inet:gethostname/0`). The daemon's `--name dnode@host` path is already
+    // fully qualified, so this is a no-op there; only the erl-mode `-sname`/short
+    // path needs it. A name that already contains `@` is left untouched.
+    let node_name = if node_name.contains('@') {
+        node_name
+    } else {
+        let host = local_hostname_for_node(&args.erl_flags);
+        let qualified = format!("{node_name}@{host}");
+        daemon_note!("dreamvm daemon: qualified node name {node_name} -> {qualified}");
+        qualified
     };
 
     // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
@@ -2556,16 +2580,105 @@ fn resolve_boot_value(value: &str) -> Option<PathBuf> {
 /// configured" path. The daemon emits a single warning at startup so the
 /// operator knows auto-restart is disabled for this session.
 ///
+/// B-DIST: resolve the host part for qualifying a bare `-sname`/`-name` node
+/// name into the `name@host` form the native `DreamNode` requires.
+///
+/// OTP's `net_kernel` qualifies a short `-sname` name with the local *short*
+/// hostname and a long `-name` name with the host's *fully-qualified* domain
+/// name, both derived from `inet:gethostname/0` (`gethostname(2)`) plus, for
+/// long names, the resolver's domain (`lib/kernel/src/net_kernel.erl` /
+/// `inet_config`). DREAM mirrors the short-name case faithfully; the long-name
+/// case uses the same hostname (no `inet`-driver resolver is wired in the
+/// native dist path -- the box's `/proc` hostname is the resolvable identity),
+/// so a `-name` on a single host with no DNS domain qualifies identically to
+/// `-sname`. This is the OTP-observable behaviour on a domain-less host.
+///
+/// Source precedence for the hostname (all short-name-faithful):
+/// 1. `/proc/sys/kernel/hostname` -- the Linux kernel's live hostname, exactly
+///    what `gethostname(2)` (and thus `inet:gethostname/0`) returns.
+/// 2. `$HOSTNAME` -- the shell-exported fallback when `/proc` is unreadable.
+/// 3. `"localhost"` -- a last-resort sentinel so a node always gets a valid
+///    `name@host` rather than failing to start.
+///
+/// The leading whitespace/newline `/proc` appends is trimmed.
+fn local_hostname_for_node(erl_flags: &[String]) -> String {
+    // `-name` (longnames) vs `-sname` (shortnames): currently both resolve to
+    // the same `/proc` hostname on a domain-less host, but the flag is inspected
+    // so the long-name branch is an explicit, faithful seam if a resolver-driven
+    // FQDN is ever wired in. (OTP: `net_kernel` long names append the domain.)
+    let _long_names = erl_flags.iter().any(|f| f == "-name");
+
+    let from_proc = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(h) = from_proc {
+        return h;
+    }
+    if let Some(h) = std::env::var_os("HOSTNAME") {
+        let h = h.to_string_lossy().trim().to_string();
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    "localhost".to_string()
+}
+
 /// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
+///
+/// ## `-name` / `-sname` withheld when DREAM owns distribution (B-DIST)
+///
+/// `native_dist_owns` is `true` whenever DREAM is going to bring up its own
+/// native Rust distribution (the `SupervisedNetKernelHost`/`DreamNode` acceptor
+/// plus EPMD registration in `run_node`), which is exactly when a node name
+/// resolved (`config.node.is_some()`). In that case the `-name`/`-sname` flags
+/// (and the now-orphaned `-proto_dist`) are withheld from `init_args`.
+///
+/// OTP's `kernel_sup` runs `erl_distribution:start_link/0`, which does
+/// `do_start_link([{sname,shortnames},{name,longnames}])` -- reading
+/// `init:get_argument(sname)` then `(name)`. When neither is present it returns
+/// `ignore`, so the whole `net_sup` tree (auth, the epmd client, and crucially
+/// `net_kernel`) is never started. `net_kernel:init/1` is what calls
+/// `prim_inet:open/3` -- which DREAM deliberately stubs to `{error, eafnosupport}`
+/// (a kernel `on_load` stub, since DREAM serves sockets natively, not via the
+/// `inet` port driver). Leaving `-sname` in the init args therefore boots OTP's
+/// `net_kernel`, which hits that stub, fails with `nodistribution`, and crashes
+/// the kernel application before any distributed tool (Common Test, any
+/// `-sname`/`-name` launcher) runs.
+///
+/// Withholding the flags mirrors exactly what the `daemon --name` path already
+/// does implicitly: a `--name`/`--sname` clap flag is threaded into
+/// `config.node` (and the native `DreamNode`) but NEVER reaches the BEAM init
+/// args, so OTP's `erl_distribution:start_link/0` returns `ignore` and DREAM's
+/// native distribution is the sole transport. `erlang:is_alive/0`, `node/0`,
+/// and EPMD registration are answered by the native path (`seed_node_alive`,
+/// `seed_live_node`, `DreamNode::with_epmd` in `run_node`), so the observable
+/// boot state (alive, correct node name, EPMD-registered) matches OTP.
+///
+/// References: `lib/kernel/src/erl_distribution.erl:37-38,110-132` (the
+/// `init:get_argument(sname|name)` -> `ignore` path),
+/// `lib/kernel/src/net_kernel.erl` (`prim_inet:open` via `inet_tcp_dist`).
 fn configure_init_args(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    native_dist_owns: bool,
 ) -> Result<(), DaemonError> {
     use erly_config::parse_vm_args;
 
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+
+    // B-DIST: when DREAM owns native distribution, withhold the dist-trigger
+    // flags from the OTP init args so `erl_distribution:start_link/0` returns
+    // `ignore` and OTP's `net_kernel` (which hits the deliberate `prim_inet`
+    // `eafnosupport` stub) never starts. The node name still reaches the native
+    // path via `config.node`. See the function-level doc for the full rationale
+    // and OTP references. `-proto_dist` is only meaningful alongside a node name,
+    // so it is withheld in lockstep -- a lone `-proto_dist` would otherwise be a
+    // dead flag once the dist trigger is removed.
+    let withhold_dist_flag =
+        |name: &str| native_dist_owns && matches!(name, "-name" | "-sname" | "-proto_dist");
     // Plain arguments from `-extra` occurrences, accumulated in source order.
     //
     // OTP semantics (`init.erl:parse_boot_args/1`): when `-extra` is
@@ -2586,6 +2699,8 @@ fn configure_init_args(
                 heart_seen = true;
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
+            } else if withhold_dist_flag(&flag.name) {
+                // B-DIST: dropped so OTP's net_kernel does not start.
             } else {
                 pairs.push((flag.name.clone(), flag.args.clone()));
             }
@@ -2600,6 +2715,8 @@ fn configure_init_args(
                 heart_seen = true;
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
+            } else if withhold_dist_flag(&flag.name) {
+                // B-DIST: dropped so OTP's net_kernel does not start.
             } else {
                 pairs.push((flag.name.clone(), flag.args.clone()));
             }
@@ -7465,7 +7582,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -7513,7 +7630,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert!(
@@ -7531,7 +7648,7 @@ mod tests {
         args.shell = true;
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert!(
@@ -7544,6 +7661,73 @@ mod tests {
 
     fn flags(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    // -- configure_init_args: B-DIST dist-flag withholding --------------------
+    //
+    // When DREAM owns native distribution (`native_dist_owns = true`, i.e. a
+    // node name resolved), `-name`/`-sname`/`-proto_dist` must NOT reach the OTP
+    // init args -- otherwise `erl_distribution:start_link/0` reads
+    // `init:get_argument(sname|name)`, starts OTP's `net_kernel`, and that hits
+    // the deliberate `prim_inet` `eafnosupport` stub, crashing the kernel app.
+    // See `configure_init_args`'s doc + `erl_distribution.erl:37-38,110-132`.
+
+    /// With `native_dist_owns = true`, the `-sname` flag is withheld from the
+    /// init args so OTP's `erl_distribution:start_link/0` returns `ignore` and
+    /// `net_kernel` never starts.
+    #[test]
+    fn configure_init_args_withholds_sname_when_native_dist_owns() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-sname", "dreamtest", "-proto_dist", "inet_tcp"]);
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None, true)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        assert!(
+            init_args.get("sname").is_none(),
+            "-sname must be withheld from init args when DREAM owns native dist"
+        );
+        assert!(
+            init_args.get("proto_dist").is_none(),
+            "-proto_dist must be withheld in lockstep with the dist trigger"
+        );
+    }
+
+    /// With `native_dist_owns = true`, a long `-name` is withheld the same way.
+    #[test]
+    fn configure_init_args_withholds_name_when_native_dist_owns() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-name", "dreamtest@127.0.0.1"]);
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None, true)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert!(
+            sched.init_args().get("name").is_none(),
+            "-name must be withheld from init args when DREAM owns native dist"
+        );
+    }
+
+    /// With `native_dist_owns = false` (no node name -- non-distributed boot),
+    /// `-sname` is left untouched in the init args so behaviour is unchanged for
+    /// any path that does not bring up native distribution.
+    #[test]
+    fn configure_init_args_keeps_sname_when_native_dist_not_owned() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-sname", "dreamtest"]);
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None, false)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        let occ = init_args
+            .get("sname")
+            .expect("-sname must be preserved when DREAM does not own native dist");
+        assert_eq!(occ[0], vec!["dreamtest".to_string()]);
     }
 
     /// Bare `erl` (no flags) opens a shell, exactly like OTP.
@@ -7665,7 +7849,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -7694,7 +7878,7 @@ mod tests {
         args.erl_flags = vec!["-progname".to_string(), "my_runner".to_string()];
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -7742,7 +7926,7 @@ mod tests {
         args.erl_flags = vec!["-remsh".to_string(), "target@host".to_string()];
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -7785,7 +7969,7 @@ mod tests {
             "arg1".to_string(),
         ];
         let mut sched = test_scheduler();
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -7809,7 +7993,7 @@ mod tests {
     fn configure_init_args_plain_arguments_empty_when_no_extra_flag() {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
-        configure_init_args(&mut sched, &args, None)
+        configure_init_args(&mut sched, &args, None, false)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();

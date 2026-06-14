@@ -860,7 +860,8 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   with the `ct_run.c` `-config`->`-ct_config` rename pass, no `-boot`;
   chunks DT-CT-1 launcher (DONE: `ct_run_erl_flags` + basename/subcommand
   dispatch + flag-rename pass, 9 unit tests; the empirical run found the
-  B-DIST blocker -- see §10) -> DT-CT-2 MVP differential vs prebuilt suite
+  B-DIST blocker, now RESOLVED -- CT boots distributed via native dist,
+  next gate is B-CT-AC; see §10) -> DT-CT-2 MVP differential vs prebuilt suite
   (one pass + one fail, summary `{Ok,Failed,{US,AS}}` + exit code) ->
   DT-CT-3 log/HTML sanity -> DT-CT-4 runtime suite compile (shares the
   `compile:file` compiler-on-source prereq with typer DT-5 / dialyzer
@@ -2078,38 +2079,60 @@ C BEAM and run both ways:
   Exit 0 (the programmatic API; the `ct_run` exit-code contract is
   `1` for failed cases via `halt(ExitStatus)`).
 - **DREAM:** the launcher fires, flags reach `init:get_arguments/0`,
-  `ct_run`/`common_test` modules auto-load -- then **distribution
-  boot fails before CT starts** (the headline blocker, B-DIST below).
+  `ct_run`/`common_test` modules auto-load, **distribution now boots via
+  DREAM's native dist** (B-DIST RESOLVED, below), and
+  `Common Test v1.31 starting` prints -- CT then hits a NEW downstream
+  blocker, B-CT-AC below.
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
-- **B-DIST (HARD BLOCKER, the headline; crate: `dreamvm-bif-inet` +
-  `dreamvm-cli`/`dreamvm-distribution` dist-boot wiring).** `ct_run`
-  always boots `-sname ct`. The `run_as_erl` no-`-boot` distributed
-  path lets OTP's *stock* `net_kernel`/`erl_distribution` run as BEAM
-  processes; OTP's `inet_tcp_dist:listen/2` calls `prim_inet:open/3`,
-  which DREAM **stubs to `{error, eafnosupport}`** (a deliberate
-  kernel-on_load stub: `dreamvm-bif-inet/src/dispatch.rs:71-87`,
-  "DREAM creates sockets via native BIFs, not the port driver").
-  Result: first line `Protocol 'inet_tcp': register/listen error:
-  eafnosupport` -> `net_kernel:init` exits -> `net_sup` start_error
-  `{'EXIT',nodistribution}` -> `kernel` app crashes ->
-  `application:ensure_all_started(kernel)` returns `returned_error`.
-  CT never starts. **Repro:** `ct_run -no_auto_compile -dir suites
-  -suite trivial_SUITE -logdir logs -pa suites` (or equivalently
-  `erl -sname X -boot start` on DREAM via `run_as_erl`). **Contrast:**
-  `dream daemon --name X` brings dist up via DREAM's *native* Rust
-  `dreamvm-distribution` acceptor (no `prim_inet`) and works; C BEAM
-  `erl -sname X` works in the same sandbox. **The fix is NOT in the
-  launcher:** the `run_as_erl` distributed boot must install DREAM's
-  native distribution (the `dreamvm-host-runtime::SupervisedNetKernelHost`
-  / `DreamNode` seam the daemon uses) instead of letting OTP's stock
-  `net_kernel` reach the `prim_inet` stub -- OR `prim_inet:open` must
-  bridge to the native socket layer for the dist-listen case. This is
-  the same "OTP `net_kernel` vs DREAM native dist" seam the daemon
-  resolves; `ct_run` is the first launcher to need it because it is the
-  first launcher that mandates `-sname`. **This blocker gates the
-  entire CT empirical loop** (DT-CT-2..6 all run distributed).
+- **B-DIST (RESOLVED 2026-06-14; crate: `dreamvm-cli` erl-mode dist-boot
+  wiring).** `ct_run` (and any `-sname`/`-name` erl-mode tool) always
+  boots distributed. The old `run_as_erl` path left `-sname`/`-name` in
+  the OTP init args, so OTP's *stock* `net_kernel`/`erl_distribution`
+  started as BEAM processes; `inet_tcp_dist:listen/2` ->
+  `prim_inet:open/3`, which DREAM **stubs to `{error, eafnosupport}`** (a
+  deliberate kernel-`on_load` stub: `dreamvm-bif-inet/src/dispatch.rs`,
+  "DREAM creates sockets via native BIFs, not the port driver") -> first
+  line `Protocol 'inet_tcp': register/listen error: eafnosupport` ->
+  `net_kernel:init` exits -> `net_sup` `{'EXIT',nodistribution}` ->
+  `kernel` app crashes in `ensure_all_started(kernel)`. CT never started.
+  **Fix (the daemon-path mirror):** on the erl-mode `-sname`/`-name` path,
+  `configure_init_args` now **withholds** `-name`/`-sname`/`-proto_dist`
+  from the OTP init args whenever DREAM owns native dist
+  (`config.node.is_some()`), so OTP's `erl_distribution:start_link/0`
+  reads `init:get_argument(sname|name)` as absent and returns `ignore` --
+  `net_sup`/`net_kernel` never start, the `prim_inet` stub is never
+  reached. DREAM's native dist (the `SupervisedNetKernelHost`/`DreamNode`
+  acceptor + EPMD the daemon uses) provides distribution instead. This is
+  exactly what `daemon --name X` already did implicitly (the clap flag
+  never reaches the BEAM init args). `run_node` additionally qualifies a
+  bare short name (`-sname x` -> `x@<hostname>`) into the `name@host`
+  `DreamNode` requires (via `local_hostname_for_node`, the
+  `/proc/sys/kernel/hostname` / `gethostname(2)` value). OTP refs:
+  `lib/kernel/src/erl_distribution.erl:37-38,110-132`. **Verified live:**
+  `dream -sname dreamtest` -> qualifies `dreamtest@<host>`, registers with
+  EPMD (`epmd -names` shows it), stays alive, no `eafnosupport`;
+  `dream ct_run ...` -> `Common Test v1.31 starting`. Non-dist paths
+  (`dream -eval`, `dream erlc`, no `-sname`) stay `nonode@nohost`
+  unchanged; the `daemon --name dnode@host` path is unaffected (already
+  `@`-qualified). 3 new unit tests (`configure_init_args_withholds_*` /
+  `_keeps_sname_*`) cover the init-arg withholding. See
+  `docs/crates/dreamvm-cli.md` **## erl-mode native distribution (B-DIST)**.
+- **B-CT-AC (NEW, surfaced past B-DIST; crate: `dreamvm-sched`/interp
+  application_controller).** With dist up, `ct_run` boots distributed,
+  `ct_run:script_start/0` runs, `Common Test v1.31 starting` prints, and
+  the Eshell comes up -- then CT crashes with
+  `{timeout,{gen_server,call,[application_controller,{unset_env,common_test,decrypt,[]}]}}`.
+  CT's `script_start` calls `application:unset_env(common_test, decrypt)`,
+  which `gen_server:call`s the `application_controller`; the call times
+  out (5s default). The AC either is not answering `{unset_env, App, Key}`
+  or the call never reaches it in this boot shape. **Repro:**
+  `cd <suitedir> && dream ct_run -dir suites -suite trivial_SUITE -logdir
+  logs -no_auto_compile` (a trivial 1-case suite reproduces it; exit 2,
+  "Test run crashed"). This is the next CT gate -- distinct from the
+  `-run` drain race below and from any dist concern. **This blocker now
+  gates the CT empirical loop** (DT-CT-2..6).
 - **B-RUN-DRAIN (SECONDARY; crate: `dreamvm-cli` boot driver / sched).**
   Even bypassing dist (non-distributed `erl -boot no_dot_erlang -pa
   suites -run ctdriver go`, where `ctdriver:go/0` calls
@@ -2135,15 +2158,16 @@ C BEAM and run both ways:
   expressions.
 
 The previously-named blocker (Chain A `file_server_2` for the full
-ct_log path) is now downstream of B-DIST -- the log/HTML output
-(DT-CT-3, GAP-2) is unreachable until distribution boots. file_server_2
+ct_log path) is downstream of CT actually running -- the log/HTML output
+(DT-CT-3, GAP-2) is unreachable until CT gets past B-CT-AC. file_server_2
 IS already installed on the daemon path (observed in the non-dist run
 above as a live `file_server_2` host pid), so the log-write substrate
-is likely ready once B-DIST clears.
+is likely ready once CT runs.
 
-Trigger: B-DIST (native dist on the `run_as_erl -sname` boot path) is
-the gating fix; DT-CT-2 (the MVP differential) runs as soon as a
-distributed `ct_run` boots.
+Trigger: B-DIST is RESOLVED (native dist on the erl-mode `-sname`/`-name`
+boot path). The new gating fix is B-CT-AC (the `application_controller`
+`unset_env` timeout); DT-CT-2 (the MVP differential) runs as soon as a
+distributed `ct_run` gets past it.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

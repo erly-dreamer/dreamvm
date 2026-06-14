@@ -523,9 +523,13 @@ surface is still future work.
     `-logdir`, `-no_auto_compile`, `-pa`, ...) land as ordinary `erl` flags
     so they reach `init:get_arguments/0` where `ct_run:script_start/0`
     reads them. The launcher is GREEN (basename + `dream ct_run`
-    subcommand both fire, flag-rename verified by unit tests); CT itself
-    is blocked one step downstream by the OTP-stock-`net_kernel` dist-boot
-    gap -- see `docs/process/backlog.md` §10.
+    subcommand both fire, flag-rename verified by unit tests). The
+    OTP-stock-`net_kernel` dist-boot gap (B-DIST) that previously crashed
+    CT before it started is RESOLVED -- `ct_run` now boots distributed via
+    DREAM's native dist (see **## erl-mode native distribution (B-DIST)**
+    below) and `Common Test v1.31` starts. CT itself is now blocked one
+    step further downstream (an `application_controller` `unset_env`
+    `gen_server:call` timeout, B-CT-AC) -- see `docs/process/backlog.md` §10.
   - `dialyzer` -- dedicated launcher (`dialyzer_erl_flags`): prepends
     `-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra`.
   - `typer` -- dedicated launcher (`typer_erl_flags`): prepends `-noinput
@@ -555,6 +559,51 @@ surface is still future work.
   blockers for a full `gleam run` (escript module loading, `-eval`
   dispatch, `-boot` script with OTP lib paths) are the pre-existing
   deferred items listed below.
+
+- **erl-mode native distribution (B-DIST, v0.6).** Any `erl`-mode boot
+  with `-sname`/`-name` (a bare `dream -sname x`, `dream ct_run`, or any
+  `-sname`/`-name` OTP tool) brings up distribution via DREAM's **native**
+  Rust path -- the same `SupervisedNetKernelHost`/`DreamNode` acceptor +
+  EPMD registration the `daemon --name` path uses -- NOT OTP's stock
+  `net_kernel`.
+
+  The wiring lives in two spots in `daemon_cmd.rs`, both keyed off
+  "DREAM owns native distribution" (`config.node.is_some()`, which is also
+  the `run_node` branch that brings up the native `DreamNode`):
+
+  - `configure_init_args(..., native_dist_owns)` **withholds**
+    `-name`/`-sname`/`-proto_dist` from the OTP init args when native dist
+    owns the node. OTP's `kernel_sup` runs `erl_distribution:start_link/0`,
+    which does `do_start_link([{sname,shortnames},{name,longnames}])` --
+    reading `init:get_argument(sname)` then `(name)`. With neither present
+    it returns `ignore`, so the `net_sup` tree (and thus `net_kernel`) is
+    never started. `net_kernel:init/1` is what reaches
+    `prim_inet:open/3`, which DREAM deliberately stubs to
+    `{error, eafnosupport}` (a kernel `on_load` stub, since DREAM serves
+    sockets natively). Leaving `-sname` in the init args would boot OTP's
+    `net_kernel`, hit that stub, fail with `nodistribution`, and crash the
+    kernel application before any distributed tool runs. This mirrors
+    exactly what `daemon --name` does implicitly -- a clap `--name` flag
+    never reaches the BEAM init args. OTP refs:
+    `lib/kernel/src/erl_distribution.erl:37-38,110-132`.
+  - `run_node` qualifies a bare node name (a short `-sname x` projects
+    `config.node = "x"`) into the `name@host` form `DreamNode` requires,
+    via `local_hostname_for_node` (reads `/proc/sys/kernel/hostname`, the
+    `gethostname(2)` value `inet:gethostname/0` returns, with `$HOSTNAME`
+    then `localhost` fallbacks). A name that already carries `@` (the
+    `daemon --name dnode@host` path) is left untouched. OTP qualifies a
+    short `-sname` name with the local short hostname; the long-name
+    `-name` case uses the same hostname (no resolver-driven FQDN is wired
+    in the native path -- identical on a domain-less host).
+
+  `erlang:is_alive/0` -> `true`, `node/0` -> the qualified `name@host`,
+  and EPMD registration are all answered by the native path
+  (`seed_node_alive`/`seed_live_node` + `DreamNode::with_epmd` in
+  `run_node`), so the observable boot state matches an OTP distributed
+  node. Verified live: `dream -sname x` registers with EPMD
+  (`epmd -names` shows the node) and stays alive; `dream ct_run` reaches
+  `Common Test v1.31 starting`. A plain `dream -eval` / `dream erlc`
+  (no `-sname`) stays non-distributed (`nonode@nohost`) unchanged.
 
 - **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1, v0.6 #cc-1).** Operator probe
   surface. For `ping` and `nodes`, brings up a transient hidden prober node and
