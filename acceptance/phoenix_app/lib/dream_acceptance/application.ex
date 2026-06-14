@@ -18,6 +18,9 @@ defmodule DreamAcceptance.Application do
   def start(_type, _args) do
     children = [
       {Phoenix.PubSub, name: DreamAcceptance.PubSub},
+      # Telemetry hit counter -- starts before the endpoint so its handler is
+      # attached before any request can emit the feature event.
+      DreamAcceptance.FeatureMetrics,
       DreamAcceptanceWeb.Presence,
       DreamAcceptanceWeb.Endpoint
     ]

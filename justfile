@@ -133,3 +133,6 @@ acceptance:
     cargo build --release -p dreamvm-cli
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1
     cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1

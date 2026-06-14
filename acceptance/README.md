@@ -42,6 +42,21 @@ cluster-acceptance gate covers:
   Asserted by `g1b_presence_diff_crosses_nodes`. PageLive's
   user_id embeds `node()` so cluster-unique identity does not
   collapse during Presence merge.
+- **Phoenix.Channel** (`PingChannel` on `/socket`) -- raw-WS join +
+  event round-trip. Asserted by `channels.rs`.
+- **Plain JSON API** (`FeatureController`, `/api/feature` +
+  `/api/echo` + `/api/boom`) -- a non-LiveView Plug path that
+  exercises the Plug pipeline + Phoenix.Router, **Jason** encode +
+  decode, **Telemetry** (a boot-attached handler counts
+  `[:dream_acceptance, :feature, :hit]` via `FeatureMetrics`),
+  **Task** async/await, **DateTime/Calendar**, and the **crash /
+  500** path. Asserted by `phoenix_features.rs`, differentially vs
+  C BEAM (OTP 29.0.1). The JSON shape is byte-identical on both VMs.
+- **HTTP/2 over TLS** -- `http2.rs` proves server-side ALPN
+  negotiates `h2` end-to-end. The HTTP/2 *request* path is a
+  documented pending state (a `dreamvm-interp` sub-byte `bs_match`
+  bug; see `docs/process/backlog.md`); the test auto-tightens to a
+  hard HTTP/2-200 assertion once that interp bug is fixed.
 
 The app is intentionally minimal: no Ecto / database, no
 authentication. The point is to drive the BEAM substrate, not

@@ -1,0 +1,216 @@
+//! Phoenix / Elixir runtime-feature acceptance test.
+//!
+//! Drives an ordinary (non-LiveView) Plug/Phoenix JSON API on a single
+//! dist-less DREAM daemon and differentially confirms a cluster of common
+//! Phoenix/Elixir runtime features against C BEAM (OTP 29.0.1). Every feature
+//! below produces the identical JSON shape on C BEAM (captured in this test's
+//! assertions):
+//!
+//!   * **Plug pipeline + Phoenix.Router** -- a plain `GET /api/feature` and
+//!     `POST /api/echo` routed through the `:api` pipeline (no LiveView state
+//!     machine). Proves `Plug.Parsers`, content negotiation, and the
+//!     `Phoenix.Controller` dispatch path.
+//!   * **JSON encoding (Jason / `:json_library`)** -- the responses are
+//!     `Jason`-encoded; `POST /api/echo` round-trips a posted JSON body,
+//!     proving `Jason.decode` (in `Plug.Parsers`) + `Jason.encode` both work.
+//!   * **Telemetry** -- the controller emits `[:dream_acceptance, :feature,
+//!     :hit]`; a handler attached at app boot increments a counter that is
+//!     returned in the body. A non-zero `telemetry_hits` proves
+//!     `:telemetry.attach/4` + `:telemetry.execute/3` + handler dispatch.
+//!   * **Task** -- `Task.async/1` + `Task.await/1` computes `task_sum`
+//!     (1..100 = 5050) off the request process.
+//!   * **DateTime / Calendar** -- `DateTime.utc_now/0`, `.year`, and
+//!     `DateTime.to_iso8601/1` (length 27) prove the time BIFs + calendar
+//!     pure path.
+//!
+//! These all run over the HTTP/1.1-over-TLS path, which is the proven Phoenix
+//! request path on DREAM (the HTTP/2 path is tracked separately in
+//! `http2.rs`).
+//!
+//! ## Gating
+//!
+//! `#![cfg(acceptance)]` (same as `channels.rs`). Run via
+//! `RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance
+//! --test phoenix_features`. Self-skips green when toolchain / ebins /
+//! release binary / `curl` are absent.
+#![cfg(acceptance)]
+
+use std::process::Command;
+
+mod harness;
+
+use harness::start_single_daemon_no_dist_with_acceptance_app;
+
+/// `curl` invocation over the cluster CA against the daemon's HTTPS endpoint,
+/// returning the response body (stdout). Uses HTTP/1.1 (`--http1.1`) -- the
+/// proven Phoenix request path on DREAM.
+fn curl_get(port: u16, ca_pem: &std::path::Path, path: &str) -> std::process::Output {
+    Command::new("curl")
+        .arg("--http1.1")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--cacert")
+        .arg(ca_pem)
+        .arg("--resolve")
+        .arg(format!("localhost:{port}:127.0.0.1"))
+        .arg(format!("https://localhost:{port}{path}"))
+        .output()
+        .expect("spawn curl")
+}
+
+fn curl_post_json(
+    port: u16,
+    ca_pem: &std::path::Path,
+    path: &str,
+    body: &str,
+) -> std::process::Output {
+    Command::new("curl")
+        .arg("--http1.1")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--cacert")
+        .arg(ca_pem)
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(body)
+        .arg("--resolve")
+        .arg(format!("localhost:{port}:127.0.0.1"))
+        .arg(format!("https://localhost:{port}{path}"))
+        .output()
+        .expect("spawn curl")
+}
+
+/// Plug pipeline + Jason + Telemetry + Task + DateTime, all in two real HTTP
+/// requests, asserted against the C BEAM reference shape.
+#[test]
+fn phoenix_runtime_features_match_c_beam() {
+    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+        return;
+    };
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("SKIP: `curl` not found on PATH");
+        return;
+    }
+
+    let ca_pem = single.pki.ca_pem.clone();
+    let port = single
+        .daemon
+        .endpoint_port
+        .expect("no-dist daemon allocates an endpoint port");
+
+    // Settle: let the Phoenix supervision tree finish starting.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+
+    // ------------------------------------------------------------------
+    // GET /api/feature -- Plug + Jason + Telemetry + Task + DateTime.
+    // C BEAM reference body:
+    //   {"iso8601_len":27,"nested":{...},"ok":true,"task_sum":5050,
+    //    "telemetry_hits":1,"year":2026}
+    // ------------------------------------------------------------------
+    let out = curl_get(port, &ca_pem, "/api/feature");
+    let body = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "GET /api/feature failed (exit {:?}).\nbody:{body}\nerr:{err}",
+        out.status.code()
+    );
+
+    assert!(
+        body.contains("\"ok\":true"),
+        "GET /api/feature: missing ok=true (Plug/controller dispatch).\nbody:{body}"
+    );
+    // Task.async/await: 1..100 sum == 5050.
+    assert!(
+        body.contains("\"task_sum\":5050"),
+        "GET /api/feature: Task.async/await sum must be 5050.\nbody:{body}"
+    );
+    // Telemetry handler fired at least once (count starts at 0, this is hit 1+).
+    assert!(
+        body.contains("\"telemetry_hits\":") && !body.contains("\"telemetry_hits\":0"),
+        "GET /api/feature: telemetry handler must have fired (telemetry_hits > 0). \
+         If this is 0 the :telemetry.attach/execute/handler path did not work.\nbody:{body}"
+    );
+    // DateTime/Calendar: ISO-8601 of utc_now is 27 chars (\"2026-...T...Z\").
+    assert!(
+        body.contains("\"iso8601_len\":27"),
+        "GET /api/feature: DateTime.to_iso8601 length must be 27 (matches C BEAM).\nbody:{body}"
+    );
+    assert!(
+        body.contains("\"year\":20"),
+        "GET /api/feature: DateTime.utc_now year must be present.\nbody:{body}"
+    );
+    // Jason nested encode: the nested map/list survives encoding.
+    assert!(
+        body.contains("\"nested\":{") && body.contains("\"list\":[1,2,3]"),
+        "GET /api/feature: Jason must encode the nested map/list.\nbody:{body}"
+    );
+    eprintln!("phoenix_features: GET /api/feature OK -- {}", body.trim());
+
+    // ------------------------------------------------------------------
+    // POST /api/echo -- Jason DECODE (Plug.Parsers) + re-encode round-trip.
+    // C BEAM reference body:
+    //   {"echo":{"hello":"world","n":42},"ok":true,"telemetry_hits":2}
+    // ------------------------------------------------------------------
+    let out = curl_post_json(port, &ca_pem, "/api/echo", r#"{"hello":"world","n":42}"#);
+    let body = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "POST /api/echo failed (exit {:?}).\nbody:{body}\nerr:{err}",
+        out.status.code()
+    );
+    assert!(
+        body.contains("\"ok\":true"),
+        "POST /api/echo: missing ok=true.\nbody:{body}"
+    );
+    // The posted JSON was decoded by Plug.Parsers (Jason) and re-encoded:
+    // both the string and the integer must survive the round-trip.
+    assert!(
+        body.contains("\"hello\":\"world\"") && body.contains("\"n\":42"),
+        "POST /api/echo: posted JSON body must round-trip (Jason decode+encode). \
+         If the echo is empty, Plug.Parsers' Jason decode did not run.\nbody:{body}"
+    );
+    eprintln!("phoenix_features: POST /api/echo OK -- {}", body.trim());
+
+    // ------------------------------------------------------------------
+    // GET /api/boom -- deliberate crash. Phoenix/Bandit must turn the
+    // controller-process crash into an HTTP 500 (C BEAM returns 500 with an
+    // empty body in :prod, no debug error page). This proves DREAM's
+    // crash path -- process exit -> Plug error rendering -> 500 -- behaves
+    // like C BEAM rather than hanging the connection or killing the listener.
+    // ------------------------------------------------------------------
+    let out = Command::new("curl")
+        .arg("--http1.1")
+        .arg("--silent")
+        .arg("--write-out")
+        .arg("\nDREAM_CODE=%{response_code}\n")
+        .arg("--cacert")
+        .arg(&ca_pem)
+        .arg("--resolve")
+        .arg(format!("localhost:{port}:127.0.0.1"))
+        .arg(format!("https://localhost:{port}/api/boom"))
+        .output()
+        .expect("spawn curl");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        body.contains("DREAM_CODE=500"),
+        "GET /api/boom: a crashing controller action must yield HTTP 500 \
+         (C BEAM returns 500). If this is 502/000 the crash took down the \
+         connection/listener instead of rendering a 500.\nbody:{body}"
+    );
+    eprintln!("phoenix_features: GET /api/boom -> HTTP 500 (crash path matches C BEAM)");
+
+    // After a crash, the endpoint must still serve subsequent requests --
+    // the listener survived the per-request process crash (supervisor
+    // semantics). Re-issue the feature request and confirm it still works.
+    let out = curl_get(port, &ca_pem, "/api/feature");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && body.contains("\"task_sum\":5050"),
+        "GET /api/feature after crash: endpoint must keep serving after a \
+         per-request crash (the listener survived).\nbody:{body}"
+    );
+    eprintln!("phoenix_features: endpoint still serving after crash (listener survived)");
+}

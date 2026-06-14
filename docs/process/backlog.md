@@ -52,6 +52,41 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 # v0.6-IN -- BEAM-compat parity
 
+## Interp correctness (P0)
+
+- **Failed sub-byte literal `bs_match` corrupts the binary offset seen
+  by the next function clause (`dreamvm-interp`, P0).** When a function
+  clause whose head is a sub-byte literal bit-segment FAILS to match,
+  DREAM leaks an advanced binary match-offset into the next clause, so
+  the fall-through clause sees a corrupted (apparently empty) binary.
+  Minimal erlc-compiled differential (real `.beam`, no Elixir), vs OTP
+  29.0.1:
+  ```erlang
+  f(<<2#001:3, _/bitstring>>) -> matched;
+  f(B) when is_binary(B)      -> {fallthrough, byte_size(B)}.
+  %% f(<<130>>):  OTP -> {fallthrough,1}   DREAM -> {fallthrough,0}
+  ```
+  `<<130>>` = `0b100...`, so the `2#001:3` clause must NOT match and the
+  binary must arrive intact at the `is_binary` clause -- OTP reports
+  `byte_size = 1`, DREAM reports `0`. Helpers around it are all correct
+  in isolation (a single sub-byte segment matches fine: `<<F:1,I:7>>`,
+  `<<1:1,Idx:7>>` both work); the defect is the failed-match path not
+  restoring the match context before the next clause is tried.
+  **Impact: this is the HTTP/2 blocker.** hpax's `decode_headers` is
+  built entirely on such clauses (`<<0b1::1, rest>>`,
+  `<<0b001::3, rest>>`, `<<0b01::2, ...>>`, `<<0b0000::4, ...>>`); on
+  DREAM the `<<0b001::3>>` (dynamic-table-size) clause fails on a normal
+  indexed field and corrupts the binary, so `decode_headers` sees `<<>>`
+  and decodes ZERO headers. Bandit then gets an empty `:path` pseudo-
+  header and resets the HTTP/2 stream (PROTOCOL_ERROR). C BEAM serves
+  HTTP/2 200 for the identical request. Reproduced both via the live
+  acceptance app (`crates/dreamvm-acceptance/tests/http2.rs`, Leg 2) and
+  via direct precompiled-`.beam` differential on hpax
+  (`HPAX.decode(<<130>>, table)` -> OTP `[{<<":method">>,<<"GET">>}]`,
+  DREAM `[]`). Fix unblocks HTTP/2 end-to-end (ALPN/`h2` negotiation
+  already works -- proven by `http2.rs` Leg 1). Sibling-owned crate
+  (interp); filed here from the acceptance lane.
+
 ## Substrate / scheduler readiness
 
 > **Governing direction: `docs/design/multi-scheduler-runtime.md` +
@@ -365,6 +400,29 @@ remaining work items.
 
 ## Stdlib BIFs
 
+- **`io_lib:format/2` with `~F.P.PadModC` based-integer control raises
+  `bad argument` (`dreamvm-bif-erlang` / io_lib, found 2026-06-14).**
+  `io_lib:format("~2.16.0b", [130])` -> OTP 29.0.1 returns `"82"`;
+  DREAM raises `bad argument` in `io_lib:format/2`. The field-width +
+  precision + pad-char form of the `b`/`B` (based-integer) control is
+  unsupported. Differential repro (escript / `dream escript`):
+  `io_lib:format("~2.16.0b", [130])`. Common in hex-dump / encoding
+  helpers; surfaced while building an HPACK differential. Plain
+  `~.16b` works; only the padded field-width form fails.
+- **`dream elixir <script>` / on-the-fly Elixir `.exs` compile is broken
+  (`dreamvm-cli` / interp / code-server, found 2026-06-14).** ANY `.exs`
+  run via `dream elixir` (even `IO.puts("hi")`) fails with
+  `(UndefinedFunctionError) function Module.ParallelChecker.verify/1 is
+  undefined or private. Did you mean: * verify/1 * verify/2` from
+  `Code.require_file/2`. The "Did you mean verify/1" while reporting
+  verify/1 as undefined points at a dispatch / module-version / purge
+  mismatch on a runtime-compiled module (the Elixir compiler's
+  ParallelChecker), NOT a missing function. Precompiled Elixir `.beam`
+  (e.g. the prod Phoenix acceptance app) runs fine -- only on-the-fly
+  `.exs` compilation hits this. Does not affect the acceptance gate
+  (precompiled beams). Scope spot-check whether `dream iex` /
+  `dream mix compile` share the path. Sibling-owned crate; filed from
+  the acceptance lane.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -1882,6 +1940,27 @@ Drive the next Phoenix feature trace: channels, sessions, ecto /
 dbconnection, presence under heavy churn. Surface the next BIF cliff.
 First investigation round landed (`docs/process/phoenix-feature-investigation.md`).
 Trigger: after each previous round lands.
+
+Round 2 landed 2026-06-14 (acceptance lane). Net-new coverage, all
+differential vs OTP 29.0.1, real app + real `curl` clients, no mocks:
+- **HTTP/2 over TLS** (`crates/dreamvm-acceptance/tests/http2.rs`):
+  server-side ALPN negotiates `h2` end-to-end (WORKS, proven). The
+  HTTP/2 *request* is BLOCKED by the interp sub-byte `bs_match`
+  fall-through bug (see `## Interp correctness (P0)`); the test asserts
+  ALPN and documents the request blocker as a pending state that
+  auto-tightens once the interp fix lands.
+- **Plug pipeline + Phoenix.Router** (plain JSON API, non-LiveView),
+  **Jason encode + decode** (Plug.Parsers round-trip), **Telemetry**
+  (attach + execute + handler counter), **Task** async/await, and
+  **DateTime/Calendar** -- all WORK, byte-identical to C BEAM
+  (`crates/dreamvm-acceptance/tests/phoenix_features.rs`). New app
+  modules: `FeatureController`, `FeatureMetrics`, `/api` routes.
+- **Crash / 500 path**: a deliberately-crashing controller action
+  yields HTTP 500 and the listener survives subsequent requests --
+  matches C BEAM (same test).
+Surfaced gaps: the P0 interp bit-match bug (above), `io_lib:format`
+`~F.P.PadModC` based-integer control, and `dream elixir <script>`
+on-the-fly compile (both under `## Stdlib BIFs`).
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every

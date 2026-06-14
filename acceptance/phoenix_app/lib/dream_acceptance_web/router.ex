@@ -21,9 +21,29 @@ defmodule DreamAcceptanceWeb.Router do
     plug :fetch_session
   end
 
+  # Plain JSON API pipeline -- exercises the non-LiveView Plug path:
+  # Plug.Parsers (JSON decode via Jason), content negotiation, and the
+  # Phoenix `:json` formatter. Drives FeatureController.
+  pipeline :api do
+    plug :accepts, ["json"]
+
+    plug Plug.Parsers,
+      parsers: [:json],
+      pass: ["application/json"],
+      json_decoder: Jason
+  end
+
   scope "/", DreamAcceptanceWeb do
     pipe_through :browser
 
     live "/", PageLive, :index
+  end
+
+  scope "/api", DreamAcceptanceWeb do
+    pipe_through :api
+
+    get "/feature", FeatureController, :show
+    post "/echo", FeatureController, :echo
+    get "/boom", FeatureController, :boom
   end
 end

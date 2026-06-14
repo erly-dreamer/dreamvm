@@ -174,6 +174,51 @@ pub async fn https_connect(
     }
 }
 
+/// Open a TLS connection to the daemon's HTTPS port offering an ALPN list, and
+/// return the protocol the *server* selected (rustls `alpn_protocol()` on the
+/// established connection). `None` means no ALPN protocol was negotiated.
+///
+/// This drives the server-side ALPN selection path end to end: the rustls
+/// client offers `offer` (e.g. `["h2", "http/1.1"]`), DREAM's `ssl:listen`
+/// (with `{alpn_preferred_protocols, [...]}` supplied by Bandit) selects the
+/// first match, and the selected protocol comes back on the client socket.
+/// A returned `Some(b"h2")` proves DREAM negotiated HTTP/2 over TLS.
+pub async fn negotiated_alpn(
+    port: u16,
+    offer: &[&[u8]],
+    ca_pem: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(base) = https_client_config(ca_pem, client_cert, client_key) else {
+        return Err("could not build TLS client config".to_string());
+    };
+    // Clone the established config and graft the ALPN offer on. `ClientConfig`
+    // does not expose a post-build mutator for `alpn_protocols` except via the
+    // public field, so rebuild from the same roots/identity is unnecessary --
+    // the field is `pub`.
+    let mut config = (*base).clone();
+    config.alpn_protocols = offer.iter().map(|p| p.to_vec()).collect();
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name =
+        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
+    let attempt = async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("tcp connect: {e}"))?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("tls handshake: {e}"))?;
+        let (_, conn) = tls.get_ref();
+        Ok::<Option<Vec<u8>>, String>(conn.alpn_protocol().map(|p| p.to_vec()))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), attempt).await {
+        Ok(res) => res,
+        Err(_) => Err("timed out negotiating ALPN over HTTPS port".to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP/1.1 + WebSocket over the established TLS stream
 // ---------------------------------------------------------------------------
