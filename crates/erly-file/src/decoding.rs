@@ -435,10 +435,10 @@ fn decode_file_time(
 ) -> Result<FileTime, FileError> {
     // POSIX integer: OTP uses enif_make_int64 for file time fields
     // (prim_file_nif.c:996-1016), clamped to EFILE_MIN_FILETIME
-    // (-2145916800) and EFILE_MAX_FILETIME (253402300799).  Values that
+    // (-2145916800) and EFILE_MAX_FILETIME (253402300799). Values that
     // exceed i32::MAX (timestamps from 2038-01-19 onwards) encode as
-    // SMALL_BIG_EXT over the distribution wire and arrive here as
-    // Term::BigInt.  All three integer wire shapes must be handled.
+    // SMALL_BIG_EXT over the distribution wire. term_to_i64 handles all
+    // three integer wire shapes, including fitting Term::BigInt values.
     if let Some(seconds) = term_to_i64(t) {
         return Ok(FileTime::Posix { seconds });
     }
