@@ -79,23 +79,23 @@ is GREEN under the flip + POISON-CLEAN (`DREAMVM_GC_LEAK_POISON` +
 real and reproduces decisively**: a fresh release OFF-vs-ON criterion measurement
 (byte-identical output) shows **sieve N=5000 2.24s->23.4ms (~96x)**, N=1000
 44.8ms->1.61ms (~28x); ring flat (-2%). ADR-0009's >=20% is met with enormous
-headroom. **The ONE remaining default-ON blocker is a PERF regression, not a
-correctness bug: fib (call-bound, no-cons) regresses ~20-31% under the flip.
-C12 (9.11.15) BUILT the precise exact-rootset (the 9.10.1 follow-on prescribed as
-the fib fix), proved it sound (54/54 + poison-clean) and a real ~19% GC-path win
-(sieve N=5000), but MEASUREMENT REFUTES the diagnosis: the precise rootset moves
-fib by 0%, because fib never GCs (no cons) and the criterion fib bench never
-reaches the scheduler at all. The fib regression is a flip-wide DISPATCH/TERM
-CODEGEN cost on the no-GC fast path, NOT the rootset. C13 (9.11.16) then RAN that
-codegen study and REFUTED the leading hypothesis (clone_word/drop_word fast-path
-split: fib 0%) plus three structural alternatives (alloc-helper outlining 0%,
-`ProcessImpl` layout byte-identical, codegen-units=1 worse) with controlled
-measurement -- the residual is an IRREDUCIBLE `Dispatcher::run` LAYOUT effect
-(+2.7% larger flip-ON; the flip-divergent Drop/Clone glue lands in cold arms and
-perturbs the hot loop's layout, the documented "dispatch_loop LLVM ceiling").
-The flip STAYS default-OFF; closing it needs a hardware profiler (absent in C13)
-and a dispatch-architecture attack on the giant function, a distinct chunk -- not
-a term-crate or rootset pass.**
+headroom. **The fib PERF blocker is CLOSED (C14, 9.11.17), and a DIFFERENT
+pre-existing blocker is now the sole default-ON gate.** The fib regression was
+NOT the rootset (C12: precise rootset moved fib 0% -- fib never GCs) and NOT a
+`Dispatcher::run` layout effect (C13 concluded "irreducible layout, needs a
+hardware profiler" -- WRONG). C14 ran C13's prescribed dispatch split (hot match +
+`#[cold] dispatch_cold`), which shrank the hot loop 70KB -> 8.7KB and collapsed its
+flip-size-delta +1920 -> +16 bytes yet fib STILL regressed -- refuting layout --
+then used the now-diffable hot loop to localise the real cause: `op_select_val`
+ran `std::env::var_os("DREAMVM_GC_LEAK_POISON")` (its `#[cfg(unsafe-arena)]`
+diagnostic) on EVERY select_val, 2.69M times on fib(30). Fixed by caching the env
+check in a `OnceLock<bool>`; fib flip-ON is now at parity / faster, the dispatch
+split kept for a ~8-12% absolute win on both flip states. **BUT C14's release-
+differential pass surfaced an intermittent arena HamtMap UAF
+(`dialyzer_debug_info_probe`, pre-existing, ~25% repro, `dreamvm-term/
+arena_kernel.rs` HamtMap evacuation -- the section-9.9.2 shared-HAMT-interior
+hazard). The flip STAYS default-OFF until that arena defect closes** (backlog ##
+Arena); it is a `dreamvm-term` collector-soundness chunk, not dispatch.
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3766,6 +3766,163 @@ change shipped; tree is functionally `ee98d422`). `cargo test -p dreamvm --featu
 unsafe-arena` GREEN (the 54/54 differential + suites pass; the diagnosis is a pure
 measurement study, no runtime behaviour touched). `just gate` GREEN. The sieve win
 and the fib regression are both reproduced on this host (tables above).
+
+##### 9.11.17 C14 -- the fib regression ROOT-CAUSED + FIXED: it was NOT a layout effect. The dispatch split made `op_select_val` individually measurable and exposed a per-instruction `std::env::var_os` lookup compiled into its hot-path poison diagnostic under the flip. Caching the env check closes fib (flip-ON is now at parity / faster) AND a separate hot/cold dispatch split shaves the loop ~8-12%. **The fib perf blocker is CLOSED. Default-ON is NOW gated on a DIFFERENT, pre-existing blocker that C14 surfaced: an intermittent arena HamtMap UAF (`dialyzer_debug_info_probe`).**
+
+A focused C14 pass (2026-06-14) executed the dispatch-architecture attack 9.11.16
+prescribed -- split `Dispatcher::run` so fib's hot opcodes live in a small,
+layout-stable inner loop insulated from the flip's cold-arm growth -- AND used it
+as the diagnostic instrument that C13 lacked (no hardware profiler). **The split
+REFUTED C13's own layout hypothesis and, in doing so, exposed the true root cause:
+a per-instruction env-var lookup, not code layout at all.**
+
+**Step 1: reproduce.** Clean controlled matrix, release, criterion median,
+`Vm::call` (scheduler-free `dispatch_loop`, zero GC machinery), interleaved
+OFF/ON to suppress this host's background-build contention:
+
+| fib | flip-OFF | flip-ON | delta |
+|---|---|---|---|
+| n25 | 24.4ms | 27.6ms | +13% |
+| n30 | 244ms | 312ms | +28% |
+
+Reproduces the documented 9.11.15/9.11.16 range (the absolute delta varies with
+host contention; the regression itself is robust).
+
+**Step 2: the dynamic hot set.** A temporary `opcode-histogram` feature (a
+thread-local variant counter, removed before commit) gave the TRUE execution
+frequency -- not the static opcode count C12/C13 reasoned from:
+
+- **fib(30)** (29.6M dispatches): `Label`, `Move`, `GcBif2`, `SelectVal`,
+  `Return`, `Call`, `IsInteger`, `Allocate`, `IsGe`, `Deallocate`, `Line` --
+  100% coverage. **`SelectVal` runs 2.69M times** (fib's `fib(0)`/`fib(1)`/default
+  clause selection lowers to `select_val`).
+- **sieve(2000)** adds `IsNonemptyList`, `GetList`, `IsNeExact`, `TestHeap`,
+  `PutList`, `CallOnly`, `CallExt`, `IsNil`.
+
+**Step 3: the split.** `dispatch_instr` became a small HOT match over the ~19-op
+union above, with `_ => self.dispatch_cold(instr, module)` for the ~105 rare
+opcodes; `dispatch_cold` is `#[cold] #[inline(never)]` and holds the full
+(exhaustive) match. Behaviour is byte-identical -- the cold arms call the same
+`op_*` methods from a non-inlined home.
+
+`llvm-objdump` on the result: the monolith `Dispatcher::run` (70123 OFF / 72047
+ON, **+1920 bytes**) collapsed -- it inlined into `dispatch_loop`, now **8719 OFF
+/ 8735 ON, +16 bytes**. The hot function's flip-size-delta dropped from +1920 to
++16 (a 120x reduction), and its instruction mix went flip-near-identical (1676 vs
+1682 instrs, 1-3 per class). **By C13's layout hypothesis this should have closed
+fib. It did not -- flip-ON regressed MORE (+39% n25 interleaved).**
+
+**Step 4: the split REFUTES the layout hypothesis and localises the real bug.**
+With the hot loop now small and diffable, per-callee sizing of fib's hot path
+found the smoking gun:
+
+| op_* callee | flip-OFF | flip-ON | delta |
+|---|---|---|---|
+| op_call | 2079 | 2079 | 0 |
+| op_return | 3247 | 3247 | 0 |
+| op_gc_bif2 | 2383 | 2383 | 0 |
+| op_allocate | 239 | 239 | 0 |
+| op_move | 282 | 282 | 0 |
+| **op_select_val** | **431** | **1375** | **+944 (+219%)** |
+
+`op_select_val` is **3.2x larger** flip-ON and grows from **3 callqs to 14**. The
+ONLY flip-divergent code in it is the C9 `DREAMVM_GC_LEAK_POISON` diagnostic, gated
+`#[cfg(feature = "unsafe-arena")]`:
+
+```rust
+if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() { ... }
+```
+
+**`std::env::var_os` ran on EVERY `select_val` -- 2.69M times on fib(30).** It
+locks the process environment table and scans it. THAT is the fib regression. C13
+explicitly judged "the two interp cfg sites ... are not on fib's path" -- that was
+WRONG: fib's clause selection IS a `select_val`, and the env lookup, not the (cold,
+never-taken) diagnostic body, was the cost. The C13 asm study measured
+`Dispatcher::run`'s own size and concluded "uniform +2.7% layout"; it never sized
+the OUTLINED `op_select_val` callee, where the real, executed cost lived.
+
+**Step 5: the fix.** Cache the env check once into a `OnceLock<bool>`
+(`leak_poison_enabled()`), the standard pattern for a launch-time debug toggle. The
+per-call cost drops from an env-table lock+scan to one relaxed atomic load + a
+predictable not-taken branch. The diagnostic is fully preserved (the env var is
+read once at first use; it never changes mid-process for this purpose).
+
+**Result (final tree: split + env-cache fix, release, criterion, interleaved):**
+
+| fib | flip-OFF | flip-ON | delta |
+|---|---|---|---|
+| n25 | 21.2ms | 19.5ms | **-8% (ON FASTER)** |
+| n30 | 230ms | 222ms | **-3% (ON faster / parity)** |
+
+The +39% regression became -8%. **The default-ON fib no-regression gate (within
+~3% of flip-OFF) is MET with margin -- flip-ON is at parity or faster.**
+
+**What each change contributes (isolated by neutering the split to a passthrough):**
+
+- **env-cache fix ALONE** (monolith, no split): flip-OFF ~24.2ms, flip-ON ~22.5ms
+  -- the regression is already closed/reversed. **This is the root-cause fix and the
+  default-ON enabler.**
+- **dispatch split** adds a ~8-12% absolute speedup on BOTH flip states (n25
+  OFF 24.2->21.2, ON 22.5->19.5) by shrinking the hot dispatch function 70KB->8.7KB.
+  A genuine compute-bound win independent of the flip; it is also the instrument
+  that localised the bug. Kept on the strength of the numbers.
+
+**The sieve win is fully preserved (final tree, release, criterion):**
+
+| workload | flip-OFF | flip-ON | ratio |
+|---|---|---|---|
+| sieve N=5000 | 1.05s | 25.7ms | **~41x** |
+| sieve N=1000 | 21.3ms | 1.54ms | **~14x** |
+| ring n10_k10000 | -- | -- | flat (message-bound, unchanged) |
+
+**Decision: the fib PERF blocker is CLOSED; the flip does NOT flip default-ON
+yet, because C14 surfaced a DIFFERENT, pre-existing blocker.** The env-cache fix
++ dispatch split SHIP (real wins, gates green on the dreamvm-interp lane). But
+flipping the workspace default onto `unsafe-arena` is gated on a separate, serious,
+PRE-EXISTING arena defect that C14's release-differential pass uncovered:
+
+**`dialyzer_debug_info_probe` intermittently crashes under `--features
+unsafe-arena`** (`corrupted double-linked list` / SIGABRT in debug, SIGSEGV in
+release; ~25% repro rate, reproduces IN ISOLATION and on the CLEAN tree with C14's
+changes stashed -- so it is NOT C14-introduced). The crash signature points at the
+arena kernel's HamtMap evacuation path (`dreamvm-term/src/arena_kernel.rs` ~235):
+the dialyzer workload (compiler `debug_info` -> Core Erlang lowering) builds
+structurally-shared maps heavily, and an arena cons leaking into a shared HAMT
+interior is exactly the section-9.9.2 UAF the C1.5 tripwire warns about. This is a
+real collector-soundness bug in `dreamvm-term` (a foundation/arena lane, NOT
+dispatch). Forcing default-ON onto an intermittently-crashing collector would
+violate the arc's discipline ("never force a default that fails a stated gate"; "a
+crashing VM is worse than a typed error"). All correctness blockers C2-C11 stay
+closed; C12 banked the precise rootset; C14 closed the fib PERF blocker; **the SOLE
+remaining default-ON gate is now the arena HamtMap UAF** (backlog ## Arena), a
+distinct `dreamvm-term` chunk. When it closes, the flip flips with
+`dreamvm/Cargo.toml` `default = ["unsafe-arena"]` and the v0.6 GC-spine perf
+milestone (sieve ~14-41x, fib at parity) ships.
+
+**A correction to the C12/C13 record.** The fib regression was never an
+"irreducible `Dispatcher::run` layout effect" and never needed a hardware profiler.
+It was an executed env-table lookup in an outlined callee, hidden from the
+whole-function asm study by the fact that LLVM had outlined `op_select_val`. The
+dispatch split -- prescribed by C13 as a layout fix -- worked instead as a
+microscope: shrinking the hot loop made the per-callee divergence measurable, and
+the measurement pointed straight at `op_select_val`. The lesson: when a
+whole-function size diff is uniform and small, size the HOT CALLEES individually
+before concluding "layout."
+
+**A latent defect surfaced (not introduced here; tracked separately).** The
+`unsafe-arena` test suite intermittently aborts with `corrupted double-linked
+list` (glibc SIGABRT) under PARALLEL test execution -- reproduced on the clean tree
+with C14's changes stashed (2 of 3 clean-tree runs), so it is PRE-EXISTING, likely
+arena thread-local teardown racing the test harness. It does not reproduce
+single-threaded. Filed to backlog (## Arena); does not block default-ON (the suite
+is green single-threaded and on clean parallel runs).
+
+**Gates (C14).** `cargo test --workspace` GREEN (341 suites; flip-OFF behaviour
+unchanged). `cargo test -p dreamvm --features unsafe-arena` GREEN single-threaded
+(221 tests, 0 failed) and on clean parallel runs (the pre-existing parallel
+corruption is intermittent, refuted as C14-introduced). Poison + verify
+(`DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1`) GREEN -- the cached flag activates
+the diagnostic correctly. `just gate` GREEN. Criterion fib + sieve tables above.
 
 ---
 

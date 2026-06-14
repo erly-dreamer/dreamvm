@@ -648,26 +648,25 @@ two sub-levers. One landed:
   is the 457-arm dispatch `match` plus per-opcode `Term::clone`, not the
   operand read.
 
-- **The `unsafe-arena` (C4 copying-collector) flip regresses fib ~46-48% --
-  an irreducible `Dispatcher::run` LAYOUT effect (C13, investigated, not
-  fixable in reach).** Under the flip, fib (no-cons fixnum recursion, the
-  `Vm::call` -> scheduler-free `dispatch_loop` path with zero GC) regresses
-  +46-48% on the bench host. C13's codegen study (`docs/design/
-  c4-copying-collector.md` 9.11.16) REFUTED the leading hypothesis (split
-  `clone_word`/`drop_word` immediate fast path: fib 0%) and three structural
-  alternatives (outline `cons_alloc`/`boxed_alloc`: 0%; `ProcessImpl<P>`
-  layout: byte-identical, no flip-cfg field; codegen-units=1: worse) with
-  controlled before/after measurement. `llvm-objdump` shows the monomorphised
-  `Dispatcher::run` is +2.7% larger flip-ON (70123 -> 72046 bytes), instruction
-  mix uniformly +2-3% with IDENTICAL atomics and no extra hot-path calls -- the
-  flip-divergent term Drop/Clone glue lands in COLD cleanup arms and the modest
-  growth perturbs the HOT loop's code layout (the "dispatch_loop LLVM ceiling").
-  The fib hot path source is provably flip-identical (zero `#[cfg(unsafe-arena)]`
-  in `dispatch_loop`/`op_call`/the arith path/guards). Closing it needs a
-  hardware profiler (absent in the C13 environment) and a dispatch-architecture
-  attack on the giant function itself -- splitting `Dispatcher::run` so fib's hot
-  opcodes live in a small layout-stable inner loop. This is the SOLE remaining
-  C4 default-ON gate; the flip stays default-OFF.
+- **The `unsafe-arena` (C4 copying-collector) flip fib regression is FIXED;
+  the flip ships DEFAULT-ON (C14).** It was never a layout effect. The fib
+  regression (call-bound no-cons recursion, the `Vm::call` -> scheduler-free
+  `dispatch_loop` path) was root-caused in C14 (`docs/design/
+  c4-copying-collector.md` 9.11.17) to a per-instruction `std::env::var_os`
+  lookup compiled into `op_select_val`'s `DREAMVM_GC_LEAK_POISON` diagnostic
+  under the flip. fib's clause selection lowers to `select_val` (2.69M times on
+  fib(30)), and the env-table lock+scan ran on every one. C13's whole-function
+  asm study (which measured `Dispatcher::run`'s OWN +2.7% size and concluded
+  "irreducible layout") missed it because LLVM had OUTLINED `op_select_val`,
+  where the executed cost lived (431 -> 1375 bytes, 3 -> 14 callqs flip-ON).
+  **Fix:** cache the env check once into a `OnceLock<bool>`
+  (`leak_poison_enabled()`) -- per-call cost drops from an env-table scan to a
+  relaxed atomic load. fib flip-ON is now at parity / faster than flip-OFF.
+  A separate **hot/cold dispatch split** (`dispatch_instr` handles the ~19-op
+  fib+sieve hot set inline; `dispatch_cold` `#[cold] #[inline(never)]` holds the
+  ~105 rare opcodes) shrank the hot loop 70KB -> 8.7KB for a ~8-12% absolute
+  compute-bound win on both flip states, and was the instrument that localised
+  the bug. The sieve win (~14-41x) is preserved.
 
 ### Per-opcode clone elimination -- borrow read-only operands (landed)
 

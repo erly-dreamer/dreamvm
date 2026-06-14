@@ -105,23 +105,40 @@ remaining work items.
   `resume_live_x_extent` narrows to the resume op's live bound
   (c4-copying-collector.md 9.11.15); porting the same model to the
   flip-OFF default is low-priority (snapshot model is correct either way).
-- **C4 default-ON blocker: flip `Dispatcher::run` codegen/layout regression
-  (fib / factorial no-GC fast path).** Enabling `unsafe-arena` regresses
-  fib/factorial-shaped fixnum/bignum recursion ~46-48% on the bench host even
-  with NO GC (`Vm::call` path, no scheduler/rootset) -- a flip-wide LLVM
-  LAYOUT perturbation of the 70KB `Dispatcher::run` (+2.7% larger flip-ON; the
-  flip-divergent term Drop/Clone glue lands in cold cleanup arms and nudges the
-  hot loop's layout), NOT the rootset (C12) and NOT the term clone/drop path,
-  the alloc helpers, the `ProcessImpl` layout, or codegen-units (C13/9.11.16
-  REFUTED all four with controlled measurement). The fib hot-path source is
-  provably flip-identical. SOLE remaining C4 default-ON gate. **Needs a HARDWARE
-  PROFILER** (perf cycles+branch-misses+icache to localise the perturbed cache
-  line / branch -- unavailable in the C13 environment) and likely a
-  dispatch-architecture attack on the "dispatch_loop LLVM ceiling": split
-  `Dispatcher::run` so fib's hot opcodes live in a small layout-stable inner
-  loop insulated from the flip's cold-arm growth. A distinct dispatch chunk with
-  its own design, NOT a term-crate or rootset pass.
-  See c4-copying-collector.md 9.11.16.
+- **C4 flip fib regression -- CLOSED (C14, 9.11.17).** It was NOT a layout
+  effect. The dispatch split C13 prescribed (split `dispatch_instr` into a small
+  HOT match + `#[cold] #[inline(never)] dispatch_cold`) shrank the hot loop
+  70KB -> 8.7KB and collapsed its flip-size-delta +1920 -> +16 bytes, yet fib
+  still regressed -- REFUTING the layout hypothesis. With the hot loop diffable,
+  per-callee sizing found `op_select_val` 3.2x larger flip-ON: its
+  `#[cfg(unsafe-arena)]` `DREAMVM_GC_LEAK_POISON` diagnostic ran
+  `std::env::var_os` on every select_val (2.69M times on fib(30)). Fixed by
+  caching the env check in a `OnceLock<bool>` (`leak_poison_enabled()`); fib
+  flip-ON is now at parity / faster. The split is KEPT for a separate ~8-12%
+  absolute compute-bound win on both flip states. See c4-copying-collector.md
+  9.11.17.
+
+## Arena (C4 copying-collector default-ON blocker)
+
+- **C4 default-ON blocker: intermittent arena HamtMap UAF
+  (`dreamvm-term/src/arena_kernel.rs`).** Under `--features unsafe-arena`,
+  `dialyzer_debug_info_probe` crashes intermittently (`corrupted double-linked
+  list` / SIGABRT in debug, SIGSEGV in release; ~25% repro rate, reproduces IN
+  ISOLATION and on the clean tree -- pre-existing, surfaced by C14's release-
+  differential pass, 9.11.17). The dialyzer workload (compiler `debug_info` ->
+  Core Erlang lowering) builds structurally-shared maps heavily; the crash
+  signature points at the HamtMap evacuation arm of the Cheney kernel
+  (`arena_kernel.rs` ~235), exactly the section-9.9.2 shared-HAMT-interior UAF
+  the C1.5 tripwire warns about (an arena cons leaking into a shared HAMT
+  interior is invisible to the in-place trace and aliases every clone of the map
+  across processes / ETS / persistent_term). **This is the SOLE remaining C4
+  default-ON gate** (the fib perf blocker is closed). A `dreamvm-term` collector-
+  soundness chunk: either complete the C1.6 construction-path off-heap promotion
+  of HamtMap interiors so no arena cons can reach a shared map, or make the
+  evacuation arm handle shared-HAMT interiors soundly. Reproduce with
+  `cargo test -p dreamvm --features unsafe-arena [--release] --test
+  dialyzer_debug_info_probe` looped ~8x. NOT a dispatch or rootset pass.
+  See c4-copying-collector.md 9.11.17 + 9.9.2.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

@@ -6937,6 +6937,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `InitYregs` / `RecvMarkerReserve` / `Move` / `Line` in the on_load
     /// worker) a dedicated place to hang opcode-specific instrumentation
     /// without growing the dispatcher itself.
+    /// Hot-path instruction dispatch.
+    ///
+    /// C14 dispatch split: this function handles ONLY the small set of opcodes
+    /// that dominate the compute-bound workloads (fib + sieve dynamic profile --
+    /// see `docs/design/c4-copying-collector.md` 9.11.17). Everything else falls
+    /// through the `_` arm to [`Self::dispatch_cold`], a `#[cold] #[inline(never)]`
+    /// sibling that holds the ~105 rare opcode arms.
+    ///
+    /// WHY the split exists: `Dispatcher::run` inlines this match into one ~70KB
+    /// function. The `unsafe-arena` copying-collector flip grows the term
+    /// Drop/Clone glue, which lands in the COLD opcode arms and nudged the whole
+    /// monolith +2.7% larger -- perturbing the HOT loop's code layout and costing
+    /// fib ~20-31% (C12/C13 proved this is an irreducible layout effect, not a
+    /// rootset/clone cost). Hoisting the cold arms into a separate function keeps
+    /// the hot dispatcher small and its codegen INSULATED from cold-arm growth:
+    /// the flip can no longer perturb the hot loop's layout.
+    ///
+    /// Behaviour is byte-identical to the pre-split monolith -- the cold arms call
+    /// the exact same `op_*` methods, just from a different (non-inlined) home.
     fn dispatch_instr(
         &mut self,
         instr: &Instruction,
@@ -6952,6 +6971,85 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // hoist per-opcode arms into their own &mut self methods one at a time
         // with no further textual churn.
 
+        // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
+        // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
+        // IsGe/Allocate/Deallocate; sieve adds IsNonemptyList/GetList/IsNeExact/
+        // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
+        // both workloads' dispatches. Keep these inline in `run`; route the rest
+        // to `dispatch_cold`.
+        match instr {
+            Instruction::Label { .. } | Instruction::Line { .. } => self.op_marker(module),
+
+            Instruction::Move { src, dst } => self.op_move(src, dst, module),
+
+            Instruction::Return => self.op_return(module),
+
+            Instruction::Call { arity, label } => self.op_call(arity, label, module),
+
+            Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
+
+            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
+
+            Instruction::Allocate { stack_need, live } => {
+                self.op_allocate(stack_need, live, module)
+            }
+
+            Instruction::Deallocate { n } => self.op_deallocate(n, module),
+
+            Instruction::IsGe { fail, a, b } => self.op_is_ge(fail, a, b, module),
+
+            Instruction::IsLt { fail, a, b } => self.op_is_lt(fail, a, b, module),
+
+            Instruction::IsInteger { fail, src } => self.op_is_integer(fail, src, module),
+
+            Instruction::IsNil { fail, src } => self.op_is_nil(fail, src, module),
+
+            Instruction::IsNonemptyList { fail, src } => {
+                self.op_is_nonempty_list(fail, src, module)
+            }
+
+            Instruction::IsNeExact { fail, a, b } => self.op_is_ne_exact(fail, a, b, module),
+
+            Instruction::GcBif2 {
+                fail,
+                live,
+                bif,
+                a,
+                b,
+                dst,
+            } => self.op_gc_bif2(fail, live, bif, a, b, dst, module),
+
+            Instruction::SelectVal { src, fail, cases } => {
+                self.op_select_val(src, fail, cases, module)
+            }
+
+            Instruction::TestHeap { live, .. } => self.op_test_heap(live, module),
+
+            Instruction::GetList { src, hd, tl } => self.op_get_list(src, hd, tl, module),
+
+            Instruction::PutList { head, tail, dst } => self.op_put_list(head, tail, dst, module),
+
+            _ => self.dispatch_cold(instr, module),
+        }
+    }
+
+    /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
+    /// handle inline. `#[cold]` + `#[inline(never)]` so LLVM never pulls these
+    /// ~105 rare arms (and the flip-divergent term Drop/Clone glue they carry)
+    /// back into `run`'s hot loop -- the whole point of the C14 split.
+    ///
+    /// See [`Self::dispatch_instr`]. The full match below is intentionally
+    /// exhaustive (it repeats the hot arms too) so it remains a self-contained,
+    /// total dispatcher; the hot arms are simply unreachable from here in
+    /// practice. Keeping them costs nothing (this function is never on the hot
+    /// path) and makes the cold table robust to future hot-set changes.
+    #[cold]
+    #[inline(never)]
+    fn dispatch_cold(
+        &mut self,
+        instr: &Instruction,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
         match instr {
             Instruction::Label { .. }
             | Instruction::Line { .. }
@@ -13588,7 +13686,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // guard family.
         let v = peek_operand(src, self.process)?;
         #[cfg(feature = "unsafe-arena")]
-        if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+        if leak_poison_enabled() {
             let self_id = ((self.process.pid.inner().id() as u64) << 32)
                 | self.process.pid.inner().serial() as u64;
             let func = self
@@ -17378,6 +17476,27 @@ fn drain_signals(
 /// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
 /// So a long HO-BIF callback runs to completion within the slot, which is the
 /// BEAM-faithful behaviour (a BIF may overrun the reduction boundary).
+/// Whether the C9 `DREAMVM_GC_LEAK_POISON` cons-ownership diagnostic is enabled.
+///
+/// Reads the env var ONCE into a process-lifetime cache. The diagnostic itself
+/// (`op_select_val`'s foreign-cons / poison check) sits on the COMPUTE-BOUND hot
+/// path -- fib's clause selection compiles to `select_val`, executed millions of
+/// times -- so a per-call `std::env::var_os` (which locks the env table and scans
+/// it) is a real hot-path cost. Under `unsafe-arena` that per-call lookup was the
+/// dominant share of fib's flip-ON regression (C14, `docs/design/
+/// c4-copying-collector.md` 9.11.17): it tripled `op_select_val`'s code size
+/// (3 -> 14 calls) and ran on every selection. Caching it to a single relaxed
+/// atomic load keeps the diagnostic fully functional (the env var is read once at
+/// startup, the standard pattern for a launch-time debug toggle) while removing
+/// the per-instruction cost.
+#[cfg(feature = "unsafe-arena")]
+#[inline]
+fn leak_poison_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some())
+}
+
 fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
