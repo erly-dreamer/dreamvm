@@ -10,8 +10,8 @@ eight v0.1 BIFs; see Deferred for `which_child/2`)
 
 ## What this crate is
 
-The sans-io codec for the query-only surface of the OTP `supervisor`
-module:
+The sans-io codec for the live RPC surface of the OTP `supervisor`
+module covered at v0.1:
 
 - `supervisor:which_children/1` -- list of all child specs and their
   current process state for a given supervisor.
@@ -19,6 +19,11 @@ module:
   `active`, `supervisors`, `workers`) of a supervisor's child
   population.
 - `supervisor:get_childspec/2` -- retrieve a single child spec by id.
+- `supervisor:get_callback_module/1` -- resolve the callback module
+  for a supervisor pid.
+- `supervisor:start_child/2` -- start a dynamic or regular child.
+- `supervisor:restart_child/2`, `terminate_child/2`, and
+  `delete_child/2` -- mutate existing child specs.
 
 This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
@@ -55,12 +60,16 @@ References:
 ### Crate-wide shape
 
 ```text
-// Encoders -- one per BIF plus two sup_ref helpers.
+// Encoders -- one per BIF, plus typed start_child and sup_ref helpers.
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope;
 pub fn encode_start_child_call(sup_ref: Term, child_spec_or_args: Term) -> RpcEnvelope;
 pub fn encode_start_child_call_typed(sup_ref: Term, spec: &ChildSpec) -> RpcEnvelope;
+pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_terminate_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_delete_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 
 pub fn sup_local(name: Atom) -> Term;   // bare atom form
 pub fn sup_pid(pid: Pid) -> Term;       // pid form
@@ -91,7 +100,7 @@ impl ChildSpec {
 }
 
 pub enum Restart      { Permanent, Transient, Temporary }
-pub enum Shutdown     { Brutal, Millis(u32), Infinity }
+pub enum Shutdown     { Brutal, Millis(u64), Infinity }
 pub enum ChildSpecType { Worker, Supervisor }
 pub enum Modules      { List(Vec<Atom>), Dynamic }
 
@@ -114,6 +123,27 @@ pub struct ChildCounts {
     pub workers: u64,
 }
 
+pub struct RestartChildOk {
+    pub child: Option<Pid>,
+    pub info: Option<Term>,
+}
+
+pub enum StartChildResult {
+    Started { child: Option<Pid> },
+    StartedWithInfo { child: Option<Pid>, info: Term },
+    AlreadyPresent,
+    AlreadyStarted { child: Option<Pid> },
+    StartError { reason: Term },
+}
+
+pub enum ChildMutationReason {
+    Running,
+    Restarting,
+    NotFound,
+    SimpleOneForOne,
+    Other(Box<Term>),
+}
+
 // Decoders -- one per BIF.
 pub fn parse_which_children_reply(
     term: Term, call: &'static str,
@@ -126,6 +156,26 @@ pub fn parse_count_children_reply(
 pub fn parse_get_childspec_reply(
     term: Term, call: &'static str,
 ) -> Result<Option<Term>, SupervisorError>;
+
+pub fn parse_get_callback_module_reply(
+    term: Term, call: &'static str,
+) -> Result<Atom, SupervisorError>;
+
+pub fn parse_start_child_reply(
+    term: Term, call: &'static str,
+) -> Result<StartChildResult, SupervisorError>;
+
+pub fn parse_restart_child_reply(
+    term: Term, call: &'static str,
+) -> Result<RestartChildOk, SupervisorError>;
+
+pub fn parse_terminate_child_reply(
+    term: Term, call: &'static str,
+) -> Result<(), SupervisorError>;
+
+pub fn parse_delete_child_reply(
+    term: Term, call: &'static str,
+) -> Result<(), SupervisorError>;
 ```
 
 ### SupRef and child_id representation
@@ -377,8 +427,8 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   not yet model).
 ## Definition of done for v0.1
 
-- All eight encoders return correctly-shaped `RpcEnvelope`s per the
-  OTP source citations above.
+- All eight BIF encoders and the typed `start_child` helper return
+  correctly-shaped `RpcEnvelope`s per the OTP source citations above.
 - All eight decoders implemented: `which_children`, `count_children`,
   `get_childspec`, `get_callback_module`, `start_child`, `restart_child`,
   `terminate_child`, `delete_child`.

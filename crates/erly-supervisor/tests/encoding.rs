@@ -408,7 +408,7 @@ fn child_spec_shutdown_millis() {
 /// `validShutdown/1` (lib/stdlib/src/supervisor.erl).
 #[test]
 fn child_spec_shutdown_millis_above_i32_max_encodes_bigint() {
-    let value: u32 = (i32::MAX as u32) + 1;
+    let value = (i32::MAX as u64) + 1;
     let spec =
         ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(value));
     let encoded = spec.encode();
@@ -423,9 +423,33 @@ fn child_spec_shutdown_millis_above_i32_max_encodes_bigint() {
             for (i, byte) in bi.digits.iter().enumerate() {
                 reconstructed |= (*byte as u64) << (i * 8);
             }
-            assert_eq!(reconstructed, value as u64);
+            assert_eq!(reconstructed, value);
         }
         other => panic!("expected BigInt for over-i32 shutdown timeout, got {other:?}"),
+    }
+}
+
+/// `Shutdown::Millis(n)` above `u32::MAX` stays representable in the
+/// typed builder and encodes as the same non-negative ETF bigint OTP
+/// accepts for `timeout()`.
+#[test]
+fn child_spec_shutdown_millis_above_u32_max_encodes_bigint() {
+    let value = (u32::MAX as u64) + 1;
+    let spec =
+        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(value));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    let shutdown = find_map_value(pairs, "shutdown").expect("shutdown key present");
+    match shutdown {
+        Term::BigInt(bi) => {
+            assert_eq!(bi.sign, erly_etf::Sign::Positive);
+            let mut reconstructed: u64 = 0;
+            for (i, byte) in bi.digits.iter().enumerate() {
+                reconstructed |= (*byte as u64) << (i * 8);
+            }
+            assert_eq!(reconstructed, value);
+        }
+        other => panic!("expected BigInt for over-u32 shutdown timeout, got {other:?}"),
     }
 }
 

@@ -211,7 +211,7 @@ pub enum Shutdown {
     /// Kill the child immediately with `exit(Pid, kill)` (`brutal_kill` atom on the wire).
     Brutal,
     /// Wait up to `n` milliseconds for the child to stop, then `exit(Pid, kill)`.
-    Millis(u32),
+    Millis(u64),
     /// Wait indefinitely for the child to stop (`infinity` atom on the wire).
     Infinity,
 }
@@ -222,10 +222,10 @@ impl Shutdown {
             Shutdown::Brutal => atom_term("brutal_kill"),
             Shutdown::Millis(n) => {
                 // OTP accepts any non_neg_integer(); Term::Integer is i32 so a
-                // u32 above i32::MAX would silently wrap to a negative wire
+                // u64 above i32::MAX would silently wrap to a negative wire
                 // value that OTP's validShutdown/1 rejects. Emit BigInt for
                 // the over-i32 range to preserve magnitude.
-                if n <= i32::MAX as u32 {
+                if n <= i32::MAX as u64 {
                     Term::Integer(n as i32)
                 } else {
                     let mut digits = Vec::new();
