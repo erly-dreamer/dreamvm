@@ -189,6 +189,9 @@ pub fn substitute_in_module_opaques(
     t: Type,
     current_module: &ModuleRef,
 ) -> Type;
+
+// Pretty rendering, re-exported at the crate root from pretty.
+pub fn render(ctx: &TypeCtx, t: Type) -> String;
 ```
 
 The opaque view takes `Option<&ModuleRef>`: `Some(m)` sees module `m`'s

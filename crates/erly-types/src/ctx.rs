@@ -603,8 +603,9 @@ impl TypeCtx {
 
 /// Balanced pair-up reduction over an associative + commutative
 /// combinator. Empty input returns `identity`; single-element input
-/// returns that element unchanged. Recursion depth of the resulting BDD
-/// is O(log N) instead of O(N) for a left-fold over N values.
+/// returns that element unchanged. Reduction rounds are O(log N)
+/// instead of O(N) for a left-fold over N values, keeping the
+/// intermediate BDD shape balanced.
 fn balanced_reduce<F>(mut types: Vec<Type>, identity: Type, mut combine: F) -> Type
 where
     F: FnMut(Type, Type) -> Type,
