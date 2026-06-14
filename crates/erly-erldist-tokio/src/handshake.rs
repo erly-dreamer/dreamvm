@@ -295,6 +295,7 @@ async fn run_handshake(
                 }
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistTokioError::MissingMandatoryFlags {
                         missing: missing_flags,
@@ -610,7 +611,8 @@ async fn dispatch_acceptor_events(
             | HandshakeEvent::StatusAlive { .. }
             | HandshakeEvent::DynamicNameAssigned { .. }
             | HandshakeEvent::EarlyStatus { .. }
-            | HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+            | HandshakeEvent::ChallengeReplyMismatch { .. }
+            | HandshakeEvent::CookieEncodingError { .. } => {}
         }
     }
     Ok(None)

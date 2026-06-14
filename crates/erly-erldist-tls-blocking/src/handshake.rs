@@ -359,6 +359,7 @@ fn run_initiator_dist_handshake(
                 }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
@@ -663,6 +664,10 @@ fn run_acceptor_dist_handshake(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
+            HandshakeEvent::CookieEncodingError { .. } => unreachable!(
+                "CookieEncodingError cannot fire from AwaitingName; \
+                 only emitted during digest computation"
+            ),
             HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
                 "AcceptorUpPending cannot fire on this acceptor path; \
                  mark_up_pending is not called in run_acceptor_dist_handshake"
@@ -734,6 +739,7 @@ fn run_acceptor_dist_handshake(
                 | HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
                 // acceptor path because run_acceptor_dist_handshake never

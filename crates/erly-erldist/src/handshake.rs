@@ -334,6 +334,18 @@ pub enum HandshakeEvent {
         stage: AuthStage,
     },
 
+    /// Local cookie bytes could not be encoded for OTP's digest algorithm.
+    ///
+    /// OTP's `gen_digest/2` treats cookie characters as Latin-1 bytes. A
+    /// cookie containing a code point above U+00FF cannot be represented and
+    /// authentication fails before a peer digest can be compared.
+    ///
+    /// Emitted before `AuthFailed { stage }` and the terminal `Closed` event.
+    CookieEncodingError {
+        /// Which handshake stage attempted to compute the digest.
+        stage: AuthStage,
+    },
+
     /// The peer's `send_name` used the legacy `'n'` packet (dist
     /// version 5, OTP 22 or earlier).
     ///
@@ -1049,6 +1061,19 @@ impl Handshake {
         }]
     }
 
+    fn fail_auth(
+        &mut self,
+        stage: AuthStage,
+        mut diagnostics: Vec<HandshakeEvent>,
+    ) -> Vec<HandshakeEvent> {
+        self.state = HandshakeState::Failed(DistError::BadCookieDigest);
+        diagnostics.push(HandshakeEvent::AuthFailed { stage });
+        diagnostics.push(HandshakeEvent::Closed {
+            reason: CloseReason::ProtocolError(Box::new(DistError::BadCookieDigest)),
+        });
+        diagnostics
+    }
+
     /// Compute the negotiated flags (local AND peer) with
     /// `expand_mandatory_25_flag` normalisation.
     ///
@@ -1318,11 +1343,13 @@ impl Handshake {
         // Digest = MD5(Latin-1(cookie) ++ peer_challenge_as_decimal_string)
         let digest = match gen_digest(&self.cookie, challenge) {
             Ok(d) => d,
-            Err(e) => {
-                self.state = HandshakeState::Failed(e);
-                return vec![HandshakeEvent::AuthFailed {
-                    stage: AuthStage::ChallengeReply,
-                }];
+            Err(_) => {
+                return self.fail_auth(
+                    AuthStage::ChallengeReply,
+                    vec![HandshakeEvent::CookieEncodingError {
+                        stage: AuthStage::ChallengeReply,
+                    }],
+                );
             }
         };
         let our_challenge = self
@@ -1357,19 +1384,18 @@ impl Handshake {
             .expect("challenge_sent always set on initiator");
         let expected_digest = match gen_digest(&self.cookie, our_challenge) {
             Ok(d) => d,
-            Err(e) => {
-                self.state = HandshakeState::Failed(e);
-                return vec![HandshakeEvent::AuthFailed {
-                    stage: AuthStage::ChallengeAck,
-                }];
+            Err(_) => {
+                return self.fail_auth(
+                    AuthStage::ChallengeAck,
+                    vec![HandshakeEvent::CookieEncodingError {
+                        stage: AuthStage::ChallengeAck,
+                    }],
+                );
             }
         };
 
         if received_digest != expected_digest {
-            self.state = HandshakeState::Failed(DistError::BadCookieDigest);
-            return vec![HandshakeEvent::AuthFailed {
-                stage: AuthStage::ChallengeAck,
-            }];
+            return self.fail_auth(AuthStage::ChallengeAck, Vec::new());
         }
 
         // Success.
@@ -1595,35 +1621,36 @@ impl Handshake {
         let our_challenge = self.challenge_sent.expect("challenge_sent set in accept");
         let expected_digest = match gen_digest(&self.cookie, our_challenge) {
             Ok(d) => d,
-            Err(e) => {
-                self.state = HandshakeState::Failed(e);
-                return vec![HandshakeEvent::AuthFailed {
-                    stage: AuthStage::ChallengeReply,
-                }];
+            Err(_) => {
+                return self.fail_auth(
+                    AuthStage::ChallengeReply,
+                    vec![HandshakeEvent::CookieEncodingError {
+                        stage: AuthStage::ChallengeReply,
+                    }],
+                );
             }
         };
 
         if received_digest != expected_digest {
-            self.state = HandshakeState::Failed(DistError::BadCookieDigest);
-            return vec![
-                HandshakeEvent::ChallengeReplyMismatch {
+            return self.fail_auth(
+                AuthStage::ChallengeReply,
+                vec![HandshakeEvent::ChallengeReplyMismatch {
                     expected: expected_digest,
                     received: received_digest,
-                },
-                HandshakeEvent::AuthFailed {
-                    stage: AuthStage::ChallengeReply,
-                },
-            ];
+                }],
+            );
         }
 
         // Valid. Send challenge_ack: MD5(Latin-1(cookie) ++ peer_challenge_as_decimal)
         let ack_digest = match gen_digest(&self.cookie, peer_challenge) {
             Ok(d) => d,
-            Err(e) => {
-                self.state = HandshakeState::Failed(e);
-                return vec![HandshakeEvent::AuthFailed {
-                    stage: AuthStage::ChallengeAck,
-                }];
+            Err(_) => {
+                return self.fail_auth(
+                    AuthStage::ChallengeAck,
+                    vec![HandshakeEvent::CookieEncodingError {
+                        stage: AuthStage::ChallengeAck,
+                    }],
+                );
             }
         };
         let ack_bytes = self.framed(&encode_send_challenge_ack_body(&ack_digest));

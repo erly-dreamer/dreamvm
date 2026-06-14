@@ -29,7 +29,7 @@ pub struct HandshakeIdentity {
     /// The full node name (`name@host` format).
     pub node_name: NodeName,
     /// The creation counter, assigned by EPMD at registration time.
-    creation: u32,
+    pub creation: u32,
     /// Whether this node is the initiator or acceptor in the handshake.
     pub role: HandshakeRole,
     /// The capability flags this node announces to the peer.

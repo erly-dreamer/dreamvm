@@ -321,6 +321,7 @@ async fn run_initiator_dist_handshake(
                 }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 | HandshakeEvent::AcceptorUpPending { .. }
                 | HandshakeEvent::WaitPending { .. }
@@ -443,6 +444,9 @@ pub(crate) async fn run_acceptor_dist_handshake(
             HandshakeEvent::ChallengeReplyMismatch { .. } => {
                 unreachable!("ChallengeReplyMismatch cannot fire from AwaitingName")
             }
+            HandshakeEvent::CookieEncodingError { .. } => {
+                unreachable!("CookieEncodingError cannot fire from AwaitingName")
+            }
             HandshakeEvent::AcceptorUpPending { .. } => {
                 unreachable!("AcceptorUpPending cannot fire on this acceptor path")
             }
@@ -520,6 +524,7 @@ pub(crate) async fn run_acceptor_dist_handshake(
                 | HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
                     return Err(TlsDistTokioError::InvalidConfig {

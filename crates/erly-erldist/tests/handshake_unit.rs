@@ -744,6 +744,74 @@ fn initiator_bad_cookie_at_ack() {
         )),
         "wrong ack digest should produce AuthFailed(ChallengeAck)"
     );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(_)
+            }
+        )),
+        "wrong ack digest should also produce terminal Closed; got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn initiator_cookie_encoding_error_is_diagnostic_and_closed() {
+    let initiator_challenge: u32 = 100;
+    let acceptor_challenge: u32 = 200;
+    let acceptor_creation: u32 = 5;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "\u{0100}",
+        1,
+        initiator_challenge,
+    );
+
+    hs.feed_bytes(&build_status(b"ok"));
+    let events = hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    ));
+
+    let cookie_error_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            HandshakeEvent::CookieEncodingError {
+                stage: AuthStage::ChallengeReply
+            }
+        )
+    });
+    let auth_failed_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeReply
+            }
+        )
+    });
+    let closed_pos = events
+        .iter()
+        .position(|e| matches!(e, HandshakeEvent::Closed { .. }));
+
+    assert!(
+        cookie_error_pos.is_some(),
+        "expected CookieEncodingError; got {events:?}"
+    );
+    assert!(
+        auth_failed_pos.is_some(),
+        "expected AuthFailed; got {events:?}"
+    );
+    assert!(closed_pos.is_some(), "expected Closed; got {events:?}");
+    assert!(
+        cookie_error_pos.unwrap() < auth_failed_pos.unwrap()
+            && auth_failed_pos.unwrap() < closed_pos.unwrap(),
+        "expected CookieEncodingError before AuthFailed before Closed; got {events:?}"
+    );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
 
@@ -1803,6 +1871,15 @@ fn acceptor_challenge_reply_mismatch() {
     assert!(
         auth_failed_pos.is_some(),
         "expected AuthFailed(ChallengeReply); got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(_)
+            }
+        )),
+        "expected terminal Closed; got {events:?}"
     );
     assert!(
         mismatch_pos.unwrap() < auth_failed_pos.unwrap(),

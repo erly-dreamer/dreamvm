@@ -348,6 +348,7 @@ impl DistListener {
                     HandshakeEvent::DynamicNameAssigned { .. } => {}
                     HandshakeEvent::EarlyStatus { .. } => {}
                     HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                    HandshakeEvent::CookieEncodingError { .. } => {}
                     HandshakeEvent::FlagNegotiationFailed { .. } => {}
                     HandshakeEvent::AcceptorUpPending { .. } => {}
                     // WaitPending: only emitted on the up_pending path; not
@@ -463,6 +464,10 @@ impl DistListener {
                 HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
                     "ChallengeReplyMismatch cannot fire from AwaitingName; \
                      only emitted during challenge_reply validation"
+                ),
+                HandshakeEvent::CookieEncodingError { .. } => unreachable!(
+                    "CookieEncodingError cannot fire from AwaitingName; \
+                     only emitted during digest computation"
                 ),
                 HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
                     "AcceptorUpPending cannot fire on the normal (non-up_pending) acceptor path"

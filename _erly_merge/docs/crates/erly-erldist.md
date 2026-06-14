@@ -59,7 +59,7 @@ public surface and the OTP-source-cited subset each item maps to.
 - Handshake events (`HandshakeComplete`, `AuthFailed`,
   `MissingMandatoryFlag`, `StatusAlive`, `DynamicNameAssigned`
   acceptance, `Closed`, `UnsupportedVersion`).
-- Pass-through (`'p'`) and zero-entry `'D'` distribution-header
+- Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
   paths.
 - Differential oracle for handshake plus baseline control
   messages.
@@ -299,7 +299,7 @@ post-handshake state machine.
   Encoder side: the `send()` path always emits the canonical
   `[131, 'D', ...]` / `['p', 131, ...]` shape per the
   negotiated flag set; the bare-tag shapes are decoder-only.
-- `pub fn Connection::send_tick(&mut self) -> Vec<u8>`
+- `pub fn Connection::send_tick(&mut self) -> [u8; 4]`
   -- emits a keepalive tick frame (4 bytes of zero;
   `dist_util.erl`'s tick convention). The adapter's timer
   wheel calls this on its tick interval; the state machine
@@ -414,9 +414,17 @@ enum HandshakeState {
   NAME_ME, sends creation 0, and on the `'named:'` response
   adopts the acceptor-assigned name+creation into `self.local`
   (`dist_util.erl:1041-1051`). See Currently implemented.
-- `AuthFailed { stage: AuthStage }` -- a digest mismatch in
-  either `recv_challenge_reply` or `recv_challenge_ack`. The
-  state transitions to `Failed`; the adapter closes the socket.
+- `AuthFailed { stage: AuthStage }` -- authentication failed
+  while computing or comparing the digest in
+  `recv_challenge_reply` or `recv_challenge_ack`. The state
+  transitions to `Failed`; a terminal `Closed` event follows so
+  adapters relying on `Closed` for teardown receive the same
+  signal on auth failures as on protocol failures.
+- `CookieEncodingError { stage: AuthStage }` -- local cookie
+  characters could not be represented as Latin-1 bytes for OTP's
+  `gen_digest/2` algorithm. Emitted before `AuthFailed` and
+  `Closed`, so operators can distinguish a local cookie encoding
+  problem from a peer digest mismatch.
 - `UnsupportedVersion { peer_supports: Option<u16> }` -- the
   peer's `send_name` shape was the legacy `'n'` packet. v0.1
   rejects this (we target dist version 6, OTP 23+; legacy
@@ -757,7 +765,10 @@ message, per `external.h:120`), emits the distribution
 header carrying the cache-update entries and flag bits per
 the half-byte layout, and encodes the message body using
 `ATOM_CACHE_REF` (tag 82) for cached atoms and full atom
-encoding for newly-introduced ones.
+encoding for newly-introduced ones. Atom collection and
+substitution include bare atoms, container members, native
+record metadata, and structured atom fields in Pids, Ports,
+References, Exports, and NewFuns.
 
 **Header flag-byte layout** (verified at
 `external.c:201-208` and the decoder at `external.c:1003-1018`).
@@ -1575,14 +1586,14 @@ rather than kept for history.
    finds the current split awkward; the timer-wheel layer is
    the right place until then.
 7. **Atom cache + fragments interaction** (resolved). The
-   fragment reassembler buffers the full distribution-header
-   body from the `'E'` frame (which carries atom-cache header
-   + first payload bytes) and appends `'F'` continuation
-   bytes. The completed buffer is decoded via
-   `decode_reassembled`, which runs the normal atom-cache
-   path against the reassembled header. Cache updates are
-   therefore applied on completion of the last fragment,
-   consistent with OTP's `'E'`-header-carries-cache-updates
+   fragment reassembler parses the atom-cache header from the
+   `'E'` frame as soon as that frame arrives, then buffers only
+   the control and payload bytes plus the per-message
+   translation table. This makes cache updates visible to later
+   independent frames before the fragmented message completes,
+   while `decode_reassembled` still resolves the completed
+   control and payload terms against the original translation
+   table. This matches OTP's `'E'`-header-carries-cache-updates
    semantics (`erts/emulator/beam/external.c:465-479`).
 8. **Oracle residual variance in 4 scenarios.** Probe-level
    determinism + canon-level field substitution land 6/10

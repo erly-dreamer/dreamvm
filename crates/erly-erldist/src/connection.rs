@@ -5,7 +5,6 @@
 //! [`crate::Handshake::into_connection`].
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use erly_etf::{
@@ -52,10 +51,11 @@ pub const FRAGMENT_SIZE: usize = 64 * 1024;
 /// `DIST_FRAG_CONT` (`'F'`); completed when the final fragment
 /// (`frag_id == 1`) is received.
 ///
-/// The `body` accumulates the distribution-header body bytes across all
-/// fragments. The first (FRAG_HEADER) frame contributes atom-cache header +
-/// ctrl bytes + first payload bytes; each FRAG_CONT appends continuation
-/// payload bytes.
+/// The `body` accumulates control and payload bytes across all fragments.
+/// The first (FRAG_HEADER) frame's atom-cache header is parsed immediately
+/// so its cache updates are visible to later independent frames; `body`
+/// starts at the control term that follows that header. Each FRAG_CONT
+/// appends continuation payload bytes.
 ///
 /// `expected_frag_id` tracks the descending fragment counter OTP enforces:
 /// the FRAG_HEADER carries `frag_id == N` (the total fragment count); each
@@ -67,8 +67,10 @@ pub const FRAGMENT_SIZE: usize = 64 * 1024;
 /// `erts_kill_dist_connection`).
 #[derive(Debug)]
 struct FragmentBuffer {
-    /// Accumulated distribution-header body bytes.
+    /// Accumulated control and payload bytes.
     body: Vec<u8>,
+    /// Per-message atom translation table parsed from the FRAG_HEADER.
+    attab: Vec<Atom>,
     /// The `frag_id` the next FRAG_CONT for this sequence must carry.
     ///
     /// Set to `N - 1` when the FRAG_HEADER (`frag_id == N`) is buffered, then
@@ -89,7 +91,7 @@ enum FragOutcome {
     /// complete, so no event is emitted.
     Buffered,
     /// This was the final fragment: decode the reassembled body.
-    Decode(Vec<u8>),
+    Decode { body: Vec<u8>, attab: Vec<Atom> },
     /// A fatal ordering violation -- surface a `BadFrame` and fail the
     /// connection, matching OTP's `data_error` path.
     Fatal(DistError),
@@ -503,30 +505,41 @@ impl Connection {
                         } else {
                             Vec::new()
                         };
-                        match self.fragment_bufs.entry(seq_id) {
-                            // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
-                            // for an in-flight seq_id -> data_error
-                            // (dist.c:2122). A second FRAG_HEADER while the prior
-                            // sequence is still reassembling is fatal -- checked
-                            // before the frag_id branch, matching OTP's
-                            // insert-then-inspect order.
-                            Entry::Occupied(_) => FragOutcome::Fatal(DistError::BadFraming {
+                        // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
+                        // for an in-flight seq_id -> data_error
+                        // (dist.c:2122). A second FRAG_HEADER while the prior
+                        // sequence is still reassembling is fatal and must not
+                        // mutate the atom cache.
+                        if self.fragment_bufs.contains_key(&seq_id) {
+                            FragOutcome::Fatal(DistError::BadFraming {
                                 reason: "duplicate DIST_FRAG_HEADER for an in-flight sequence",
-                            }),
-                            Entry::Vacant(slot) => {
-                                if frag_id == 1 {
-                                    // frag_id == N == 1: the header is also the only
-                                    // (last) fragment. Decode the body directly,
-                                    // leaving the slot vacant.
-                                    FragOutcome::Decode(useful)
-                                } else {
-                                    // frag_id == N > 1: buffer and await
-                                    // N-1, N-2, ... 1.
-                                    slot.insert(FragmentBuffer {
-                                        body: useful,
-                                        expected_frag_id: frag_id - 1,
-                                    });
-                                    FragOutcome::Buffered
+                            })
+                        } else {
+                            match parse_dist_header_body(&useful, self.atom_cache.as_mut()) {
+                                Err(e) => FragOutcome::Fatal(e),
+                                Ok((payload_start, attab)) => {
+                                    let payload = payload_start.to_vec();
+                                    if frag_id == 1 {
+                                        // frag_id == N == 1: the header is also the only
+                                        // (last) fragment. Decode the body directly,
+                                        // leaving the slot vacant.
+                                        FragOutcome::Decode {
+                                            body: payload,
+                                            attab,
+                                        }
+                                    } else {
+                                        // frag_id == N > 1: buffer and await
+                                        // N-1, N-2, ... 1.
+                                        self.fragment_bufs.insert(
+                                            seq_id,
+                                            FragmentBuffer {
+                                                body: payload,
+                                                attab,
+                                                expected_frag_id: frag_id - 1,
+                                            },
+                                        );
+                                        FragOutcome::Buffered
+                                    }
                                 }
                             }
                         }
@@ -562,7 +575,10 @@ impl Connection {
                                     // to decode. `remove` cannot fail -- we just
                                     // matched `Some`.
                                     let buf = self.fragment_bufs.remove(&seq_id).unwrap();
-                                    FragOutcome::Decode(buf.body)
+                                    FragOutcome::Decode {
+                                        body: buf.body,
+                                        attab: buf.attab,
+                                    }
                                 } else {
                                     FragOutcome::Buffered
                                 }
@@ -572,8 +588,8 @@ impl Connection {
 
                     match outcome {
                         FragOutcome::Buffered => {}
-                        FragOutcome::Decode(reassembled) => {
-                            match self.decode_reassembled(reassembled) {
+                        FragOutcome::Decode { body, attab } => {
+                            match self.decode_reassembled(body, attab) {
                                 Ok(evt) => {
                                     if let Some(obs) = &self.observer {
                                         obs.on_inbound(&self.buffer[..4 + len], &evt);
@@ -847,49 +863,44 @@ impl Connection {
 
     /// Decode a fully-reassembled fragmented message body.
     ///
-    /// `body` is the concatenation of the FRAG_HEADER frame's payload (the
-    /// atom-cache header `NumberOfAtomCacheRefs` onward + control term + first
-    /// chunk of the message term) followed by every FRAG_CONT frame's raw
-    /// payload bytes.
+    /// `body` is the concatenation of the FRAG_HEADER frame's control term
+    /// and first payload chunk followed by every FRAG_CONT frame's raw
+    /// payload bytes. The FRAG_HEADER atom-cache header is parsed as soon as
+    /// the first fragment arrives, because it updates the connection cache
+    /// immediately and later independent frames may refer to those entries
+    /// before the fragmented message completes.
     ///
     /// Per OTP's fragmented framing the `DIST_FRAG_HEADER('E')` tag *replaces*
     /// the `VERSION_MAGIC` + `DIST_HEADER('D')` prefix of a non-fragmented
     /// frame: the `NumberOfAtomCacheRefs` byte follows the 8-byte FragmentId
     /// directly (`external.c:440-460`, decoded at `external.c:978-995` where the
     /// frag-header parse does `ep += 16` past seq/frag, `ep += 2` past
-    /// magic/tag, then reads `no_atoms`). So the reassembled body starts
-    /// DIRECTLY at the `NumberOfAtomCacheRefs` byte -- there is NO leading
-    /// `[131, 'D']` to skip. This is the receive-side mirror of
-    /// `encode_fragmented` stripping that prefix on send.
-    ///
-    /// `parse_dist_header_body` already expects bytes starting at the N byte,
-    /// so the reassembled body is fed to it as-is.
+    /// magic/tag, then reads `no_atoms`). This method receives the bytes after
+    /// that atom-cache header because the header is parsed immediately when
+    /// the `DIST_FRAG_HEADER` frame arrives.
     ///
     /// OTP reference: `erts/doc/guides/erl_ext_dist.md` §Fragments -- "The
     /// starting distribution header is very similar to a non-fragmented
     /// distribution header" (the difference being the `'E'`/seq/frag header in
     /// place of the `'D'` tag); `external.c:961-995` (the frag-header /
     /// frag-cont decode paths).
-    fn decode_reassembled(&mut self, body: Vec<u8>) -> Result<DistEvent, DistError> {
-        // The reassembled body starts at the `NumberOfAtomCacheRefs` (N) byte:
-        // the FRAG_HEADER tag already stood in for the `[VERSION_MAGIC,
-        // DIST_HEADER]` prefix on the wire, and `encode_fragmented` strips that
-        // prefix on send. `parse_dist_header_body` expects exactly these bytes.
+    fn decode_reassembled(
+        &mut self,
+        body: Vec<u8>,
+        attab: Vec<Atom>,
+    ) -> Result<DistEvent, DistError> {
         if body.is_empty() {
             return Err(DistError::BadFraming {
-                reason: "reassembled fragment body is empty (missing NumberOfAtomCacheRefs byte)",
+                reason: "reassembled fragment body is empty (missing control tuple)",
             });
         }
-        let hdr_body = &body[..];
-
-        let (payload_start, attab) = parse_dist_header_body(hdr_body, self.atom_cache.as_mut())?;
 
         // Per the OTP ETF spec: distribution-header path omits the ETF
         // version byte (131) from the terms that follow. Fragment path matches.
         let (control_term, remainder) = if attab.is_empty() {
-            decode_term(payload_start).map_err(|e| DistError::EtfDecode { source: e })?
+            decode_term(&body).map_err(|e| DistError::EtfDecode { source: e })?
         } else {
-            decode_term_resolving_cache_refs(payload_start, &attab)
+            decode_term_resolving_cache_refs(&body, &attab)
                 .map_err(|e| DistError::EtfDecode { source: e })?
         };
 
@@ -917,8 +928,8 @@ impl Connection {
     /// Returns 4 bytes of zero (the tick convention from
     /// `dist_util.erl`). The adapter's timer wheel calls this on its
     /// tick interval; the state machine itself owns no clock.
-    pub fn send_tick(&mut self) -> Vec<u8> {
-        let frame = vec![0u8, 0, 0, 0];
+    pub fn send_tick(&mut self) -> [u8; 4] {
+        let frame = [0u8, 0, 0, 0];
         if let Some(obs) = &self.observer {
             obs.on_outbound_tick(&frame);
         }

@@ -304,6 +304,9 @@ fn run_handshake(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                // CookieEncodingError: extra diagnostics; AuthFailed and
+                // Closed follow in the same batch.
+                HandshakeEvent::CookieEncodingError { .. } => {}
                 // FlagNegotiationFailed: terminal event after the per-flag
                 // MissingMandatoryFlag sequence; report the full accumulated set.
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
@@ -568,6 +571,10 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
+            HandshakeEvent::CookieEncodingError { .. } => unreachable!(
+                "CookieEncodingError cannot fire from AwaitingName; \
+                 only emitted during digest computation"
+            ),
             HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
                 "AcceptorUpPending cannot fire on the normal (non-up_pending) acceptor path"
             ),
@@ -643,6 +650,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistBlockingError::MissingMandatoryFlags {
                         missing: missing_flags,
@@ -823,6 +831,10 @@ fn run_up_pending_state_machine_inner(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
+            HandshakeEvent::CookieEncodingError { .. } => unreachable!(
+                "CookieEncodingError cannot fire from AwaitingName; \
+                 only emitted during digest computation"
+            ),
             HandshakeEvent::WaitPending { .. } => unreachable!(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
@@ -909,6 +921,7 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistBlockingError::MissingMandatoryFlags {
                         missing: missing_flags,

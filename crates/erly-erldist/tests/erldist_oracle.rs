@@ -621,10 +621,11 @@ fn probe_to_peer_frames_are_well_formed() {
 // appear in the decoded `DistMessage`, so a round trip can't see them. Byte-
 // comparison against OTP's real frame does.
 //
-// The `'D'` atom-cache path is deferred (Open Q10 + Q8): OTP's header slot
-// assignment is run-dependent and cannot be byte-matched without replicating
-// OTP's cache-eviction policy. The `atom_cache_*` scenarios are therefore
-// excluded here; they keep their decode-direction coverage above.
+// The `'D'` atom-cache path is intentionally excluded from byte comparison:
+// header slot assignment is encoder-private, and matching OTP's exact slots
+// would couple erly to ERTS's internal atom hash. The `atom_cache_*`
+// scenarios keep decode-direction coverage above; encode-direction coverage
+// is functional through live OTP decode in erly-erldist-blocking.
 // ---------------------------------------------------------------------------
 
 /// Scenarios whose post-handshake frames OTP emitted in PASS-THROUGH (`'p'`)

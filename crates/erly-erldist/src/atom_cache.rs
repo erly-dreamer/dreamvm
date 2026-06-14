@@ -441,7 +441,7 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
     let mut entries: Vec<(u16, bool, Atom)> = Vec::new();
     let mut attab: Vec<Atom> = Vec::new();
     let mut long_atoms = false;
-    let mut claimed_cix: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut claimed_cix = SeenBitset::new();
 
     for atom in &ordered {
         match cache.lookup_outbound(atom) {
@@ -450,7 +450,7 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
                 attab.push(atom.clone());
             }
             OutboundLookup::Miss { cix } => {
-                if !claimed_cix.insert(cix) {
+                if claimed_cix.test_and_set(cix as usize) {
                     // Intra-batch collision: an earlier atom in this batch already
                     // claims this slot.  Treat as Full -- skip cache; the body
                     // encoder emits this atom in full.
@@ -683,55 +683,33 @@ pub fn decode_dist_header(
 /// Walk a term tree and collect all atoms into `out`, preserving first-seen
 /// order and deduplicating.
 ///
-/// Only the term shapes that [`encode_term_with_refs`] can actually
-/// substitute are walked: bare `Atom` plus the recursive containers
-/// `Tuple`, `List`, `Map`, and `NativeRecord`.
-///
-/// `Pid`, `Port`, `Reference`, `NewFun`, and `Export` all carry atoms in
-/// structured positions (node atom, module, function) that OTP does
-/// substitute via the cache, but our encoder does not (yet) -- the
-/// substitution would require interleaving cache-aware atom writes with
-/// the wire-format scaffolding of each tag layout (NEW_PID_EXT,
-/// NEW_FUN_EXT, EXPORT_EXT, ...).  Collecting their atoms here without
-/// matching substitution in `encode_term_with_refs_inner` would produce
-/// strictly *worse* wire output than no cache at all: we would claim a
-/// new-entry slot in the header but emit the full ATOM_EXT in the body.
-/// Treating these terms as opaque keeps the contract honest.  See the
-/// plan.md open question for the planned follow-up that closes the gap.
+/// The walk follows every atom-bearing ETF shape that the cache-aware
+/// encoder substitutes, including structured terms such as Pids, Ports,
+/// References, Exports, and NewFuns.
 pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
-    // Pre-populate the seen set from whatever the caller already placed in
-    // `out` so we honour pre-existing entries without re-scanning the vec on
-    // every insertion.
-    let mut seen: std::collections::HashSet<Atom> = out.iter().cloned().collect();
-    collect_atoms_inner(term, out, &mut seen);
+    collect_atoms_inner(term, out);
 }
 
-fn collect_atoms_inner(
-    term: &erly_etf::Term,
-    out: &mut Vec<Atom>,
-    seen: &mut std::collections::HashSet<Atom>,
-) {
+fn collect_atoms_inner(term: &erly_etf::Term, out: &mut Vec<Atom>) {
     match term {
         erly_etf::Term::Atom(a) => {
-            if seen.insert(a.clone()) {
-                out.push(a.clone());
-            }
+            push_unique_atom(out, a);
         }
         erly_etf::Term::Tuple(elems) => {
             for e in elems {
-                collect_atoms_inner(e, out, seen);
+                collect_atoms_inner(e, out);
             }
         }
         erly_etf::Term::List { elements, tail } => {
             for e in elements {
-                collect_atoms_inner(e, out, seen);
+                collect_atoms_inner(e, out);
             }
-            collect_atoms_inner(tail, out, seen);
+            collect_atoms_inner(tail, out);
         }
         erly_etf::Term::Map(pairs) => {
             for (k, v) in pairs {
-                collect_atoms_inner(k, out, seen);
-                collect_atoms_inner(v, out, seen);
+                collect_atoms_inner(k, out);
+                collect_atoms_inner(v, out);
             }
         }
         erly_etf::Term::NativeRecord(record) => {
@@ -739,19 +717,41 @@ fn collect_atoms_inner(
                 .chain(std::iter::once(&record.name))
                 .chain(record.fields.iter().map(|(field_name, _)| field_name))
             {
-                if seen.insert(atom.clone()) {
-                    out.push(atom.clone());
-                }
+                push_unique_atom(out, atom);
             }
             for (_, value) in &record.fields {
-                collect_atoms_inner(value, out, seen);
+                collect_atoms_inner(value, out);
             }
         }
-        // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,
-        // Pid, Port, Reference, NewFun, Export - see the doc comment above;
-        // atoms in structured positions are intentionally not collected
-        // until the encoder can substitute them.
+        erly_etf::Term::Pid(pid) => {
+            push_unique_atom(out, pid.node());
+        }
+        erly_etf::Term::Port(port) => {
+            push_unique_atom(out, port.node());
+        }
+        erly_etf::Term::Reference(reference) => {
+            push_unique_atom(out, reference.node());
+        }
+        erly_etf::Term::Export(export) => {
+            push_unique_atom(out, &export.module);
+            push_unique_atom(out, &export.function);
+        }
+        erly_etf::Term::NewFun(fun) => {
+            push_unique_atom(out, &fun.module);
+            push_unique_atom(out, fun.pid.node());
+            for free_var in &fun.free_vars {
+                collect_atoms_inner(free_var, out);
+            }
+        }
+        // SmallInteger, Integer, BigInt, Float, Nil, Binary, and BitBinary
+        // carry no atoms.
         _ => {}
+    }
+}
+
+fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
+    if !out.iter().any(|existing| existing == atom) {
+        out.push(atom.clone());
     }
 }
 
@@ -828,10 +828,79 @@ fn encode_term_with_refs_inner(term: &erly_etf::Term, attab: &[Atom], out: &mut 
                 encode_term_with_refs_inner(value, attab, out);
             }
         }
+        erly_etf::Term::Pid(pid) => {
+            out.push(88u8); // NEW_PID_EXT
+            encode_atom_with_refs(pid.node(), attab, out);
+            out.extend_from_slice(&pid.id().to_be_bytes());
+            out.extend_from_slice(&pid.serial().to_be_bytes());
+            out.extend_from_slice(&pid.creation().to_be_bytes());
+        }
+        erly_etf::Term::Port(port) => {
+            out.push(120u8); // V4_PORT_EXT
+            encode_atom_with_refs(port.node(), attab, out);
+            out.extend_from_slice(&port.id().to_be_bytes());
+            out.extend_from_slice(&port.creation().to_be_bytes());
+        }
+        erly_etf::Term::Reference(reference) => {
+            let ids = reference.ids();
+            out.push(90u8); // NEWER_REFERENCE_EXT
+            out.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+            encode_atom_with_refs(reference.node(), attab, out);
+            out.extend_from_slice(&reference.creation().to_be_bytes());
+            for id in ids {
+                out.extend_from_slice(&id.to_be_bytes());
+            }
+        }
+        erly_etf::Term::Export(export) => {
+            out.push(113u8); // EXPORT_EXT
+            encode_atom_with_refs(&export.module, attab, out);
+            encode_atom_with_refs(&export.function, attab, out);
+            out.push(97u8); // SMALL_INTEGER_EXT
+            out.push(export.arity);
+        }
+        erly_etf::Term::NewFun(fun) => {
+            encode_new_fun_with_refs(fun, attab, out);
+        }
         // All other term types: fall back to the standard encoder.
         other => {
             erly_etf::encode_term(other, out);
         }
+    }
+}
+
+fn encode_new_fun_with_refs(fun: &erly_etf::NewFun, attab: &[Atom], out: &mut Vec<u8>) {
+    out.push(112u8); // NEW_FUN_EXT
+    let body_start = out.len();
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    out.push(fun.arity);
+    out.extend_from_slice(&fun.uniq);
+    out.extend_from_slice(&fun.index.to_be_bytes());
+    out.extend_from_slice(&fun.num_free().to_be_bytes());
+    encode_atom_with_refs(&fun.module, attab, out);
+    encode_integer_field(fun.old_index, out);
+    encode_integer_field(fun.old_uniq, out);
+    out.push(88u8); // NEW_PID_EXT
+    encode_atom_with_refs(fun.pid.node(), attab, out);
+    out.extend_from_slice(&fun.pid.id().to_be_bytes());
+    out.extend_from_slice(&fun.pid.serial().to_be_bytes());
+    out.extend_from_slice(&fun.pid.creation().to_be_bytes());
+    for var in &fun.free_vars {
+        encode_term_with_refs_inner(var, attab, out);
+    }
+
+    let total = u32::try_from(out.len() - body_start)
+        .expect("NEW_FUN_EXT body exceeds the 4 GiB u32 wire limit");
+    out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
+}
+
+fn encode_integer_field(v: i32, out: &mut Vec<u8>) {
+    if let Ok(b) = u8::try_from(v) {
+        out.push(97u8); // SMALL_INTEGER_EXT
+        out.push(b);
+    } else {
+        out.push(98u8); // INTEGER_EXT
+        out.extend_from_slice(&v.to_be_bytes());
     }
 }
 
@@ -847,8 +916,8 @@ fn encode_atom_with_refs(atom: &Atom, attab: &[Atom], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_etf::{Export, Term};
-    use erly_symbols::Atom;
+    use erly_etf::{Export, NewFun, Term};
+    use erly_symbols::{Atom, Pid, Port, Ref};
 
     /// OTP's `insert_acache_map` (external.c:283-295) only inserts an atom when
     /// the target slot is empty (`cache[ix].iix < 0`).  When the slot is already
@@ -1013,27 +1082,52 @@ mod tests {
         None
     }
 
-    /// `collect_atoms` must not collect atoms from `Export` (or `NewFun`,
-    /// or `Pid`/`Port`/`Reference`) because `encode_term_with_refs_inner`
-    /// does not substitute atoms inside those structured shapes.  If we
-    /// collected here, the header would claim a new-entry slot that the
-    /// body cannot use -- strictly worse than no cache.
     #[test]
-    fn collect_atoms_does_not_walk_export_internals() {
+    fn structured_term_atoms_use_cache_refs() {
+        let node = Atom::from_utf8(b"node@host").unwrap();
+        let module = Atom::from_utf8(b"kernel").unwrap();
+        let function = Atom::from_utf8(b"spawn").unwrap();
+        let free = Atom::from_utf8(b"free_var").unwrap();
+        let pid = Pid::new(node.clone(), 7, 0, 1);
+        let port = Port::new(node.clone(), 11, 1);
+        let reference = Ref::new(node.clone(), 1, &[13, 17]).unwrap();
         let term = Term::Tuple(vec![
-            Term::Atom(Atom::from_utf8(b"hello").unwrap()),
+            Term::Pid(pid.clone()),
+            Term::Port(port),
+            Term::Reference(reference),
             Term::Export(Export {
-                module: Atom::from_utf8(b"kernel").unwrap(),
-                function: Atom::from_utf8(b"spawn").unwrap(),
+                module: module.clone(),
+                function: function.clone(),
                 arity: 3,
+            }),
+            Term::NewFun(NewFun {
+                size: 55,
+                arity: 1,
+                uniq: [1; 16],
+                index: 2,
+                module: module.clone(),
+                old_index: 9,
+                old_uniq: -1,
+                pid,
+                free_vars: vec![Term::Atom(free.clone())],
             }),
         ]);
 
         let mut atoms = Vec::new();
         collect_atoms(&term, &mut atoms);
 
-        assert_eq!(atoms.len(), 1, "expected one atom; got {atoms:?}");
-        assert_eq!(atoms[0].as_str(), "hello");
+        assert_eq!(atoms, vec![node, module, function, free]);
+
+        let encoded = encode_term_with_refs(&term, &atoms);
+        let atom_cache_ref_tags = encoded.iter().filter(|&&byte| byte == 82u8).count();
+        assert_eq!(
+            atom_cache_ref_tags, 8,
+            "Pid, Port, Reference, Export, and NewFun atom fields must use cache refs"
+        );
+
+        let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &atoms).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded, term);
     }
 
     #[test]

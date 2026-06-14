@@ -264,7 +264,8 @@ fn send_emits_dist_header_when_cache_negotiated() {
     // Frame layout: [len:u32][body].
     // With atom-cache active, body = [131, 'D', N, (flags), ..., ctrl_term].
     // Per OTP external.c:500 the ctrl_term is NOT preceded by VERSION_MAGIC (131).
-    // Link has no atoms, so N=0 and the header is [131, 'D', 0, ctrl_bytes].
+    // Link carries two Pids, so the node atoms are cacheable structured-term
+    // atoms and the header is [131, 'D', 2, ...].
     assert!(frame.len() >= 7, "frame too short: {}", frame.len());
     let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
     assert_eq!(
@@ -282,7 +283,7 @@ fn send_emits_dist_header_when_cache_negotiated() {
         "second body byte must be DIST_HEADER ('D' = 68), got {:#04x}",
         frame[5]
     );
-    assert_eq!(frame[6], 0u8, "N must be 0 for Link (no atoms)");
+    assert_eq!(frame[6], 2u8, "N must teach both Link pid node atoms");
 }
 
 /// When the connection was created without `DistHdrAtomCache` in the
@@ -406,7 +407,7 @@ fn tick_frame_decoded() {
 fn tick_frame_encoded() {
     let mut conn = make_connection_via_handshake();
     let bytes = conn.send_tick();
-    assert_eq!(bytes, vec![0u8, 0, 0, 0]);
+    assert_eq!(bytes, [0u8, 0, 0, 0]);
 }
 
 #[test]
@@ -417,6 +418,52 @@ fn multiple_ticks_in_one_call() {
     assert_eq!(events.len(), 2);
     assert!(matches!(events[0], DistEvent::Tick));
     assert!(matches!(events[1], DistEvent::Tick));
+}
+
+#[test]
+fn nodedown_reason_variants_are_distinct_event_payloads() {
+    use erly_erldist::NodeDownReason;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct StaticMsg(&'static str);
+    impl fmt::Display for StaticMsg {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for StaticMsg {}
+
+    let closed = DistEvent::Closed {
+        reason: NodeDownReason::ConnectionClosed,
+    };
+    let timeout = DistEvent::Closed {
+        reason: NodeDownReason::NetTickTimeout,
+    };
+    let send_failed = DistEvent::Closed {
+        reason: NodeDownReason::SendNetTickFailed {
+            source: std::sync::Arc::new(StaticMsg("tick write failed")),
+        },
+    };
+
+    assert!(matches!(
+        closed,
+        DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed
+        }
+    ));
+    assert!(matches!(
+        timeout,
+        DistEvent::Closed {
+            reason: NodeDownReason::NetTickTimeout
+        }
+    ));
+    match send_failed {
+        DistEvent::Closed {
+            reason: NodeDownReason::SendNetTickFailed { source },
+        } => assert_eq!(source.to_string(), "tick write failed"),
+        other => panic!("expected SendNetTickFailed, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4388,7 +4435,7 @@ mod traffic_observer {
         let mut conn = no_cache_connection();
         conn.set_traffic_observer(rec.clone());
         let tick = conn.send_tick();
-        assert_eq!(tick, vec![0, 0, 0, 0]);
+        assert_eq!(tick, [0, 0, 0, 0]);
         let ticks = rec.outbound_ticks.lock().unwrap();
         assert_eq!(ticks.len(), 1, "the outbound tick must be observed");
         assert_eq!(ticks[0], vec![0, 0, 0, 0]);
