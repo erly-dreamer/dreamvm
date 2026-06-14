@@ -108,9 +108,9 @@ pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{
     BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
     CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig, DistTable, DistTlsParams,
-    DistTlsVerify, DreamToml, DriverWarning, EnvOverrides, EpmdMode, HealthConfig, HealthTable,
-    LoggingConfig, LoggingTable, SchedulerBindType, SchedulerConfig, SchedulerTable,
-    SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig, VmFlags, resolve,
+    DistTlsVerify, DreamToml, DriverWarning, EnvOverrides, EpmdMode, FilenameEncoding,
+    HealthConfig, HealthTable, LoggingConfig, LoggingTable, SchedulerBindType, SchedulerConfig,
+    SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig, VmFlags, resolve,
     substitute_env_vars,
 };
 

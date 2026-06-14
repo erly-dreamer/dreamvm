@@ -1297,16 +1297,19 @@ direction already settled.
   auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
   acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
   bif-erlang/interp.
-- **inet option strictness + `native_name_encoding`.** DECISION: (a) closed-socket
+- **inet option strictness.** DECISION: (a) closed-socket
   `setopts/getopts -> {error,einval}` -- do it (low Phoenix risk). (b) `setopts`
   unknown-option strictness: the leniency masks UNIMPLEMENTED options, not
   truly-unknown ones, so the chunk is "audit which options Phoenix/Cowboy pass
   that DREAM ignores -> IMPLEMENT those -> then make truly-unknown strict (einval)",
-  gated on a `just acceptance` run. (c) `+fnl`/`+fnu` filename encoding: parse in
-  `dreamvm-cli`'s erl-flag parser, store as a VM-global in config/host-runtime,
-  thread into `dreamvm-bif-file`'s `path` module (`native_name_encoding/0`
-  currently always UTF-8 = OTP's `+fnu` Linux default, so no divergence on the
-  supported config).
+  gated on a `just acceptance` run.
+  (The `+fnl`/`+fnu`/`+fna` filename-encoding sub-item is DONE: parsed in
+  `dreamvm-config` into `VmFlags::filename_encoding`, installed by the daemon's
+  `configure_vm_flags` via `dreamvm_bif_file::set_native_name_encoding`, and
+  `file:native_name_encoding/0` honors it. **Residual:** the `w|i|e`
+  warning-mode suffix is parsed but discarded -- it selects wrongly-coded-name
+  reporting, a channel DREAM does not yet surface; tied to the `list_dir/1`
+  undecodable-name SkipInvalid residual in `docs/crates/dreamvm-bif-file.md`.)
 - **`binary_to_term` compressed-payload atom interning** (narrow residual): the
   new `etf::intern_atoms` (shipped this session) skips `COMPRESSED_EXT`, so a
   compressed non-safe payload's novel atoms still don't reach the node table.

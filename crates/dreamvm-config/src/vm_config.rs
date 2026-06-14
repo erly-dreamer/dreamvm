@@ -988,6 +988,16 @@ pub struct VmFlags {
     /// strict variant that errors on unsupported values. DREAM accepts both
     /// and stores the resolved [`SchedulerBindType`].
     pub scheduler_bind_type: Option<SchedulerBindType>,
+
+    /// `+fnl` / `+fnu[wie]` / `+fna[wie]` -- filename encoding at the OS
+    /// boundary.
+    ///
+    /// `None` (the default) means the operator did not request an encoding;
+    /// the effective value is the locale-auto detection (equivalent to
+    /// `+fna`), which is `utf8` on a UTF-8 Linux locale. Surfaced to BEAM via
+    /// `file:native_name_encoding/0`. The `w|i|e` warning-mode suffix is
+    /// parsed but not carried (see [`FilenameEncoding`]).
+    pub filename_encoding: Option<FilenameEncoding>,
 }
 
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
@@ -1010,6 +1020,67 @@ pub enum DriverWarning {
     Error,
     /// `+W i` -- ignore driver warnings.
     Ignore,
+}
+
+/// Filename-encoding request (`+fnl` / `+fnu[wie]` / `+fna[wie]`).
+///
+/// Selects how the emulator interprets bytes at the filesystem / OS boundary,
+/// surfaced to BEAM code via `file:native_name_encoding/0` (`latin1 | utf8`).
+///
+/// OTP's `erl_init.c` (`case 'f':`) maps the base letter to a "user requested"
+/// encoding and the optional `w|i|e` suffix to a wrongly-coded-name *warning
+/// mode* (warning / ignore / error). The base letter, not the suffix, decides
+/// `native_name_encoding/0`:
+///
+/// - `l` -> `ERL_FILENAME_LATIN1` -> reports `latin1`.
+/// - `u[wie]` -> `ERL_FILENAME_UTF8` -> reports `utf8`.
+/// - `a[wie]` -> `ERL_FILENAME_UNKNOWN` -> auto: `erts_init_sys_common_misc`
+///   resolves it from the locale (`LC_ALL`/`LC_CTYPE`/`LANG` containing
+///   `UTF-8` -> `utf8`, else `latin1`). This is also the behaviour when no
+///   `+fn*` flag is given (the default `user_filename_encoding` is `UNKNOWN`
+///   on non-Windows).
+///
+/// The `w|i|e` warning-mode suffix is parsed and discarded: DREAM does not yet
+/// surface the wrongly-coded-name warning channel (the filename decode path in
+/// `dreamvm-bif-file` takes a per-byte latin-1 fallback rather than
+/// warning/erroring). Tracked as a residual in `docs/crates/dreamvm-config.md`.
+///
+/// OTP reference: `erts/emulator/beam/erl_init.c` (`+fn` parse) +
+/// `erts/emulator/sys/common/erl_sys_common_misc.c`
+/// (`erts_init_sys_common_misc`, the auto resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilenameEncoding {
+    /// `+fnl` -- latin-1. `native_name_encoding/0` reports `latin1`.
+    Latin1,
+    /// `+fnu[wie]` -- UTF-8. `native_name_encoding/0` reports `utf8`.
+    Utf8,
+    /// `+fna[wie]` -- auto (locale-detected). Resolves to `utf8` on a UTF-8
+    /// locale, `latin1` otherwise. Equivalent to supplying no `+fn*` flag.
+    Auto,
+}
+
+impl FilenameEncoding {
+    /// Parse the argument *after* the `+fn` prefix (OTP's `argv[i]+3`).
+    ///
+    /// Accepts `l`, `u`, `u{w|i|e}`, `a`, `a{w|i|e}` -- the glued forms OTP's
+    /// `case 'f':` switch recognises. The optional `w|i|e` warning-mode suffix
+    /// is accepted on `u` and `a` (not `l`; latin-1 has no wrongly-coded
+    /// concept) and discarded -- only the base encoding is carried.
+    ///
+    /// Returns `None` for anything else (e.g. `+fnl x`, `+fnz`), matching OTP's
+    /// `erts_usage()` rejection (DREAM downgrades the abort to an
+    /// unrecognised-flag warning at the call site rather than exiting).
+    pub fn parse(arg: &str) -> Option<Self> {
+        let mut chars = arg.chars();
+        let base = chars.next()?;
+        let suffix = chars.as_str();
+        match (base, suffix) {
+            ('l', "") => Some(Self::Latin1),
+            ('u', "") | ('u', "w") | ('u', "i") | ('u', "e") => Some(Self::Utf8),
+            ('a', "") | ('a', "w") | ('a', "i") | ('a', "e") => Some(Self::Auto),
+            _ => None,
+        }
+    }
 }
 
 /// Verify posture for TLS distribution, parsed from `dream.toml`

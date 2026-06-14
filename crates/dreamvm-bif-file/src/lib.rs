@@ -83,6 +83,7 @@
 
 mod copy;
 mod dispatch;
+mod encoding;
 mod handles;
 mod iolist;
 mod ops;
@@ -95,6 +96,7 @@ mod sendfile;
 mod sync_datasync;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
+pub use encoding::{NativeNameEncoding, set_native_name_encoding};
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.

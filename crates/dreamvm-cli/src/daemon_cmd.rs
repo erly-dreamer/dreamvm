@@ -3356,6 +3356,38 @@ fn configure_vm_flags(
         );
     }
 
+    // +fnl / +fnu[wie] / +fna[wie]: install the filename encoding the
+    // boot path resolved, so `file:native_name_encoding/0` reports it.
+    //
+    // OTP resolves the request to a concrete encoding in
+    // `erts_init_sys_common_misc`: `l` -> latin1, `u` -> utf8, `a`/no-flag ->
+    // a locale probe (utf8 on a UTF-8 locale, else latin1). DREAM installs the
+    // concrete value for `+fnl`/`+fnu` and leaves the override unset for `+fna`
+    // and the no-flag case, so the BIF's locale probe runs -- byte-identical to
+    // OTP's `ERL_FILENAME_UNKNOWN` auto path. The `w|i|e` warning-mode suffix
+    // is already discarded at parse time (see `dreamvm_config::FilenameEncoding`).
+    match vm_flags.filename_encoding {
+        Some(dreamvm_config::FilenameEncoding::Latin1) => {
+            dreamvm_bif_file::set_native_name_encoding(Some(
+                dreamvm_bif_file::NativeNameEncoding::Latin1,
+            ));
+            tracing::info!("+fnl: filename encoding set to latin1");
+        }
+        Some(dreamvm_config::FilenameEncoding::Utf8) => {
+            dreamvm_bif_file::set_native_name_encoding(Some(
+                dreamvm_bif_file::NativeNameEncoding::Utf8,
+            ));
+            tracing::info!("+fnu: filename encoding set to utf8");
+        }
+        Some(dreamvm_config::FilenameEncoding::Auto) => {
+            // Leave the override unset: native_name_encoding/0 falls back to the
+            // locale probe, OTP's ERL_FILENAME_UNKNOWN auto resolution.
+            dreamvm_bif_file::set_native_name_encoding(None);
+            tracing::info!("+fna: filename encoding auto (locale-detected)");
+        }
+        None => {}
+    }
+
     // v0.6 backlog: remaining VmFlags fields not yet fully wired:
     //   +Q -> port-table max-capacity constructor arg
     //   +S -> scheduler thread count (pool construction)
@@ -7839,6 +7871,50 @@ mod tests {
             default_sched.process_table().max_processes(),
             "stored-only flags must not alter the process table limit"
         );
+    }
+
+    /// `+fnl` wires through `configure_vm_flags` to the filename-encoding
+    /// override, so `file:native_name_encoding/0` reports `latin1`.
+    ///
+    /// OTP: `erl_init.c` `case 'f':` maps `+fnl` to `ERL_FILENAME_LATIN1`;
+    /// `file_native_name_encoding_0` (erl_unicode.c) then returns `am_latin1`.
+    /// This drives the real BIF through `BIF_REGISTRY` after the flag is applied.
+    #[test]
+    fn configure_vm_flags_plus_fnl_sets_native_name_encoding_latin1() {
+        use dreamvm_bif_file::BIF_REGISTRY;
+        use dreamvm_error::BifReturn;
+        use dreamvm_term::ReprView;
+
+        let report = || {
+            let bif = BIF_REGISTRY
+                .iter()
+                .find(|e| {
+                    e.module == "file" && e.function == "native_name_encoding" && e.arity == 0
+                })
+                .expect("native_name_encoding/0 registered");
+            match (bif.func)(&[]).expect("must not raise") {
+                BifReturn::Term(t) => match t.view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                    other => panic!("expected atom, got {other:?}"),
+                },
+                _ => panic!("expected a Term"),
+            }
+        };
+
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+fnl".to_string()];
+        let mut sched = test_scheduler();
+        configure_vm_flags(&mut sched, &args, None).expect("+fnl must apply cleanly");
+        assert_eq!(report(), "latin1", "+fnl must make the BIF report latin1");
+
+        // Precedence: a later +fnu wins, and clearing restores the default.
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+fnu".to_string()];
+        configure_vm_flags(&mut sched, &args, None).expect("+fnu must apply cleanly");
+        assert_eq!(report(), "utf8", "+fnu must make the BIF report utf8");
+
+        // Restore the process-global so sibling tests see the default.
+        dreamvm_bif_file::set_native_name_encoding(None);
     }
 
     /// Unknown `+` flags produce a warn-and-continue (not an error) from

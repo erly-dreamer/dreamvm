@@ -22,8 +22,8 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BootMode, BreakMode, CliOverrides, ConfigError, DriverWarning, SchedulerBindType, VmFlags,
-    substitute_env_vars,
+    BootMode, BreakMode, CliOverrides, ConfigError, DriverWarning, FilenameEncoding,
+    SchedulerBindType, VmFlags, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -61,6 +61,9 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+K",     // kernel_poll (no-op on tokio)
     "+stbt",  // scheduler_bind_type (no-op)
     "+sbt",   // scheduler_bind_type alias
+    "+fnl",   // filename_encoding = Latin1
+    "+fnu",   // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
+    "+fna",   // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
 ];
 
 impl CliOverrides {
@@ -160,6 +163,9 @@ impl CliOverrides {
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
 /// | `+stbt` | `scheduler_bind_type`  | bind-type string         |
 /// | `+sbt`  | `scheduler_bind_type`  | bind-type string         |
+/// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
+/// | `+fnu*` | `filename_encoding`    | (glued: `u`, `uw`/`ui`/`ue`) |
+/// | `+fna*` | `filename_encoding`    | (glued: `a`, `aw`/`ai`/`ae`) |
 ///
 /// Unrecognised `+`-prefixed flags are returned separately so the caller
 /// can warn the operator. Malformed values (non-integer where an integer is
@@ -177,6 +183,21 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
         // Only `+`-prefixed flags are VM-capacity flags; `-` flags are
         // init-args (node name, code paths, user flags, etc.).
         if !flag.name.starts_with('+') {
+            continue;
+        }
+
+        // `+fnl` / `+fnu[wie]` / `+fna[wie]` -- filename encoding. OTP glues
+        // the encoding letter and the optional warning-mode suffix onto `+fn`
+        // (`erl_init.c` reads `argv[i]+3`), so these arrive as one token rather
+        // than a flag + separate arg. Dispatch on the `+fn` prefix before the
+        // exact-name match below. A bad suffix (`+fnz`, `+fnl x`) falls through
+        // to the unknown list, downgrading OTP's `erts_usage()` abort to the
+        // standard unrecognised-flag warning.
+        if let Some(enc_arg) = flag.name.strip_prefix("+fn") {
+            match FilenameEncoding::parse(enc_arg) {
+                Some(enc) => flags.filename_encoding = Some(enc),
+                None => unknown.push(flag.name.clone()),
+            }
             continue;
         }
 
@@ -705,6 +726,9 @@ mod tests {
             +K true\n\
             +stbt s\n\
             +sbt s\n\
+            +fnl\n\
+            +fnu\n\
+            +fna\n\
         ";
         let args = parse(sample);
         let (_flags, unknown) = parse_vm_flags(&args);
@@ -720,6 +744,81 @@ mod tests {
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.scheduler_bind_type, None);
         assert!(unknown.contains(&"+stbt".to_string()));
+    }
+
+    // -- +fnl / +fnu / +fna (filename_encoding) -------------------------------
+
+    #[test]
+    fn plus_fn_absent_filename_encoding_is_none() {
+        let args = parse("-name n@h\n");
+        let (flags, _) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, None);
+    }
+
+    #[test]
+    fn plus_fnl_wires_to_latin1() {
+        let args = parse("+fnl\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, Some(FilenameEncoding::Latin1));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_fnu_wires_to_utf8() {
+        let args = parse("+fnu\n");
+        let (flags, _) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, Some(FilenameEncoding::Utf8));
+    }
+
+    #[test]
+    fn plus_fna_wires_to_auto() {
+        let args = parse("+fna\n");
+        let (flags, _) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, Some(FilenameEncoding::Auto));
+    }
+
+    #[test]
+    fn plus_fn_warning_mode_suffix_is_accepted_and_discarded() {
+        // OTP's glued `w|i|e` warning-mode suffix is parsed; only the base
+        // encoding is carried (the suffix governs wrongly-coded-name warnings,
+        // not the encoding `native_name_encoding/0` reports).
+        for (flag, want) in [
+            ("+fnuw\n", FilenameEncoding::Utf8),
+            ("+fnui\n", FilenameEncoding::Utf8),
+            ("+fnue\n", FilenameEncoding::Utf8),
+            ("+fnaw\n", FilenameEncoding::Auto),
+            ("+fnai\n", FilenameEncoding::Auto),
+            ("+fnae\n", FilenameEncoding::Auto),
+        ] {
+            let args = parse(flag);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(
+                flags.filename_encoding,
+                Some(want),
+                "flag {flag:?} should resolve to {want:?}"
+            );
+            assert!(unknown.is_empty(), "flag {flag:?} should be recognised");
+        }
+    }
+
+    #[test]
+    fn plus_fn_bad_encoding_pushes_to_unknown() {
+        // `+fnz` is not l/u/a; `+fnl x` has a stray arg. Both are rejected by
+        // OTP (`erts_usage()`); DREAM downgrades to the unknown-flag warning.
+        let args = parse("+fnz\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, None);
+        assert!(unknown.contains(&"+fnz".to_string()));
+    }
+
+    #[test]
+    fn plus_fnl_does_not_accept_warning_suffix() {
+        // Latin-1 has no wrongly-coded concept, so OTP's `case 'l':` does not
+        // read a suffix; `+fnlw` is malformed and falls through to unknown.
+        let args = parse("+fnlw\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.filename_encoding, None);
+        assert!(unknown.contains(&"+fnlw".to_string()));
     }
 
     // -- -mode interactive|embedded (#104) ------------------------------------

@@ -14,6 +14,9 @@ path = "src/main.rs"
 dreamvm = { path = "../dreamvm" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Filename-encoding override (+fnl/+fnu/+fna): the boot path installs the
+# resolved encoding so file:native_name_encoding/0 reports it.
+dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
@@ -109,6 +112,8 @@ oom-hook = []
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# +fnl/+fnu native_name_encoding test: matches on BifReturn from the BIF shim.
+dreamvm-error = { path = "../dreamvm-error" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 # args_file chaining tests: create temp vm.args files on disk.

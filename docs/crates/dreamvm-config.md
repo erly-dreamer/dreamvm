@@ -141,6 +141,23 @@ remain supported for OTP-release compatibility and are parsed here too.
   generic `-Name Value`) for OTP-release compatibility, projecting into the
   CLI rung of the precedence chain (`CliOverrides::from_vm_args`). `-pa`/`-pz`
   are projected by D1 to code dirs, not re-handled here.
+- `+`-prefixed capacity flags (`+P`/`+Q`/`+S`/`+e`/`+K`/`+stbt`/...) parse via
+  `parse_vm_flags` into `VmFlags`; `RECOGNIZED_VM_FLAGS` is the recognition
+  ground truth. The **filename-encoding flag** `+fnl` / `+fnu[wie]` /
+  `+fna[wie]` parses into `VmFlags::filename_encoding` (a `FilenameEncoding`:
+  `Latin1` | `Utf8` | `Auto`). OTP glues the encoding letter and the optional
+  `w|i|e` warning-mode suffix onto `+fn` (`erl_init.c` `case 'f':` reads
+  `argv[i]+3`), so these arrive as one token (e.g. `+fnuw`); the parser
+  dispatches on the `+fn` prefix. The base letter decides the encoding the
+  daemon installs into `dreamvm-bif-file` (consulted by
+  `file:native_name_encoding/0`): `l` -> latin1, `u` -> utf8, `a`/no-flag ->
+  locale-auto. **The `w|i|e` warning-mode suffix is parsed (so the flag is
+  recognised) but discarded** -- it governs wrongly-coded-name reporting
+  (warn/ignore/error), a channel DREAM does not yet surface; the base encoding
+  is fully honored. Default (no flag) stays locale-auto = `utf8` on a UTF-8
+  Linux locale, so there is no behaviour change (BEAM-compat, ADR 0008). OTP
+  refs: `erts/emulator/beam/erl_init.c` (`+fn` parse) +
+  `erts/emulator/sys/common/erl_sys_common_misc.c` (auto resolution).
 - `[dist]` TLS material (Z1/C5): `tls_cert`/`tls_key`/`tls_ca` PEM paths +
   `tls_verify` (`mutual`/`server`) parse into a `DistTlsParams` on
   `VmConfig::dist.tls`. All-or-nothing + verify-posture validation at parse

@@ -179,13 +179,37 @@ delegates to registered `prim_file:*` BIFs and covers the full common
 read + write surface. Unrecognised `file:*` MFAs fall through to autoload
 (which raises loudly if `file_server_2` is not registered -- a clear signal).
 
-### file:native_name_encoding/0 OS detection
+### file:native_name_encoding/0 honors +fnl / +fnu / +fna
 
-`file:native_name_encoding/0` now probes `LC_ALL`, `LC_CTYPE`, `LANG` for
-"UTF-8" on first call (OnceLock) instead of hardcoding `utf8`. Returns
-`latin1` on explicitly-Latin-1 locales; defaults to `utf8` when no locale
-variable is set (modern Linux/macOS). Matches OTP's `PRIMITIVE_UTF8_CHECK`
-branch in `erl_sys_common_misc.c`.
+`file:native_name_encoding/0` returns the encoding the boot path resolved
+from the `+fnl` / `+fnu[wie]` / `+fna[wie]` emulator flag, mirroring OTP's
+`file_native_name_encoding_0` (`erl_unicode.c`), which reports the value ERTS
+fixed at boot in `erts_init_sys_common_misc`.
+
+The resolution chain (matching OTP exactly):
+
+- `+fnl` -> `latin1`.
+- `+fnu[wie]` -> `utf8`.
+- `+fna[wie]` or **no flag** -> auto (`ERL_FILENAME_UNKNOWN`): a locale probe
+  of `LC_ALL`, `LC_CTYPE`, `LANG` for "UTF-8" (matching OTP's
+  `PRIMITIVE_UTF8_CHECK` branch). `utf8` on a UTF-8 Linux locale, `latin1`
+  otherwise. Defaults to `utf8` when no locale variable is set.
+
+`dreamvm-config` parses the flag into a `FilenameEncoding` and the daemon's
+`configure_vm_flags` installs the resolved value via
+`dreamvm_bif_file::set_native_name_encoding` (a process-global, mirroring how
+ERTS keeps the encoding in one static). For `+fnl`/`+fnu` it installs the
+concrete value; for `+fna` and the no-flag case it leaves the override unset
+so the BIF runs the locale probe -- byte-identical to today's behaviour, so
+the default is unchanged (BEAM-compat, ADR 0008).
+
+**Residual (parsed, not honored): the `w|i|e` warning-mode suffix.** OTP's
+`+fnu{w|i|e}` / `+fna{w|i|e}` suffix selects how *wrongly-coded* filenames are
+reported (warn / ignore / error) -- a separate channel from the encoding. The
+suffix is parsed (so the flag is recognised, not warned-as-unknown) and
+discarded; DREAM does not yet surface the wrongly-coded-name warning channel
+(see the `list_dir/1` undecodable-name skip residual below). The base encoding
+`native_name_encoding/0` reports is fully honored.
 
 ### `{time, bogus}` badarg parity + chrono removal
 
@@ -282,7 +306,8 @@ the OTP NIF surface includes it). It is registered and pinned by five tests.
   per-module unit tests under `src/`).
 - `file:*` module-level intercept in dreamvm-interp routes common ops to
   `prim_file:*` BIFs without requiring `file_server_2` to be running.
-- `file:native_name_encoding/0` reads OS locale (not hardcoded).
+- `file:native_name_encoding/0` honors `+fnl`/`+fnu`/`+fna` (boot-installed
+  override), falling back to the OS locale probe when no flag is given.
 - Workspace gate green.
 
 ## Performance budget
@@ -391,7 +416,10 @@ amendment in ADR 0012.
   diverging only for the rare raw-byte (non-UTF-8) filename, where `list_dir/1`
   renders (latin-1 fallback) instead of skipping. The faithful skip semantics
   need a SkipInvalid-aware variant in `erly_file_host_core::fs_ops`; trigger:
-  a consumer relies on undecodable-name filtering, or `+fn*` flag wiring lands.
+  a consumer relies on undecodable-name filtering. The `+fn*` flag itself is
+  now parsed and `native_name_encoding/0` honors it (see above); the residual
+  here is the *warning-mode* (`w|i|e`) and SkipInvalid channels, which this
+  skip behaviour is part of -- the `w|i|e` suffix is parsed but discarded.
 
 ## Dependencies
 

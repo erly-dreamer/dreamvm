@@ -65,52 +65,27 @@ use crate::reply::{
 
 /// `file:native_name_encoding() -> latin1 | utf8`.
 ///
-/// OTP's `file:native_name_encoding/0` reports the encoding the runtime
-/// uses for filenames at the BEAM/OS boundary. The body in `file.erl` is
-/// `erlang:nif_error(undef)` -- the real value is supplied by the BEAM
-/// emulator after parsing the `+fnu`/`+fnl` boot flag.
+/// OTP's `file:native_name_encoding/0` reports the encoding the runtime uses
+/// for filenames at the BEAM/OS boundary. The body in `file.erl` is
+/// `erlang:nif_error(undef)` -- the real value is `file_native_name_encoding_0`
+/// in `erts/emulator/beam/erl_unicode.c`, which returns the encoding ERTS
+/// resolved at boot (`erts_init_sys_common_misc`).
 ///
-/// DREAM detects the OS default once at first call (lazy `OnceLock`):
-/// reads `LC_ALL`, `LC_CTYPE`, and `LANG` environment variables for the
-/// string "UTF-8", returning `utf8` when found, `latin1` otherwise.
-/// This matches OTP's `PRIMITIVE_UTF8_CHECK` path in
-/// `erts/emulator/sys/common/erl_sys_common_misc.c` (the portable Linux
-/// branch that does not require `nl_langinfo(CODESET)` at compile time).
-///
-/// Modern Linux and macOS systems are nearly always UTF-8; `latin1` is
-/// only relevant on rare legacy configurations.
-///
-/// The CLI `+fnu` / `+fnl` flag (user-override of encoding) is not yet
-/// wired into the DREAM CLI -- when it is, the override should be stored
-/// during boot and consulted here before the env-var detection.
+/// DREAM mirrors that: the boot path resolves the `+fnl`/`+fnu[wie]`/
+/// `+fna[wie]` request and installs it via
+/// [`crate::set_native_name_encoding`]. When no `+fn*` flag is given the
+/// override stays unset and this BIF falls back to the locale probe (the OTP
+/// auto / `+fna` path) -- `utf8` on a UTF-8 Linux locale, preserving today's
+/// behaviour.
 #[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
-    static ENCODING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let is_utf8 = ENCODING.get_or_init(detect_utf8_filename_encoding);
-    let atom_name: &[u8] = if *is_utf8 { b"utf8" } else { b"latin1" };
+    let atom_name: &[u8] = match crate::encoding::resolve_native_name_encoding() {
+        crate::NativeNameEncoding::Utf8 => b"utf8",
+        crate::NativeNameEncoding::Latin1 => b"latin1",
+    };
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(atom_name).expect("static atom"),
     ))
-}
-
-/// Detect whether the OS filename encoding is UTF-8.
-///
-/// Checks `LC_ALL`, `LC_CTYPE`, and `LANG` in order (first non-empty wins).
-/// Returns `true` if the value contains the substring "UTF-8" (case-sensitive,
-/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch in `erl_sys_common_misc.c`).
-/// Returns `true` by default when no relevant variable is set (modern Linux
-/// and macOS systems are UTF-8 unless explicitly configured otherwise).
-fn detect_utf8_filename_encoding() -> bool {
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(val) = env::var(var)
-            && !val.is_empty()
-        {
-            return val.contains("UTF-8");
-        }
-    }
-    // No locale variable set: modern Linux/macOS default to UTF-8.
-    // Return true as the safe default (matches OTP's +fnu default on Linux).
-    true
 }
 
 // ---------------------------------------------------------------------------
