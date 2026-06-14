@@ -503,11 +503,11 @@ on malformed remote responses).
   state-machine guards); `src/options.rs` (16 tests,
   options-encoding helpers covering every `AllocationsOptions`
   and `CarriersOptions` field path).
-- **No fuzz target.** Wire-format fuzzing is owned by
-  `erly-trace-events` (n/a here -- different format),
-  `erly-etf`, and `erly-instrument`; this crate adds
-  RPC envelope encoding (covered by golden-ETF unit tests)
-  and reply unwrapping (covered by unit tests).
+- **No fuzz target.** ETF wire-format fuzzing is owned by
+  `erly-etf`; typed allocator-reply parser coverage lives in
+  `erly-instrument`. This crate adds RPC envelope encoding
+  (covered by golden-ETF unit tests) and reply unwrapping
+  (covered by unit tests).
 - **No proptest at v0.1.** Options combinatorics are small
   enough to enumerate; the hot path's per-byte property
   tests live in the upstream parsers.
