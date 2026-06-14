@@ -109,17 +109,34 @@ R-series sequencing:
    never GCs (no cons -> empty young -> GC never fires), so the rootset is gathered
    but never used; and the criterion fib bench runs `Vm::call` -> the scheduler-
    free `dispatch_loop`, so it has NO GC/rootset at all yet still regresses 31%.
-   **The fib regression is a flip-wide DISPATCH/TERM CODEGEN cost on the no-GC fast
-   path** (enabling `unsafe-arena` perturbs LLVM's optimisation of the
-   monomorphised `Dispatcher::run` hot loop), NOT the rootset. Per the arc's
-   discipline (ship the measured fix; do not force a default-ON that fails a stated
-   perf gate), C12 ships the precise rootset behind `unsafe-arena` (default OFF).
-   **Next (re-diagnosed blocker): a codegen study of `Dispatcher::run` under the
-   flip** -- profiler-driven (inlining hints on `clone_word`/`drop_word`, `#[cold]`
-   on the boxed arms, or isolating the immediate fast path from the flip's extra
-   term variants). A distinct chunk with its own design -- NOT another rootset
-   pass. This is the only thing between C4 and the ~96x/~28x v0.6 GC-spine perf
-   milestone shipping default-ON.
+   **The fib regression is a flip-wide DISPATCH CODEGEN/LAYOUT cost on the no-GC
+   fast path** (enabling `unsafe-arena` perturbs LLVM's layout of the monomorphised
+   `Dispatcher::run` hot loop), NOT the rootset. **C13 (9.11.16) ran the prescribed
+   codegen study and REFUTED the leading hypothesis plus three structural
+   alternatives with controlled before/after measurement:**
+   - clone_word/drop_word fast-path split (the exact prescribed lever): **fib 0%**
+     (LLVM had already outlined the boxed/cons glue) -- reverted as a measured
+     non-win.
+   - `cons_alloc`/`boxed_alloc`/boxed clone+drop forced `#[inline(never)]`: **0%**.
+   - `ProcessImpl<P>` layout: byte-identical between builds (no flip-cfg field;
+     hot fields are a heap `Vec`, offset-insensitive) -- refuted by inspection.
+   - codegen-units=1: **slightly worse**, not a cgu artifact.
+
+   asm shows `Dispatcher::run` is +2.7% larger flip-ON (70123 -> 72046 bytes), the
+   instruction mix uniformly +2-3% with IDENTICAL atomics and no extra hot-path
+   calls -- the flip-divergent Drop/Clone glue lands in COLD cleanup arms and the
+   modest growth perturbs the HOT loop's layout (the documented "dispatch_loop LLVM
+   ceiling"). The fib hot-path source is provably flip-identical (zero
+   `#[cfg(unsafe-arena)]` in dispatch_loop/op_call/arith/guards; sched has none).
+   On this host fib is +46-48% (sieve win is ~52x N=5000 / ~15x N=1000; ring flat).
+   **Decision: flip STAYS default-OFF; C13 ships NO code change, banks the precise
+   residual.** **The next lever needs a HARDWARE PROFILER** (perf
+   cycles+branch-misses+icache to localise the perturbed cache line / branch) and
+   likely a dispatch-architecture attack on the LLVM ceiling itself -- splitting the
+   70KB `Dispatcher::run` so fib's hot opcodes live in a small layout-stable inner
+   loop insulated from the flip's cold-arm growth. A distinct dispatch chunk with
+   its own design -- NOT a term-crate or rootset pass. This is the only thing between
+   C4 and the ~52x/~15x v0.6 GC-spine perf milestone shipping default-ON.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

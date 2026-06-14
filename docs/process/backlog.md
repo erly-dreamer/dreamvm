@@ -116,15 +116,23 @@ remaining work items.
   `resume_live_x_extent` narrows to the resume op's live bound
   (c4-copying-collector.md 9.11.15); porting the same model to the
   flip-OFF default is low-priority (snapshot model is correct either way).
-- **C4 default-ON blocker: flip dispatch/term codegen regression (fib /
-  factorial no-GC fast path).** Enabling `unsafe-arena` regresses
-  fib/factorial-shaped fixnum/bignum recursion ~20-31% even with NO GC
-  (`Vm::call` path, no scheduler/rootset) -- a flip-wide LLVM
-  optimisation perturbation of `Dispatcher::run`, NOT the rootset (C12
-  proved the precise rootset moves fib 0%). This is the SOLE remaining
-  C4 default-ON gate. Needs a profiler-driven codegen study (inlining /
-  `#[cold]` on the boxed term arms / isolating the immediate fast path).
-  See c4-copying-collector.md 9.11.15.
+- **C4 default-ON blocker: flip `Dispatcher::run` codegen/layout regression
+  (fib / factorial no-GC fast path).** Enabling `unsafe-arena` regresses
+  fib/factorial-shaped fixnum/bignum recursion ~46-48% on the bench host even
+  with NO GC (`Vm::call` path, no scheduler/rootset) -- a flip-wide LLVM
+  LAYOUT perturbation of the 70KB `Dispatcher::run` (+2.7% larger flip-ON; the
+  flip-divergent term Drop/Clone glue lands in cold cleanup arms and nudges the
+  hot loop's layout), NOT the rootset (C12) and NOT the term clone/drop path,
+  the alloc helpers, the `ProcessImpl` layout, or codegen-units (C13/9.11.16
+  REFUTED all four with controlled measurement). The fib hot-path source is
+  provably flip-identical. SOLE remaining C4 default-ON gate. **Needs a HARDWARE
+  PROFILER** (perf cycles+branch-misses+icache to localise the perturbed cache
+  line / branch -- unavailable in the C13 environment) and likely a
+  dispatch-architecture attack on the "dispatch_loop LLVM ceiling": split
+  `Dispatcher::run` so fib's hot opcodes live in a small layout-stable inner
+  loop insulated from the flip's cold-arm growth. A distinct dispatch chunk with
+  its own design, NOT a term-crate or rootset pass.
+  See c4-copying-collector.md 9.11.16.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

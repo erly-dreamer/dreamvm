@@ -648,6 +648,27 @@ two sub-levers. One landed:
   is the 457-arm dispatch `match` plus per-opcode `Term::clone`, not the
   operand read.
 
+- **The `unsafe-arena` (C4 copying-collector) flip regresses fib ~46-48% --
+  an irreducible `Dispatcher::run` LAYOUT effect (C13, investigated, not
+  fixable in reach).** Under the flip, fib (no-cons fixnum recursion, the
+  `Vm::call` -> scheduler-free `dispatch_loop` path with zero GC) regresses
+  +46-48% on the bench host. C13's codegen study (`docs/design/
+  c4-copying-collector.md` 9.11.16) REFUTED the leading hypothesis (split
+  `clone_word`/`drop_word` immediate fast path: fib 0%) and three structural
+  alternatives (outline `cons_alloc`/`boxed_alloc`: 0%; `ProcessImpl<P>`
+  layout: byte-identical, no flip-cfg field; codegen-units=1: worse) with
+  controlled before/after measurement. `llvm-objdump` shows the monomorphised
+  `Dispatcher::run` is +2.7% larger flip-ON (70123 -> 72046 bytes), instruction
+  mix uniformly +2-3% with IDENTICAL atomics and no extra hot-path calls -- the
+  flip-divergent term Drop/Clone glue lands in COLD cleanup arms and the modest
+  growth perturbs the HOT loop's code layout (the "dispatch_loop LLVM ceiling").
+  The fib hot path source is provably flip-identical (zero `#[cfg(unsafe-arena)]`
+  in `dispatch_loop`/`op_call`/the arith path/guards). Closing it needs a
+  hardware profiler (absent in the C13 environment) and a dispatch-architecture
+  attack on the giant function itself -- splitting `Dispatcher::run` so fib's hot
+  opcodes live in a small layout-stable inner loop. This is the SOLE remaining
+  C4 default-ON gate; the flip stays default-OFF.
+
 ### Per-opcode clone elimination -- borrow read-only operands (landed)
 
 The flagged next lever after `term_to_vec`: the read-only and element-extract

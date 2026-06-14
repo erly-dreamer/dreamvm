@@ -86,9 +86,16 @@ the fib fix), proved it sound (54/54 + poison-clean) and a real ~19% GC-path win
 (sieve N=5000), but MEASUREMENT REFUTES the diagnosis: the precise rootset moves
 fib by 0%, because fib never GCs (no cons) and the criterion fib bench never
 reaches the scheduler at all. The fib regression is a flip-wide DISPATCH/TERM
-CODEGEN cost on the no-GC fast path, NOT the rootset. The flip STAYS default-OFF;
-the re-diagnosed blocker is a codegen study of `Dispatcher::run` under the flip
-(9.11.15), a distinct chunk -- not another rootset pass.**
+CODEGEN cost on the no-GC fast path, NOT the rootset. C13 (9.11.16) then RAN that
+codegen study and REFUTED the leading hypothesis (clone_word/drop_word fast-path
+split: fib 0%) plus three structural alternatives (alloc-helper outlining 0%,
+`ProcessImpl` layout byte-identical, codegen-units=1 worse) with controlled
+measurement -- the residual is an IRREDUCIBLE `Dispatcher::run` LAYOUT effect
+(+2.7% larger flip-ON; the flip-divergent Drop/Clone glue lands in cold arms and
+perturbs the hot loop's layout, the documented "dispatch_loop LLVM ceiling").
+The flip STAYS default-OFF; closing it needs a hardware profiler (absent in C13)
+and a dispatch-architecture attack on the giant function, a distinct chunk -- not
+a term-crate or rootset pass.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3642,6 +3649,123 @@ codegen, freshly and precisely characterised.
 `DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1`. Miri: collector + arena reuse
 suites UB-clean (the pre-existing `match_context::get_float_16` f16 failure is
 unrelated). `just gate` GREEN.
+
+##### 9.11.16 C13 -- the codegen study C12 prescribed: the fib regression is an IRREDUCIBLE flip-wide LLVM layout effect, NOT clone_word/drop_word. The leading hypothesis and three structural alternatives are REFUTED by controlled before/after measurement. Flip STAYS default-OFF; the residual is now characterised down to "+2.7% larger `Dispatcher::run`, source-identical hot path, no codegen lever in reach moves it."
+
+A focused C13 pass (2026-06-14) ran the profiler-driven codegen study 9.11.15
+named as the sole default-ON blocker. The environment has **no `perf` and no
+`cargo-asm`** (only `objdump`/`llvm-objdump`), so the study drove with
+`llvm-objdump` on the monomorphised `Dispatcher::run` (the fib hot function) plus
+rigorous criterion before/after, controlling flip-ON vs flip-OFF on the SAME tree.
+
+**The regression reproduces, robustly, at +46-48% (worse than 9.11.15's +31%
+estimate on this host).** Clean controlled matrix, release, criterion median,
+`Vm::call` (scheduler-free `dispatch_loop`, zero GC machinery):
+
+| fib | flip-OFF | flip-ON | delta |
+|---|---|---|---|
+| n25 | 19.10ms | 28.19ms | +47.6% |
+| n30 | 208.1ms | 309.0ms | +48.5% |
+| n35 | 2.353s | 3.435s | +46.0% |
+
+**The leading hypothesis -- `clone_word`/`drop_word` inlining bloat -- is
+REFUTED.** 9.11.15's prescribed lever (and this mission's leading theory) was that
+the flip's heavier `TAG_BOXED` arm (`Arc` refcount vs `Box` deep-copy) bloats the
+inlined `clone_word`/`drop_word` body and perturbs the hot immediate path. C13
+BUILT exactly the prescribed fix -- split `clone_word`/`drop_word` into a tiny
+`#[inline(always)]` immediate fast path (`if w & TAG_MASK > TAG_CONS { return }`,
+the only heap-bearing tags are `TAG_BOXED`=0 / `TAG_CONS`=1) delegating to a
+`#[cold] #[inline(never)]` `*_heavy` helper holding all flip-divergent arms -- and
+MEASURED it: fib flip-ON n25 27.89ms (pre-fix) -> 28.19ms (post-fix), n35 3.405s ->
+3.435s. **The split moves fib by 0% (within noise, marginally worse).** The
+mechanism the hypothesis assumed was already absent: `llvm-objdump` shows LLVM had
+ALREADY outlined the boxed/cons drop+clone glue (the `Dispatcher::run` call-target
+diff between builds is only `drop_in_place::<ArcInner<Boxed>>` replacing
+`drop_in_place::<Box<Boxed>>`, plus a `ConsCell` drop and one `FnOnce::call_once`
+-- all in cold cleanup/landing-pad arms, none on the hot immediate path).
+
+**Three further structural hypotheses, each REFUTED by measurement:**
+1. **`cons_alloc`/`boxed_alloc`/boxed clone+drop helpers inlined heavier under the
+   flip** (the flip's `cons_alloc` consults the arena thread-local + `region_bump`;
+   `boxed_alloc` uses `Arc::into_raw`). Forced all four `#[inline(never)]` ->
+   flip-ON fib n25 28.09ms, n30 311.6ms. **0% change.**
+2. **`ProcessImpl<P>` layout shift.** The flip grows `dreamvm_gc::ProcessHeap` by
+   two `Box<Region>` fields (+16 bytes). But the dispatch loop's hot struct is
+   `dreamvm_interp::ProcessImpl<P>`, whose hot fields (`x_regs: Vec<Term>` -- a
+   heap Vec, offset-insensitive; `ip`, `fcalls`) sit at the TOP and BEFORE any
+   flip-cfg field. `ProcessImpl` carries NO `#[cfg(feature="unsafe-arena")]` field
+   -- its layout is byte-identical between builds. Refuted by inspection.
+3. **codegen-units instability** (default release is cgu=16; the 70KB
+   `Dispatcher::run` is optimised in isolation, so small changes in available-to-
+   inline helpers can flip layout chaotically). `CARGO_PROFILE_BENCH_CODEGEN_UNITS=1`
+   on flip-ON -> fib n25 29.7ms, n30 327ms. **Slightly WORSE, not better.** Not a
+   cgu artifact.
+
+**What the asm actually shows.** `Dispatcher::run` is **70123 bytes flip-OFF vs
+72046 bytes flip-ON (+1923, +2.7%)**. The instruction MIX is uniformly +2-3%
+across every opcode class (movq 3940->4081, leaq 1214->1246, callq 1131->1162,
+`lock` prefixes IDENTICAL at 151), i.e. no extra atomics and no extra hot-path
+calls -- the function is simply, uniformly, slightly bigger. The fib hot-path
+SOURCE is provably identical: a workspace grep confirms ZERO
+`#[cfg(feature="unsafe-arena")]` in `dispatch_loop`, `op_call`, the arith /
+`IntFastOp::eval` path, the guards, or the data ops; `dreamvm-sched` has zero
+flip-cfg; the two interp cfg sites (the HO-BIF `closure_result` off-heap detach
+and `op_select_val`'s `DREAMVM_GC_LEAK_POISON` diagnostic) are not on fib's path.
+The +2.7% growth is the flip-divergent term Drop/Clone glue (`ArcInner` vs `Box`
+free, `ConsCell` drop) landing in `Dispatcher::run`'s COLD cleanup arms.
+
+**The mechanism, established by elimination.** Enabling `unsafe-arena` changes the
+`dreamvm-term` crate's exported symbol set and the inlined Drop/Clone glue, which
+nudges `Dispatcher::run` +2.7% larger. That modest growth -- entirely in cold arms
+-- perturbs the HOT loop's code layout (relative placement of the ~6 fib opcode
+bodies, branch-target distances, I-cache / DSB / indirect-branch-predictor
+coverage of the dispatch loop) enough to cost +47% on the 29M-call fib workload.
+This is the documented "dispatch_loop LLVM ceiling": a giant computed-goto-style
+match whose performance is layout-sensitive at the microarchitectural level. The
+cost is NOT in any function the fib path calls more often, NOT in any extra
+executed instruction on the hot path, and NOT in any source divergence -- it is
+pure code layout, downstream of LLVM's whole-function optimisation of a 70KB
+function. Pinning the exact perturbed cache line / mispredicted branch needs a
+hardware profiler (`perf record`/`perf stat` cycles+branch-misses+icache), which
+this environment lacks; every lever reachable WITHOUT one has been measured to 0%.
+
+**The win the flip delivers is real and large (current tree, release, criterion
+median):**
+
+| workload | flip-OFF | flip-ON | ratio |
+|---|---|---|---|
+| sieve N=5000 | 1.257s | 24.0ms | **~52x** |
+| sieve N=1000 | 23.80ms | 1.60ms | **~15x** |
+| sieve N=100 | 218.9us | 77.0us | ~2.8x |
+| ring n10_k10000 | 29.88ms | 27.20ms | 1.10x (faster) |
+| ring n100_k1000 | 14.39ms | 14.80ms | 0.97x (flat) |
+| ring n1000_k100 | 100.4ms | 106.1ms | 0.95x (flat/-6%) |
+
+**Decision: flip STAYS default-OFF.** The default-ON fib no-regression gate
+(within ~3% of flip-OFF) is NOT met -- fib is +47% -- and C13 has REFUTED the
+prescribed lever plus three structural alternatives with controlled measurement.
+Per the arc's discipline (a measured partial with an accurate residual beats an
+overclaim; never force a default-ON that fails a stated gate), C13 ships NO code
+change -- the `clone_word`/`drop_word` split was reverted as a measured non-win
+(no-churn discipline: keep only what the profiler rewards) -- and BANKS the precise
+diagnosis: the fib blocker is an irreducible flip-wide `Dispatcher::run` codegen/
+layout effect, not the term clone/drop path, not the alloc helpers, not the struct
+layout, not codegen-units. **The next lever requires a hardware profiler** (perf
+counters to localise the perturbed cache line / branch in the hot loop) and likely
+a structural attack on the "dispatch_loop LLVM ceiling" itself -- splitting the
+70KB `Dispatcher::run` so the hot fib opcodes live in a small, layout-stable inner
+loop insulated from the flip's cold-arm growth (e.g. a dispatch fast-path subset
+for the arith/call/move/return ops, or `#[inline(never)]` on the cold opcode
+bodies to shrink the hot function). That is a dispatch-architecture chunk with its
+own design, NOT a term-crate or rootset change. Every correctness blocker C2-C11
+stays closed; C12 banked the rootset GC-path win; C13 closes the codegen
+investigation with a refutation and a precise residual.
+
+**Gates (C13).** `cargo test --workspace` flip-OFF GREEN + byte-identical (no code
+change shipped; tree is functionally `ee98d422`). `cargo test -p dreamvm --features
+unsafe-arena` GREEN (the 54/54 differential + suites pass; the diagnosis is a pure
+measurement study, no runtime behaviour touched). `just gate` GREEN. The sieve win
+and the fib regression are both reproduced on this host (tables above).
 
 ---
 

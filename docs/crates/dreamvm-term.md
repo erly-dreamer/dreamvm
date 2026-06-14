@@ -42,7 +42,15 @@ identity remains in erly.
   primitives (Strict/Exposed Provenance: `map_addr` / `expose_provenance` /
   `with_exposed_provenance_mut`, no int-to-ptr casts) live behind safe
   wrappers (`classify` / `view` / `view_mut` / `into_owned` / `drop_word` /
-  `clone_word`). `dreamvm-term` relaxes `#![forbid(unsafe_code)]` to
+  `clone_word`). `clone_word`/`drop_word` keep a flat `match w & TAG_MASK`:
+  the immediate arm is the `_ =>` fallback. C13 (`docs/design/
+  c4-copying-collector.md` 9.11.16) investigated splitting the immediate case
+  into an `#[inline(always)]` fast path delegating to a `#[cold]` heavy helper
+  (the prescribed lever for the C4-flip fib regression) and measured it at
+  **0% on fib** -- LLVM already outlines the boxed/cons Drop/Clone glue, so the
+  split is a non-win and was reverted (the C4 fib regression is a
+  `Dispatcher::run` layout effect, not a `clone_word`/`drop_word` inlining
+  effect). `dreamvm-term` relaxes `#![forbid(unsafe_code)]` to
   `#![deny]` + the single `#[allow(unsafe_code)] mod tagged;` (ADR 0013
   section 4). Miri (`cargo +nightly miri test -p dreamvm-term`) gates the
   provenance/UB soundness; the frozen golden-vector oracle
