@@ -78,9 +78,11 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
   let dynamic child A's restart silently use child B's closure).
 - `with_substrate_dynamic(&mut S, max_restarts, max_seconds, shared_spec) -> Result<Self, _>` --
   the `SimpleOneForOne` constructor. The shared spec is set once at
-  construction, mirroring OTP `supervisor.erl:2249-2272`'s single
-  `#child{}` record; per-instance differentiation is encoded via the
-  closure's captured state (`Arc<AtomicU64>` counter, etc.).
+  construction, mirroring OTP `supervisor.erl:1072-1078` and
+  `get_dynamic_child/1` at 1921-1924, where each dynamic child uses the
+  single shared `#child{}` record; per-instance differentiation is encoded
+  via the closure's captured state
+  (`Arc<AtomicU64>` counter, etc.).
 - All read-only passthrough delegates: `self_pid()`, `mailbox()`,
   `take_events()`, `which_children()`, `count_children()`,
   `has_pending_termination()`, `pending_await()`, `has_pending_retries()`,

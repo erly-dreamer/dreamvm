@@ -176,7 +176,7 @@ impl<S: NodeSubstrate> ChildSpec<S> {
 /// once at construction via [`with_substrate_dynamic`](Self::with_substrate_dynamic)
 /// and used for every [`start_dynamic_child`](Self::start_dynamic_child) call
 /// (OTP keeps a single shared `#child{}` record for all dynamic children,
-/// `supervisor.erl:2249-2272`).
+/// `supervisor.erl:1072-1078` and `get_dynamic_child/1` at 1921-1924).
 ///
 /// For `S = Node`, the wrapper additionally provides the synchronous shutdown
 /// ergonomics ([`terminate_child`](Self::terminate_child) /
@@ -206,9 +206,9 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     ///
     /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
     /// `strategy` is `SimpleOneForOne` (every dynamic child shares one
-    /// `#child{}` record per OTP `supervisor.erl:2249-2272`; storing per-call
-    /// specs would let dynamic child A's restart silently use child B's
-    /// closure).
+    /// `#child{}` record per OTP `supervisor.erl:1072-1078` and
+    /// `get_dynamic_child/1` at 1921-1924; storing per-call specs would let
+    /// dynamic child A's restart silently use child B's closure).
     pub fn with_substrate(
         substrate: &mut S,
         strategy: RestartStrategy,
@@ -233,10 +233,11 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// Create a new `SimpleOneForOne` `SupervisorHost`, stashing the shared
     /// child spec used for every dynamic child.
     ///
-    /// OTP `simple_one_for_one` (`supervisor.erl:2249-2272`) keeps a single
-    /// shared `#child{}` record set at supervisor init; each dynamic child
-    /// instance is spawned from that one spec. On restart, OTP re-uses the
-    /// same spec for the failed child. This constructor mirrors that:
+    /// OTP `simple_one_for_one` (`supervisor.erl:1072-1078` and
+    /// `get_dynamic_child/1` at 1921-1924) keeps a single shared `#child{}`
+    /// record set at supervisor init; each dynamic child instance is spawned
+    /// from that one spec. On restart, OTP re-uses the same spec for the failed
+    /// child. This constructor mirrors that:
     /// `shared_spec` is the one-and-only child template, and every
     /// [`start_dynamic_child`](Self::start_dynamic_child) call spawns a new
     /// instance via the shared `start_fn`. For per-instance differentiation,
