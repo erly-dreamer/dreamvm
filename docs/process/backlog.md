@@ -246,6 +246,20 @@ remaining work items.
 
 ## BIF surface gap-fill (erlang module)
 
+- **`erlang:process_display/2` stack dump unimplemented.** Prints
+  "stack dump not yet implemented" (`crates/dreamvm-bif-erlang/src/
+  process.rs` ~line 7218). Low-value introspection BIF; OTP writes the
+  process's stack backtrace to stderr. P2. Surfaced by the 2026-06-14
+  readiness re-audit.
+- **`erts_internal:purge_module/2` `prepare`/`complete` are no-ops.**
+  `crates/dreamvm-interp/src/dispatch/runtime_erts_internal.rs` ~line
+  124 (`TODO(Phase 3)`): the two-phase code-swap `prepare`/`complete`
+  ops return `true` without wiring into real old-generation tracking --
+  a silent partial under the R-series, not an honest error. Wire into
+  the two-version current/old model or return a tracked error. P1;
+  sits beneath the R-series release-handler work. Surfaced by the
+  2026-06-14 readiness re-audit.
+
 - **Fabricated-shape sweep for NIF-surface BIFs -- `prim_file` paths
   only (remainder).** The bug class: a shipped NIF-surface BIF whose
   contract was invented (return shape or argument acceptance diverges

@@ -184,9 +184,11 @@ The *Now*-adjacent slice behind the two keystones; full detail in
    gen_server (~19x); fix the closure-spawn-child scheduling bug
    (`unlink_ack_protocol_passes`); land cross-table mid-flight migration
    + the remaining per-seam loom harnesses (ADR 0014 DoD).
-3. **GC reduction-cost model (K3)** and the `garbage_collect/0`
-   deferred-GC bug (gated on preemption wiring;
-   `system_monitor_large_heap_fires` is `#[ignore]`'d for it).
+3. **GC reduction-cost model (K3 Gap A)** -- charge GC work to the
+   reduction budget (conflicts the C4 precise-rootset work; serialize
+   after the flip lands). The `garbage_collect/0` deferred-GC symptom is
+   gone: `system_monitor_large_heap_fires` is an active, passing test
+   again -- not `#[ignore]`'d.
 4. **Narrow-`Term` N4 + N5** (bignum/float boxing perf guard; magic
    refs). Term-rep chunks serialize.
 5. **Drain the v0.6-IN BIF/OTP-surface backlog**, prioritizing the known
