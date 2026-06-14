@@ -5087,6 +5087,45 @@ fn bif_read_timer_1(
     Ok(timer_remaining_term(remaining))
 }
 
+/// Validate a timer `Dest` against OTP's `setup_bif_timer` arm-time guard.
+///
+/// `erlang:start_timer/{3,4}` and `erlang:send_after/{3,4}` accept only a
+/// **local** pid or an atom (a locally registered name). OTP rejects anything
+/// else -- crucially including a *remote* (external) pid -- with `badarg` at
+/// arm time, not at fire time:
+///
+/// - `erl_hl_timer.c::setup_bif_timer`:
+///   `if (is_not_internal_pid(rcvr) && is_not_atom(rcvr)) goto badarg;`
+///   An external pid is `is_not_internal_pid`, so it takes the `badarg` arm.
+/// - `erlang.erl` `start_timer/4` doc: "If `Dest` is a `pid/0`, it must be a
+///   `pid/0` of a process created on the current runtime system instance." and
+///   "If `Dest` is an `atom/0`, it is interpreted as the name of a *locally*
+///   registered process."
+///
+/// The fired message is therefore *always* a local delivery (or a local-name
+/// lookup at fire time) -- the BIF timer service has no cross-node send path.
+/// A program that wants a delayed message to a remote pid composes
+/// `start_timer`/`send_after` to a *local* relay pid, never a raw remote pid.
+///
+/// Returns `Ok(())` for a local pid or any atom; `Err(badarg)` for a remote
+/// pid or any non-pid/non-atom term.
+fn validate_timer_dest(dest: &Term, table: &ProcessTable) -> Result<(), Exception> {
+    match dest.view() {
+        ReprView::Pid(p) => {
+            if p.inner().node() == table.local_node() {
+                Ok(())
+            } else {
+                // Remote (external) pid: OTP's `is_not_internal_pid` badarg arm.
+                Err(Exception::badarg_no_interner())
+            }
+        }
+        // Any atom is accepted: a locally registered name resolved at fire time
+        // (no error if it does not currently name a process).
+        ReprView::Atom(_) => Ok(()),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 /// Detach a timer's `Dest`/`Msg` off the running process's collectable arena
 /// before the wheel stores them (C4 copying-collector escape, design section 3).
 ///
@@ -5171,10 +5210,10 @@ fn bif_start_timer_3(
     let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
         return Err(Exception::badarg_no_interner());
     };
-    // Validate Dest is a pid or atom; otherwise OTP raises badarg.
-    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+    // Validate Dest is a *local* pid or an atom; a remote pid or any other
+    // term raises badarg at arm time (OTP `setup_bif_timer` is_not_internal_pid
+    // guard). See `validate_timer_dest`.
+    validate_timer_dest(&dest, table)?;
     // Register the timer relative to the shared monotonic clock. The wheel
     // stores `dest` as-is; name resolution happens at fire time (OTP-faithful).
     // Detach Dest/Msg off-heap first (the wheel is non-root storage that
@@ -5217,9 +5256,8 @@ fn bif_start_timer_4(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let abs_opt = is_abs_true(&opts)?;
-    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
+    validate_timer_dest(&dest, table)?;
 
     // Detach Dest/Msg off-heap before the wheel stores them (non-root storage
     // outliving this slot's GC; see `detach_timer_terms`).
@@ -5292,9 +5330,8 @@ fn bif_send_after_3(
     let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
         return Err(Exception::badarg_no_interner());
     };
-    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
+    validate_timer_dest(&dest, table)?;
     // Detach Dest/Msg off-heap before the wheel stores them (see
     // `detach_timer_terms`).
     let (dest, msg) = detach_timer_terms(dest, msg);
@@ -5326,9 +5363,8 @@ fn bif_send_after_4(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let abs_opt = is_abs_true(&opts)?;
-    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
+    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
+    validate_timer_dest(&dest, table)?;
     // Detach Dest/Msg off-heap before the wheel stores them (see
     // `detach_timer_terms`).
     let (dest, msg) = detach_timer_terms(dest, msg);
@@ -11034,6 +11070,18 @@ mod tests {
         Term::pid(make_pid())
     }
 
+    /// A *local* pid `Term` for a timer armed on a table whose node is `node`.
+    ///
+    /// `make_named_table` builds a table with a non-`nonode@nohost` node; a
+    /// plain `dest_pid_term()` (node `nonode@nohost`) would be *remote* relative
+    /// to it and now rejected with badarg at arm time (the local-only timer-dest
+    /// guard). Tests that exercise the ref-cancel/read paths need a dest on the
+    /// *same* node so the timer actually arms.
+    fn dest_pid_on(node: &str) -> Term {
+        let node: Atom = node.parse().expect("valid node atom");
+        Term::pid(Pid::new(ErlPid::new(node, 1, 0, 0)))
+    }
+
     #[test]
     fn start_timer_registers_a_live_timer_and_returns_a_ref() {
         let mut pt = make_table();
@@ -11071,6 +11119,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    /// A pid `Term` on a node OTHER than this table's local node.
+    ///
+    /// OTP's BIF timer service stores only a *local* receiver: an external pid
+    /// is rejected with `badarg` at arm time
+    /// (`erl_hl_timer.c::setup_bif_timer`: `is_not_internal_pid(rcvr)` arm).
+    fn remote_pid_term() -> Term {
+        let other_node = "peer@otherhost".parse::<Atom>().expect("valid node atom");
+        Term::pid(Pid::new(ErlPid::new(other_node, 99, 0, 1)))
+    }
+
+    /// `start_timer/3` to a *remote* pid raises `badarg` at arm time and
+    /// installs no timer -- matching OTP `setup_bif_timer`'s
+    /// `is_not_internal_pid` badarg guard. The BIF timer service has no
+    /// cross-node delivery path; a remote dest is rejected, never routed over
+    /// dist (which is why the local-only `expire_timers` send is correct).
+    #[test]
+    fn start_timer_remote_pid_dest_raises_badarg_and_installs_nothing() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let before = pt.timers_mut().len();
+        let err = bif_start_timer_3_inner(
+            &caller,
+            Term::from(10_000i64),
+            remote_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "remote-pid dest must raise error:badarg"
+        );
+        assert_eq!(
+            pt.timers_mut().len(),
+            before,
+            "a rejected timer must not be installed in the wheel"
+        );
+    }
+
+    /// `send_after/3` to a remote pid raises `badarg` (same arm-time guard as
+    /// `start_timer`).
+    #[test]
+    fn send_after_remote_pid_dest_raises_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let err = bif_send_after_3_inner(
+            &caller,
+            Term::from(10_000i64),
+            remote_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "remote-pid dest must raise error:badarg"
+        );
+    }
+
+    /// A *local* pid dest is still accepted and installs a live timer (the
+    /// guard rejects only remote pids, not local ones).
+    #[test]
+    fn start_timer_local_pid_dest_still_arms() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let before = pt.timers_mut().len();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(10_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
+        assert!(matches!(r.view(), ReprView::Ref(_)));
+        assert_eq!(pt.timers_mut().len(), before + 1);
     }
 
     #[test]
@@ -11489,7 +11615,7 @@ mod tests {
         let r = bif_start_timer_3_inner(
             &caller,
             Term::from(3_600_000i64),
-            dest_pid_term(),
+            dest_pid_on("n1@127.0.0.1"),
             Term::from(7i64),
             &mut pt,
         )
@@ -11518,7 +11644,7 @@ mod tests {
         let r = bif_start_timer_3_inner(
             &caller,
             Term::from(3_600_000i64),
-            dest_pid_term(),
+            dest_pid_on("n2@127.0.0.1"),
             Term::from(7i64),
             &mut pt,
         )
@@ -11552,7 +11678,7 @@ mod tests {
         let r = bif_start_timer_3_inner(
             &caller,
             Term::from(3_600_000i64),
-            dest_pid_term(),
+            dest_pid_on("n3@127.0.0.1"),
             Term::from(7i64),
             &mut pt,
         )

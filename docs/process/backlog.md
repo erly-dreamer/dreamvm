@@ -272,9 +272,10 @@ remaining work items.
   caller (dead-ish pre-1.0 API; only matters if dynamic dist-up via
   `net_kernel:start/1` ever lands, at which point DREAM's pre-dist
   sentinel-keyed timers would epoch-split where OTP's internal refs
-  survive `setnode`). See also the NEW cross-node-timer-delivery gap
-  below (`start_timer`/`send_after` to a remote pid drops the message --
-  a real implementation gap, not just a missing test).
+  survive `setnode`). The filed "cross-node-timer-delivery gap" below is
+  now RESOLVED -- it turned out NOT to be a dist-routing gap (OTP rejects a
+  remote-pid timer dest with `badarg` at arm time; there is no cross-node
+  send on the timer surface). The real fix was a missing arm-time guard.
 - **Cross-node `exit/2` (DOP_EXIT2) + `link/1` (DOP_LINK) + `unlink/1`
   (DOP_UNLINK_ID) outbound -- RESOLVED (Gate-1 batch).** The OUTBOUND
   half is now wired, mirroring the existing `DOP_MONITOR_P` plumbing:
@@ -311,21 +312,34 @@ remaining work items.
   half in place; `exit/2` to an unreachable peer is silently dropped
   (OTP-equivalent best-effort).
 - **Cross-node timer delivery (`start_timer`/`send_after` to a remote
-  pid) drops the message** (Gate-1 gap, found during the same assess).
-  `bif_start_timer_3`/`bif_send_after_3` store `dest` as-is in the wheel
-  and resolve at fire time (OTP-faithful). But `ProcessTable::expire_timers`
-  (`dreamvm-process/src/table.rs`) delivers via `self.send(&target, ...)`,
-  and `ProcessTable::send` returns `false` for any pid not in the LOCAL
-  table -- a remote-pid timer fires and the timeout message is silently
-  dropped instead of routed over dist. OTP `erl_hl_timer.c` enqueues the
-  timer's message to the destination via the normal message-arrival path,
-  which for a remote pid is the dist sender. Fix: `expire_timers` must
-  route a remote `dest` through the same `pending_dist_sends` path the
-  `!` BIF uses for remote pids, rather than calling the local-only
-  `send`. NOT built speculatively here. (Distinct from the timer-ref
-  cancel residual above, which is about `cancel_timer`/`read_timer`
-  ref-shape normalization, already handled by
-  `normalize_timer_ref_for_lookup`.)
+  pid) -- RESOLVED; the filed premise was wrong about OTP.** The Gate-1
+  2-daemon lane saw a remote-pid timer fire but the message go nowhere and
+  inferred the fix was "route the fired message over dist." It is not. OTP
+  has **no** dist path on the BIF timer surface: `setup_bif_timer`
+  (`erl_hl_timer.c:1814`) does `if (is_not_internal_pid(rcvr) &&
+  is_not_atom(rcvr)) goto badarg;` -- a *remote* (external) pid is
+  `is_not_internal_pid`, so it is rejected with `badarg` **at arm time**,
+  never stored. The `start_timer/4` doc is explicit: "If `Dest` is a
+  `pid/0`, it must be a `pid/0` of a process created on the current runtime
+  system instance" and an atom dest "is interpreted as the name of a
+  *locally* registered process." At fire time (`bif_timer_timeout`,
+  `:1162-1196`) the receiver is a local proc or a *locally* resolved name
+  (`erts_whereis_name_to_id` + `erts_proc_lookup`) -- no cross-node send.
+  So the real DREAM gap was a **missing arm-time guard**: all four BIFs
+  (`start_timer/3,4`, `send_after/3,4`) accepted *any* pid, including remote,
+  then `expire_timers`' local-only `send` silently dropped it (which is C
+  BEAM's *delivery* behaviour for a local dest, but C BEAM would never have
+  let the remote pid arm). Fix: `validate_timer_dest` (`dreamvm-bif-erlang`)
+  rejects a remote pid (node != local) with `error:badarg`, shared by all
+  four arm-time BIFs; the local-only `expire_timers` delivery is left
+  unchanged because it is correct for the only dests that can now arm.
+  `expire_timers` and the scheduler run loop were NOT touched (stayed clear
+  of the live gc-trigger lane). Tests: `dreamvm-bif-erlang`
+  `start_timer_remote_pid_dest_raises_badarg_and_installs_nothing`,
+  `send_after_remote_pid_dest_raises_badarg`,
+  `start_timer_local_pid_dest_still_arms`. (Distinct from the timer-ref
+  cancel residual above, which is `cancel_timer`/`read_timer` ref-shape
+  normalization via `normalize_timer_ref_for_lookup`.)
 
 ## Process model + signals
 

@@ -158,12 +158,18 @@ Source of truth: `erts/emulator/beam/erl_hl_timer.c` (pinned OTP per
 `mise.toml`).
 
 - **`start_timer(Time, Dest, Msg)`** (`setup_bif_timer`): `Time` is a
-  non-negative integer (badarg otherwise); `Dest` is a pid or registered-name
-  atom (badarg otherwise); returns a fresh ref immediately. After `Time` ms,
-  delivers `{timeout, Ref, Msg}` to `Dest`. Dest is resolved at *fire* time
-  via `erts_whereis_name_to_id` (`erl_hl_timer.c:1168`), so an atom dest that
-  is unregistered when the timer is set is still accepted; DREAM mirrors this
-  by storing the dest `Term` and resolving in `expire_timers`.
+  non-negative integer (badarg otherwise); `Dest` is a **local** pid or a
+  registered-name atom (badarg otherwise -- including a *remote* pid, which
+  OTP rejects via `is_not_internal_pid` at arm time, `erl_hl_timer.c:1814`);
+  returns a fresh ref immediately. After `Time` ms, delivers
+  `{timeout, Ref, Msg}` to `Dest`. Dest is resolved at *fire* time via
+  `erts_whereis_name_to_id` (`erl_hl_timer.c:1168`), so an atom dest that is
+  unregistered when the timer is set is still accepted; DREAM mirrors this by
+  storing the dest `Term` and resolving in `expire_timers`. The remote-pid
+  badarg is enforced in `validate_timer_dest` (`dreamvm-bif-erlang`), shared
+  by all four arm-time BIFs -- because the dest is always local, the
+  local-only delivery in `expire_timers` is correct (no cross-node send path
+  on the timer surface; see below).
 - **`start_timer/4` with `{abs, true}`** (`parse_timeout_pos`): `Time` is an
   absolute monotonic deadline; a past deadline fires on the next sweep.
   `{abs, false}` / absent behaves as `/3`.
@@ -208,7 +214,17 @@ creation must match the live incarnation; a stale creation never matches a
 live timer). Timer *destinations* remain local by OTP contract:
 `setup_bif_timer` (`erl_hl_timer.c:1814`) badargs on anything that is not an
 internal pid or a name atom, so a timer can never target a remote process --
-the ref is the only part of the timer surface that crosses the wire.
+the ref is the only part of the timer surface that crosses the wire. DREAM
+enforces this in `validate_timer_dest` (a remote pid -> `error:badarg` at arm
+time, matching `is_not_internal_pid`). This resolves the filed cross-node
+timer-delivery gap: a 2-daemon lane observed a remote-pid timer firing but
+the message going nowhere (the local-only `expire_timers` send dropped it).
+That was correct *delivery* for a local dest but a *missing arm-time guard*
+-- the BIF accepted a remote pid C BEAM rejects. The fix rejects the remote
+pid up front; there is no dist-routing path for the fired message because OTP
+has none either (the fired message is delivered locally or to a locally
+registered name only). A delayed message to a remote pid is composed by
+arming the timer to a *local* relay pid.
 
 Also v0.6-IN: port idle-poll gap (the A4 park loop bounds its sleep on the
 timer deadline only, not on port readiness -- folding port/socket readiness
