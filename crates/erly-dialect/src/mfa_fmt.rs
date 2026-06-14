@@ -70,27 +70,11 @@ fn fmt_erlang_mfa(
 
 /// Render the function-name atom for the given dialect.
 ///
-/// Erlang and Gleam: `push_atom_name` quoting (consistent with `Mfa::Display`).
-/// Elixir: bare atom name (no colon prefix for function names in MFA context;
-/// the name is part of `Module.name/arity`, not a standalone atom).
-fn fmt_function_name(f: &mut fmt::Formatter<'_>, dialect: Dialect, name: &Atom) -> fmt::Result {
-    match dialect {
-        Dialect::Erlang | Dialect::Gleam => {
-            let mut s = String::new();
-            push_atom_name(&mut s, name.as_str());
-            f.write_str(&s)
-        }
-        Dialect::Elixir => {
-            // In Elixir MFA syntax the function name is not prefixed with `:`.
-            // It appears as the bare identifier after the dot: `Foo.Bar.baz/0`.
-            // Non-bare names (uppercase, special chars) still need quoting for
-            // Erlang-style atom syntax; however, there is no established Elixir
-            // convention for quoting function names in MFA strings, so we use
-            // the same bare-or-quoted rules as the Erlang atom quoting helper
-            // without the colon prefix.
-            let mut s = String::new();
-            push_atom_name(&mut s, name.as_str());
-            f.write_str(&s)
-        }
-    }
+/// All dialects use `push_atom_name` for the bare-or-quoted decision.
+/// Elixir differs only by not adding the standalone atom `:` prefix in
+/// MFA context; the name is part of `Module.name/arity`.
+fn fmt_function_name(f: &mut fmt::Formatter<'_>, _dialect: Dialect, name: &Atom) -> fmt::Result {
+    let mut s = String::new();
+    push_atom_name(&mut s, name.as_str());
+    f.write_str(&s)
 }

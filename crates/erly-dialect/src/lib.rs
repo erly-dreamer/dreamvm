@@ -38,7 +38,7 @@
 //! | Value | Erlang | Elixir | Gleam |
 //! |-------|--------|--------|-------|
 //! | Erlang atom `foo` | `foo` | `:foo` | `foo` |
-//! | Elixir module `Elixir.Foo.Bar` | `Elixir.Foo.Bar` | `Foo.Bar` | `Elixir.Foo.Bar` |
+//! | Elixir module `Elixir.Foo.Bar` | `'Elixir.Foo.Bar'` | `Foo.Bar` | `'Elixir.Foo.Bar'` |
 //! | Gleam module `mod@sub` | `mod@sub` | `:mod@sub` | `mod/sub` |
 //! | Local pid | `<0.42.0>` | `#PID<0.42.0>` | `<0.42.0>` |
 //! | Map | `#{k => v}` | `%{k => v}` | `#{k => v}` |
