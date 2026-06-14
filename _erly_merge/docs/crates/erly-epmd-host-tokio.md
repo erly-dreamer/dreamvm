@@ -65,11 +65,13 @@ The daemon state is shared across connection tasks behind a
 ### Local-peer enforcement
 
 OTP gates `ALIVE2_REQ`, `STOP_REQ`, `KILL_REQ`, and `DUMP_REQ` to local
-peers (`epmd_srv.c:762,1019,1041,954`). The driver binds loopback by
-default; the per-connection peer address is checked before serving those
-request types, and a non-local peer is dropped without a reply (matching
-the daemon's `return`-without-reply). `PORT_PLEASE2_REQ` and `NAMES_REQ`
-are served to any peer, as in OTP.
+peers (`epmd_srv.c:762,1019,1041,954`). This crate serves the implemented
+local-only set: `ALIVE2_REQ`, `STOP_REQ`, and `KILL_REQ`; `DUMP_REQ` is
+out of scope. The driver binds loopback by default; the per-connection
+peer address is checked before serving the implemented local-only request
+types, and a non-local peer is dropped without a reply (matching the
+daemon's `return`-without-reply). `PORT_PLEASE2_REQ` and `NAMES_REQ` are
+served to any peer, as in OTP.
 
 ## Test strategy
 

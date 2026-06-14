@@ -22,6 +22,7 @@
 mod error;
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,8 +145,9 @@ async fn handle_connection(
             _ = close_rx.recv() => break,
             frame = read_frame(&mut stream) => {
                 let body = match frame {
-                    Some(body) => body,
-                    None => break, // EOF / read error: connection closed.
+                    Ok(Some(body)) => body,
+                    Ok(None) => break, // Clean EOF: connection closed.
+                    Err(_source) => break, // Read error: close this connection.
                 };
                 // A request frame arriving on a kept (registered) connection
                 // is, in OTP, treated as a reason to drop the registration
@@ -213,30 +215,34 @@ async fn handle_connection(
 }
 
 /// Read one length-prefixed EPMD request frame: a 2-byte big-endian
-/// length, then that many body bytes (tag + payload). Returns `None` on
-/// clean EOF or any read error (the connection is closing).
-async fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+/// length, then that many body bytes (tag + payload). Returns `Ok(None)`
+/// on clean EOF before a full frame is available.
+async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    read_exact_or_eof(stream, &mut len_buf).await?;
+    if !read_exact_or_eof(stream, &mut len_buf).await? {
+        return Ok(None);
+    }
     let len = u16::from_be_bytes(len_buf) as usize;
     if len == 0 {
         // A zero-length frame has no tag byte; treat as a malformed close.
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut body = vec![0u8; len];
-    read_exact_or_eof(stream, &mut body).await?;
-    Some(body)
+    if !read_exact_or_eof(stream, &mut body).await? {
+        return Ok(None);
+    }
+    Ok(Some(body))
 }
 
-/// Fill `buf` exactly, or return `None` on EOF / error before it is full.
-async fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
+/// Fill `buf` exactly, returning `Ok(false)` on EOF before it is full.
+async fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<bool> {
     let mut filled = 0;
     while filled < buf.len() {
         match stream.read(&mut buf[filled..]).await {
-            Ok(0) => return None,
+            Ok(0) => return Ok(false),
             Ok(n) => filled += n,
-            Err(_) => return None,
+            Err(source) => return Err(source),
         }
     }
-    Some(())
+    Ok(true)
 }
