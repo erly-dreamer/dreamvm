@@ -1,6 +1,6 @@
 //! Unit tests: per-error-variant coverage.
 //!
-//! Constructs invalid inputs that exercise each `GleamCacheError` variant.
+//! Exercises each `GleamCacheError` variant.
 //! The `Framing` and `UnsupportedVersion` variants are triggered by
 //! constructed bytes. `InvalidUtf8` has both a parse-path test (corrupting
 //! a known text field in a real fixture at the packed-byte level) and a

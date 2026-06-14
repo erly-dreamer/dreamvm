@@ -540,7 +540,10 @@ fixtures regenerate against the new version.
 - `parse(&[u8]) -> Result<ModuleInterface, GleamCacheError>`
   implemented. Total over input bytes (never panics on user
   input).
-- All four `GleamCacheError` variants reachable via unit tests.
+- All four `GleamCacheError` variants covered by unit tests. `Framing`,
+  `UnsupportedVersion`, and `InvalidUtf8` are triggered through `parse`;
+  `InvalidUnion` is construct-only because it requires an out-of-schema
+  Cap'n Proto union discriminant that the real-fixture corpus does not carry.
 - `schema.capnp` vendored from the pinned Gleam release; the
   generated `schema_capnp.rs` is committed alongside the schema.
 - Real-fixture corpus: at minimum five committed `.cache`
@@ -600,8 +603,10 @@ follow-on knob if a real fixture exposes a non-default need.
 
 - **Unit tests.** Per-error-variant tests with hand-constructed
   invalid inputs (truncated framing, fabricated unsupported
-  version, deliberately corrupt UTF-8 in a known field). Each
-  `GleamCacheError` variant must be reachable.
+  version, deliberately corrupt UTF-8 in a known field). `Framing`,
+  `UnsupportedVersion`, and `InvalidUtf8` are parse-path reachable;
+  `InvalidUnion` is covered as a construct-only error variant because
+  triggering it requires an out-of-schema Cap'n Proto union discriminant.
 - **Real fixtures.** Five committed `.cache` files exercising
   the documented feature axes. Each fixture has a structural
   assertion test pinning the expected name, type count, value
