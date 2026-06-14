@@ -57,6 +57,26 @@ struct JiffyOracleEntry {
     /// Optional: entries that only pin the class omit it. Defaults to `None`.
     #[serde(default)]
     expected_reason: Option<String>,
+    /// The self-contained jiffy expression the `gen-jiffy-oracle` regenerator
+    /// drives through the real jiffy NIF to author `expected_value`. Present on
+    /// driveable (jiffy-faithful) entries; absent on curated entries. The
+    /// consuming test does not use it (it drives DREAM's BIF directly), but
+    /// reads it so the field is a recognised part of the schema.
+    #[serde(default)]
+    #[allow(dead_code)]
+    jiffy_expr: Option<String>,
+    /// True for entries read through verbatim by the regenerator (DREAM diverges
+    /// from jiffy by design, or the value-only harness cannot represent a raise).
+    /// Drives the consuming test's `expected_value` parser: curated decode
+    /// entries use the legacy map notation, driveable ones use canonical term
+    /// notation. Defaults to `false`.
+    #[serde(default)]
+    curated: bool,
+    /// Why a curated entry is read through verbatim (the divergence or the value-
+    /// only-harness reason). Documentation only; not asserted.
+    #[serde(default)]
+    #[allow(dead_code)]
+    curated_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -355,72 +375,54 @@ fn assert_reason(name: &str, reason: &Term, expected: &ExpectedReason) {
 ///   binary output by comparing the JSON bytes.
 ///
 /// For encode entries the expected_value is the JSON text the binary should
-/// contain. For decode entries the expected_value is the Erlang term notation.
-fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
+/// contain. For decode entries the expected_value is an Erlang term.
+///
+/// Decode entries come in two notations, selected by `curated`:
+///
+/// - **Driveable (faithful) entries** (`curated = false`): `expected_value` is
+///   the canonical numeric term notation the `gen-jiffy-oracle` regenerator
+///   authors from the real jiffy NIF via `dream_oracle_fmt:fmt/1` (e.g.
+///   `<<104,101,108,108,111>>`, `1.0e10`, `9223372036854775808`). Parsed by the
+///   shared `parse_term_notation`.
+/// - **Curated entries** (`curated = true`): the regenerator reads these through
+///   verbatim, and they keep the legacy `map_bin_kv:` / `map_empty` map notation
+///   (the shared parser has no `#{...}` map syntax). Only the two
+///   object-to-map divergence entries are decode-curated with a value.
+fn parse_expected_for_function(function: &str, s: &str, curated: bool) -> ExpectedOutcome {
     let s = s.trim();
     match function {
-        "encode" => {
-            // Expected is the JSON text inside the output Binary.
-            ExpectedOutcome::JsonBytes(s.as_bytes().to_vec())
-        }
-        "decode" => {
-            // Expected is an Erlang term.
-            if let Some(rest) = s.strip_prefix("binary:") {
-                return ExpectedOutcome::Term(Term::binary(rest.as_bytes().to_vec()));
-            }
-            if let Some(rest) = s.strip_prefix("binary_bytes:") {
-                // Non-ASCII / non-printable binary: decimal byte values separated by '.'.
-                let bytes: Vec<u8> = rest
-                    .split('.')
-                    .map(|b| {
-                        b.trim().parse().unwrap_or_else(|_| {
-                            panic!("invalid byte in binary_bytes expected: {s}")
-                        })
-                    })
-                    .collect();
-                return ExpectedOutcome::Term(Term::binary(bytes));
-            }
-            if let Some(rest) = s.strip_prefix("float:") {
-                let v: f64 = rest
-                    .parse()
-                    .unwrap_or_else(|_| panic!("invalid float expected: {s}"));
-                return ExpectedOutcome::Term(Term::from(v));
-            }
-            if s == "map_empty" {
-                return ExpectedOutcome::Term(Term::map_from_pairs(vec![]));
-            }
-            if let Some(rest) = s.strip_prefix("map_bin_kv:") {
-                let (key_str, val_str) = rest
-                    .split_once('=')
-                    .unwrap_or_else(|| panic!("invalid map_bin_kv expected: {s}"));
-                let val: i64 = val_str
-                    .parse()
-                    .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
-                let key = Term::binary(key_str.as_bytes().to_vec());
-                return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, Term::from(val))]));
-            }
-            match s {
-                "true" => ExpectedOutcome::Term(make_atom("true")),
-                "false" => ExpectedOutcome::Term(make_atom("false")),
-                "null" => ExpectedOutcome::Term(make_atom("null")),
-                "[]" => ExpectedOutcome::Term(Term::nil()),
-                other => {
-                    if let Ok(n) = other.parse::<i64>() {
-                        ExpectedOutcome::Term(Term::from(n))
-                    } else if let Ok(big) = num_bigint::BigInt::from_str(other) {
-                        // Out-of-i64-range integer literal -> BigInt expected term.
-                        ExpectedOutcome::Term(Term::bigint(big))
-                    } else {
-                        panic!(
-                            "unsupported decode expected_value notation {:?} in oracle",
-                            s
-                        )
-                    }
-                }
-            }
-        }
+        // Expected is the JSON text inside the output Binary (same for both
+        // driveable and curated encode entries; the encode value is the raw text).
+        "encode" => ExpectedOutcome::JsonBytes(s.as_bytes().to_vec()),
+        // Curated decode entries (the object-to-map divergences) use the legacy
+        // map notation the shared parser cannot express.
+        "decode" if curated => parse_curated_decode_expected(s),
+        // Driveable decode entries use canonical term notation.
+        "decode" => ExpectedOutcome::Term(
+            dreamvm_test_harness::parse_term_notation(s)
+                .unwrap_or_else(|e| panic!("decode expected_value {s:?} is not parseable: {e}")),
+        ),
         other => panic!("unknown function in oracle entry: {other}"),
     }
+}
+
+/// Parse a curated decode `expected_value` (legacy map notation read through by
+/// the regenerator). Only the object-to-map divergence entries use this.
+fn parse_curated_decode_expected(s: &str) -> ExpectedOutcome {
+    if s == "map_empty" {
+        return ExpectedOutcome::Term(Term::map_from_pairs(vec![]));
+    }
+    if let Some(rest) = s.strip_prefix("map_bin_kv:") {
+        let (key_str, val_str) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid map_bin_kv expected: {s}"));
+        let val: i64 = val_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
+        let key = Term::binary(key_str.as_bytes().to_vec());
+        return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, Term::from(val))]));
+    }
+    panic!("unsupported curated decode expected_value notation {s:?} in oracle");
 }
 
 enum ExpectedOutcome {
@@ -470,7 +472,8 @@ fn jiffy_oracle_passes() {
         match (&result, &entry.expected_value, &entry.expected_exception) {
             // Normal return expected.
             (Ok(got), Some(expected_str), None) => {
-                let outcome = parse_expected_for_function(&entry.function, expected_str);
+                let outcome =
+                    parse_expected_for_function(&entry.function, expected_str, entry.curated);
                 match outcome {
                     ExpectedOutcome::JsonBytes(expected_bytes) => {
                         let got_bytes = match got.view() {

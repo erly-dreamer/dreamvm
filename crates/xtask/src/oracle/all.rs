@@ -122,10 +122,16 @@
 //!                             dirties the worktree. See ADR 0008)
 //!
 //! Conditionally-live oracles (require external build; skip gracefully when unavailable):
-//!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; jiffy is a
-//!                             community NIF, not OTP-bundled; builds jiffy from
-//!                             source via git clone + cc; skips gracefully when build
-//!                             toolchain unavailable; 6 documented DREAM divergences)
+//!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; FULL
+//!                             regenerator -- jiffy is a community NIF, not
+//!                             OTP-bundled, so the pinned reference is the real
+//!                             jiffy NIF built from source at tag 2.0.1; drives
+//!                             each driveable entry's jiffy_expr and authors
+//!                             expected_value from the NIF. gen-all-oracles runs
+//!                             it in verify-only mode -- regenerate-in-memory +
+//!                             byte-compare, no write. Curated entries: the
+//!                             object-to-map divergences + every exception entry.
+//!                             Skips gracefully when git/cc/mise unavailable)
 //!
 //! Hand-curated oracles (no spot-check generator):
 //!   dreamvm-distribution   -- no static oracle file; conformance tested via
@@ -135,10 +141,10 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_code_server_oracle, gen_jiffy_oracle, gen_logger_oracle,
-    gen_pg_oracle, verify_asn1_oracle, verify_bif_oracle, verify_counters_oracle,
-    verify_crypto_oracle, verify_ets_oracle, verify_exception_oracle, verify_gc_oracle,
-    verify_interp_oracle, verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle,
+    gen_application_oracle, gen_code_server_oracle, gen_logger_oracle, gen_pg_oracle,
+    verify_asn1_oracle, verify_bif_oracle, verify_counters_oracle, verify_crypto_oracle,
+    verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
+    verify_jiffy_oracle, verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle,
     verify_persistent_term_oracle, verify_process_oracle, verify_zlib_oracle,
 };
 
@@ -285,10 +291,16 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "dreamvm-error",
             verify_exception_oracle,
         ),
-        // gen-jiffy-oracle: conditionally-live; skips gracefully when build
-        // toolchain (git + cc) is unavailable. Included here so it surfaces in
-        // the summary report when the tools are present.
-        ("gen-jiffy-oracle", "dreamvm-bif-jiffy", gen_jiffy_oracle),
+        // verify-only: regenerates jiffy_oracle.toml in memory by driving each
+        // driveable entry's jiffy_expr through the real jiffy NIF (built from
+        // source at the pinned tag) and compares byte-for-byte, never writes, so
+        // the aggregate sweep does not dirty the worktree. `gen-jiffy-oracle`
+        // remains the real (writing) regenerator. Curated entries (the
+        // object-to-map divergences and every expected_exception entry -- the
+        // value-only harness cannot represent a raise) are read through verbatim.
+        // Conditionally-live: skips gracefully (Ok) when the NIF-build toolchain
+        // (git + cc + mise/erl) is unavailable.
+        ("gen-jiffy-oracle", "dreamvm-bif-jiffy", verify_jiffy_oracle),
     ];
 
     let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());
@@ -331,8 +343,8 @@ pub fn gen_all_oracles() -> Result<(), String> {
          same rationale as dreamvm-distribution"
     );
     eprintln!(
-        "  dreamvm-bif-jiffy     -- gen-jiffy-oracle included in the table above; \
-         skips gracefully when git/cc unavailable (see jiffy.rs for 6 divergences)"
+        "  dreamvm-bif-jiffy     -- gen-jiffy-oracle is a full regenerator in the \
+         table above (verify-only here); skips gracefully when git/cc/mise unavailable"
     );
     eprintln!();
 

@@ -1563,13 +1563,40 @@ direction already settled.
     xtask oracle module doc carries the live regenerator-vs-spot-check
     inventory. The `oracle_tag` -> `otp_expr` harness is available for
     future migrations when/if the entanglement is resolved.
-  - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
-    `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
-    `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`
-    (`b74c78357478237b6eae2c60df3938c71e0cee3e`), and uses
-    `dream_oracle_fmt:fmt/1` for binary-safe decode comparisons. 31/38
-    entries checked, 7 divergent entries verified separately. Byte-stable:
-    same jiffy tag + same TOML = identical pass/fail across runs.
+  - RESOLVED (jiffy, FULL regenerator): `gen-jiffy-oracle` is now a full
+    regenerator (was a TOML-driven spot-check). jiffy is a community NIF, NOT
+    OTP-bundled, so the pinned *reference toolchain* is the real jiffy NIF built
+    from source at tag `2.0.1` (`b74c78357478237b6eae2c60df3938c71e0cee3e`),
+    driven under OTP 29.0.1 -- the same role the pinned OTP plays for the
+    OTP-bundled oracles. Each driveable entry carries a self-contained
+    `jiffy_expr` (a `jiffy:encode/1` / `jiffy:decode/1` call on a literal); the
+    generator authors `expected_value` from the live NIF -- encode entries author
+    the raw JSON text (`~s`), decode entries author canonical numeric term
+    notation (`dream_oracle_fmt:fmt/1`). 29/38 driveable; 9 curated
+    carve-outs read through verbatim: (1) the 2 object-to-map decode entries,
+    where DREAM intentionally diverges from jiffy (DREAM -> map, jiffy -> EJSON
+    tuple) -- authoring from the NIF would change the oracle to disagree with
+    DREAM (the ADR 0008 trap); (2) all 7 `expected_exception` entries -- the
+    value-only `jiffy_expr` harness cannot represent a raise (same carve-out as
+    ets / counters), and 5 of those are ALSO documented divergences (reason term
+    differs from jiffy). Multi-key object encode is deliberately NOT added: jiffy
+    member order follows Erlang's internal map iteration, which DREAM's
+    serde_json encoder does not reproduce (the determinism trap). The consuming
+    test (`tests/oracle.rs`) drives DREAM's real `bif_encode_inner` /
+    `bif_decode_inner` (no mocks) and parses driveable decode values with the
+    shared `parse_term_notation`; curated map entries keep the legacy
+    `map_bin_kv:` / `map_empty` notation. Byte-stable (two regenerations
+    identical SHA); `verify_jiffy_oracle` wired into `gen-all-oracles` in
+    verify-only mode; both the writing generator and the verify path skip
+    gracefully when the NIF-build toolchain (git + cc + mise/erl + erl_nif.h) is
+    unavailable. FINDING: DREAM implements only `jiffy:encode/1` + `jiffy:decode/1`
+    (the BIF_REGISTRY has no arity-2 variants), so all of jiffy's encode/decode
+    OPTIONS (`return_maps`, `uescape`, `pretty`, `force_utf8`, `use_nil`,
+    `dedupe_keys`, `copy_strings`, `escape_forward_slashes`, `return_trailer`)
+    are out of scope -- no oracle entries author them. Closing the documented
+    divergences (EJSON-tuple decode default, lenient integer-key / improper-list
+    / bigint encode, the `invalid_json` vs `invalid_literal` atom) and the
+    option matrix remain separate v0.6 jiffy-compat items.
 - **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
   `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
   placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +

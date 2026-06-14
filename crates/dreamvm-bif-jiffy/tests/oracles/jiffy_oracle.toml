@@ -1,333 +1,409 @@
 # Differential oracle for dreamvm-bif-jiffy.
 #
-# jiffy is not OTP-bundled. This oracle is hand-curated: encode values are
-# verified by inspection against serde_json's output (which matches canonical
-# JSON), and decode values against serde_json's parser. Simple cases (integers,
-# booleans, strings, arrays) are unambiguous; the mapping rules are documented in
-# the crate scope doc.
+# jiffy is NOT OTP-bundled; it is a community NIF (davisp/jiffy). The pinned
+# reference toolchain for this oracle is therefore the real jiffy NIF built from
+# source at tag `2.0.1` (SHA b74c78357478237b6eae2c60df3938c71e0cee3e), driven
+# through `erl -pa <jiffy-ebin>` -- the same role the pinned OTP plays for the
+# OTP-bundled oracles (ADR 0008). `cargo xtask gen-jiffy-oracle` is a FULL
+# regenerator: it clones+builds jiffy at the pin, drives every driveable entry's
+# `jiffy_expr` through the live NIF, and authors `expected_value` from the NIF's
+# actual output via the shared `dream_oracle_fmt:fmt/1` formatter. The aggregate
+# `gen-all-oracles` sweep runs the read-only verify path, which regenerates in
+# memory and byte-compares (never writes), so the worktree stays clean.
 #
-# The hand-curated entries are cross-checked against a real jiffy NIF by the
-# `cargo xtask gen-jiffy-oracle` spot-check (builds jiffy from source via git +
-# cc; see crates/xtask/src/oracle/jiffy.rs). The spot-check covers the entries
-# DREAM implements faithfully plus the documented divergences; it skips
-# gracefully when git/cc/erl are unavailable.
+# # Driveable vs curated
+#
+# - **Driveable** (`jiffy_expr` present): DREAM's jiffy BIF is *faithful* to real
+#   jiffy on this input. The expression is a self-contained Erlang term/JSON that
+#   `jiffy:encode/1` or `jiffy:decode/1` projects to a deterministic scalar. The
+#   generator authors `expected_value` from the live NIF; encode entries author
+#   the raw JSON text (`~s`), decode entries author the canonical numeric term
+#   notation (`dream_oracle_fmt:fmt/1`).
+#
+# - **Curated** (`curated = true` + `curated_reason`): read through verbatim.
+#   Two curation reasons appear here:
+#     1. **DREAM intentionally diverges from real jiffy** (documented v0.6
+#        compatibility items). The committed `expected_value` / `expected_reason`
+#        pins DREAM's behavior, NOT jiffy's, so authoring it from the NIF would
+#        change the oracle to disagree with DREAM (the ADR 0008 trap). These are
+#        the decode-object-to-map entries and the lenient-encode entries.
+#     2. **The value-only `jiffy_expr` harness cannot represent a raise.** Every
+#        `expected_exception` entry is curated (same carve-out the ets / counters
+#        regenerators use): the harness projects a value, not a raised reason.
+#
+# # Build steps (regenerator)
+#
+# 1. `git clone --branch 2.0.1 --depth=1 https://github.com/davisp/jiffy.git`
+# 2. `cc -O2 -fPIC -shared -I<erl-include> -I<jiffy>/c_src -I<jiffy>/c_src/ryu \
+#       <jiffy>/c_src/jiffy.c -o <jiffy>/priv/jiffy.so` (unity build)
+# 3. `erlc <jiffy>/src/{jiffy,jiffy_utf8}.erl` into `<jiffy>/ebin/`
+# 4. drive every `jiffy_expr` through `erl -noshell -pa <jiffy>/ebin -pa <fmt>`.
+#
+# If git / cc / mise are unavailable, the writing generator skips gracefully (no
+# C toolchain == cannot build the NIF); the read-only verify path used by
+# `gen-all-oracles` likewise skips so the aggregate sweep is not a false failure
+# on toolchain-less machines.
 #
 # Each entry uses the shared OracleEntry schema plus a `function` extension field
-# that identifies the BIF under test.
+# that identifies the BIF under test ("encode" / "decode").
 
 [provenance]
-otp_version = "N/A -- jiffy is a community NIF, not OTP-bundled"
+otp_version = "jiffy 2.0.1 (SHA b74c78357478237b6eae2c60df3938c71e0cee3e), driven under OTP 29.0.1"
 generated_at = "2026-05-26T00:00:00Z"
-xtask_command = "hand-curated; spot-checked against live jiffy by `cargo xtask gen-jiffy-oracle`"
+xtask_command = "cargo xtask gen-jiffy-oracle (full regenerator; drives the pinned jiffy 2.0.1 NIF)"
 
 # ---------------------------------------------------------------------------
-# jiffy:encode/1 -- Erlang term to JSON binary
+# jiffy:encode/1 -- Erlang term to JSON binary (driveable; faithful to jiffy)
 #
-# Verified by inspection against serde_json 1.x output:
-#   serde_json::to_string(&json!(42))       -> "42"
-#   serde_json::to_string(&json!(true))     -> "true"
-#   serde_json::to_string(&json!(false))    -> "false"
-#   serde_json::to_string(&json!(null))     -> "null"
-#   serde_json::to_string(&json!([1,2,3]))  -> "[1,2,3]"
-#   serde_json::to_string(&json!("hello"))  -> "\"hello\""
+# encode entries author the raw JSON text the NIF emits (compared via ~s).
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "encode_integer_42"
 function = "encode"
 args = ["42"]
+jiffy_expr = "jiffy:encode(42)"
 expected_value = "42"
 
 [[entries]]
 name = "encode_integer_negative"
 function = "encode"
 args = ["-7"]
+jiffy_expr = "jiffy:encode(-7)"
 expected_value = "-7"
 
 [[entries]]
 name = "encode_true"
 function = "encode"
 args = ["true"]
+jiffy_expr = "jiffy:encode(true)"
 expected_value = "true"
 
 [[entries]]
 name = "encode_false"
 function = "encode"
 args = ["false"]
+jiffy_expr = "jiffy:encode(false)"
 expected_value = "false"
 
 [[entries]]
 name = "encode_null"
 function = "encode"
 args = ["null"]
+jiffy_expr = "jiffy:encode(null)"
 expected_value = "null"
 
 [[entries]]
 name = "encode_empty_list"
 function = "encode"
 args = ["[]"]
+jiffy_expr = "jiffy:encode([])"
 expected_value = "[]"
 
 [[entries]]
 name = "encode_float_1_5"
 function = "encode"
 args = ["float:1.5"]
+jiffy_expr = "jiffy:encode(1.5)"
 expected_value = "1.5"
 
 [[entries]]
 name = "encode_atom_as_string"
 function = "encode"
 args = ["atom:hello"]
+jiffy_expr = "jiffy:encode(hello)"
 expected_value = "\"hello\""
 
 [[entries]]
 name = "encode_utf8_binary_as_string"
 function = "encode"
 args = ["binary:hello"]
+jiffy_expr = "jiffy:encode(<<\"hello\">>)"
 expected_value = "\"hello\""
 
 [[entries]]
 name = "encode_list_of_integers"
 function = "encode"
 args = ["list_of_int:[1,2,3]"]
+jiffy_expr = "jiffy:encode([1,2,3])"
 expected_value = "[1,2,3]"
 
 [[entries]]
 name = "encode_empty_map"
 function = "encode"
 args = ["map_empty"]
+jiffy_expr = "jiffy:encode(#{})"
 expected_value = "{}"
 
+# Single-key object: encode order is unambiguous (one member), so this is
+# deterministic and driveable. Multi-key object encode is NOT added: jiffy's
+# member order follows Erlang's internal map iteration, which is not a property
+# DREAM's serde_json-backed encoder reproduces -- a multi-key entry would be a
+# brittle, implementation-coupled expected value (the ADR 0008 determinism trap).
 [[entries]]
 name = "encode_map_with_binary_key"
 function = "encode"
 args = ["map_bin_kv:a=1"]
+jiffy_expr = "jiffy:encode(#{<<\"a\">> => 1})"
 expected_value = "{\"a\":1}"
 
+[[entries]]
+name = "encode_zero"
+function = "encode"
+args = ["0"]
+jiffy_expr = "jiffy:encode(0)"
+expected_value = "0"
+
+# Encode: UTF-8 binary with non-ASCII bytes -> JSON string (raw UTF-8, not
+# escaped). The bytes 99,97,102,195,169 are "café"; jiffy passes valid UTF-8
+# through verbatim. `~s` emits the raw bytes; the expected_value below is the
+# UTF-8 text those bytes spell.
+[[entries]]
+name = "encode_non_ascii_utf8_binary"
+function = "encode"
+args = ["binary_bytes:99.97.102.195.169"]
+jiffy_expr = "jiffy:encode(<<99,97,102,195,169>>)"
+expected_value = "\"café\""
+
 # ---------------------------------------------------------------------------
-# jiffy:decode/1 -- JSON binary to Erlang term
+# jiffy:decode/1 -- JSON binary to Erlang term (driveable; faithful to jiffy)
 #
-# Verified by inspection against serde_json 1.x:
-#   serde_json::from_str("42")        -> Number(42) -> Int(42)
-#   serde_json::from_str("true")      -> Bool(true) -> atom true
-#   serde_json::from_str("false")     -> Bool(false) -> atom false
-#   serde_json::from_str("null")      -> Null -> atom null
-#   serde_json::from_str('"hello"')   -> String("hello") -> Binary(b"hello")
-#   serde_json::from_str("[1,2,3]")   -> Array([1,2,3]) -> [1,2,3]
+# decode entries author the canonical numeric term notation via
+# dream_oracle_fmt:fmt/1 (binaries as <<B1,B2,...>>, floats/ints/atoms via ~p),
+# which the consuming test parses with the shared parse_term_notation. Using
+# fmt/1 (not ~p) keeps non-ASCII binaries byte-stable across OTP versions.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "decode_integer_42"
 function = "decode"
 args = ["42"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"42\">>))"
 expected_value = "42"
 
 [[entries]]
 name = "decode_true"
 function = "decode"
 args = ["true"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"true\">>))"
 expected_value = "true"
 
 [[entries]]
 name = "decode_false"
 function = "decode"
 args = ["false"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"false\">>))"
 expected_value = "false"
 
 [[entries]]
 name = "decode_null"
 function = "decode"
 args = ["null"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"null\">>))"
 expected_value = "null"
 
 [[entries]]
 name = "decode_float_1_5"
 function = "decode"
 args = ["1.5"]
-expected_value = "float:1.5"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"1.5\">>))"
+expected_value = "1.5"
 
 [[entries]]
 name = "decode_string_to_binary"
 function = "decode"
 args = ["\"hello\""]
-expected_value = "binary:hello"
-
-[[entries]]
-name = "decode_json_object_to_map"
-function = "decode"
-args = ["{\"a\":1}"]
-expected_value = "map_bin_kv:a=1"
-
-[[entries]]
-name = "decode_empty_object_to_empty_map"
-function = "decode"
-args = ["{}"]
-expected_value = "map_empty"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"\\\"hello\\\"\">>))"
+expected_value = "<<104,101,108,108,111>>"
 
 # ---------------------------------------------------------------------------
-# Number boundary cases (decode)
+# Number boundary cases (decode) -- driveable; faithful.
 #
-# serde_json with `arbitrary_precision` classifies int-vs-float by the source
-# token (`.`/`e` -> float, else integer), matching jiffy's parse-time
-# distinction. Verified by inspection:
-#   "1.0"  -> as_i64=None, as_f64=Some(1.0)        -> Float(1.0)
-#   "0"    -> as_i64=Some(0)                        -> Int(0)
-#   "-0.0" -> as_i64=None, as_f64=Some(-0.0)        -> Float(-0.0)
-#   "1e10" -> as_i64=None, as_f64=Some(1.0e10)      -> Float(1.0e10)
-#   i64::MAX/MIN stay Int; one past i64::MAX -> BigInt (exact).
+# jiffy distinguishes int-vs-float by the source token (`.`/`e` -> float, else
+# integer). Verified against jiffy 2.0.1:
+#   "1.0"  -> 1.0 (Float)        "0"    -> 0 (Int)
+#   "-0.0" -> -0.0 (Float)       "1e10" -> 1.0e10 (Float)
+#   i64::MAX/MIN stay integers; one past i64::MAX stays an exact integer.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "decode_integer_negative"
 function = "decode"
 args = ["-7"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"-7\">>))"
 expected_value = "-7"
 
 [[entries]]
 name = "decode_zero"
 function = "decode"
 args = ["0"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"0\">>))"
 expected_value = "0"
 
 [[entries]]
 name = "decode_1_0_is_float"
 function = "decode"
 args = ["1.0"]
-expected_value = "float:1.0"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"1.0\">>))"
+expected_value = "1.0"
 
 [[entries]]
 name = "decode_neg_zero_float"
 function = "decode"
 args = ["-0.0"]
-expected_value = "float:-0.0"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"-0.0\">>))"
+expected_value = "-0.0"
 
 [[entries]]
 name = "decode_1e10_is_float"
 function = "decode"
 args = ["1e10"]
-expected_value = "float:1e10"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"1e10\">>))"
+expected_value = "1.0e10"
 
 [[entries]]
 name = "decode_i64_max_stays_int"
 function = "decode"
 args = ["9223372036854775807"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"9223372036854775807\">>))"
 expected_value = "9223372036854775807"
 
 [[entries]]
 name = "decode_i64_min_stays_int"
 function = "decode"
 args = ["-9223372036854775808"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"-9223372036854775808\">>))"
 expected_value = "-9223372036854775808"
 
 [[entries]]
 name = "decode_bigint_over_i64_max"
 function = "decode"
 args = ["9223372036854775808"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"9223372036854775808\">>))"
 expected_value = "9223372036854775808"
 
-# ---------------------------------------------------------------------------
-# Number boundary cases (encode)
-# ---------------------------------------------------------------------------
-
-[[entries]]
-name = "encode_zero"
-function = "encode"
-args = ["0"]
-expected_value = "0"
-
-# ---------------------------------------------------------------------------
-# Error cases.
-#
-# jiffy's wrapper raises `error(Reason)` where Reason is the inner NIF detail
-# (never `badarg`). `expected_exception = "error"` pins the class; the optional
-# `expected_reason` pins the reason term shape. Reason atoms verified against
-# davisp/jiffy `c_src/encoder.c` (`invalid_string`, `invalid_object_member_key`,
-# generic `invalid_ejson`) and `c_src/decoder.c` (`{Pos, invalid_json}`). The
-# decode position is serde_json's column and is not byte-identical to jiffy, so
-# those entries pin only the `{Int, invalid_json}` shape.
-# ---------------------------------------------------------------------------
-
-[[entries]]
-name = "decode_invalid_json"
-function = "decode"
-args = ["not json"]
-expected_exception = "error"
-expected_reason = "invalid_json_shape"
-
-[[entries]]
-name = "decode_non_binary_arg"
-function = "decode"
-args = ["integer_arg:99"]
-expected_exception = "error"
-expected_reason = "atom:invalid_argument"
-
-# Encode error paths (F-0005): every un-encodable term shape.
-
-[[entries]]
-name = "encode_non_utf8_binary"
-function = "encode"
-args = ["binary_bytes:255.254"]
-expected_exception = "error"
-expected_reason = "tuple_atom_binbytes:invalid_string=255.254"
-
-[[entries]]
-name = "encode_integer_map_key"
-function = "encode"
-args = ["map_int_key:1=2"]
-expected_exception = "error"
-expected_reason = "tuple_atom_int:invalid_object_member_key=1"
-
-[[entries]]
-name = "encode_improper_list"
-function = "encode"
-args = ["improper_list"]
-expected_exception = "error"
-expected_reason = "tuple_atom_int:invalid_ejson=2"
-
-[[entries]]
-name = "encode_tuple"
-function = "encode"
-args = ["tuple_ints:1,2"]
-expected_exception = "error"
-expected_reason = "tuple_atom_tuple_ints:invalid_ejson=1,2"
-
-[[entries]]
-name = "encode_bigint"
-function = "encode"
-args = ["bigint:9223372036854775808"]
-expected_exception = "error"
-expected_reason = "tuple_atom_bigint:invalid_ejson=9223372036854775808"
-
-# ---------------------------------------------------------------------------
-# Non-ASCII / Unicode coverage (encode + decode).
-#
-# serde_json handles UTF-8 natively: it passes non-ASCII bytes through on
-# encode (no \u-escaping) and resolves \uXXXX escape sequences on decode to
-# their UTF-8 byte representation.  Both behaviors match jiffy's defaults
-# (jiffy passes valid UTF-8 bytes through verbatim without escaping).
-#
-# Probed against OTP 29 json:decode/1 for shape confirmation:
-#   json:decode(<<"\"caf\xc3\xa9\"">>) -> <<"caf\xc3\xa9">> (raw UTF-8 bytes)
-#   json:decode(<<"\"\\u00e9\"">>) -> <<195,169>> (UTF-8 for U+00E9)
-# Probed against OTP 29 json:encode/1 (iolist_to_binary result):
-#   json:encode(<<"caf\xc3\xa9">>) -> <<"\"caf\xc3\xa9\"">> (non-ASCII not escaped)
-# ---------------------------------------------------------------------------
-
-# Encode: UTF-8 binary with non-ASCII bytes -> JSON string (raw UTF-8, not escaped).
-# arg: binary_bytes:99.97.102.195.169  (the bytes for "café")
-# expected: "café" as raw UTF-8 JSON -- 34 99 97 102 195 169 34
-# TOML allows UTF-8 strings; the expected_value below contains the raw bytes.
-[[entries]]
-name = "encode_non_ascii_utf8_binary"
-function = "encode"
-args = ["binary_bytes:99.97.102.195.169"]
-expected_value = "\"café\""
-
-# Decode: JSON \u escape sequence -> UTF-8 Binary.
-# arg: the JSON text "é" (7 ASCII bytes: 34 92 117 48 48 101 57 34)
-# expected: Binary containing UTF-8 bytes for U+00E9: [195, 169]
+# Decode: JSON \u escape sequence -> UTF-8 binary. "é" decodes to the UTF-8
+# bytes for U+00E9 (é): <<195,169>>.
 [[entries]]
 name = "decode_unicode_escape_u00e9"
 function = "decode"
 args = ["\"\\u00e9\""]
-expected_value = "binary_bytes:195.169"
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"\\\"\\\\u00e9\\\"\">>))"
+expected_value = "<<195,169>>"
+
+# ---------------------------------------------------------------------------
+# CURATED: DREAM intentionally diverges from real jiffy (v0.6 compat items).
+#
+# The expected_value / expected_reason below pins DREAM's behavior, not jiffy's.
+# Authoring from the NIF would change the oracle to disagree with DREAM, which is
+# the ADR 0008 trap (do not edit the oracle to match a reference DREAM does not
+# match). Each curated_reason records the live jiffy 2.0.1 behavior probed at
+# regeneration time so the divergence stays honest.
+# ---------------------------------------------------------------------------
+
+# DREAM decodes a JSON object to a Repr::Map; real jiffy (no return_maps) decodes
+# to the EJSON tuple {[{<<"a">>,1}]}.
+[[entries]]
+name = "decode_json_object_to_map"
+function = "decode"
+args = ["{\"a\":1}"]
+curated = true
+curated_reason = "DREAM decodes JSON objects to maps (#{<<\"a\">> => 1}); real jiffy 2.0.1 (no return_maps) returns the EJSON tuple {[{<<\"a\">>,1}]}. Pins DREAM's behavior; v0.6 compat item."
+expected_value = "map_bin_kv:a=1"
+
+# DREAM decodes {} to an empty map; real jiffy returns {[]}.
+[[entries]]
+name = "decode_empty_object_to_empty_map"
+function = "decode"
+args = ["{}"]
+curated = true
+curated_reason = "DREAM decodes the empty JSON object to #{}; real jiffy 2.0.1 (no return_maps) returns {[]}. Pins DREAM's behavior; v0.6 compat item."
+expected_value = "map_empty"
+
+# ---------------------------------------------------------------------------
+# CURATED: error cases.
+#
+# Every expected_exception entry is curated -- the value-only jiffy_expr harness
+# cannot represent a raise (same carve-out the ets / counters regenerators use).
+# Several are ALSO divergences (the reason term differs from jiffy); those note
+# both facts in curated_reason. Reason atoms verified against davisp/jiffy
+# c_src/encoder.c + c_src/decoder.c.
+# ---------------------------------------------------------------------------
+
+# Divergent: DREAM raises {Pos, invalid_json}; jiffy raises {Pos, invalid_literal}
+# (and other parse-error atoms). The shape ({Int, atom}) matches; the atom does
+# not. The consuming test pins only the {Position, invalid_json} shape.
+[[entries]]
+name = "decode_invalid_json"
+function = "decode"
+args = ["not json"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{Pos, invalid_json}, real jiffy 2.0.1 raises error:{1, invalid_literal}. Shape pinned; atom diverges."
+expected_exception = "error"
+expected_reason = "invalid_json_shape"
+
+# Divergent: DREAM raises error:invalid_argument for a non-binary arg; jiffy
+# raises error:function_clause.
+[[entries]]
+name = "decode_non_binary_arg"
+function = "decode"
+args = ["integer_arg:99"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:invalid_argument, real jiffy 2.0.1 raises error:function_clause for a non-binary argument."
+expected_exception = "error"
+expected_reason = "atom:invalid_argument"
+
+# Faithful raise (DREAM and jiffy agree): non-UTF-8 binary -> {invalid_string, Bin}.
+# Curated only because the harness is value-only.
+[[entries]]
+name = "encode_non_utf8_binary"
+function = "encode"
+args = ["binary_bytes:255.254"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise. Faithful to jiffy 2.0.1: encode(<<255,254>>) raises error:{invalid_string, <<255,254>>} in both DREAM and real jiffy."
+expected_exception = "error"
+expected_reason = "tuple_atom_binbytes:invalid_string=255.254"
+
+# Divergent: DREAM raises {invalid_object_member_key, 1}; jiffy stringifies the
+# integer key and encodes {"1":2}.
+[[entries]]
+name = "encode_integer_map_key"
+function = "encode"
+args = ["map_int_key:1=2"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_object_member_key, 1}, real jiffy 2.0.1 stringifies the key and encodes {\"1\":2}."
+expected_exception = "error"
+expected_reason = "tuple_atom_int:invalid_object_member_key=1"
+
+# Divergent: DREAM raises {invalid_ejson, 2} (the improper tail); jiffy silently
+# truncates and encodes [1].
+[[entries]]
+name = "encode_improper_list"
+function = "encode"
+args = ["improper_list"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_ejson, 2}, real jiffy 2.0.1 silently truncates [1|2] and encodes [1]."
+expected_exception = "error"
+expected_reason = "tuple_atom_int:invalid_ejson=2"
+
+# Faithful raise (DREAM and jiffy agree): a bare tuple -> {invalid_ejson, Tuple}.
+# Curated only because the harness is value-only.
+[[entries]]
+name = "encode_tuple"
+function = "encode"
+args = ["tuple_ints:1,2"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise. Faithful to jiffy 2.0.1: encode({1,2}) raises error:{invalid_ejson, {1,2}} in both DREAM and real jiffy."
+expected_exception = "error"
+expected_reason = "tuple_atom_tuple_ints:invalid_ejson=1,2"
+
+# Divergent: DREAM raises {invalid_ejson, BigInt}; jiffy encodes the big integer
+# as its decimal string.
+[[entries]]
+name = "encode_bigint"
+function = "encode"
+args = ["bigint:9223372036854775808"]
+curated = true
+curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_ejson, 9223372036854775808}, real jiffy 2.0.1 encodes the big integer as the decimal 9223372036854775808."
+expected_exception = "error"
+expected_reason = "tuple_atom_bigint:invalid_ejson=9223372036854775808"

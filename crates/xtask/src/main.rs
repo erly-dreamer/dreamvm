@@ -95,13 +95,14 @@
 //!   scenario names an existing fixture `.beam`, and no `events` block is empty.
 //!   Wired into `just gate` (no toolchain required), mirroring
 //!   `check-fixture-provenance`.
-//! - `gen-jiffy-oracle`   -- spot-check the committed jiffy oracle against a
-//!   real jiffy NIF compiled from source (git clone + cc). Verifies the encode/
-//!   decode entries that DREAM implements correctly and cross-checks the 6
-//!   documented divergences (EJSON vs map decode format, function_clause vs
-//!   invalid_argument, invalid_literal vs invalid_json, integer key stringify,
-//!   improper-list truncation, BigInt encode format). Skips gracefully when git
-//!   or cc are unavailable.
+//! - `gen-jiffy-oracle`   -- FULL regenerator for the committed jiffy oracle.
+//!   jiffy is a community NIF (not OTP-bundled), so the pinned reference is the
+//!   real jiffy NIF built from source at tag 2.0.1 (git clone + cc). Drives each
+//!   driveable entry's `jiffy_expr` through the live NIF and authors
+//!   `expected_value` from its output. Curated carve-outs: the two object-to-map
+//!   decode entries (DREAM diverges from jiffy by design) and every exception
+//!   entry (value-only harness). Skips gracefully when git/cc/mise are
+//!   unavailable. `gen-all-oracles` runs the read-only verify path.
 //! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
@@ -279,7 +280,7 @@ fn usage() {
     );
     eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
     eprintln!(
-        "  gen-jiffy-oracle   spot-check jiffy oracle vs real jiffy NIF (git clone + cc; \
+        "  gen-jiffy-oracle   regenerate jiffy oracle from the real jiffy NIF (git clone + cc; \
          skips gracefully if build env unavailable)"
     );
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");

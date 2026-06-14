@@ -125,6 +125,25 @@
 //!     (`select_body_list_*` entries with `" / "` separator), and all
 //!     `expected_exception` entries (the harness is value-only). The aggregate
 //!     sweep runs `verify_ets_oracle` in verify-only mode.
+//!   - `gen-jiffy-oracle`     (jiffy_oracle.toml) -- FULL regenerator. jiffy is
+//!     a community NIF, NOT OTP-bundled, so the pinned *reference toolchain* is
+//!     the real jiffy NIF built from source at tag `2.0.1` (SHA
+//!     `b74c78357478237b6eae2c60df3938c71e0cee3e`), driven under OTP 29.0.1.
+//!     Each driveable entry carries a self-contained `jiffy_expr` (a
+//!     `jiffy:encode/1` / `jiffy:decode/1` call on a literal); the generator
+//!     authors `expected_value` from the NIF -- encode entries author the raw
+//!     JSON text (`~s`), decode entries author canonical numeric term notation
+//!     (`dream_oracle_fmt:fmt/1`). Curated carve-outs (read through verbatim):
+//!     (1) the two object-to-map decode entries, where DREAM intentionally
+//!     diverges from jiffy (DREAM returns a map, jiffy returns the EJSON tuple)
+//!     -- authoring from the NIF would change the oracle to disagree with DREAM
+//!     (the ADR 0008 trap); (2) every `expected_exception` entry -- the value-
+//!     only harness cannot represent a raise (same carve-out as ets / counters),
+//!     and several of those are ALSO documented divergences (the reason term
+//!     differs from jiffy). Conditionally-live: the writing generator and the
+//!     verify path both skip gracefully when the NIF-build toolchain (git + cc +
+//!     mise/erl + erl_nif.h) is unavailable. `verify_jiffy_oracle` is wired into
+//!     `gen-all-oracles` in verify-only mode.
 //!   - `gen-zlib-oracle`      (zlib_oracle.toml) -- FULL regenerator. Drives
 //!     `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
 //!     -noshell` and re-authors each entry's `compressed_hex` from OTP's
@@ -151,15 +170,6 @@
 //!     application state (gen_server / pg scopes / kernel) that is not
 //!     reconstructable from a per-entry headless expression. Remain
 //!     spot-check by design.
-//!
-//!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
-//!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
-//!   (SHA `b74c78357478237b6eae2c60df3938c71e0cee3e`). The DIVERGENT_ENTRIES
-//!   constant lists the 7 oracle entries where DREAM's behavior intentionally
-//!   differs from real jiffy; those entries are verified via a separate
-//!   divergence-documentation check rather than the main entry check. Binary
-//!   terms are compared via `dream_oracle_fmt:fmt/1` (numeric bytes) rather
-//!   than `~p` to avoid OTP's printable-string heuristic.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -214,6 +224,7 @@ pub(crate) use gc::verify_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub(crate) use interp::verify_interp_oracle;
 pub use jiffy::gen_jiffy_oracle;
+pub(crate) use jiffy::verify_jiffy_oracle;
 pub use lists::gen_lists_oracle;
 pub(crate) use lists::verify_lists_oracle;
 pub use logger::gen_logger_oracle;
