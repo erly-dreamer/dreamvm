@@ -7159,31 +7159,144 @@ fn bif_erts_internal_process_flag_3(
 //
 // `erts_internal:process_display(Pid, Type) -> true | badarg | Ref`.
 //
-// Dumps diagnostic info about `Pid` to stderr. The only valid `Type` is
-// `backtrace`. Called from `erlang.erl:process_display/2`.
+// Writes the target process's stack backtrace to stderr and returns `true`.
+// The only valid `Type` is `backtrace`. Called from
+// `erlang.erl:process_display/2`.
 //
-// DREAM implementation: DREAM does not expose a call-stack representation at
-// the BIF layer (the interpreter does not carry human-readable stack frames;
-// that machinery is backlog task #84). For now, print a brief one-liner to
-// stderr and return `true`. This is a debug-only aid; production code never
-// calls it. A stub that does not crash is strictly better than an exception.
+// OTP behaviour (`erts_internal_process_display_2` ->
+// `process_display` -> `erts_stack_dump`): writes a human-readable stack dump
+// to stderr -- a `Program counter:` line naming the current MFA, an
+// `arity = N` line, then one line per stack frame (`yN:` slots and
+// `SReturn addr (Mod:Fun/Arity + Off)` continuation pointers). Returns the
+// atom `true`. badarg conditions: a non-internal (remote) pid -> `badarg`;
+// `Type =/= backtrace` -> `badopt` (which `erlang:process_display/2` maps to
+// `badarg`); an exiting/dead target -> `badarg`.
 //
-// OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
-//             (`erts_internal_process_display_2`).
+// DREAM implementation: the live execution stack (instruction pointer, CP,
+// y-registers) lives on the interpreter's `ProcessImpl` at layer 7, which is
+// not reachable from a `ProcessTable`-only BIF body. What IS reachable on the
+// target `Process` from this layer is its spawn point (`initial_call`) and the
+// `last_calls` ring buffer (the most recent MFAs it executed, recorded when
+// `process_flag(save_calls, N)` is enabled). DREAM emits the best faithful
+// backtrace it can produce from that vantage, formatted OTP-shaped, to stderr.
+// This is intentionally shallower than C BEAM's frame-by-frame dump; deepening
+// it to true source-line-accurate frames is the separate stacktrace-depth
+// backlog item (it needs layer-7 interpreter cooperation). The exact stderr
+// text is not byte-identical to C BEAM -- it is a human-readable debug dump,
+// not a structured term -- but it is OTP-shaped (the same line vocabulary) so
+// it reads naturally to anyone who knows the C BEAM output.
+//
+// OTP source: `erts/emulator/beam/erl_bif_info.c` (`erts_internal_process_
+// display_2`, `process_display`) + `erl_process.c` (`erts_stack_dump`,
+// `erts_program_counter_info`) + `erl_process_dump.c` (`stack_element_dump`).
 
 /// Reduction cost for `erts_internal:process_display/2`.
 pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
 
+/// Resolves an `AtomIndex` to its name, falling back to a synthetic token if
+/// the index is stale or unknown. Used only for the human-readable
+/// `process_display` dump, so a fallback string is acceptable.
+fn process_display_atom_name(table: &ProcessTable, idx: &dreamvm_term::AtomIndex) -> String {
+    table
+        .atom_table()
+        .by_index(idx.clone())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("#atom<{}>", idx.index()))
+}
+
+/// Formats one `{Module, Function, Arity}` triple OTP-shaped (`Mod:Fun/Arity`).
+fn process_display_format_mfa(
+    table: &ProcessTable,
+    mfa: &(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32),
+) -> String {
+    let (m, f, a) = mfa;
+    format!(
+        "{}:{}/{}",
+        process_display_atom_name(table, m),
+        process_display_atom_name(table, f),
+        a
+    )
+}
+
+/// Builds the OTP-shaped backtrace text for `target`, using the call info
+/// reachable from the `ProcessTable` layer (`initial_call` + `last_calls`).
+///
+/// The output mirrors C BEAM's `erts_stack_dump` line vocabulary:
+///   `Program counter: <Mod:Fun/Arity>` (the most recent call, or the spawn
+///   point if no calls were recorded), an `arity = N` line, then one
+///   `SReturn addr (Mod:Fun/Arity)` line per recorded older frame (newest
+///   first), and finally the `Spawned as:` initial call. When `save_calls`
+///   recording is not enabled there are no recorded frames, so the dump is the
+///   spawn point alone -- which is the deepest stack info DREAM can reach for a
+///   cross-process target without layer-7 cooperation.
+fn process_display_backtrace_text(
+    table: &ProcessTable,
+    target: &dreamvm_process::Process,
+) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let pid_id = target.pid.inner().id();
+    let _ = writeln!(out, "=proc_stack:<{pid_id}>");
+
+    // `last_calls` is ordered oldest-first (VecDeque front = oldest). The most
+    // recent call is the back; that is the program counter analogue.
+    let newest = target.last_calls.back();
+    match newest {
+        Some(mfa) => {
+            let _ = writeln!(
+                out,
+                "Program counter: {}",
+                process_display_format_mfa(table, mfa)
+            );
+            let _ = writeln!(out, "arity = {}", mfa.2);
+        }
+        None => match &target.initial_call {
+            Some(mfa) => {
+                let _ = writeln!(
+                    out,
+                    "Program counter: {}",
+                    process_display_format_mfa(table, mfa)
+                );
+                let _ = writeln!(out, "arity = {}", mfa.2);
+            }
+            None => {
+                let _ = writeln!(out, "Program counter: unknown function");
+                let _ = writeln!(out, "arity = 0");
+            }
+        },
+    }
+
+    // Older recorded frames as continuation-pointer lines, newest first
+    // (skipping the program-counter frame already printed above).
+    for mfa in target.last_calls.iter().rev().skip(1) {
+        let _ = writeln!(
+            out,
+            "SReturn addr ({})",
+            process_display_format_mfa(table, mfa)
+        );
+    }
+
+    if let Some(mfa) = &target.initial_call {
+        let _ = writeln!(
+            out,
+            "Spawned as: {}",
+            process_display_format_mfa(table, mfa)
+        );
+    }
+
+    out
+}
+
 /// `erts_internal:process_display(Pid, Type) -> true | badarg`.
 ///
-/// Dumps a one-line diagnostic to stderr identifying the target process.
-/// Returns the atom `badarg` for an unrecognised `Type` or a dead pid;
-/// returns `true` on success.
+/// Writes the target process's stack backtrace to stderr (OTP-shaped, see the
+/// module-level note for DREAM's reachable depth) and returns the atom `true`.
+/// Returns the atom `badarg` for a non-pid / remote pid / dead target, and the
+/// atom `badopt` for any `Type` other than `backtrace` (which
+/// `erlang:process_display/2` converts to `badarg`).
 ///
-/// OTP contract: `Type` must be the atom `backtrace`; any other value returns
-/// `badopt` (which `erlang:process_display/2` converts to `badarg`).
-///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
+/// OTP source: `erts/emulator/beam/erl_bif_info.c`
 ///             (`erts_internal_process_display_2`).
 #[bif(
     module = "erts_internal",
@@ -7209,17 +7322,21 @@ fn bif_erts_internal_process_display_2(
         _ => return Ok(cached_atom!("badarg")),
     };
 
-    if !table.is_alive(&target_erl) {
+    // OTP: `is_not_internal_pid(BIF_ARG_1)` -> badarg. A remote (non-local)
+    // pid is rejected; process_display only inspects local processes.
+    if target_erl.node() != table.local_node() {
         return Ok(cached_atom!("badarg"));
     }
 
-    // Emit a one-liner to stderr. Full stack dumping requires interpreter
-    // cooperation; that is backlog task #84. This is sufficient to prevent
-    // crashes when debuggers or crash reporters call process_display.
-    eprintln!(
-        "[DREAM process_display] pid={} (stack dump not yet implemented)",
-        target_erl.id()
-    );
+    // OTP: an exiting/dead target yields badarg (the RPC request returns
+    // `THE_NON_VALUE`, mapped to `am_badarg`).
+    let dump = match table.get(&target_erl) {
+        Some(target) => process_display_backtrace_text(table, target),
+        None => return Ok(cached_atom!("badarg")),
+    };
+
+    // Write the backtrace to stderr, matching OTP's `ERTS_PRINT_STDERR` sink.
+    eprint!("{dump}");
 
     Ok(cached_atom!("true"))
 }
@@ -8417,9 +8534,10 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     },
     // --- erts_internal:process_display/2 ---
     //
-    // Dumps a one-line diagnostic to stderr for the target process. Returns
+    // Writes the target process's stack backtrace to stderr (OTP-shaped, at
+    // DREAM's reachable depth: spawn point + recorded `last_calls`). Returns
     // `true` on success; `badopt` for an unknown Type (caller converts to
-    // `badarg`); `badarg` for a dead or non-pid target.
+    // `badarg`); `badarg` for a dead, non-pid, or remote target.
     //
     // OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
     //             (`erts_internal_process_display_2`).
@@ -13840,5 +13958,95 @@ mod tests {
             walk = t;
         }
         assert_eq!(expect, 4, "detached Msg spine [1,2,3] intact after drops");
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:process_display/2 -- backtrace text formatting.
+    //
+    // The pure formatter is unit-tested directly so the OTP-shaped line
+    // vocabulary is asserted without racing on a captured stderr stream
+    // (parallel cargo tests share the real fd). The end-to-end dispatch path
+    // -- return atom + that this writes to stderr -- is covered in the
+    // process_bifs integration test.
+    // -----------------------------------------------------------------------
+
+    fn intern(table: &Arc<AtomTable>, s: &str) -> dreamvm_term::AtomIndex {
+        table.intern(s).unwrap()
+    }
+
+    #[test]
+    fn process_display_backtrace_text_uses_initial_call_when_no_recorded_calls() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&atoms));
+        let pid = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        // No save_calls recording -> the spawn point is the deepest reachable
+        // frame. Set initial_call directly (the scheduler does this at spawn).
+        let m = intern(&atoms, "my_server");
+        let f = intern(&atoms, "init");
+        pt.get_mut(pid.inner()).unwrap().initial_call = Some((m, f, 1));
+
+        let target = pt.get(pid.inner()).unwrap();
+        let dump = process_display_backtrace_text(&pt, target);
+
+        // OTP line vocabulary: =proc_stack:, Program counter:, arity =, and
+        // Spawned as: -- the program counter falls back to the spawn point.
+        assert!(dump.contains("=proc_stack:"), "dump:\n{dump}");
+        assert!(
+            dump.contains("Program counter: my_server:init/1"),
+            "dump:\n{dump}"
+        );
+        assert!(dump.contains("arity = 1"), "dump:\n{dump}");
+        assert!(
+            dump.contains("Spawned as: my_server:init/1"),
+            "dump:\n{dump}"
+        );
+        assert!(!dump.is_empty(), "backtrace dump must be non-empty");
+    }
+
+    #[test]
+    fn process_display_backtrace_text_walks_recorded_call_frames_newest_first() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&atoms));
+        let pid = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        let (gm, gf) = (intern(&atoms, "gen_server"), intern(&atoms, "loop"));
+        let (lm, lf) = (intern(&atoms, "lists"), intern(&atoms, "foldl"));
+        let (mm, mf) = (intern(&atoms, "maps"), intern(&atoms, "get"));
+
+        {
+            let proc = pt.get_mut(pid.inner()).unwrap();
+            proc.flags.save_calls_depth = Some(8);
+            // VecDeque is oldest-first; push oldest..newest.
+            proc.last_calls.push_back((gm, gf, 0)); // oldest
+            proc.last_calls.push_back((lm, lf, 3));
+            proc.last_calls.push_back((mm, mf, 2)); // newest
+        }
+
+        let target = pt.get(pid.inner()).unwrap();
+        let dump = process_display_backtrace_text(&pt, target);
+
+        // Newest recorded call is the program counter.
+        assert!(
+            dump.contains("Program counter: maps:get/2"),
+            "dump:\n{dump}"
+        );
+        assert!(dump.contains("arity = 2"), "dump:\n{dump}");
+        // Older frames appear as SReturn-addr lines, newest-first.
+        assert!(
+            dump.contains("SReturn addr (lists:foldl/3)"),
+            "dump:\n{dump}"
+        );
+        assert!(
+            dump.contains("SReturn addr (gen_server:loop/0)"),
+            "dump:\n{dump}"
+        );
+        // Ordering: lists:foldl (newer) precedes gen_server:loop (older).
+        let foldl_at = dump.find("lists:foldl").unwrap();
+        let loop_at = dump.find("gen_server:loop").unwrap();
+        assert!(
+            foldl_at < loop_at,
+            "newer frame must precede older:\n{dump}"
+        );
     }
 }

@@ -1193,3 +1193,116 @@ fn suspender_exit_releases_its_suspends() {
         "the target becomes schedulable once its only suspender exits"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erts_internal:process_display/2
+//
+// Backs `erlang:process_display/2`. Writes the target process's stack
+// backtrace to stderr and returns `true`. The BIF returns the bare atoms
+// `badopt` / `badarg` (the Erlang wrapper converts `badopt` to a `badarg`
+// raise) rather than raising directly, so these tests assert on the returned
+// atom -- the same convention as the other erts_internal helpers.
+//
+// OTP: `erts/emulator/beam/erl_bif_info.c` `erts_internal_process_display_2`.
+// ---------------------------------------------------------------------------
+
+/// Asserts the term is the named atom.
+fn assert_atom(term: &Term, expected: &str) {
+    match term.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "wrong atom returned"),
+        other => panic!("expected atom {expected:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_display_self_backtrace_returns_true() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // Give the target a spawn point so the dump has a real MFA to print.
+    let m = pt.atom_table().intern("my_mod").unwrap();
+    let f = pt.atom_table().intern("init").unwrap();
+    pt.get_mut(caller.inner()).unwrap().initial_call = Some((m, f, 0));
+
+    let pid_term = Term::pid(caller.clone());
+    let result = dispatch(
+        &table,
+        "erts_internal",
+        "process_display",
+        2,
+        &caller,
+        &[pid_term, atom_term("backtrace")],
+        &mut pt,
+    )
+    .expect("process_display(self, backtrace) must not raise");
+
+    // Writes the backtrace to stderr (observed manually / captured by the
+    // test harness) and returns the atom `true`.
+    assert_atom(&result, "true");
+}
+
+#[test]
+fn process_display_unknown_type_returns_badopt() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let pid_term = Term::pid(caller.clone());
+    let result = dispatch(
+        &table,
+        "erts_internal",
+        "process_display",
+        2,
+        &caller,
+        &[pid_term, atom_term("not_backtrace")],
+        &mut pt,
+    )
+    .expect("process_display returns the badopt atom, not a raise");
+
+    // OTP: `Type =/= backtrace` -> `am_badopt` (erlang:process_display/2
+    // converts this to a badarg raise).
+    assert_atom(&result, "badopt");
+}
+
+#[test]
+fn process_display_dead_pid_returns_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dead = dead_pid();
+
+    let result = dispatch(
+        &table,
+        "erts_internal",
+        "process_display",
+        2,
+        &caller,
+        &[Term::pid(dead), atom_term("backtrace")],
+        &mut pt,
+    )
+    .expect("process_display returns the badarg atom, not a raise");
+
+    // OTP: a dead/exiting target yields badarg.
+    assert_atom(&result, "badarg");
+}
+
+#[test]
+fn process_display_non_pid_returns_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let result = dispatch(
+        &table,
+        "erts_internal",
+        "process_display",
+        2,
+        &caller,
+        &[atom_term("not_a_pid"), atom_term("backtrace")],
+        &mut pt,
+    )
+    .expect("process_display returns the badarg atom, not a raise");
+
+    assert_atom(&result, "badarg");
+}

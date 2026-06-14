@@ -805,6 +805,41 @@ suspender cannot wedge a target off the run queue. OTP source:
 `crates/dreamvm-bif-erlang/tests/process_bifs.rs` (drives the registered
 BIFs via `ProcessBifTable` against a real `ProcessTable`).
 
+### `erts_internal:process_display/2` -- stack-backtrace dump
+
+`erlang:process_display(Pid, backtrace)` writes the target process's
+stack backtrace to stderr and returns `true`. The BIF is process-aware
+(`wants_process = true`) and reaches the target via the `ProcessTable`
+(`PROCESS_BIF_REGISTRY` entry + `_shim`). badarg conditions match OTP:
+`Type =/= backtrace` returns `badopt` (the `erlang.erl` wrapper converts
+it to a `badarg` raise); a non-pid, remote (non-local) pid, or
+dead/exiting target returns `badarg`.
+
+**Reachable depth (best-effort, OTP-shaped).** The live execution stack
+-- instruction pointer, continuation pointers, y-registers -- lives on
+the interpreter's `ProcessImpl` at layer 7, which a `ProcessTable`-only
+BIF body cannot reach. From this vantage the deepest faithful call info
+is the target's spawn point (`Process::initial_call`) plus its
+`last_calls` ring buffer (the most recent MFAs it executed, populated
+only when `process_flag(save_calls, N)` is enabled). The dump renders
+that OTP-shaped: a `=proc_stack:<pid>` header, a `Program counter:
+Mod:Fun/Arity` line (the newest recorded call, or the spawn point when
+no calls were recorded), an `arity = N` line, one
+`SReturn addr (Mod:Fun/Arity)` line per older recorded frame
+(newest-first), and a `Spawned as: Mod:Fun/Arity` line. The text is
+**not** byte-identical to C BEAM's `erts_stack_dump` (it is a
+human-readable debug dump, not a structured term) and is shallower than
+C BEAM's frame-by-frame walk -- deepening it to true source-line-accurate
+frames needs the layer-7 interpreter cooperation tracked by the separate
+stacktrace-depth backlog item. OTP source:
+`erts/emulator/beam/erl_bif_info.c` (`erts_internal_process_display_2`,
+`process_display`) + `erl_process.c` (`erts_stack_dump`,
+`erts_program_counter_info`) + `erl_process_dump.c`
+(`stack_element_dump`). Tests: the formatter is unit-tested in
+`src/process.rs` (`process_display_backtrace_text_*`); the end-to-end
+dispatch path (return atoms + write-to-stderr) in
+`tests/process_bifs.rs` (`process_display_*`).
+
 ## re: engine decision (DECIDED -- fancy-regex)
 
 **Decision: back `re:` with the pure-Rust `fancy-regex` crate.**
@@ -1583,11 +1618,12 @@ list with per-entry engineering reasons. Notable deferred groups:
   `port_close/1`, `port_connect/2`, `port_call/3`, `port_info/1,2`,
   `await_port_send_result/3`): port machinery is in `dreamvm-port`; a routing
   seam from the BIF layer to the port layer is needed.
-- **Process-table BIFs** (`garbage_collect/1`, `check_process_code/1,3`,
-  `request_system_task/3,4`, `process_flag/3`,
-  `process_display/2`, `group_leader/2,3`, `flush_monitor_messages/3`):
-  all require process-table access, which means they belong in the interp
-  layer like `erlang:erlang:garbage_collect/0`.
+- **Process-table BIFs** (`check_process_code/1,3`,
+  `request_system_task/3,4`): all require process-table access, which
+  means they belong in the interp layer like `erlang:garbage_collect/0`.
+  (`garbage_collect/1`, `process_flag/3`, `process_display/2`,
+  `group_leader/2,3`, `flush_monitor_messages/3` are now implemented via
+  the `#[bif(wants_process = true)]` / `PROCESS_BIF_REGISTRY` path.)
 - **Dist BIFs** (`new_connection/1`, `abort_pending_connection/2`,
   `create_dist_channel/3`, `dist_ctrl_put_data/2`): distribution layer.
 - **Dirty schedulers** (`check_dirty_process_code/2`,
