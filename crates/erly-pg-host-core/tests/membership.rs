@@ -53,6 +53,27 @@ fn local_pid(sub: &mut StubSubstrate) -> Pid {
         .0
 }
 
+fn remote_pid(node: &str, id: u32) -> Pid {
+    Pid::new(Atom::known(node), id, 0, 1)
+}
+
+fn seed_remote_member(pg: &mut PgHost<()>, sub: &mut StubSubstrate, peer: &Pid, g: &Term, m: &Pid) {
+    let local_data = Term::Tuple(vec![
+        Term::Atom(Atom::known("local_data")),
+        Term::Pid(peer.clone()),
+        Term::SmallInteger(1),
+        Term::Map(vec![(
+            g.clone(),
+            Term::List {
+                elements: vec![Term::Pid(m.clone())],
+                tail: Box::new(Term::Nil),
+            },
+        )]),
+    ]);
+    pg.handle_peer_message(sub, &local_data)
+        .expect("local_data");
+}
+
 fn monitor_down_event(ref_: Ref, pid: Pid) -> SubstrateEvent {
     SubstrateEvent::MonitorDown {
         ref_,
@@ -186,6 +207,23 @@ fn leave_not_joined_error() {
         matches!(result, Err(PgHostError::NotJoined { .. })),
         "expected NotJoined, got {result:?}"
     );
+}
+
+#[test]
+fn leave_checks_global_view_before_not_joined() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    let pid = local_pid(&mut sub);
+    let peer = remote_pid("peer@h", 1);
+    seed_remote_member(&mut pg, &mut sub, &peer, &group("workers"), &pid);
+    assert_eq!(pg.get_members(&group("workers")), vec![pid.clone()]);
+    assert!(pg.get_local_members(&group("workers")).is_empty());
+
+    pg.leave(&mut sub, &group("workers"), &pid)
+        .expect("leave succeeds when pid is in the global view");
+
+    assert!(pg.get_members(&group("workers")).is_empty());
 }
 
 // ---------------------------------------------------------------------------

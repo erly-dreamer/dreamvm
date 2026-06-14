@@ -79,6 +79,8 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
 
 ### In scope
 
+- `ScopeSnapshot = Vec<(Term, Vec<Pid>)>` -- global membership snapshot
+  returned by `monitor_scope`.
 - `PgHost<M>` generic over mailbox type `M`:
   - `PgHost::with_substrate<S: NodeSubstrate<Mailbox = M>>(&mut S, scope_name: Atom) -> Result<Self, PgHostError<S::Error>>`
     -- allocates a local pid via `spawn_local` (trap_exit false) and subscribes
@@ -107,8 +109,9 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
     `{Ref, join, Group, Pids}` notification + one peer delta, matching OTP's
     single `data_publisher:update` for a list join.
   - `leave(substrate, group: &Term, pid: &Pid) -> Result<(), PgHostError<S::Error>>`
-    -- remove one occurrence. Returns `NotJoined` if absent. Removes monitor
-    when pid has no remaining memberships.
+    -- remove one occurrence from the global view. Returns `NotJoined` if the
+    pid is absent from the global view. Removes monitor when pid has no
+    remaining local memberships.
   - `leave_many(substrate, group: &Term, pids: &[Pid]) -> Result<(), PgHostError<S::Error>>`
     -- remove multiple pids. Validates ALL pids before any mutation (OTP
     atomicity: `pg.erl::leave/3` lines 259-268). Issues ONE batched
@@ -131,17 +134,18 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
     auto-discovers newly connected peers; events before this call are silently
     ignored (a local-only host must not auto-discover).
 - Subscriber API (OTP 25.1+):
-  - `monitor_scope(substrate, subscriber: Pid) -> (Ref, Vec<(Term, Vec<Pid>)>)`
-    -- subscribe to all groups; returns a fresh `Ref` and the current
-    **global** membership snapshot (local + connected peers), taken atomically
-    with the subscription. OTP `pg:monitor_scope/1` reads the global view
-    (`pg.erl:554-555`).
-  - `monitor(substrate, group: Term, subscriber: Pid) -> (Ref, Vec<Pid>)`
-    -- subscribe to one group; returns the current **global** members for that
-    group. OTP `pg:monitor/2` returns `get_members(Scope, Group)` (`pg.erl:556-557`).
-  - `demonitor(ref_: Ref) -> bool` -- unsubscribe; returns `true` if a
-    subscription was removed, `false` for an unknown `Ref`. See demonitor/flush
-    contract in Design notes.
+  - `monitor_scope(substrate, subscriber: Pid) -> Result<(Ref, ScopeSnapshot), PgHostError<S::Error>>`
+    -- subscribe to all groups; monitors the subscriber pid and returns that
+    monitor `Ref` plus the current **global** membership snapshot (local +
+    connected peers), taken atomically with the subscription. OTP
+    `pg:monitor_scope/1` reads the global view (`pg.erl:554-555`).
+  - `monitor(substrate, group: Term, subscriber: Pid) -> Result<(Ref, Vec<Pid>), PgHostError<S::Error>>`
+    -- subscribe to one group; monitors the subscriber pid and returns that
+    monitor `Ref` plus the current **global** members for that group. OTP
+    `pg:monitor/2` returns `get_members(Scope, Group)` (`pg.erl:556-557`).
+  - `demonitor(substrate, ref_: Ref) -> bool` -- unsubscribe and best-effort
+    demonitor the subscriber; returns `true` if a subscription was removed,
+    `false` for an unknown `Ref`. See demonitor/flush contract in Design notes.
 - Protocol codec (re-exported from the crate root):
   - `PeerVersion` (`V0` / `V1`)
   - `GroupDelta { group: Term, add: Vec<Pid>, remove: Vec<Pid> }`
@@ -415,31 +419,35 @@ crate docs for the full drive-loop sketches.
 
 ## Test strategy
 
-- **`erly-pg-host-core/tests/membership.rs`** (16 tests): drive `PgHost`
+- **`erly-pg-host-core/tests/membership.rs`** (17 tests): drive `PgHost`
   through `StubSubstrate` (node-agnostic, keeping the core free of any
   concrete-Node dependency even in tests). Covers join, leave, join_many,
   leave_many (atomicity + batched notification), multi-join, monitor-down
-  removal, local-pid enforcement, scope accessor, and group pruning.
+  removal, local-pid enforcement, scope accessor, group pruning, and
+  `leave`'s global-view `NotJoined` check.
 
-- **`erly-pg-host-core/tests/subscriptions.rs`** (9 tests): subscriber API --
+- **`erly-pg-host-core/tests/subscriptions.rs`** (10 tests): subscriber API --
   `monitor_scope` / `monitor` snapshot atomicity (including global view with
   remote members), `join_many` batched notification, `leave_many` batched
-  notification, monitor-down notification, `demonitor` halt.
+  notification, monitor-down notification, subscriber-down cleanup, and
+  `demonitor` halt.
 
-- **`erly-pg-host-core/tests/peer_broadcast.rs`** (17 tests): peer-broadcast
+- **`erly-pg-host-core/tests/peer_broadcast.rs`** (18 tests): peer-broadcast
   state machine and codec. Covers v1/v0 decode, legacy `sync`/`join`/`leave`
   normalisation, `local_data` populating the remote view, `update` incremental
   delta, disconnect-race guard (unknown peer), multi-peer overlay merge,
   peer-disconnect-via-`NodeDown` removal, `which_groups` remote-only groups,
   `handle_event` routing, `enable_peer_broadcast` discover fan-out,
-  `NodeUp`-gated auto-discover, `NodeUp`-ignored-when-not-enabled, and v0
-  state-machine paths (sync-reply on discover, legacy join/leave split on
-  update broadcast, sync-inbound snapshot registration).
+  `NodeUp`-gated auto-discover, local-`NodeUp` filtering,
+  `NodeUp`-ignored-when-not-enabled, and v0 state-machine paths (sync-reply on
+  discover, legacy join/leave split on update broadcast, sync-inbound snapshot
+  registration).
 
-- **`erly-pg-host-core/src/protocol.rs` inline tests** (6 tests): encode-side
+- **`erly-pg-host-core/src/protocol.rs` inline tests** (9 tests): encode-side
   wire-form guards -- `encode_local_data_v1_wraps_in_gen_cast`,
   `encode_local_data_v0_sync_wraps_in_gen_cast`, `discover_and_update_stay_bare`,
   `local_data_round_trips_through_decode_v1`, `local_data_round_trips_through_decode_v0`,
+  `discover_round_trips_through_decode`, update v1/v0 round trips, and
   `bare_local_data_still_decodes`. In-module because `encode_local_data` is
   crate-private; these guard the `$gen_cast` wrapping invariant that caused a
   regression in the prior concrete-node build.

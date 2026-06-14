@@ -688,6 +688,92 @@ mod tests {
     }
 
     #[test]
+    fn discover_round_trips_through_decode() {
+        let self_pid = pid("dream@h", 1);
+
+        let wire = encode_discover(&self_pid);
+        match decode_peer_message(&wire) {
+            Some(PeerMessage::Discover { peer, version }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(version, PeerVersion::V1);
+            }
+            other => panic!("expected Discover after round-trip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_round_trips_through_decode_v1() {
+        let self_pid = pid("dream@h", 1);
+        let add = pid("dream@h", 2);
+        let remove = pid("dream@h", 3);
+        let deltas = vec![GroupDelta {
+            group: group("g"),
+            add: vec![add.clone()],
+            remove: vec![remove.clone()],
+        }];
+
+        let wires = encode_update(&self_pid, PeerVersion::V1, &deltas);
+        assert_eq!(wires.len(), 1);
+        match decode_peer_message(&wires[0]) {
+            Some(PeerMessage::Update { peer, deltas }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(
+                    deltas,
+                    vec![GroupDelta {
+                        group: group("g"),
+                        add: vec![add],
+                        remove: vec![remove],
+                    }]
+                );
+            }
+            other => panic!("expected Update after round-trip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_round_trips_through_decode_v0() {
+        let self_pid = pid("dream@h", 1);
+        let add = pid("dream@h", 2);
+        let remove = pid("dream@h", 3);
+        let deltas = vec![GroupDelta {
+            group: group("g"),
+            add: vec![add.clone()],
+            remove: vec![remove.clone()],
+        }];
+
+        let wires = encode_update(&self_pid, PeerVersion::V0, &deltas);
+        assert_eq!(wires.len(), 2);
+        match decode_peer_message(&wires[0]) {
+            Some(PeerMessage::Update { peer, deltas }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(
+                    deltas,
+                    vec![GroupDelta {
+                        group: group("g"),
+                        add: vec![],
+                        remove: vec![remove],
+                    }]
+                );
+            }
+            other => panic!("expected legacy leave update after round-trip, got {other:?}"),
+        }
+        match decode_peer_message(&wires[1]) {
+            Some(PeerMessage::Update { peer, deltas }) => {
+                assert_eq!(peer, self_pid);
+                assert_eq!(
+                    deltas,
+                    vec![GroupDelta {
+                        group: group("g"),
+                        add: vec![add],
+                        remove: vec![],
+                    }]
+                );
+            }
+            other => panic!("expected legacy join update after round-trip, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn bare_local_data_still_decodes() {
         // OTP's recorder peels $gen_cast before recording, and a DREAM peer's
         // decode is a no-op peel on an already-bare term. The decoder must

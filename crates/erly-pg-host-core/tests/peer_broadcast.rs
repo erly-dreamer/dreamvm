@@ -540,6 +540,27 @@ fn nodeup_event_sends_discover_when_enabled() {
 }
 
 #[test]
+fn local_nodeup_event_is_ignored_when_enabled() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).unwrap();
+
+    pg.enable_peer_broadcast(&mut sub, &[]).unwrap();
+
+    let local_node = NodeName::parse("local@h").unwrap();
+    pg.handle_event(&mut sub, SubstrateEvent::NodeUp(local_node))
+        .unwrap();
+
+    let has_send = sub
+        .ops()
+        .iter()
+        .any(|op| matches!(op, StubSubstrateOp::Send { .. }));
+    assert!(
+        !has_send,
+        "NodeUp for the local node must not trigger discover"
+    );
+}
+
+#[test]
 fn nodeup_event_ignored_when_not_enabled() {
     let mut sub = stub();
     let mut pg = PgHost::with_substrate(&mut sub, scope()).unwrap();

@@ -15,7 +15,7 @@
 //!   single `data_publisher:update` (`pg.erl:262-267`).
 
 use erly_etf::Term;
-use erly_node_substrate::{NodeSubstrate, SpawnOptions};
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_pg_host_core::PgHost;
 use erly_symbols::{Atom, Pid, Ref};
@@ -141,7 +141,9 @@ fn monitor_group_snapshot_includes_remote_members() {
     seed_remote_member(&mut pg, &mut sub, &peer, &group("g"), &remote);
 
     let subscriber = local_pid(&mut sub);
-    let (_ref, mut members) = pg.monitor(&mut sub, group("g"), subscriber);
+    let (_ref, mut members) = pg
+        .monitor(&mut sub, group("g"), subscriber)
+        .expect("monitor");
     members.sort();
     let mut want = vec![local, remote];
     want.sort();
@@ -163,7 +165,9 @@ fn monitor_scope_snapshot_includes_remote_only_group() {
     seed_remote_member(&mut pg, &mut sub, &peer, &group("remote_only"), &remote);
 
     let subscriber = local_pid(&mut sub);
-    let (_ref, snapshot) = pg.monitor_scope(&mut sub, subscriber);
+    let (_ref, snapshot) = pg
+        .monitor_scope(&mut sub, subscriber)
+        .expect("monitor scope");
     assert_eq!(
         snapshot,
         vec![(group("remote_only"), vec![remote])],
@@ -183,7 +187,9 @@ fn monitor_scope_returns_current_local_snapshot() {
     pg.join(&mut sub, group("beta"), p2.clone()).expect("beta");
 
     let subscriber = local_pid(&mut sub);
-    let (_ref, mut snapshot) = pg.monitor_scope(&mut sub, subscriber);
+    let (_ref, mut snapshot) = pg
+        .monitor_scope(&mut sub, subscriber)
+        .expect("monitor scope");
     snapshot.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
     assert_eq!(
         snapshot,
@@ -201,7 +207,9 @@ fn monitor_scope_notifies_on_join_and_leave() {
     let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, snapshot) = pg.monitor_scope(&mut sub, subscriber.clone());
+    let (ref_, snapshot) = pg
+        .monitor_scope(&mut sub, subscriber.clone())
+        .expect("monitor scope");
     assert!(snapshot.is_empty(), "empty scope snapshot");
 
     let member = local_pid(&mut sub);
@@ -237,7 +245,9 @@ fn monitor_group_only_notifies_for_its_group() {
         .expect("seed alpha");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, members) = pg.monitor(&mut sub, group("alpha"), subscriber.clone());
+    let (ref_, members) = pg
+        .monitor(&mut sub, group("alpha"), subscriber.clone())
+        .expect("monitor");
     assert_eq!(members, vec![seed], "monitor returns current members");
 
     // A join on a DIFFERENT group must not notify this group subscriber.
@@ -271,7 +281,9 @@ fn join_many_notifies_with_full_add_set() {
     let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, _snap) = pg.monitor_scope(&mut sub, subscriber.clone());
+    let (ref_, _snap) = pg
+        .monitor_scope(&mut sub, subscriber.clone())
+        .expect("monitor scope");
 
     let p1 = local_pid(&mut sub);
     let p2 = local_pid(&mut sub);
@@ -299,7 +311,9 @@ fn leave_many_notifies_once_with_full_remove_set() {
         .expect("join_many");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, _snap) = pg.monitor_scope(&mut sub, subscriber.clone());
+    let (ref_, _snap) = pg
+        .monitor_scope(&mut sub, subscriber.clone())
+        .expect("monitor scope");
 
     pg.leave_many(&mut sub, &group("workers"), &[p1.clone(), p2.clone()])
         .expect("leave_many");
@@ -326,7 +340,9 @@ fn monitor_down_notifies_subscribers() {
         .expect("join");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, _members) = pg.monitor(&mut sub, group("alpha"), subscriber.clone());
+    let (ref_, _members) = pg
+        .monitor(&mut sub, group("alpha"), subscriber.clone())
+        .expect("monitor");
 
     // The member exits: feed the MonitorDown the host registered for it.
     let mon_ref = sub.monitor_ref(&member).expect("member is monitored");
@@ -354,14 +370,16 @@ fn demonitor_stops_notifications() {
     let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
 
     let subscriber = local_pid(&mut sub);
-    let (ref_, _snap) = pg.monitor_scope(&mut sub, subscriber.clone());
+    let (ref_, _snap) = pg
+        .monitor_scope(&mut sub, subscriber.clone())
+        .expect("monitor scope");
 
     assert!(
-        pg.demonitor(ref_.clone()),
+        pg.demonitor(&mut sub, ref_.clone()),
         "demonitor returns true for a known ref"
     );
     assert!(
-        !pg.demonitor(ref_),
+        !pg.demonitor(&mut sub, ref_),
         "demonitor returns false for an unknown ref"
     );
 
@@ -370,5 +388,38 @@ fn demonitor_stops_notifications() {
     assert!(
         notifications_to(&sub, &subscriber).is_empty(),
         "no notification after demonitor"
+    );
+}
+
+#[test]
+fn subscriber_monitor_down_removes_subscription() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    let subscriber = local_pid(&mut sub);
+    let (ref_, _snap) = pg
+        .monitor_scope(&mut sub, subscriber.clone())
+        .expect("monitor scope");
+
+    pg.handle_event(
+        &mut sub,
+        SubstrateEvent::MonitorDown {
+            ref_: ref_.clone(),
+            target: erly_node_substrate::MonitorDownTarget::Pid(subscriber.clone()),
+            reason: Term::Atom(Atom::known("shutdown")),
+        },
+    )
+    .expect("subscription DOWN handled");
+
+    let member = local_pid(&mut sub);
+    pg.join(&mut sub, group("workers"), member)
+        .expect("join after subscriber down");
+    assert!(
+        notifications_to(&sub, &subscriber).is_empty(),
+        "dead subscriber must not receive later notifications"
+    );
+    assert!(
+        !pg.demonitor(&mut sub, ref_),
+        "subscription ref was removed by subscriber DOWN"
     );
 }

@@ -24,5 +24,5 @@ mod host;
 mod protocol;
 
 pub use error::PgHostError;
-pub use host::PgHost;
+pub use host::{PgHost, ScopeSnapshot};
 pub use protocol::{GroupDelta, PeerMessage, PeerVersion, decode_peer_message};
