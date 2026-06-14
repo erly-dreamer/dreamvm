@@ -103,6 +103,79 @@ fn write_vs_print() {
 }
 
 #[test]
+fn p_printable_range_is_latin1_by_default() {
+    // OTP's `~p` uses the `printable_range` (`+pc`) flag, default `latin1`:
+    // `io_lib_pretty::printable_list/4` -> `io_lib:printable_latin1_list/1`.
+    // A list is rendered as a string ONLY if every element is printable
+    // latin1 (0x20..=0x7E, 0xA0..=0xFF, plus \t\n\v\f\r\b\e). Codepoints
+    // above 0xFF stay a plain integer list under `~p`.
+    let cp256 = Term::List {
+        elements: vec![Term::Integer(256)],
+        tail: Box::new(Term::Nil),
+    };
+    // The over-eager unicode heuristic produced "\x{100}" / "Ā" here.
+    assert_eq!(format("~p", &[cp256]).unwrap(), "[256]");
+
+    let combining = Term::List {
+        elements: vec![Term::SmallInteger(97), Term::Integer(776)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[combining]).unwrap(), "[97,776]");
+
+    // Plain ASCII still renders as a string.
+    let hello = Term::List {
+        elements: "hello".bytes().map(Term::SmallInteger).collect(),
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[hello]).unwrap(), "\"hello\"");
+
+    // Control codes outside the named-escape set are not printable -> list.
+    let nul = Term::List {
+        elements: vec![Term::SmallInteger(0)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[nul]).unwrap(), "[0]");
+    let us = Term::List {
+        elements: vec![Term::SmallInteger(31)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[us]).unwrap(), "[31]");
+
+    // Named escapes (tab/nl/cr) ARE printable per OTP -> string.
+    let escapes = Term::List {
+        elements: vec![
+            Term::SmallInteger(9),
+            Term::SmallInteger(10),
+            Term::SmallInteger(13),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[escapes]).unwrap(), "\"\\t\\n\\r\"");
+
+    // The latin1 high range 0xA0..=0xFF IS printable latin1 -> string.
+    let latin1_high = Term::List {
+        elements: vec![Term::SmallInteger(160), Term::SmallInteger(255)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[latin1_high]).unwrap(), "\"\u{a0}\u{ff}\"");
+}
+
+#[test]
+fn tp_under_default_printable_range_is_also_latin1() {
+    // Verified against OTP 29.0.1: `~tp` formats with `encoding => unicode`,
+    // but `io_lib_pretty::printable_list/4`'s unicode clause defers to
+    // `io_lib:printable_list/1` -> `io:printable_range/0`, which is `latin1`
+    // by default (the `unicode` codepoint range is reached only under
+    // `+pc unicode`). So `~tp [256]` prints `[256]`, same as `~p`, out of box.
+    let cp256 = || Term::List {
+        elements: vec![Term::Integer(256)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(format("~p", &[cp256()]).unwrap(), "[256]");
+    assert_eq!(format("~tp", &[cp256()]).unwrap(), "[256]");
+}
+
+#[test]
 fn error_paths() {
     assert!(matches!(
         format("~w", &[]),

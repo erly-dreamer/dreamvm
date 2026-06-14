@@ -260,9 +260,10 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
 /// `io_lib:write_binary/3` (write mode) and the printable-binary `~p` path.
 fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
     if let Mode::Print { strings: true } = mode {
-        // io_lib_pretty: a binary whose bytes are a printable latin1/unicode
-        // string renders as <<"...">>. The pretty path interprets the bytes
-        // as UTF-8 codepoints first; if that fails it falls back to latin1.
+        // io_lib_pretty: a binary whose bytes are a printable latin1 string
+        // renders as <<"...">>. Under the default `printable_range` (latin1)
+        // each byte is a latin1 codepoint
+        // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
         if let Some(cps) = printable_binary_codepoints(bytes) {
             out.push_str("<<");
             write_quoted_string(out, &cps);
@@ -370,8 +371,20 @@ fn bigint_decimal(digits: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Returns the codepoints if `elements` is a printable proper-list string per
-/// `io_lib:printable_unicode_list/1`. The default `io_lib_pretty` encoding is
-/// `unicode` (`epp:default_encoding()` is utf8), so unicode rules apply.
+/// `io_lib:printable_latin1_list/1` -- the predicate OTP's `~p` uses under the
+/// default `printable_range` (`+pc latin1`).
+///
+/// OTP routing (`lib/stdlib/src/io_lib_pretty.erl::printable_list/4`,
+/// `lib/stdlib/src/io_lib_format.erl`): `~p` formats with `encoding => latin1`
+/// and the `latin1` clause of `printable_list/4` calls `printable_latin1_list/1`
+/// *unconditionally* -- so `~p` is ALWAYS the latin1 range. `~tp` formats with
+/// `encoding => unicode`, whose clause defers to `io_lib:printable_list/1` ->
+/// `io:printable_range/0` (default `latin1`); the unicode codepoint range is
+/// only reached under `+pc unicode`. No consumer wires `+pc unicode`, so the
+/// latin1 predicate is the byte-for-byte OTP default for both controls.
+///
+/// `printable_latin1_list/1`: every element a printable latin1 char --
+/// `0x20..=0x7E`, `0xA0..=0xFF`, plus the named escapes `\t \n \v \f \r \b \e`.
 fn as_printable_codepoints(elements: &[Term]) -> Option<Vec<u32>> {
     if elements.is_empty() {
         // The empty list is `[]`, never `""` -- handled by Term::Nil; an
@@ -381,7 +394,7 @@ fn as_printable_codepoints(elements: &[Term]) -> Option<Vec<u32>> {
     let mut cps = Vec::with_capacity(elements.len());
     for el in elements {
         let c = small_int_value(el)?;
-        if !is_printable_unicode(c) {
+        if !is_printable_latin1(c) {
             return None;
         }
         cps.push(c);
@@ -389,19 +402,13 @@ fn as_printable_codepoints(elements: &[Term]) -> Option<Vec<u32>> {
     Some(cps)
 }
 
+/// `io_lib:printable_latin1_bin/2` -- a binary renders as `<<"...">>` under
+/// `~p` only when every byte is a printable latin1 char (each byte is one
+/// latin1 codepoint; no UTF-8 decode under the default latin1 range).
 fn printable_binary_codepoints(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.is_empty() {
         return None;
     }
-    // Try UTF-8 first (unicode default), then latin1 fallback.
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
-        if cps.iter().all(|&c| is_printable_unicode(c)) {
-            return Some(cps);
-        }
-        return None;
-    }
-    // Latin1 fallback: each byte is a codepoint.
     let cps: Vec<u32> = bytes.iter().map(|&b| u32::from(b)).collect();
     if cps.iter().all(|&c| is_printable_latin1(c)) {
         Some(cps)
@@ -416,16 +423,6 @@ fn small_int_value(t: &Term) -> Option<u32> {
         Term::Integer(v) if *v >= 0 => Some(*v as u32),
         _ => None,
     }
-}
-
-/// `io_lib:printable_unicode_list/1` per-char predicate (the default).
-fn is_printable_unicode(c: u32) -> bool {
-    matches!(c,
-        0x20..=0x7E      // printable ASCII
-        | 0xA0..=0xD7FF  // printable unicode (excludes surrogates)
-        | 0xE000..=0xFFFD
-        | 0x10000..=0x10FFFF
-    ) || is_named_escape(c)
 }
 
 /// `io_lib:printable_latin1_list/1` per-char predicate.

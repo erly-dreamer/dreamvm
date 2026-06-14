@@ -275,6 +275,55 @@ output_hex = "5B3130342C3130355D"
 args_etf_hex = "836C000000016B000268696A"
 
 [[entry]]
+description = "p: codepoint 256 is not latin1 -> integer list"
+kind = "format"
+format = "~p"
+output_hex = "5B3235365D"
+args_etf_hex = "836C000000016C0000000162000001006A6A"
+
+[[entry]]
+description = "p: combining diaeresis [97,776] -> integer list"
+kind = "format"
+format = "~p"
+output_hex = "5B39372C3737365D"
+args_etf_hex = "836C000000016C00000002616162000003086A6A"
+
+[[entry]]
+description = "p: control NUL [0] -> integer list"
+kind = "format"
+format = "~p"
+output_hex = "5B305D"
+args_etf_hex = "836C000000016B0001006A"
+
+[[entry]]
+description = "p: control US [31] -> integer list"
+kind = "format"
+format = "~p"
+output_hex = "5B33315D"
+args_etf_hex = "836C000000016B00011F6A"
+
+[[entry]]
+description = "p: named-escape controls [9,10,13] -> escaped string"
+kind = "format"
+format = "~p"
+output_hex = "225C745C6E5C7222"
+args_etf_hex = "836C000000016B0003090A0D6A"
+
+[[entry]]
+description = "p: latin1 high range [160,255] -> string"
+kind = "format"
+format = "~p"
+output_hex = "22C2A0C3BF22"
+args_etf_hex = "836C000000016B0002A0FF6A"
+
+[[entry]]
+description = "tp: unicode modifier still latin1 under default +pc -> integer list"
+kind = "format"
+format = "~tp"
+output_hex = "5B3235365D"
+args_etf_hex = "836C000000016C0000000162000001006A6A"
+
+[[entry]]
 description = "P: depth-limited pretty"
 kind = "format"
 format = "~P"

@@ -260,6 +260,54 @@ kind = "format"
 format = "~lp"
 args_source = "[\"hi\"]"
 
+# ---------------------------------------------------------------------------
+# ~p printable_range: the default is latin1 (+pc latin1). A list renders as a
+# string only when every element is a printable *latin1* char; codepoints
+# above 0xFF stay a plain integer list. (io_lib:printable_latin1_list/1.)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "p: codepoint 256 is not latin1 -> integer list"
+kind = "format"
+format = "~p"
+args_source = "[[256]]"
+
+[[input]]
+description = "p: combining diaeresis [97,776] -> integer list"
+kind = "format"
+format = "~p"
+args_source = "[[97,776]]"
+
+[[input]]
+description = "p: control NUL [0] -> integer list"
+kind = "format"
+format = "~p"
+args_source = "[[0]]"
+
+[[input]]
+description = "p: control US [31] -> integer list"
+kind = "format"
+format = "~p"
+args_source = "[[31]]"
+
+[[input]]
+description = "p: named-escape controls [9,10,13] -> escaped string"
+kind = "format"
+format = "~p"
+args_source = "[[9,10,13]]"
+
+[[input]]
+description = "p: latin1 high range [160,255] -> string"
+kind = "format"
+format = "~p"
+args_source = "[[160,255]]"
+
+[[input]]
+description = "tp: unicode modifier still latin1 under default +pc -> integer list"
+kind = "format"
+format = "~tp"
+args_source = "[[256]]"
+
 [[input]]
 description = "P: depth-limited pretty"
 kind = "format"
