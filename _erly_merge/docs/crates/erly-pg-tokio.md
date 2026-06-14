@@ -18,7 +18,7 @@ A tool builder calls `PgClient::connect(...).await` and gets typed process-
 group information back without hand-assembling RPC envelopes or per-reply
 term decoding. Three async methods cover the full query-only `pg` surface:
 
-- `which_groups(scope)` -- list of non-empty group names known in the scope.
+- `which_groups(scope)` -- list of group names known in the scope.
 - `get_members(scope, group)` -- all pids across the cluster in the group.
 - `get_local_members(scope, group)` -- pids on the peer node only.
 
@@ -82,6 +82,10 @@ asymmetry is in OTP (`pg.erl`), not in this client:
   lines 411-413 has no `try`/`catch` around `ets:match`).
 - `get_members` and `get_local_members` with an unknown scope return
   `Ok(vec![])` (OTP catches `error:badarg` server-side).
+
+`which_groups` returns every group row OTP reports. Single-node rows normally
+have members because OTP deletes empty local rows, but multi-node propagation
+can expose transient empty-membership rows; the codec passes them through.
 
 ### Error type
 
@@ -172,11 +176,11 @@ codec's three.
 - [x] `PgClientError` -- nine variants including `DriverGone`; implements
   `From<DriveError<A::Error>>` and `From<PgError>`; lifts `BadRpc`
   top-level from codec.
-- [x] `tests/reply_unwrapping.rs` -- 12 async tests: happy-path
+- [x] `tests/reply_unwrapping.rs` -- 13 async tests: happy-path
   drive-loop sanity for all three BIFs (empty + non-empty replies),
   malformed-reply paths (`UnexpectedReply`, `DecodeMember`), adapter
-  send-error path (`NodeDown` in async tier), `BadRpc` surface, and
-  `NodeDown` display assertion.
+  send-error path (`NodeDown` in async tier), `BadRpc` surface,
+  live timeout path (`RpcTimeout`), and `NodeDown` display assertion.
 - [x] `src/error.rs` inline tests (8) -- `From` impl round-trips,
   display assertions, `Connect` error propagation.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -211,6 +215,7 @@ paths:
 
 - Adapter send error surfaces as `NodeDown` (the async tier drains wakers
   on send failure; see *Notes on design choices*).
+- No reply before the configured deadline surfaces as `RpcTimeout`.
 - Malformed reply to `which_groups` surfaces as `UnexpectedReply`.
 - Non-pid element in member list surfaces as `DecodeMember`.
 - `{badrpc, Reason}` reply surfaces as `BadRpc`.
@@ -257,6 +262,18 @@ the channel; it signals channel-closed instead. The
 `tests/reply_unwrapping.rs` test `adapter_send_error_surfaces_as_node_down`
 pins this behaviour. It is not a bug; the distinction from the blocking
 sibling is documented here and in the test file.
+
+**Async query methods take `&self`.** The blocking sibling owns its adapter
+and RPC state directly, so each query takes `&mut self` while it drives the
+round trip. This tokio client sends commands to a driver task, so concurrent
+queries only need shared access to the command handle and take `&self`.
+`set_rpc_timeout` still takes `&mut self` because it mirrors
+`erly-rpc-tokio::AsyncClient` and the wider tokio client family.
+
+**`close().await` returns `ShutdownResult`.** The blocking sibling's `close`
+is immediate and returns `()`. This client owns a background driver task, so
+shutdown awaits that task and reports whether it exited cleanly or panicked.
+Callers that do not need that diagnostic can ignore the result.
 
 **`DriverGone` is a tokio-only variant.** The blocking client has no
 driver task; all I/O is synchronous and either succeeds or fails in the

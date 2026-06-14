@@ -96,7 +96,10 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
 
     /// Query `pg:which_groups(Scope)`.
     ///
-    /// Returns the list of non-empty group names currently known in the scope.
+    /// Returns the list of group names currently known in the scope. In
+    /// single-node use those groups normally have members because OTP deletes
+    /// empty local rows; in multi-node use, transient empty-membership rows can
+    /// appear and are passed through.
     /// Groups are arbitrary `Term` values per the OTP type definition
     /// (`group() :: term()`).
     ///
@@ -108,7 +111,8 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     /// [`PgClientError::BadRpc`]. Contrast with `get_members/2` and
     /// `get_local_members/2`, which catch `error:badarg` and return `[]`.
     ///
-    /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
+    /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec at line 411
+    /// and implementation at lines 412-413.
     pub async fn which_groups(&self, scope: Atom) -> Result<Vec<Term>, PgClientError> {
         let reply = self.0.run_rpc(encode_which_groups_call(scope)).await?;
         parse_which_groups_reply(reply, "pg:which_groups").map_err(Into::into)

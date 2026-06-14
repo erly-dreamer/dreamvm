@@ -13,6 +13,7 @@
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
+use std::time::Duration;
 
 use erly_pg_tokio::{ClosedReason, PgClient, PgClientError};
 
@@ -214,5 +215,18 @@ async fn which_groups_badrpc_surfaces_bad_rpc() {
     assert!(
         matches!(err, PgClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
+    );
+}
+
+/// A call with no reply queued times out through the async drive loop.
+#[tokio::test]
+async fn rpc_timeout_surfaces_on_no_reply() {
+    let mut live = build_live(vec![]);
+    live.set_rpc_timeout(Duration::from_millis(50));
+
+    let err = live.which_groups(atom("pg")).await.unwrap_err();
+    assert!(
+        matches!(err, PgClientError::RpcTimeout { .. }),
+        "expected RpcTimeout, got {err:?}"
     );
 }
