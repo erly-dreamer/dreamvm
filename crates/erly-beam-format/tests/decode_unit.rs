@@ -242,6 +242,30 @@ fn parse_chunk_size_overruns_form() {
     );
 }
 
+#[test]
+fn parse_chunk_size_reports_declared_and_available_bytes() {
+    let atu8_payload = build_atu8(&["mymod"]);
+    let base = build_beam(&[(b"AtU8", &atu8_payload)]);
+    let mut beam = base;
+    let inflated = (atu8_payload.len() as u32) + 1000;
+    beam[16..20].copy_from_slice(&inflated.to_be_bytes());
+    let available = beam.len() - 20;
+
+    let err = ParsedBeam::parse(&beam).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BeamError::BadChunkSize {
+                ref id,
+                offset: 12,
+                size,
+                actual,
+            } if id == "AtU8" && size == inflated as usize && actual == available
+        ),
+        "unexpected error: {err}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Atom table
 // ---------------------------------------------------------------------------
@@ -966,6 +990,23 @@ fn parse_dbgi_encrypted_truncated_mode() {
 }
 
 #[test]
+fn parse_dbgi_encrypted_rejects_non_utf8_mode_name() {
+    let payload = [0u8, 2u8, 0xFF, 0xFE, 0xAA];
+
+    let beam = beam_with_dbgi(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(
+            result,
+            Err(BeamError::UnexpectedTermShape { chunk, ref detail })
+                if &chunk == b"Dbgi" && detail.contains("mode name is not valid UTF-8")
+        ),
+        "expected UnexpectedTermShape for non-UTF-8 encrypted mode, got {result:?}"
+    );
+}
+
+#[test]
 fn parse_dbgi_erlang_backend() {
     // ETF blob: {debug_info_v1, erl_abstract_code, {[Forms], [CompileOpts]}}
     use erly_etf::Term;
@@ -1389,6 +1430,18 @@ fn parse_line_truncated_header() {
     assert!(
         matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
         "expected UnexpectedTermShape for truncated header, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_rejects_unsupported_version() {
+    let payload = build_line_chunk(1, 0, 0, &[], &[]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnsupportedLineTableVersion(1))),
+        "expected UnsupportedLineTableVersion(1), got {result:?}"
     );
 }
 

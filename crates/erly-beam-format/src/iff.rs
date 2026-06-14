@@ -131,16 +131,7 @@ impl<'a> ParsedBeam<'a> {
             // `actual` = bytes from data_start to form_end, i.e. how many
             // bytes were actually available for the chunk payload. Matches
             // OTP `beam_lib:chunk_too_big/4`'s `Len` field.
-            let available = form_end.saturating_sub(data_start);
-            let data_end = data_start
-                .checked_add(size)
-                .filter(|&end| end <= form_end)
-                .ok_or_else(|| BeamError::BadChunkSize {
-                    id: String::from_utf8_lossy(&id).into_owned(),
-                    offset: pos,
-                    size,
-                    actual: available,
-                })?;
+            let data_end = chunk_data_end(id, pos, data_start, size, form_end)?;
 
             chunks.push(RawChunk {
                 id,
@@ -430,6 +421,25 @@ impl<'a> ParsedBeam<'a> {
     }
 }
 
+fn chunk_data_end(
+    id: ChunkId,
+    offset: usize,
+    data_start: usize,
+    size: usize,
+    form_end: usize,
+) -> Result<usize, BeamError> {
+    let available = form_end.saturating_sub(data_start);
+    data_start
+        .checked_add(size)
+        .filter(|&end| end <= form_end)
+        .ok_or_else(|| BeamError::BadChunkSize {
+            id: String::from_utf8_lossy(&id).into_owned(),
+            offset,
+            size,
+            actual: available,
+        })
+}
+
 /// Compute the module MD5 per `beam_lib:md5/1` from a slice of raw chunks.
 ///
 /// Useful for callers that hold a `&[RawChunk<'_>]` directly (e.g. in
@@ -697,6 +707,23 @@ mod tests {
         assert!(
             matches!(err, EncodeError::MandatoryChunkMissing { id } if &id == b"StrT"),
             "expected MandatoryChunkMissing {{ id: *b\"StrT\" }}, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chunk_data_end_reports_bad_chunk_size_on_usize_overflow() {
+        let err = chunk_data_end(*b"AtU8", 12, usize::MAX - 1, 8, usize::MAX).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BeamError::BadChunkSize {
+                    ref id,
+                    offset: 12,
+                    size: 8,
+                    actual: 1,
+                } if id == "AtU8"
+            ),
+            "expected BadChunkSize for overflowing data_end, got: {err}"
         );
     }
 }
