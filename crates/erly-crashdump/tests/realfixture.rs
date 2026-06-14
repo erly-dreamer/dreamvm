@@ -172,6 +172,24 @@ fn minimal_dump_processes_have_extra_fields() {
         .iter()
         .filter(|p| p.program_counter.is_some())
         .count();
+    let with_current_call = cd
+        .processes
+        .processes
+        .iter()
+        .filter(|p| p.current_call.is_some() || p.last_scheduled_in_for.is_some())
+        .count();
+    let with_heap_fragments = cd
+        .processes
+        .processes
+        .iter()
+        .filter(|p| p.heap_fragment_count.is_some() && p.heap_fragment_data.is_some())
+        .count();
+    let with_binary_heap_unused = cd
+        .processes
+        .processes
+        .iter()
+        .filter(|p| p.bin_vheap_unused.is_some() && p.old_bin_vheap_unused.is_some())
+        .count();
     assert!(
         with_memory > 0,
         "at least one process should have memory_bytes parsed"
@@ -179,6 +197,18 @@ fn minimal_dump_processes_have_extra_fields() {
     assert!(
         with_pc > 0,
         "at least one process should have program_counter parsed"
+    );
+    assert!(
+        with_current_call > 0,
+        "at least one process should have current-call fields parsed"
+    );
+    assert!(
+        with_heap_fragments > 0,
+        "at least one process should have heap-fragment fields parsed"
+    );
+    assert!(
+        with_binary_heap_unused > 0,
+        "at least one process should have binary vheap unused fields parsed"
     );
 }
 

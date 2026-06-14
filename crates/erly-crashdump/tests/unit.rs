@@ -49,6 +49,29 @@ fn empty_input_returns_missing_header() {
     }
 }
 
+#[test]
+fn newer_dump_version_returns_unsupported_version() {
+    let dump = b"=erl_crash_dump:0.6\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 1\n\
+                 Calling Thread: scheduler:1\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::UnsupportedVersion {
+            version,
+            max_supported,
+        }) => {
+            assert_eq!(version, "0.6");
+            assert_eq!(max_supported, "0.5");
+        }
+        other => panic!("expected UnsupportedVersion, got: {:?}", other),
+    }
+}
+
 // ===========================================================================
 // Error variant: MissingHeaderField
 // ===========================================================================
@@ -155,6 +178,26 @@ fn invalid_atom_count_returns_section_shape() {
                  System version: Erlang/OTP 28\n\
                  Atoms: not_a_number\n\
                  Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::SectionShape {
+            tag: "erl_crash_dump",
+            ..
+        }) => {}
+        other => panic!("expected SectionShape, got: {:?}", other),
+    }
+}
+
+#[test]
+fn invalid_dump_version_returns_section_shape() {
+    let dump = b"=erl_crash_dump:future\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 1\n\
+                 Calling Thread: scheduler:1\n\
+                 =atoms\n\
+                 nonode@nohost\n\
                  =end\n";
     match from_bytes(dump) {
         Err(CrashDumpError::SectionShape {
@@ -598,10 +641,22 @@ fn single_process_parses() {
                  State: Waiting\n\
                  Name: init\n\
                  Spawned as: erl_init:start/2\n\
+                 Last scheduled in for: erlang:apply/2\n\
+                 Current call: init:loop/1\n\
+                 Last calls: send\n\
+                 'receive'\n\
+                 timeout\n\
+                 lists:map/2\n\
                  Message queue length: 0\n\
+                 Number of heap fragments: 2\n\
+                 Heap fragment data: 128\n\
                  Reductions: 1234\n\
                  Stack+heap: 987\n\
                  OldHeap: 233\n\
+                 BinVHeap: 5\n\
+                 OldBinVHeap: 7\n\
+                 BinVHeap unused: 11\n\
+                 OldBinVHeap unused: overflow\n\
                  =atoms\n\
                  nonode@nohost\n\
                  init\n\
@@ -609,6 +664,8 @@ fn single_process_parses() {
     let cd = from_bytes(dump).expect("process dump should parse");
     assert_eq!(cd.processes.processes.len(), 1);
     let proc = &cd.processes.processes[0];
+    use erly_crashdump::{ProcessState, SavedCall, VHeapUnused};
+
     assert_eq!(
         proc.registered_name.as_ref().map(|a| a.as_str()),
         Some("init")
@@ -617,9 +674,33 @@ fn single_process_parses() {
     assert_eq!(proc.heap_total_words, 987);
     assert_eq!(proc.old_heap_words, Some(233));
     assert_eq!(proc.message_queue_length, 0);
-
-    use erly_crashdump::ProcessState;
     assert_eq!(proc.state, ProcessState::Waiting);
+    let scheduled = proc
+        .last_scheduled_in_for
+        .as_ref()
+        .expect("last_scheduled_in_for parses");
+    assert_eq!(scheduled.module.as_str(), "erlang");
+    assert_eq!(scheduled.function.as_str(), "apply");
+    let current = proc.current_call.as_ref().expect("current_call parses");
+    assert_eq!(current.module.as_str(), "init");
+    assert_eq!(current.function.as_str(), "loop");
+    assert_eq!(proc.heap_fragment_count, Some(2));
+    assert_eq!(proc.heap_fragment_data, Some(128));
+    assert_eq!(proc.bin_vheap, Some(5));
+    assert_eq!(proc.old_bin_vheap, Some(7));
+    assert_eq!(proc.bin_vheap_unused, Some(VHeapUnused::Words(11)));
+    assert_eq!(proc.old_bin_vheap_unused, Some(VHeapUnused::Overflow));
+    assert_eq!(proc.last_calls.len(), 4);
+    assert!(matches!(proc.last_calls[0], SavedCall::Send));
+    assert!(matches!(proc.last_calls[1], SavedCall::Receive));
+    assert!(matches!(proc.last_calls[2], SavedCall::Timeout));
+    match &proc.last_calls[3] {
+        SavedCall::Mfa(mfa) => {
+            assert_eq!(mfa.module.as_str(), "lists");
+            assert_eq!(mfa.function.as_str(), "map");
+        }
+        other => panic!("expected MFA saved call, got {other:?}"),
+    }
 }
 
 /// `Spawned as: M:F([args...])` produces `MfaArgsKind::Source`; the
@@ -727,6 +808,7 @@ fn loaded_modules_parse() {
                  =end\n";
     let cd = from_bytes(dump).expect("loaded modules dump should parse");
     assert_eq!(cd.loaded_modules.total_bytes, 99999);
+    assert_eq!(cd.loaded_modules.old_total_bytes, Some(0));
     assert_eq!(cd.loaded_modules.modules.len(), 2);
     assert_eq!(cd.loaded_modules.modules[0].module.as_str(), "kernel");
     assert_eq!(cd.loaded_modules.modules[0].current_code_size, 50000);
@@ -936,6 +1018,22 @@ fn process_state_garbing() {
 }
 
 #[test]
+fn process_state_non_existing() {
+    use erly_crashdump::ProcessState;
+    let dump = build_proc_dump("Non Existing");
+    let cd = from_bytes(&dump).expect("should parse");
+    assert_eq!(cd.processes.processes[0].state, ProcessState::NonExisting);
+}
+
+#[test]
+fn process_state_undefined() {
+    use erly_crashdump::ProcessState;
+    let dump = build_proc_dump("Undefined");
+    let cd = from_bytes(&dump).expect("should parse");
+    assert_eq!(cd.processes.processes[0].state, ProcessState::Undefined);
+}
+
+#[test]
 fn process_state_other() {
     use erly_crashdump::ProcessState;
     let dump = build_proc_dump("Futuristic");
@@ -1100,6 +1198,10 @@ fn error_display_is_non_empty() {
     let errs = [
         CrashDumpError::InvalidUtf8 { offset: 42 },
         CrashDumpError::MissingHeader,
+        CrashDumpError::UnsupportedVersion {
+            version: "0.6".to_string(),
+            max_supported: "0.5",
+        },
         CrashDumpError::MissingHeaderField { field: "slogan" },
         CrashDumpError::SectionShape {
             tag: "memory",

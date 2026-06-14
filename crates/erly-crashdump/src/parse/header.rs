@@ -4,6 +4,8 @@ use crate::error::CrashDumpError;
 use crate::index::SectionRef;
 use crate::types::CrashDumpHeader;
 
+const MAX_DUMP_VERSION: &str = "0.5";
+
 /// Extract header fields from the `=erl_crash_dump` section body.
 ///
 /// The body starts with the creation-time line, then has `Key: Value`
@@ -13,6 +15,8 @@ pub fn parse_header(
     body: &str,
     truncated: bool,
 ) -> Result<CrashDumpHeader, CrashDumpError> {
+    let dump_version = validate_dump_version(section.id)?;
+
     let mut lines = body.lines();
 
     // First line is the creation timestamp.
@@ -102,9 +106,8 @@ pub fn parse_header(
         }
     })?;
 
-    let _ = section; // section.id carries the version string; not needed here.
-
     Ok(CrashDumpHeader {
+        dump_version,
         created,
         slogan,
         system_version,
@@ -112,4 +115,35 @@ pub fn parse_header(
         triggering_thread,
         taints,
     })
+}
+
+fn validate_dump_version(version: Option<&str>) -> Result<String, CrashDumpError> {
+    let Some(version) = version.filter(|v| !v.is_empty()) else {
+        return Err(CrashDumpError::MissingHeader);
+    };
+
+    let parsed = parse_version(version)?;
+    let max = parse_version(MAX_DUMP_VERSION).expect("hard-coded max crashdump version parses");
+    if parsed > max {
+        return Err(CrashDumpError::UnsupportedVersion {
+            version: version.to_string(),
+            max_supported: MAX_DUMP_VERSION,
+        });
+    }
+
+    Ok(version.to_string())
+}
+
+fn parse_version(version: &str) -> Result<Vec<u32>, CrashDumpError> {
+    version
+        .split('.')
+        .map(|part| {
+            part.parse::<u32>()
+                .map_err(|_| CrashDumpError::SectionShape {
+                    tag: "erl_crash_dump",
+                    line: 0,
+                    detail: format!("version field is not numeric: {version}"),
+                })
+        })
+        .collect()
 }

@@ -15,6 +15,14 @@ pub enum CrashDumpError {
     /// `=erl_crash_dump:N.N` header tag.
     MissingHeader,
 
+    /// The dump format version is newer than this parser supports.
+    UnsupportedVersion {
+        /// Version string from the `=erl_crash_dump:<version>` tag.
+        version: String,
+        /// Maximum version this crate accepts.
+        max_supported: &'static str,
+    },
+
     /// A required header field (created, slogan, system_version,
     /// atom_count, or triggering_thread) was absent and the dump is
     /// complete (has an `=end` marker). If the dump is truncated and
@@ -53,6 +61,15 @@ impl fmt::Display for CrashDumpError {
             }
             Self::MissingHeader => {
                 f.write_str("crash dump does not start with `=erl_crash_dump:N.N` header")
+            }
+            Self::UnsupportedVersion {
+                version,
+                max_supported,
+            } => {
+                write!(
+                    f,
+                    "crash dump version {version} is newer than supported version {max_supported}"
+                )
             }
             Self::MissingHeaderField { field } => {
                 write!(f, "crash dump header is missing required field `{field}`")

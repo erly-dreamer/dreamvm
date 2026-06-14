@@ -48,8 +48,15 @@ ets: 4096
 State: Running
 Name: my_server
 Spawned as: gen_server:init_it/6
+Last scheduled in for: erlang:apply/2
+Last calls: send
+'receive'
+timeout
+lists:map/2
 Spawned by: <0.41.0>
 Message queue length: 3
+Number of heap fragments: 2
+Heap fragment data: 128
 Link list: [<0.41.0>, {to,<0.99.0>,#Ref<0.0.0.7>}, {to,{registered_worker,nonode@nohost},#Ref<0.0.0.8>}]
 Reductions: 987654
 Stack+heap: 2584
@@ -58,12 +65,15 @@ Heap unused: 100
 OldHeap unused: 88
 BinVHeap: 321
 OldBinVHeap: 654
+BinVHeap unused: 11
+OldBinVHeap unused: overflow
 Memory: 21000
 Program counter: 0x00007f0000000000 (gen_server:loop/7 + 200)
 Internal State: ACT_PRIO_NORMAL | ACTIVE
 =proc:<0.43.0>
 State: WaitingForFutureOtp
 Spawned as: custom_worker:init_it([arg1, arg2])
+Current call: custom_worker:loop/1
 Message queue length: 0
 Reductions: 12
 Stack+heap: 233
@@ -125,6 +135,7 @@ Current Process:
 Name: peer@host
 =loaded_modules
 Current code: 999000
+Old code: 678
 =mod:gen_server
 Current size: 12345
 Old size: 678
@@ -186,6 +197,8 @@ fn header_round_trips() {
     let first = baseline();
     let text = encode(&first);
     let second = from_bytes(text.as_bytes()).unwrap();
+    assert_eq!(first.header.dump_version, second.header.dump_version);
+    assert_eq!(first.header.dump_version, "0.5");
     assert_eq!(first.header.created, second.header.created);
     assert_eq!(first.header.slogan, second.header.slogan);
     assert_eq!(first.header.system_version, second.header.system_version);
@@ -258,6 +271,20 @@ fn processes_round_trip() {
     assert_eq!(p0a.program_counter, p0b.program_counter);
     assert_eq!(p0a.internal_state, p0b.internal_state);
     assert_eq!(p0a.spawned_by, p0b.spawned_by);
+    assert_eq!(p0a.heap_fragment_count, p0b.heap_fragment_count);
+    assert_eq!(p0a.heap_fragment_count, Some(2));
+    assert_eq!(p0a.heap_fragment_data, p0b.heap_fragment_data);
+    assert_eq!(p0a.heap_fragment_data, Some(128));
+    assert_eq!(p0a.bin_vheap_unused, p0b.bin_vheap_unused);
+    assert_eq!(
+        p0a.bin_vheap_unused,
+        Some(erly_crashdump::VHeapUnused::Words(11))
+    );
+    assert_eq!(p0a.old_bin_vheap_unused, p0b.old_bin_vheap_unused);
+    assert_eq!(
+        p0a.old_bin_vheap_unused,
+        Some(erly_crashdump::VHeapUnused::Overflow)
+    );
 
     // Spawned-as MFA survives.
     let mfa_a = p0a.spawned_as.as_ref().expect("p0 has spawned_as");
@@ -269,6 +296,38 @@ fn processes_round_trip() {
     assert_eq!(mfa_a.function.as_str(), mfa_b.function.as_str());
     assert_eq!(mfa_a.module.as_str(), "gen_server");
     assert_eq!(mfa_a.function.as_str(), "init_it");
+    let scheduled_a = p0a
+        .last_scheduled_in_for
+        .as_ref()
+        .expect("p0 has last_scheduled_in_for");
+    let scheduled_b = p0b
+        .last_scheduled_in_for
+        .as_ref()
+        .expect("re-parsed p0 has last_scheduled_in_for");
+    assert_eq!(scheduled_a.module.as_str(), scheduled_b.module.as_str());
+    assert_eq!(scheduled_a.function.as_str(), scheduled_b.function.as_str());
+    assert_eq!(scheduled_a.module.as_str(), "erlang");
+    assert_eq!(scheduled_a.function.as_str(), "apply");
+    assert_eq!(p0a.last_calls.len(), p0b.last_calls.len());
+    assert_eq!(p0a.last_calls.len(), 4);
+    assert!(matches!(p0a.last_calls[0], erly_crashdump::SavedCall::Send));
+    assert!(matches!(
+        p0a.last_calls[1],
+        erly_crashdump::SavedCall::Receive
+    ));
+    assert!(matches!(
+        p0a.last_calls[2],
+        erly_crashdump::SavedCall::Timeout
+    ));
+    match (&p0a.last_calls[3], &p0b.last_calls[3]) {
+        (erly_crashdump::SavedCall::Mfa(a), erly_crashdump::SavedCall::Mfa(b)) => {
+            assert_eq!(a.module.as_str(), b.module.as_str());
+            assert_eq!(a.function.as_str(), b.function.as_str());
+            assert_eq!(a.module.as_str(), "lists");
+            assert_eq!(a.function.as_str(), "map");
+        }
+        other => panic!("expected MFA saved call on both sides, got {other:?}"),
+    }
 
     // Links and the pid monitor survive.
     assert_eq!(p0a.links.len(), p0b.links.len());
@@ -305,6 +364,15 @@ fn processes_round_trip() {
         .expect("re-parsed p1 has spawned_as");
     assert_eq!(mfa_a.module.as_str(), mfa_b.module.as_str());
     assert_eq!(mfa_a.function.as_str(), mfa_b.function.as_str());
+    let current_a = p1a.current_call.as_ref().expect("p1 has current_call");
+    let current_b = p1b
+        .current_call
+        .as_ref()
+        .expect("re-parsed p1 has current_call");
+    assert_eq!(current_a.module.as_str(), current_b.module.as_str());
+    assert_eq!(current_a.function.as_str(), current_b.function.as_str());
+    assert_eq!(current_a.module.as_str(), "custom_worker");
+    assert_eq!(current_a.function.as_str(), "loop");
     match (&mfa_a.args, &mfa_b.args) {
         (MfaArgsKind::Source(a), MfaArgsKind::Source(b)) => {
             assert_eq!(*a, *b);
@@ -499,6 +567,11 @@ fn loaded_modules_round_trip() {
         second.loaded_modules.total_bytes
     );
     assert_eq!(first.loaded_modules.total_bytes, 999000);
+    assert_eq!(
+        first.loaded_modules.old_total_bytes,
+        second.loaded_modules.old_total_bytes
+    );
+    assert_eq!(first.loaded_modules.old_total_bytes, Some(678));
     assert_eq!(
         first.loaded_modules.modules.len(),
         second.loaded_modules.modules.len()

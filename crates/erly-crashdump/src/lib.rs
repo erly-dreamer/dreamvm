@@ -37,8 +37,8 @@ pub use types::{
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
     MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortFlag,
     PortState, PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages,
-    ProcessStack, ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
-    WarningTag,
+    ProcessStack, ProcessState, ProcessSummary, SavedCall, SchedulerInfo, StackFrame, TermValue,
+    TimerEntry, VHeapUnused, WarningTag,
 };
 
 use std::str::FromStr;
@@ -68,6 +68,7 @@ pub fn probe(bytes: &[u8]) -> bool {
 ///
 /// - [`CrashDumpError::InvalidUtf8`]: bytes are not valid UTF-8.
 /// - [`CrashDumpError::MissingHeader`]: first non-empty line is not `=erl_crash_dump:N.N`.
+/// - [`CrashDumpError::UnsupportedVersion`]: dump version is newer than 0.5.
 /// - [`CrashDumpError::MissingHeaderField`]: a required header field is absent.
 /// - [`CrashDumpError::TruncatedAtRequiredField`]: dump is truncated before a required field.
 /// - [`CrashDumpError::SectionShape`]: the dump is structurally not a

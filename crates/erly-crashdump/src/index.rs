@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// [`crate::CrashDump::sections_containing_atom`] to skip sections
 /// that provably do not contain a target atom.
 ///
-/// False positives (reported absent but actually present) are possible
+/// False positives (reported present but actually absent) are possible
 /// by design: any bloom filter trades accuracy for space.
 ///
 /// The index has no false negatives **for atoms that appear as bare

@@ -519,6 +519,8 @@ fn check_entry(entry: &OracleEntry) {
                 erly_crashdump::ProcessState::Suspended => "Suspended",
                 erly_crashdump::ProcessState::Garbing => "Garbing",
                 erly_crashdump::ProcessState::Exiting => "Exiting",
+                erly_crashdump::ProcessState::NonExisting => "Non Existing",
+                erly_crashdump::ProcessState::Undefined => "Undefined",
                 erly_crashdump::ProcessState::Other(s) => s.as_str(),
             };
             assert_eq!(

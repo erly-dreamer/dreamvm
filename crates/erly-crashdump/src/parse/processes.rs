@@ -6,7 +6,9 @@ use erly_symbols::{Atom, MonitorTarget};
 
 use super::parse_num_or_warn;
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
-use crate::types::{ParseWarning, ProcessEntry, ProcessState, ProcessSummary, WarningTag};
+use crate::types::{
+    ParseWarning, ProcessEntry, ProcessState, ProcessSummary, SavedCall, VHeapUnused, WarningTag,
+};
 
 /// Build a `ProcessSummary` from the section list.
 ///
@@ -56,7 +58,12 @@ fn parse_proc_body<'a>(
     let mut registered_name: Option<Atom> = None;
     let mut state = ProcessState::Other(String::new());
     let mut spawned_as: Option<crate::types::MfaArgs<'a>> = None;
+    let mut last_scheduled_in_for: Option<crate::types::MfaArgs<'a>> = None;
+    let mut current_call: Option<crate::types::MfaArgs<'a>> = None;
     let mut message_queue_length: u32 = 0;
+    let mut heap_fragment_count: Option<u64> = None;
+    let mut heap_fragment_data: Option<u64> = None;
+    let mut last_calls: Vec<SavedCall<'a>> = Vec::new();
     let mut heap_total_words: u64 = 0;
     let mut old_heap_words: Option<u64> = None;
     let mut links: Vec<erly_symbols::Pid> = Vec::new();
@@ -70,6 +77,9 @@ fn parse_proc_body<'a>(
     let mut old_heap_unused: Option<u64> = None;
     let mut bin_vheap: Option<u64> = None;
     let mut old_bin_vheap: Option<u64> = None;
+    let mut bin_vheap_unused: Option<VHeapUnused> = None;
+    let mut old_bin_vheap_unused: Option<VHeapUnused> = None;
+    let mut in_last_calls = false;
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
@@ -87,9 +97,18 @@ fn parse_proc_body<'a>(
         if line.starts_with('=') {
             break;
         }
+        if let Some(val) = line.strip_prefix("Last calls:") {
+            in_last_calls = true;
+            parse_saved_calls_into(val.trim(), &mut last_calls);
+            continue;
+        }
         let Some(colon_pos) = line.find(": ") else {
+            if in_last_calls {
+                parse_saved_calls_into(line.trim(), &mut last_calls);
+            }
             continue;
         };
+        in_last_calls = false;
         let key = &line[..colon_pos];
         let val = &line[colon_pos + 2..];
 
@@ -97,6 +116,8 @@ fn parse_proc_body<'a>(
             "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
             "State" => state = parse_process_state(val.trim_end()),
             "Spawned as" => spawned_as = parse_mfa(val.trim_end()),
+            "Last scheduled in for" => last_scheduled_in_for = parse_mfa(val.trim_end()),
+            "Current call" => current_call = parse_mfa(val.trim_end()),
             "Message queue length" => {
                 message_queue_length = parse_num_or_warn(
                     val.trim_end(),
@@ -105,6 +126,24 @@ fn parse_proc_body<'a>(
                     "Message queue length",
                     warnings,
                 );
+            }
+            "Number of heap fragments" => {
+                heap_fragment_count = Some(parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Process,
+                    line_idx,
+                    "Number of heap fragments",
+                    warnings,
+                ));
+            }
+            "Heap fragment data" => {
+                heap_fragment_data = Some(parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Process,
+                    line_idx,
+                    "Heap fragment data",
+                    warnings,
+                ));
             }
             "Stack+heap" => {
                 heap_total_words = parse_num_or_warn(
@@ -138,6 +177,8 @@ fn parse_proc_body<'a>(
             "OldHeap unused" => old_heap_unused = val.trim_end().parse().ok(),
             "BinVHeap" => bin_vheap = val.trim_end().parse().ok(),
             "OldBinVHeap" => old_bin_vheap = val.trim_end().parse().ok(),
+            "BinVHeap unused" => bin_vheap_unused = parse_vheap_unused(val.trim_end()),
+            "OldBinVHeap unused" => old_bin_vheap_unused = parse_vheap_unused(val.trim_end()),
             _ => {}
         }
     }
@@ -147,7 +188,12 @@ fn parse_proc_body<'a>(
         registered_name,
         state,
         spawned_as,
+        last_scheduled_in_for,
+        current_call,
         message_queue_length,
+        heap_fragment_count,
+        heap_fragment_data,
+        last_calls,
         heap_total_words,
         old_heap_words,
         links,
@@ -161,6 +207,8 @@ fn parse_proc_body<'a>(
         old_heap_unused,
         bin_vheap,
         old_bin_vheap,
+        bin_vheap_unused,
+        old_bin_vheap_unused,
     }
 }
 
@@ -175,6 +223,30 @@ fn parse_process_state(s: &str) -> ProcessState {
         "Suspended" => ProcessState::Suspended,
         "Garbing" => ProcessState::Garbing,
         "Exiting" => ProcessState::Exiting,
+        "Non Existing" => ProcessState::NonExisting,
+        "Undefined" => ProcessState::Undefined,
         other => ProcessState::Other(other.to_string()),
+    }
+}
+
+fn parse_vheap_unused(s: &str) -> Option<VHeapUnused> {
+    match s {
+        "overflow" => Some(VHeapUnused::Overflow),
+        other => other.parse().ok().map(VHeapUnused::Words),
+    }
+}
+
+fn parse_saved_calls_into<'a>(s: &'a str, out: &mut Vec<SavedCall<'a>>) {
+    for token in s.split_whitespace() {
+        let call = match token {
+            "send" => SavedCall::Send,
+            "'receive'" | "receive" => SavedCall::Receive,
+            "timeout" => SavedCall::Timeout,
+            other => match parse_mfa(other) {
+                Some(mfa) => SavedCall::Mfa(mfa),
+                None => SavedCall::Other(other),
+            },
+        };
+        out.push(call);
     }
 }

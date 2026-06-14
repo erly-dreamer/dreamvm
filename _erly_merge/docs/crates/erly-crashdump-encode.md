@@ -56,9 +56,9 @@ A single crate exposing one entry point `encode` that renders a
 
 ```text
 /// Encode a `CrashDump` to the OTP `erl_crash.dump` text format.
-/// Begins with `=erl_crash_dump:0.5` and ends with `=end` unless the
-/// source dump is flagged truncated. Never panics; total over any
-/// `CrashDump`.
+/// Begins with `=erl_crash_dump:<version>` from the source dump and
+/// ends with `=end` unless the source dump is flagged truncated. Never
+/// panics; total over any `CrashDump`.
 pub fn encode(dump: &erly_crashdump::CrashDump<'_>) -> String;
 
 /// Encode raw bytes as a `=binary:<HexAddr>` section body line
@@ -80,16 +80,19 @@ The encoder renders the high-value summary sections a crashing VM
 emits, in OTP's canonical order, with each section header and line
 shape cited to OTP source:
 
-- **`=erl_crash_dump:0.5`** header + `Slogan:` / `System version:` /
-  `Taints:` / `Atoms:` / `Calling Thread:` (erl_crash_dump.c
-  `erl_crash_dump_v`).
+- **`=erl_crash_dump:<version>`** header + `Slogan:` /
+  `System version:` / `Taints:` / `Atoms:` / `Calling Thread:`
+  (erl_crash_dump.c `erl_crash_dump_v`).
 - **`=memory`** typed keys (`total`, `processes`, `processes_used`,
   `system`, `atom`, `atom_used`, `binary`, `code`, `ets`) + the
   `other` tail (erl_alloc.c).
 - **`=proc:<Pid>`** body: `State:`, `Name:`, `Spawned as:`,
-  `Spawned by:`, `Message queue length:`, `Link list:`, `Reductions:`,
+  `Last scheduled in for:`, `Current call:`, `Spawned by:`,
+  `Message queue length:`, `Number of heap fragments:`,
+  `Heap fragment data:`, `Last calls:`, `Link list:`, `Reductions:`,
   `Stack+heap:`, `OldHeap:`, `Heap unused:`, `OldHeap unused:`,
-  `BinVHeap:`, `OldBinVHeap:`, `Memory:`, `Program counter:`,
+  `BinVHeap:`, `OldBinVHeap:`, `BinVHeap unused:`,
+  `OldBinVHeap unused:`, `Memory:`, `Program counter:`,
   `Internal State:` (break.c).
 - **`=port:<Id>`** body: `State:`, `Connected:`, `Links:`,
   `Task Flags:`, `Slot:`, `Monitors:`, `Suspended:`, `Registered as:`,
@@ -106,7 +109,8 @@ shape cited to OTP source:
 - **Distribution**: `=node:<Name>`, `=visible_node:<Name>`,
   `=hidden_node:<Name>`, `=not_connected:<Name>`, or the
   `=no_distribution` sentinel (dist.c).
-- **`=loaded_modules`** totals + per-module `=mod:<Name>` (break.c).
+- **`=loaded_modules`** `Current code:` / `Old code:` totals +
+  per-module `=mod:<Name>` (break.c).
 - **`=atoms`** one atom per line (erl_crash_dump.c).
   Atom names that would otherwise be parsed as section headers, or
   names that already begin with a quote, get the single-quote marker

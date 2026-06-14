@@ -86,6 +86,12 @@ section's payload is base64-decoded into `BinaryData::data` so
 consumers see the original bytes; the `=literals` section is
 parsed into a `LiteralArea` of typed heap entries.
 
+The parser accepts crash dump format versions up to `0.5`, the
+current OTP-emitted version and the maximum accepted by
+`crashdump_viewer`. Newer versions return
+`CrashDumpError::UnsupportedVersion` so future grammar drift is
+not silently accepted.
+
 The returned `CrashDump<'a>` borrows from `bytes` to keep the
 allocation profile flat; consumers wanting an owned value
 clone individual fields. This matches the `erly_beam_format::
@@ -149,8 +155,8 @@ impl<'a> CrashDump<'a> {
     pub fn iter_proc_messages<F: FnMut(ProcessMessages, Vec<ParseWarning>)>(&self, f: F);
     pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<(ProcessDictionary, Vec<ParseWarning>)>;
     pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary, Vec<ParseWarning>)>(&self, f: F);
-    pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry>;
-    pub fn parse_literals(&self) -> Option<LiteralArea>;
+    pub fn parse_persistent_terms(&self) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>);
+    pub fn parse_literals(&self) -> Option<(LiteralArea, Vec<ParseWarning>)>;
     pub fn parse_binary(&self, addr_str: &str) -> Option<(Option<BinaryData>, Vec<ParseWarning>)>;
     pub fn iter_binaries<F: FnMut(Option<BinaryData>, Vec<ParseWarning>)>(&self, f: F);
     pub fn load_all_terms(&mut self);
@@ -175,6 +181,10 @@ impl<'a> CrashDump<'a> {
 }
 
 pub struct CrashDumpHeader {
+    /// Crash dump format version from the `=erl_crash_dump:<version>`
+    /// section tag. Versions newer than 0.5 are rejected, matching
+    /// `crashdump_viewer`'s maximum-version check.
+    pub dump_version: String,
     /// Creation time, as the literal string the emulator wrote
     /// (e.g. "Thu Sep 25 14:23:11 2025"). Format varies across
     /// OTP versions; the parser carries it verbatim.
@@ -215,9 +225,13 @@ pub struct LoadedModulesSummary {
     /// only `current` when it is the lone version.
     pub modules: Vec<LoadedModuleEntry>,
     /// Total bytes attributed to loaded code, as reported by
-    /// the emulator's summary line. Distinct from the sum of
-    /// per-module sizes (which may differ due to alignment).
+    /// the emulator's `Current code:` summary line. Distinct
+    /// from the sum of per-module sizes (which may differ due
+    /// to alignment).
     pub total_bytes: u64,
+    /// Total bytes attributed to retained old code from the
+    /// emulator's `Old code:` summary line.
+    pub old_total_bytes: Option<u64>,
 }
 
 pub struct LoadedModuleEntry {
@@ -249,7 +263,17 @@ pub struct ProcessEntry<'a> {
     pub registered_name: Option<erly_symbols::Atom>,
     pub state: ProcessState,
     pub spawned_as: Option<MfaArgs<'a>>,
+    /// Current function when OTP emits `Last scheduled in for:`.
+    pub last_scheduled_in_for: Option<MfaArgs<'a>>,
+    /// Current function when OTP emits `Current call:`.
+    pub current_call: Option<MfaArgs<'a>>,
     pub message_queue_length: u32,
+    /// Number of heap fragments from `Number of heap fragments:`.
+    pub heap_fragment_count: Option<u64>,
+    /// Total heap-fragment data words from `Heap fragment data:`.
+    pub heap_fragment_data: Option<u64>,
+    /// Saved calls from `Last calls:`, in the order OTP emitted them.
+    pub last_calls: Vec<SavedCall<'a>>,
     /// Total heap words (stack + heap combined; OTP emits `Stack+heap`).
     pub heap_total_words: u64,
     pub old_heap_words: Option<u64>,
@@ -279,6 +303,23 @@ pub struct ProcessEntry<'a> {
     pub bin_vheap: Option<u64>,
     /// Old virtual heap size for off-heap binaries (from `OldBinVHeap:`).
     pub old_bin_vheap: Option<u64>,
+    /// Unused virtual heap size for off-heap binaries.
+    pub bin_vheap_unused: Option<VHeapUnused>,
+    /// Unused old virtual heap size for off-heap binaries.
+    pub old_bin_vheap_unused: Option<VHeapUnused>,
+}
+
+pub enum VHeapUnused {
+    Words(u64),
+    Overflow,
+}
+
+pub enum SavedCall<'a> {
+    Send,
+    Receive,
+    Timeout,
+    Mfa(MfaArgs<'a>),
+    Other(&'a str),
 }
 
 pub struct PortSummary<'a> {
@@ -459,6 +500,8 @@ pub enum ProcessState {
     Suspended,
     Garbing,
     Exiting,
+    NonExisting,
+    Undefined,
     /// Verbatim string for shapes the parser does not classify.
     Other(String),
 }
@@ -679,7 +722,7 @@ the header.
   `SectionIndex`, and their nested types implemented.
 - `from_bytes` implemented; total over input shape; returns
   `Result`; never panics on user input.
-- `CrashDumpError` with all five variants reachable via unit
+- `CrashDumpError` with all variants reachable via unit
   tests.
 - Real-fixture corpus: at minimum three committed
   crash dump fixtures under

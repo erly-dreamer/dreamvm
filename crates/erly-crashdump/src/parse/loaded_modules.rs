@@ -19,6 +19,7 @@ pub fn parse_loaded_modules(
     warnings: &mut Vec<ParseWarning>,
 ) -> LoadedModulesSummary {
     let mut total_bytes: u64 = 0;
+    let mut old_total_bytes: Option<u64> = None;
 
     if let Some(section) = sections.iter().find(|s| s.tag == "loaded_modules") {
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
@@ -35,6 +36,14 @@ pub fn parse_loaded_modules(
                     "Current code",
                     warnings,
                 );
+            } else if let Some(val) = line.strip_prefix("Old code: ") {
+                old_total_bytes = Some(parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::LoadedModule,
+                    line_idx as u32,
+                    "Old code",
+                    warnings,
+                ));
             }
         }
     }
@@ -97,5 +106,6 @@ pub fn parse_loaded_modules(
     LoadedModulesSummary {
         modules,
         total_bytes,
+        old_total_bytes,
     }
 }

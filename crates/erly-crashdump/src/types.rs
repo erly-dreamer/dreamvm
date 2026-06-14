@@ -587,7 +587,8 @@ impl<'a> CrashDump<'a> {
     /// on large dumps.
     ///
     /// **Scope**: the index scans only bare `A<hex_len>:<name>` tokens.
-    /// False positives (reported, not present) are possible by design.
+    /// False positives (reported present but actually absent) are
+    /// possible by design.
     /// For atoms appearing as `A` tokens there are no false negatives;
     /// atoms occurring only inside `E`/`D` encoded payloads or `S`
     /// info-string fields are outside the index's scope and may not
@@ -714,6 +715,10 @@ use crate::index::AtomHints;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct CrashDumpHeader {
+    /// Crash dump format version from the `=erl_crash_dump:<version>`
+    /// section tag. The parser accepts versions up to 0.5, matching
+    /// OTP's `crashdump_viewer` maximum-version check.
+    pub dump_version: String,
     /// Creation time as the literal string the emulator wrote
     /// (e.g. "Thu Sep 25 14:23:11 2025"). Format varies across OTP
     /// versions; the parser carries it verbatim.
@@ -752,9 +757,12 @@ pub struct LoadedModulesSummary {
     /// One entry per loaded module.
     pub modules: Vec<LoadedModuleEntry>,
     /// Total bytes attributed to loaded code as reported by the
-    /// emulator's summary line. May differ from the sum of per-module
-    /// sizes due to alignment.
+    /// emulator's `Current code:` summary line. May differ from the sum
+    /// of per-module sizes due to alignment.
     pub total_bytes: u64,
+    /// Total bytes attributed to retained old code from the
+    /// `Old code:` summary line. `None` when the line is absent.
+    pub old_total_bytes: Option<u64>,
 }
 
 /// A single loaded-module entry from a `=mod:Name` section.
@@ -807,8 +815,18 @@ pub struct ProcessEntry<'a> {
     pub state: ProcessState,
     /// MFA the process was spawned as, when present.
     pub spawned_as: Option<MfaArgs<'a>>,
+    /// Current function when OTP emits `Last scheduled in for:`.
+    pub last_scheduled_in_for: Option<MfaArgs<'a>>,
+    /// Current function when OTP emits `Current call:`.
+    pub current_call: Option<MfaArgs<'a>>,
     /// Length of the process message queue at crash time.
     pub message_queue_length: u32,
+    /// Number of heap fragments from `Number of heap fragments:`.
+    pub heap_fragment_count: Option<u64>,
+    /// Total heap-fragment data words from `Heap fragment data:`.
+    pub heap_fragment_data: Option<u64>,
+    /// Saved calls from `Last calls:`, in the order OTP emitted them.
+    pub last_calls: Vec<SavedCall<'a>>,
     /// Total heap words (stack + heap combined) at crash time.
     pub heap_total_words: u64,
     /// Old heap words, when the process had an old heap.
@@ -839,6 +857,37 @@ pub struct ProcessEntry<'a> {
     pub bin_vheap: Option<u64>,
     /// Old virtual heap size for off-heap binaries (from `OldBinVHeap:`).
     pub old_bin_vheap: Option<u64>,
+    /// Unused virtual heap size for off-heap binaries.
+    pub bin_vheap_unused: Option<VHeapUnused>,
+    /// Unused old virtual heap size for off-heap binaries.
+    pub old_bin_vheap_unused: Option<VHeapUnused>,
+}
+
+/// Binary virtual-heap unused value from process sections.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VHeapUnused {
+    /// Numeric unused word count.
+    Words(u64),
+    /// OTP emitted the `overflow` sentinel.
+    Overflow,
+}
+
+/// One saved-call entry from a process `Last calls:` field.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
+#[derive(Debug)]
+pub enum SavedCall<'a> {
+    /// Built-in send pseudo-call.
+    Send,
+    /// Built-in receive pseudo-call.
+    Receive,
+    /// Built-in timeout pseudo-call.
+    Timeout,
+    /// Module/function/arity call entry.
+    Mfa(MfaArgs<'a>),
+    /// Verbatim unclassified entry.
+    Other(&'a str),
 }
 
 /// Summary of all port sections (`=port:Id`).
@@ -1006,6 +1055,10 @@ pub enum ProcessState {
     Garbing,
     /// Process is in the exiting state.
     Exiting,
+    /// OTP's `Non Existing` sentinel for an `am_free` process.
+    NonExisting,
+    /// OTP's `Undefined` sentinel for an unclassified process state.
+    Undefined,
     /// Verbatim string for states the parser does not classify.
     Other(String),
 }

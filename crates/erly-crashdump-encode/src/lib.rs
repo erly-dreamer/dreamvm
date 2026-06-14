@@ -69,18 +69,19 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use erly_crashdump::{
-    CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgsKind, PortEntry, PortFlag,
-    PortState, ProcessEntry, ProcessState,
+    CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind, PortEntry,
+    PortFlag, PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
 };
 use erly_symbols::{MonitorTarget, Pid, Port};
 
 /// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
 ///
-/// The output begins with the `=erl_crash_dump:0.5` header line (per
-/// `erl_crash_dump.c:566`) and ends with the `=end` marker (per
-/// `erl_crash_dump.c:693`) whenever the source dump is not flagged
-/// truncated; a [`CrashDump::is_truncated`] dump is rendered without
-/// the `=end` marker so the round-trip preserves the truncation bit.
+/// The output begins with the source dump's `=erl_crash_dump:<version>`
+/// header line (per `erl_crash_dump.c:566`) and ends with the `=end`
+/// marker (per `erl_crash_dump.c:693`) whenever the source dump is not
+/// flagged truncated; a [`CrashDump::is_truncated`] dump is rendered
+/// without the `=end` marker so the round-trip preserves the truncation
+/// bit.
 ///
 /// Sections are emitted in OTP's canonical order: header, memory,
 /// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`), per-ETS-table
@@ -123,14 +124,14 @@ pub fn encode(dump: &CrashDump<'_>) -> String {
 /// Encode the `=erl_crash_dump` header section.
 ///
 /// Mirrors `erl_crash_dump.c::erl_crash_dump_v`: the version line carries
-/// the creation timestamp on its tail (`=erl_crash_dump:0.5\n<ctime>`),
+/// the creation timestamp on its tail (`=erl_crash_dump:<version>\n<ctime>`),
 /// then `Slogan:` (593), `System version:` (597), `Taints:` (600),
 /// `Atoms:` (602), and `Calling Thread:` (606).
 fn encode_header(out: &mut String, dump: &CrashDump<'_>) {
     let h = &dump.header;
     // Header tag + creation time. OTP emits `=erl_crash_dump:0.5\n`
     // immediately followed by ctime() output (which itself ends in `\n`).
-    out.push_str("=erl_crash_dump:0.5\n");
+    let _ = writeln!(out, "=erl_crash_dump:{}", h.dump_version);
     out.push_str(&h.created);
     out.push('\n');
     // Slogan may be multi-line; the reader rejoins continuation lines.
@@ -173,12 +174,15 @@ fn encode_memory(out: &mut String, mem: &MemoryInfo) {
 /// Encode one `=proc:<Pid>` section.
 ///
 /// Header `=proc:%T` (break.c:247). Body lines per break.c: `State:`
-/// (250), `Name:` (285), `Spawned as:` (290), `Spawned by:` (307),
-/// `Message queue length:` (317), `Link list:` (372), `Reductions:`
-/// (390), `Stack+heap:` (392), `OldHeap:` (393), `Heap unused:` (395),
+/// (250), `Name:` (285), `Spawned as:` (290), `Last scheduled in for:`
+/// / `Current call:` (295-305), `Spawned by:` (307),
+/// `Message queue length:` (317), heap-fragment lines (340-342),
+/// `Last calls:` (348-367), `Link list:` (372), `Reductions:` (390),
+/// `Stack+heap:` (392), `OldHeap:` (393), `Heap unused:` (395),
 /// `OldHeap unused:` (396), `BinVHeap:` (398), `OldBinVHeap:` (399),
-/// `Memory:` (408), `Internal State:` (423). The reader keys off the
-/// exact `Key: Value` text, so the spelling here is load-bearing.
+/// binary-vheap-unused lines (400-407), `Memory:` (408),
+/// `Internal State:` (423). The reader keys off the exact `Key: Value`
+/// text, so the spelling here is load-bearing.
 fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     let _ = writeln!(out, "=proc:{}", fmt_pid(&proc.pid));
     let _ = writeln!(out, "State: {}", fmt_process_state(&proc.state));
@@ -186,24 +190,33 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
         let _ = writeln!(out, "Name: {}", name.as_str());
     }
     if let Some(mfa) = &proc.spawned_as {
-        let args = match &mfa.args {
-            // OTP emits `mod:fun/arity` (break.c:290 `%T:%T/%bpu`); the
-            // reader's `parse_mfa` recovers `Arity` from `/N`.
-            MfaArgsKind::Arity(n) => format!("/{n}"),
-            MfaArgsKind::Source(s) => (*s).to_string(),
-        };
-        let _ = writeln!(
-            out,
-            "Spawned as: {}:{}{}",
-            mfa.module.as_str(),
-            mfa.function.as_str(),
-            args
-        );
+        let _ = writeln!(out, "Spawned as: {}", fmt_mfa(mfa));
+    }
+    if let Some(mfa) = &proc.last_scheduled_in_for {
+        let _ = writeln!(out, "Last scheduled in for: {}", fmt_mfa(mfa));
+    }
+    if let Some(mfa) = &proc.current_call {
+        let _ = writeln!(out, "Current call: {}", fmt_mfa(mfa));
     }
     if let Some(spawned_by) = &proc.spawned_by {
         let _ = writeln!(out, "Spawned by: {spawned_by}");
     }
     let _ = writeln!(out, "Message queue length: {}", proc.message_queue_length);
+    if let Some(count) = proc.heap_fragment_count {
+        let _ = writeln!(out, "Number of heap fragments: {count}");
+    }
+    if let Some(words) = proc.heap_fragment_data {
+        let _ = writeln!(out, "Heap fragment data: {words}");
+    }
+    if !proc.last_calls.is_empty() {
+        let calls = proc
+            .last_calls
+            .iter()
+            .map(fmt_saved_call)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(out, "Last calls: {calls}");
+    }
     encode_link_list(out, &proc.links, &proc.monitors);
     let _ = writeln!(out, "Reductions: {}", proc.reductions);
     let _ = writeln!(out, "Stack+heap: {}", proc.heap_total_words);
@@ -222,6 +235,12 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     if let Some(v) = proc.old_bin_vheap {
         let _ = writeln!(out, "OldBinVHeap: {v}");
     }
+    if let Some(unused) = proc.bin_vheap_unused {
+        let _ = writeln!(out, "BinVHeap unused: {}", fmt_vheap_unused(unused));
+    }
+    if let Some(unused) = proc.old_bin_vheap_unused {
+        let _ = writeln!(out, "OldBinVHeap unused: {}", fmt_vheap_unused(unused));
+    }
     if let Some(mem) = proc.memory_bytes {
         let _ = writeln!(out, "Memory: {mem}");
     }
@@ -230,6 +249,33 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     }
     if let Some(internal) = &proc.internal_state {
         let _ = writeln!(out, "Internal State: {internal}");
+    }
+}
+
+fn fmt_mfa(mfa: &MfaArgs<'_>) -> String {
+    let args = match &mfa.args {
+        // OTP emits `mod:fun/arity`; the reader's `parse_mfa` recovers
+        // `Arity` from `/N`.
+        MfaArgsKind::Arity(n) => format!("/{n}"),
+        MfaArgsKind::Source(s) => (*s).to_string(),
+    };
+    format!("{}:{}{}", mfa.module.as_str(), mfa.function.as_str(), args)
+}
+
+fn fmt_saved_call(call: &SavedCall<'_>) -> String {
+    match call {
+        SavedCall::Send => "send".to_string(),
+        SavedCall::Receive => "'receive'".to_string(),
+        SavedCall::Timeout => "timeout".to_string(),
+        SavedCall::Mfa(mfa) => fmt_mfa(mfa),
+        SavedCall::Other(s) => (*s).to_string(),
+    }
+}
+
+fn fmt_vheap_unused(unused: VHeapUnused) -> String {
+    match unused {
+        VHeapUnused::Words(words) => words.to_string(),
+        VHeapUnused::Overflow => "overflow".to_string(),
     }
 }
 
@@ -490,6 +536,9 @@ fn encode_loaded_modules(out: &mut String, dump: &CrashDump<'_>) {
     let lm = &dump.loaded_modules;
     out.push_str("=loaded_modules\n");
     let _ = writeln!(out, "Current code: {}", lm.total_bytes);
+    if let Some(old) = lm.old_total_bytes {
+        let _ = writeln!(out, "Old code: {old}");
+    }
     for module in &lm.modules {
         encode_module(out, module);
     }
@@ -560,6 +609,8 @@ fn fmt_process_state(state: &ProcessState) -> String {
         ProcessState::Suspended => "Suspended".to_string(),
         ProcessState::Garbing => "Garbing".to_string(),
         ProcessState::Exiting => "Exiting".to_string(),
+        ProcessState::NonExisting => "Non Existing".to_string(),
+        ProcessState::Undefined => "Undefined".to_string(),
         ProcessState::Other(s) => s.clone(),
     }
 }
