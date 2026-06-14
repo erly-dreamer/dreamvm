@@ -13,15 +13,21 @@ use num_bigint::BigInt as NumBigInt;
 
 /// Walk a proper-list `Term` into a `Vec<Term>`, returning `None` if the
 /// term is not a proper list (including if the tail is not `Nil`).
+///
+/// Walks the cons spine by *borrow* (`view()`), cloning only each head
+/// element into the returned `Vec`. The earlier shape cloned the entire
+/// spine up front (`list.clone()`, O(n) cons-cell allocations) and then
+/// destructured the clones; that whole-spine allocation is gone now -- the
+/// returned `Vec` still owns cloned elements (unavoidable when the caller
+/// borrows the input), but no intermediate cons cells are allocated.
 pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
     let mut acc = Vec::new();
-    let mut cur: Term = list.clone();
+    let mut cur: &Term = list;
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Some(acc),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                acc.push(head);
+        match cur.view() {
+            ReprView::Nil => return Some(acc),
+            ReprView::Cons(head, tail) => {
+                acc.push(head.clone());
                 cur = tail;
             }
             _ => return None,

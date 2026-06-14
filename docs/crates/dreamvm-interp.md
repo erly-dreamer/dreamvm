@@ -618,6 +618,36 @@ here), still ~5x. The unconditional per-call `target_module` / `target_function`
 the not-dispatched (autoload / undef) path -- the dispatched fast path now pays
 no clone.
 
+### Intra-module throughput -- cons-spine clone elimination (landed)
+
+The post-O(1)-call re-probe (`docs/process/rebar3-empirical-investigation.md`)
+named intra-module opcode throughput as the next dominant lever and profiled
+two sub-levers. One landed:
+
+- **`term_to_vec` no-clone walk (landed).** `dreamvm-bif-lists`'s
+  `term_to_vec` helper -- the spine-to-`Vec` collector behind ~30 list BIFs
+  (`append/2`, `flatten`, `keysort`, `usort`, the `key`/`sort`/`search`
+  families) -- used to clone the entire cons spine up front
+  (`let mut cur: Term = list.clone()`, O(n) cons-cell allocations) and then
+  destructure the clones. It now walks the spine by *borrow* via `view()`,
+  cloning only each head element into the returned `Vec`; the intermediate
+  spine allocation is gone. Isolated microbench (10k-element list,
+  `std::time`): **~2.4x** (10.9 -> 4.5 ns/elem). Behaviour is identical -- the
+  returned `Vec` owns the same cloned elements; the lists-BIF + full workspace
+  suites stay green. `reverse/1`, `reverse/2`, and `append/1` already took
+  `Term` by value and consumed via `into_repr_owned`, so they carried no spine
+  clone to remove.
+
+- **`eval_operand` bounds-check (investigated, kept safe).** The per-read
+  `idx < x_regs.len()` check is *not* the lever: a safe `.get()`-fusion
+  rewrite measured ~0% (within noise) on the dispatch (factorial) and fib(25)
+  benches -- LLVM already elides the redundant index panic-check. An `unsafe
+  get_unchecked` path cannot meet ADR 0009's >=20%-on-a-realistic-workload bar
+  (the safe fusion proved removing the remaining single, well-predicted compare
+  buys nothing), so the bounds check stays safe. The residual intra-module gap
+  is the 457-arm dispatch `match` plus per-opcode `Term::clone`, not the
+  operand read.
+
 ## Test strategy
 
 - **Real fixtures:** the bytecode-execution tests run committed `.beam`

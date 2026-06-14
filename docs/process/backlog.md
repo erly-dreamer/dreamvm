@@ -634,15 +634,19 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   oracle suites green). **Re-measured post-win (2026-06-13):** rebar3 version
   90s -> 12s (~7.5x), Elixir `IO.puts(:ok)` COMPLETES (was OOM at 3G; now
   11.2s). Both still ~60-80x behind C BEAM. **Next dominant lever: intra-module
-  opcode throughput.** Profiled: (1) cons-spine clone O(n) -- `term_to_vec`
-  clones the list before destructuring (`construction.rs:18`: `list.clone()`);
-  fix: take `Term` by move. (2) `eval_operand` bounds check per register read.
-  fib(35) baseline: DREAM 3.1s / C BEAM 0.15s (~20x raw compute gap). The hot
-  workload is `erl_scan`/`erl_parse` during `.app` file parsing (687KB
-  `erl_parse.beam`); largest single intra-module gap: 0.75s in `erl_scan`
-  between two cross-module dispatch events. See
-  `docs/process/rebar3-empirical-investigation.md` POST-O(1)-WIN section for
-  full profile.
+  opcode throughput.** Two profiled sub-levers attacked (2026-06-13):
+  (1) cons-spine clone O(n) -- LANDED: `term_to_vec` now walks the spine by
+  borrow (`view()`) instead of cloning it up front; ~2.4x isolated
+  (10.9 -> 4.5 ns/elem, 10k-element list); behaviour identical, suites green.
+  (2) `eval_operand` bounds check -- CLOSED (kept safe): the safe `.get()`
+  fusion measured ~0% (LLVM already elides the redundant index check) and an
+  `unsafe get_unchecked` cannot meet ADR 0009's >=20% bar, so the check stays.
+  **Remaining:** the 457-arm dispatch `match` + per-opcode `Term::clone`
+  (fib(35): DREAM ~2.9s / C BEAM 0.15s, ~20x raw compute gap). Hot workload is
+  `erl_scan`/`erl_parse` during `.app` file parsing (687KB `erl_parse.beam`);
+  largest single intra-module gap: 0.75s in `erl_scan` between two cross-module
+  dispatch events. See `docs/process/rebar3-empirical-investigation.md`
+  POST-O(1)-WIN section for the full profile + landed sub-levers.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity

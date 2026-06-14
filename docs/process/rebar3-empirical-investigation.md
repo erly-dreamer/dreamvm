@@ -134,10 +134,10 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
      rebuilds the entire cons spine (O(n) allocation): `clone_word` at
      `tagged.rs:715-731` walks the spine collecting heads and calls `cons_alloc`
      per element. `lists:reverse/1` (1,649 cross-module calls) and
-     `term_to_vec` (called by most list BIFs, including `lists:reverse` itself
-     at `construction.rs:18`: `let mut cur: Term = list.clone()`) each trigger
-     a full spine clone. Under the default slab-pool cons allocator this is
-     fast per-cell but still O(n) allocations.
+     `term_to_vec` (called by most list BIFs) used to each trigger a full spine
+     clone. The `term_to_vec` clone was eliminated (2026-06-13 -- see the LANDED
+     sub-lever below; it now walks by borrow); the remaining `Term::clone()`
+     spine cost is the residual `clone_word` path that other sites still hit.
 
   3. **`erl_scan`/`erl_parse` are the hot workload.** rebar3 loads ~32+
      dependency `.app` files; each goes through
@@ -150,24 +150,35 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
   **NEXT DOMINANT LEVER: intra-module interpreter throughput.** The call
   resolution win addressed the per-callsite overhead for cross-module calls;
   the next 10x must come from the intra-module opcode loop itself. Two concrete
-  sub-levers:
+  sub-levers were profiled and attacked (2026-06-13):
 
-  - **Eval_operand elision.** `eval_operand` clones the `Term` and does a
-    bounds check on every register read. For immediates (small integers, atoms
-    -- the common case in `erl_scan`/`erl_anno`), `Term::clone()` is a word
-    copy, but the bounds check is still a branch. An `unsafe` fast path
-    gated behind ADR 0009 (>=20% criterion gate) could eliminate the check for
-    known-valid IPs.
+  - **Cons-clone O(n) elimination -- LANDED.** `term_to_vec`
+    (`construction.rs`, called by ~30 list BIFs including `append/2`,
+    `flatten/1`, `keysort`, `usort`) used to clone the whole cons spine
+    (`let mut cur: Term = list.clone()`, O(n) cons-cell allocations) and then
+    destructure the clones. It now walks the spine by *borrow* (`view()`),
+    cloning only each head element into the returned `Vec` -- the intermediate
+    spine allocation is gone. Measured isolated speedup: **2.4x** (10.9 ->
+    4.5 ns/elem on a 10k-element list, std::time microbench, two runs 2.35x /
+    2.41x). Behaviour identical (the returned `Vec` owns the same cloned
+    elements); the full lists-BIF + workspace suites stay green. The
+    `reverse/1`, `reverse/2`, and `append/1` helpers already took `Term` by
+    value and consumed via `into_repr_owned` (no spine clone), so they needed
+    no change.
 
-  - **Cons-clone O(n) elimination.** `term_to_vec` immediately clones the
-    list (`list.clone()`) then destructs it. Passing the list by destructuring
-    (iterating `into_repr_owned` without cloning) would eliminate the O(n)
-    allocation. Backlog: `term_to_vec` should take `Term` by value (move), not
-    `&Term` (clone). Similarly `lists:reverse` could avoid rebuilding the spine
-    on the clone by operating on a raw iterator.
-
-  See backlog entry: "interp: intra-module throughput (cons-clone + eval_operand
-  fast path)" for the sequencing.
+  - **Eval_operand bounds-check elision -- INVESTIGATED, KEPT SAFE.**
+    `eval_operand` does an `idx < x_regs.len()` bounds check on every register
+    read. Two findings: (1) the safe `.get()`-fusion rewrite (one comparison
+    instead of guard + indexing panic-check) measured **~0% / within noise**
+    on the dispatch (factorial20/factorial5) and fib(25) benches -- LLVM
+    already elides the redundant index check. (2) An `unsafe get_unchecked`
+    fast path cannot meet ADR 0009's >=20%-on-a-realistic-workload bar: the
+    remaining single, well-predicted bounds compare is not the bottleneck (the
+    safe fusion already proved removing it buys nothing). The `x_regs` file
+    only ever grows from `X_REG_COUNT = 1024`, so the invariant *would* hold,
+    but the win does not exist -- so the check stays safe per ADR 0009. The
+    intra-module gap is dominated by the 457-arm dispatch `match` + per-opcode
+    `Term::clone`, not the operand bounds check; that is the next probe.
 
 ---
 

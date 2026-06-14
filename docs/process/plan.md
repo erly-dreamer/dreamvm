@@ -369,6 +369,13 @@ The *Now*-adjacent slice behind the two keystones; full detail in
    (lazy `(name,arity)->entry_ip` cache) made it O(1) -- ~10x per-call drop
    on a 200-fn module, the lever for the rebar3/Elixir-boot call storm
    (CB-3 in `backlog.md`). Does not move fib (intra-module `op_call`).
+   **Intra-module cons-clone sub-lever LANDED (2026-06-13):** `term_to_vec`
+   (the spine-to-`Vec` collector behind ~30 list BIFs) walked by clone-then-
+   destructure; now walks by borrow (`view()`), ~2.4x isolated. The companion
+   `eval_operand` bounds-check sub-lever was investigated and kept safe (the
+   safe `.get()` fusion measured ~0%; `unsafe` cannot meet ADR 0009's >=20%
+   bar). Remaining intra-module lever: the 457-arm dispatch `match` +
+   per-opcode `Term::clone`. See `rebar3-empirical-investigation.md`.
 2. **Scheduler/spawn + mailbox/messaging levers** for ring (~95x) and
    gen_server (~19x); fix the closure-spawn-child scheduling bug
    (`unlink_ack_protocol_passes`); land cross-table mid-flight migration
