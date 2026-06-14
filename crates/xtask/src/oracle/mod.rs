@@ -30,6 +30,19 @@
 //!     `Fixture:Function(Args)`, authoring every `expected_value` /
 //!     `expected_reason` from OTP's actual output on the actual committed
 //!     bytecode.
+//!   - `gen-crypto-oracle`    (crypto_oracle.toml) -- drives every
+//!     `crypto:hash/2`, `crypto:hash_xof/3`, `crypto:mac/4` entry through `erl
+//!     -noshell` and hex-encodes OTP's actual digest / MAC. Two curated
+//!     carve-outs: the `sha1` alias entries drive OTP with the canonical `sha`
+//!     atom (DREAM-additive alias), and `hash_notsup_unknown_atom` pins DREAM's
+//!     `error:notsup` (OTP raises `error:badarg`).
+//!   - `gen-lists-oracle`     (lists_oracle.toml) -- drives `apply(lists, 'F',
+//!     [Args])` per entry; authors every non-HO `expected_value` (via the
+//!     shared `dream_oracle_fmt:fmt/1`) and cross-checks each exception
+//!     class + reason from OTP. The 10 `ho_only = true` entries are the curated
+//!     carve-out (their `fun` argument is not stored in the TOML, so the generic
+//!     `apply` path cannot reconstruct the call -- they are read through
+//!     verbatim until the interp-driven HO harness lands).
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
 //!
@@ -40,8 +53,15 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   crypto, lists, maps, zlib, counters, process, mailbox, gc,
-//!   persistent_term, code_server, ets, pg, application, logger, jiffy.
+//!   maps, zlib, counters, process, mailbox, gc, persistent_term, code_server,
+//!   ets, pg, application, logger, jiffy.
+//!
+//!   `maps` is the next conversion target but is blocked on a harness change:
+//!   its inputs are NOT in the TOML (`args = []`); the consuming test
+//!   constructs each map keyed by an `oracle_tag` (e.g. `map_arg_three`), so a
+//!   TOML-only regenerator cannot reconstruct the call. Closing it needs the
+//!   tag -> input mapping driven through OTP (the same interp-driven HO harness
+//!   residual the lists `ho_only` entries and the backlog already track).
 //!
 //!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
 //!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
@@ -52,7 +72,8 @@
 //!   terms are compared via `dream_oracle_fmt:fmt/1` (numeric bytes) rather
 //!   than `~p` to avoid OTP's printable-string heuristic. The remaining
 //!   residual in the "Oracle regenerator project" backlog entry is the other
-//!   spot-check generators (crypto, lists, maps, etc.); jiffy is now resolved.
+//!   spot-check generators (maps + the runtime-shaped ones: zlib, counters,
+//!   process, mailbox, gc, etc.); jiffy, crypto, and lists are now resolved.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -95,6 +116,7 @@ pub(crate) use bif::verify_bif_oracle;
 pub use code_server::gen_code_server_oracle;
 pub use counters::gen_counters_oracle;
 pub use crypto::gen_crypto_oracle;
+pub(crate) use crypto::verify_crypto_oracle;
 pub use distribution::gen_distribution_oracle;
 pub use ets::gen_ets_oracle;
 pub use exception::gen_exception_oracle;
@@ -104,6 +126,7 @@ pub use interp::gen_interp_oracle;
 pub(crate) use interp::verify_interp_oracle;
 pub use jiffy::gen_jiffy_oracle;
 pub use lists::gen_lists_oracle;
+pub(crate) use lists::verify_lists_oracle;
 pub use logger::gen_logger_oracle;
 pub use mailbox::gen_mailbox_oracle;
 pub use maps::gen_maps_oracle;

@@ -114,14 +114,15 @@ numerically-equal `Int`/`Float` keep OTP's input-order representative.
 
 ## Test strategy
 
-- **Differential oracle**: `tests/oracles/lists_oracle.toml` is a
-  maintainer-curated set verified against OTP 29.0.1. The committed file is
-  the spine of `tests/oracle.rs`, which dispatches each non-HO entry through
-  `BifTable` and asserts DREAM matches the OTP-verified value (including
-  exception class + reason). `cargo xtask gen-lists-oracle` spot-checks
-  representative values, the `function_clause` error class (`last([])`,
-  `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`, `member`)
-  against live `erl`; it does not rewrite the TOML (see Oracle curation below).
+- **Differential oracle**: `tests/oracles/lists_oracle.toml` is a generated
+  set authored from OTP 29.0.1. The committed file is the spine of
+  `tests/oracle.rs`, which dispatches each non-HO entry through `BifTable` and
+  asserts DREAM matches the OTP-verified value (including exception class +
+  reason). `cargo xtask gen-lists-oracle` is a full regenerator: it drives
+  `apply(lists,'F',[Args])` per entry, authors every non-HO `expected_value`
+  from OTP's output (via the shared `dream_oracle_fmt:fmt/1`), and cross-checks
+  each exception class + reason. The aggregate `gen-all-oracles` sweep runs it
+  in verify-only mode (regenerate-in-memory + byte-compare, never write).
   Coverage: 38 non-HO BIFs, each with at least one happy-path entry plus
   error-path entries for the common cases. Cross-type numeric `==`/`=:=` --
   including the int/float representative-order behaviour of sort/merge -- is
@@ -133,14 +134,17 @@ numerically-equal `Int`/`Float` keep OTP's input-order representative.
   capability a layer-6 dev-dep cannot pull in without a cycle. The seven
   native HO BIFs are covered by `StubProcess` unit tests in `higher_order.rs`
   (happy paths + OTP error classes); a DREAM-executed HO oracle is the v0.6-IN
-  residual. In the interim `gen-lists-oracle` spot-checks the HO expected
-  values against pinned OTP.
-- **Oracle curation**: the oracle file is maintainer-curated and verified
-  against OTP, NOT auto-generated. `gen-lists-oracle` spot-checks live `erl`
-  rather than rewriting the TOML (the posture every oracle generator in
-  `crates/xtask/src/oracle/` takes). After an OTP bump, update the TOML and
-  its provenance block by hand, re-running the spot-checks to confirm the new
-  OTP still produces the committed values. See ADR 0008.
+  residual. The `ho_only` rows are the `curated` carve-out in the
+  `gen-lists-oracle` full regenerator: their `fun` argument is not stored in
+  the TOML, so the generic `apply(lists,'F',[Args])` drive cannot reconstruct
+  the call. They are read through verbatim until the interp-driven HO harness
+  lands.
+- **Oracle regeneration**: the oracle file is generated -- `gen-lists-oracle`
+  drives the pinned OTP over the whole input set and authors every non-HO value
+  from OTP's actual output (ADR 0008 amendment). After an OTP bump, re-run
+  `cargo xtask gen-lists-oracle` and bump `[provenance].generated_at`
+  deliberately. Captures are keyed positionally (the oracle has a few duplicate
+  `name`s with different args), not by name. See ADR 0008.
 - **Constructed-input tests**: type-error paths (`badarg`) for each BIF.
 - **Real fixtures**: integration via `ring.beam` and OTP-behaviour `.beam` files
   (these exercise `lists` indirectly).

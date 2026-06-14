@@ -1191,25 +1191,45 @@ direction already settled.
 
 ### Test-infra + oracle discipline (ADR 0008)
 
-- **Oracle regenerator project (PARTIAL -- exception + bif + interp done).**
-  Make the remaining Required-tier generators FULL regenerators driving OTP
-  over the entire committed input set (matching `gen-asn1-oracle`), with the
-  `curated = true` + `curated_reason` carve-out from ADR 0008's
-  Amendments for genuinely-non-reproducible entries.
+- **Oracle regenerator project (PARTIAL -- exception + bif + interp +
+  crypto + lists done).** Make the remaining Required-tier generators FULL
+  regenerators driving OTP over the entire committed input set (matching
+  `gen-asn1-oracle`), with the `curated = true` + `curated_reason`
+  carve-out from ADR 0008's Amendments for genuinely-non-reproducible
+  entries.
   - The `gen-exception-oracle` / `gen-bif-oracle` / `gen-interp-oracle`
     full regenerators have landed (the `curated = true` carve-out
     mechanism in `crates/xtask/src/oracle/exception.rs` is the template
     the remaining generators follow; the shared `compile_term_formatter`
     / `dream_oracle_fmt:fmt/1` keeps numeric / binary notation byte-stable
     + UTF-8-safe). They are verify-only in `gen-all-oracles`.
-  - REMAINING: the spot-check generators (crypto, lists, maps, zlib,
-    counters, process, mailbox, gc, persistent_term, code_server, ets,
-    pg, application, logger). Retro-tag the existing distribution
-    curated entries with `curated = true` + `curated_reason`. The
-    lists/maps HO oracle drivers have inert `args=[]` rows that need an
-    interp-driven harness to run an HO BIF end-to-end. The xtask oracle
-    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
-    regenerator-vs-spot-check inventory.
+  - RESOLVED (crypto): `gen-crypto-oracle` is now a full regenerator --
+    drives every `crypto:hash/2` / `hash_xof/3` / `mac/4` entry through
+    `erl -noshell` and hex-encodes OTP's actual digest / MAC. Two curated
+    carve-outs: the `sha1` alias entries drive OTP with the canonical
+    `sha` atom (DREAM-additive alias OTP rejects), and
+    `hash_notsup_unknown_atom` pins DREAM's `error:notsup` (OTP raises
+    `error:badarg`). Byte-stable (two runs = identical sha256); the
+    consuming oracle test passes against the regenerated fixture.
+  - RESOLVED (lists): `gen-lists-oracle` is now a full regenerator --
+    drives `apply(lists,'F',[Args])` per entry, authors every non-HO
+    `expected_value` via `dream_oracle_fmt:fmt/1`, and cross-checks each
+    exception class + reason against OTP. The 10 `ho_only` entries are the
+    curated carve-out (their `fun` is not stored in the TOML). Captures
+    are keyed *positionally*, not by name, because the committed oracle
+    has duplicate `name`s (two `append_2_basic` / `append_2_empty_left`
+    with different args). The only diff from the prior hand-curated file
+    is cosmetic spacing inside list literals (the values are byte-equal to
+    OTP's output). Byte-stable; consuming test passes.
+  - REMAINING: maps + the runtime-shaped spot-checkers (zlib, counters,
+    process, mailbox, gc, persistent_term, code_server, ets, pg,
+    application, logger). Retro-tag the existing distribution curated
+    entries with `curated = true` + `curated_reason`. The maps oracle (and
+    the lists `ho_only` rows) have inert `args=[]` inputs constructed in
+    the consuming test via `oracle_tag`; converting maps needs an
+    interp-driven harness that drives the tag -> input mapping through OTP.
+    The xtask oracle module doc (`crates/xtask/src/oracle/mod.rs`) carries
+    the live regenerator-vs-spot-check inventory.
   - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
     `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
     `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`

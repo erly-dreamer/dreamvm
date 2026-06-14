@@ -34,12 +34,22 @@
 //!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml)
 //!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml)
 //!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml)
-//!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml)
+//!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
+//!                             regenerator -- drives apply(lists,'F',[Args]) per
+//!                             entry. The aggregate sweep runs it in verify-only
+//!                             mode. The 10 ho_only entries are the curated
+//!                             carve-out -- their fun is not stored in the TOML)
 //!   dreamvm-bif-maps       -- gen-maps-oracle     (maps_oracle.toml)
 //!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml)
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
-//!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml)
+//!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml; full
+//!                             regenerator -- drives crypto:hash/2, hash_xof/3,
+//!                             mac/4 per entry and hex-encodes OTP's output. The
+//!                             aggregate sweep runs it in verify-only mode. Two
+//!                             curated carve-outs: the sha1 alias (driven via the
+//!                             canonical sha atom) + hash_notsup_unknown_atom
+//!                             (DREAM error:notsup vs OTP error:badarg))
 //!   dreamvm-bif-asn1       -- gen-asn1-oracle     (asn1_ber_oracle.toml;
 //!                             `gen-asn1-oracle` fully regenerates, but the
 //!                             aggregate sweep here runs it in verify-only mode
@@ -74,11 +84,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_crypto_oracle,
-    gen_ets_oracle, gen_gc_oracle, gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle,
-    gen_mailbox_oracle, gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle,
-    gen_process_oracle, gen_zlib_oracle, verify_asn1_oracle, verify_bif_oracle,
-    verify_exception_oracle, verify_interp_oracle,
+    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
+    gen_gc_oracle, gen_jiffy_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
+    verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle,
+    verify_interp_oracle, verify_lists_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -122,7 +132,11 @@ pub fn gen_all_oracles() -> Result<(), String> {
         ("gen-process-oracle", "dreamvm-process", gen_process_oracle),
         ("gen-mailbox-oracle", "dreamvm-mailbox", gen_mailbox_oracle),
         ("gen-gc-oracle", "dreamvm-sched", gen_gc_oracle),
-        ("gen-lists-oracle", "dreamvm-bif-lists", gen_lists_oracle),
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // apply(lists,'F',[Args])) and compares byte-for-byte, never writes, so
+        // the aggregate sweep does not dirty the worktree. `gen-lists-oracle`
+        // remains the real (writing) regenerator.
+        ("gen-lists-oracle", "dreamvm-bif-lists", verify_lists_oracle),
         ("gen-maps-oracle", "dreamvm-bif-maps", gen_maps_oracle),
         (
             "gen-persistent-term-oracle",
@@ -135,7 +149,15 @@ pub fn gen_all_oracles() -> Result<(), String> {
             gen_code_server_oracle,
         ),
         ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
-        ("gen-crypto-oracle", "dreamvm-bif-crypto", gen_crypto_oracle),
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // crypto:hash/mac/hash_xof call) and compares byte-for-byte, never
+        // writes, so the aggregate sweep does not dirty the worktree.
+        // `gen-crypto-oracle` remains the real (writing) regenerator.
+        (
+            "gen-crypto-oracle",
+            "dreamvm-bif-crypto",
+            verify_crypto_oracle,
+        ),
         // verify-only: regenerates in memory and compares, never writes, so
         // the aggregate sweep does not dirty the worktree (the other
         // generators are already read-only spot-checks). `gen-asn1-oracle`

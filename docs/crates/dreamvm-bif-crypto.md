@@ -667,12 +667,15 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
 ## Test strategy
 
 - **Differential oracle (ADR 0008)**: `tests/oracles/crypto_oracle.toml` is a
-  maintainer-curated known-answer set verified against OTP 29.0.1, covering
-  `hash/2`, `hash_xof/3`, and `mac/4`. `tests/oracle.rs` dispatches each entry
-  through `BifTable` and asserts DREAM matches the OTP-verified bytes
-  byte-for-byte. `cargo xtask gen-crypto-oracle` spot-checks the committed
-  values against live `erl`; it does not rewrite the TOML (the curation posture
-  every DREAM oracle generator shares).
+  generated known-answer set covering `hash/2`, `hash_xof/3`, and `mac/4`.
+  `cargo xtask gen-crypto-oracle` is a full regenerator: it drives every entry
+  through live `erl` (`crypto:hash/mac/hash_xof`) and authors each `expected_hex`
+  from OTP's actual digest / MAC, with two `curated` carve-outs (the `sha1`
+  alias entries drive OTP via the canonical `sha` atom; `hash_notsup_unknown_atom`
+  pins DREAM's `error:notsup` where OTP raises `error:badarg`). The aggregate
+  `gen-all-oracles` sweep runs it in verify-only mode (regenerate-in-memory +
+  byte-compare, never write). `tests/oracle.rs` dispatches each entry through
+  `BifTable` and asserts DREAM matches the OTP-verified bytes byte-for-byte.
 - **Known-answer / round-trip integration tests** cover the BIFs whose output is
   key-dependent or non-deterministic and so cannot live in a static
   value-comparison oracle: cipher (CBC/CTR streaming vs one-shot, state reuse

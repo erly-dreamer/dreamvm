@@ -1,20 +1,24 @@
 # Differential oracle for dreamvm-bif-lists.
 #
-# Maintainer-curated; every value verified against the mise.toml-pinned OTP
-# (currently 29.0.1, see [provenance] below). This file is NOT auto-generated:
-# `cargo xtask gen-lists-oracle` spot-checks representative entries against
-# live `erl` but does not rewrite the TOML (the posture every generator in
-# crates/xtask/src/oracle/ takes). See ADR 0008 and the crate scope doc's
-# Test strategy -> Oracle curation note.
+# GENERATED FILE -- do not hand-edit the expected_value lines. Produced by
+#   cargo xtask gen-lists-oracle
+# which drives the mise.toml-pinned OTP (currently 29.0.1, see [provenance]
+# below): each non-HO entry's value is captured from apply(lists, 'F', [Args])
+# via dream_oracle_fmt:fmt/1, so the committed value is OTP's actual output,
+# not a transcription (ADR 0008 amendment). The comment blocks below are
+# read-through provenance prose, safe to edit.
 #
-# Editing policy: if DREAM diverges from a committed value, fix DREAM -- the
-# oracle is the OTP truth. If OTP behaviour changed (version bump), update the
-# affected values and the [provenance] block by hand, then re-run the xtask
-# spot-checks to confirm the new OTP still produces the committed values.
+# IMPORTANT: oracle values are the committed proof. If DREAM diverges, fix
+# DREAM, not the value. On an OTP bump, re-run the command above and bump
+# [provenance].generated_at deliberately. See ADR 0008.
+#
+# The 10 ho_only = true entries are the curated carve-out: their fun argument
+# is not stored here, so the generic apply path cannot drive them -- their
+# values are read through verbatim until the interp-driven HO harness lands.
 #
 # Each entry carries a `function` field (arity is inferred from args.len()).
 # Args are serialised in term notation (integers, floats, atoms, lists,
-# tuples).
+# tuples). A few `name`s repeat with different args; captures key positionally.
 
 [provenance]
 otp_version = "29.0.1"
@@ -45,7 +49,7 @@ expected_value = "[1]"
 name = "reverse_1_three_elems"
 function = "reverse"
 args = ["[1, 2, 3]"]
-expected_value = "[3, 2, 1]"
+expected_value = "[3,2,1]"
 
 # ---------------------------------------------------------------------------
 # lists:reverse/2 -- OTP erts/emulator/beam/erl_bif_lists.c:1246
@@ -58,7 +62,7 @@ expected_value = "[3, 2, 1]"
 name = "reverse_2_with_tail"
 function = "reverse"
 args = ["[1, 2, 3]", "[4, 5]"]
-expected_value = "[3, 2, 1, 4, 5]"
+expected_value = "[3,2,1,4,5]"
 
 [[entries]]
 name = "reverse_2_empty_with_tail"
@@ -77,7 +81,7 @@ expected_value = "[a]"
 name = "append_2_basic"
 function = "append"
 args = ["[1, 2]", "[3, 4]"]
-expected_value = "[1, 2, 3, 4]"
+expected_value = "[1,2,3,4]"
 
 [[entries]]
 name = "append_2_empty_left"
@@ -96,7 +100,7 @@ expected_value = "[1]"
 name = "append_1_list_of_lists"
 function = "append"
 args = ["[[1, 2], [3, 4]]"]
-expected_value = "[1, 2, 3, 4]"
+expected_value = "[1,2,3,4]"
 
 [[entries]]
 name = "append_1_empty"
@@ -116,13 +120,13 @@ expected_value = "[]"
 name = "concat_1_atoms_and_slash"
 function = "concat"
 args = ["[doc, '/', file]"]
-expected_value = "[100, 111, 99, 47, 102, 105, 108, 101]"
+expected_value = "[100,111,99,47,102,105,108,101]"
 
 [[entries]]
 name = "concat_1_atom_and_integer"
 function = "concat"
 args = ["[hello, 42]"]
-expected_value = "[104, 101, 108, 108, 111, 52, 50]"
+expected_value = "[104,101,108,108,111,52,50]"
 
 [[entries]]
 name = "concat_1_empty"
@@ -136,7 +140,7 @@ expected_value = "[]"
 name = "concat_1_atom_and_float"
 function = "concat"
 args = ["[hello, 1.5]"]
-expected_value = "[104, 101, 108, 108, 111, 49, 46, 53, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 101, 43, 48, 48]"
+expected_value = "[104,101,108,108,111,49,46,53,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,101,43,48,48]"
 
 # ---------------------------------------------------------------------------
 # lists:flatten/1 -- OTP lib/stdlib/src/lists.erl:1303
@@ -149,7 +153,7 @@ expected_value = "[104, 101, 108, 108, 111, 49, 46, 53, 48, 48, 48, 48, 48, 48, 
 name = "flatten_1_nested"
 function = "flatten"
 args = ["[1, [2, 3], [4]]"]
-expected_value = "[1, 2, 3, 4]"
+expected_value = "[1,2,3,4]"
 
 [[entries]]
 name = "flatten_1_empty"
@@ -161,7 +165,7 @@ expected_value = "[]"
 name = "flatten_1_deeply_nested"
 function = "flatten"
 args = ["[1, [2, [3, [4, [5]]]]]"]
-expected_value = "[1, 2, 3, 4, 5]"
+expected_value = "[1,2,3,4,5]"
 
 # ---------------------------------------------------------------------------
 # lists:last/1 -- OTP lib/stdlib/src/lists.erl:467
@@ -213,7 +217,7 @@ expected_value = "30"
 name = "nthtail_2_zero"
 function = "nthtail"
 args = ["0", "[1, 2, 3]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "nthtail_2_two"
@@ -276,13 +280,13 @@ expected_value = "false"
 name = "subtract_2_removes_first_occurrence"
 function = "subtract"
 args = ["[1, 2, 3, 2]", "[2]"]
-expected_value = "[1, 3, 2]"
+expected_value = "[1,3,2]"
 
 [[entries]]
 name = "subtract_2_no_match"
 function = "subtract"
 args = ["[1, 2, 3]", "[4]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 # ---------------------------------------------------------------------------
 # lists:delete/2 -- OTP lib/stdlib/src/lists.erl:726
@@ -294,13 +298,13 @@ expected_value = "[1, 2, 3]"
 name = "delete_2_first_occurrence"
 function = "delete"
 args = ["2", "[1, 2, 3, 2]"]
-expected_value = "[1, 3, 2]"
+expected_value = "[1,3,2]"
 
 [[entries]]
 name = "delete_2_not_found"
 function = "delete"
 args = ["4", "[1, 2, 3]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 # ---------------------------------------------------------------------------
 # lists:droplast/1 -- OTP lib/stdlib/src/lists.erl:442
@@ -313,7 +317,7 @@ expected_value = "[1, 2, 3]"
 name = "droplast_1_three_elems"
 function = "droplast"
 args = ["[1, 2, 3]"]
-expected_value = "[1, 2]"
+expected_value = "[1,2]"
 
 [[entries]]
 name = "droplast_1_singleton"
@@ -332,7 +336,7 @@ expected_value = "[]"
 name = "duplicate_2_three_copies"
 function = "duplicate"
 args = ["3", "x"]
-expected_value = "[x, x, x]"
+expected_value = "[x,x,x]"
 
 [[entries]]
 name = "duplicate_2_zero_copies"
@@ -432,7 +436,7 @@ expected_value = "false"
 name = "keyfind_3_found"
 function = "keyfind"
 args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
-expected_value = "{b, 2}"
+expected_value = "{b,2}"
 
 [[entries]]
 name = "keyfind_3_not_found"
@@ -471,7 +475,7 @@ expected_value = "false"
 name = "seq_2_basic"
 function = "seq"
 args = ["1", "5"]
-expected_value = "[1, 2, 3, 4, 5]"
+expected_value = "[1,2,3,4,5]"
 
 [[entries]]
 name = "seq_2_same"
@@ -497,7 +501,7 @@ expected_value = "[]"
 name = "seq_3_with_step"
 function = "seq"
 args = ["1", "10", "3"]
-expected_value = "[1, 4, 7, 10]"
+expected_value = "[1,4,7,10]"
 
 [[entries]]
 name = "seq_3_zero_step_same"
@@ -509,7 +513,7 @@ expected_value = "[1]"
 name = "seq_3_negative_step"
 function = "seq"
 args = ["5", "1", "-1"]
-expected_value = "[5, 4, 3, 2, 1]"
+expected_value = "[5,4,3,2,1]"
 
 # ---------------------------------------------------------------------------
 # lists:sort/1 -- OTP lib/stdlib/src/lists.erl:1073
@@ -522,7 +526,7 @@ expected_value = "[5, 4, 3, 2, 1]"
 name = "sort_1_basic"
 function = "sort"
 args = ["[3, 1, 2]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "sort_1_empty"
@@ -534,7 +538,7 @@ expected_value = "[]"
 name = "sort_1_already_sorted"
 function = "sort"
 args = ["[1, 2, 3]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 # ---------------------------------------------------------------------------
 # lists:usort/1 -- OTP lib/stdlib/src/lists.erl
@@ -547,7 +551,7 @@ expected_value = "[1, 2, 3]"
 name = "usort_1_with_duplicates"
 function = "usort"
 args = ["[3, 1, 2, 1]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "usort_1_all_same"
@@ -566,13 +570,13 @@ expected_value = "[1]"
 name = "merge_2_interleaved"
 function = "merge"
 args = ["[1, 3, 5]", "[2, 4, 6]"]
-expected_value = "[1, 2, 3, 4, 5, 6]"
+expected_value = "[1,2,3,4,5,6]"
 
 [[entries]]
 name = "merge_2_empty_left"
 function = "merge"
 args = ["[]", "[1, 2]"]
-expected_value = "[1, 2]"
+expected_value = "[1,2]"
 
 # ---------------------------------------------------------------------------
 # lists:keydelete/3 -- OTP lib/stdlib/src/lists.erl:1413
@@ -585,13 +589,13 @@ expected_value = "[1, 2]"
 name = "keydelete_3_found"
 function = "keydelete"
 args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
-expected_value = "[{a, 1}, {c, 3}]"
+expected_value = "[{a,1},{c,3}]"
 
 [[entries]]
 name = "keydelete_3_not_found"
 function = "keydelete"
 args = ["z", "1", "[{a, 1}]"]
-expected_value = "[{a, 1}]"
+expected_value = "[{a,1}]"
 
 # ---------------------------------------------------------------------------
 # lists:keysort/2 -- OTP lib/stdlib/src/lists.erl:1508
@@ -603,7 +607,7 @@ expected_value = "[{a, 1}]"
 name = "keysort_2_basic"
 function = "keysort"
 args = ["1", "[{b, 2}, {a, 1}, {c, 3}]"]
-expected_value = "[{a, 1}, {b, 2}, {c, 3}]"
+expected_value = "[{a,1},{b,2},{c,3}]"
 
 # ---------------------------------------------------------------------------
 # lists:keysearch/3 -- OTP erts/emulator/beam/erl_bif_lists.c:1280
@@ -616,7 +620,7 @@ expected_value = "[{a, 1}, {b, 2}, {c, 3}]"
 name = "keysearch_3_found"
 function = "keysearch"
 args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
-expected_value = "{value, {b, 2}}"
+expected_value = "{value,{b,2}}"
 
 [[entries]]
 name = "keysearch_3_not_found"
@@ -635,13 +639,13 @@ expected_value = "false"
 name = "keyreplace_4_found"
 function = "keyreplace"
 args = ["b", "1", "[{a, 1}, {b, 2}]", "{b, 99}"]
-expected_value = "[{a, 1}, {b, 99}]"
+expected_value = "[{a,1},{b,99}]"
 
 [[entries]]
 name = "keyreplace_4_not_found"
 function = "keyreplace"
 args = ["z", "1", "[{a, 1}]", "{z, 0}"]
-expected_value = "[{a, 1}]"
+expected_value = "[{a,1}]"
 
 # ---------------------------------------------------------------------------
 # lists:keystore/4 -- OTP lib/stdlib/src/lists.erl:1487
@@ -654,13 +658,13 @@ expected_value = "[{a, 1}]"
 name = "keystore_4_replace"
 function = "keystore"
 args = ["b", "1", "[{a, 1}, {b, 2}]", "{b, 99}"]
-expected_value = "[{a, 1}, {b, 99}]"
+expected_value = "[{a,1},{b,99}]"
 
 [[entries]]
 name = "keystore_4_append"
 function = "keystore"
 args = ["z", "1", "[{a, 1}]", "{z, 0}"]
-expected_value = "[{a, 1}, {z, 0}]"
+expected_value = "[{a,1},{z,0}]"
 
 # ---------------------------------------------------------------------------
 # lists:keytake/3 -- OTP lib/stdlib/src/lists.erl:1476
@@ -673,7 +677,7 @@ expected_value = "[{a, 1}, {z, 0}]"
 name = "keytake_3_found"
 function = "keytake"
 args = ["b", "1", "[{a, 1}, {b, 2}, {c, 3}]"]
-expected_value = "{value, {b, 2}, [{a, 1}, {c, 3}]}"
+expected_value = "{value,{b,2},[{a,1},{c,3}]}"
 
 [[entries]]
 name = "keytake_3_not_found"
@@ -692,7 +696,7 @@ expected_value = "false"
 name = "zip_2_basic"
 function = "zip"
 args = ["[a, b, c]", "[1, 2, 3]"]
-expected_value = "[{a, 1}, {b, 2}, {c, 3}]"
+expected_value = "[{a,1},{b,2},{c,3}]"
 
 [[entries]]
 name = "zip_2_empty"
@@ -711,13 +715,13 @@ expected_value = "[]"
 name = "unzip_1_basic"
 function = "unzip"
 args = ["[{a, 1}, {b, 2}, {c, 3}]"]
-expected_value = "{[a, b, c], [1, 2, 3]}"
+expected_value = "{[a,b,c],[1,2,3]}"
 
 [[entries]]
 name = "unzip_1_empty"
 function = "unzip"
 args = ["[]"]
-expected_value = "{[], []}"
+expected_value = "{[],[]}"
 
 # ---------------------------------------------------------------------------
 # lists:zip3/3 -- OTP lib/stdlib/src/lists.erl:838
@@ -729,7 +733,7 @@ expected_value = "{[], []}"
 name = "zip3_3_basic"
 function = "zip3"
 args = ["[a, b]", "[1, 2]", "[x, y]"]
-expected_value = "[{a, 1, x}, {b, 2, y}]"
+expected_value = "[{a,1,x},{b,2,y}]"
 
 # ---------------------------------------------------------------------------
 # lists:unzip3/1 -- OTP lib/stdlib/src/lists.erl:938
@@ -741,7 +745,7 @@ expected_value = "[{a, 1, x}, {b, 2, y}]"
 name = "unzip3_1_basic"
 function = "unzip3"
 args = ["[{a, 1, x}, {b, 2, y}]"]
-expected_value = "{[a, b], [1, 2], [x, y]}"
+expected_value = "{[a,b],[1,2],[x,y]}"
 
 # ---------------------------------------------------------------------------
 # Error cases (class AND reason atom)
@@ -835,19 +839,19 @@ expected_reason = "badarith"
 name = "append_2_basic"
 function = "append"
 args = ["[1, 2]", "[3]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "append_2_empty_left"
 function = "append"
 args = ["[]", "[1, 2, 3]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "append_2_empty_right"
 function = "append"
 args = ["[1, 2, 3]", "[]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "append_2_both_empty"
@@ -873,19 +877,19 @@ expected_value = "[]"
 name = "subtract_2_removes_element"
 function = "subtract"
 args = ["[1, 2, 3]", "[2]"]
-expected_value = "[1, 3]"
+expected_value = "[1,3]"
 
 [[entries]]
 name = "subtract_2_removes_first_occurrence_only"
 function = "subtract"
 args = ["[1, 2, 3, 2]", "[2]"]
-expected_value = "[1, 3, 2]"
+expected_value = "[1,3,2]"
 
 [[entries]]
 name = "subtract_2_empty_right"
 function = "subtract"
 args = ["[1, 2, 3]", "[]"]
-expected_value = "[1, 2, 3]"
+expected_value = "[1,2,3]"
 
 [[entries]]
 name = "subtract_2_empty_left"

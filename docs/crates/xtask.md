@@ -67,19 +67,32 @@ Layer + integrity gates (wired into `just gate`):
 
 Oracle generation + verification (ADR 0008):
 
-- The `gen-*-oracle` family -- per-crate oracle commands. Most are
-  spot-checkers: they drive `erl -noshell` (or `iex`) against the
-  `mise.toml`-pinned toolchain and confirm the committed oracle still
-  matches the canonical implementation, without rewriting the file.
-  The set: `gen-bif-oracle`, `gen-counters-oracle`,
-  `gen-interp-oracle`, `gen-process-oracle`, `gen-mailbox-oracle`,
-  `gen-gc-oracle`, `gen-lists-oracle`, `gen-maps-oracle`,
-  `gen-persistent-term-oracle`, `gen-code-server-oracle`,
-  `gen-ets-oracle`, `gen-crypto-oracle`, `gen-pg-oracle`,
-  `gen-application-oracle`, `gen-logger-oracle`,
-  `gen-distribution-oracle`, `gen-exception-oracle`, `gen-zlib-oracle`,
-  `gen-jiffy-oracle` (conditionally live; builds jiffy from source,
-  skips gracefully when the build env is absent).
+- The `gen-*-oracle` family -- per-crate oracle commands, in two tiers
+  (ADR 0008 amendment: "Generator must regenerate; a narrow `curated`
+  carve-out is the only exception"):
+  - **Full regenerators** drive the pinned toolchain over the *entire*
+    committed input set and rewrite the oracle from the toolchain's
+    actual output (the generator, not a human, authors each value); a
+    `curated = true` + `curated_reason` carve-out covers genuinely
+    non-reproducible entries. Each pairs a writing `gen-*` path with a
+    read-only `verify_*` path the aggregate sweep uses. The set:
+    `gen-asn1-oracle`, `gen-exception-oracle`, `gen-bif-oracle`,
+    `gen-interp-oracle`, `gen-crypto-oracle`, `gen-lists-oracle`.
+  - **Spot-checkers** drive `erl -noshell` (or `iex`) over a
+    representative subset and confirm the committed oracle still matches
+    the canonical implementation, without rewriting the file. The set:
+    `gen-counters-oracle`, `gen-process-oracle`, `gen-mailbox-oracle`,
+    `gen-gc-oracle`, `gen-maps-oracle`, `gen-persistent-term-oracle`,
+    `gen-code-server-oracle`, `gen-ets-oracle`, `gen-pg-oracle`,
+    `gen-application-oracle`, `gen-logger-oracle`,
+    `gen-distribution-oracle`, `gen-zlib-oracle`, `gen-jiffy-oracle`
+    (conditionally live; builds jiffy from source, skips gracefully when
+    the build env is absent; reads its input set from the committed TOML).
+  - `gen-maps-oracle` is the next conversion target but is blocked: its
+    inputs are not in the TOML (`args = []`) -- the consuming test builds
+    each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot
+    reconstruct the call. Closing it needs the same interp-driven harness
+    the lists `ho_only` entries also wait on.
 - `gen-trace-oracle` -- the systematized ADR-0008 trace differential
   (observability O7). Runs a curated, extensible scenario set (call /
   return_trace / message / procs / the three timestamp variants /
@@ -92,10 +105,12 @@ Oracle generation + verification (ADR 0008):
   hand). The DREAM half of the differential -- replaying the same scenarios
   and asserting against the same committed oracle -- is
   `crates/dreamvm-sched/tests/trace_oracle.rs`.
-- `gen-asn1-oracle` -- the one full regenerator: drives OTP's
-  `asn1rt_nif` NIF and rewrites `asn1_ber_oracle.toml` in place. A
-  separate verify-only path (regenerate-in-memory + compare, never
-  write) is what the aggregate sweep uses so it stays read-only.
+- `gen-asn1-oracle` -- a full regenerator: drives OTP's `asn1rt_nif`
+  NIF and rewrites `asn1_ber_oracle.toml` in place. A separate
+  verify-only path (regenerate-in-memory + compare, never write) is what
+  the aggregate sweep uses so it stays read-only. The other full
+  regenerators (exception / bif / interp / crypto / lists) follow the
+  same writing-`gen` + read-only-`verify` shape.
 - `gen-all-oracles` -- run every oracle command and aggregate
   pass/fail into one report. Verification-only: it never mutates a
   committed oracle (the asn1 entry runs in verify mode), so it leaves
