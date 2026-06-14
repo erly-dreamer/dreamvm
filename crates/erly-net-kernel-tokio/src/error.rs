@@ -169,6 +169,14 @@ mod tests {
     }
 
     #[test]
+    fn driver_gone_displays_call_name() {
+        let err = NetKernelClientError::DriverGone {
+            call: "net_kernel:allowed",
+        };
+        assert!(err.to_string().contains("net_kernel:allowed"));
+    }
+
+    #[test]
     fn adapter_error_wraps_box() {
         #[derive(Debug)]
         struct MockErr;
@@ -221,6 +229,43 @@ mod tests {
     }
 
     #[test]
+    fn from_net_kernel_error_flattens_missing_state_key() {
+        let codec_err = NetKernelError::MissingStateKey {
+            call: "net_kernel:get_state",
+            key: "started",
+        };
+        let live_err: NetKernelClientError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                NetKernelClientError::MissingStateKey { key: "started", .. }
+            ),
+            "expected MissingStateKey(started), got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_net_kernel_error_flattens_decode_state() {
+        use erly_etf::Term;
+        let codec_err = NetKernelError::DecodeState {
+            call: "net_kernel:get_state",
+            field: "started",
+            got: erly_etf::describe_term(&Term::SmallInteger(99)),
+        };
+        let live_err: NetKernelClientError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                NetKernelClientError::DecodeState {
+                    field: "started",
+                    ..
+                }
+            ),
+            "expected DecodeState(started), got {live_err:?}"
+        );
+    }
+
+    #[test]
     fn from_drive_error_timeout_maps_to_rpc_timeout() {
         use std::time::Duration;
         let err: NetKernelClientError = DriveError::<MockAsyncError>::Timeout {
@@ -245,6 +290,28 @@ mod tests {
         assert!(
             matches!(err, NetKernelClientError::NodeDown { .. }),
             "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_adapter_maps_to_adapter() {
+        let err: NetKernelClientError =
+            DriveError::<MockAsyncError>::Adapter(MockAsyncError("send failed")).into();
+        assert!(
+            matches!(err, NetKernelClientError::Adapter(_)),
+            "expected Adapter, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_driver_gone_maps_to_driver_gone() {
+        let err: NetKernelClientError = DriveError::<MockAsyncError>::DriverGone {
+            label: "net_kernel:nodename",
+        }
+        .into();
+        assert!(
+            matches!(err, NetKernelClientError::DriverGone { .. }),
+            "expected DriverGone, got {err:?}"
         );
     }
 
