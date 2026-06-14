@@ -2054,75 +2054,73 @@ faithful):
   of `badarg`, so the wrapped signature is produced and the
   default-indentation warning text matches. The PATTERN path is unchanged
   (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
-- **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
-  Crate `dreamvm-interp` / `dreamvm-bif-erlang` (NOT the arena kernel --
-  see RE-ATTRIBUTION below). Non-unwinding abort `slice::from_raw_parts_mut
-  requires the pointer to be aligned and non-null` (or, equivalently and
-  nondeterministically, `tagged.rs:408 null pointer dereference` in
-  `boxed_mut`) early in the build fan-out (crashdump 0 processes).
-  Single-tenant resilience defect.
+- **GAP-9 (blocked DT-4): `--build_plt --apps erts` aborts (Rust UB). --
+  RESOLVED (slot-1, 2026-06-14). Crate: `dreamvm-sched` (the X-register
+  rootset narrowing), NOT the collector or interp `Arc` accounting.** The
+  flip-ON daemon aborted non-unwinding (`slice::from_raw_parts_mut requires
+  the pointer to be aligned and non-null`, or nondeterministically a null
+  deref in `boxed_mut`) early in the dialyzer PLT-build boot fan-out (before
+  "Creating PLT", crashdump 0 processes). ASan (an earlier slot-1 pass)
+  attributed it to a heap-use-after-free in the generational minor-GC scan.
 
-  **RE-ATTRIBUTION (slot-4 root-cause investigation, 2026-06-14).** The
-  defect is NOT in the arena kernel (`dreamvm-term::arena_kernel`) or the
-  `dreamvm-gc` copying collector. It is an UPSTREAM over-release of a boxed
-  `Arc<Boxed>` reference (a malformed `0x0` null-boxed `Term`) produced by
-  the interpreter / a BIF, which the arena GC trace then trips on (it is
-  the most frequent *messenger*, not the *cause*). Evidence:
-  - Deterministic native repro: `dream dialyzer --build_plt --output_plt
-    p.plt --apps erts` against the pinned OTP root aborts before the
-    "Creating PLT" line (default flip-ON build; the run is single-scheduler
-    -- `scheduler_count` defaults to 1 -- so this is a SINGLE-THREAD
-    lifetime bug, not a data race).
-  - The bad word is exactly `0x0` (tag `0b000` = boxed with a NULL pointer
-    -- not a valid `Term`; `nil` is `0x6`). A backtrace at the read site
-    shows it inside a `Boxed::Fun` env Vec, reached via
-    `classify_word` -> `visit_boxed_interior_slots` -> `boxed_mut`. The
-    SAME corrupt term is also dereferenceable via the non-GC
-    `tagged::view_mut` -> `boxed_mut` path, so the corruption is
-    term-value-level, not GC-exclusive.
-  - `op_make_fun3`'s env capture is CLEAN (instrumented: it never captures
-    a `0x0`), so the `0x0` arrives in the env AFTER capture -- i.e. the
-    `Arc<Boxed::Fun>` allocation is freed (its env Vec backing reads zeroed
-    / its Vec header reads garbage -> the two symptoms) while a live arena
-    cons cell still holds the Fun word.
-  - BISECTION: stubbing `dreamvm-gc::collector::reclaim_dead` to a total
-    no-op does NOT fix the crash (same `tagged.rs:408` null deref) -- so
-    the premature `Arc` free is NOT the GC's `reclaim_dead`; it is the
-    NORMAL `Term` `Drop` path (`tagged::boxed_drop`, an `Arc` decrement).
-    Conclusion: an interp/BIF operation duplicates a boxed term word into a
-    cons cell / register / data structure WITHOUT the matching
-    `clone_word` (`Arc::increment_strong_count`), or drops a boxed `Term`
-    one time too many; the `Arc<Boxed::Fun>` frees while a cons cell still
-    references it -> UAF.
-  - The arena-kernel `Arc` accounting was audited and is balanced
-    (evac raw-copies a boxed head word but the from-space cell is
-    forwarding-marked, so the reference cleanly MOVES to to-space; no
-    inc/dec needed; `reclaim_dead` drops a dead cell's head exactly once).
-  - Diagnostics that perturb allocator timing (`DREAMVM_GC_LEAK_POISON`,
-    `MALLOC_PERTURB_`) make the crash vanish, the classic UAF
-    reused-memory window.
-  Fix owner: trace the boxed-`Arc` refcount in `dreamvm-interp` /
-  `dreamvm-bif-erlang` during the dialyzer PLT-build boot fan-out; the
-  closure (Fun) path is the observed victim. NOTE: a `--no-default-features`
-  flip-OFF DAEMON reference build is NOT achievable (feature unification
-  across the workspace re-enables `unsafe-arena` for the cli binary); the
-  flip-OFF reference is crate-level only (`-p dreamvm-term -p dreamvm-gc
-  --no-default-features`), so this UAF can only be reproduced via the
-  flip-ON daemon. A masking guard in the arena hot path was deliberately
-  NOT added: it would mask an upstream correctness bug (anti-pattern) and
-  regress the dispatch/codegen-sensitive hot path.
+  **FINAL ROOT CAUSE -- a missing root, not a missed forwarding.** Both
+  prior hypotheses were wrong: it is NOT an interp/`dreamvm-bif-erlang`
+  boxed-`Arc<Boxed::Fun>` over-release (slot-4 hypothesis), and NOT a
+  collector forwarding miss in `drain_pending` / `pending_old_cons`
+  (slot-1 ASan-attribution hypothesis). It is a **rootset-completeness bug
+  in `dreamvm-sched`**: the C12 X-register narrowing dropped live registers.
 
-  **SOAK CORROBORATION (section 11 VM-core loop, 2026-06-14).** Still live
-  on the current flip-ON build: the repro aborts 2/3 runs as SIGSEGV (exit
-  139, core) and 1/3 as exit 3 (dialyzer internal error, no crash) -- the
-  UAF reused-memory non-determinism. Notably, a dedicated closure-env churn
-  workload (`soak_closure_churn`: 250k env-capturing closures stored in
-  cons cells + invoked across spawn boundaries, the exact `Boxed::Fun`
-  victim shape) runs CLEAN and OTP-equal on 8/8 heavy repeats -- so the
-  over-release is NOT triggered by generic closure churn; it is specific to
-  the dialyzer-PLT-build boot fan-out's particular interp/BIF operation
-  sequence. Narrows the fix hunt to that boot path, not the general Fun
-  refcount machinery.
+  **How it was pinned (cheap, deterministic).** A new
+  `DREAMVM_GC_LEAK_POISON`-gated, O(freed-ranges) tripwire in
+  `dreamvm-gc::collector::evacuate_word` (`debug_dangle_tripwire`) fires the
+  instant a cons classified "not from-space" addresses a slab a prior minor
+  GC freed (recorded in the existing freed-range registry; under LEAK_POISON
+  slabs are leaked, so the check is sound and the real UAF is masked, letting
+  the diagnostic surface). It is O(freed-ranges) per old-cons classification,
+  vs the prior `verify_region_has_no_young_pointers` which is O(region)/GC
+  and too slow to reach the crash window. On the repro it fired during
+  **`root-evacuation`** (a thread-local scan-context tag named the phase),
+  and the already-wired C9 missed-root finder (`run_loop/mod.rs`) named the
+  holder: **`x_regs[12..16]` held live cons values with `owner == the
+  collecting process itself`, "omitted from the GC rootset."**
+
+  **The mechanism.** Under the flip the slot-boundary GC narrowed the X
+  rootset to `resume_live_x_extent(resume_op)` on a reduction-exhaustion
+  yield (C12, design 9.10.1 / 9.11.15), on the premise that the resume op's
+  arity/`live` operand bounds every live X register (OTP's
+  `p->arity`-at-context-switch). The dialyzer boot fan-out disproved that for
+  DREAM: live cons values sat in `x_regs[12..16]` above a resume-op bound
+  below 12. Those young cells were never promoted, were bulk-reclaimed with
+  the from-space, and the next slot's GC re-encountered the now-dangling X
+  register and dereferenced a freed slab -> the SIGSEGV. The non-determinism
+  (2/3 SIGSEGV, 1/3 dialyzer "internal error") is the classic UAF
+  reused-memory window. (This also explains why `reclaim_dead`-stub bisection
+  and `soak_closure_churn` both failed to discriminate it: neither perturbs
+  the X-rootset extent.)
+
+  **The fix.** Revert C12: under `unsafe-arena`, root the FULL allocated X
+  register file (`effective_hint = None`), mirroring the C6 Y-stack decision
+  exactly -- the exact live X extent at an arbitrary slot-boundary GC point
+  is not reliably recoverable from the resume op in DREAM (the same
+  conclusion C6 reached for the Y stack: a deep proc_lib/gen_server/supervisor
+  chain leaves live values the watermark/op-operand does not describe).
+  `crates/dreamvm-sched/src/run_loop/mod.rs`. Conservative-correct against a
+  silent UAF; the narrowing was a perf lever (~19% sieve N=5000), reinstated
+  only behind a sound, independently-verified live-X source. The collector's
+  forwarding invariant was always sound -- it rewrites every root + interior
+  it is handed; its missing precondition was rootset completeness, owned by
+  the scheduler, now restored. The flip-OFF (`--no-default-features`,
+  ADR-0008 oracle) path keeps the recorded-hint model, unchanged.
+
+  **Proof.** With the fix, `dream dialyzer --build_plt --apps {kernel,erts}`
+  no longer aborts in the boot: 10/10 no-poison runs reach "Creating PLT"
+  with 0 panics (pre-fix: SIGSEGV every run). Under LEAK_POISON + the C9
+  finder the tripwire stays silent (0 hits, was many). New regression test
+  `old_boxed_interior_young_edge_is_rewritten_across_consecutive_minor_gcs`
+  (`dreamvm-gc::collector`) pins the boxed-interior old->young edge across
+  consecutive minor GCs (the inets/dialyzer shape), Miri-clean. `cargo test
+  -p dreamvm-gc -p dreamvm-term` green in all three feature states; the
+  differential oracle unaffected.
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
   `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
   a `gen_server:call` target resolves to the caller's own pid

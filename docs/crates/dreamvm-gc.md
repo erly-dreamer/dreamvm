@@ -546,34 +546,62 @@ are not the scheduler may be sans-io.
 
 ## Open questions
 
-0. **KNOWN DEFECT -- GAP-9: cross-generational dangling young pointer
-   (flip-ON minor GC).** AddressSanitizer (slot-1, 2026-06-14) pinned a
-   heap-use-after-free in the generational minor-GC scan during the
-   `dialyzer --build_plt --apps erts` boot fan-out: a **READ** at
-   `ConsPtr::head_word` (`arena_kernel.rs:340`) inside
-   `collector::drain_pending` (`collector.rs:228`, the `pending_old_cons`
-   in-place old-cons scan), of a young `Region` **Slab** (`Slab::drop`,
-   `arena_kernel.rs:647`) freed by a PRIOR minor GC's `bulk_reclaim`
-   (`heap.rs:625`). A cons cell reached on a later minor GC -- classified
-   "not from-space" because its address is not in the CURRENT young's
-   `slab_ranges` (`collector.rs:290-291`) -- still holds an interior word
-   pointing into a young Slab a prior minor GC freed, i.e. the prior GC
-   missed rewriting that interior pointer to its promoted to-space location
-   (a missed forwarding / missed interior-slot rewrite). The intended
-   tripwires are `verify_region_has_no_young_pointers` (cons interiors) and
-   `scan_region_for_foreign` (incl. boxed interiors), both
-   `DREAMVM_GC_VERIFY`-gated; they are O(region)/GC and too slow under ASan
-   to reach the crash window, so the missed-rewrite source is not yet
-   isolated to a specific path. This is a `dreamvm-gc` correctness bug, NOT
-   the interp/term boxed-`Arc` over-release earlier hypothesized for GAP-9
-   (the ASan trace is slab-backed, in the GC scan, not a refcount imbalance;
-   see `docs/process/backlog.md` GAP-9 and `docs/design/dialyzer-typer-compat.md`).
-   Next step: drive the `DREAMVM_GC_VERIFY` tripwire on a lighter repro to
-   name the cell whose interior the trace skips, then audit
-   `cheney_collect_with_start` / `drain_pending` / `gc_minor_arena` for the
-   forwarding gap (candidate: a boxed `Arc`-shared payload reached on one GC
-   whose interior is later not re-scanned while it still names a since-freed
-   young cell).
+0. **GAP-9 -- cross-generational dangling young pointer (flip-ON minor GC)
+   -- RESOLVED (slot-1, 2026-06-14).** ASan pinned a heap-use-after-free in
+   the generational minor-GC scan during the `dialyzer --build_plt --apps
+   erts` boot fan-out (a READ at `ConsPtr::head_word` of a young `Region`
+   Slab freed by a PRIOR minor GC's `bulk_reclaim`). The earlier write-up
+   here hypothesised a **missed interior-pointer rewrite inside the
+   collector** (a missed forwarding in `drain_pending` / `pending_old_cons`).
+   A precise, cheap repro **refuted that**: the actual root cause is a
+   **rootset-completeness bug in `dreamvm-sched`, not a collector forwarding
+   miss.** The collector rewrites every root it is handed correctly.
+
+   **The smoking gun.** A new `DREAMVM_GC_LEAK_POISON`-gated, O(freed-ranges)
+   tripwire in `evacuate_word` (`debug_dangle_tripwire`) fires the moment a
+   cons classified "not from-space" addresses a slab a prior minor GC freed
+   -- at the GC that re-encounters the dangle, before the UAF deref. On the
+   dialyzer repro it fired during **`root-evacuation`** (not the in-place
+   old-cons or boxed-interior scan), and the already-wired C9 missed-root
+   finder named the holder: **`x_regs[12..16]`** held live cons values whose
+   `owner == the collecting process itself`, "omitted from the GC rootset."
+   So a prior minor GC of *this* process dropped those X registers from its
+   rootset; their young cells were never promoted, were bulk-reclaimed, and
+   the next slot's GC re-encountered the dangling X register -> the SIGSEGV.
+
+   **The cause = the C12 X-register rootset narrowing.** Under the flip the
+   slot-boundary GC narrowed the X rootset to `resume_live_x_extent(resume_op)`
+   on a reduction-exhaustion yield (design 9.10.1 / 9.11.15), on the premise
+   that the resume op's arity/`live` operand bounds every live X register
+   (OTP's `p->arity`-at-context-switch). The dialyzer boot disproved that for
+   DREAM: live cons values sat in `x_regs[12..16]` above a resume-op bound
+   below 12.
+
+   **The fix = revert C12; root the FULL allocated X register file under the
+   flip**, mirroring the C6 Y-stack decision exactly (the exact live X extent
+   at an arbitrary slot-boundary GC point is not reliably recoverable from
+   the resume op in DREAM, the same conclusion C6 reached for the Y stack).
+   `crates/dreamvm-sched/src/run_loop/mod.rs` -- `effective_hint` is now
+   `None` under `unsafe-arena` (full-bank fallback). Conservative-correct
+   against a silent UAF; the narrowed model was a perf lever (~19% sieve
+   N=5000), reinstated only behind a sound, independently-verified live-X
+   source. The flip-OFF (`--no-default-features`, ADR-0008 oracle) path keeps
+   the recorded-hint model, unchanged.
+
+   **Forwarding invariant (restated, and PROVEN sound, not the bug).** After
+   a minor collection, no live reachable word points into the freed young
+   from-space -- *provided the rootset is complete*. The collector upholds
+   this for every root + interior it traces: `cheney_collect_with_start`
+   evacuates + rewrites every root slot, the to-space cursor rewrites every
+   promoted cell's head/tail, `drain_pending` scans every reached old cell
+   in place (`pending_old_cons`) and every reached boxed interior
+   (`pending_boxes`), each deduped by the `visited` set. The new
+   `old_boxed_interior_young_edge_is_rewritten_across_consecutive_minor_gcs`
+   regression test proves the boxed-interior old->young edge is rewritten
+   across consecutive minor GCs (the inets/dialyzer shape) and is Miri-clean.
+   The invariant's missing precondition was rootset completeness, owned by
+   the scheduler -- now restored. See `docs/process/backlog.md` GAP-9 and
+   `docs/design/dialyzer-typer-compat.md`.
 
 1. **`unsafe` raw-pointer copying for the promotion path.** At v0.2,
    "copying" a live term is moving the Rust-owned `Term` value from the

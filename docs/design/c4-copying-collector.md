@@ -3549,6 +3549,26 @@ no-GC path. See 9.11.15.]**
 
 ##### 9.11.15 C12 -- the precise exact-rootset model BUILT (the 9.10.1 follow-on); it is OTP-faithful, sound (54/54 + poison-clean), and improves the GC-heavy scheduler path (sieve N=5000 ~19% faster under the flip). BUT it does NOT close the fib regression, because the fib regression is NOT the rootset: it is a flip-wide dispatch/term codegen cost on the NO-GC path. Flip STAYS default-OFF; the fib blocker is RE-DIAGNOSED.
 
+> **REVERTED by GAP-9 (slot-1, 2026-06-14). The "drops NO live register"
+> soundness claim below is FALSE for DREAM.** The dialyzer `--build_plt`
+> boot fan-out found live cons values in `x_regs[12..16]` ABOVE a resume
+> op's `resume_live_x_extent` bound below 12; the C12 narrowing dropped them
+> from the rootset, their young cells were bulk-reclaimed, and a later
+> slot's GC dereferenced the dangling X register -- the GAP-9
+> heap-use-after-free (the boot SIGSEGV). The differential 54/54 +
+> poison-clean evidence cited below simply never exercised the
+> live-high-X-register shape the dialyzer boot hits; it was necessary but
+> not sufficient. The OTP `p->arity`-at-context-switch invariant does not
+> hold at DREAM's yield point the way C12 assumed (the precise reason is an
+> interp-lowering question deferred to the exact-rootset follow-on). The
+> fix mirrors the C6 Y-stack decision: under the flip, root the FULL
+> allocated X register file (`effective_hint = None` in
+> `run_loop/mod.rs`). The narrowing returns only behind a sound,
+> independently-verified live-X source. `resume_live_x_extent` + its unit
+> tests are retained (unused by the live path) for that follow-on. See
+> `docs/process/backlog.md` GAP-9 and `docs/crates/dreamvm-gc.md` Open
+> question 0.
+
 A focused C12 pass (2026-06-14) implemented the precise exact-rootset model that
 9.10.1 deferred and 9.11.14 named as the sole default-ON blocker, then MEASURED
 it rigorously. The model is built, sound, and a real GC-path win -- but the

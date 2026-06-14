@@ -484,40 +484,47 @@ against the same OTP 29.0.1 install surfaced two blockers (the DT-3 read
 path stays green throughout):
 
 - **GAP-9: `dialyzer --build_plt --apps erts` aborts with a Rust UB
-  panic. -- FILED; ASan-RE-ATTRIBUTED to `dreamvm-gc` (the generational
-  Cheney scan), NOT an interp/term Arc over-release.** The process aborts
-  (non-unwinding, no Erlang stack) with `unsafe precondition(s) violated:
-  slice::from_raw_parts_mut requires the pointer to be aligned and
-  non-null ...` (`alloc/src/vec/mod.rs:1669`). It dies *early* (before
-  "Creating PLT") and the crashdump shows **0 processes**.
-  **Definitive ASan root-cause (slot-1, 2026-06-14).** A
-  `-Zsanitizer=address -Zbuild-std` build of the exact repro names it: a
-  **heap-use-after-free READ** at `Term::raw_word` (`term.rs:472`) <-
-  `ConsPtr::head_word` (`arena_kernel.rs:340`) <-
-  `dreamvm_gc::collector::drain_pending` (`collector.rs:228`, the
-  `pending_old_cons` in-place old-cons scan) <- `gc_minor_arena`
-  (`heap.rs:597`) <- `run_one` (`run_loop/mod.rs:1691`), during the boot
-  fan-out; the freed object is a young `Region` **Slab** (`Slab::drop`,
-  `arena_kernel.rs:647`) reclaimed by a PRIOR minor GC's `bulk_reclaim`
-  (`heap.rs:625`). **Mechanism:** a cross-generational dangling young
-  pointer -- a cons cell reached on a later minor GC (classified
-  "not from-space" because its address is not in the CURRENT young's
-  `slab_ranges`) still points into a young Slab a PRIOR minor GC freed; the
-  prior GC missed rewriting that interior pointer to its promoted to-space
-  location. This refutes the earlier (slot-4) "interp/term boxed-`Arc`
-  over-release via normal `Drop`" hypothesis: the `reclaim_dead`-stub
-  bisection it rested on does not discriminate a missed-rewrite (stubbing
-  `reclaim_dead` would not fix it either). A flip-OFF DAEMON reference is
-  unachievable (workspace feature unification re-enables `unsafe-arena` for
-  the cli binary). Repro: `dream dialyzer --build_plt --output_plt p.plt
-  --apps erts` against the pinned OTP root. Full ASan trace +
-  re-attribution in `docs/process/backlog.md` GAP-9. Fix owner: `dreamvm-gc`
-  (the generational forwarding/rewrite invariant). En route, slot-1 fixed a
-  separate, genuine boxed-`Arc` over-SHARE at the spawn-arg boundary
-  (`ProcessImpl::set_args` now `copy_into`s rather than `clone`s the child's
-  entry args; two failing-first regression tests) -- a real correctness fix
-  but NOT the GAP-9 crash cause. This remains a single-tenant resilience
-  defect (a crashing VM, not a typed error) per resilience.md.
+  panic. -- RESOLVED (slot-1, 2026-06-14). Crate: `dreamvm-sched` (the
+  X-register rootset narrowing), NOT the collector, NOT interp `Arc`.**
+  The flip-ON daemon aborted (non-unwinding, no Erlang stack) with
+  `slice::from_raw_parts_mut requires the pointer to be aligned and
+  non-null` early in the boot fan-out (before "Creating PLT", crashdump 0
+  processes). ASan (an earlier slot-1 pass) traced a heap-use-after-free
+  READ in the generational minor-GC scan, of a young `Region` Slab freed by
+  a prior minor GC's `bulk_reclaim`. **The collector-forwarding-miss
+  hypothesis that ASan trace suggested was refuted**, as was the earlier
+  slot-4 interp boxed-`Arc<Boxed::Fun>` over-release hypothesis.
+  **Final root cause: a MISSING ROOT, not a missed forwarding.** A cheap,
+  deterministic `DREAMVM_GC_LEAK_POISON`-gated tripwire in
+  `dreamvm-gc::collector::evacuate_word` (`debug_dangle_tripwire`,
+  O(freed-ranges)) fired during `root-evacuation`, and the C9 missed-root
+  finder named the holder: **`x_regs[12..16]` held live cons values
+  (`owner == the collecting process itself`) "omitted from the GC
+  rootset."** The C12 X-register narrowing (`resume_live_x_extent`) dropped
+  live registers above the resume op's arity/`live` bound (the OTP
+  `p->arity`-at-context-switch invariant does not hold at DREAM's yield
+  point the way C12 assumed); those young cells were never promoted, were
+  bulk-reclaimed, and a later slot's GC dereferenced the dangling X
+  register -> the SIGSEGV (the 2/3-vs-1/3 non-determinism is the UAF
+  reused-memory window). **Fix: revert C12; under `unsafe-arena` root the
+  FULL allocated X register file** (`effective_hint = None` in
+  `run_loop/mod.rs`), mirroring the C6 Y-stack decision (the exact live X
+  extent is not reliably recoverable from the resume op in DREAM). The
+  collector's forwarding invariant was always sound; its missing
+  precondition was rootset completeness, owned by the scheduler, now
+  restored. **Proof:** `dream dialyzer --build_plt --apps {kernel,erts}` no
+  longer aborts in the boot (10/10 no-poison runs reach "Creating PLT", 0
+  panics; pre-fix SIGSEGV every run); the LEAK_POISON tripwire + C9 finder
+  go silent; a new `dreamvm-gc` regression test pins the boxed-interior
+  old->young edge (Miri-clean); `cargo test -p dreamvm-gc -p dreamvm-term`
+  green in all three feature states. Full diagnosis in
+  `docs/process/backlog.md` GAP-9 + `docs/crates/dreamvm-gc.md` Open
+  question 0. (En route, an earlier slot-1 pass also fixed a separate,
+  genuine boxed-`Arc` over-SHARE at the spawn-arg boundary --
+  `ProcessImpl::set_args` `copy_into`s the child's entry args -- a real
+  correctness fix but NOT the GAP-9 crash cause.) DT-4 is now unblocked at
+  the boot level; the remaining DT-4 gate is the full PLT write path
+  running to completion (slow on the interpreter) + GAP-10.
 - **GAP-10: `dialyzer --build_plt <single.beam>` raises
   `exit(calling_self)`. -- FILED, crate `dreamvm-interp`
   (process registration / `whereis`-resolves-to-self).** OTP builds a

@@ -1308,43 +1308,48 @@ impl Scheduler {
                 .get_task_mut(&erl_pid)
                 .map(|task| {
                     let live_hint = task.interp.take_gc_live_hint();
-                    // C4 copying-collector flip (design 9.10.1 / 9.11.15): the
-                    // PRECISE exact-rootset model. The recorded `gc_live_hint` is
-                    // STALE under the trace (it is from a PAST gc_bif/allocate; the
-                    // process may have laid live values into higher registers since
-                    // -- a use-after-free if rooted as the live bound, the 9.10.1
-                    // failure). The sound source is the NEXT op: at a
-                    // reduction-exhaustion yield DREAM has not yet run the op at
-                    // `task.interp.ip`, and the BEAM calling convention guarantees
-                    // the registers that op does not name are dead. So under the
-                    // flip the effective hint is `resume_live_x_extent(resume_op)`
-                    // -- OTP's `p->arity`-at-context-switch -- when that op carries a
-                    // bound, and `None` (conservative full scan) otherwise. The
-                    // recorded hint is still drained (state hygiene) but never used
-                    // as the bound under the flip. This cuts the per-GC root-Vec
-                    // build+scan from the full 1024 X-slots to the live handful --
-                    // ~19% off sieve N=5000 on the GC-heavy scheduler path (9.11.15)
-                    // -- while keeping the C6/C9/C10/C11 escapes covered: a dropped
-                    // register is provably dead (54/54 + poison-clean). NB it does
-                    // NOT move fib: fib never GCs (no cons -> empty young -> this
-                    // block's collection never fires), so its regression is
-                    // elsewhere (a flip-wide dispatch codegen cost on the no-GC
-                    // path, 9.11.15).
+                    // C4 copying-collector flip: root the FULL allocated X register
+                    // file under the flip (GAP-9 fix -- C12 narrowing REVERTED).
+                    //
+                    // C12 (design 9.10.1 / 9.11.15) narrowed the X rootset to
+                    // `resume_live_x_extent(resume_op)` on a reduction-exhaustion
+                    // yield, on the premise that OTP's `p->arity`-at-context-switch
+                    // invariant holds at DREAM's yield point: the resume op's
+                    // arity/`live` operand bounds every live X register, and the
+                    // BEAM calling convention makes the rest dead. The dialyzer
+                    // `--build_plt --apps erts` boot fan-out DISPROVED that premise
+                    // for DREAM (GAP-9): the `DREAMVM_GC_LEAK_POISON` tripwire + the
+                    // C9 missed-root finder named live cons values in
+                    // `x_regs[12..16]` (owner == the collecting process itself) that
+                    // a `resume_live_x_extent` bound below 12 dropped from the
+                    // rootset. Their young cells were never promoted, were
+                    // bulk-reclaimed with the from-space, and the next slot's GC
+                    // re-encountered the now-dangling X register and dereferenced a
+                    // freed slab -- the GAP-9 heap-use-after-free (SIGSEGV in the
+                    // boot, before "Creating PLT").
+                    //
+                    // The exact live X extent at an arbitrary slot-boundary GC point
+                    // is NOT reliably recoverable from the resume op in DREAM -- the
+                    // same conclusion C6 reached for the Y stack (a deep
+                    // proc_lib/gen_server/supervisor call chain, the inets/dialyzer
+                    // boot shape, leaves live values the watermark / op-operand does
+                    // not describe). So we mirror C6 exactly: root the whole
+                    // allocated X bank. Over-tracing a dead slot is a minor memory
+                    // over-approximation; dropping a live root is a silent UAF. The
+                    // narrowed model is a perf lever (~19% on sieve N=5000), not a
+                    // correctness primitive; it returns only behind a sound,
+                    // independently-verified live-X source (a future exact-rootset
+                    // follow-on). `live_hint` is still drained for state hygiene but
+                    // not used as the bound under the flip.
+                    //
+                    // The flip-OFF path (`--no-default-features`, the ADR-0008 oracle
+                    // reference) keeps the recorded-hint model below, unchanged.
                     #[cfg(feature = "unsafe-arena")]
                     let effective_hint: Option<u16> = {
                         let _ = live_hint;
-                        slot_yielded
-                            .then(|| {
-                                task.interp
-                                    .dispatch_module
-                                    .as_deref()
-                                    .unwrap_or(&*task.module)
-                                    .instructions
-                                    .get(task.interp.ip)
-                                    .and_then(dreamvm_interp::resume_live_x_extent)
-                            })
-                            .flatten()
-                            .map(|e| e as u16)
+                        let _ = slot_yielded;
+                        // None => `gc_x_root_extent` falls back to the full bank.
+                        None::<u16>
                     };
                     #[cfg(not(feature = "unsafe-arena"))]
                     let effective_hint = live_hint;

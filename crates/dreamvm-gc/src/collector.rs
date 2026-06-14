@@ -71,6 +71,72 @@ use dreamvm_term::arena_kernel::{
 
 use crate::hook::ResourceDropHook;
 
+thread_local! {
+    /// GAP-9 diagnostic: which scan phase is currently reading a word, so the
+    /// tripwire can name the holder kind (root slot / to-space cell / old-cons
+    /// in-place / boxed interior) that carried the dangling pointer.
+    static TRIPWIRE_CTX: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
+}
+
+/// GAP-9 tripwire (LEAK_POISON-gated): assert that a cons cell classified
+/// "not from-space" by the generational scan does NOT address a region a prior
+/// minor GC already freed. With `DREAMVM_GC_LEAK_POISON` set, freed young slabs
+/// are leaked + their `[base,end)` ranges recorded (`record_freed_range`), so a
+/// stale interior pointer the trace failed to rewrite lands in a freed range and
+/// fires HERE -- at the GC that re-encounters it, before the UAF deref -- naming
+/// the dangling cell. O(freed-ranges) per old-cons classification, never on the
+/// cons hot path; a no-op (one cached env read) unless the env var is set. The
+/// env read is cached so it is not a per-cons syscall.
+/// Is the GAP-9 tripwire armed? `DREAMVM_GC_LEAK_POISON` is read once and cached
+/// in a relaxed atomic, so the steady-state cost is a single relaxed load + a
+/// branch -- cheap enough to leave on the GC scan path, and a compile-time no-op
+/// for the non-poison build's behaviour (the env var is unset in production).
+#[inline]
+fn tripwire_armed() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static GATE: AtomicU8 = AtomicU8::new(0); // 0=unknown, 1=off, 2=on
+    match GATE.load(Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some();
+            GATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+        2 => true,
+        _ => false,
+    }
+}
+
+/// Tag the current scan phase for the GAP-9 tripwire's holder-naming. Gated so
+/// the non-poison GC scan path never touches the thread-local.
+#[inline]
+fn set_tripwire_ctx(ctx: &'static str) {
+    if tripwire_armed() {
+        TRIPWIRE_CTX.with(|c| c.set(ctx));
+    }
+}
+
+#[inline]
+fn debug_dangle_tripwire(addr: usize) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    if !tripwire_armed() {
+        return;
+    }
+    // `self_id` is irrelevant for the freed check (a freed range is dangling for
+    // any owner); pass the untagged sentinel so only the `freed=true` arm fires.
+    if let Some((owner, true)) = dreamvm_term::addr_foreign_owner(addr, u64::MAX) {
+        let ctx = TRIPWIRE_CTX.with(|c| c.get());
+        static FIRED: AtomicU8 = AtomicU8::new(0);
+        if FIRED.swap(1, Ordering::Relaxed) == 0 {
+            eprintln!(
+                "GAP-9 missed-forwarding tripwire: a cons cell at {addr:#x} classified \
+                 'not from-space' by the generational scan addresses a young region a \
+                 PRIOR minor GC already freed (freeing owner {owner:#x}, current scan \
+                 context = {ctx})."
+            );
+        }
+    }
+}
+
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
 /// [`ConsPtr`]. The `MOVE_CONS` analogue (design section 2.2 step 4):
 ///
@@ -176,6 +242,15 @@ fn evacuate_word<F: Fn(usize) -> bool>(
                 // young from-space, so enqueue it for a one-time scan-in-place
                 // (deduped by the visited-set, which also terminates an old-cons
                 // cycle that carries no forwarding mark).
+                //
+                // GAP-9 tripwire (LEAK_POISON-gated, O(freed-ranges), cheap): a
+                // cons word reaching this branch must address a LIVE cell (a real
+                // old-gen survivor or an off-heap literal) -- NEVER a slab a prior
+                // minor GC already freed. If it addresses a recorded freed range,
+                // the prior GC missed rewriting this interior pointer to its
+                // promoted to-space location: deref below would be a UAF. Fire
+                // here, at the GC that re-encounters the dangle, naming the slot.
+                debug_dangle_tripwire(from.addr());
                 if scan.visited.insert(from.addr()) {
                     scan.pending_old_cons.push(from);
                 }
@@ -212,6 +287,7 @@ fn drain_pending<F: Fn(usize) -> bool>(to_space: &mut Region, scan: &mut Scan<F>
             // this boxed payload this slot (`ProcessHeap` is `Send + !Sync`). The
             // `visit` closure evacuates each interior cons and rewrites the slot;
             // nested boxes are enqueued, not recursed.
+            set_tripwire_ctx("boxed-interior-drain");
             unsafe {
                 visit_boxed_interior_slots(boxed_word, &mut |slot| {
                     let nw = evacuate_word(slot_word(slot), to_space, scan);
@@ -225,6 +301,7 @@ fn drain_pending<F: Fn(usize) -> bool>(to_space: &mut Region, scan: &mut Scan<F>
             // head/tail may point into the young from-space; evacuate those and
             // rewrite the cell's words in place. The cell itself is not moved.
             // SAFETY: a live cell uniquely owned by the collector this scan.
+            set_tripwire_ctx("old-cons-in-place-drain");
             let (head_word, tail_word) = unsafe { (old.head_word(), old.tail_word()) };
             let new_head = evacuate_word(head_word, to_space, scan);
             let new_tail = evacuate_word(tail_word, to_space, scan);
@@ -324,6 +401,7 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
 
     // (1) Evacuate roots, rewriting each slot in place, then drain any boxes /
     // in-place old cons the roots enqueued.
+    set_tripwire_ctx("root-evacuation");
     for slot in roots {
         let new_word = evacuate_word(slot_word(slot), to_space, &mut scan);
         rewrite_slot(slot, new_word);
@@ -339,6 +417,7 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     // pre-existing (already-correct) cells.
     let mut scan_idx = scan_start;
     while scan_idx < to_space.len() {
+        set_tripwire_ctx("to-space-cursor-scan");
         let cell = to_space
             .cell_at(scan_idx)
             .expect("scan < alloc, so the cell is within the bump extent");
@@ -788,6 +867,125 @@ mod tests {
             other => panic!("the old -> young edge must remain a cons, got {other:?}"),
         }
 
+        std::mem::forget(root);
+        old.bulk_reclaim();
+    }
+
+    #[test]
+    fn old_boxed_interior_young_edge_is_rewritten_across_consecutive_minor_gcs() {
+        // GAP-9 reproduction: the BOXED-interior analogue of the bare-cons
+        // `old_to_young_edge_*` test above. A long-lived OLD survivor cell whose
+        // HEAD is a boxed tuple `{0, [young_child]}` -- the interior list lives in
+        // a FRESH young region built between two consecutive minor GCs. The next
+        // minor GC reaches the old cell, scans it in place (`pending_old_cons`),
+        // and must evacuate the boxed-interior young child into old AND rewrite the
+        // box's interior slot. If the kernel leaves that interior slot pointing
+        // into the about-to-be-freed young from-space, the post-GC deref of the
+        // box interior is a use-after-free Miri catches -- the exact dialyzer
+        // PLT-build boot-fanout shape (a `Boxed::Fun`/`Boxed::Tuple` held by an
+        // old survivor whose interior cons points into a since-freed young slab).
+        let mut young = Region::new();
+        let mut old = Region::new();
+
+        // --- GC #1: seed `old` with a survivor cell whose head is a boxed tuple.
+        // Build the tuple's interior list [10] in young, wrap it in a tuple, and
+        // make a young cell hold that tuple as its head; root + promote it to old.
+        let inner1 = cons_in(10, into_word(Term::nil()), &mut young);
+        // SAFETY: `inner1` is a live young cons word; wrap it as a Term slot inside
+        // the tuple. The tuple is a Box-RAII boxed payload; its interior aliases
+        // the young cell, which the trace must evacuate + rewrite.
+        let tuple1 = Term::tuple(vec![Term::int(0), unsafe { from_word(inner1) }]);
+        let survivor_word = young
+            .bump(into_word(tuple1), into_word(Term::nil()))
+            .retag_word();
+        let mut root = root_of(survivor_word);
+        {
+            let from = young_only(&young);
+            let scan_start = old.len();
+            cheney_collect_with_start([&mut root], from, &mut old, scan_start);
+        }
+        reclaim_dead(&young, None);
+        let freed = std::mem::replace(&mut young, Region::new());
+        freed.bulk_reclaim(); // young from-space #1 is gone.
+
+        // `root` now addresses the promoted survivor cell in `old`; its head is the
+        // (unmoved, Box-RAII) tuple whose interior list now lives in `old`.
+        let old_survivor = match classify_word(slot_word(&root)) {
+            ConsWord::Cons(p) => p,
+            _ => panic!("promoted root must be a cons"),
+        };
+
+        // --- Between GCs: build a NEW young list and overwrite the tuple's
+        // interior slot to point at it (an OLD-box-interior -> YOUNG edge). Real
+        // workloads create this via setelement / record update / ETS read into a
+        // long-lived boxed term; here we patch the tuple's interior directly.
+        let young_child = cons_in(99, into_word(Term::nil()), &mut young);
+        // SAFETY: the old survivor's head is a live boxed tuple word uniquely owned
+        // here; rewrite its interior cons slot (element 1) to the new young cell.
+        let head_box = unsafe { old_survivor.head_word() };
+        unsafe {
+            visit_boxed_interior_slots(head_box, &mut |slot| {
+                // Element 0 is the immediate int(0); element 1 is the interior
+                // cons we redirect to the fresh young cell. Match on the current
+                // word: only rewrite the cons slot.
+                if slot_word(slot) & 0b111 == 0b001 {
+                    rewrite_slot(slot, young_child);
+                }
+            });
+        }
+
+        // --- GC #2: the second minor GC. The old survivor holds a boxed-interior
+        // edge into the fresh young region. The kernel must scan the old cell in
+        // place, descend into its boxed head, promote `young_child`, and rewrite
+        // the box's interior slot -- otherwise that interior dangles into the freed
+        // young from-space.
+        {
+            let from = young_only(&young);
+            let scan_start = old.len();
+            cheney_collect_with_start([&mut root], from, &mut old, scan_start);
+        }
+        reclaim_dead(&young, None);
+        let freed2 = std::mem::replace(&mut young, Region::new());
+        freed2.bulk_reclaim(); // young from-space #2 is gone.
+
+        // --- The UAF tripwire: walk the old survivor's boxed interior. After GC #2
+        // its interior cons MUST point into `old` (the promoted young_child), NOT
+        // into the freed young from-space. Dereferencing it proves no dangle.
+        let head_after = match classify_word(slot_word(&root)) {
+            ConsWord::Cons(p) => p,
+            _ => panic!("root still a cons after GC #2"),
+        };
+        let head_box_after = unsafe { head_after.head_word() };
+        let mut interior_ok = false;
+        // SAFETY: the boxed tuple is live in the Box-RAII storage; read its
+        // interior cons (relocated into `old`) and assert it is not dangling.
+        unsafe {
+            visit_boxed_interior_slots(head_box_after, &mut |slot| {
+                let w = slot_word(slot);
+                if w & 0b111 == 0b001 {
+                    let child = match classify_word(w) {
+                        ConsWord::Cons(p) => p,
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        old.owns_addr(child.addr()),
+                        "the old box-interior young edge must be promoted into live \
+                         old, not left dangling into the freed young from-space"
+                    );
+                    // The deref is the UAF tripwire: if the kernel left the box
+                    // interior pointing into freed young, Miri reports a UAF here.
+                    let cw = child.head_word();
+                    assert_eq!(from_word(cw).as_int(), Some(99), "child intact");
+                    std::mem::forget(from_word(cw));
+                    interior_ok = true;
+                }
+            });
+        }
+        assert!(interior_ok, "the boxed tuple's interior cons was visited");
+
+        // Cleanup: null the box interior so its Drop touches no old-region cell,
+        // then reclaim. `reclaim_test_boxes` handles the box reachable from `root`.
+        reclaim_test_boxes(&[&root], &old);
         std::mem::forget(root);
         old.bulk_reclaim();
     }
