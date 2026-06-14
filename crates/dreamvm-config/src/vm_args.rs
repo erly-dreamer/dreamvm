@@ -105,6 +105,10 @@ impl CliOverrides {
             // the `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` environment, not a `-flag`);
             // the daemon's `--epmd-address` is the explicit CLI rung.
             epmd_address: None,
+            // No `vm.args` flag projects to the EPMD mode; the daemon's
+            // `--epmd-mode` is the explicit CLI rung (and `DREAM_EPMD_MODE` the
+            // env rung).
+            epmd_mode: None,
             boot_mode,
             // No `vm.args` flag projects to the health probe bind address; it
             // is a DREAM-only knob (no OTP equivalent). The daemon's
@@ -126,6 +130,7 @@ impl CliOverrides {
             cookie: self.cookie.or(lower.cookie),
             log_level: self.log_level.or(lower.log_level),
             epmd_address: self.epmd_address.or(lower.epmd_address),
+            epmd_mode: self.epmd_mode.or(lower.epmd_mode),
             boot_mode: self.boot_mode.or(lower.boot_mode),
             health_bind: self.health_bind.or(lower.health_bind),
             crashdump_format: self.crashdump_format.or(lower.crashdump_format),

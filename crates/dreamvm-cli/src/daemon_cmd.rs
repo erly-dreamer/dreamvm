@@ -57,7 +57,7 @@ use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
-    SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
+    EpmdMode, SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
     collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
@@ -220,6 +220,19 @@ pub struct DaemonArgs {
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 
+    /// EPMD sourcing policy: `auto` (default), `embedded`, or `external`.
+    ///
+    /// `auto` mirrors OTP `erl`'s first-node-starts-epmd behaviour: if no
+    /// external EPMD answers at the configured address, DREAM binds its own
+    /// in-process EPMD daemon; otherwise it registers against the running one.
+    /// `embedded` always binds the in-process daemon (and fails to boot if the
+    /// address is already taken). `external` requires an external EPMD (the
+    /// historical pre-embed behaviour). Highest precedence; beats
+    /// `DREAM_EPMD_MODE` and `dream.toml [dist] epmd_mode`. Ignored when
+    /// `ERL_DIST_PORT` is set (that path bypasses EPMD entirely).
+    #[arg(long = "epmd-mode", value_name = "MODE")]
+    pub epmd_mode: Option<String>,
+
     /// Maximum milliseconds to wait for applications to shut down cleanly when
     /// `init:stop/1` or `init:reboot/0` is called before force-halting.
     /// OTP's `-shutdown_time` equivalent. `0` (the default) means no timeout:
@@ -375,6 +388,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         start: Vec::new(),
         listen_port: None,
         epmd_address: None,
+        epmd_mode: None,
         shutdown_time: None,
         healthz_addr: None,
         check: false,
@@ -871,6 +885,21 @@ fn resolve_config(
         )));
     }
 
+    // Validate an explicit `--epmd-mode` up front: an unrecognised value is a
+    // loud usage error (never a silent fall-back to the file/default mode, so
+    // an operator asking for `external` is not silently given `auto`).
+    let epmd_mode = match &args.epmd_mode {
+        Some(s) => match dreamvm_config::EpmdMode::parse_mode(s) {
+            Some(mode) => Some(mode),
+            None => {
+                return Err(DaemonError::usage(format!(
+                    "--epmd-mode must be auto|embedded|external, got {s:?}"
+                )));
+            }
+        },
+        None => None,
+    };
+
     // The explicit flags (highest precedence at the CLI rung).
     // boot_mode has no explicit CLI flag (`--mode` is not a daemon flag);
     // it flows in from the forward-compat erl_flags / vm.args via projected_vm_args.
@@ -889,6 +918,7 @@ fn resolve_config(
         cookie: args.cookie.clone(),
         log_level: args.log_level.clone(),
         epmd_address: args.epmd_address.clone(),
+        epmd_mode,
         boot_mode: None,
         health_bind: args.healthz_addr.clone(),
         crashdump_format,
@@ -1301,6 +1331,133 @@ fn print_banner(config: &VmConfig) {
     };
     daemon_note!("DREAM {} -- node {node}{tls}", env!("CARGO_PKG_VERSION"));
     daemon_note!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)");
+}
+
+/// A self-hosted EPMD daemon owned by the running DREAM node (CB-5).
+///
+/// Holds the spawned `serve()` task and a one-shot shutdown sender. On
+/// [`EmbeddedEpmd::shutdown`] (or drop), the serve loop is signalled to stop
+/// and the bound port is released -- the same lifecycle the in-process test
+/// harness uses (`dreamvm-test-epmd`'s `EpmdGuard`), but driven on the
+/// daemon's own multi-thread runtime via `tokio::spawn` rather than a
+/// dedicated thread (the daemon path is always already inside a runtime).
+struct EmbeddedEpmd {
+    /// The address the embedded daemon is actually bound to. When the
+    /// configured port was `0` (the test pattern) this is the OS-assigned
+    /// ephemeral port; otherwise it equals the configured address. Node
+    /// registration (`DreamNode::with_epmd`) and outbound seed dials both
+    /// target this address.
+    addr: SocketAddr,
+    /// Fires the serve loop's shutdown; `Some` until `shutdown` takes it.
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The spawned serve task, awaited on `shutdown` so the port is released
+    /// before the daemon returns.
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EmbeddedEpmd {
+    /// The bound address (the registration / dial target).
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signal the serve loop to stop and await its task so the port is freed.
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Decide whether to embed EPMD and, if so, bind + serve the in-process erly
+/// EPMD daemon at the configured address.
+///
+/// Returns `Ok(Some(handle))` when an embedded daemon was started (the caller
+/// must register against `handle.addr()` and shut it down on teardown), or
+/// `Ok(None)` when DREAM should use an external EPMD already listening at
+/// `epmd_addr`.
+///
+/// Mode semantics (`[dist] epmd_mode` / `DREAM_EPMD_MODE` / `--epmd-mode`):
+///
+/// * [`EpmdMode::External`] -- never embed; the caller registers against the
+///   external daemon at `epmd_addr` (the historical pre-embed behaviour).
+/// * [`EpmdMode::Embedded`] -- always bind the in-process daemon; a bind
+///   failure (e.g. the port is already taken by a real `epmd`) is a hard
+///   startup error.
+/// * [`EpmdMode::Auto`] (the default) -- mirror OTP `erl`'s
+///   first-node-starts-epmd behaviour: if an external EPMD already answers a
+///   TCP connect at `epmd_addr`, use it; otherwise bind the in-process
+///   daemon. A bind race (someone grabbed the port between the probe and the
+///   bind) falls back to the external daemon rather than failing.
+///
+/// This is only called in standard (non-bypass) mode; the `ERL_DIST_PORT`
+/// bypass path skips EPMD entirely and never reaches here.
+async fn maybe_embed_epmd(
+    mode: EpmdMode,
+    epmd_addr: SocketAddr,
+) -> Result<Option<EmbeddedEpmd>, DaemonError> {
+    use erly_epmd_host_tokio::EpmdHost;
+
+    // An external EPMD is "reachable" when a plain TCP connect succeeds within
+    // a short budget. This is exactly the probe `dreamvm doctor` uses, and a
+    // bare connect (no NAMES_REQ) is enough to tell "a daemon is listening"
+    // -- mirroring how OTP's `erl` decides whether epmd is already up before
+    // it spawns `epmd -daemon`. A blocking `std::net` connect on a tiny
+    // timeout is fine here: this runs once at boot, before the scheduler
+    // threads exist, never on a scheduler thread (resilience.md).
+    let external_reachable = || {
+        std::net::TcpStream::connect_timeout(&epmd_addr, std::time::Duration::from_millis(250))
+            .is_ok()
+    };
+
+    match mode {
+        EpmdMode::External => Ok(None),
+        EpmdMode::Auto if external_reachable() => Ok(None),
+        EpmdMode::Embedded | EpmdMode::Auto => {
+            // Bind the in-process daemon. In `Embedded` mode a bind failure is
+            // fatal; in `Auto` it means we lost a race for the port (an
+            // external epmd appeared after the probe) -- fall back to external.
+            let host = match EpmdHost::bind(epmd_addr).await {
+                Ok(host) => host,
+                Err(err) => {
+                    return match mode {
+                        EpmdMode::Embedded => Err(DaemonError::load(format!(
+                            "embedded EPMD failed to bind {epmd_addr}: {err} \
+                             (another epmd may already own the port; use \
+                             --epmd-mode external to register against it)"
+                        ))),
+                        // Auto: a real epmd grabbed the port -- use it.
+                        _ => Ok(None),
+                    };
+                }
+            };
+            let bound = host
+                .local_addr()
+                .map_err(|e| DaemonError::load(format!("embedded EPMD local_addr: {e}")))?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                // Serve until the daemon shuts us down (oneshot fires) or an
+                // honoured KILL_REQ stops the daemon. Dropping `host` when this
+                // returns releases the bound port.
+                tokio::select! {
+                    _ = shutdown_rx => {}
+                    res = host.serve() => {
+                        if let Err(err) = res {
+                            daemon_enote!("embedded EPMD serve ended: {err}");
+                        }
+                    }
+                }
+            });
+            Ok(Some(EmbeddedEpmd {
+                addr: bound,
+                shutdown: Some(shutdown_tx),
+                task: Some(task),
+            }))
+        }
+    }
 }
 
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
@@ -1758,10 +1915,28 @@ async fn run_node(
     // the acceptance harness + parallel dist tests stop contending for the
     // well-known port (#53). The same address is used for registration (listen)
     // and every outbound seed dial (connect).
-    let epmd_addr = config
+    let configured_epmd_addr = config
         .dist
         .epmd
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+
+    // CB-5: in standard (non-bypass) mode the daemon self-hosts EPMD instead
+    // of requiring an external `epmd` binary. The `ERL_DIST_PORT` bypass path
+    // has no EPMD to embed -- skip the embed entirely there. `maybe_embed_epmd`
+    // honours the resolved `epmd_mode` (auto | embedded | external) and returns
+    // the address node registration should target: the embedded daemon's bound
+    // address when we embed (which equals the configured address unless the
+    // configured port was `0`, the ephemeral-port test pattern), else the
+    // configured external address.
+    let embedded_epmd = if config.dist.erl_dist_port.is_some() {
+        None
+    } else {
+        maybe_embed_epmd(config.dist.epmd_mode, configured_epmd_addr).await?
+    };
+    let epmd_addr = embedded_epmd
+        .as_ref()
+        .map(EmbeddedEpmd::addr)
+        .unwrap_or(configured_epmd_addr);
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
         .with_visibility(true)
@@ -1799,9 +1974,14 @@ async fn run_node(
              (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
         );
     } else {
+        let epmd_kind = if embedded_epmd.is_some() {
+            "embedded EPMD"
+        } else {
+            "external EPMD"
+        };
         daemon_note!(
             "dreamvm daemon: {node_name} listening on dist port {bound}, \
-             registered with EPMD at {epmd_addr}"
+             registered with {epmd_kind} at {epmd_addr}"
         );
     }
 
@@ -1832,10 +2012,22 @@ async fn run_node(
     for peer in node.nodes_connected() {
         node.disconnect(&peer).await;
     }
-    let shutdown_msg = if config.dist.erl_dist_port.is_some() {
-        "dreamvm daemon: shutdown complete (peers closed)"
+    // CB-5: stop the embedded EPMD daemon (if any) last -- after the node has
+    // closed its dist + EPMD-client connections, so the node's
+    // unregister-on-conn-close has already fired against the daemon. This
+    // releases the bound EPMD port for the next boot.
+    let epmd_shutdown_note = if let Some(embedded) = embedded_epmd {
+        embedded.shutdown().await;
+        " + embedded EPMD stopped"
     } else {
-        "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)"
+        ""
+    };
+    let shutdown_msg = if config.dist.erl_dist_port.is_some() {
+        "dreamvm daemon: shutdown complete (peers closed)".to_owned()
+    } else {
+        format!(
+            "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed{epmd_shutdown_note})"
+        )
     };
     daemon_note!("{shutdown_msg}");
     Ok(exit_code)
@@ -6582,6 +6774,7 @@ mod tests {
             start: Vec::new(),
             listen_port: None,
             epmd_address: None,
+            epmd_mode: None,
             shutdown_time: None,
             healthz_addr: None,
             check: false,

@@ -1449,6 +1449,8 @@ dependencies = [
  "erly-app-resource",
  "erly-config",
  "erly-cookie",
+ "erly-epmd-host-tokio",
+ "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",

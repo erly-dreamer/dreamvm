@@ -78,6 +78,64 @@ impl CookieMode {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EpmdMode: embedded vs external EPMD daemon
+// ---------------------------------------------------------------------------
+
+/// How the daemon sources its EPMD (Erlang Port Mapper Daemon).
+///
+/// Controlled by `dream.toml [dist] epmd_mode` (file rung) and the
+/// `DREAM_EPMD_MODE` environment variable (env rung, beats the file).
+///
+/// | Mode       | Behaviour                                                   |
+/// |------------|-------------------------------------------------------------|
+/// | `auto`     | Mirror OTP `erl`'s first-node-starts-epmd semantics: if no  |
+/// |            | external EPMD answers at the configured address, bind an    |
+/// |            | embedded one; otherwise register against the running        |
+/// |            | external EPMD. The default.                                 |
+/// | `embedded` | Always bind the in-process erly EPMD daemon. Fails to boot  |
+/// |            | if the address is already taken (a real EPMD is running).   |
+/// | `external` | Never embed; require an external EPMD at the address (the    |
+/// |            | historical pre-embed behaviour).                            |
+///
+/// The bypass mode (`ERL_DIST_PORT`) skips EPMD entirely and ignores this
+/// knob -- there is no EPMD in that path to embed or reach.
+///
+/// OTP reference: `erts/etc/common/erlexec.c` + `lib/kernel/src/erl_epmd.erl`
+/// -- `erl` starts `epmd -daemon` on first node when none is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EpmdMode {
+    /// Embed if the configured EPMD address is free, else use the external one.
+    #[default]
+    Auto,
+    /// Always bind the in-process erly EPMD daemon.
+    Embedded,
+    /// Never embed; require an external EPMD daemon at the address.
+    External,
+}
+
+impl EpmdMode {
+    /// Parse an `epmd_mode` string as it appears in `dream.toml` or
+    /// `DREAM_EPMD_MODE`. Returns `None` for an unrecognised value.
+    pub fn parse_mode(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "embedded" => Some(Self::Embedded),
+            "external" => Some(Self::External),
+            _ => None,
+        }
+    }
+
+    /// Serialise back to the canonical TOML/env-var string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Embedded => "embedded",
+            Self::External => "external",
+        }
+    }
+}
+
 /// Security-related configuration resolved from `dream.toml [security]` and
 /// the `DREAM_COOKIE_MODE` environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -524,6 +582,12 @@ pub struct DistConfig {
     /// well-known port (#53). Carried forward as a resolved [`SocketAddr`] so the
     /// boot path threads it straight into `DreamNode::with_epmd`.
     pub epmd: Option<SocketAddr>,
+    /// Whether the daemon embeds its own EPMD daemon, uses an external one, or
+    /// auto-detects (the default). See [`EpmdMode`]. Resolved from
+    /// `[dist] epmd_mode` (file), `DREAM_EPMD_MODE` (env), and the
+    /// `--epmd-mode` CLI flag. Ignored in the `ERL_DIST_PORT` bypass path,
+    /// which skips EPMD entirely.
+    pub epmd_mode: EpmdMode,
     /// Fixed distribution listen port from `ERL_DIST_PORT` (OTP 23+ container
     /// pattern). When `Some`, the daemon binds this exact port and EPMD
     /// registration is bypassed (peers that also know the port can connect
@@ -1155,6 +1219,10 @@ pub struct DistTable {
     /// (no `:port`) is rejected at parse time; supply `host:port`. Absent ->
     /// the standard `127.0.0.1:4369`.
     pub epmd: Option<String>,
+    /// `epmd_mode = "auto" | "embedded" | "external"` -- whether to embed the
+    /// in-process EPMD daemon. Absent -> `auto`. An unrecognised value is a
+    /// loud parse error. See [`EpmdMode`].
+    pub epmd_mode: Option<String>,
 }
 
 /// Error parsing a `dream.toml`.
@@ -1180,6 +1248,11 @@ pub enum ConfigError {
     /// `[dist] epmd` did not parse as a `host:port` socket address.
     #[error("dream.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
     BadEpmdAddress(String),
+    /// `[dist] epmd_mode` was not one of the recognised variants.
+    #[error(
+        "dream.toml [dist]: epmd_mode must be \"auto\", \"embedded\", or \"external\", got {0:?}"
+    )]
+    BadEpmdMode(String),
     /// `[security] cookie_mode` was not one of the recognised variants.
     #[error(
         "dream.toml [security]: cookie_mode must be \
@@ -1249,6 +1322,14 @@ impl DreamToml {
             && parse_epmd_address(epmd).is_none()
         {
             return Err(ConfigError::BadEpmdAddress(epmd.clone()));
+        }
+        // Validate [dist] epmd_mode eagerly: an unrecognised value is a loud
+        // error, never a silent fall-back to `auto` (operator typo must not
+        // silently re-enable embedding when they asked for external, etc.).
+        if let Some(mode) = &parsed.dist.epmd_mode
+            && EpmdMode::parse_mode(mode).is_none()
+        {
+            return Err(ConfigError::BadEpmdMode(mode.clone()));
         }
         // Validate [security] cookie_mode eagerly: an unrecognised value is a
         // loud error, never a silent fall-back (operator typo must not silently
@@ -1381,6 +1462,15 @@ pub struct EnvOverrides {
     /// file-level or default value takes over).
     pub cookie_mode: Option<CookieMode>,
 
+    /// `DREAM_EPMD_MODE` -- embedded / external / auto EPMD policy.
+    ///
+    /// Accepted values: `"auto"` (default), `"embedded"`, `"external"`. Sits
+    /// at the env rung (above `dream.toml [dist] epmd_mode`, below the
+    /// `--epmd-mode` CLI flag). An unrecognised value is silently ignored so a
+    /// typo does not prevent startup (the file-level or default value takes
+    /// over).
+    pub epmd_mode: Option<EpmdMode>,
+
     /// `RELEASE_VSN` -- release version string from a mix/relx release.
     ///
     /// `None` when the variable is not set (non-release deployments).
@@ -1466,6 +1556,14 @@ impl EnvOverrides {
             .filter(|s| !s.is_empty())
             .and_then(|s| CookieMode::parse_mode(&s));
 
+        // DREAM_EPMD_MODE: env-rung override for the embedded/external EPMD
+        // policy. Unrecognised values are silently dropped (a typo must not
+        // prevent startup; the file-level or default value takes over).
+        let epmd_mode = std::env::var("DREAM_EPMD_MODE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| EpmdMode::parse_mode(&s));
+
         EnvOverrides {
             // DREAM_NODE supports ${VAR} substitution for the k8s downward-API
             // pattern (e.g. `DREAM_NODE=myapp-${POD_IP}@cluster.local`).
@@ -1492,6 +1590,7 @@ impl EnvOverrides {
                 .ok()
                 .filter(|s| !s.is_empty()),
             cookie_mode,
+            epmd_mode,
             release_vsn: std::env::var("RELEASE_VSN").ok().filter(|s| !s.is_empty()),
             release_root: std::env::var("RELEASE_ROOT").ok().filter(|s| !s.is_empty()),
             release_tmp: std::env::var("RELEASE_TMP").ok().filter(|s| !s.is_empty()),
@@ -1526,6 +1625,11 @@ pub struct CliOverrides {
     /// time (the file value, then the default, then takes over) -- the CLI
     /// layer surfaces the parse error before it reaches here.
     pub epmd_address: Option<String>,
+    /// `--epmd-mode` -> embedded / external / auto EPMD policy. Highest
+    /// precedence; beats `DREAM_EPMD_MODE` and `dream.toml [dist] epmd_mode`.
+    /// `None` means the flag was absent. An unrecognised value surfaces as a
+    /// usage error in the CLI layer before it reaches here.
+    pub epmd_mode: Option<EpmdMode>,
     /// `-mode interactive | embedded` from the `erl_flags` / `vm.args` input.
     ///
     /// `None` means the flag was absent; the resolver falls back to the
@@ -1726,6 +1830,21 @@ pub fn resolve(
         .or_else(|| file.dist.epmd.as_deref().and_then(parse_epmd_address))
         .or(defaults.dist.epmd);
 
+    // EPMD mode precedence: CLI > env (DREAM_EPMD_MODE) > file
+    // (`[dist] epmd_mode`) > default (Auto). The file value is validated in
+    // `parse` (a typo is a loud error); env/CLI typos are dropped earlier
+    // (env in `from_env`, CLI in the cli layer).
+    let epmd_mode = cli
+        .epmd_mode
+        .or(env.epmd_mode)
+        .or_else(|| {
+            file.dist
+                .epmd_mode
+                .as_deref()
+                .and_then(EpmdMode::parse_mode)
+        })
+        .unwrap_or(defaults.dist.epmd_mode);
+
     let dist = DistConfig {
         port_range: match (file.dist.port_min, file.dist.port_max) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
@@ -1733,6 +1852,7 @@ pub fn resolve(
         },
         tls: dist_tls,
         epmd,
+        epmd_mode,
         // ERL_DIST_PORT bypasses EPMD entirely; env-rung only (no CLI/file
         // equivalent -- use --listen-port for a CLI pin, or port_range in
         // dream.toml for a file pin).
@@ -2734,6 +2854,75 @@ mod tests {
         assert!(
             matches!(err, ConfigError::BadCookieMode(ref v) if v == "launch_missiles"),
             "expected BadCookieMode, got {err:?}"
+        );
+    }
+
+    // -- [dist] epmd_mode (CB-5) ---------------------------------------------
+
+    #[test]
+    fn epmd_mode_default_is_auto() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.dist.epmd_mode, EpmdMode::Auto);
+    }
+
+    #[test]
+    fn epmd_mode_parse_round_trips() {
+        for mode in [EpmdMode::Auto, EpmdMode::Embedded, EpmdMode::External] {
+            assert_eq!(EpmdMode::parse_mode(mode.as_str()), Some(mode));
+        }
+        assert_eq!(EpmdMode::parse_mode("nonsense"), None);
+        assert_eq!(EpmdMode::parse_mode(""), None);
+    }
+
+    #[test]
+    fn epmd_mode_from_file_rung() {
+        let file = DreamToml::parse("[dist]\nepmd_mode = \"embedded\"\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.dist.epmd_mode, EpmdMode::Embedded);
+    }
+
+    #[test]
+    fn epmd_mode_env_beats_file() {
+        let file = DreamToml::parse("[dist]\nepmd_mode = \"embedded\"\n").expect("parses");
+        let env = EnvOverrides {
+            epmd_mode: Some(EpmdMode::External),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
+        assert_eq!(cfg.dist.epmd_mode, EpmdMode::External);
+    }
+
+    #[test]
+    fn epmd_mode_cli_beats_env_and_file() {
+        let file = DreamToml::parse("[dist]\nepmd_mode = \"embedded\"\n").expect("parses");
+        let env = EnvOverrides {
+            epmd_mode: Some(EpmdMode::External),
+            ..EnvOverrides::default()
+        };
+        let cli = CliOverrides {
+            epmd_mode: Some(EpmdMode::Auto),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(&cli, &env, &file, &VmFlags::default());
+        assert_eq!(cfg.dist.epmd_mode, EpmdMode::Auto);
+    }
+
+    #[test]
+    fn epmd_mode_unknown_in_file_is_a_loud_error() {
+        let err = DreamToml::parse("[dist]\nepmd_mode = \"telepathy\"\n").unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadEpmdMode(ref v) if v == "telepathy"),
+            "expected BadEpmdMode, got {err:?}"
         );
     }
 

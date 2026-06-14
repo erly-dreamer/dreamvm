@@ -4,7 +4,8 @@
 //! one-line reason for each. Exits non-zero if any check fails.
 //!
 //! Checks:
-//! 1. EPMD reachable at the configured or default `127.0.0.1:4369`.
+//! 1. EPMD available: external reachable at the configured / default
+//!    `127.0.0.1:4369`, or DREAM embeds its own on boot (CB-5, `--epmd-mode`).
 //! 2. Cookie file present and readable (OTP two-tier search:
 //!    `$HOME/.erlang.cookie` then the XDG path -- matches the daemon).
 //! 3. `mise.toml` OTP version toolchain present on `PATH`.
@@ -95,29 +96,42 @@ pub fn run(args: DoctorArgs) -> std::process::ExitCode {
 // Individual checks
 // ---------------------------------------------------------------------------
 
-/// Check 1: EPMD reachable.
+/// Check 1: EPMD available (embedded or external).
 ///
 /// Attempts a TCP connect to the EPMD address with a 2-second timeout.
-/// A successful TCP connect means EPMD is up and accepting connections;
-/// we do not send the NAMES_REQ so no auth or protocol version matters.
+/// A successful TCP connect means an external EPMD is up and accepting
+/// connections; we do not send the NAMES_REQ so no auth or protocol version
+/// matters.
+///
+/// CB-5: a DREAM daemon self-hosts EPMD by default (`--epmd-mode auto`):
+/// when no external EPMD answers at the address, the first node binds its own
+/// in-process EPMD daemon -- mirroring OTP `erl`'s first-node-starts-epmd
+/// behaviour. So an unreachable external EPMD is no longer a FAIL: DREAM will
+/// embed one. The check reports which path applies (external reachable, or
+/// embedded-on-boot) and only FAILs on a malformed address.
 ///
 /// OTP reference: `lib/kernel/src/erl_epmd.erl` -- connects to `{EpmdHost, EpmdPort}`
-/// for every node registration / lookup.
+/// for every node registration / lookup; `erts/etc/common/erlexec.c` --
+/// `erl` starts `epmd -daemon` on first node when none is running.
 fn check_epmd(addr_str: &str) -> Check {
     let addr: SocketAddr = match addr_str.parse() {
         Ok(a) => a,
         Err(e) => {
-            return Check::fail("EPMD reachable", format!("bad address {addr_str:?}: {e}"));
+            return Check::fail("EPMD available", format!("bad address {addr_str:?}: {e}"));
         }
     };
 
     match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-        Ok(_) => Check::pass("EPMD reachable", format!("TCP connect to {addr} succeeded")),
-        Err(e) => Check::fail(
-            "EPMD reachable",
+        Ok(_) => Check::pass(
+            "EPMD available",
+            format!("external EPMD reachable at {addr} (TCP connect succeeded)"),
+        ),
+        Err(_) => Check::pass(
+            "EPMD available",
             format!(
-                "TCP connect to {addr} failed: {e} \
-                 (start EPMD with `epmd -daemon` or run `epmd -names` to verify)"
+                "no external EPMD at {addr}; DREAM will embed its own on boot \
+                 (--epmd-mode auto). Use --epmd-mode external to require an \
+                 external `epmd -daemon`."
             ),
         ),
     }

@@ -179,10 +179,25 @@ remaining work items.
   `epmd` was absent are un-gated and now always run. Round-trip coverage
   (`tests/in_process_roundtrip.rs`) proves the daemon answers
   `ALIVE2_REQ` + `NAMES_REQ` + `PORT_PLEASE2_REQ` and unregisters on
-  connection close, with no OTP binary. **Remaining (separate chunk,
-  owned elsewhere -- see Compat-binary tree P1 CB-5):** embed the same
-  in-process EPMD host in the production `dreamvm-cli daemon` so a
-  deployed DREAM node hosts its own EPMD without the external binary.
+  connection close, with no OTP binary. **Production embed -- DONE
+  (CB-5).** The production `dreamvm-cli daemon` now self-hosts EPMD: in
+  standard (non-bypass) mode it binds `erly_epmd_host_tokio::EpmdHost`
+  on the configured EPMD address (default `127.0.0.1:4369`), serves it
+  for the daemon lifetime on the daemon's own runtime, and shuts it down
+  cleanly on teardown -- then registers itself against it via the
+  unchanged `EpmdClient` lifecycle. A `--epmd-mode auto|embedded|external`
+  toggle (`[dist] epmd_mode` / `DREAM_EPMD_MODE`; default `auto`) mirrors
+  OTP `erl`'s first-node-starts-epmd behaviour: `auto` embeds when no
+  external EPMD answers the address, else uses the running one. The
+  `ERL_DIST_PORT` bypass path is untouched (no EPMD), and `--epmd-mode
+  external` keeps the historical require-an-external-epmd contract.
+  `dreamvm doctor`'s `check_epmd` reports "external reachable OR DREAM
+  embeds its own on boot". Coverage:
+  `crates/dreamvm-cli/tests/embedded_epmd.rs` boots the real daemon
+  binary with NO external epmd and asserts discoverability via the real
+  EPMD wire (PORT_PLEASE2 + NAMES with `erly_epmd_tokio::EpmdClient`),
+  plus the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd
+  guards.
 - **Dist fragmentation wire-format defect -- FIXED (erly + DREAM
   consumer).** The 64 KiB+ frag path nested a spurious `131 'D'`
   dist-header inside the FRAG_HEADER (a silent BEAM-divergence, ADR
@@ -693,8 +708,13 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   `which erl` -> `dream` symlink decision; the busybox basename dispatch +
   asdf/mise plugin (kerl out); chunks CB-4a arity table -> CB-4b install
   layout -> CB-4c symlink wiring, CB-4d `erts-<vsn>` shim CONTINGENT) ->
-  CB-5 `epmd` daemon (ERLY-OWNED
-  `erly-epmd-host-*`; ship our own, not client-only) -> CB-6 `erl_call`
+  CB-5 `epmd` daemon **(DONE)**: the production `dreamvm-cli daemon`
+  self-hosts EPMD via the ERLY-OWNED `erly-epmd-host-tokio::EpmdHost`
+  (not client-only) -- standard-mode embed on the configured address,
+  `--epmd-mode auto|embedded|external` toggle (default `auto`, OTP
+  first-node-starts-epmd parity), bypass + external paths preserved. See
+  `docs/crates/dreamvm-cli.md` (## Embedded EPMD) and
+  `crates/dreamvm-cli/tests/embedded_epmd.rs`. -> CB-6 `erl_call`
   subcommand (over `erly-rpc-tokio`).
 - **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
   `run_erl`/`to_erl` (both CONTINGENT), CB-9 `dialyzer`/`typer` (own

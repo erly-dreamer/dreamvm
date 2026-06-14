@@ -107,6 +107,9 @@ surface is still future work.
   resolved node name + cookie (see cookie fallback below), enabling TLS
   distribution (the C5 `DreamNode::with_tls` seam) when `dream.toml [dist]`
   carries TLS material;
+  in standard (non-bypass) mode, self-host EPMD (CB-5; see **## Embedded
+  EPMD** below) by binding the erly-owned `erly_epmd_host_tokio::EpmdHost`
+  on the resolved EPMD address before registration;
   `listen` (bind dist listener + register with EPMD, at the resolved
   `[dist] epmd` address) when a node name is set; dial the configured
   `[cluster] seed_nodes` on boot; print the banner; run the unified drive loop
@@ -129,7 +132,13 @@ surface is still future work.
     `dream.toml [dist] epmd`, else the standard `127.0.0.1:4369`). A bad
     `host:port` is a loud usage error. Pointing a node at a private EPMD on an
     ephemeral port stops parallel test clusters contending for the well-known
-    port.
+    port. In `auto`/`embedded` mode this is also where the daemon *binds* its
+    self-hosted EPMD.
+  - `--epmd-mode <auto|embedded|external>` (CB-5) -- whether the daemon
+    self-hosts EPMD (else `DREAM_EPMD_MODE`, else `dream.toml [dist]
+    epmd_mode`, else `auto`). See **## Embedded EPMD** below. An unrecognised
+    value is a loud usage error. Ignored when `ERL_DIST_PORT` is set (that
+    path bypasses EPMD entirely).
   - `--check` -- resolve config + init logging + print banner, then exit 0
     without binding any socket (the G1 health-check / config-validation
     hook). Validates the same `sys.config` it would launch with.
@@ -543,6 +552,71 @@ surface is still future work.
 - **Arg parser:** `clap` (workspace dep). Chosen over argh for its
   nested-subcommand ergonomics.
 
+## Embedded EPMD (CB-5)
+
+The production daemon self-hosts EPMD instead of requiring an external
+`epmd` binary. In standard (non-bypass) mode, `run_node` calls
+`maybe_embed_epmd` *before* `DreamNode::with_epmd` and interleaves like
+so:
+
+1. Resolve the configured EPMD address (`[dist] epmd` / `--epmd-address`,
+   else `127.0.0.1:4369`).
+2. `maybe_embed_epmd(mode, addr)` decides per the resolved `epmd_mode`
+   and, when embedding, binds the erly-owned
+   `erly_epmd_host_tokio::EpmdHost` on `addr`, spawns its `serve()` task
+   onto the daemon's own multi-thread runtime (held in an `EmbeddedEpmd`
+   guard with a one-shot shutdown), and returns the *bound* address.
+3. The bound address (the embedded daemon's, or the configured external
+   one) is handed to `DreamNode::with_epmd`, so the existing
+   `EpmdClient::register` ALIVE2_REQ lifecycle is **unchanged** -- it
+   simply registers against the embedded daemon.
+4. `DreamNode::listen` registers; outbound seed dials use the same
+   address for PORT_PLEASE2 lookups.
+5. On shutdown (after the node has closed its dist + EPMD-client
+   connections, so the node's unregister-on-conn-close has fired), the
+   `EmbeddedEpmd` guard's `shutdown()` signals the serve loop and awaits
+   the task, releasing the port.
+
+The embedded daemon speaks the real EPMD protocol (ALIVE2 /
+PORT_PLEASE2 / NAMES) and honours EPMD's unregister-on-connection-close
+semantics (`epmd_srv.c:615-635`), so a DREAM node with embedded EPMD is
+discoverable by OTP nodes and DREAM nodes exactly as via C `epmd`. This
+is the same `EpmdHost` the `dreamvm-test-epmd` harness runs in-process
+(it predates this and proved the binding/serving/shutdown shape); the
+daemon drives it on its existing runtime rather than a dedicated thread.
+
+### Toggle and default semantics
+
+`--epmd-mode auto|embedded|external` (precedence: CLI > `DREAM_EPMD_MODE`
+env > `[dist] epmd_mode` file > built-in default). **The default is
+`auto`**, which mirrors OTP `erl`'s first-node-starts-epmd behaviour
+(`erlexec.c` spawns `epmd -daemon` on the first node when none is
+running):
+
+- **`auto`** (default) -- probe the configured EPMD address with a short
+  TCP connect. If an external EPMD answers, register against it; else
+  bind the in-process daemon. A bind race (an external epmd appears
+  between the probe and the bind) falls back to the external daemon
+  rather than failing.
+- **`embedded`** -- always bind the in-process daemon. A bind failure
+  (e.g. the port is already taken by a real `epmd`) is a hard startup
+  error.
+- **`external`** -- never embed; require an external EPMD at the address
+  (the historical pre-embed contract). With no external epmd running the
+  daemon fails to boot at `DreamNode::listen` rather than silently
+  embedding one.
+
+The `ERL_DIST_PORT` bypass path skips EPMD entirely and ignores this
+knob -- there is no EPMD in that path to embed or reach. `dreamvm doctor`
+reports "external reachable, or DREAM embeds its own on boot" rather than
+FAILing on an unreachable external epmd, since a fresh DREAM node no
+longer needs one.
+
+Test coverage: `crates/dreamvm-cli/tests/embedded_epmd.rs` boots the
+real daemon binary with no external epmd and asserts discoverability over
+the real wire (`erly_epmd_tokio::EpmdClient` PORT_PLEASE2 + NAMES), plus
+the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
+
 ## Out of scope
 
 ### Out of domain
@@ -924,12 +998,16 @@ the `erts-<vsn>/bin/erl` symlink, which re-enters the same `bin/erl`.
   mise/asdf erlang install trees in descending version order, and prints a
   clear remediation message when none is found.
 
-- `epmd` is shimmed via `scripts/epmd_shim.sh`, a `#!/bin/sh` script
-  that `exec`s the system `epmd`. DREAM's erly-epmd-tokio is the client;
-  the epmd daemon itself remains the OTP-standard one. The shim resolves
-  `epmd` from `$ERL_EPMD_PATH`, then `PATH`, then the mise install tree.
-  Running our own epmd daemon vs piggybacking is deferred until a concrete
-  use case requires it.
+- `epmd` -- **the daemon ships its own (CB-5; see ## Embedded EPMD).** In
+  standard mode the production daemon self-hosts EPMD via the erly-owned
+  `erly_epmd_host_tokio::EpmdHost`, so a deployed DREAM node no longer
+  needs the OTP `epmd` binary at all (`--epmd-mode auto` mirrors OTP's
+  first-node-starts-epmd). The standalone `epmd` *binary* slot in the FHS
+  tree is still shimmed via `scripts/epmd_shim.sh` (a `#!/bin/sh` script
+  that `exec`s the system `epmd`, resolving it from `$ERL_EPMD_PATH`, then
+  `PATH`, then the mise install tree) for the case where an operator
+  explicitly invokes `epmd` as a standalone command or runs the daemon
+  with `--epmd-mode external` against a separately-managed daemon.
 
 **`mise` plugin (#me-1, CLOSED):**
 

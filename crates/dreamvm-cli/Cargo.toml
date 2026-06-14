@@ -79,6 +79,11 @@ rustix = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-rpc-tokio = { workspace = true }
 erly-rpc = { workspace = true }
+# CB-5: the production daemon self-hosts EPMD instead of requiring an external
+# `epmd` binary. The erly-owned in-process EPMD daemon binds the configured
+# EPMD address (default 127.0.0.1:4369), so a first DREAM node starts EPMD
+# itself -- mirroring OTP `erl`'s first-node-starts-epmd behaviour.
+erly-epmd-host-tokio = { workspace = true }
 # The daemon needs a tokio runtime to drive the async node (listen / accept /
 # poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
 # the workspace set (additive; does not affect other crates).
@@ -108,6 +113,9 @@ assert_cmd = { workspace = true }
 predicates = { workspace = true }
 # args_file chaining tests: create temp vm.args files on disk.
 tempfile = { workspace = true }
+# CB-5 embedded-EPMD discoverability test: query the daemon's self-hosted EPMD
+# over the real wire (PORT_PLEASE2 / NAMES) with the same client OTP nodes use.
+erly-epmd-tokio = { workspace = true }
 
 [lints]
 workspace = true
