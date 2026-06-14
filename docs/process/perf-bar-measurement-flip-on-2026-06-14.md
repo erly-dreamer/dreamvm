@@ -168,8 +168,16 @@ Same harness gaps as the 2026-06-12 sweep -- none acquired a rig since:
 - **Class 3 distribution throughput** (the 2-daemon perf harness). NOT
   MEASURED here (the dist-throughput signal lives in the backlog's
   Distribution section, separately).
-- **Class 4 cold start** (`scripts/perf-cold-start.sh` still does not
-  exist). NOT MEASURED.
+- **Class 4 cold start** -- MEASURED. `scripts/perf-cold-start.sh`
+  added; criterion `kernel_boot_to_ready` spans **~94 ms to ~122 ms**
+  across 4 runs on this shared 32-CPU host vs the <100ms daemon-no-app
+  bar: **STRADDLING** (best runs pass; high-load runs miss; quiesced
+  host needed for a clean verdict). Dominant cost is OTP kernel boot
+  on the switch interpreter (~93-121 ms of the total); bare VM init
+  (`scheduler_init`) is ~0.3 ms. Binary wall-clock (`dream erl
+  -noshell halt`) is ~538 ms vs C BEAM ~159 ms (3.38x) -- NOT the
+  bar, reflects the same dispatch overhead. Full numbers:
+  `docs/process/perf-cold-start-2026-06-14.md`.
 - **Boot-heavy compat-tool workloads** (rebar3 / typer / Elixir boot).
   These are NOT in the named-workload throughput rig (it runs single
   MFAs on committed `.beam` fixtures). The rig ran clean with no OOM /
