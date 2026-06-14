@@ -458,6 +458,66 @@ tracked under Deferred).
   documents the trade-off explicitly). The per-variant size is bounded by
   the largest variant; memory has not been microbenchmarked.
 
+## Move-elimination assessment (ADR 0018 IR-instruction-count lever)
+
+ADR 0018 names "IR instruction count (register allocation / `Move`
+elimination)" as a stable-Rust, no-new-unsafe interpreter-side dispatch
+lever for the v0.6 Gate-2 perf path: fewer instructions lowered is
+strictly fewer dispatches, independent of per-dispatch cost. This crate
+was assessed for that lever and the verdict is **no safe elimination is
+available on the real corpus** -- the `.beam` bytecode DREAM lowers
+carries no redundant moves for the IR layer to remove.
+
+**Why.** erlc's own SSA pipeline already does aggressive move/copy
+elimination before bytecode emission. `beam_ssa_opt` runs `ssa_opt_live`
+(liveness-driven dead-assignment removal) multiple times -- it is even
+re-run "one more time to clean up after the previous" -- alongside
+`ssa_opt_cse` (common-subexpression) and `ssa_opt_dead`, with the
+register allocator `beam_ssa_pre_codegen` and `beam_trim` downstream. By
+the time a `move` reaches the bytecode stream it is live: its destination
+is read before being overwritten. OTP source:
+`lib/compiler/src/beam_ssa_opt.erl` (the `ssa_opt_live` / `ssa_opt_cse`
+/ `ssa_opt_dead` pass list) and `beam_trim.erl`.
+
+**Empirical confirmation.** A scan of the full committed fixture corpus
+(164 modules, ~20k instructions, ~3k `Move`s) found **zero** self-moves
+(`move R, R`) and **zero** safe dead-destination moves. The scan is kept
+as a committed regression test
+(`safe_move_elimination_opportunities_are_zero_on_the_real_corpus` in
+`tests/lower_tests.rs`); a companion test
+(`detector_fires_on_a_constructed_self_move`) proves the detector is not
+vacuous. If a loader/erlc change ever reintroduces redundant moves, the
+corpus test goes non-zero and the lever reactivates.
+
+**Safety invariants for any future elimination pass.** Two subtleties
+make a naive pass a correctness bug, and any real pass must respect them:
+
+1. **Flat-stream offset coupling.** `DreamModule::label_offsets` and
+   `line_map` are keyed by an instruction's *offset* in the flat
+   `instructions` vector. Removing an instruction shifts every later
+   offset, so an elimination pass must rewrite both maps (and re-run
+   `check_label_refs`) -- it is not a local edit.
+2. **Implicit register reads.** Many instructions read X registers
+   *without naming them* in their typed operand fields, by BEAM
+   calling/runtime convention: `Send` reads X(0)/X(1);
+   `Apply`/`ApplyLast`/`CallFun`/`CallFun2`/`PutTuple`/`Raise` read
+   argument registers. A liveness check that inspects only an
+   instruction's named operands reports those reads as absent and will
+   flag a *live* move as dead -- dropping a value the next `Send`/call
+   consumes. A correct pass needs a complete, exact read/write model for
+   every variant; the conservative reading ("do not eliminate") is the
+   default this assessment lands on.
+
+**Operand pre-resolution (the adjacent ADR 0018 sub-lever).** Already
+fully exploited and contained in this crate's output: an `Operand` is a
+two-variant enum (`Literal(Term)` | `Register(X|Y)`) the interpreter
+reads with a single match plus a direct register-file index; atoms are
+pre-interned to `AtomIndex`, BIF MFA triples to `BifRef`, literals to
+`Term`, and labels resolve through the dense `LabelOffsets` array (no
+per-dispatch hashing, the "A3" optimization). There is no per-execution
+operand decode left to hoist into lower time. No follow-up filed: the
+sub-lever has no remaining shovel-ready work in `dreamvm-ir`.
+
 ## Test strategy
 
 - **Real fixtures:** five `.beam` files from `dreamvm-test-fixtures`.

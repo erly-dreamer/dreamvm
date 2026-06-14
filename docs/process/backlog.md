@@ -1761,6 +1761,31 @@ says it does. "We might need this someday" is not a trigger.
   still pays the boxed-term/shim-call cost per op. Steps 1-2 are
   worthwhile cheap readiness investment; steps 3-6 are large and gated on
   the trigger.
+- **IR instruction-count lever (Move elimination / operand
+  pre-resolution) -- ASSESSED, NO SAFE WORK (ADR 0018).** ADR 0018 names
+  this as a shovel-ready stable-Rust dispatch lever ahead of the JIT
+  (fewer instructions lowered == fewer dispatches). Assessed in
+  `dreamvm-ir`: **no safe elimination exists on the real corpus.** erlc's
+  SSA pipeline already runs liveness-driven copy/dead elimination
+  (`ssa_opt_live` -- repeatedly -- plus `ssa_opt_cse`/`ssa_opt_dead`, then
+  `beam_ssa_pre_codegen`/`beam_trim`; OTP `lib/compiler/src/`), so the
+  bytecode DREAM lowers carries no redundant moves. A full-corpus scan
+  (164 modules, ~20k instrs, ~3k `Move`s) found 0 self-moves and 0 safe
+  dead-dst moves; locked in as a regression test
+  (`safe_move_elimination_opportunities_are_zero_on_the_real_corpus`,
+  with a non-vacuity companion). Operand pre-resolution is already fully
+  exploited (`Operand` is a 2-variant enum read by a single match +
+  register index; atoms/BIFs/literals pre-resolved; labels via the dense
+  `LabelOffsets` array -- the "A3" win). Safety note for any future
+  reactivation: the flat-stream `label_offsets`/`line_map` are
+  offset-keyed (removal must rewrite them), and many ops read X regs
+  IMPLICITLY (`Send`, `Apply`/`CallFun`/`PutTuple`/`Raise`) so a
+  named-operand-only liveness check is unsound. Reactivates only if a
+  loader/erlc change reintroduces redundant moves (the regression test
+  goes non-zero). Full write-up: `docs/crates/dreamvm-ir.md`
+  ("Move-elimination assessment"). The remaining live ADR-0018 dispatch
+  levers are the encoding axis (superinstructions, in `dreamvm-interp`)
+  and switch->threaded dispatch (`become`/`musttail`, nightly-gated).
 - **JIT reduction accounting (Tier 1)** -- correctness item
   (currently 0 reductions = JIT can spin infinitely). **IN, not
   CONTINGENT** despite living in JIT scope.
