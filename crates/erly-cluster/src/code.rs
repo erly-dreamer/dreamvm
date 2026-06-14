@@ -132,3 +132,41 @@ fn reply_parse_error_from_code(err: CodeError) -> ReplyParseError {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_unknown_module_status_atom() {
+        let err = reply_parse_error_from_code(CodeError::UnknownAtomValue {
+            what: "module_status",
+            value: "weird_status".to_owned(),
+            call: "code:module_status/0",
+        });
+
+        assert!(matches!(
+            err,
+            ReplyParseError::UnexpectedShape {
+                context: "code:module_status/0",
+                got: crate::TermDescription::Atom(value),
+            } if value == "weird_status"
+        ));
+    }
+
+    #[test]
+    fn maps_unknown_code_mode_atom() {
+        let err = reply_parse_error_from_code(CodeError::UnknownCodeMode {
+            value: Atom::known("future_mode"),
+            call: "code:get_mode",
+        });
+
+        assert!(matches!(
+            err,
+            ReplyParseError::UnexpectedShape {
+                context: "code:get_mode",
+                got: crate::TermDescription::Atom(value),
+            } if value == "future_mode"
+        ));
+    }
+}

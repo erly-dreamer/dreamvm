@@ -430,9 +430,11 @@ unchanged via `Session::system_info` / `system_info_one`.
 would require passing an external fun reference across the wire
 (`Term::Export`), which was not verified to be correctly wired for all
 OTP versions. The `Session::system_info` method issues N sequential
-round trips and assembles `SystemInfo`. This is the simpler, correct
-choice for v0.1; fun-passing batching can be revisited if the N-call
-latency becomes a problem in practice.
+round trips and assembles `SystemInfo`. Its `timeout` is a per-key
+round-trip budget, not a total aggregate deadline; a slow peer can take
+up to `keys.len() * timeout` before the wrapper returns. This is the
+simpler, correct choice for v0.1; fun-passing batching can be
+revisited if the N-call latency becomes a problem in practice.
 
 `MemorySnapshot` mirrors `erlang:memory/0`'s keylist:
 `total`, `processes`, `processes_used`, `system`, `atom`,

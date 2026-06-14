@@ -425,8 +425,10 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `erlang:system_info/1` for each key in `keys`, assembling a
     /// `SystemInfo`.
     ///
-    /// Issues N sequential round trips (one per key). The per-call perf
-    /// budget is "don't be embarrassing" -- see scope doc.
+    /// Issues N sequential round trips, one per key. `timeout` is a
+    /// per-round-trip budget, not a total aggregate budget for the whole
+    /// slice; in the worst case the call may wait up to `keys.len() *
+    /// timeout`.
     pub fn system_info(
         &mut self,
         keys: &[system::SystemInfoKey],
