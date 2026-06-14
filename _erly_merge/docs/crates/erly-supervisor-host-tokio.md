@@ -75,7 +75,7 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 #### `ChildSpec` -- the user-facing async spec
 
 - `id: Atom`
-- `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, SupervisorHostError>> + Send + Sync + 'static>`.
+- `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, StartError>> + Send + Sync + 'static>`.
   The closure receives `&Node` (immutable; `Node` is `Arc`-backed in the tokio
   runtime) and must either allocate and subscribe a local pid (returning
   `StartOutcome::Started`) or return `StartOutcome::Ignored`.
@@ -163,6 +163,7 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 
 - `SupervisorHostError` type alias: `erly_supervisor_host_core::SupervisorHostError<NodeError>`.
 - `BoxFuture<'a, T>`: `Pin<Box<dyn Future<Output = T> + Send + 'a>>`.
+- `StartError`: boxed source error returned by async start closures.
 - `StartFn`: the async start-closure alias.
 - Re-exports from `erly-supervisor-host-core`: `AutoShutdown`, `ChildCounts`,
   `ChildStatus`, `ChildType`, `Modules`, `PendingAwait`, `RestartStrategy`,

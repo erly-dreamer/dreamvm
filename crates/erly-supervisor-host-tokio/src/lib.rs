@@ -99,7 +99,7 @@ use erly_symbols::{Atom, Pid, Ref};
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
-    RestartType, Shutdown, StartOutcome, SupervisorEvent, WhichChild,
+    RestartType, Shutdown, StartError, StartOutcome, SupervisorEvent, WhichChild,
 };
 
 /// Crate error specialised to the tokio node's substrate error.
@@ -109,7 +109,7 @@ pub type SupervisorHostError = erly_supervisor_host_core::SupervisorHostError<No
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// User-facing async start closure:
-/// `Arc<dyn Fn(&Node) -> BoxFuture<Result<StartOutcome, _>>>`.
+/// `Arc<dyn Fn(&Node) -> BoxFuture<Result<StartOutcome, StartError>>>`.
 ///
 /// The closure receives `&Node` and must either allocate + subscribe a local
 /// pid (returning [`StartOutcome::Started`]) or return
@@ -117,7 +117,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// non-temporary children). The supervisor invokes this on every start and
 /// restart.
 pub type StartFn = Arc<
-    dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, SupervisorHostError>>
+    dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, StartError>>
         + Send
         + Sync
         + 'static,
@@ -756,7 +756,7 @@ async fn invoke_starter(
     start_fn(node).await.map_err(|e| {
         erly_supervisor_host_core::SupervisorHostError::ChildStartFailed {
             id: id.clone(),
-            source: Box::new(e),
+            source: e,
         }
     })
 }

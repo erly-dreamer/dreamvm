@@ -706,9 +706,8 @@ fn apply_start_outcome_ignored_retains_non_temporary_spec_on_restart() {
     assert_eq!(sup.count_children().active, 0);
 }
 
-/// F-0007: `apply_start_outcome(Ignored)` on the RESTART path for a TEMPORARY
-/// child drops the spec (OTP `start_children` line 1006: temporary `{ok,
-/// undefined}` -> `remove`).
+/// F-0007: `apply_start_outcome(Ignored)` on the RESTART path for a
+/// non-temporary child retains the spec as not running.
 #[test]
 fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     let mut stub = StubSubstrate::new("sup@stub");
@@ -717,10 +716,9 @@ fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     let mut starters = Starters::new();
 
     let starts = Arc::new(Mutex::new(0u32));
-    // Pairs with apply_start_outcome_ignored_drops_temporary_spec_on_restart
-    // below: this exercises the non-temporary branch (Transient counts as
-    // non-temporary per OTP supervisor:1006), the other exercises the
-    // Temporary branch at host.rs:597-598.
+    // This exercises the non-temporary branch. Temporary children never reach
+    // the restart-path apply_start_outcome(Ignored) arm: on_child_down removes
+    // them immediately instead of queuing a restart.
     let _ = starts; // not used in this path
     let spec = ChildSpec {
         id: Atom::known("transient_child"),
@@ -751,10 +749,8 @@ fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     .expect("handle transient exit");
 
     // Now simulate the restart closure returning Ignored on the restart path.
-    // For a transient child Ignored on restart: NOT handled differently (it's
-    // the same apply_start_outcome). Actually OTP restart path: non-temporary
-    // Ignored -> keep spec. Temporary Ignored -> remove spec. Transient is
-    // NOT temporary, so it should be kept.
+    // For a transient child Ignored on restart: non-temporary Ignored keeps
+    // the spec. Transient is not temporary, so it should be kept.
     let idx = sup.next_pending_start().expect("restart queued");
     sup.apply_start_outcome(
         &mut stub,

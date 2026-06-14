@@ -71,7 +71,7 @@ mod host;
 mod restart;
 mod spec;
 
-pub use error::SupervisorHostError;
+pub use error::{StartError, SupervisorHostError};
 pub use event::SupervisorEvent;
 pub use host::{
     ChildCounts, ChildStatus, PendingAwait, StartOutcome, SupervisorHost, WhichChild, killed_term,

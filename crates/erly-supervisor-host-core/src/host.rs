@@ -1321,11 +1321,11 @@ pub struct ChildCounts {
 // ---------------------------------------------------------------------------
 
 fn shutdown_term() -> Term {
-    Term::Atom(Atom::from_utf8(b"shutdown").expect("static atom"))
+    Term::Atom(Atom::known("shutdown"))
 }
 
 fn kill_term() -> Term {
-    Term::Atom(Atom::from_utf8(b"kill").expect("static atom"))
+    Term::Atom(Atom::known("kill"))
 }
 
 /// The `killed` atom, used as the synthetic DOWN reason when a bridge's
@@ -1333,11 +1333,11 @@ fn kill_term() -> Term {
 /// the same value when feeding a fallback DOWN through
 /// [`SupervisorHost::handle_event`].
 pub fn killed_term() -> Term {
-    Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+    Term::Atom(Atom::known("killed"))
 }
 
 fn undefined_atom() -> Atom {
-    Atom::from_utf8(b"undefined").expect("static atom")
+    Atom::known("undefined")
 }
 
 /// Return `true` for exit reasons that should NOT trigger restart of

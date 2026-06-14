@@ -82,13 +82,15 @@ use erly_symbols::{Atom, Pid, Ref};
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
-    RestartType, Shutdown, StartOutcome, SupervisorEvent, SupervisorHostError, WhichChild,
+    RestartType, Shutdown, StartError, StartOutcome, SupervisorEvent, SupervisorHostError,
+    WhichChild,
 };
 
 /// Shorthand for the crate error specialised to a substrate's error type.
 type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 
-/// The user-facing start closure: `Arc<dyn Fn(&mut S) -> Result<StartOutcome, _>>`.
+/// The user-facing start closure:
+/// `Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError>>`.
 ///
 /// Generic over the substrate `S` (`NodeSubstrate`, ADR 0034): the closure
 /// spawns the child on whatever substrate hosts the supervisor (the blocking
@@ -98,12 +100,8 @@ type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 /// or [`StartOutcome::Ignored`] when the child should be skipped without
 /// treating it as a failure (OTP's `ignore` return: spec retained for
 /// non-temporary children). Aliased to satisfy `clippy::type_complexity`.
-pub type StartFn<S> = Arc<
-    dyn Fn(&mut S) -> Result<StartOutcome, SupervisorHostError<<S as NodeSubstrate>::Error>>
-        + Send
-        + Sync
-        + 'static,
->;
+pub type StartFn<S> =
+    Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>;
 
 /// User-facing child specification: metadata + a sync `start_fn` closure.
 ///
@@ -594,7 +592,7 @@ fn invoke_starter<S: NodeSubstrate>(
 ) -> Result<StartOutcome, SubErr<S>> {
     start_fn(substrate).map_err(|e| SupervisorHostError::ChildStartFailed {
         id: id.clone(),
-        source: Box::new(e),
+        source: e,
     })
 }
 

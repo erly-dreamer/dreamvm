@@ -25,7 +25,7 @@ takes no direct `erly-etf` runtime dependency.
 
 - A user-facing **`ChildSpec<S>`** that bundles the metadata-only core spec
   with a sync `StartFn<S>` closure
-  (`Arc<dyn Fn(&mut S) -> Result<StartOutcome, _> + Send + Sync + 'static>`).
+  (`Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>`).
 - A **`SupervisorHost<S>`** wrapper that stores each child's `start_fn` in a
   `HashMap` keyed by spec id (plus a `dynamic_spec` slot holding the shared
   `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
@@ -56,7 +56,7 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
 #### `ChildSpec<S: NodeSubstrate>` -- the user-facing spec
 
 - `id: Atom`
-- `start_fn: StartFn<S>` -- `Arc<dyn Fn(&mut S) -> Result<StartOutcome, _> + Send + Sync + 'static>`.
+- `start_fn: StartFn<S>` -- `Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>`.
   `Arc` rather than `Box` so the supervisor can clone the arc before invoking
   it (releasing the borrow on the starters map first). The closure is passed
   `&mut S` so it can spawn on whatever substrate hosts the supervisor.
@@ -157,8 +157,8 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
 #### Re-exports from `erly-supervisor-host-core`
 
 `AutoShutdown`, `ChildCounts`, `ChildStatus`, `ChildType`, `Modules`,
-`PendingAwait`, `RestartStrategy`, `RestartType`, `Shutdown`, `StartOutcome`,
-`SupervisorEvent`, `SupervisorHostError`, `WhichChild`.
+`PendingAwait`, `RestartStrategy`, `RestartType`, `Shutdown`, `StartError`,
+`StartOutcome`, `SupervisorEvent`, `SupervisorHostError`, `WhichChild`.
 
 ### Idle precondition on mutating ops
 

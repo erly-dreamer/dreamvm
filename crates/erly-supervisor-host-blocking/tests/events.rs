@@ -17,8 +17,9 @@ use erly_node_blocking::{
     NodeDownCause, NodeError, NodeEvent, NodeMode, PeerDirection,
 };
 use erly_supervisor_host_blocking::{
-    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError, handle_node_event,
+    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+    StartError, StartFn, StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError,
+    handle_node_event,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -62,7 +63,7 @@ fn with_node(
 }
 
 /// Start fn that allocates a subscribed pid (dies on exit signal).
-fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
@@ -302,12 +303,9 @@ fn once_failing_start_fn() -> StartFn<Node> {
         }
         // Second call (first restart): fail.
         if nth == 2 {
-            return Err(SupervisorHostError::ChildStartFailed {
+            return Err(Box::new(SupervisorHostError::<NodeError>::ChildNotFound {
                 id: Atom::known("flaky"),
-                source: Box::new(SupervisorHostError::ChildNotFound {
-                    id: Atom::known("flaky"),
-                }),
-            });
+            }));
         }
         // Subsequent calls: succeed.
         subscribed_start_fn(node)
@@ -584,12 +582,9 @@ fn drive_retries_intensity_exceeded_produces_event() {
         if nth == 1 {
             return subscribed_start_fn(node);
         }
-        Err(SupervisorHostError::ChildStartFailed {
+        Err(Box::new(SupervisorHostError::<NodeError>::ChildNotFound {
             id: Atom::known("always_fails"),
-            source: Box::new(SupervisorHostError::ChildNotFound {
-                id: Atom::known("always_fails"),
-            }),
-        })
+        }))
     });
 
     let mut node = test_node();

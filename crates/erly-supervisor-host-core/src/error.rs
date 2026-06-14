@@ -4,6 +4,10 @@ use thiserror::Error;
 
 use erly_symbols::Atom;
 
+/// Error returned by a bridge start function before the host adds child-id
+/// context via [`SupervisorHostError::ChildStartFailed`].
+pub type StartError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
 /// Errors returned by [`SupervisorHost`][crate::SupervisorHost] operations.
 ///
 /// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
@@ -43,7 +47,7 @@ pub enum SupervisorHostError<E> {
         id: Atom,
         /// The wrapped error from the `start_fn`.
         #[source]
-        source: Box<SupervisorHostError<E>>,
+        source: StartError,
     },
 
     /// Restart intensity exceeded: too many restarts in the configured window.

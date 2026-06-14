@@ -24,7 +24,8 @@ use erly_node_tokio::{
 };
 use erly_supervisor_host_tokio::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
-    Shutdown, StartFn, StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError,
+    Shutdown, StartError, StartFn, StartOutcome, SupervisorEvent, SupervisorHost,
+    SupervisorHostError,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -686,9 +687,9 @@ async fn start_failure_defers_retry_via_drive_retries() {
         let fc = Arc::clone(&fc);
         Box::pin(async move {
             *fc.lock().unwrap() += 1;
-            Err(SupervisorHostError::InvalidChildSpec {
+            Err::<StartOutcome, StartError>(Box::new(SupervisorHostError::InvalidChildSpec {
                 reason: "test-only synthetic start failure",
-            })
+            }))
         })
     });
 
@@ -726,9 +727,9 @@ async fn start_failure_defers_retry_via_drive_retries() {
             };
             if n == 2 {
                 // Second invocation: the first restart attempt fails.
-                Err(SupervisorHostError::InvalidChildSpec {
+                Err::<StartOutcome, StartError>(Box::new(SupervisorHostError::InvalidChildSpec {
                     reason: "test-only failure on first restart",
-                })
+                }))
             } else {
                 // Calls 1 and 3+: succeed.
                 let (pid, _mb) = node

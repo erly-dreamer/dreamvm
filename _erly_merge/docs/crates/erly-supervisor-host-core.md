@@ -288,7 +288,7 @@ stringified.
 | `Substrate(E)` | Substrate op failed (spawn / monitor / exit / register). |
 | `ChildAlreadyRegistered { id }` | Duplicate id on `start_child`. |
 | `ChildNotFound { id }` | Unknown id on `request_terminate_child`. |
-| `ChildStartFailed { id, source }` | `start_fn` returned an error; the bridge wraps and feeds via `apply_start_result`. |
+| `ChildStartFailed { id, source: StartError }` | `start_fn` returned an error; the bridge preserves the boxed source and adds child-id context before feeding the result into the core. |
 | `MaxRestartIntensityExceeded { max_restarts, max_seconds }` | Restart flood. |
 | `SimpleOneForOneRequiresDynamic` | Named `start_child` on a `SimpleOneForOne` supervisor, or dynamic `start_child` on a non-`SimpleOneForOne`. |
 | `SimpleOneForOneTerminateByPid` | `terminate_child` by id on `SimpleOneForOne` (OTP `supervisor.erl:1098-1101`). |

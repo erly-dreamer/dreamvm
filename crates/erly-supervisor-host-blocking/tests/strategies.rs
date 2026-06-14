@@ -19,6 +19,7 @@
 //! Intensity threshold: exceeded when restart count > max_restarts within
 //! the window.
 
+use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,7 +31,7 @@ use erly_node_blocking::{
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
-    Shutdown, StartFn, StartOutcome, SupervisorHost, SupervisorHostError,
+    Shutdown, StartError, StartFn, StartOutcome, SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::{Atom, MonitorTarget, Ref};
 
@@ -88,7 +89,7 @@ fn with_dynamic_node(
 }
 
 /// A `start_fn` that allocates a local pid and returns it.
-fn simple_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+fn simple_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     Ok(StartOutcome::Started(node.local_pid()))
 }
 
@@ -104,7 +105,7 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
 /// `Node::exit` delivers real DOWN signals. The mailbox handle is dropped (the
 /// node's manager keeps the subscription alive), so the child stays a live,
 /// non-trapping process that dies on `shutdown` or `kill`.
-fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
@@ -116,7 +117,7 @@ fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostEr
 /// SURVIVES `exit(pid, shutdown)` (delivered as a trappable `Exit`); only
 /// `exit(pid, kill)` terminates it. Used to exercise the timeout -> kill
 /// escalation path.
-fn trap_exit_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+fn trap_exit_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     let pid = node.local_pid();
     let options = MailboxOptions {
         policy: MailboxOverflowPolicy::Unbounded,
@@ -577,6 +578,49 @@ fn simple_one_for_one_rejects_start_child() {
         matches!(err, SupervisorHostError::SimpleOneForOneRequiresDynamic),
         "expected SimpleOneForOneRequiresDynamic, got {err:?}"
     );
+}
+
+#[test]
+fn start_failure_preserves_original_start_error_as_source() {
+    let mut node = test_node();
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let failing_start: StartFn<Node> = Arc::new(|_node: &mut Node| {
+        Err::<StartOutcome, StartError>(Box::new(SupervisorHostError::<NodeError>::ChildNotFound {
+            id: Atom::known("source_child"),
+        }))
+    });
+
+    let result = sup.start_child(
+        &mut node,
+        ChildSpec {
+            id: Atom::known("source_child"),
+            start_fn: failing_start,
+            restart_type: RestartType::Permanent,
+            shutdown: Shutdown::Timeout(5_000),
+            child_type: ChildType::Worker,
+            modules: test_modules(),
+            significant: false,
+        },
+    );
+
+    match result {
+        Err(SupervisorHostError::ChildStartFailed { id, source }) => {
+            assert_eq!(id, Atom::known("source_child"));
+            let inner = source
+                .downcast_ref::<SupervisorHostError<NodeError>>()
+                .expect("source keeps the original host error type");
+            assert!(
+                matches!(
+                    inner,
+                    SupervisorHostError::ChildNotFound { id }
+                        if *id == Atom::known("source_child")
+                ),
+                "source should be the original ChildNotFound, got {inner:?}"
+            );
+            assert!(inner.source().is_none(), "source should not be nested");
+        }
+        other => panic!("expected ChildStartFailed, got {other:?}"),
+    }
 }
 
 /// `simple_one_for_one`: dynamic child restarts independently. The shared
@@ -1250,7 +1294,7 @@ fn brutal_kill_terminates_trapping_child() {
 fn one_for_all_group_restart_waits_for_each_death() {
     let restart_count = Arc::new(Mutex::new(0u32));
     let counter = Arc::clone(&restart_count);
-    let start = move |node: &mut Node| -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+    let start = move |node: &mut Node| -> Result<StartOutcome, StartError> {
         *counter.lock().unwrap() += 1;
         subscribed_start_fn(node)
     };
@@ -1313,12 +1357,9 @@ fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn<Node> {
         let mut remaining = fail_window.lock().unwrap();
         if *remaining > 0 {
             *remaining -= 1;
-            return Err(SupervisorHostError::ChildStartFailed {
+            return Err(Box::new(SupervisorHostError::<NodeError>::ChildNotFound {
                 id: Atom::known("flaky"),
-                source: Box::new(SupervisorHostError::ChildNotFound {
-                    id: Atom::known("flaky"),
-                }),
-            });
+            }));
         }
         drop(remaining);
         subscribed_start_fn(node)
