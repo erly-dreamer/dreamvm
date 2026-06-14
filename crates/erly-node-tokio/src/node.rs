@@ -850,11 +850,12 @@ fn spawn_accept_loop(
                                 let Some(core) = core.upgrade() else {
                                     return;
                                 };
+                                let peer = handshake_error_peer(&error);
                                 {
                                     let mut core = core.lock().await;
                                     core.pending_events.push_back(
                                         NodeEvent::InboundHandshakeFailed {
-                                            peer: None,
+                                            peer,
                                             error: Arc::new(error),
                                         },
                                     );
@@ -882,6 +883,13 @@ fn spawn_accept_loop(
             }
         }
     })
+}
+
+fn handshake_error_peer(error: &erly_erldist_tokio::DistTokioError) -> Option<NodeName> {
+    match error {
+        erly_erldist_tokio::DistTokioError::AcceptRefused { peer, .. } => peer.clone(),
+        _ => None,
+    }
 }
 
 async fn register_and_spawn_peer(
@@ -970,5 +978,21 @@ impl Drop for PendingOutboundGuard<'_> {
                 guard.remove(&self.peer);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_error_peer_extracts_accept_refused_peer() {
+        let peer = NodeName::parse("peer@127.0.0.1").expect("valid peer");
+        let error = erly_erldist_tokio::DistTokioError::AcceptRefused {
+            peer: Some(peer.clone()),
+            decision: AcceptDecision::Refuse,
+        };
+
+        assert_eq!(handshake_error_peer(&error), Some(peer));
     }
 }
