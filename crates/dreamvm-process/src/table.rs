@@ -531,6 +531,38 @@ pub struct PendingDistExit {
     pub reason: Term,
 }
 
+/// One pending reverse `DOP_EXIT` (link-death) to every remote node that
+/// linked to a now-dead local process.
+///
+/// Produced by [`ProcessTable::exit_process`] when the dying process's link set
+/// contains at least one EXTERNAL (remote) pid. `exit_process` runs at the
+/// scheduler layer (7) and cannot reach the per-connection `dist_links` table
+/// (layer 8), so it parks the dying pid + exit reason here; the daemon drains
+/// the queue and calls `DreamNode::flush_local_link_exit`, which walks each
+/// peer's `dist_links`, emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` for
+/// every recorded link, and drops the entries.
+///
+/// This is the LINK-death op (`DOP_EXIT`), distinct from `exit/2`'s
+/// [`PendingDistExit`] (`DOP_EXIT2`). C BEAM routes link-death through
+/// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`, which
+/// emits `{DOP_EXIT, Local, Remote, Reason}` (`dist.c:1745`); `exit/2` routes
+/// through `erts_dsig_send_exit2` -> `{DOP_EXIT2, ...}` (`dist.c:1787`). The two
+/// ops are NOT interchangeable: a peer keys the link teardown on `DOP_EXIT`.
+///
+/// One entry per dying pid (not per link): the per-connection `dist_links`
+/// table is the authoritative set of remote linkers, so the daemon resolves the
+/// fan-out from `pid` + `reason` at drain time, mirroring `notify_local_exit`.
+///
+/// OTP source: `erts/emulator/beam/erl_proc_sig_queue.c::erts_proc_exit_handle_link`
+/// -> `erts_proc_sig_send_dist_link_exit` -> `dist.c::erts_dsig_send_link_exit`.
+#[derive(Debug, Clone)]
+pub struct PendingDistLinkExit {
+    /// The dying local process whose death must back-propagate to remote linkers.
+    pub pid: ErlPid,
+    /// The exit reason term (in-VM form; ETF-encoded at send time).
+    pub reason: Term,
+}
+
 /// One pending outbound `DOP_UNLINK_ID` to a remote pid.
 ///
 /// Produced by `erlang:unlink/1` when the target pid lives on a remote node.
@@ -741,6 +773,13 @@ pub struct ProcessTable {
     /// [`ProcessTable::take_pending_dist_exits`].
     pub pending_dist_exits: Vec<PendingDistExit>,
 
+    /// Pending reverse `DOP_EXIT` (link-death) requests accumulated by
+    /// [`ProcessTable::exit_process`] when a dying process has at least one
+    /// remote link. Routed by the daemon through
+    /// `DreamNode::flush_local_link_exit`; drained via
+    /// [`ProcessTable::take_pending_dist_link_exits`].
+    pub pending_dist_link_exits: Vec<PendingDistLinkExit>,
+
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
     /// `erlang:unlink/1` when the target pid lives on a remote node. The link
     /// stays in the caller's `links` set until the inbound `UNLINK_ID_ACK`
@@ -923,6 +962,7 @@ impl ProcessTable {
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
+            pending_dist_link_exits: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
@@ -967,6 +1007,7 @@ impl ProcessTable {
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
+            pending_dist_link_exits: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
@@ -1072,6 +1113,16 @@ impl ProcessTable {
     /// link-propagated).
     pub fn take_pending_dist_exits(&mut self) -> Vec<PendingDistExit> {
         std::mem::take(&mut self.pending_dist_exits)
+    }
+
+    /// Drain accumulated `PendingDistLinkExit` entries. Daemon-side counterpart:
+    /// each entry is routed through `DreamNode::flush_local_link_exit`, which
+    /// walks every peer's `dist_links` for the dead pid and emits the reverse
+    /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
+    /// the entries. The local link half was already torn down by
+    /// [`ProcessTable::exit_process`].
+    pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
+        std::mem::take(&mut self.pending_dist_link_exits)
     }
 
     /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
@@ -2665,6 +2716,24 @@ impl ProcessTable {
                 }
             }
         }
+        // Reverse-DOP_EXIT (link-death) back-propagation: a dying process that a
+        // remote node linked to must send `{DOP_EXIT, DeadPid, RemoteLinker,
+        // Reason}` to each peer that linked to it.
+        //
+        // The authoritative remote-linker set is the per-connection `dist_links`
+        // table (populated by the inbound `DOP_LINK` handler), NOT the dying
+        // process's `proc.links`: when the target is killed while a `Signal::Link`
+        // still sits unprocessed in its signal queue (e.g. it exits straight out
+        // of a `receive` without crossing a `LoopRec` signal-drain), `proc.links`
+        // never recorded the remote linker, yet `dist_links` did. So
+        // `exit_process` (scheduler layer, no access to `dist_links`) parks a
+        // single `PendingDistLinkExit` carrying just the dying pid + reason; the
+        // daemon's `flush_local_link_exit` resolves the fan-out from each peer's
+        // `dist_links` (a no-op when the dead pid had no remote linker).
+        //
+        // OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit`
+        // -> `erts_dsig_send_link_exit` (`dist.c:1745`, `{DOP_EXIT, ...}` --
+        // NOT `DOP_EXIT2`, which `exit/2` uses).
         for link_pid in &links {
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
                 let signal_reason = if is_normal {
@@ -2696,6 +2765,17 @@ impl ProcessTable {
                 }
             }
         }
+        // Park the reverse link-death intent for the daemon. We cannot tell here
+        // whether this pid had a remote linker (that lives in the connection
+        // `dist_links`), so we always queue: the daemon's flush is a no-op when
+        // `dist_links` holds no entry for this pid, and the queue is drained
+        // every loop iteration. A normal exit still propagates DOP_EXIT with
+        // reason `normal` (inert against a non-trapping remote linker), matching
+        // C BEAM walking the link set on every exit.
+        self.pending_dist_link_exits.push(PendingDistLinkExit {
+            pid: pid.clone(),
+            reason: reason.term_clone(&self.atom_table),
+        });
 
         // Deliver DOWN notifications to monitors-in observers via the signal
         // queue, NOT directly to the mailbox.
@@ -4501,6 +4581,78 @@ mod tests {
             t.get(&p).unwrap().mailbox.len(),
             1,
             "P (now trapping) must receive {{'EXIT', Q, Reason}}"
+        );
+    }
+
+    /// Reverse-DOP_EXIT (link-death) back-propagation: a dying local process
+    /// queues exactly one `PendingDistLinkExit` carrying the dying pid + the
+    /// exit reason, so the daemon can back-propagate `{DOP_EXIT, DeadPid,
+    /// RemoteLinker, Reason}` to each peer that linked to it (resolved from the
+    /// per-connection `dist_links` at drain time).
+    ///
+    /// This is the in-process half of the Gate-1 e2e differential
+    /// (`dist_remote_link_exit_propagation_matching_c_beam`): C BEAM's oracle is
+    /// `boom`; before this fix `exit_process` queued nothing, so the remote
+    /// linker observed `none`.
+    ///
+    /// The entry is parked unconditionally rather than gated on `proc.links`:
+    /// when the target is killed with a still-unprocessed `Signal::Link` in its
+    /// queue (the live e2e case), `proc.links` never recorded the remote linker,
+    /// yet the connection `dist_links` did -- so the daemon, not the table, is
+    /// the authoritative gate.
+    ///
+    /// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit`
+    /// -> `dist.c::erts_dsig_send_link_exit` (`{DOP_EXIT, Local, Remote,
+    /// Reason}`, NOT `DOP_EXIT2`).
+    #[test]
+    fn exit_process_queues_reverse_dop_exit_with_pid_and_reason() {
+        let mut t = table();
+        let dying = t.spawn(SpawnOpts::default());
+
+        let reason = Term::from(99i64); // stands in for `boom`
+        t.exit_process(&dying, ExitReason::Abnormal(reason.clone()));
+
+        let pending = t.take_pending_dist_link_exits();
+        assert_eq!(
+            pending.len(),
+            1,
+            "a dying process must queue exactly one PendingDistLinkExit"
+        );
+        assert_eq!(
+            pending[0].pid, dying,
+            "the queued entry must carry the DYING pid as the DOP_EXIT From"
+        );
+        assert_eq!(
+            pending[0].reason, reason,
+            "the queued entry must carry the exit reason for the wire DOP_EXIT"
+        );
+    }
+
+    /// The reverse-DOP_EXIT intent is parked even when the dying process has a
+    /// remote pid in its `proc.links` set (the in-`receive`-drained case): the
+    /// pid + reason are what the daemon needs; the connection `dist_links` half
+    /// supplies the remote-linker fan-out. Asserts the queued reason is the
+    /// abnormal reason, not coerced to `normal`.
+    #[test]
+    fn exit_process_reverse_dop_exit_carries_abnormal_reason() {
+        let mut t = table();
+        let dying = t.spawn(SpawnOpts::default());
+        // A remote linker as the inbound DOP_LINK would record it on the target.
+        let peer_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_linker = ErlPid::new(peer_node, 17, 0, 1);
+        t.get_mut(&dying)
+            .expect("dying process is alive")
+            .links
+            .insert(remote_linker);
+
+        let boom = Term::from(7i64);
+        t.exit_process(&dying, ExitReason::Abnormal(boom.clone()));
+
+        let pending = t.take_pending_dist_link_exits();
+        assert_eq!(pending.len(), 1, "one reverse-exit intent queued");
+        assert_eq!(
+            pending[0].reason, boom,
+            "abnormal reason must reach the wire DOP_EXIT verbatim"
         );
     }
 

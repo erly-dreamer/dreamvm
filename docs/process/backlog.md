@@ -342,33 +342,39 @@ remaining work items.
   **nodedown link-exit** (n1 links a n2 pid, n2 is `kill -9`'d, n1 gets
   `{'EXIT', Target, noconnection}`). The differential surfaced one real bug
   (next entry).
-- **Remote-process-death link-exit back-propagation NOT wired -- OPEN
-  (real divergence, found by the live 2-daemon differential).** When a
-  process dies on the TARGET node while a remote node holds a dist link to
-  it, no reverse `DOP_EXIT` is sent back, so the remote trap_exit linker
-  never sees `{'EXIT', Target, Reason}`. Root cause:
-  `dreamvm_process::ProcessTable::exit_process` walks the dying process's
-  `links` and only delivers `Signal::Exit` to LOCAL processes
-  (`self.processes.get_mut(link_pid)`); an EXTERNAL (remote) pid in the link
-  set is skipped, so no `PendingDistExit` is queued and no `DOP_EXIT` goes
-  out. C BEAM's `erts_proc_exit_handle_link` (erl_process.c) sends
-  `DOP_EXIT {3, Child, Requester, Reason}` for the dist-proc link half. The
-  inbound `DOP_LINK` already records the link half on the target (interp
-  `Signal::Link` -> `proc.links.insert`); the missing piece is the OUTBOUND
-  `DOP_EXIT` on that target's death. Fix sketch: in `exit_process`'s
-  link-propagation loop, detect external link pids (the `Pid` carries a
-  non-local node) and queue a `PendingDistExit { from: dying_pid, to:
-  remote_pid, reason }` instead of (or alongside) the local-only delivery;
-  the daemon's `flush_pending_dist_exits` already routes it via
-  `DreamNode::send_exit2`. Note: `exit_process` lives in `dreamvm-process`,
-  but the queue+flush seam touches the distribution send path -- coordinate
-  with the distribution owner. Live differential: DREAM delivers `none`
-  where C BEAM delivers `boom`. Captured by the `#[ignore]`'d
-  `dist_remote_link_exit_propagation_matching_c_beam` (failing-test-before-
-  fix; un-ignore once the propagation lands). The `unlink` step of that probe
-  cannot be trusted as a gate until this is fixed -- it returns `none`
-  (matching C BEAM) only because the link-exit never propagates at all, not
-  because the unlink severed it.
+- **Remote-process-death link-exit back-propagation -- WIRED (the link-exit
+  half) + an INDEPENDENT residual blocking the live e2e.** When a local
+  process dies while a remote node holds a dist link to it, the reverse
+  `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (the LINK-death op, NOT
+  `DOP_EXIT2` -- C BEAM `erts_dsig_send_link_exit`, `dist.c:1745`) is now
+  sent back: `ProcessTable::exit_process` parks a `PendingDistLinkExit { pid,
+  reason }` on death; the daemon's `flush_pending_dist_link_exits` ->
+  `DreamNode::flush_local_link_exit` -> `PeerConnection::notify_local_exit` ->
+  `DistLinkTable::links_to_notify` fans the `DOP_EXIT` out over each peer's
+  `dist_links`. Parked unconditionally (the scheduler layer cannot see
+  `dist_links`, which is the authoritative remote-linker set -- it holds the
+  inbound link half even when `proc.links` does not, e.g. a kill while a
+  `Signal::Link` is unprocessed); the daemon flush is a no-op when the dead
+  pid had no remote linker. Proven by `dreamvm-distribution`
+  `tests/outbound_exit_link.rs::
+  local_death_emits_reverse_dop_exit_and_receiver_link_exits` (DOP_EXIT round-
+  trips + receiver delivers a link-propagated `Signal::Exit`) and the
+  `dreamvm-process` `exit_process_queues_reverse_dop_exit_*` unit tests.
+  - **STILL OPEN -- independent residual:** the live 2-daemon probe
+    `dist_remote_link_exit_propagation_matching_c_beam` stays `#[ignore]`'d
+    because the n2 target *never dies*. `kill_target/1` does
+    `Pid ! {self_exit, boom}` with the target pid the test received *over
+    distribution* (its `creation` is the EPMD value, e.g. 1781443644), but
+    n2's local process is keyed `creation=0` in `ProcessTable.processes`, so
+    the local send (`deliver_send` -> `send_with_token`) finds no matching
+    process and drops the message. The target stays parked in `receive`, never
+    enters `exit_process`, so the back-prop above never fires in this probe.
+    Fix needed: normalize (strip) creation when a `Pid !`/`send` target is a
+    *local-node* pid that round-tripped through distribution, so it resolves
+    against the creation-0 local table key -- mirroring `normalize_inbound_pid`
+    on the dist receive path. Lives in the local-send path
+    (`dreamvm-process::ProcessTable::deliver_send` / the `!` operator), NOT the
+    link-exit wiring. Un-ignore the e2e once it lands.
 - **Cross-node timer delivery (`start_timer`/`send_after` to a remote
   pid) -- RESOLVED; the filed premise was wrong about OTP.** The Gate-1
   2-daemon lane saw a remote-pid timer fire but the message go nowhere and

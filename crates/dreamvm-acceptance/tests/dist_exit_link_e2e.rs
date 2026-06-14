@@ -630,29 +630,44 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 /// so n1's trap_exit linker sees `{'EXIT', Target, boom}` (and, when n1 has
 /// unlinked first, sees nothing).
 ///
-/// `#[ignore]` -- KNOWN DREAM DIVERGENCE, filed (see backlog ## Distribution
-/// "remote-process-death link-exit back-propagation"). Live differential result
-/// vs C BEAM, captured by this probe:
+/// Both steps assert against the committed C BEAM oracle:
 ///
-///   * link_die: DREAM delivers `none`, C BEAM delivers `boom`  -- DIVERGE.
-///   * unlink:   DREAM delivers `none`, C BEAM delivers `none`  -- matches, but
-///     for the WRONG reason (no link-exit ever propagates), so it is NOT a
-///     trustworthy gate until the link_die path is fixed.
+///   * link_die: the linked n2 target dies abnormally -> n1's trap_exit linker
+///     receives `{'EXIT', Target, boom}` (oracle = `boom`).
+///   * unlink:   n1 unlinks first, so the target's death delivers nothing
+///     (oracle = `none`).
 ///
-/// Root cause: `dreamvm_process::ProcessTable::exit_process` walks the dying
-/// process's `links` and only delivers `Signal::Exit` to LOCAL processes
-/// (`self.processes.get_mut(link_pid)`); an EXTERNAL (remote) pid in the link
-/// set is skipped, so no `PendingDistExit` is queued and no `DOP_EXIT` is sent
-/// back to the remote linker. C BEAM's `erts_proc_exit_handle_link` sends a
-/// `DOP_EXIT {3, Child, Requester, Reason}` for the dist-proc link half
-/// (erl_process.c). The inbound `DOP_LINK` already records the link half on the
-/// target (interp.rs `Signal::Link` -> `proc.links.insert`); the missing piece
-/// is the OUTBOUND `DOP_EXIT` on that target's death. Un-ignore once the fix
-/// lands (the test asserts both steps against the committed oracle).
+/// The reverse link-death back-propagation IS now wired:
+/// `dreamvm_process::ProcessTable::exit_process` parks a `PendingDistLinkExit`
+/// on every process death; the daemon's `flush_pending_dist_link_exits` drains
+/// it through `DreamNode::flush_local_link_exit` ->
+/// `PeerConnection::notify_local_exit` -> `DistLinkTable::links_to_notify`,
+/// which emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (the LINK-death op,
+/// NOT `DOP_EXIT2`) to each peer in `dist_links`. The peer's inbound `DOP_EXIT`
+/// handler delivers a link-propagated `Signal::Exit` to its linker. OTP:
+/// `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
+/// `erts_dsig_send_link_exit` (`dist.c:1745`). That wiring is proven in-process
+/// by `dreamvm-distribution/tests/outbound_exit_link.rs::
+/// local_death_emits_reverse_dop_exit_and_receiver_link_exits` and at the table
+/// layer by `dreamvm-process` `exit_process_queues_reverse_dop_exit_*`.
+///
+/// `#[ignore]` -- a DIFFERENT, independent residual still blocks the live
+/// 2-daemon differential: the target on n2 never dies. `kill_target/1` does
+/// `Pid ! {self_exit, boom}` with the target pid the test received over
+/// distribution (`creation` = the EPMD value, e.g. 1781443644), but n2's local
+/// process is keyed creation=0 in `ProcessTable.processes`, so the local send
+/// (`deliver_send` -> `send_with_token`) finds no match and the message is
+/// dropped. The target therefore never enters `exit_process`, so no reverse
+/// DOP_EXIT can fire. This is a local-send inbound-pid normalization gap (strip
+/// creation when a dist-round-tripped pid names a local process), NOT the
+/// link-exit back-prop. Filed in backlog ## Distribution
+/// "local send to a dist-round-tripped local pid drops on creation mismatch".
+/// Un-ignore once that lands.
 #[test]
-#[ignore = "KNOWN DREAM divergence: remote-process-death link-exit back-propagation \
-            not wired (exit_process skips external link pids); filed in backlog \
-            ## Distribution. C BEAM oracle: link_die=boom, this probe observes none."]
+#[ignore = "blocked by an INDEPENDENT residual: a local `Pid ! Msg` using a \
+            dist-round-tripped pid drops on creation mismatch, so the n2 target \
+            never dies. The reverse DOP_EXIT wiring itself is in place + covered \
+            by the outbound_exit_link wire test. Filed in backlog ## Distribution."]
 fn dist_remote_link_exit_propagation_matching_c_beam() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP dist_exit_link_e2e: mise OTP 29.0.1 not installed.");

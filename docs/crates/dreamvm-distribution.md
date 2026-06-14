@@ -233,20 +233,36 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
     `link/1` (daemon-side) but leaves the inert local link half in place; exit/2
     to an unreachable peer is silently dropped (OTP-equivalent best-effort,
     `exit/2` always returns `true`).
-  - **Remote-process-death link-exit back-propagation NOT wired (real
-    divergence, filed -- see backlog ## Distribution).** When a process dies on
-    the *target* node while a remote node holds a dist link to it, no reverse
-    `DOP_EXIT` is sent back: `dreamvm_process::ProcessTable::exit_process` walks
-    the dying process's `links` and only delivers `Signal::Exit` to LOCAL
-    processes (`self.processes.get_mut(link_pid)`); an EXTERNAL (remote) pid in
-    the link set is skipped, so no `PendingDistExit` is queued. C BEAM's
-    `erts_proc_exit_handle_link` sends `DOP_EXIT {3, Child, Requester, Reason}`
-    for the dist-proc link half. The inbound `DOP_LINK` already records the link
-    half on the target (interp `Signal::Link` -> `proc.links.insert`); the
-    missing piece is the OUTBOUND `DOP_EXIT` on that target's death. The live
-    differential observes DREAM delivering `none` where C BEAM delivers `boom`;
-    `dist_remote_link_exit_propagation_matching_c_beam` is `#[ignore]`'d (the
-    failing-test-before-fix), un-ignore once the propagation lands.
+  - **Remote-process-death link-exit back-propagation WIRED.** When a local
+    process dies while a remote node holds a dist link to it, the reverse
+    `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (the LINK-death op, NOT
+    `DOP_EXIT2`) is now sent back. `dreamvm_process::ProcessTable::exit_process`
+    parks a `PendingDistLinkExit { pid, reason }` on death; the daemon's
+    `flush_pending_dist_link_exits` drains it through
+    `DreamNode::flush_local_link_exit` -> `PeerConnection::notify_local_exit` ->
+    `DistLinkTable::links_to_notify`, which fans the `DOP_EXIT` out over each
+    peer's `dist_links` (the authoritative remote-linker set -- it holds the
+    inbound-recorded link half even when the dying process's `proc.links` does
+    not, e.g. a kill while a `Signal::Link` is still unprocessed). The intent is
+    parked unconditionally because `exit_process` (scheduler layer) cannot see
+    `dist_links`; the daemon flush is a no-op when the dead pid had no remote
+    linker. C BEAM's `erts_proc_exit_handle_link` ->
+    `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`
+    (`dist.c:1745`) is the OTP counterpart. Proven by the in-process wire test
+    `tests/outbound_exit_link.rs::
+    local_death_emits_reverse_dop_exit_and_receiver_link_exits` (DOP_EXIT round-
+    trips + the receiver delivers a link-propagated `Signal::Exit`) and the
+    `dreamvm-process` `exit_process_queues_reverse_dop_exit_*` unit tests.
+  - **Live 2-daemon e2e still blocked by an INDEPENDENT residual (filed -- see
+    backlog ## Distribution).** `dist_remote_link_exit_propagation_matching_c_beam`
+    stays `#[ignore]`'d: `kill_target/1` does `Pid ! {self_exit, boom}` with the
+    target pid the test holds *over distribution* (its `creation` is the EPMD
+    value), but n2's local process is keyed `creation=0` in
+    `ProcessTable.processes`, so the local send (`deliver_send` ->
+    `send_with_token`) finds no match and the message is dropped. The target
+    never dies, so the back-prop above never fires in this probe. This is a
+    local-send inbound-pid normalization gap (strip creation when a
+    dist-round-tripped pid names a local process), NOT the link-exit wiring.
 
 - **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
   `DFLAG_FRAGMENTS`). DONE (#67).** erly-erldist now advertises

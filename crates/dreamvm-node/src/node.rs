@@ -2429,6 +2429,55 @@ impl DreamNode {
         }
     }
 
+    /// Drive ONLY the distribution half of a local process exit: the reverse
+    /// `DOP_EXIT` (link-death) to every remote peer that linked to `pid`.
+    ///
+    /// The daemon calls this when draining a `PendingDistLinkExit` parked by
+    /// [`ProcessTable::exit_process`]. Unlike [`DreamNode::exit_local_process`],
+    /// the local half (link/monitor propagation to local processes, name
+    /// cleanup, table removal) has ALREADY run inside the scheduler's
+    /// `exit_process` -- this method only emits the per-peer `DOP_EXIT` frames
+    /// and drops the connection-level `dist_links` entries. The watcher-side
+    /// `DOP_DEMONITOR_P` walk is NOT repeated here: monitor teardown is handled
+    /// by the dist-monitor signal path, and `notify_local_exit` already drains
+    /// any `dist_monitors` entry for the dead pid (the remote-watcher
+    /// `DOP_MONITOR_P_EXIT` half), so a dying linked process also tears down its
+    /// remote watchers in one pass.
+    ///
+    /// # OTP citation
+    ///
+    /// `erl_proc_sig_queue.c::erts_proc_exit_handle_link` walks the exiting
+    /// process's link set; `erts_proc_sig_send_dist_link_exit` ->
+    /// `dist.c::erts_dsig_send_link_exit` emits `{DOP_EXIT, Local, Remote,
+    /// Reason}` for each remote link half.
+    pub async fn flush_local_link_exit(
+        &mut self,
+        pid: &ErlPid,
+        reason: &Term,
+    ) -> Result<(), NodeCoordError> {
+        let reason_etf = dream_to_etf(reason, &self.atom_table)?;
+        let local_id = self.local_identity();
+
+        // RESILIENCE (mirrors exit_local_process): one peer's socket failure
+        // must not skip the reverse `DOP_EXIT` to the other peers. Collect the
+        // first error and surface it after every peer has been notified.
+        let mut first_error: Option<NodeCoordError> = None;
+        for peer in self.pool.values_mut() {
+            if let Err(e) = peer
+                .conn
+                .notify_local_exit(pid, &reason_etf, local_id.as_ref())
+                .await
+                && first_error.is_none()
+            {
+                first_error = Some(NodeCoordError::Transport(e));
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Poll (drive receive loop)
     // -----------------------------------------------------------------------

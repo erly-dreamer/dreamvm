@@ -5058,6 +5058,7 @@ async fn run_until_signal(
         flush_pending_dist_demonitors(node, scheduler).await;
         flush_pending_dist_links(node, scheduler).await;
         flush_pending_dist_exits(node, scheduler).await;
+        flush_pending_dist_link_exits(node, scheduler).await;
         flush_pending_dist_unlinks(node, scheduler).await;
         flush_pending_dist_noproc_replies(node, scheduler).await;
         flush_pending_dist_spawn_requests(node, scheduler).await;
@@ -5654,6 +5655,30 @@ async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Schedule
                     "send_exit2 transport error; remote exit signal not delivered"
                 );
             }
+        }
+    }
+}
+
+/// Drain `pending_dist_link_exits` and route each via
+/// `DreamNode::flush_local_link_exit` (which emits the reverse `DOP_EXIT`
+/// link-death frame to every remote peer that linked to the dead pid, and
+/// drops the connection-level `dist_links` entries). Parked by
+/// `ProcessTable::exit_process` when a dying process had a remote link; the
+/// local link/monitor half already ran in the scheduler. A transport error to
+/// one peer is logged, not fatal (the other peers were still notified).
+async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_link_exits();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        if let Err(e) = node.flush_local_link_exit(&entry.pid, &entry.reason).await {
+            tracing::debug!(
+                target: "dreamvm_cli::dist_exit",
+                pid = ?entry.pid,
+                error = %e,
+                "flush_local_link_exit transport error; reverse DOP_EXIT not delivered to a peer"
+            );
         }
     }
 }

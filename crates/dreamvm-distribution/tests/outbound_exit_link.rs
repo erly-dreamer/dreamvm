@@ -334,3 +334,125 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
         other => panic!("expected Signal::UnlinkAck, got {other:?}"),
     }
 }
+
+/// Reverse link-death back-propagation (the Gate-1 e2e gap fix): when a LOCAL
+/// process that a remote node linked to DIES, the node must back-propagate
+/// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` to that peer, and the peer turns
+/// it into a LINK-propagated exit signal on its linker -- matching C BEAM's
+/// `{'EXIT', Target, boom}` (`dist_remote_link_exit_propagation_matching_c_beam`
+/// oracle = `boom`).
+///
+/// Drives the EXACT outbound source the daemon uses on local death:
+/// `DistLinkTable::links_to_notify`, which `DreamNode::flush_local_link_exit` ->
+/// `PeerConnection::notify_local_exit` calls to build the per-peer `DOP_EXIT`.
+/// Before the fix, `ProcessTable::exit_process` skipped the external link pid so
+/// no `PendingDistLinkExit` was queued and this DOP_EXIT was never sent.
+///
+/// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
+/// `dist.c::erts_dsig_send_link_exit` -- `{DOP_EXIT, Local, Remote, Reason}`,
+/// the LINK-death op (NOT `DOP_EXIT2`, which `exit/2` uses).
+#[test]
+fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
+    use dreamvm_distribution::DistLinkTable;
+
+    // The dead local process (on the node whose process just died) and the
+    // remote linker that linked to it (lives on the receiving peer).
+    let dead_local = remote_pid("dream1@host", 21);
+    let remote_linker = remote_pid("dream2@host", 23);
+
+    // The connection-level dist_links table records the inbound DOP_LINK half
+    // exactly as the router does when the peer linked to our process.
+    let mut links = DistLinkTable::new();
+    links.insert(dead_local.clone(), remote_linker.clone());
+
+    // The dead process exits with reason `boom`. `links_to_notify` is the exact
+    // call `notify_local_exit` makes to build the reverse DOP_EXIT fan-out.
+    let reason = EtfTerm::Atom(Atom::from_utf8(b"boom").unwrap());
+    let mut outbound = links.links_to_notify(&dead_local, reason.clone());
+    assert_eq!(
+        outbound.len(),
+        1,
+        "one reverse DOP_EXIT must be produced per remote linker of the dead pid"
+    );
+    let outbound = outbound.remove(0);
+
+    // 1. Wire shape: DOP_EXIT (op 3) -- link-death, NOT DOP_EXIT2.
+    let decoded = wire_roundtrip(outbound);
+    match &decoded {
+        DistMessage::Exit {
+            from,
+            to,
+            reason: r,
+            ..
+        } => {
+            assert_eq!(
+                from.id(),
+                dead_local.id(),
+                "DOP_EXIT From = the dead local process"
+            );
+            assert_eq!(
+                to.id(),
+                remote_linker.id(),
+                "DOP_EXIT To = the remote linker"
+            );
+            assert!(
+                matches!(r, EtfTerm::Atom(a) if a.as_str() == "boom"),
+                "DOP_EXIT carries the exit reason verbatim, got {r:?}"
+            );
+        }
+        other => panic!("expected DOP_EXIT (link-death) on the wire, got {other:?}"),
+    }
+
+    // 2. Receiver effect: the peer's inbound handler delivers a LINK-propagated
+    // exit signal to its linker -- the `boom` the C BEAM oracle observes.
+    let at = Arc::new(AtomTable::default());
+    let mut recv_table = ProcessTable::new(Arc::clone(&at));
+    // The linker process lives on the receiving peer; spawn it so the inbound
+    // DOP_EXIT has a live local target to deliver to.
+    let linker = recv_table.spawn(SpawnOpts::default());
+    // Re-key the decoded To onto the spawned linker (the wire To is by-id; the
+    // router resolves it to the local pid). Rebuild the inbound message with the
+    // receiver's actual linker pid as the target.
+    let inbound = DistMessage::Exit {
+        from: dead_local.clone(),
+        to: linker.clone(),
+        reason,
+        trace_token: None,
+    };
+
+    let (tx, rx) = DistInbox::new();
+    assert!(
+        collect_dist_events(&inbound, &at, &tx, 0).expect("collect"),
+        "DOP_EXIT must push a DistEvent"
+    );
+    drop(tx);
+    let outcome = apply_events_to_table(rx.drain(), &mut recv_table, &at);
+    assert_eq!(
+        outcome.delivered, 1,
+        "the link exit signal must be delivered"
+    );
+
+    let sig = recv_table
+        .get_mut(&linker)
+        .unwrap()
+        .signal_queue
+        .pop()
+        .expect("the linker must have a queued exit signal");
+    match sig {
+        Signal::Exit {
+            from: f, link_exit, ..
+        } => {
+            assert_eq!(
+                f.inner().id(),
+                dead_local.id(),
+                "Exit.from = the dead process"
+            );
+            assert!(
+                link_exit,
+                "remote process death is a LINK-propagated exit (DOP_EXIT), \
+                 so the linker's trap_exit sees {{'EXIT', Target, boom}}"
+            );
+        }
+        other => panic!("expected a link-propagated Signal::Exit, got {other:?}"),
+    }
+}

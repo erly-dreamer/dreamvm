@@ -242,6 +242,17 @@ Exit signal semantics cited from OTP source:
 - `spawn_link`: atomic spawn-and-link closing the spawn-link race.
 - Exit (normal): silently consumed by non-trapping linked processes.
 - Exit (abnormal): propagates via link set; trap_exit converts to message.
+- Exit (remote-link back-prop): on any death `exit_process` parks a
+  `PendingDistLinkExit { pid, reason }` (drained by the daemon's
+  `flush_pending_dist_link_exits` -> `DreamNode::flush_local_link_exit`, which
+  emits the reverse `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` -- the LINK-death
+  op, NOT `DOP_EXIT2` -- to each peer in the connection `dist_links`). Parked
+  unconditionally because the scheduler layer cannot see `dist_links`, which is
+  the authoritative remote-linker set (it records the inbound link half even when
+  `proc.links` does not, e.g. a kill while a `Signal::Link` is still
+  unprocessed); the daemon flush is a no-op when the dead pid had no remote
+  linker. OTP: `erts_proc_exit_handle_link` -> `erts_dsig_send_link_exit`
+  (`dist.c:1745`).
 - `kill` exit: bypasses trap_exit; delivered as `killed` reason.
 - Link / unlink: bidirectional; idempotent; self-link is no-op.
 - Monitor / demonitor: unidirectional; `demonitor(flush)` removes pending DOWN.
