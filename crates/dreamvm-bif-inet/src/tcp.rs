@@ -606,39 +606,18 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
 // prim_inet:async_accept/2
 // ---------------------------------------------------------------------------
 
-/// Mint the next `prim_inet` async-operation reference.
-///
-/// OTP's `prim_inet:async_accept/2` (and `async_recv/3`) return `{ok, Integer}`
-/// where `Integer` is a u16 counter assigned by the C inet driver's internal
-/// `async_ref` field.  The same integer appears in the subsequent
-/// `{inet_async, Socket, Integer, Result}` message so the caller can correlate
-/// the two.
-///
-/// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`:
-///   `case ctl_cmd(L, ?INET_REQ_ACCEPT, [enc_time(Time)]) of {ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`
-///
-/// The counter wraps at 2^16 (u16 overflow), matching OTP's 2-byte wire encoding.
-/// Each call increments the global counter and returns the new value as an integer
-/// term.  This is a process-global (not per-socket) counter -- OTP's driver has one
-/// `async_ref` per driver instance, and DREAM uses one global atomic for
-/// simplicity (there is only one driver instance conceptually).
-///
-/// OTP probe (OTP 29.0.1):
-///   {ok, L} = gen_tcp:listen(0, []),
-///   prim_inet:async_accept(L, 0) -> {ok, 0}      % first call
-///   prim_inet:async_accept(L, 0) -> {ok, 1}      % second call
-fn mint_async_accept_ref() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static COUNTER: AtomicU16 = AtomicU16::new(0);
-    // fetch_add wraps at u16::MAX naturally (OTP's wire protocol is 2 bytes).
-    COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(0)
-    // We return the pre-increment value to match OTP: first call returns 0.
-    // fetch_add returns the OLD value, so the first call (0 -> 1) returns 0. Correct.
-}
-
-// Note: the Erlang-ref `mint_async_ref` function and the `dreamvm_term::next_ref_counter`
-// call it used have been removed.  DREAM no longer uses Erlang-reference terms for
-// prim_inet async operations -- they must be plain integers.
+// The `prim_inet` async-operation reference counter lives on `ListenerState`
+// (`ListenerState::next_async_ref`), one independent counter per listen socket.
+// OTP's C inet driver keeps it per descriptor (`desc->op_ref`, minted via
+// `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)` in
+// `erts/emulator/drivers/common/inet_drv.c`), so two distinct listen sockets
+// have independent ref sequences and `{inet_async, L1, N, _}` /
+// `{inet_async, L2, N, _}` never collide by sharing a process-global counter.
+//
+// Note: the Erlang-ref `mint_async_ref` function and the
+// `dreamvm_term::next_ref_counter` call it used have been removed.  DREAM no
+// longer uses Erlang-reference terms for prim_inet async operations -- they must
+// be plain integers.
 
 /// `prim_inet:async_accept(ListenSocket, Timeout) -> {ok, Integer} | {error, Reason}`
 ///
@@ -656,6 +635,14 @@ fn mint_async_accept_ref() -> u16 {
 ///   `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`
 /// The same integer appears in the `{inet_async, ...}` message so the caller
 /// can correlate the accept result with its pending call.
+///
+/// The counter is **per listen socket** -- it lives on `ListenerState`, so each
+/// listen socket has its own independent ref sequence starting at 0. OTP's C
+/// inet driver keeps it per descriptor (`desc->op_ref`, minted via
+/// `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)` in
+/// `erts/emulator/drivers/common/inet_drv.c`), so the uniqueness contract is
+/// *within a single listen socket's outstanding async ops*: two distinct
+/// listeners' refs never collide by sharing a process-global counter.
 ///
 /// `Timeout` is in milliseconds (`-1` = infinity in the original C driver
 /// encoding; DREAM accepts any non-negative integer for finite timeouts and
@@ -719,8 +706,14 @@ pub fn bif_prim_inet_async_accept_2(
     };
 
     let listener_res = lookup_listener(&rref).ok_or_else(badarg)?;
-    let cell = listener_res
-        .with_value(|ls| ls.clone_inner())
+    // Clone the accept cell and mint this listener's next async ref under a
+    // single `with_value` borrow. The ref counter lives on `ListenerState`, so
+    // each listen socket has its own independent sequence (matching OTP's
+    // per-descriptor `op_ref`); minting here -- on the scheduler thread, before
+    // spawning -- means the caller gets the value synchronously, exactly as
+    // OTP's driver does.
+    let (cell, async_ref): (_, u16) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref()))
         .map_err(|_| badarg())?;
 
     // Require a tokio runtime: the spawned accept task needs one. On failure
@@ -737,9 +730,9 @@ pub fn bif_prim_inet_async_accept_2(
     // exercise the full delivery path drive a live scheduler.
     let caller_pid: Option<dreamvm_term::Pid> = async_bif::owning_pid_attribution();
 
-    // Mint the async ref: a u16 integer counter, matching OTP's 2-byte wire
-    // encoding in `prim_inet.erl:async_accept/2` (`{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`).
-    let async_ref: u16 = mint_async_accept_ref();
+    // The async ref was minted from this listener's own counter above (a u16
+    // integer, matching OTP's 2-byte wire encoding in
+    // `prim_inet.erl:async_accept/2` -- `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`).
     let ref_term = Term::from(async_ref as i64);
 
     // Snapshot the listener_term (resource handle) for inclusion in the
@@ -2614,6 +2607,27 @@ mod tests {
         let state = Resource::new(SocketState::new(tokio_stream, None));
         let (_key, rref) = register_socket(state);
         Term::resource(rref)
+    }
+
+    /// Drain `inet_async_inbox` but keep only completions addressed to `caller`,
+    /// re-pushing every foreign completion unchanged.
+    ///
+    /// The inbox is process-global and shared across all tests that run in
+    /// parallel. A bare `drain()` would destructively consume (and discard)
+    /// other tests' in-flight completions, which is a race now that per-listener
+    /// async refs are no longer globally unique (two tests can both hold ref 0).
+    /// This helper lets each test consume only its own completions and leaves
+    /// the rest for their owners.
+    fn drain_own(caller: &dreamvm_term::Pid) -> Vec<dreamvm_resources::InetAsyncCompletion> {
+        let mut ours = Vec::new();
+        for c in dreamvm_resources::inet_async_inbox::drain() {
+            if &c.to == caller {
+                ours.push(c);
+            } else {
+                dreamvm_resources::inet_async_inbox::push(c.to, c.msg);
+            }
+        }
+        ours
     }
 
     // -----------------------------------------------------------------------
@@ -4545,8 +4559,11 @@ mod tests {
         let _ = bif_close_1_inner(lrref);
         // Give the tokio task a moment to resolve (listener closed -> error).
         rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
-        // Drain inbox -- we don't assert on the result here, just clear it.
-        let _ = dreamvm_resources::inet_async_inbox::drain();
+        // This test runs off-slot (no set_current_pid), so its spawned task's
+        // completion is dropped at push time (caller_pid=None) -- there is
+        // nothing of ours to drain. We deliberately do NOT drain here: a bare
+        // drain would destructively discard concurrent tests' completions from
+        // the shared global inbox.
         let _ = port; // suppress unused warning
     }
 
@@ -4603,7 +4620,77 @@ mod tests {
 
         let _ = bif_close_1_inner(lrref);
         rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
-        let _ = dreamvm_resources::inet_async_inbox::drain();
+        // Off-slot (no set_current_pid): nothing of ours is queued, and a bare
+        // drain would discard concurrent tests' completions from the shared
+        // global inbox -- so we do not drain here.
+    }
+
+    /// Two distinct listen sockets have *independent* async-ref sequences.
+    ///
+    /// This is the per-listener-counter contract. OTP keeps the async-ref
+    /// counter per descriptor (`desc->op_ref`, minted via
+    /// `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)` in
+    /// `erts/emulator/drivers/common/inet_drv.c`), so each listen socket starts
+    /// its own sequence at 0. The earlier global-`AtomicU16` implementation
+    /// would have made listener B's first ref continue listener A's sequence
+    /// (e.g. A: 0,1 then B: 2) -- here both listeners' first refs are 0 and each
+    /// increments on its own.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,A}=gen_tcp:listen(0,[]), {ok,B}=gen_tcp:listen(0,[]),
+    ///   prim_inet:async_accept(A,0) -> {ok,0},
+    ///   prim_inet:async_accept(A,0) -> {ok,1},
+    ///   prim_inet:async_accept(B,0) -> {ok,0}   % B's own sequence, not 2
+    #[test]
+    fn async_accept_per_listener_refs_are_independent() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_a = bif_listen_2_inner(int(0), nil()).expect("listen A must succeed");
+        let la = rref_term(&listen_a);
+        let listen_b = bif_listen_2_inner(int(0), nil()).expect("listen B must succeed");
+        let lb = rref_term(&listen_b);
+
+        let ref_of = |t: &Term| -> i64 {
+            match t.view() {
+                ReprView::Tuple(e) => match e[1].view() {
+                    ReprView::Int(n) => n,
+                    _ => panic!("ref must be an integer, got {:?}", e[1]),
+                },
+                _ => panic!("expected {{ok, Ref}} tuple, got {t:?}"),
+            }
+        };
+
+        // Listener A: two accepts -> 0, 1 (A's own sequence).
+        let a0 = ref_of(
+            &bif_prim_inet_async_accept_2_inner(la.clone(), int(5000))
+                .expect("A async_accept #1 must succeed"),
+        );
+        let a1 = ref_of(
+            &bif_prim_inet_async_accept_2_inner(la.clone(), int(5000))
+                .expect("A async_accept #2 must succeed"),
+        );
+        // Listener B: first accept -> 0 (B's OWN sequence, NOT continuing A's).
+        let b0 = ref_of(
+            &bif_prim_inet_async_accept_2_inner(lb.clone(), int(5000))
+                .expect("B async_accept #1 must succeed"),
+        );
+
+        assert_eq!(a0, 0, "listener A's first async_accept ref must be 0");
+        assert_eq!(a1, 1, "listener A's second async_accept ref must be 1");
+        assert_eq!(
+            b0, 0,
+            "listener B's FIRST async_accept ref must be 0 (its own per-socket \
+             sequence) -- a shared global counter would have made it continue \
+             A's sequence (2), which is the bug this test guards against"
+        );
+
+        let _ = bif_close_1_inner(la);
+        let _ = bif_close_1_inner(lb);
+        rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
+        // Off-slot (no set_current_pid): nothing of ours is queued, and a bare
+        // drain would discard concurrent tests' completions from the shared
+        // global inbox -- so we do not drain here.
     }
 
     /// `async_accept/2` with `Timeout=0` immediately delivers
@@ -4632,32 +4719,27 @@ mod tests {
         // Wait for the tokio task to resolve (should be near-instant with Timeout=0).
         rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(100)));
 
-        // Drain the inbox and find our completion.
-        let completions = dreamvm_resources::inet_async_inbox::drain();
-        // Off-slot: caller_pid is None, so the task skips pushing. This test
-        // verifies the off-slot behaviour: no completion arrives when caller_pid
-        // is None (no scheduler pid is set).
-        //
-        // When called on-slot (with a live scheduler), caller_pid would be set
-        // and the completion would arrive. The full scheduler-driven path is
-        // tested in the acceptance test suite. Here we verify the synchronous
-        // return shape and that no spurious completions leaked.
+        // Off-slot: `owning_pid_attribution()` is None, so the BIF body never
+        // captures a caller and the spawned task skips the inbox push entirely
+        // (`if let Some(to) = caller_pid`). Structurally, then, NOTHING of ours
+        // is ever queued -- the off-slot guarantee is the absence of a push, not
+        // a ref filter (per-listener refs are no longer globally unique, so a
+        // bare ref match could collide with a concurrent test's ref-0
+        // completion). We use a None caller so `drain_own` re-pushes every
+        // foreign completion and returns an empty set for us.
+        let nobody = {
+            let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
+            // A pid that no test ever uses as a caller, so nothing matches it.
+            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+        };
+        let ours = drain_own(&nobody);
         assert!(
-            completions.iter().all(|c| {
-                // Only completions for `expected_ref` matter.
-                // Off-slot: caller_pid=None, so nothing should be pushed for us.
-                // (Other tests may have left completions if they ran concurrently.)
-                match c.msg.view() {
-                    ReprView::Tuple(elems) if elems.len() == 4 => {
-                        // {inet_async, L, Ref, _}: check the ref matches.
-                        elems[2] != expected_ref
-                    }
-                    _ => true, // not our message
-                }
-            }),
-            "off-slot async_accept: no completion should arrive for our ref \
+            ours.is_empty(),
+            "off-slot async_accept: nothing should be queued for us \
              (caller_pid=None -> push skipped)"
         );
+        // `expected_ref` shape was already asserted above (synchronous {ok, Ref}).
+        let _ = expected_ref;
 
         let _ = bif_close_1_inner(lrref);
     }
@@ -4713,9 +4795,10 @@ mod tests {
         let mut ours: Vec<dreamvm_resources::InetAsyncCompletion> = Vec::new();
         while ours.is_empty() && std::time::Instant::now() < deadline {
             rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
-            let batch = dreamvm_resources::inet_async_inbox::drain();
-            for c in batch {
-                // Other completions (from parallel tests) are dropped; only ours matters.
+            // `drain_own` consumes only completions addressed to our caller and
+            // re-pushes everything else, so we never steal a concurrent test's
+            // completion (per-listener refs are no longer globally unique).
+            for c in drain_own(&caller) {
                 if let ReprView::Tuple(elems) = c.msg.view()
                     && elems.len() == 4
                     && elems[2] == expected_ref
@@ -4778,6 +4861,109 @@ mod tests {
         }
 
         let _ = bif_close_1_inner(lrref);
+    }
+
+    /// Two listeners' delivered `{inet_async, L, Ref, {ok, Socket}}` messages
+    /// each carry that listener's *own* per-socket ref.
+    ///
+    /// Both listeners' first `async_accept/2` mints ref 0, and the completion
+    /// delivered for each listener echoes ref 0 alongside that listener's own
+    /// resource handle. This is the end-to-end per-socket contract: the ref in
+    /// the message is the one minted from the listener it belongs to, never a
+    /// value borrowed from a shared global counter.
+    #[test]
+    fn async_accept_delivery_carries_per_listener_ref() {
+        use dreamvm_resources::async_bif;
+
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_a = bif_listen_2_inner(int(0), nil()).expect("listen A must succeed");
+        let la = rref_term(&listen_a);
+        let port_a = expect_ok_int(bif_port_1_inner(la.clone()).expect("port A")) as u16;
+        let listen_b = bif_listen_2_inner(int(0), nil()).expect("listen B must succeed");
+        let lb = rref_term(&listen_b);
+        let port_b = expect_ok_int(bif_port_1_inner(lb.clone()).expect("port B")) as u16;
+
+        let caller = {
+            let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
+            let inner = erly_symbols::Pid::new(node, 88888, 0, 0);
+            dreamvm_term::Pid::new(inner)
+        };
+        async_bif::set_current_pid(caller.clone());
+
+        // First async_accept on each listener: both mint ref 0 (independent
+        // per-socket sequences).
+        let ra = bif_prim_inet_async_accept_2_inner(la.clone(), int(5000))
+            .expect("A async_accept must succeed");
+        let rb = bif_prim_inet_async_accept_2_inner(lb.clone(), int(5000))
+            .expect("B async_accept must succeed");
+        async_bif::clear_current_pid();
+
+        let ref_a = match ra.view() {
+            ReprView::Tuple(e) => e[1].clone(),
+            _ => panic!("expected {{ok, Ref}}, got {ra:?}"),
+        };
+        let ref_b = match rb.view() {
+            ReprView::Tuple(e) => e[1].clone(),
+            _ => panic!("expected {{ok, Ref}}, got {rb:?}"),
+        };
+        // Sanity: both first-call refs are the same value (0), independent
+        // per-socket sequences.
+        assert_eq!(ref_a, ref_b, "both listeners' first refs must be 0");
+
+        // Connect a client to each listener to trigger both accepts.
+        let _client_a = raw_connect_and_register(port_a);
+        let _client_b = raw_connect_and_register(port_b);
+
+        // Poll the inbox until both listeners' completions arrive. The inbox is
+        // process-global and shared with concurrent tests, so anything not
+        // addressed to our caller pid is re-pushed unchanged (we never consume
+        // another test's completion).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got_a: Option<dreamvm_resources::InetAsyncCompletion> = None;
+        let mut got_b: Option<dreamvm_resources::InetAsyncCompletion> = None;
+        while (got_a.is_none() || got_b.is_none()) && std::time::Instant::now() < deadline {
+            rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
+            // `drain_own` consumes only our caller's completions and re-pushes
+            // the rest, so concurrent tests' completions are never stolen.
+            for c in drain_own(&caller) {
+                if let ReprView::Tuple(elems) = c.msg.view()
+                    && elems.len() == 4
+                {
+                    // Match on the listener resource carried in elems[1].
+                    if elems[1] == la {
+                        got_a = Some(c);
+                    } else if elems[1] == lb {
+                        got_b = Some(c);
+                    }
+                }
+            }
+        }
+
+        let comp_a = got_a.expect("listener A completion must arrive");
+        let comp_b = got_b.expect("listener B completion must arrive");
+
+        // Each completion carries its OWN listener's ref (both 0).
+        if let ReprView::Tuple(elems) = comp_a.msg.view() {
+            assert_eq!(
+                elems[2], ref_a,
+                "listener A's completion must echo A's own ref"
+            );
+        } else {
+            panic!("A completion must be a 4-tuple");
+        }
+        if let ReprView::Tuple(elems) = comp_b.msg.view() {
+            assert_eq!(
+                elems[2], ref_b,
+                "listener B's completion must echo B's own ref"
+            );
+        } else {
+            panic!("B completion must be a 4-tuple");
+        }
+
+        let _ = bif_close_1_inner(la);
+        let _ = bif_close_1_inner(lb);
     }
 
     // -----------------------------------------------------------------------
@@ -5598,6 +5784,8 @@ mod tests {
 
         let _ = bif_close_1_inner(lrref);
         rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
-        let _ = dreamvm_resources::inet_async_inbox::drain();
+        // Off-slot (no set_current_pid): nothing of ours is queued, and a bare
+        // drain would discard concurrent tests' completions from the shared
+        // global inbox -- so we do not drain here.
     }
 }

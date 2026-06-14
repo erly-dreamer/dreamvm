@@ -437,27 +437,55 @@ A systematic sweep of all 30 registered BIFs compared against OTP 29.0.1
 `erts/preloaded/src/prim_inet.erl`, `lib/kernel/src/gen_tcp.erl`,
 `lib/kernel/src/inet.erl`, and live OTP probes.
 
-### `prim_inet:async_accept/2` -- shape bug fixed
+### `prim_inet:async_accept/2` -- shape bug fixed + per-listener ref counter
 
 **Bug**: DREAM returned `{ok, ErlangRef}` (a 3-word Erlang reference) where OTP
 returns `{ok, Integer}` (a u16 counter).
 
 **Root cause**: `mint_async_ref()` created a full `erly_symbols::Ref` term.
 
-**Fix**: replaced with `mint_async_accept_ref()` using `AtomicU16::fetch_add`.
-The return is now `Term::from(async_ref as i64)`.  The `{inet_async, LSock, Ref,
-Result}` completion message uses the same integer as the correlation id -- matching
-OTP's `prim_inet.erl:async_accept/2` wire decode: `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`.
+**Fix**: replaced with a u16 counter. The return is now
+`Term::from(async_ref as i64)`. The `{inet_async, LSock, Ref, Result}` completion
+message uses the same integer as the correlation id -- matching OTP's
+`prim_inet.erl:async_accept/2` wire decode: `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`.
 
 **Why peer.erl was silent**: `peer.erl` uses `{inet_async, LSock, _Ref, {ok, Socket}}`
 with a wildcard `_Ref`, so the shape mismatch did not break anything at runtime,
 but violated the OTP contract.
 
+#### Per-listener async-ref counter
+
+The async-ref counter is **per listen socket**, not process-global. It lives on
+`ListenerState` (`ListenerState::next_async_ref`), an `AtomicU16` initialised to
+0 per listener; each `async_accept/2` on a given listener mints the next value
+from *that listener's* counter (post-increment, wrapping at `u16::MAX`).
+
+OTP keeps the counter per descriptor: `desc->op_ref`, minted via
+`#define NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)`
+(`erts/emulator/drivers/common/inet_drv.c`; `op_ref` is `int`, init `0` in
+`inet_start`, post-increment masked to a u16 wire value). So two distinct
+listen sockets have **independent** ref sequences -- both start at 0 -- and the
+refs in `{inet_async, L1, N, _}` and `{inet_async, L2, N, _}` for different
+listeners never collide by sharing a global counter. The uniqueness contract is
+*within a single listen socket's outstanding async ops*.
+
+An earlier DREAM implementation used one process-global `AtomicU16` shared across
+all listeners, which let two listeners draw values from the same sequence. That
+is fixed: the counter moved from a `static AtomicU16` in `tcp.rs` to a field on
+the listener resource.
+
 **OTP 29.0.1 probe**:
 ```
-{ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
-prim_inet:async_accept(L,0) -> {ok,1}   % increments per call
+{ok,A}=gen_tcp:listen(0,[]), {ok,B}=gen_tcp:listen(0,[]),
+prim_inet:async_accept(A,0) -> {ok,0}   % A's own sequence
+prim_inet:async_accept(A,0) -> {ok,1}   % increments per call on A
+prim_inet:async_accept(B,0) -> {ok,0}   % B's OWN sequence (not 2)
 ```
+
+Tests: `async_accept_mints_distinct_refs` (per-listener increment),
+`async_accept_per_listener_refs_are_independent` (two listeners' sequences are
+independent, both start at 0), and `async_accept_delivery_carries_per_listener_ref`
+(each delivered `{inet_async, L, Ref, _}` echoes its own listener's ref).
 
 ### Verified-correct BIFs (no divergence found)
 

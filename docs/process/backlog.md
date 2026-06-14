@@ -350,15 +350,6 @@ remaining work items.
 - `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
   consumer touch (the common surface is implemented via flate2).
 - **`peer` module substrate.** Remaining:
-  - `prim_inet:async_accept/2` per-listener counter. DREAM's counter is
-    a global `AtomicU16` shared across all listeners; OTP keeps a
-    per-socket counter (`async_ref` field in the driver struct). In a
-    multi-listener deployment two listeners could share counter values,
-    so `{inet_async, L1, N, _}` and `{inet_async, L2, N, _}` are not
-    globally unique. `peer.erl` uses `_Ref` (wildcard) so this does not
-    break the peer path; a per-listener counter is a correctness
-    follow-up when a consumer that correlates refs across listeners
-    emerges.
   - The `peer:start_link/1` end-to-end test (child node spawns,
     connects back, `Node.list()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /

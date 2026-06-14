@@ -147,6 +147,20 @@ pub struct ListenerState {
     /// for listeners created off a scheduler slot (unit tests), which the sweep
     /// never runs against.
     owner: Option<Pid>,
+    /// Per-listener async-operation reference counter.
+    ///
+    /// OTP's C inet driver keeps the async-ref counter *per descriptor* --
+    /// `desc->op_ref`, incremented per async op via
+    /// `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)`
+    /// (`erts/emulator/drivers/common/inet_drv.c`). Each listen socket therefore
+    /// has its own independent ref sequence starting at 0, so the refs in
+    /// `{inet_async, L1, N, _}` and `{inet_async, L2, N, _}` for two different
+    /// listen sockets do not collide by sharing a process-global counter -- the
+    /// uniqueness contract is *within a single listen socket's outstanding async
+    /// ops*. Each `prim_inet:async_accept/2` on this listener mints the next
+    /// value here (post-increment, wrapping at `u16::MAX` to match OTP's 2-byte
+    /// `?u16(R1,R0)` wire encoding in `erts/preloaded/src/prim_inet.erl`).
+    async_ref: std::sync::atomic::AtomicU16,
 }
 
 impl ListenerState {
@@ -163,7 +177,25 @@ impl ListenerState {
             inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
             local_addr,
             owner,
+            async_ref: std::sync::atomic::AtomicU16::new(0),
         }
+    }
+
+    /// Mint the next async-operation reference for *this* listener.
+    ///
+    /// Returns the pre-increment value (first call on a fresh listener returns
+    /// `0`) and post-increments the per-listener counter, wrapping at `u16::MAX`.
+    /// This mirrors OTP's `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)` in
+    /// `erts/emulator/drivers/common/inet_drv.c`: the counter is per descriptor,
+    /// so two distinct listen sockets have independent ref sequences. The same
+    /// value is echoed in the later `{inet_async, ListenSocket, Ref, Result}`
+    /// message so the caller can correlate the completion with its
+    /// `prim_inet:async_accept/2` call on this specific listener.
+    pub(crate) fn next_async_ref(&self) -> u16 {
+        // fetch_add returns the OLD value and wraps naturally at u16::MAX,
+        // matching OTP's post-increment + 2-byte mask.
+        self.async_ref
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Return the local address (bound address) of this listener.
