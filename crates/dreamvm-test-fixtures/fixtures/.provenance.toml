@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-14T05:46:20Z"
-git_commit   = "f4f2acdf72e58c5daa6e9c2704184236b927322f"
+generated_at = "2026-06-14T06:07:56Z"
+git_commit   = "49d34eb6f91632713f4326f3c0f80a5c6986e2f6"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -130,6 +130,7 @@ r3_relup_app = "031e2e6c321566e3e8cf21eb5a08c3f39c4a263aefeb483c8155ae87886f4238
 r3_relup_server = "67c6f943006b31147fbd1c712171167702dedf12d7fe4e6604e9092399e973e7"
 r3_relup_server_v2 = "8972f01ed7cf1ee64780da32b085043d653fb091bd130c819d4d99f1024e6e10"
 r3_relup_sup = "fa47b496e217e839941c98f758b5b1ecf4cb484c6013d919c05c65201afcfb4b"
+r4_releases_lifecycle_driver = "b2e2f6250795efbeafa900d6ff13fe38172b7132eaa61275096e5862ea497255"
 ranch_acceptor_model_echo = "fc0022cfa4285032a109ad4cf4e6bda79abeab83c7f6abdaafdac5dad96807c4"
 rand_pdict_drain = "257f085cc98e7fb2f77731d7128b4338f4b243c4485fd3b065e32472dba4ea8f"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"

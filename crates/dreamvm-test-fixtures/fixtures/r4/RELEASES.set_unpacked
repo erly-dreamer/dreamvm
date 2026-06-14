@@ -1,0 +1,13 @@
+%% coding: utf-8
+[{release,"r4","2","17.0.1",
+          [{kernel,"11.0.1","$ROOT/lib/kernel-11.0.1"},
+           {stdlib,"8.0","$ROOT/lib/stdlib-8.0"},
+           {sasl,"4.4","$ROOT/lib/sasl-4.4"},
+           {r4_app,"2","$ROOT/lib/r4_app-2"}],
+          unpacked},
+ {release,"r4","1","17.0.1",
+          [{kernel,"11.0.1","$ROOT/lib/kernel-11.0.1"},
+           {stdlib,"8.0","$ROOT/lib/stdlib-8.0"},
+           {sasl,"4.4","$ROOT/lib/sasl-4.4"},
+           {r4_app,"1","$ROOT/lib/r4_app-1"}],
+          permanent}].

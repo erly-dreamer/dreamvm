@@ -149,9 +149,10 @@ R-series sequencing:
    instruction coverage -- COMPLETE; `beam_lib:chunks/2` streaming-file
    reads, `beam_lib_chunks_probe.rs`) are now also proven green, so
    **all three hard prerequisites P0-P2 are LANDED**. The downstream
-   R-series gates only on the R4-R7 chunks: **R1 (single-node code-swap
+   R-series gates only on the R5-R7 chunks: **R1 (single-node code-swap
    BIF parity), R2 (sys-chain round-trip fidelity), R3 (single-node
-   `release_handler:install_release` end-to-end), and the E1 erly-prep
+   `release_handler:install_release` end-to-end), R4 (`RELEASES`
+   lifecycle + `make_permanent` / fallback), and the E1 erly-prep
    (`erly-release`) are now also LANDED.** R3 ran a real
    `systools:make_relup` relup (load_object_code + suspend + load +
    code_change + resume) over a live supervised gen_server v1 -> v2 on
@@ -159,8 +160,18 @@ R-series sequencing:
    (`{2, v2, {"1", {extra, r3}}}`) matches C BEAM running the identical
    relup; it composes R1 + R2 with NO new interp / hot-seam code, and
    observes the `RELEASES` registry via `erly-release`
-   (`crates/dreamvm/tests/r3_install_release_probe.rs`). **R4
-   (`RELEASES` lifecycle + `make_permanent` / fallback) is next.** R2
+   (`crates/dreamvm/tests/r3_install_release_probe.rs`). R4 proved the
+   `RELEASES` write-transition byte differential: the registry goes
+   `[v2 unpacked, v1 permanent]` -> `make_permanent` `[v2 permanent, v1
+   old]` -> fallback `[v2 old, v1 permanent]`, and the bytes DREAM's
+   `io_lib` `~tp` writes (via OTP's own writer-format) are byte-identical
+   to C BEAM at each step -- a raw-byte gate, achievable because the
+   serialiser is OTP code on both sides
+   (`crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`). R4 also
+   surfaced (filed separately, NOT folded in) that `io:format/3` to a
+   non-raw `file:open` device mis-routes to stdout while the
+   `file_io_server` device stays deferred. **R5 (distributed-app load +
+   `sync_nodes` startup barrier) is next.** R2
    proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns

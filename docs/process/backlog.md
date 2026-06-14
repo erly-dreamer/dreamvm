@@ -514,6 +514,19 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
+  - **`io:format/3` to a non-raw `file:open` device mis-routes to
+    stdout** (surfaced by R4). `file:open(File, [write, {encoding,
+    utf8}])` is a NON-raw open: on OTP it returns a `file_io_server` pid,
+    and `io:format(Fd, ...)` drives it via the `io_request`
+    `{put_chars, ...}` protocol. With the `file_io_server` device
+    deferred, DREAM's `io:format/3` classifies that device as
+    `Device::Stdout` (it is neither `standard_error` nor a
+    `{file_descriptor, prim_file, _}` tuple), so the formatted bytes go
+    to stdout and the file is left empty. This is why R4's driver routes
+    around it (`io_lib:format/2` + `file:write_file/2`). When the native
+    `file_io_server` device lands (chunk 1), `io:format/3` to its pid
+    should route through `io_request`; until then, `release_handler:
+    do_write_release/3` verbatim cannot write `RELEASES` on DREAM.
 - **`global` module** auto-loads and runs through interp unchanged.
   Remaining blockers for full single-node smoke: Chain A AC proper
   boot needed for auto-start through kernel supervisor. Multi-node
@@ -530,10 +543,15 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `release_handler:install_release` end-to-end -- a real
   `systools:make_relup` relup upgrades a live supervised gen_server
   v1 -> v2, differential vs C BEAM,
-  `crates/dreamvm/tests/r3_install_release_probe.rs`) are LANDED;
-  **remaining: R4-R7.** R4 (`RELEASES` lifecycle + `make_permanent` /
-  fallback, the `RELEASES` file write-transition byte differential) is
-  next.
+  `crates/dreamvm/tests/r3_install_release_probe.rs`), and R4
+  (`RELEASES` lifecycle + `make_permanent` / fallback -- the `RELEASES`
+  file write-transition byte differential: the registry transitions
+  `[v2 unpacked, v1 permanent]` -> make_permanent `[v2 permanent, v1
+  old]` -> fallback `[v2 old, v1 permanent]`, with DREAM's `io_lib` `~tp`
+  output byte-identical to C BEAM at each step,
+  `crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`) are LANDED;
+  **remaining: R5-R7.** R5 (distributed-app load + `sync_nodes` startup
+  barrier) is next.
 - **Distributed applications** (failover / takeover). Architecture +
   sequence in `docs/design/release-handling-and-dist-applications.md`
   (R5/R6); rides the already-landed global / net_kernel / erpc seams.
@@ -553,9 +571,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 - **`Config.Provider` runtime injection** -- `application:set_env/3`
   called after boot. Requires AC proper boot (Chain A file_server_2
   phase).
-- **`RELEASES` file end-to-end smoke** (via `release_handler`) --
-  gated on Chain A; the `$ROOT/releases/RELEASES` reader/writer
-  exists.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 

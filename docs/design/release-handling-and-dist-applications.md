@@ -646,12 +646,64 @@ hand-authored term literals.
   - *No orthogonal substrate bug surfaced* (R3 uses the idiomatic OTP
     AC-boot + relup path; the R2 unlink/exit(kill) bug is unrelated and
     untouched here).
-- **R4 -- `RELEASES` lifecycle + `make_permanent` / fallback.**
+- **R4 -- `RELEASES` lifecycle + `make_permanent` / fallback. LANDED.**
   `check_install_release` -> `install_release` -> `make_permanent`, with
   the `RELEASES` file transitioning unpacked -> current -> permanent and
-  `install_fallback` rolling back. *Gate:* `RELEASES` file bytes match
-  C BEAM's after each transition (the "RELEASES file end-to-end smoke"
-  backlog entry).
+  the fallback (`reboot_old_release`) rolling back. *Gate (met):* the
+  `RELEASES` file bytes DREAM writes match C BEAM's byte-for-byte after
+  each transition.
+  - *The state machine proven (verified clause-by-clause vs
+    `release_handler.erl`):* the on-disk `RELEASES` registry transitions
+    `[v2 unpacked, v1 permanent]` (post-`set_unpacked` /
+    `do_unpack_release` prepends the new release as `unpacked`, `:1551`)
+    -> `make_permanent(v2)` `[v2 permanent, v1 old]` (`do_make_permanent`
+    `:1964` -> `set_status(permanent)` `:2257`: the prior permanent is
+    demoted to `old`) -> fallback `reboot_old_release(v1)`
+    `[v2 old, v1 permanent]` (`do_reboot_old_release` `:2041` ->
+    `set_status(permanent)`: v1 back to permanent, v2 to `old`).
+  - *The load-bearing OTP fact:* `install_release/1`
+    (`do_install_release/3` `:1694`) and `check_install_release/1`
+    (`do_check_install_release/5` `:1641`) **never write `RELEASES`** --
+    they mutate only the in-memory `#state.releases` (status ->
+    `current`). `write_releases/3` (`:2575`) rewrites any `current` to
+    `unpacked` before writing so a restart never sees `current` on disk.
+    The ONLY disk writes are `make_permanent` and `reboot_old_release`,
+    both via `do_write_release/3` (`:2598`)
+    `io:format(Fd, "%% ~s~n~tp.~n", [enc, NewReleases])`.
+  - *Proof:* `crates/dreamvm/tests/r4_releases_lifecycle_probe.rs` drives
+    `r4_releases_lifecycle_driver:run/1` (committed `.erl` -> `.beam`),
+    which replays `release_handler:set_status/3`'s exact transitions
+    (a verbatim copy of the un-exported OTP source) over `#release{}`
+    records, serialises each step with `io_lib:format/2` using the
+    identical `"%% ~s~n~tp.~n"` format string `do_write_release/3` uses,
+    and reads the bytes back. The harness asserts each step's bytes equal
+    the committed C BEAM oracle byte-for-byte.
+  - *Differential (ADR 0008) -- RAW-BYTE match achieved:* the gate is a
+    raw-byte differential, not a term-level fallback. This is achievable
+    *because the serialiser is OTP's own `io_lib` `~tp` running on both
+    sides* -- the only divergence risk is DREAM's `io_lib` term-formatting
+    (indentation, charlist rendering, line-wrapping), and DREAM is
+    byte-faithful: it reproduces C BEAM's exact multi-line wrapped `~tp`
+    form (e.g. the 517-byte `set_unpacked` snapshot). The oracle is
+    `sources/r4_make_oracle.escript` running the IDENTICAL lifecycle on
+    pinned OTP 29.0.1, capturing
+    `fixtures/r4/RELEASES.{set_unpacked,make_permanent,fallback}`.
+    (Contrast `erly_release::print_releases`, whose host-side
+    pretty-form is documented as only *term-equivalent*, not
+    byte-identical, to OTP's `~tp`. `erly-release` is the registry
+    *reader* R3 observes the shape with; it is NOT the byte oracle for
+    R4. The byte gate runs OTP's own formatter on DREAM.)
+  - *Substrate gap surfaced + filed separately (NOT folded in):* calling
+    `release_handler:do_write_release/3` verbatim mis-routes -- its
+    `file:open(File, [write, {encoding, utf8}])` is a NON-raw open, which
+    on OTP returns a `file_io_server` pid that `io:format/3` talks to via
+    the `io_request` protocol. DREAM's `file_io_server` streaming device
+    is deferred (Chain A, `docs/crates/dreamvm-bif-file.md`), so
+    `io:format/3` to that device currently mis-routes to stdout and leaves
+    the file empty. The driver routes around it via `io_lib:format/2` +
+    `file:write_file/2` (a working DREAM BIF), isolating R4's gate from
+    the gap. Filed under the `file_io_server` / Chain A backlog
+    (`io:format/3` to a non-raw file device).
 - **R5 -- distributed-app load + `sync_nodes` startup barrier.**
   `dist_ac.beam` + `kernel_config.beam` boot a 2-node cluster with
   `sync_nodes_mandatory` and a `{distributed, ...}` app. *Gate:* the app
