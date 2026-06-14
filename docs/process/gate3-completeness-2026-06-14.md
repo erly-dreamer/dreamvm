@@ -23,16 +23,14 @@ layer-blocked (cross-process execution state / caller-pid threading), or
 a genuinely-deferred multi-crate refactor whose risk exceeds its pre-1.0
 value.
 
-**The honest count of ACTIONABLE-now BEAM-compat gaps was small: 4**, all
+**The honest count of ACTIONABLE-now BEAM-compat gaps is small: 3**, all
 narrow (no wide-surface holes), and each already filed precisely in the
-backlog with its OTP citation and fix location. They are listed below.
-
-> **Update (2026-06-14):** all 4 are now CLOSED (see the per-item RESOLVED
-> annotations + the conclusion). The actionable-now BEAM-compat residual is
-> **0**. The remaining backlog is entirely the principled tail
-> (perf-contingent / ERLY-owned / harness-gated / promote-per-consumer /
-> layer-blocked / out-of-scope), plus the un-run research-thread anti-coast
-> sweeps that exist to surface what a static read cannot.
+backlog with its OTP citation and fix location. They are listed below. (The
+prior count of 4 included the seq_trace token desync on selective receive,
+which this wave FIXED -- `op_remove_message` now consumes the matched message
++ its token in lockstep via `Process::consume_current_message_token`; the
+failing-first test `selective_receive_installs_matched_message_seq_trace_token`
+is active + passing. It is no longer actionable-open.)
 
 The single remaining STRUCTURAL wall to v0.6 is NOT a Gate-3 backlog
 item -- it is the Gate-2 dispatch/codegen perf cliff (fib/sieve/gen_server
@@ -41,17 +39,11 @@ tracked under Gate 2 / ADR 0018, not a "fresh BEAM-shaped feature."
 
 ## The 4 ACTIONABLE-now BEAM-compat gaps (the real remaining Gate-3 work)
 
-> **Update (2026-06-14, interp lane):** all four are now CLOSED. Items 1, 2, 4
-> landed this lane (each with a real `.beam` fixture, failing-first verified,
-> OTP-cited); item 3 (seq_trace token desync) landed earlier this session
-> ("fix(interp): seq_trace token follows the matched message, not the queue
-> head"). Item 2 was found ALREADY resolved in code (`deliver_port_badsig`
-> fully implemented, with a passing `erlang:send/2` differential test); the
-> lane added the missing `Port ! Msg` *operator*-path differential test to pin
-> the second dispatch leg. The per-item notes below are retained for the OTP
-> citation + fix-location record; each is annotated RESOLVED.
+These are genuine OTP-compatibility gaps a real `.beam` consumer can hit,
+with a real engineering path, NOT blocked on an external trigger. Each is
+narrow.
 
-1. **Dynamic-apply `ProcessBifCtx` gap on the external-fun arm** -- **RESOLVED.**
+1. **Dynamic-apply `ProcessBifCtx` gap on the external-fun arm**
    (`dreamvm-interp::apply_fun_inner`). A `.beam` `fun erlang:erase/1` /
    `fun erlang:get/1` (etc.) handed to a *native* higher-order BIF
    (`lists:filtermap/2`, `lists:foreach/2`, ...) routes the static-BIF /
@@ -67,28 +59,15 @@ tracked under Gate 2 / ADR 0018, not a "fresh BEAM-shaped feature."
    `erlang_runtime_bifs.rs`. **Gate-1 divergence.** Why real: erl_eval /
    ExUnit / meck routinely apply funs of erlang BIFs through HO BIFs.
 
-2. **`BangOpResult::Badsig` silent-drop on a bad port send** -- **RESOLVED**
-   (already implemented; operator-path test added).
+2. **`BangOpResult::Badsig` silent-drop on a bad port send**
    (`dreamvm-interp` / port send path). A `Port ! BadMessage` that OTP
    rejects with a signal-level `badsig` is silently dropped by DREAM
    instead of producing the OTP-observable outcome. **Gate-1 divergence**
    (a known silent divergence the BEAM-compat discipline must surface).
    Why real: any `.beam` doing raw port sends with a malformed term.
 
-3. **Latent seq_trace token desync in `op_remove_message`** -- **RESOLVED**
-   (landed earlier this session).
-   (`dreamvm-interp` / `dreamvm-mailbox`). `op_remove_message` calls
-   `consume_current()` (removes at `save_ptr`) then `pop_mailbox_token()`
-   (pops the FRONT token) -- aligned only when `save_ptr == 0`. A
-   selective receive that skips K messages under an active seq_trace
-   token pops the WRONG token. Filed FRESH this session by the
-   gen_server-mailbox profiling lane. seq_trace-only, rarely exercised,
-   but it IS a correctness bug a real seq_trace consumer can hit. Fix:
-   fold the token into the queue element, or pop at `save_ptr` (a focused
-   correctness lane, NOT a perf change). **Gate-1 divergence** (narrow).
-
-4. **Top-level bare tail-call into a trapping BIF ->
-   `UnsupportedInstruction`** -- **RESOLVED.** (`dreamvm-interp`). OTP rewrites heavy
+3. **Top-level bare tail-call into a trapping BIF ->
+   `UnsupportedInstruction`** (`dreamvm-interp`). OTP rewrites heavy
    tail-BIF sites into a resumable `i_call_ext + deallocate_return` frame;
    DREAM's `Deallocate + CallExtOnly` with an empty stack has no frame to
    resume into and raises `UnsupportedInstruction`. Fix: synthesize a
@@ -119,14 +98,17 @@ to-the-unit census (entries vary in granularity).
 ~14 entries. JIT Tier 2 + `dreamvm-types` (ADR 0017 DEFER, substrate-first);
 the IR instruction-count lever (ASSESSED no-safe-work on the real corpus);
 the superinstruction encoding lever (ATTEMPTED, REVERTED, codegen-bound
-no-win); the JIT readiness sequencing increments; HAMT-for-large-maps;
-CATree ETS backend; lock-free atom-table read path; `decentralized_counters`;
-TLS session resumption; acceptor-pool single-mutex; CompiledPattern perf
-measurement; streaming/mmap `.beam` load; `SelectVal Box<[..]>`;
+no-win); switch->threaded dispatch (NO-GO -- nightly-only + measured slower on
+DREAM's shape, `docs/design/threaded-dispatch-feasibility.md`); the JIT
+readiness sequencing increments; HAMT-for-large-maps; CATree ETS backend;
+lock-free atom-table read path; `decentralized_counters`; TLS session
+resumption; acceptor-pool single-mutex; CompiledPattern perf measurement;
+streaming/mmap `.beam` load; `SelectVal Box<[..]>`;
 `unsafe-gc`/`unsafe-threaded-dispatch`/`unsafe-mailbox-linked-list` (all
 ADR-0009 feature-gated, default-off, need >=20% evidence). The named
-compute-microbench dispatch cliff is the dominant lever -- a Gate-2 perf
-attack, NOT a fresh BEAM-shaped feature.
+compute-microbench dispatch cliff is now a Gate-2 DESIGN DECISION (reframe vs
+re-architect -- every v0.6-scoped lever exhausted; see the v0.6-readiness-audit
+ESCALATION box), NOT a fresh BEAM-shaped feature.
 
 ### ERLY-owned (route to erly agent-pool; DREAM consumes via thin wrapper)
 ~25 entries. `erly-rpc-tokio` (`rpc:call/4`), `erly-io-host-core`,
@@ -209,23 +191,21 @@ they converge.
 Gate-3 is at its principled floor for the actionable-NEW tier. The
 remaining backlog is overwhelmingly principled-deferred / out-of-scope /
 perf-contingent / ERLY-owned / promote-per-consumer / harness-gated /
-layer-blocked. The honest residual of ACTIONABLE-now BEAM-compat gaps was
-**4 narrow Gate-1 divergences** (the dynamic-apply external-fun
-`ProcessBifCtx` gap, the `Badsig` bad-port-send silent drop, the
-seq_trace token desync, the top-level trapping-tail-call resume frame).
-**All 4 are now CLOSED** (2026-06-14): item 3 (seq_trace) landed earlier this
-session; items 1, 2, 4 landed in the interp lane (item 2 was already
-implemented in code and only needed the operator-path differential test). Each
-fix carries a real `.beam` fixture compiled against the pinned OTP, was
-failing-first verified, and cites OTP source. The actionable-now residual is
-**0**.
+layer-blocked. The honest residual of ACTIONABLE-now BEAM-compat gaps is
+**3 narrow Gate-1 divergences** (the dynamic-apply external-fun
+`ProcessBifCtx` gap, the `Badsig` bad-port-send silent drop, and the
+top-level trapping-tail-call resume frame), each filed precisely with an OTP
+citation and a fix location. (The prior 4th -- the seq_trace token desync on
+selective receive -- was FIXED this wave.)
 
 The dominant blocker to v0.6 shipping is the Gate-2 dispatch/codegen perf
-cliff, which is perf engineering tracked under ADR 0018 -- not a
-BEAM-shaped backlog hole. The final Gate-3 close-out remains the
+cliff, which is now a DANIEL-LEVEL DESIGN DECISION (reframe vs re-architect;
+every v0.6-scoped dispatch lever is exhausted) tracked under ADR 0018 + the
+v0.6-readiness-audit ESCALATION box -- not a BEAM-shaped backlog hole. The
+final Gate-3 close-out remains the
 research-thread anti-coast sweeps to convergence.
 
-Confidence: **high** on the categorization and the 4-item actionable
+Confidence: **high** on the categorization and the 3-item actionable
 count (each verified against the backlog text + spot-checked against the
 code/tests this session). Medium on completeness of the actionable count
 itself, bounded by the un-run research sweeps -- those exist precisely to
