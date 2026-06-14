@@ -266,6 +266,19 @@ v0.6:
 - Integration-level coverage of the iterator protocol comes through the
   gen_server / Phoenix `.beam` fixtures that drive `maps.beam`'s
   iterator/next/to_list bodies (e.g. `maps_fold_throw_probe`).
+- **Tuple-key enumeration regression guard** (`map_enum_tuplekey`, in
+  `dreamvm-interp`'s `interp_oracle.toml`): real `.beam` fixture proving map
+  enumeration over a map whose KEYS are themselves 2-tuples (the
+  `Phoenix.Tracker.State.replicas` shape, `#{ {Node, Vsn} => up | down }`)
+  yields `{Key, Value}` association data -- never a bare key -- via every
+  lowering: `maps:fold/3` (the path Elixir `for {K,V} <- Map` compiles to;
+  `Elixir.Enum.reduce/3` -> `maps:fold(Fun, Acc, Map)` with `Fun(K, V, Acc)`),
+  `maps:next/1`, `maps:to_list/1`, and the `K := V <- Map` generator. Added
+  after a Phoenix presence load rig blamed `down_replicas/1` on a
+  map-enumeration bug; differential `.beam` execution over both flatmap and
+  HamtMap reps DISPROVED that -- DREAM matches OTP 29.0.1 exactly. The
+  `down_replicas` defect is upstream State-struct corruption, not the maps
+  lane (see the rerouted backlog entry).
 
 ## Runtime stance
 

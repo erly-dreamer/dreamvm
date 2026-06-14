@@ -2029,6 +2029,83 @@ expected_reason = "badarg"
 scheduled = true
 
 # ---------------------------------------------------------------------------
+# map_enum_tuplekey fixture: map enumeration over a map whose KEYS are
+# themselves 2-tuples (the Phoenix.Tracker.State.replicas shape,
+# #{ {Node, Vsn} => up | down }).
+#
+# A Phoenix presence load rig reported a FunctionClauseError in
+# Phoenix.Tracker.State.down_replicas/1 with the bare KEY tuple
+# {nonode@nohost, Vsn} as the argument, hypothesised to be a DREAM
+# map-enumeration bug yielding the KEY instead of a {Key, Value} pair.
+# 2-tuple keys make the confusion observable: a bare key {Node, Vsn} also
+# passes is_tuple + arity-2, so a key emitted in the pair position would be
+# silently mis-read. This fixture exercises every enumeration lowering and
+# proves DREAM yields {Key, Value} data on each -- so the maps lane is NOT
+# the down_replicas defect.
+#
+# `fold_pairs` is the EXACT path Elixir `for {K,V} <- Map` compiles to:
+# Elixir.Enum.reduce/3 calls maps:fold(Fun, Acc, Map) with Fun(K, V, Acc)
+# (verified via beam_disasm of Elixir.Enum.beam, label 623 ->
+# call_ext maps:fold/3). `down_filter` mirrors down_replicas/1 exactly:
+# `for {Replica, down} <- Replicas, do: Replica` -> the down KEYS.
+#
+# Verified against OTP 29.0.1:
+#   M = #{ {a,1} => up, {b,2} => down, {c,3} => up },
+#   maps:fold(fun(K,V,A)->[{K,V}|A] end, [], M)  (sorted)
+#                                       -> [{{a,1},up},{{b,2},down},{{c,3},up}]
+#   maps:to_list(M)  (sorted)           -> [{{a,1},up},{{b,2},down},{{c,3},up}]
+#   [ {K,V} || K := V <- M ]  (sorted)  -> [{{a,1},up},{{b,2},down},{{c,3},up}]
+#   [ K || K := down <- M ]   (sorted)  -> [{b,2}]
+#
+# OTP source: lib/stdlib/src/maps.erl (fold/3, iterator/1, next/1,
+# to_list/1) + erts/emulator/beam/erl_map.c (erts_internal_map_next_3).
+# ---------------------------------------------------------------------------
+
+# `scheduled = true`: maps:fold/3 and the comprehension run maps.beam's
+# user-module body via the iterator protocol, which needs the multi-process
+# scheduler driver (the HO BIF intercepts were dropped at v0.5).
+
+[[entries]]
+name = "map_enum_tuplekey_fold_pairs"
+fixture = "map_enum_tuplekey"
+function = "fold_pairs"
+args = []
+expected_value = "[{{a,1},up},{{b,2},down},{{c,3},up}]"
+scheduled = true
+
+[[entries]]
+name = "map_enum_tuplekey_iterator_pairs"
+fixture = "map_enum_tuplekey"
+function = "iterator_pairs"
+args = []
+expected_value = "[{{a,1},up},{{b,2},down},{{c,3},up}]"
+scheduled = true
+
+[[entries]]
+name = "map_enum_tuplekey_to_list_pairs"
+fixture = "map_enum_tuplekey"
+function = "to_list_pairs"
+args = []
+expected_value = "[{{a,1},up},{{b,2},down},{{c,3},up}]"
+scheduled = true
+
+[[entries]]
+name = "map_enum_tuplekey_comprehension_pairs"
+fixture = "map_enum_tuplekey"
+function = "comprehension_pairs"
+args = []
+expected_value = "[{{a,1},up},{{b,2},down},{{c,3},up}]"
+scheduled = true
+
+[[entries]]
+name = "map_enum_tuplekey_down_filter"
+fixture = "map_enum_tuplekey"
+function = "down_filter"
+args = []
+expected_value = "[{b,2}]"
+scheduled = true
+
+# ---------------------------------------------------------------------------
 # bitstring_predicates fixture: bit-binary chunk 4 -- type-test and size BIFs
 # on sub-byte `BitBinary` values.
 #

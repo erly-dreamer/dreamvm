@@ -223,6 +223,11 @@ static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold
 // Chain T: large-map iteration order (100-entry map) and cross-path map equality.
 static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
 static MAP_COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/map_compare.beam");
+// Regression guard: map enumeration over a map whose KEYS are 2-tuples
+// (the Phoenix.Tracker.State.replicas shape) must yield {Key, Value}
+// association data via every path -- maps:fold/3, next/1, to_list/1, and the
+// `K := V <- Map` generator -- never a bare key.
+static MAP_ENUM_TUPLEKEY_BEAM: &[u8] = include_bytes!("../fixtures/map_enum_tuplekey.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
 static TRY_CATCH_TEST_BEAM: &[u8] = include_bytes!("../fixtures/try_catch_test.beam");
@@ -1127,6 +1132,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Chain T: large-map iteration order + cross-path equality.
         "map_large_iteration" => MAP_LARGE_ITERATION_BEAM,
         "map_compare" => MAP_COMPARE_BEAM,
+        "map_enum_tuplekey" => MAP_ENUM_TUPLEKEY_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // #54 chunk 7: receive-park inside ets:foldl.
@@ -1492,6 +1498,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "mailbox_cap_fifo_intact",
         "mailbox_cap_overflow",
         "map_compare",
+        "map_enum_tuplekey",
         "map_large_iteration",
         "map_ops_test",
         "maps_fold_throw_probe",
