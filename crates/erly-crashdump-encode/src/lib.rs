@@ -345,9 +345,10 @@ fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
         let _ = writeln!(out, "Name: {}", name.as_str());
     }
     let _ = writeln!(out, "Objects: {}", table.size);
-    // The reader multiplies `Words:` by 8 (BEAM word size). Round-trip:
-    // divide memory_bytes back to words.
-    let _ = writeln!(out, "Words: {}", table.memory_bytes / 8);
+    // The reader multiplies `Words:` by 8 (BEAM word size). Real BEAM
+    // dumps are word-aligned; synthetic inputs that are not aligned are
+    // rounded up so the encoded word count does not under-report memory.
+    let _ = writeln!(out, "Words: {}", table.memory_bytes.div_ceil(8));
     if !table.table_type.is_empty() {
         let _ = writeln!(out, "Type: {}", table.table_type);
     }
@@ -507,9 +508,19 @@ fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
 fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
     out.push_str("=atoms\n");
     for atom in &dump.atoms.atoms {
-        out.push_str(atom.as_str());
-        out.push('\n');
+        encode_atom_table_entry(out, atom.as_str());
     }
+}
+
+fn encode_atom_table_entry(out: &mut String, name: &str) {
+    // `crashdump_viewer:get_atom/1` strips one leading quote. Use that
+    // OTP-compatible marker when a raw atom line would look like a
+    // section header, or when the atom itself begins with a quote.
+    if name.starts_with('=') || name.starts_with('\'') {
+        out.push('\'');
+    }
+    out.push_str(name);
+    out.push('\n');
 }
 
 // ---------------------------------------------------------------------------

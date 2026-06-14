@@ -16,12 +16,16 @@
 //! and the creation value, so a byte-exact pid round-trip is not the
 //! contract.
 
-use erly_crashdump::{CrashDump, from_bytes};
-use erly_crashdump_encode::encode;
+use erly_crashdump::{
+    CrashDump, EtsTableEntry, MfaArgsKind, MonitorTarget, PortEntry, PortState, ProcessState,
+    from_bytes,
+};
+use erly_crashdump_encode::{encode, encode_binary_body};
+use erly_symbols::{Atom, Port};
 
 /// A hand-written OTP-format dump exercising header, memory, two
-/// processes (one with a registered name, links, and a pid monitor),
-/// a port, an ETS table, two schedulers, distribution (local + a
+/// processes (one with a registered name, links, and monitors),
+/// a port, an ETS table, three schedulers, distribution (local + a
 /// visible peer), loaded modules, and atoms. The section headers and
 /// line shapes follow OTP source (cited in the encoder).
 const SAMPLE: &[u8] = b"\
@@ -30,7 +34,7 @@ Tue Jun 10 12:34:56 2026
 Slogan: test crash from round_trip
 System version: Erlang/OTP 28 [erts-16.2] [64-bit]
 Taints: my_nif,my_driver
-Atoms: 5
+Atoms: 8
 Calling Thread: scheduler:1
 =memory
 total: 123456
@@ -46,16 +50,20 @@ Name: my_server
 Spawned as: gen_server:init_it/6
 Spawned by: <0.41.0>
 Message queue length: 3
-Link list: [<0.41.0>, {to,<0.99.0>,#Ref<0.0.0.7>}]
+Link list: [<0.41.0>, {to,<0.99.0>,#Ref<0.0.0.7>}, {to,{registered_worker,nonode@nohost},#Ref<0.0.0.8>}]
 Reductions: 987654
 Stack+heap: 2584
 OldHeap: 6772
 Heap unused: 100
+OldHeap unused: 88
+BinVHeap: 321
+OldBinVHeap: 654
 Memory: 21000
 Program counter: 0x00007f0000000000 (gen_server:loop/7 + 200)
 Internal State: ACT_PRIO_NORMAL | ACTIVE
 =proc:<0.43.0>
-State: Waiting
+State: WaitingForFutureOtp
+Spawned as: custom_worker:init_it([arg1, arg2])
 Message queue length: 0
 Reductions: 12
 Stack+heap: 233
@@ -63,9 +71,15 @@ Stack+heap: 233
 State: CONNECTED|BINARY_IO
 Connected: <0.42.0>
 Links: <0.42.0> <0.43.0>
+Task Flags: 0x12
+Monitors: <0.77.0>
+Suspended: <0.88.0>
+Registered as: port_owner
 Slot: 7
 Input: 4096
 Output: 8192
+Queue: 64
+Port Data: 123
 Port controls forker process: forker
 =ets:<0.42.0>
 Table: my_table
@@ -86,6 +100,7 @@ Run Queue Port Length: 0
 Run Queue Flags: OUT_OF_WORK
 Current Process: <0.42.0>
 Current Process State: Running
+Current Process Program counter: 0x00007f0000000001 (my_server:handle_call/3 + 16)
 =scheduler:2
 Scheduler Sleep Info Flags: SLEEPING | WAITING
 Run Queue Max Length: 0
@@ -94,6 +109,17 @@ Run Queue Normal Length: 0
 Run Queue Low Length: 0
 Run Queue Port Length: 0
 Run Queue Flags: OUT_OF_WORK
+=scheduler:3
+Scheduler Sleep Info Flags:
+Scheduler Sleep Info Aux Work:
+Current Port:
+Run Queue Max Length: 0
+Run Queue High Length: 0
+Run Queue Normal Length: 0
+Run Queue Low Length: 0
+Run Queue Port Length: 0
+Run Queue Flags:
+Current Process:
 =node:nonode@nohost
 =visible_node:peer@host
 Name: peer@host
@@ -110,6 +136,9 @@ my_server
 gen_server
 my_table
 peer@host
+registered_worker
+custom_worker
+name.with.dots
 =end
 ";
 
@@ -119,12 +148,37 @@ fn baseline() -> CrashDump<'static> {
     from_bytes(SAMPLE).expect("hand-written sample dump must parse")
 }
 
+fn local_node() -> Atom {
+    Atom::known("nonode@nohost")
+}
+
+fn port(id: u64) -> Port {
+    Port::new(local_node(), id, 1)
+}
+
 #[test]
 fn encoded_output_re_parses() {
     let first = baseline();
     let text = encode(&first);
-    // Must round-trip cleanly through the reader.
-    from_bytes(text.as_bytes()).expect("encoder output must parse back through the reader");
+    let second = from_bytes(text.as_bytes()).expect("encoder output must parse back");
+
+    assert_eq!(first.header.slogan, second.header.slogan);
+    assert_eq!(
+        first.processes.processes.len(),
+        second.processes.processes.len()
+    );
+    assert_eq!(first.ports.ports.len(), second.ports.ports.len());
+    assert_eq!(
+        first.ets_tables.tables.len(),
+        second.ets_tables.tables.len()
+    );
+    assert_eq!(first.schedulers.len(), second.schedulers.len());
+    assert_eq!(
+        first.loaded_modules.modules.len(),
+        second.loaded_modules.modules.len()
+    );
+    assert_eq!(first.atoms.atoms.len(), second.atoms.atoms.len());
+    assert_eq!(first.is_truncated(), second.is_truncated());
 }
 
 #[test]
@@ -141,6 +195,7 @@ fn header_round_trips() {
         second.header.triggering_thread
     );
     assert_eq!(first.header.taints, second.header.taints);
+    assert_eq!(first.header.atom_count, 8);
 }
 
 #[test]
@@ -193,6 +248,12 @@ fn processes_round_trip() {
     assert_eq!(p0a.heap_total_words, p0b.heap_total_words);
     assert_eq!(p0a.old_heap_words, p0b.old_heap_words);
     assert_eq!(p0a.heap_unused, p0b.heap_unused);
+    assert_eq!(p0a.old_heap_unused, p0b.old_heap_unused);
+    assert_eq!(p0a.old_heap_unused, Some(88));
+    assert_eq!(p0a.bin_vheap, p0b.bin_vheap);
+    assert_eq!(p0a.bin_vheap, Some(321));
+    assert_eq!(p0a.old_bin_vheap, p0b.old_bin_vheap);
+    assert_eq!(p0a.old_bin_vheap, Some(654));
     assert_eq!(p0a.memory_bytes, p0b.memory_bytes);
     assert_eq!(p0a.program_counter, p0b.program_counter);
     assert_eq!(p0a.internal_state, p0b.internal_state);
@@ -214,13 +275,42 @@ fn processes_round_trip() {
     assert_eq!(p0a.links.len(), 1, "one plain link (<0.41.0>)");
     assert_eq!(p0a.links[0].id(), 41);
     assert_eq!(p0a.monitors.len(), p0b.monitors.len());
-    assert_eq!(p0a.monitors.len(), 1, "one pid monitor (<0.99.0>)");
+    assert_eq!(p0a.monitors.len(), 2, "pid monitor + name monitor");
     match (&p0a.monitors[0], &p0b.monitors[0]) {
         (erly_symbols::MonitorTarget::Pid(a), erly_symbols::MonitorTarget::Pid(b)) => {
             assert_eq!(a.id(), b.id());
             assert_eq!(a.id(), 99);
         }
         other => panic!("expected pid monitor on both sides, got {other:?}"),
+    }
+    match (&p0a.monitors[1], &p0b.monitors[1]) {
+        (MonitorTarget::Name(a), MonitorTarget::Name(b)) => {
+            assert_eq!(a.as_str(), b.as_str());
+            assert_eq!(a.as_str(), "registered_worker");
+        }
+        other => panic!("expected name monitor on both sides, got {other:?}"),
+    }
+
+    let p1a = &first.processes.processes[1];
+    let p1b = &second.processes.processes[1];
+    assert_eq!(p1a.state, p1b.state);
+    assert!(matches!(
+        &p1a.state,
+        ProcessState::Other(s) if s == "WaitingForFutureOtp"
+    ));
+    let mfa_a = p1a.spawned_as.as_ref().expect("p1 has spawned_as");
+    let mfa_b = p1b
+        .spawned_as
+        .as_ref()
+        .expect("re-parsed p1 has spawned_as");
+    assert_eq!(mfa_a.module.as_str(), mfa_b.module.as_str());
+    assert_eq!(mfa_a.function.as_str(), mfa_b.function.as_str());
+    match (&mfa_a.args, &mfa_b.args) {
+        (MfaArgsKind::Source(a), MfaArgsKind::Source(b)) => {
+            assert_eq!(*a, *b);
+            assert_eq!(*a, "([arg1, arg2])");
+        }
+        other => panic!("expected source-form spawned_as on both sides, got {other:?}"),
     }
 }
 
@@ -239,15 +329,38 @@ fn ports_round_trip() {
     assert_eq!(a.state.flags, b.state.flags);
     assert!(a.state.flags.contains(&erly_crashdump::PortFlag::Connected));
     assert!(a.state.flags.contains(&erly_crashdump::PortFlag::BinaryIo));
+    assert_eq!(a.state.raw, b.state.raw);
     assert_eq!(
         a.connected_pid.as_ref().map(|p| p.id()),
         b.connected_pid.as_ref().map(|p| p.id())
     );
     assert_eq!(a.links.len(), b.links.len());
     assert_eq!(a.links.len(), 2);
+    assert_eq!(a.task_flags, b.task_flags);
+    assert_eq!(a.task_flags, Some("0x12"));
+    assert_eq!(a.monitors.len(), b.monitors.len());
+    assert_eq!(a.monitors.len(), 1);
+    assert_eq!(a.monitors[0].id(), 77);
+    assert_eq!(b.monitors[0].id(), 77);
+    assert_eq!(a.suspended.len(), b.suspended.len());
+    assert_eq!(a.suspended.len(), 1);
+    assert_eq!(a.suspended[0].id(), 88);
+    assert_eq!(b.suspended[0].id(), 88);
+    assert_eq!(
+        a.registered_name.as_ref().map(|n| n.as_str()),
+        Some("port_owner")
+    );
+    assert_eq!(
+        b.registered_name.as_ref().map(|n| n.as_str()),
+        Some("port_owner")
+    );
     assert_eq!(a.slot, b.slot);
     assert_eq!(a.input_bytes, b.input_bytes);
     assert_eq!(a.output_bytes, b.output_bytes);
+    assert_eq!(a.queue_bytes, b.queue_bytes);
+    assert_eq!(a.queue_bytes, Some(64));
+    assert_eq!(a.port_data, b.port_data);
+    assert_eq!(a.port_data, Some("123"));
     assert_eq!(a.driver, b.driver);
     assert_eq!(a.driver, "forker");
 }
@@ -288,13 +401,28 @@ fn ets_round_trips() {
 }
 
 #[test]
+fn ets_non_word_aligned_memory_rounds_up_to_words() {
+    let mut first = baseline();
+    first.ets_tables.tables[0].memory_bytes = 13;
+
+    let text = encode(&first);
+    assert!(
+        text.contains("Words: 2\n"),
+        "13 bytes must encode as 2 BEAM words, got:\n{text}"
+    );
+
+    let second = from_bytes(text.as_bytes()).unwrap();
+    assert_eq!(second.ets_tables.tables[0].memory_bytes, 16);
+}
+
+#[test]
 fn schedulers_round_trip() {
     let first = baseline();
     let text = encode(&first);
     let second = from_bytes(text.as_bytes()).unwrap();
 
     assert_eq!(first.schedulers.len(), second.schedulers.len());
-    assert_eq!(first.schedulers.len(), 2);
+    assert_eq!(first.schedulers.len(), 3);
     let a = &first.schedulers[0];
     let b = &second.schedulers[0];
     assert_eq!(a.scheduler_id, b.scheduler_id);
@@ -305,9 +433,28 @@ fn schedulers_round_trip() {
         b.current_process.as_ref().map(|p| p.id())
     );
     assert_eq!(a.current_process_state, b.current_process_state);
+    assert_eq!(
+        a.current_process_program_counter,
+        b.current_process_program_counter
+    );
+    assert_eq!(
+        a.current_process_program_counter.as_deref(),
+        Some("0x00007f0000000001 (my_server:handle_call/3 + 16)")
+    );
     // Second scheduler is idle: no current process on either side.
     assert!(first.schedulers[1].current_process.is_none());
     assert!(second.schedulers[1].current_process.is_none());
+
+    // Third scheduler has empty optional fields. The encoder emits blank
+    // values, and the reader converts them back to None / empty strings.
+    let c = &second.schedulers[2];
+    assert_eq!(c.sleep_info_flags, "");
+    assert_eq!(c.sleep_info_aux_work, "");
+    assert_eq!(c.current_port, None);
+    assert_eq!(c.current_process, None);
+    assert_eq!(c.current_process_state, None);
+    assert_eq!(c.current_process_program_counter, None);
+    assert_eq!(c.run_queue_flags, "");
 }
 
 #[test]
@@ -384,9 +531,36 @@ fn atoms_round_trip() {
             "my_server",
             "gen_server",
             "my_table",
-            "peer@host"
+            "peer@host",
+            "registered_worker",
+            "custom_worker",
+            "name.with.dots"
         ]
     );
+}
+
+#[test]
+fn synthetic_special_atom_names_round_trip() {
+    let mut first = baseline();
+    first.atoms.atoms.push(Atom::known("=sectionish"));
+    first.atoms.atoms.push(Atom::known("'already_prefixed"));
+    first.atoms.atoms.push(Atom::known("caf\u{e9}"));
+
+    let text = encode(&first);
+    assert!(
+        text.contains("'=sectionish\n"),
+        "section-shaped atom names need the OTP quote prefix"
+    );
+    assert!(
+        text.contains("''already_prefixed\n"),
+        "leading-quote atom names need one extra OTP quote prefix"
+    );
+
+    let second = from_bytes(text.as_bytes()).unwrap();
+    let names: Vec<&str> = second.atoms.atoms.iter().map(|a| a.as_str()).collect();
+    assert!(names.contains(&"=sectionish"));
+    assert!(names.contains(&"'already_prefixed"));
+    assert!(names.contains(&"caf\u{e9}"));
 }
 
 #[test]
@@ -493,4 +667,142 @@ fn end_marker_present_for_complete_dump() {
     );
     let second = from_bytes(text.as_bytes()).unwrap();
     assert!(!second.is_truncated());
+}
+
+#[test]
+fn minimal_empty_dump_reparses() {
+    let src = b"\
+=erl_crash_dump:0.5
+Tue Jun 10 12:34:56 2026
+Slogan: minimal
+System version: Erlang/OTP 28
+Atoms: 1
+Calling Thread: scheduler:1
+=no_distribution
+=atoms
+nonode@nohost
+=end
+";
+    let first = from_bytes(src).expect("minimal dump parses");
+    assert!(first.processes.processes.is_empty());
+    assert!(first.ports.ports.is_empty());
+    assert!(first.ets_tables.tables.is_empty());
+    assert!(first.schedulers.is_empty());
+
+    let text = encode(&first);
+    let second = from_bytes(text.as_bytes()).expect("encoded minimal dump parses");
+    assert!(second.processes.processes.is_empty());
+    assert!(second.ports.ports.is_empty());
+    assert!(second.ets_tables.tables.is_empty());
+    assert!(second.schedulers.is_empty());
+    assert!(second.distribution.no_distribution);
+}
+
+#[test]
+fn synthetic_empty_port_state_emits_no_flags_sentinel() {
+    let mut first = baseline();
+    first.ports.ports.push(PortEntry {
+        port: port(6),
+        state: PortState::default(),
+        connected_pid: None,
+        driver: "",
+        links: Vec::new(),
+        task_flags: None,
+        slot: None,
+        monitors: Vec::new(),
+        suspended: Vec::new(),
+        registered_name: None,
+        input_bytes: None,
+        output_bytes: None,
+        queue_bytes: None,
+        port_data: None,
+    });
+
+    let text = encode(&first);
+    assert!(
+        text.contains("=port:#Port<0.6>\nState: 0x0\n"),
+        "empty port state must encode as the OTP no-flags sentinel"
+    );
+
+    let second = from_bytes(text.as_bytes()).unwrap();
+    let encoded = second
+        .ports
+        .ports
+        .iter()
+        .find(|p| p.port.id() == 6)
+        .expect("synthetic port round-trips");
+    assert!(encoded.state.flags.is_empty());
+    assert_eq!(encoded.state.raw.as_deref(), Some("0x0"));
+}
+
+#[test]
+fn synthetic_ets_optional_fields_round_trip() {
+    let mut first = baseline();
+    first.ets_tables.tables.push(EtsTableEntry {
+        owner: None,
+        registered_name: None,
+        table_type: "ordered_set",
+        size: 0,
+        memory_bytes: 0,
+        protection: "private",
+        table_id: Some("#Ref<0.0.0.42>".to_string()),
+        buckets: Some(3),
+        chain_length_avg: Some(1.5),
+        chain_length_max: Some(2),
+        chain_length_min: Some(0),
+        chain_length_std_dev: Some(0.5),
+        chain_length_expected_std_dev: Some(0.25),
+        fixed: Some(true),
+        compressed: Some(false),
+        write_concurrency: Some("auto".to_string()),
+        read_concurrency: Some(false),
+    });
+
+    let text = encode(&first);
+    let second = from_bytes(text.as_bytes()).unwrap();
+    let encoded = second
+        .ets_tables
+        .tables
+        .iter()
+        .find(|t| t.table_id.as_deref() == Some("#Ref<0.0.0.42>"))
+        .expect("synthetic ETS table round-trips");
+    assert_eq!(encoded.owner.as_ref().map(|p| p.id()), Some(0));
+    assert_eq!(encoded.table_type, "ordered_set");
+    assert_eq!(encoded.protection, "private");
+    assert_eq!(encoded.buckets, Some(3));
+    assert_eq!(encoded.chain_length_max, Some(2));
+    assert_eq!(encoded.fixed, Some(true));
+    assert_eq!(encoded.write_concurrency.as_deref(), Some("auto"));
+    assert_eq!(encoded.read_concurrency, Some(false));
+}
+
+#[test]
+fn binary_body_round_trips_through_reader() {
+    let body = encode_binary_body(b"/home/devuser/");
+    let src = format!(
+        "\
+=erl_crash_dump:0.5
+Tue Jun 10 12:34:56 2026
+Slogan: binary
+System version: Erlang/OTP 28
+Atoms: 1
+Calling Thread: scheduler:1
+=no_distribution
+=binary:55eaa4c901c0
+{body}
+=atoms
+nonode@nohost
+=end
+"
+    );
+
+    let dump = from_bytes(src.as_bytes()).expect("binary dump parses");
+    let (data, warnings) = dump
+        .parse_binary("55eaa4c901c0")
+        .expect("binary section exists");
+    assert!(warnings.is_empty());
+    let data = data.expect("binary body decodes");
+    assert_eq!(data.address, 0x55eaa4c901c0);
+    assert_eq!(data.size, 14);
+    assert_eq!(data.data, b"/home/devuser/");
 }

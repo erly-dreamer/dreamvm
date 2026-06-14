@@ -98,13 +98,20 @@ shape cited to OTP source:
 - **`=ets:<Pid>`** body: `Table:`, `Name:`, `Objects:`, `Words:`,
   `Type:`, `Protection:`, `Buckets:`, the `Chain Length *` stats,
   `Fixed:`, `Compressed:`, `Write Concurrency:`, `Read Concurrency:`
-  (erl_db.c + erl_db_hash.c).
+  (erl_db.c + erl_db_hash.c). `Words:` is rendered from
+  `memory_bytes` in BEAM word units; non-word-aligned synthetic
+  snapshots round up so the encoded value does not under-report
+  memory.
 - **`=scheduler:<N>`** body (erl_process_dump.c scheduler dump).
 - **Distribution**: `=node:<Name>`, `=visible_node:<Name>`,
   `=hidden_node:<Name>`, `=not_connected:<Name>`, or the
   `=no_distribution` sentinel (dist.c).
 - **`=loaded_modules`** totals + per-module `=mod:<Name>` (break.c).
 - **`=atoms`** one atom per line (erl_crash_dump.c).
+  Atom names that would otherwise be parsed as section headers, or
+  names that already begin with a quote, get the single-quote marker
+  that `crashdump_viewer:get_atom/1` strips when reading the atom
+  table.
 - **`=end`** termination sentinel, omitted for a truncated source dump.
 
 ### Identity formatting
@@ -164,7 +171,10 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
   `erly-crashdump` real fixtures) encode, re-parse via
   `erly_crashdump::from_bytes`, and assert the re-parsed fields match
   the source (header, memory, process count + per-process fields, port
-  fields, ETS fields, distribution shape, loaded modules, atoms).
+  fields, ETS fields, distribution shape, loaded modules, atoms,
+  minimal dumps, optional-field edge cases, and binary payload bodies),
+  except for documented textual canonicalizations such as ETS word
+  rounding, no-flags port state, and missing ETS owner fallback.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
   All gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the per-crate
@@ -202,8 +212,14 @@ same content the emulator would have written.
 - **Real-fixture round-trip.** Parse a committed `erly-crashdump`
   fixture, re-encode, re-parse, and assert the high-value summary
   fields survive the round-trip.
-- **Unit.** `encode_binary_body` round-trips size + payload against the
-  reader's `decode_binary_body` shape (hex size, STANDARD base64).
+- **Edge-case round-trip.** Synthetic mutations cover minimal empty
+  dumps, empty port state, optional ETS fields, scheduler records with
+  blank optional fields, non-word-aligned ETS memory, atom names that
+  need the OTP quote marker, Unicode atom names, and
+  `encode_binary_body` through the public `parse_binary` reader path
+  (hex size, STANDARD base64). The edge cases assert the canonical form
+  the reader can reconstruct when the text format cannot represent the
+  source value byte-for-byte.
 
 ## Runtime stance
 
