@@ -315,16 +315,32 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
 
 - **`pub struct ProcessImpl<P: SchedulingPolicy>`** -- per-process interpreter
   state, generic over the pool's scheduling policy. Fields:
-  - `x_regs: Vec<Term>` -- X-register file; fixed 1024-slot allocation matching
-    BEAM's register count. `Vec<Term>` rather than `[Term; 1024]` because `Term`
-    is not `Copy`. Out-of-bounds writes return `InterpError::RegisterOutOfBounds`.
-    **Footprint:** eagerly allocated at `ProcessImpl::new` (1024 * 8 B = ~8 kB
-    per process). After the 2026-06-14 BIF-table-clone fix (below) this is the
-    *dominant remaining* per-process heap allocation; the OTP-faithful reduction
-    is a scheduler-shared X-register array (one per scheduler thread,
-    save/restore live X-regs at context switch -- OTP's
-    `ErtsSchedulerData.x_reg_array` / `arg_reg`), or as a lighter first step a
-    lazy/small-initial grow-on-demand `Vec`. See
+  - `x_regs: Vec<Term>` -- X-register file. `X_REG_COUNT = 1024` is the
+    *logical* size (BEAM's register count, the max index any loader-validated
+    opcode may name); it is the contract bound, not the allocation. `Vec<Term>`
+    rather than `[Term; 1024]` because `Term` is not `Copy`.
+    **Footprint (lazy allocation, 2026-06-14):** a fresh process allocates only
+    `X_REG_INITIAL = 16` slots at `ProcessImpl::new` and grows on demand (capped
+    at `X_REG_COUNT`) via `ProcessImpl::ensure_x`. This cut the ~8 kB-per-process
+    eager allocation (1024 * 8 B) to 128 B -- saving `(1024 - 16) * 8 = 8064 B`
+    per process -- which, after the BIF-table-clone fix (below), was the dominant
+    remaining per-process heap allocation. The **register-file contract is
+    unchanged**: a read of any index in `0..X_REG_COUNT` that was never written
+    yields nil (the lazy bank's unallocated slots read nil exactly as the
+    eager-1024 nil slots did), and a write to any such index succeeds, growing
+    the bank if needed; only an index at or beyond `X_REG_COUNT` is
+    `InterpError::RegisterOutOfBounds`. The grow is enforced centrally in the
+    bounds-checked accessors (`eval_operand` / `peek_operand` reads return the
+    shared nil sentinel past the bank, `store_register` calls `ensure_x`) plus
+    the contiguous args/env splat sites (`set_args`, the closure / apply-fun
+    layouts). The grow branch is *cold* -- typical BEAM arities are single-digit
+    and cross-call live values spill to the Y stack, so the working X set fits
+    the initial 16; criterion under `--features unsafe-arena` shows no
+    significant change on fib28 or list_walk (the hot writes hit low,
+    already-allocated indices). The further OTP-faithful step (a
+    scheduler-shared X array save/restored at context switch, OTP's
+    `ErtsSchedulerData.x_reg_array` / `arg_reg`) remains available if the
+    per-process residual ever dominates again. See
     `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
   - `bif_table: Option<Arc<BifTable>>` -- shared handle to the global BIF
     dispatch table, used by `BifProcess::apply_fun` for recursive dispatch from
@@ -1430,12 +1446,17 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   between Rust versions; downstream tools can't programmatically inspect
   "which opcode is missing". Fix: change to
   `UnsupportedInstruction { name: &'static str }`. v0.6-IN.
-- **X-register file scale** (cross-ref post-mortem A). `x_regs:
-  Vec<Term>` length 1024 per process. At Phoenix-LiveView scale
-  (10k procs) that's ~320MB just for register files. NaN-boxing /
-  tagged-pointer rep narrows this dramatically. Owned by
-  `dreamvm-term` Open Questions; the storage allocation happens
-  here.
+- **X-register file scale** (cross-ref post-mortem A). PROGRESSED
+  2026-06-14: `x_regs: Vec<Term>` no longer eagerly allocates 1024
+  slots per process -- it starts at `X_REG_INITIAL = 16` and grows on
+  demand (capped at `X_REG_COUNT`) via `ProcessImpl::ensure_x`. At
+  Phoenix-LiveView scale (10k procs) the eager files cost ~80 MB; the
+  lazy files cost ~1.3 MB for processes that stay within 16 X regs
+  (the common case), a ~60x reduction on this component. The
+  register-file contract (read of an unwritten valid index = nil,
+  write grows the bank) is unchanged. Further narrowing (NaN-boxing /
+  tagged-pointer term rep, or a scheduler-shared X array) is owned by
+  `dreamvm-term` Open Questions; the storage allocation happens here.
 - **v0.4 opcode coverage**: RESOLVED at v0.4 A1a-d. All 31 opcodes
   enumerated from OTP behaviour modules landed (A1a: 14 opcodes;
   A1b: 7 + bonus; A1c: 5 opcodes + apply_fun; A1d: 8 opcodes).

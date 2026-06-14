@@ -4862,8 +4862,25 @@ fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
 /// names `Process` continues to compile unchanged.
 pub type Process = ProcessImpl<LatencyPolicy>;
 
-/// X-register file size. 1024 slots matches BEAM's register count.
+/// X-register file logical size. 1024 slots matches BEAM's register count --
+/// the maximum index any loader-validated opcode may name. This is the *bound*
+/// of the register-file contract, not the *allocation*: see [`X_REG_INITIAL`].
 pub const X_REG_COUNT: usize = 1024;
+
+/// Initial X-register allocation for a freshly-spawned process.
+///
+/// Allocating all [`X_REG_COUNT`] slots up front cost ~8 KiB per process
+/// (1024 * 8-byte `Term`), the dominant per-process RSS residual. Real Erlang
+/// code touches only a handful of X registers: BEAM function arities are
+/// almost always single-digit, and the compiler spills cross-call live values
+/// to the Y stack, so the working X set is tiny. We allocate a small initial
+/// bank and grow on demand (capped at [`X_REG_COUNT`]) -- see
+/// [`ProcessImpl::ensure_x`]. 16 covers the common arity range plus scratch
+/// registers without a single grow on the overwhelming majority of calls; the
+/// grow branch is cold. The register-file *contract* is unchanged: a read of
+/// any index in `0..X_REG_COUNT` that was never written yields nil, and a
+/// write to any such index succeeds (growing the bank if needed).
+pub const X_REG_INITIAL: usize = 16;
 
 /// The precise live-X-register bound implied by a *resume* opcode -- the op the
 /// process is ABOUT to run when a reduction-exhaustion yield surrenders the slot.
@@ -4945,7 +4962,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// starts processes with the correct budget for its policy.
     pub fn new(pid: Pid) -> Self {
         Self {
-            x_regs: (0..X_REG_COUNT).map(|_| Term::nil()).collect(),
+            x_regs: vec![Term::nil(); X_REG_INITIAL],
             y_stack: Vec::new(),
             y_top: 0,
             call_stack: Vec::new(),
@@ -4971,6 +4988,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             gc_live_hint: None,
             _policy: std::marker::PhantomData,
         }
+    }
+
+    /// Ensure the X-register bank is allocated up to (and including) index
+    /// `idx`, growing it with nil-filled slots if needed.
+    ///
+    /// The grow is capped at [`X_REG_COUNT`]: an index at or beyond the logical
+    /// register count is never a valid BEAM register, so the caller (a
+    /// bounds-checked accessor) surfaces a `RegisterOutOfBounds` rather than
+    /// growing past the contract. A request within the existing length is a
+    /// no-op, so the hot path -- writes to low, already-allocated indices --
+    /// pays only an `idx < len` comparison; the actual `resize` is cold,
+    /// firing once per process the first time a higher register is written.
+    ///
+    /// Returns `true` when `idx` is now in range (`idx < x_regs.len()`),
+    /// `false` when `idx >= X_REG_COUNT` and the bank was left unchanged.
+    #[inline]
+    pub fn ensure_x(&mut self, idx: usize) -> bool {
+        if idx < self.x_regs.len() {
+            return true;
+        }
+        if idx >= X_REG_COUNT {
+            return false;
+        }
+        self.x_regs.resize(idx + 1, Term::nil());
+        true
     }
 
     /// Record a `live` hint observed from a BEAM opcode that carries one
@@ -5148,6 +5190,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Called before `run()` to place the entry-point arguments where the
     /// BEAM calling convention expects them.
     pub fn set_args(&mut self, args: &[Term]) {
+        if !args.is_empty() {
+            self.ensure_x(args.len() - 1);
+        }
         for (i, arg) in args.iter().enumerate() {
             self.x_regs[i] = arg.clone();
         }
@@ -5415,6 +5460,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
 
             // Lay out args (external funs carry no captured environment).
+            if !args.is_empty() {
+                self.ensure_x(args.len() - 1);
+            }
             for (i, arg) in args.iter().enumerate() {
                 self.x_regs[i] = arg.clone();
             }
@@ -5494,7 +5542,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .copied()
             .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(fun_term.clone()))?;
 
-        // Set up X-registers: args then env.
+        // Set up X-registers: args then env. Grow the bank to cover the top
+        // env slot (args occupy X[0..arity), env occupies X[arity..arity+free)).
+        let top = expected_arity + closure.env.len();
+        if top > 0 {
+            self.ensure_x(top - 1);
+        }
         for (i, arg) in args.iter().enumerate() {
             self.x_regs[i] = arg.clone();
         }
@@ -5776,6 +5829,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             // Lay out args. External funs from make_fun3 carry no captured
             // environment so env binding is a no-op.
+            if !args.is_empty() {
+                self.ensure_x(args.len() - 1);
+            }
             for (i, arg) in args.iter().enumerate() {
                 self.x_regs[i] = arg.clone();
             }
@@ -5937,6 +5993,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
 
         // Set up X-registers: args in X[0..arity], env in X[arity..arity+num_free].
+        let top = expected_arity + closure.env.len();
+        if top > 0 {
+            self.ensure_x(top - 1);
+        }
         for (i, arg) in args.iter().enumerate() {
             self.x_regs[i] = arg.clone();
         }
@@ -17788,8 +17848,15 @@ fn eval_operand<P: SchedulingPolicy>(
         Operand::Literal(t) => Ok(t.clone()),
         Operand::Register(reg @ Register::X(idx)) => {
             let idx = *idx as usize;
+            // An X read of an allocated slot returns it; a read of a
+            // valid-but-never-written index (>= len, < X_REG_COUNT) yields nil
+            // -- the register-file contract is unchanged from the eager-1024
+            // allocation, where those slots were nil. Only an index at or past
+            // the logical register count is out of bounds.
             if idx < process.x_regs.len() {
                 Ok(process.x_regs[idx].clone())
+            } else if idx < X_REG_COUNT {
+                Ok(Term::nil())
             } else {
                 Err(InterpError::RegisterOutOfBounds { reg: *reg })
             }
@@ -17833,8 +17900,14 @@ fn peek_operand<'a, P: SchedulingPolicy>(
         Operand::Literal(t) => Ok(t),
         Operand::Register(reg @ Register::X(idx)) => {
             let idx = *idx as usize;
+            // A read of a valid-but-never-written index (>= len, < X_REG_COUNT)
+            // yields a borrow of the shared nil sentinel -- the slot was nil
+            // under the eager-1024 allocation, so the borrow's value is
+            // identical. Only an index at or past the logical count is OOB.
             if idx < process.x_regs.len() {
                 Ok(&process.x_regs[idx])
+            } else if idx < X_REG_COUNT {
+                Ok(unwritten_x_nil())
             } else {
                 Err(InterpError::RegisterOutOfBounds { reg: *reg })
             }
@@ -17849,6 +17922,21 @@ fn peek_operand<'a, P: SchedulingPolicy>(
             }
         }
     }
+}
+
+/// Borrow a `'static` nil `Term` for an X register that is within the logical
+/// register count but past the currently-allocated bank.
+///
+/// `peek_operand` returns a borrow, so it cannot hand back a transient nil
+/// built on the stack. Nil is an immediate (a tagged word, no heap or arena
+/// reference), so a single process-independent shared instance is
+/// value-identical to the per-process slot it stands in for. `Term` is a
+/// `u64` newtype, so the shared instance is `Sync` and lives in a `OnceLock`
+/// -- no `unsafe`, no per-thread duplication.
+#[inline]
+fn unwritten_x_nil() -> &'static Term {
+    static NIL: std::sync::OnceLock<Term> = std::sync::OnceLock::new();
+    NIL.get_or_init(Term::nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -17902,7 +17990,13 @@ fn store_register<P: SchedulingPolicy>(
     match reg {
         Register::X(idx) => {
             let idx = idx as usize;
-            if idx >= process.x_regs.len() {
+            // Grow the bank on demand: a write to a valid index past the
+            // current allocation extends it (nil-filling the gap), capped at
+            // X_REG_COUNT. `ensure_x` is a no-op for the common low-index write
+            // -- only an `idx < len` comparison on the hot path. It returns
+            // false only for an index at or beyond the logical register count,
+            // which is genuinely out of bounds.
+            if !process.ensure_x(idx) {
                 return Err(InterpError::RegisterOutOfBounds {
                     reg: Register::X(idx as u16),
                 });
@@ -20480,6 +20574,123 @@ mod tests {
         Process::new(test_pid())
     }
 
+    // -----------------------------------------------------------------------
+    // X-register lazy allocation -- the per-process footprint lever.
+    //
+    // A freshly-spawned process allocates a small initial X bank, not the full
+    // logical X_REG_COUNT (1024). The register-file *contract* is unchanged: a
+    // read of any index in 0..X_REG_COUNT that was never written yields nil,
+    // and a write to any such index succeeds (growing the bank on demand).
+    // -----------------------------------------------------------------------
+
+    /// A fresh process must NOT eagerly allocate all 1024 logical X slots.
+    /// This is the footprint win: ~8 KiB (1024 * 8-byte Term) is no longer
+    /// paid per process. (Failing-first against the old eager allocation, which
+    /// initialised `x_regs` to `X_REG_COUNT` slots.)
+    #[test]
+    fn fresh_process_allocates_small_x_bank_not_full_count() {
+        let process = make_process();
+        assert_eq!(
+            process.x_regs.len(),
+            X_REG_INITIAL,
+            "a fresh process must allocate exactly X_REG_INITIAL slots"
+        );
+        assert!(
+            process.x_regs.len() < X_REG_COUNT,
+            "the initial X bank must be far smaller than the logical X_REG_COUNT"
+        );
+        // Bytes saved per process vs the old eager allocation.
+        let saved = (X_REG_COUNT - X_REG_INITIAL) * std::mem::size_of::<Term>();
+        assert_eq!(
+            saved,
+            (1024 - 16) * 8,
+            "footprint win is ~8 KiB per process"
+        );
+    }
+
+    /// A high-index write within the logical bound grows the bank and reads
+    /// back exactly; an unwritten high index reads nil, not a panic and not an
+    /// out-of-bounds error -- the contract is preserved across the shrink.
+    #[test]
+    fn high_index_x_write_grows_and_reads_back_unwritten_reads_nil() {
+        let mut process = make_process();
+        assert_eq!(process.x_regs.len(), X_REG_INITIAL);
+
+        // An unwritten high index reads nil (was nil under eager-1024 too).
+        let read_before =
+            eval_register(Register::X(900), &process).expect("valid index must not error");
+        assert_eq!(read_before, Term::nil(), "unwritten X[900] must read nil");
+
+        // peek must agree with eval for the same unwritten index.
+        let peeked = peek_operand(&Operand::Register(Register::X(900)), &process)
+            .expect("valid index must not error");
+        assert_eq!(*peeked, Term::nil(), "peek of unwritten X[900] must be nil");
+
+        // A write to X[900] grows the bank and reads back.
+        store_register(Register::X(900), Term::int(424242), &mut process)
+            .expect("write to a valid index must succeed");
+        assert!(
+            process.x_regs.len() >= 901,
+            "writing X[900] must grow the bank to cover the index"
+        );
+        let read_after =
+            eval_register(Register::X(900), &process).expect("written index must read back");
+        assert_eq!(
+            read_after,
+            Term::int(424242),
+            "X[900] must read back its write"
+        );
+
+        // A neighbouring unwritten slot below the new high-water mark is nil
+        // (the grow nil-fills the gap).
+        let neighbour =
+            eval_register(Register::X(899), &process).expect("gap slot must read, not error");
+        assert_eq!(neighbour, Term::nil(), "gap slot X[899] must be nil");
+    }
+
+    /// An index AT or beyond the logical register count is genuinely out of
+    /// bounds -- read and write both surface RegisterOutOfBounds, never grow.
+    #[test]
+    fn x_index_at_or_past_logical_count_is_out_of_bounds() {
+        let mut process = make_process();
+        // X_REG_COUNT is 1024; the max valid index is 1023. 1024 is OOB.
+        let oob = Register::X(X_REG_COUNT as u16);
+        assert!(
+            matches!(
+                eval_register(oob, &process),
+                Err(InterpError::RegisterOutOfBounds { .. })
+            ),
+            "read of X[X_REG_COUNT] must be out of bounds"
+        );
+        assert!(
+            matches!(
+                store_register(oob, Term::int(1), &mut process),
+                Err(InterpError::RegisterOutOfBounds { .. })
+            ),
+            "write to X[X_REG_COUNT] must be out of bounds and must not grow"
+        );
+        assert!(
+            process.x_regs.len() < X_REG_COUNT,
+            "an out-of-bounds write must never have grown the bank"
+        );
+    }
+
+    /// `ensure_x` is the grow primitive: a no-op within the current length, a
+    /// cap at X_REG_COUNT, and a nil-filling grow in between.
+    #[test]
+    fn ensure_x_grows_caps_and_noops() {
+        let mut process = make_process();
+        // No-op for an already-allocated index.
+        assert!(process.ensure_x(0));
+        assert_eq!(process.x_regs.len(), X_REG_INITIAL);
+        // Grow to cover a higher valid index.
+        assert!(process.ensure_x(100));
+        assert_eq!(process.x_regs.len(), 101);
+        // Cap: an index at the logical count is rejected, bank unchanged.
+        assert!(!process.ensure_x(X_REG_COUNT));
+        assert_eq!(process.x_regs.len(), 101);
+    }
+
     // Move: literal-to-X copy
     #[test]
     fn move_literal_to_x() {
@@ -21692,7 +21903,8 @@ mod tests {
     fn error_register_out_of_bounds_x_write() {
         let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        // X(9999) is past the 1024-slot allocation.
+        // X(9999) is past the logical X_REG_COUNT (1024): genuinely out of
+        // bounds, so the write errors rather than growing the bank.
         let module = minimal_module(vec![Instruction::Move {
             src: Operand::Literal(Term::from(1i64)),
             dst: Register::X(9999),

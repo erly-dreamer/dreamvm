@@ -1701,16 +1701,22 @@ says it does. "We might need this someday" is not a trigger.
   **IN.**
 - **X-register file scale** (narrow `Term` -- ADR 0013 decided the rep:
   low-bit tagged `u64`). **De-escalated 2026-06-14: soft-triggered, no
-  longer the dominant per-proc cost.** The per-proc RSS gap was measured
-  and the dominant ~126 kB component was a per-process `BifTable` deep
-  clone (now shared via `Arc`; per-proc RSS ~174 kB -> ~11.5 kB,
-  ~70x -> ~5x C BEAM). The remaining reducible per-proc piece is the
-  eager 1024-slot X-register `Vec` (~8 kB). The OTP-faithful lever is a
-  scheduler-shared X-register array (one per scheduler thread,
-  save/restore the live X-regs at the park/resume context switch -- OTP's
-  `ErtsSchedulerData.x_reg_array` / `arg_reg`); a lazy/small-initial
-  grow-on-demand `Vec` is a lighter first step. Narrow-`Term` (NaN-boxing)
-  is a separate, larger rep change. Authoritative measurement:
+  longer the dominant per-proc cost. The lazy-allocation lever LANDED
+  2026-06-14.** The per-proc RSS gap was measured and the dominant
+  ~126 kB component was a per-process `BifTable` deep clone (now shared
+  via `Arc`; per-proc RSS ~174 kB -> ~11.5 kB, ~70x -> ~5x C BEAM). The
+  next reducible piece was the eager 1024-slot X-register `Vec` (~8 kB).
+  DONE: the X bank now starts at `X_REG_INITIAL = 16` (128 B) and grows
+  on demand (capped at `X_REG_COUNT = 1024`) via `ProcessImpl::ensure_x`
+  -- saving `(1024 - 16) * 8 = 8064 B` per process with the register-file
+  contract unchanged (unwritten valid index reads nil, write grows the
+  bank) and no measurable dispatch regression on fib/list_walk under
+  `--features unsafe-arena` (grow branch is cold; typical X working set
+  fits 16). The remaining (heavier) OTP-faithful lever -- a
+  scheduler-shared X-register array save/restored at the park/resume
+  context switch (OTP's `ErtsSchedulerData.x_reg_array` / `arg_reg`) --
+  and narrow-`Term` (NaN-boxing) stay available if the per-process
+  residual ever re-dominates. Authoritative measurement:
   `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **`dreamvm-process` per-process memory floor (IN, not CONTINGENT).**
   **ADVANCED 2026-06-14.** Root-caused + the dominant component fixed: the
@@ -1722,9 +1728,10 @@ says it does. "We might need this someday" is not a trigger.
   per-proc RSS dropped to **~11.5 kB** (~5x C BEAM). The PCB struct is
   small (`size_of::<Process>()` ~1392 B); `INITIAL_HEAP_SIZE` is already
   OTP-sized (233 words); the young/old cons regions start empty (0 slabs
-  for idle procs). The residual ~11.5 kB is dominated by the eager
-  1024-slot X-register `Vec` (~8 kB) -- see the X-register entry above for
-  the next lever. Authoritative measurement:
+  for idle procs). The residual ~11.5 kB was dominated by the eager
+  1024-slot X-register `Vec` (~8 kB); **that ~8 kB is now reclaimed**
+  (2026-06-14) by lazy X-bank allocation (initial 16 slots, grow on
+  demand) -- see the X-register entry above. Authoritative measurement:
   `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
