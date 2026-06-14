@@ -134,6 +134,42 @@ impl Scheduler {
         }
     }
 
+    /// Un-park a just-parked process iff a signal landed in its queue during
+    /// the slot it ran (the `erts_proc_notify_new_sig` race).
+    ///
+    /// Called from the `WaitingForMessage` / `WaitingForTimeout` arms right
+    /// after `pool.park`. A DOWN / EXIT signal can be enqueued into a process's
+    /// signal queue while it is still `Running` -- most notably when an
+    /// MFA-not-found child it `spawn_monitor`'d / `spawn_request`'d exits
+    /// `undef` inside the slot-tail `drain_spawn_intents`, which runs before
+    /// this park decision. The exit path cannot wake a `Running` observer (it
+    /// only re-enqueues `Waiting` ones), so without this check the signal sits
+    /// undrained and the process hangs.
+    ///
+    /// If the process has pending signals: flip it back to `Runnable`, restore
+    /// it to the run queue (the resume IP at the LoopRec was already set by the
+    /// park arm), and return `true`. The caller then yields the slot as
+    /// `Yielded` so the process is re-dispatched and drains the signal at its
+    /// next LoopRec -- the same path a normal mid-slot yield takes. Returns
+    /// `false` (the common case: queue genuinely empty) when no un-park is
+    /// needed, leaving the process parked.
+    pub(super) fn unpark_if_pending_signals(&mut self, pid: &ErlPid) -> bool {
+        let has_signals = self
+            .table
+            .get(pid)
+            .map(|p| p.has_pending_signals())
+            .unwrap_or(false);
+        if !has_signals {
+            return false;
+        }
+        if let Some(proc) = self.table.get_mut(pid) {
+            proc.status = ProcessStatus::Runnable;
+        }
+        self.sync_task_priority(pid);
+        self.pool.reenqueue(pid.clone());
+        true
+    }
+
     // -----------------------------------------------------------------------
     // check_wedge_invariant -- debug-only sentinel (task #54)
     // -----------------------------------------------------------------------
@@ -2427,17 +2463,35 @@ impl Scheduler {
                     let entry_ip = match entry_ip {
                         Some(ip) => ip,
                         None => {
-                            // Function not found in module: caller error.
-                            // Exit the spawned process with noproc.
-                            self.table.exit_process(
-                                &pid,
-                                ExitReason::Abnormal(dreamvm_term::Term::atom_indexed(
-                                    self.env
-                                        .atom_table
-                                        .intern("noproc")
-                                        .expect("atom table cap exceeded"),
-                                )),
+                            // MFA not found: the child process WAS created (it
+                            // holds a pid), then crashes `undef` -- it is NOT a
+                            // `noproc` (noproc means the pid never existed). OTP
+                            // runs the child through
+                            // `erts_internal:spawn_init({M,F,A})` (preloaded
+                            // `erts_internal.erl:1011`), which does
+                            // `apply(M, F, A)`; an absent `M:F/arity` raises
+                            // `undef` with the stacktrace `[{M, F, Args, []}]`
+                            // (the `error_handler` undefined-function path /
+                            // `EXC_UNDEF` in `beam_common.c`). The third element
+                            // is the ARGUMENT LIST (the terms passed), not the
+                            // arity; the trailing `[]` is the location slot.
+                            // Verified live against OTP 29.0.1: `spawn_monitor`,
+                            // `spawn(M,F,A)`, and `spawn_request` all crash the
+                            // child with `{undef, [{M, F, Args, []}]}`.
+                            //
+                            // `exit_process` walks the child's `monitors_in`
+                            // (the monitor recorded by `spawn_monitor` /
+                            // `spawn_request [monitor]`) and enqueues the DOWN,
+                            // pushing a parked observer onto `pending_wakeups`;
+                            // the flush at the end of this drain re-enqueues the
+                            // parent so it observes the DOWN (see below).
+                            let undef_reason = self.build_undef_reason(
+                                &intent_module,
+                                &intent_function,
+                                &intent_args,
                             );
+                            self.table
+                                .exit_process(&pid, ExitReason::Abnormal(undef_reason));
                             continue;
                         }
                     };
@@ -2547,6 +2601,66 @@ impl Scheduler {
         for child in freshly_spawned {
             self.rehome_spawned_child(&child);
         }
+
+        // Wake observers of early-exit children. An MFA-not-found child (above)
+        // and a `BadArityFun` child both crash on this drain via
+        // `exit_process`, which enqueues the DOWN / EXIT signal into a
+        // monitoring / linked parent and pushes that parent onto
+        // `pending_wakeups` IFF it is parked (`Waiting`). The per-slot
+        // `drain_table_signal_wakeups` already ran at the TOP of this `run_one`
+        // (mod.rs), so without an explicit flush here the parent's wakeup sits
+        // un-drained: in the idle branch (`run_one` dequeues nothing -> drains
+        // intents -> returns `Drained`) the scheduler then parks with the DOWN
+        // undelivered and the parent hangs (a lost-message resilience bug).
+        // Flushing here routes those wakeups onto the run queue before
+        // `drain_spawn_intents` returns -- the same observer-wake the normal
+        // child-exit path uses (`erts_proc_notify_new_sig`). Idempotent: a no-op
+        // when no early-exit child enqueued a wakeup (the common case), so the
+        // freshly-spawned children -- enqueued directly via `enqueue_front`, not
+        // through `pending_wakeups` -- are unaffected.
+        self.drain_table_signal_wakeups();
+    }
+
+    /// Build the OTP `undef` exit reason for an MFA-not-found spawn child:
+    /// `{undef, [{M, F, Args, []}]}`.
+    ///
+    /// The child runs `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`;
+    /// an absent `M:F/arity` raises `undef` whose single stacktrace frame is
+    /// `{M, F, Args, []}` -- the actual argument list (not the arity) in the
+    /// third slot and the location info `[]` in the fourth. Verified live
+    /// against OTP 29.0.1 for `spawn_monitor`, `spawn(M,F,A)`, and
+    /// `spawn_request`; OTP source `beam_common.c` `EXC_UNDEF` /
+    /// `erts_internal.erl:1011`.
+    fn build_undef_reason(
+        &self,
+        module: &AtomIndex,
+        function: &AtomIndex,
+        args: &[dreamvm_term::Term],
+    ) -> dreamvm_term::Term {
+        // Proper list of the argument terms (right fold over cons, nil tail).
+        let args_list = args
+            .iter()
+            .rev()
+            .cloned()
+            .fold(dreamvm_term::Term::nil(), |tail, head| {
+                dreamvm_term::Term::cons(head, tail)
+            });
+        // The stacktrace frame {M, F, Args, []}.
+        let frame = dreamvm_term::Term::tuple(vec![
+            dreamvm_term::Term::atom_indexed(module.clone()),
+            dreamvm_term::Term::atom_indexed(function.clone()),
+            args_list,
+            dreamvm_term::Term::nil(),
+        ]);
+        // The stacktrace [{M, F, Args, []}].
+        let stacktrace = dreamvm_term::Term::cons(frame, dreamvm_term::Term::nil());
+        let undef = dreamvm_term::Term::atom_indexed(
+            self.env
+                .atom_table
+                .intern("undef")
+                .expect("atom table cap exceeded"),
+        );
+        dreamvm_term::Term::tuple(vec![undef, stacktrace])
     }
 
     /// Re-home a freshly-spawned child to its pid-id home if that home is a

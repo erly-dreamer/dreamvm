@@ -2024,6 +2024,20 @@ impl Scheduler {
                     task.interp.ip = resume_ip;
                 }
                 self.pool.park(&erl_pid);
+                // Signal-arrived-while-running race (OTP `erts_proc_notify_new_sig`):
+                // a DOWN / EXIT signal can land in this process's queue DURING the
+                // tail of the slot it just ran -- e.g. an MFA-not-found child it
+                // `spawn_monitor`'d exits `undef` inside the `drain_spawn_intents`
+                // call above (line ~1945), enqueueing the DOWN while this process
+                // is still `Running` (so the exit path cannot have woken it). If we
+                // park unconditionally the DOWN sits undrained and the process
+                // hangs (a lost-message resilience bug). Re-check after parking:
+                // pending signals mean there is work to drain at the LoopRec, so
+                // un-park (flip Runnable + re-enqueue) rather than sleep on a
+                // queue that is not actually empty.
+                if self.unpark_if_pending_signals(&erl_pid) {
+                    return RunResult::Yielded(erl_pid);
+                }
                 RunResult::Waiting(erl_pid)
             }
             Err(InterpError::WaitingForTimeout {
@@ -2057,6 +2071,14 @@ impl Scheduler {
                 let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
                 self.table.arm_receive_timer(&erl_pid, deadline, timeout_ip);
                 self.pool.park(&erl_pid);
+                // Same signal-arrived-while-running race as the `WaitingForMessage`
+                // arm: a signal enqueued during this slot's tail drain must un-park
+                // the process. The armed receive timer stays live -- it is
+                // cancelled by `RemoveMessage` on a successful match, or fires
+                // normally if the drained signal does not satisfy the receive.
+                if self.unpark_if_pending_signals(&erl_pid) {
+                    return RunResult::Yielded(erl_pid);
+                }
                 RunResult::Waiting(erl_pid)
             }
             Err(InterpError::Yielded { resume_ip }) => {

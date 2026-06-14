@@ -368,6 +368,42 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     child lives on its `pid.id() % N` home (`home_is_local` agrees), the children
     spread across multiple schedulers, and the override directory stays EMPTY. N=1
     byte-identical.
+- **MFA-not-found spawn child exits `undef` and wakes the monitoring parent.**
+  A `SpawnIntent::Mfa` whose function does not resolve in `drain_spawn_intents`
+  exits the child with `{undef, [{M, F, Args, []}]}` -- NOT `noproc`. The child
+  process WAS created (it holds a pid); OTP runs it through
+  `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`, and an absent
+  `M:F/arity` raises `undef` whose single stacktrace frame is `{M, F, Args, []}`
+  (the actual argument list in the third slot, the location info `[]` in the
+  fourth). `noproc` is wrong: that reason means the pid never existed. Verified
+  live against OTP 29.0.1 for `spawn_monitor(M,F,A)`, `spawn(M,F,A)`, and
+  `erts_internal:spawn_request/4`; OTP source `beam_common.c` `EXC_UNDEF` /
+  `erts_internal.erl:1011`. Built by `Scheduler::build_undef_reason`.
+  - **The lost-wake fix.** When the child crashes inside `drain_spawn_intents`
+    (which runs at the slot tail), `exit_process` enqueues the
+    `{'DOWN', Ref, process, Pid, Reason}` into a monitoring parent's signal
+    queue. But the parent that did `spawn_monitor` / `spawn_request [monitor]`
+    and then parked on `receive` is still `Running` at that instant (its slot
+    has not yet returned `WaitingForMessage`), so the exit path -- which only
+    re-enqueues `Waiting` observers -- cannot wake it; it then parks with the
+    DOWN undrained and hangs (a lost-message resilience bug). The
+    `WaitingForMessage` / `WaitingForTimeout` park arms now call
+    `Scheduler::unpark_if_pending_signals` right after `pool.park`: if a signal
+    landed in the process's queue during the slot it ran, the process is flipped
+    back `Runnable` and re-enqueued (it drains the signal at its next LoopRec).
+    This is the `erts_proc_notify_new_sig` signal-arrived-while-running race,
+    handled generally (any signal, not just spawn) at the park boundary. Both
+    `spawn_opt/4` (spawn_monitor) and `spawn_request/4` are covered: the same
+    `drain_spawn_intents` MFA-resolution path backs both.
+  - **DoD:** `tests/local_spawn_request.rs` --
+    `spawn_opt_monitor_absent_mfa_wakes_parent_with_undef_down` and
+    `local_spawn_request_arity_mismatch_reply_then_undef_down` drive the real
+    scheduler spawn path with OTP-compiled `.beam` callers, PARK the parent on
+    the DOWN receive, and assert the parent UNBLOCKS with the exact OTP
+    `{undef, [{M, F, Args, []}]}` shape (the 20_000-slot drive cap turns a
+    regression's hang into a `Drained` panic).
+    `spawn_opt_monitor_present_mfa_delivers_normal_down` guards the normal-exit
+    path against the wake change.
 - **Scheduler fairness oracle (multi-scheduler M4).** The deterministic
   redistribution / no-starvation / bounded-migration oracle over a real
   `SchedulerSet`, the real-`.beam` restatement that makes the multicore

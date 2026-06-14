@@ -1284,24 +1284,6 @@ direction already settled.
   the boxed-ref payload gains a magic-payload slot + a `Ref -> program`
   side table, so these return real `is_reference/1`-true refs. Sequenced as
   N5, after the boxed-ref variant lands. See ADR 0013 §3.
-- **Undefined-MFA spawn child exits `noproc` (should be `undef`) and does
-  not wake a monitoring parent.** In `drain_spawn_intents`
-  (`dreamvm-sched/src/run_loop/drain.rs`), a `SpawnIntent::Mfa` whose
-  function is not found in the resolved module exits the child with reason
-  `noproc`; OTP crashes the child with `undef` (verified live: a
-  `spawn_request`/`spawn_opt` of `io:format/9` yields
-  `{'DOWN', Ref, process, Pid, {undef, [{io,format,Args,[]}]}}`). Worse,
-  the parent that monitored the child is parked on `receive` and is not
-  woken by that exit -- the scheduler drains with the DOWN undelivered.
-  Shared by `erlang:spawn_opt/4` and `erts_internal:spawn_request/4`
-  (both route through `drain_spawn_intents`). The fix is two-part: (a)
-  exit reason `noproc` -> `undef` with the OTP `{undef, [MFA]}` shape;
-  (b) ensure the monitor-DOWN delivery from that exit re-enqueues the
-  parked observer. `dreamvm-sched/tests/local_spawn_request.rs`
-  (`..._arity_mismatch_spawns_success_reply_not_badarg`) pins the success
-  half today; extend it to assert the `{undef, _}` DOWN once (a) + (b)
-  land. OTP source: `erts/emulator/beam/beam_common.c` `EXC_UNDEF`;
-  `erts/preloaded/src/erts_internal.erl:1011` `spawn_init`.
 - **Distributed-spawn name/alias exit 2-node daemon differential**
   (residual; the live-path name/alias exit resolution + the monitor arm
   landed, covered by drain/collect-level unit tests only). Add a live
