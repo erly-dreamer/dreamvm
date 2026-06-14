@@ -1404,7 +1404,16 @@ pub struct ReturnFrame {
     /// OTP: the `return_trace` / `exception_trace` continuation pointers BEAM
     /// pushes on the stack, counted by `p->return_trace_frames`
     /// (`erl_trace.c:1062`, `erts_trace_return`).
-    pub return_trace: Option<ReturnTraceMark>,
+    ///
+    /// Boxed: a `ReturnTraceMark` carries two `String`s plus a `Pid` (~80B
+    /// inline), which would dominate `ReturnFrame`'s size. The mark is `None`
+    /// for every untraced call -- i.e. the entire compute-bound hot path
+    /// (`fib`/`sieve` push/pop one `ReturnFrame` per non-tail call). Boxing
+    /// keeps the common-case frame pointer-sized so a non-traced recursive
+    /// call pushes/pops ~40B instead of ~112B; the box allocates only on the
+    /// rare traced-call path. Same trade-off `Exception` makes for its rare
+    /// optional fields.
+    pub return_trace: Option<Box<ReturnTraceMark>>,
 }
 
 /// Records the callee MFA + tracer for a frame that requested a `return_from`
@@ -8300,13 +8309,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if decision.return_trace {
                         let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
                         if let Some(tracer) = tracer {
-                            return_trace_mark = Some(ReturnTraceMark {
+                            return_trace_mark = Some(Box::new(ReturnTraceMark {
                                 module: mod_name,
                                 function: func_name,
                                 arity: callee_arity,
                                 tracer,
                                 exception: decision.exception_trace,
-                            });
+                            }));
                         }
                     }
                 }
@@ -11843,13 +11852,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         .get(&cur_pid)
                                                         .and_then(|p| p.flags.tracer.clone());
                                                     if let Some(tracer) = tracer {
-                                                        return_trace_mark = Some(ReturnTraceMark {
-                                                            module: module_name.to_string(),
-                                                            function: func_name.to_string(),
-                                                            arity: dest_arity,
-                                                            tracer,
-                                                            exception: decision.exception_trace,
-                                                        });
+                                                        return_trace_mark =
+                                                            Some(Box::new(ReturnTraceMark {
+                                                                module: module_name.to_string(),
+                                                                function: func_name.to_string(),
+                                                                arity: dest_arity,
+                                                                tracer,
+                                                                exception: decision.exception_trace,
+                                                            }));
                                                     }
                                                 }
                                             }

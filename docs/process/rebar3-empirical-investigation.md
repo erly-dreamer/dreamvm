@@ -208,6 +208,29 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
     The residual intra-module gap is now the 457-arm dispatch `match` itself
     plus the still-cloning move/store/construct ops -- the next probe.
 
+  - **`ReturnFrame` size reduction -- box the rare trace mark (2026-06-14,
+    post-C4-flip-default-ON).** With the GC spine no longer the bottleneck
+    (C4 flip shipped default-ON), the dominant residual for `fib`/`sieve` is
+    pure dispatch cost. A `size_of` probe (measure, don't guess) showed
+    `ReturnFrame` was **112 bytes** -- pushed/popped once per non-tail `call`
+    (`fib`: 2^N times), the largest per-call memory traffic on the hot path.
+    The bloat was `return_trace: Option<ReturnTraceMark>` carried INLINE
+    (`ReturnTraceMark` = two `String`s + a `Pid`, ~80 B), `None` for every
+    untraced call. Boxing to `Option<Box<ReturnTraceMark>>` drops `ReturnFrame`
+    **112 -> 32 bytes** (3.5x); the box allocates only on the rare traced-call
+    path. Confined to `dreamvm-interp` (no other crate references the field),
+    behaviour bit-identical, layout-robust (reduces data movement, not code
+    layout). Measured (`cargo bench -p dreamvm --bench fib`/`--bench sieve`,
+    flip-ON default, criterion `--baseline`, p < 0.05): **fib/n25 -5% to
+    -8.6%** (reproduced), **sieve/n1000 -4.5%**, **sieve/n5000 -3.7%**;
+    fib/n30 + sieve/n100 trended positive but within the noise floor of a
+    contended machine (load ~22). Full interp suite (flip-ON AND
+    `--no-default-features`) + bytecode-exec + oracle green. Residual: the
+    per-call `Arc::clone(&self.cur_module)` for `ReturnFrame.return_module` is
+    still paid (load-bearing for cross-module-tail-call correctness -- cannot
+    drop to `None`); the 457-arm dispatch `match` + still-cloning
+    move/store/construct ops remain the next probes.
+
 ---
 
 ## Cliff #3: compile:file/2 -- investigation and resolution (2026-06-06)

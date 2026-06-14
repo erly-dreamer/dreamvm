@@ -159,6 +159,23 @@ remaining work items.
   flip-ON is now at parity / faster. The split is KEPT for a separate ~8-12%
   absolute compute-bound win on both flip states. See c4-copying-collector.md
   9.11.17.
+- **Dispatch lever: `ReturnFrame` 112 -> 32 bytes (boxed trace mark) -- LANDED
+  (2026-06-14).** Post-C4-flip-default-ON, with the GC spine no longer the
+  bottleneck, the dominant `fib`/`sieve` residual is pure dispatch cost. A
+  `size_of` probe found `ReturnFrame` at 112 B (pushed/popped per non-tail
+  `call`; `fib` = 2^N times). The bloat was `return_trace: Option<ReturnTraceMark>`
+  carried inline (~80 B of `String`s + `Pid`, `None` on every untraced call);
+  boxing it to `Option<Box<_>>` dropped the frame to 32 B (3.5x). Confined to
+  `dreamvm-interp`, behaviour bit-identical, layout-robust. Measured (criterion
+  `--baseline`, flip-ON default, p < 0.05): fib/n25 -5..-8.6%, sieve/n1000 -4.5%,
+  sieve/n5000 -3.7%. See `docs/crates/dreamvm-interp.md` ("Shrink the per-call
+  `ReturnFrame`") + rebar3-empirical-investigation.md. **Next dispatch probes
+  (open):** the per-call `Arc::clone(&self.cur_module)` for
+  `ReturnFrame.return_module` (load-bearing for cross-module-tail-call
+  correctness -- needs a `Copy` module identity / safe registry, or `unsafe` per
+  ADR 0009, to remove); the 457-arm dispatch `match`; the still-cloning
+  move/store/construct opcode bodies. Gate 2 still fails 4/5 (sieve/fib/gen_server/
+  ring); these are incremental dispatch levers, not the whole gap.
 
 ## Arena (C4 copying-collector)
 

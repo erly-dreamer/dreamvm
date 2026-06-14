@@ -783,6 +783,46 @@ green (zero behaviour change).
   bypasses this clone on the fib/sieve arithmetic hot path. Borrowing here would
   need a `&[&Term]` dispatch ABI for an unclear win; not the lever.
 
+### Shrink the per-call `ReturnFrame` -- box the rare trace mark (landed)
+
+The next dispatch lever after the C4 flip shipped default-ON, found by sizing the
+hot-path types rather than guessing (`size_of` probe): `ReturnFrame` was **112
+bytes**. Every non-tail `call` pushes one and the matching `return` pops it --
+`fib` does this 2^N times, and it is the dominant per-call memory traffic on the
+compute-bound path now that the GC spine is no longer the bottleneck.
+
+The bloat was `return_trace: Option<ReturnTraceMark>` carried INLINE.
+`ReturnTraceMark` holds two `String`s plus a `Pid` (~80 B), but it is `None` for
+every untraced call -- i.e. the entire `fib`/`sieve` hot path. Boxing it to
+`Option<Box<ReturnTraceMark>>` drops `ReturnFrame` from **112 -> 32 bytes** (the
+common `None` frame is now `{ return_ip, return_module, caller_y_top, null-box }`),
+so a non-traced recursive call pushes/pops ~3.5x less. The box allocates only on
+the rare traced-call path (a `{return_trace}` / `{exception_trace}` match-spec
+action was armed). This is the same trade-off `Exception` already makes for its
+rare optional fields (`top_frame_args`, `captured_stack`, etc.). Behaviour is
+bit-identical: the mark's fields auto-deref through the `Box` at the single
+`op_return` consumption site; the two construction sites wrap in `Box::new`.
+
+The change is confined to `dreamvm-interp` (`ReturnFrame.return_trace`,
+`ReturnTraceMark`, and the trace mark constructors all live in `lib.rs`; no other
+crate references the field) and is layout-robust -- it reduces data movement, not
+code layout, so it does not perturb the hot loop's codegen the way the C12/C13
+monolith-size effects did.
+
+**Measured** (`cargo bench -p dreamvm --bench fib`/`--bench sieve`, flip-ON
+default build, criterion `--baseline` before vs after, p < 0.05 unless noted):
+`fib/n25` **-5% to -8.6%** (reproduced across runs); `sieve/n1000` **-4.5%**;
+`sieve/n5000` **-3.7%**. `fib/n30` and `sieve/n100` trended positive but sat
+within the noise floor of a contended machine (load ~22 during the sweep).
+Full interp suite (flip-ON default AND `--no-default-features`) + bytecode-exec +
+differential oracle stay green (zero behaviour change). Residual: the per-call
+`Arc::clone(&self.cur_module)` for `ReturnFrame.return_module` is still paid on
+every non-tail call -- it is load-bearing (a cross-module *tail* call inside the
+callee leaves `cur_module` pointing at the wrong module unless the frame restores
+it), so it cannot be dropped to `None`; a cheaper `Copy` module identity would
+need a safe module registry in the loop or `unsafe` (ADR 0009) and was left as a
+future lever.
+
 ### Precise GC rootset from the resume op -- `resume_live_x_extent` (landed, C12)
 
 The copying-collector flip (`unsafe-arena`) needs the slot-boundary GC to root
