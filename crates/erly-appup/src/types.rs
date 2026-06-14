@@ -188,16 +188,20 @@ pub enum Instruction {
 /// flag form `{update, Mod, supervisor}`, the change form
 /// `{update, Mod, Change}`, and the dep-modules form
 /// `{update, Mod, DepMods}`. `from_term` normalises all eight forms into
-/// this struct so consumers always see one concrete shape.
+/// this struct so consumers always see one concrete shape. The supervisor
+/// shorthand uses OTP's `systools_rc` expansion, so it materialises as
+/// `static`, `default`, `{advanced, []}`, brutal purges, and no dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInstruction {
     /// The module being updated.
     pub module: Atom,
-    /// `static` or `dynamic` (default: `dynamic`).
+    /// `static` or `dynamic` (default: `dynamic`; supervisor shorthand:
+    /// `static`).
     pub mod_type: ModType,
     /// Suspend timeout (default: `Default`).
     pub timeout: SuspendTimeout,
-    /// Code change kind (default: `Soft`).
+    /// Code change kind (default: `Soft`; supervisor shorthand:
+    /// `Advanced([])`).
     pub change: Change,
     /// Pre-purge policy (default: `BrutalPurge`).
     pub pre_purge: PurgeKind,
@@ -205,7 +209,7 @@ pub struct UpdateInstruction {
     pub post_purge: PurgeKind,
     /// Dependent modules (default: `[]`).
     pub dep_modules: Vec<Atom>,
-    /// `true` iff the wire form was `{update, Mod, supervisor}`.
+    /// `true` iff the value is the supervisor shorthand form.
     pub supervisor: bool,
 }
 

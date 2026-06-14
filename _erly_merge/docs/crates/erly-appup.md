@@ -190,9 +190,12 @@ pub enum SyncNodesSource {
 
 The defaults in the comments (`default: dynamic`, `default:
 BrutalPurge`, etc.) follow the appup doc verbatim. `from_term`
-materialises defaults during parsing -- the consumer always sees
-a fully-populated `UpdateInstruction`, never a "this field is
-Default and you have to know what that means" sentinel.
+materialises defaults during parsing. The supervisor shorthand
+`{update, Mod, supervisor}` follows OTP's `systools_rc`
+expansion and materialises as `static`, `default`, `{advanced,
+[]}`, brutal purges, and no dependencies. The consumer always
+sees a fully-populated `UpdateInstruction`, never a "this field
+is Default and you have to know what that means" sentinel.
 
 `PointOfNoReturn`, `RestartNewEmulator`, `RestartEmulator` are
 bare atoms in the appup source (not tuples); the variants take

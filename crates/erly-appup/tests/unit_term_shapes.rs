@@ -119,8 +119,14 @@ fn test_update_3tuple_supervisor() {
     ]));
     let instr = first_upgrade(&t);
     if let Instruction::Update(u) = instr {
+        assert_eq!(u.module, sym("mymod"));
+        assert_eq!(u.mod_type, ModType::Static);
+        assert!(matches!(u.timeout, SuspendTimeout::Default));
+        assert!(matches!(u.change, Change::Advanced(ref extra) if *extra == Term::Nil));
+        assert_eq!(u.pre_purge, PurgeKind::BrutalPurge);
+        assert_eq!(u.post_purge, PurgeKind::BrutalPurge);
+        assert!(u.dep_modules.is_empty());
         assert!(u.supervisor);
-        assert!(!matches!(u.change, Change::Advanced(_)));
     } else {
         panic!("expected Update, got {instr:?}");
     }

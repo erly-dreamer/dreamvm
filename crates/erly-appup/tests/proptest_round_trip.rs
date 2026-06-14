@@ -371,7 +371,7 @@ fn arb_update() -> impl Strategy<Value = Instruction> {
                 Instruction::Update(UpdateInstruction {
                     module,
                     mod_type: if supervisor {
-                        ModType::Dynamic
+                        ModType::Static
                     } else {
                         mod_type
                     },
@@ -380,7 +380,11 @@ fn arb_update() -> impl Strategy<Value = Instruction> {
                     } else {
                         timeout
                     },
-                    change: if supervisor { Change::Soft } else { change },
+                    change: if supervisor {
+                        Change::Advanced(Term::Nil)
+                    } else {
+                        change
+                    },
                     pre_purge: if supervisor {
                         PurgeKind::BrutalPurge
                     } else {
@@ -914,9 +918,9 @@ proptest! {
                 let instr = parse_single(update_3tuple_supervisor(&module));
                 let expected = Instruction::Update(UpdateInstruction {
                     module: module.clone(),
-                    mod_type: ModType::Dynamic,
+                    mod_type: ModType::Static,
                     timeout: SuspendTimeout::Default,
-                    change: Change::Soft,
+                    change: Change::Advanced(Term::Nil),
                     pre_purge: PurgeKind::BrutalPurge,
                     post_purge: PurgeKind::BrutalPurge,
                     dep_modules: vec![],

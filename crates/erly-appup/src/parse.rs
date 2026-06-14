@@ -289,9 +289,9 @@ fn parse_update(elems: &[Term]) -> Result<Instruction, AppupError> {
             if is_atom_str(third, "supervisor") {
                 Ok(Instruction::Update(UpdateInstruction {
                     module,
-                    mod_type: defaults.mod_type,
+                    mod_type: ModType::Static,
                     timeout: defaults.timeout,
-                    change: defaults.change,
+                    change: Change::Advanced(Term::Nil),
                     pre_purge: defaults.pre_purge,
                     post_purge: defaults.post_purge,
                     dep_modules: defaults.dep_modules,
