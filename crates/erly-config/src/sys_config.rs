@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 use thiserror::Error;
 
@@ -36,7 +36,7 @@ pub enum SysConfigEntry {
         /// outside the valid Unicode scalar value range (surrogates in
         /// `0xD800..=0xDFFF`, values above `0x10FFFF`) cause
         /// [`SysConfigError::InvalidIncludeCodepoint`] with the
-        /// offending value.
+        /// offending value rendered for diagnostics.
         path: String,
     },
 }
@@ -91,10 +91,10 @@ pub enum SysConfigError {
     },
     /// An include-path string element was not a valid Unicode codepoint
     /// (UTF-16 surrogate in `0xD800..=0xDFFF`, or a value above `0x10FFFF`).
-    #[error("include path contains invalid Unicode codepoint: 0x{value:04X}")]
+    #[error("include path contains invalid Unicode codepoint: {value}")]
     InvalidIncludeCodepoint {
-        /// The offending codepoint value.
-        value: u32,
+        /// The offending codepoint value, rendered without truncation.
+        value: String,
     },
 }
 
@@ -111,7 +111,7 @@ impl SysConfig {
     /// appear at the front of the merged proplist. Duplicate keys
     /// within a single `App` entry's env are preserved per OTP's
     /// tail-recursive accumulator semantics. The returned `BTreeMap`'s
-    /// value is `get_value(K, MergedList)` equivalent -- first
+    /// value is `get_value(K, MergedList)` equivalent: first
     /// occurrence in the merged proplist wins.
     ///
     /// The returned `BTreeMap` orders applications alphabetically
@@ -290,8 +290,10 @@ impl SysConfig {
 
 /// Render a `SysConfig` back to bytes that [`parse_sys_config`] accepts.
 ///
-/// The rendered form is structurally-equivalent: `parse_sys_config(render_sys_config(&cfg).as_bytes()) == Ok(cfg)`.
-/// It is NOT byte-for-byte equal to any specific OTP input -- whitespace
+/// The rendered form is structurally equivalent for canonical,
+/// parser-producible values supported by `erly-erl-term`'s printer:
+/// `parse_sys_config(render_sys_config(&cfg).as_bytes()) == Ok(cfg)`.
+/// It is NOT byte-for-byte equal to any specific OTP input. Whitespace
 /// and comments are not preserved. Atom quoting follows `erly-symbols`'
 /// canonical rules; include paths are re-encoded as Erlang charlist strings.
 pub fn render_sys_config(config: &SysConfig) -> String {
@@ -475,12 +477,12 @@ fn list_elements(term: &Term) -> Option<&[Term]> {
 ///   carries the offending value.
 ///
 /// `Nil` and the empty proper list `[]` decode to an empty string.
-/// OTP's `check_conf_sys/4` matches `is_list(File)` -- so an empty
+/// OTP's `check_conf_sys/4` matches `is_list(File)`, so an empty
 /// list passes the include-branch guard and OTP attempts to load it,
 /// failing at `erl_prim_loader:read_file_info`. v0.1 mirrors that
 /// shape: an empty path surfaces as `Include { path: "" }` and the
 /// consumer encounters the failure at resolution time.
-fn string_to_utf8(term: &Term) -> Result<Option<String>, u32> {
+fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
     let Some(elements) = list_elements(term) else {
         return Ok(None);
     };
@@ -491,18 +493,62 @@ fn string_to_utf8(term: &Term) -> Result<Option<String>, u32> {
     for elem in elements {
         let codepoint = match elem {
             Term::SmallInteger(b) => u32::from(*b),
-            Term::Integer(i) if *i >= 0 => match u32::try_from(*i) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            },
+            Term::Integer(i) if *i >= 0 => u32::try_from(*i).expect("non-negative i32 fits u32"),
+            Term::BigInt(b) => {
+                if b.sign == Sign::Negative {
+                    return Ok(None);
+                }
+                positive_bigint_to_u32(b)?
+            }
             _ => return Ok(None),
         };
         match char::from_u32(codepoint) {
             Some(ch) => out.push(ch),
-            None => return Err(codepoint),
+            None => return Err(format!("0x{codepoint:04X}")),
         }
     }
     Ok(Some(out))
+}
+
+fn positive_bigint_to_u32(bigint: &BigInt) -> Result<u32, String> {
+    let significant_len = bigint
+        .digits
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |idx| idx + 1);
+    let mut value: u32 = 0;
+    for (i, byte) in bigint.digits.iter().take(significant_len).enumerate() {
+        if i >= 4 {
+            return Err(positive_bigint_to_decimal(bigint));
+        }
+        value |= u32::from(*byte) << (i * 8);
+    }
+    Ok(value)
+}
+
+fn positive_bigint_to_decimal(bigint: &BigInt) -> String {
+    let mut bytes = bigint.digits.clone();
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return "0".to_string();
+    }
+
+    let mut digits = Vec::new();
+    while !bytes.is_empty() {
+        let mut rem = 0u32;
+        for byte in bytes.iter_mut().rev() {
+            let acc = rem * 256 + u32::from(*byte);
+            *byte = (acc / 10) as u8;
+            rem = acc % 10;
+        }
+        digits.push((b'0' + rem as u8) as char);
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+    }
+    digits.iter().rev().collect()
 }
 
 fn term_kind(term: &Term) -> &'static str {
@@ -643,7 +689,7 @@ mod tests {
 
     #[test]
     fn include_path_with_utf16_surrogate_is_typed_error() {
-        // 0xD800 (55296) is a UTF-16 surrogate -- not a valid Unicode
+        // 0xD800 (55296) is a UTF-16 surrogate, not a valid Unicode
         // scalar value. OTP would write this as a list-of-integers;
         // we must surface a typed error rather than falling through to
         // InvalidEntry.
@@ -651,9 +697,46 @@ mod tests {
         assert!(
             matches!(
                 err,
-                SysConfigError::InvalidIncludeCodepoint { value: 55296 }
+                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "0xD800"
             ),
-            "expected InvalidIncludeCodepoint {{ value: 55296 }}, got {err:?}"
+            "expected InvalidIncludeCodepoint {{ value: \"0xD800\" }}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn include_path_with_above_unicode_limit_is_typed_error() {
+        let err = parse("[{kernel, []}, [1114112]].").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "0x110000"
+            ),
+            "expected InvalidIncludeCodepoint {{ value: \"0x110000\" }}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn include_path_with_bigint_codepoint_is_typed_error() {
+        let err = parse("[{kernel, []}, [4294967296]].").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "4294967296"
+            ),
+            "expected InvalidIncludeCodepoint for oversized BigInt, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn include_path_with_very_large_bigint_codepoint_is_typed_error() {
+        let err = parse("[{kernel, []}, [18446744073709551616]].").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SysConfigError::InvalidIncludeCodepoint { ref value }
+                    if value == "18446744073709551616"
+            ),
+            "expected InvalidIncludeCodepoint for very large BigInt, got {err:?}"
         );
     }
 
@@ -672,7 +755,7 @@ mod tests {
     #[test]
     fn binary_values_pass_through_unchanged() {
         // Binary values in env entries are accepted (Value::any per scope
-        // doc). Use a literal `<<"hello">>` -- the erly-erl-term parser
+        // doc). Use a literal `<<"hello">>`. The erly-erl-term parser
         // accepts this shape and the validator forwards the Term verbatim.
         let cfg = parse("[{kernel, [{greeting, <<\"hello\">>}]}].").expect("parses");
         assert_eq!(cfg.entries.len(), 1);

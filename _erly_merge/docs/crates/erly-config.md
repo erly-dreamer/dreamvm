@@ -24,7 +24,7 @@ parse; programmatic Rust consumers want a value, not a subprocess.
 
 References:
 `~/github/erlang/otp/lib/kernel/src/application_controller.erl`
-(see `check_conf_sys/4` at lines 1979-2005 -- the canonical sys.config
+(see `check_conf_sys/4` at lines 1979-2005, the canonical sys.config
 walker including string-include resolution and last-wins merge);
 `~/github/erlang/otp/erts/etc/common/erlexec.c` (canonical
 vm.args / -args_file tokenisation for the BEAM launcher);
@@ -43,7 +43,7 @@ vm.args:
   Erlang-term-shaped), so it carries its own ADR-0008
   differential oracle. `cargo xtask gen-vm-args-oracle` boots a
   child `erl -args_file <fixture> -boot start_clean -noshell`
-  per fixture and captures `init:get_arguments/0` -- OTP's
+  per fixture and captures `init:get_arguments/0`, OTP's
   authoritative parse of the args-file flags. The committed
   `tests/fixtures/vm_args_oracle.toml` pins `parse_vm_args`
   against that capture (see *Test strategy*).
@@ -78,12 +78,12 @@ pub struct SysConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SysConfigEntry {
-    /// `{AppName, [{Key, Value}, ...]}` -- one app's config slice.
+    /// `{AppName, [{Key, Value}, ...]}`: one app's config slice.
     App {
         name: erly_symbols::Atom,
         env: Vec<(erly_symbols::Atom, erly_etf::Term)>,
     },
-    /// A string literal -- an include directive. OTP resolves it
+    /// A string literal: an include directive. OTP resolves it
     /// against the sys.config directory and re-parses; this crate
     /// does not perform the I/O (sans-io). Call
     /// [`SysConfig::resolved_with`] with a caller-supplied resolver
@@ -106,7 +106,7 @@ impl SysConfig {
     /// `check_conf_sys/4`: positional, one-level (non-recursive),
     /// splice App entries at the include's position. Nested includes
     /// (an included file that itself contains an `Include` entry)
-    /// surface as `ResolveError::NestedInclude` -- OTP's `merge_env/2`
+    /// surface as `ResolveError::NestedInclude`; OTP's `merge_env/2`
     /// has no clause for string elements and would crash with
     /// `function_clause`. The resolved config composes with
     /// `merged_env` for the full positional last-wins environment.
@@ -183,31 +183,44 @@ pub enum SysConfigError {
     /// A string-style include directive (list of codepoints) contained
     /// a value outside the valid Unicode scalar-value range for a
     /// UTF-8 path (UTF-16 surrogate in 0xD800..=0xDFFF, or > 0x10FFFF).
-    #[error("include-path codepoint 0x{value:X} is not valid Unicode")]
-    InvalidIncludeCodepoint { value: u32 },
+    #[error("include path contains invalid Unicode codepoint: {value}")]
+    InvalidIncludeCodepoint { value: String },
 }
 
 /// Render a [`SysConfig`] back to its source text form. Intended
-/// primarily for round-trip property tests (parse -> render -> parse
-/// yields an equal `SysConfig`). Whitespace and comments are NOT
-/// preserved; no formatting options are exposed. A consumer that wants
-/// a human-readable, comment-preserving emitter should compose one at
-/// the application layer -- this function is structural fidelity only.
+/// primarily for round-trip property tests over canonical,
+/// parser-producible values supported by `erly-erl-term`'s printer.
+/// Whitespace and comments are NOT preserved; no formatting options
+/// are exposed. A consumer that wants a human-readable,
+/// comment-preserving emitter should compose one at the application
+/// layer. This function is structural fidelity only.
 pub fn render_sys_config(config: &SysConfig) -> String;
 
 // ----- vm.args -------------------------------------------------------
 
 /// Parse a vm.args file into a typed [`VmArgs`] value.
+///
+/// Tokenisation mirrors OTP's `build_args_from_string` in
+/// `erts/etc/common/erlexec.c`, the routine `read_args_file` runs over
+/// `-args_file` content (`build_args_from_string(astr, !0)`, comments
+/// enabled). Within a line: whitespace (` `, `\t`, `\f`, `\v`) delimits
+/// tokens; an unquoted, unescaped `#` starts an end-of-line comment;
+/// `"..."` and `'...'` strip their quotes and take the content
+/// literally to the closing quote (or end of line); `\X` takes the next
+/// char literally.
+///
+/// Grouping stays line-based, the universal one-flag-per-line vm.args
+/// convention: the first token of a line is the flag name (it must
+/// start with `-` or `+`), the rest are its arguments.
 pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError>;
 
 /// One vm.args file's content.
 ///
 /// OTP's `erlexec.c` tokeniser splits each non-blank,
 /// non-comment line on whitespace and treats the result as a
-/// flag plus zero or more arguments. Comments start with `#`.
-/// Continuation lines, shell-style quoting, and environment
-/// expansion are not part of the format -- consumers that want
-/// any of those preprocess the bytes themselves.
+/// flag plus zero or more arguments. Comments start with `#`;
+/// quotes and backslash escapes are interpreted by the args-file
+/// parser. Environment expansion is not part of the format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmArgs {
     /// Flag entries in source order. Comments and blank lines are
@@ -215,9 +228,9 @@ pub struct VmArgs {
     pub flags: Vec<VmFlag>,
 }
 
-/// One flag entry. Carries the original prefix-and-name byte form
+/// One flag entry. Carries the parsed prefix-and-name text
 /// (e.g. `"-name"`, `"+P"`, `"-setcookie"`) and zero or more
-/// whitespace-separated tail arguments.
+/// parsed tail arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmFlag {
     /// 1-based source line.
@@ -268,7 +281,7 @@ OTP's `check_conf_sys/4`:
   `SysConfigError::TrailingTerm`.
 - The first term is a list. Each list element is one of:
   - A 2-tuple `{AppName::atom, EnvList::proplist}`.
-  - A list-of-integers (Erlang string) -- an include directive.
+  - A list-of-integers (Erlang string): an include directive.
     OTP looks the path up via `erl_prim_loader`; we surface it
     as a typed `Include` entry without resolving (sans-io).
 - Within an `App` entry's `EnvList`, each element is a 2-tuple
@@ -280,7 +293,7 @@ OTP's `check_conf_sys/4`:
 
 **vm.args.** OTP's launcher reads `-args_file` content through
 `build_args_from_string(astr, !0)` (`erts/etc/common/erlexec.c`,
-called from `read_args_file`) -- the full per-char state machine
+called from `read_args_file`), the full per-char state machine
 with comments enabled. The crate ports that machine, keeping
 line-based flag grouping (the universal one-flag-per-line vm.args
 convention):
@@ -301,14 +314,19 @@ convention):
   / `BuildSQuoted`); `\X` takes the next char literally
   (`AcceptNext`). So `-name "node@host"` yields arg `node@host`,
   and `-name 'a b'` yields arg `a b`. Environment expansion is
-  out of domain -- the launcher does not perform it on
+  out of domain; the launcher does not perform it on
   `-args_file` content.
+- Backslash escaping is line-local in erly's line-grouped model:
+  a trailing `\` at the end of a logical line has no following
+  character in that line and is dropped. OTP's flat argv stream
+  would consume a following newline literally; erly keeps the
+  universal one-flag-per-line grouping instead.
 - Flag names start with `-` (atom-style) or `+` (numeric-tuning
   family). Anything else at the start of a non-comment,
   non-blank line is `MalformedFlag`.
 - A bare `-` or `+` (with no following name) is accepted as a
   flag name. OTP's `erlexec.c` rejects these as malformed at
-  launch time; the asymmetry is intentional -- erly's role is
+  launch time; the asymmetry is intentional. erly's role is
   introspection of user-authored config, not validation. A
   consumer that wants stricter checking (e.g. as part of a
   pre-flight tool) filters `vm_args.flags()` for length-1 flag
@@ -342,7 +360,7 @@ convention):
   is in the Public API but is a structural-fidelity utility only
   (whitespace and comments not preserved; no formatting options).
   A full-featured, human-readable sys.config formatter (comment
-  preservation, configurable indentation) is out of domain -- the
+  preservation, configurable indentation) is out of domain; the
   right shape is a release-builder concern outside this crate's scope.
 - **Environment-variable substitution.** OTP processes
   `$ENV_VAR` references in vm.args via the shell that launches
@@ -381,8 +399,11 @@ lines 1979-2005.
   (sans-io violation); the include-resolver pattern from
   sys.config applies here too and lands in the same follow-on.
 - **`SysConfig` merge cost optimisation.** `merged_env` walks
-  `entries` once and clones values. For a 1MB config with
-  thousands of entries the clone cost is real. v0.1 ships the
+  `entries` once and clones values. Per-app merging uses first-match
+  removal, matching OTP's list-recursive `merge_app_env` /
+  `get_env_key` shape, so worst-case duplicate-key-heavy merges are
+  quadratic in one app's env length. For a 1MB config with thousands
+  of entries the clone and search cost is real. v0.1 ships the
   obvious shape; a borrowing iterator
   (`merged_env_borrowed(&self) -> impl Iterator<Item = (&Atom, &Atom, &Term)>`)
   lands when measured. *Engineering reason:* the workload (a
@@ -451,10 +472,14 @@ enforces.
   vm.args is sub-10KB. Parsing is one pass over bytes for
   vm.args, one parse + one structural validation pass for
   sys.config.
-- Budget: linear in input size. Cold path -- config is parsed
+- Budget: linear in input size. Cold path: config is parsed
   once at boot or once per release-validation run.
   "Don't be embarrassing" target: a 100KB sys.config parses
   in well under 10ms on a modern host.
+- `merged_env` has the OTP-faithful first-match removal cost named
+  in the deferred section; this is outside the parse budget and is
+  cold-path acceptable until a measured workload earns a borrowed or
+  indexed view.
 - Benchmarks deferred; the workload is small and bounded.
 
 ## Test strategy
@@ -474,8 +499,8 @@ enforces.
 - **vm.args differential oracle** (`tests/oracle.rs`).
   `cargo xtask gen-vm-args-oracle` boots a child
   `erl -args_file <fixture> -boot start_clean -noshell` for each
-  curated fixture and captures `init:get_arguments/0` -- OTP's
-  authoritative parse of the args-file flags -- as
+  curated fixture and captures `init:get_arguments/0`, OTP's
+  authoritative parse of the args-file flags, as
   `term_to_binary` hex in `tests/fixtures/vm_args_oracle.toml`.
   The test re-parses each fixture with `parse_vm_args`, projects
   to the init-visible flag set (OTP's `init` reports `-`-prefixed
@@ -493,8 +518,9 @@ enforces.
   round trip; render normalises whitespace, so the property is
   structural, not byte-for-byte). Both are shipped in
   `tests/properties.rs`. For sys.config, the generator produces
-  `App` entries (atom app name, up to 4 atom-keyed env pairs
-  with recursively-generated Term values) and `Include` entries
+  `App` entries (atom app name, including quoted atom forms, up to
+  4 atom-keyed env pairs with recursively-generated Term values,
+  including map values) and `Include` entries
   (printable ASCII paths); the round-trip calls
   `render_sys_config` then `parse_sys_config`.
 
@@ -532,7 +558,7 @@ Sans-io per ADR 0002. Pure data + pure parser. No salsa
    DOES interpret quotes: `build_args_from_string` strips
    surrounding `"`/`'`, processes `\` escapes, and honours `#`
    comments on `-args_file` content (`build_args_from_string(astr,
-   !0)`). The crate matches this -- the parsed arg is
+   !0)`). The crate matches this: the parsed arg is
    `foo@bar with spaces` with quotes stripped, no post-processing
    required. The one deliberate divergence is bare-`\r`
    handling: OTP's flat stream treats `\r` as whitespace and its

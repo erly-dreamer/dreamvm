@@ -55,22 +55,30 @@ fn render_vmargs(flags: &[(String, Vec<String>)]) -> String {
 // sys.config generators
 // ===========================================================================
 
-/// Generate a valid atom name (unquoted-safe: lowercase start, alphanumeric body).
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("test atom")
+}
+
+/// Generate a valid atom name, including names that require quoting in
+/// Erlang source.
 fn arb_atom() -> impl Strategy<Value = Atom> {
-    "[a-z][a-z0-9_]{0,10}".prop_map(|s| Atom::from_utf8(s.as_bytes()).unwrap())
+    prop_oneof![
+        "[a-z][a-z0-9_]{0,10}".prop_map(|s| Atom::from_utf8(s.as_bytes()).unwrap()),
+        Just(atom("Elixir.Foo")),
+        Just(atom("Upper")),
+        Just(atom("app.config")),
+    ]
 }
 
 /// Leaf Term that can legally appear as a sys.config env value and
 /// round-trips through erly-erl-term's print_term -> parse_term.
 ///
-/// Excludes Term::Map (order-sensitive equality / map key ordering
-/// differs between erly-etf and OTP, same exclusion as erly-erl-term's
-/// own proptest), Pid/Port/Reference/NewFun/BitBinary
-/// (runtime-only, not parser-producible).
+/// Excludes Pid/Port/Reference/NewFun/BitBinary (runtime-only, not
+/// parser-producible).
 fn arb_leaf_term() -> impl Strategy<Value = Term> {
     prop_oneof![
         // Atom
-        "[a-z][a-z0-9_]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())),
+        arb_atom().prop_map(Term::Atom),
         // SmallInteger (0..=255)
         (0u8..=255u8).prop_map(Term::SmallInteger),
         // Integer (i32, outside SmallInteger range so they don't collapse)
@@ -97,7 +105,22 @@ fn arb_leaf_term() -> impl Strategy<Value = Term> {
             .prop_map(|f| Term::Float(EtfFloat::try_from(f).unwrap())),
         // Binary
         proptest::collection::vec(any::<u8>(), 0..8).prop_map(Term::Binary),
+        // Map with a single generated atom key, avoiding duplicate-key
+        // rejection while still exercising map render/parse integration.
+        (arb_atom(), arb_leaf_scalar())
+            .prop_map(|(key, value)| { Term::Map(vec![(Term::Atom(key), value)]) }),
+        // Empty map
+        Just(Term::Map(Vec::new())),
         // Nil
+        Just(Term::Nil),
+    ]
+}
+
+fn arb_leaf_scalar() -> impl Strategy<Value = Term> {
+    prop_oneof![
+        arb_atom().prop_map(Term::Atom),
+        (0u8..=255u8).prop_map(Term::SmallInteger),
+        (256i32..=32767i32).prop_map(Term::Integer),
         Just(Term::Nil),
     ]
 }
@@ -206,7 +229,7 @@ proptest! {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sysconfg_round_trip(cfg in arb_sys_config()) {
+    fn sysconfig_round_trip(cfg in arb_sys_config()) {
         let rendered = render_sys_config(&cfg);
         let parsed = parse_sys_config(rendered.as_bytes())
             .expect("render_sys_config must produce valid sys.config bytes");

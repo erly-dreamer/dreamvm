@@ -172,7 +172,8 @@ fn read_token(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
                 read_quoted(chars, &mut token, '\'');
             }
             '\\' => {
-                // AcceptNext: take the next char literally, if any.
+                // AcceptNext: take the next char literally within this
+                // logical line, if any.
                 chars.next();
                 if let Some(next) = chars.next() {
                     token.push(next);
@@ -310,7 +311,7 @@ mod tests {
     #[test]
     fn single_quoted_arg_preserves_inner_whitespace() {
         // BuildSQuoted collects everything up to the closing quote,
-        // including spaces -- the quotes are stripped, the space stays.
+        // including spaces. The quotes are stripped, the space stays.
         let v = parse("-name 'a b'\n").unwrap();
         assert_eq!(v.flags[0].name, "-name");
         assert_eq!(v.flags[0].args, vec!["a b".to_string()]);
@@ -332,6 +333,13 @@ mod tests {
         let v = parse("-name a\\#b\n-foo a\\ b\n").unwrap();
         assert_eq!(v.flags[0].args, vec!["a#b".to_string()]);
         assert_eq!(v.flags[1].args, vec!["a b".to_string()]);
+    }
+
+    #[test]
+    fn trailing_backslash_is_line_local_escape() {
+        let v = parse("-name foo\\\n").unwrap();
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(v.flags[0].args, vec!["foo".to_string()]);
     }
 
     #[test]
