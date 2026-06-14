@@ -81,18 +81,15 @@ Per `docs/stewardship/scope-and-completeness.md`:
   generate yield-safe suspension points. Per ADR 0014 this does NOT
   block multi-scheduler; it slots into the same `Yielded`
   machinery when the JIT becomes a headline execution path.
-- **`fairness_redistribution_oracle` push-rebalance test is flaky.**
-  `producer_consumer_redistributes_under_push_rebalance`
-  (`dreamvm-sched/tests/fairness_redistribution_oracle.rs`) intermittently
-  fails with "0 moved off scheduler 0" -- the M5 periodic push-rebalance
-  does not always shed scheduler 0's backlog within the test's bounded
-  8000-iteration `run_one` budget. Pre-existing (reproduces on clean main
-  ~1-in-8 runs; NOT caused by the K3 alloc-pressure trigger, which was
-  ruled out by stashing it and still observing the flake). Likely the
-  `REBALANCE_INTERVAL_SLOTS` cadence vs the imbalance-watermark/cooldown
-  pins race against the iteration budget. Fix: make the assertion drive
-  `run_one` until a deterministic rebalance-fired condition (or bound by
-  rebalance count, not raw iterations) rather than a fixed iteration cap.
+- **`fairness_redistribution_oracle` push-rebalance test is flaky. -- RESOLVED.**
+  `producer_consumer_redistributes_under_push_rebalance` was flaking ~4/15
+  runs ("0 moved off scheduler 0") because the multi-threaded phase used a
+  fixed 300ms `sleep` that could expire before push-rebalance fired on a
+  loaded host. Fixed by replacing the fixed sleep with a drive-until-condition
+  loop: a shared `push_fired: Arc<AtomicBool>` is set the moment any sibling
+  scheduler thread detects `process_count > 2` (evidence push-rebalance fired),
+  and the main thread stops all threads only after that signal -- with a 20s
+  wall-clock deadline as hang-guard only. Confirmed 15/15 green after fix.
 
 ## GC + reduction model (K3 cluster)
 

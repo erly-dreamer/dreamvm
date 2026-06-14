@@ -30,12 +30,17 @@
 //! # Determinism
 //!
 //! The oracle asserts invariants over per-process / per-scheduler counters, not
-//! wall-clock timings (which would be flaky across machines). The schedulers are
-//! driven by an explicit slot budget + a quiescence settle (not a sleep), and
-//! the assertions read the resulting counters -- so the conclusions are
-//! deterministic even though the OS scheduling that produces the imbalance is
-//! not. This mirrors `steal_on_idle.rs`'s structure exactly; the new thing is the
-//! workload is real bytecode.
+//! wall-clock timings. The multi-threaded phase uses a **drive-until-condition**
+//! loop: each test drives the real scheduler threads until a shared atomic signals
+//! that the asserted condition has demonstrably occurred (all N schedulers have
+//! acquired work; a sibling's process count indicates a push-rebalanced arrival),
+//! then stops the threads and reads the counters. A generous wall-clock deadline
+//! (20 s) acts as a hang-guard only -- it never fires on a correct run. This
+//! means a slow-but-correct run always passes; only a genuine wedge (the condition
+//! truly never holds) fails the test. A post-join quiescence settle drains
+//! in-flight inbox handoffs before the final assertions. This mirrors
+//! `steal_on_idle.rs`'s structure; the new thing is the workload is real
+//! bytecode.
 //!
 //! # The two fixtures
 //!
@@ -437,15 +442,29 @@ fn producer_consumer_redistributes_under_push_rebalance() {
     let backlog_set: HashSet<ErlPid> = backlog.iter().cloned().collect();
 
     let stop = Arc::new(AtomicBool::new(false));
+    // Shared flag: set by any sibling scheduler thread (index >= 1) the moment it
+    // detects a stolen backlog process (process_count > 2, since each sibling
+    // starts with exactly one consumer + one producer). This is the observable
+    // evidence that M5's periodic push-rebalance has fired at least once. The
+    // main thread polls this and stops all threads once confirmed -- so a
+    // slow-but-correct run always passes; only a genuine wedge (push never fires)
+    // hits the generous wall-clock hang guard.
+    let push_fired = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::with_capacity(N);
-    for mut sched in schedulers.into_iter() {
+    for (sched_index, mut sched) in schedulers.into_iter().enumerate() {
         let stop = Arc::clone(&stop);
+        let push_fired = Arc::clone(&push_fired);
         let handle = std::thread::Builder::new()
             .name("fairness-pc-sched".to_string())
             .spawn(move || {
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return sched;
+                    }
+                    // Siblings start with 2 processes (consumer + producer).
+                    // A count > 2 means push-rebalance donated a backlog process.
+                    if sched_index >= 1 && sched.process_count() > 2 {
+                        push_fired.store(true, Ordering::Release);
                     }
                     match sched.run_one() {
                         RunResult::Drained => sched.park_for_io_public(2),
@@ -457,7 +476,24 @@ fn producer_consumer_redistributes_under_push_rebalance() {
             .expect("spawn pc scheduler thread");
         handles.push(handle);
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Drive until the push-rebalance has demonstrably fired (push_fired) or a
+    // generous wall-clock hang guard trips. The hang guard is safety-only: a
+    // correct push-rebalance fires well within a second on any reasonable host.
+    // A flake under the old fixed-300ms sleep was "push hadn't fired yet at the
+    // deadline"; this loop moves on only once it has.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if push_fired.load(Ordering::Acquire) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break; // hang guard -- assertion below will fail with a clear message
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Let the pushed processes run a little so their reductions advance and the
+    // settle phase sees them in a stable location.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     stop.store(true, Ordering::Relaxed);
     let mut final_scheds: Vec<Scheduler> = handles
         .into_iter()
