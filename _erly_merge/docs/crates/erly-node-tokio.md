@@ -317,7 +317,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   loop; `Node::start_no_epmd` is the Mode-B test helper.
 - `Node::connect_to` / `Node::connect_to_addr` complete the async
   dist handshake and spawn a per-peer drive task; the returned
-  `NodePeerHandle` is live. Covered by `mode_bc.rs` and
+  `NodePeerHandle` is live. Direct-address connects are covered by
+  `mode_bc.rs`; EPMD lookup via `Node::connect_to` is covered by
   `realotp_exit_signals.rs`.
 - Mode B and Mode C both functional:
   - Mode B advertises `DFLAG_PUBLISHED = 0`; handshake completes

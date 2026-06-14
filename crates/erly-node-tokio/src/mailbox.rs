@@ -23,13 +23,15 @@ use erly_symbols::Pid;
 /// plus a per-task flow-control signal back to the drive loop. The variant
 /// is deferred until a consumer with a real backpressure workload anchors
 /// the design. See the *Deferred* section of the scope doc.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum MailboxOverflowPolicy {
     /// Unbounded mailbox. Matches OTP semantics: no bounds check on enqueue.
+    #[default]
     Unbounded,
 }
 
 /// Per-pid mailbox configuration.
+#[derive(Default)]
 pub struct MailboxOptions {
     /// Overflow policy for this mailbox.
     pub policy: MailboxOverflowPolicy,
@@ -275,5 +277,18 @@ impl MailboxManager {
     /// Returns `false` if `pid` is not subscribed.
     pub(crate) fn trap_exit_for(&self, pid: &Pid) -> bool {
         self.slots.get(pid).map(|s| s.trap_exit).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_options_default_is_unbounded_non_trapping() {
+        let options = MailboxOptions::default();
+
+        assert!(matches!(options.policy, MailboxOverflowPolicy::Unbounded));
+        assert!(!options.trap_exit);
     }
 }
