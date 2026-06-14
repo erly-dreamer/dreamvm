@@ -480,6 +480,106 @@ fn prim_file_list_dir_missing_is_enoent() {
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:list_dir_all/1
+//
+// OTP `prim_file.erl:610` `list_dir_all/1` -> `list_dir_1(Name, false)`
+// (SkipInvalid=false). On the supported UTF-8 target it returns the same
+// `{ok, [Charlist]}` shape as `list_dir/1` -- probed against OTP 29.0.1:
+//   prim_file:list_dir("/tmp/d") =:= prim_file:list_dir_all("/tmp/d") -> true
+// for UTF-8-named entries.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_list_dir_all_returns_charlist_names() {
+    let dir = TempDir::new().unwrap();
+    write_fixture(&dir, "a.txt", b"a");
+    write_fixture(&dir, "b.txt", b"b");
+
+    let bif = lookup("prim_file", "list_dir_all", 1);
+    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+
+    let ReprView::Tuple(outer) = reply.view() else {
+        panic!("expected tuple, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+
+    let mut names = Vec::new();
+    let mut cur = &outer[1];
+    while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+        names.push(charlist_to_string(cell_h));
+        cur = cell_t;
+    }
+    names.sort();
+    assert_eq!(names, vec!["a.txt".to_string(), "b.txt".to_string()]);
+}
+
+#[test]
+fn prim_file_list_dir_all_matches_list_dir_on_utf8_names() {
+    // OTP differential: on UTF-8-named entries list_dir/1 and list_dir_all/1
+    // are byte-identical (only undecodable names differ -- skip vs raw-binary).
+    let dir = TempDir::new().unwrap();
+    write_fixture(&dir, "one.txt", b"1");
+    write_fixture(&dir, "two.txt", b"2");
+    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
+
+    let ld = expect_term(
+        (lookup("prim_file", "list_dir", 1).func)(std::slice::from_ref(&arg)).expect("list_dir ok"),
+    );
+    let lda = expect_term(
+        (lookup("prim_file", "list_dir_all", 1).func)(&[arg]).expect("list_dir_all ok"),
+    );
+
+    let sorted_names = |t: &Term| {
+        let ReprView::Tuple(outer) = t.view() else {
+            panic!("expected tuple");
+        };
+        let mut names = Vec::new();
+        let mut cur = &outer[1];
+        while let ReprView::Cons(h, tl) = cur.view() {
+            names.push(charlist_to_string(h));
+            cur = tl;
+        }
+        names.sort();
+        names
+    };
+    assert_eq!(sorted_names(&ld), sorted_names(&lda));
+}
+
+#[test]
+fn prim_file_list_dir_all_missing_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("no_such_dir");
+
+    let bif = lookup("prim_file", "list_dir_all", 1);
+    let arg = binary_term(missing.to_str().unwrap().as_bytes());
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+#[test]
+fn prim_file_list_dir_all_on_regular_file_is_enotdir() {
+    // Same ENOTDIR envelope as list_dir/1 on a non-directory.
+    let dir = TempDir::new().unwrap();
+    let file_path = write_fixture(&dir, "not_a_dir.txt", b"x");
+
+    let bif = lookup("prim_file", "list_dir_all", 1);
+    let arg = binary_term(file_path.to_str().unwrap().as_bytes());
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
+}
+
+#[test]
+fn prim_file_list_dir_all_non_path_arg_is_badarg() {
+    // encode_path wrapper: a non-path arg yields {error, badarg}, never a raise.
+    let bif = lookup("prim_file", "list_dir_all", 1);
+    let reply = expect_term((bif.func)(&[Term::from(42i64)]).expect("must not raise"));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:get_cwd/0 + set_cwd/1
 // ---------------------------------------------------------------------------
 

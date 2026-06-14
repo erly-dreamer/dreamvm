@@ -87,6 +87,10 @@ reads a `.app` via `file:consult/1` -> `file_server_2` ->
   calendar-tuple conversion is `file.erl`'s client-side job).
 - **`prim_file:list_dir/1`** -> `{ok, [Charlist]} | {error, Posix}`. Names
   decoded as UTF-8 (latin-1 byte-per-char fallback for non-UTF-8 bytes).
+  OTP `list_dir/1` is `list_dir_1(Name, true)` (SkipInvalid=true); the
+  undecodable-name *skip* under `+fnuw` is a latent erly `fs_ops` gap (see
+  Deferred). On the supported UTF-8 target the result is byte-identical to
+  OTP.
 - **`prim_file:get_cwd/0`** -> `{ok, Charlist} | {error, Posix}`. Returns
   the daemon's current working directory.
 - **`prim_file:set_cwd/1`** -> `ok | {error, Posix}`. Updates the daemon's
@@ -148,6 +152,13 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
   short-name NIF is not implemented on Linux; returns `{error, enotsup}`
   unconditionally per OTP 29.0.1 probe. Reference:
   `erts/preloaded/src/prim_file.erl:842`.
+- **`prim_file:list_dir_all/1`** -> `{ok, [Charlist | Binary]} | {error, Posix}`.
+  `list_dir_1(Name, false)` (SkipInvalid=false): returns every entry,
+  using the raw `binary()` name for undecodable entries. `fs_ops::list_dir`
+  already returns the raw bytes of every entry without skipping, so this
+  maps directly to the all-names contract; on the supported UTF-8 target
+  it is byte-identical to `list_dir/1` (probed against OTP 29.0.1).
+  Reference: `erts/preloaded/src/prim_file.erl:610,632`.
 
 ### prim_file streaming handle surface
 
@@ -180,10 +191,12 @@ branch in `erl_sys_common_misc.c`.
 
 `read_file_info/2` and `read_link_info/2` previously coerced any
 unrecognised `{time, T}` value to `local` and returned `{ok, #file_info{}}`.
-OTP's `prim_file.erl:read_info_1/3` stats first, then calls `adjust_times/2`
-which clause-errors on unknown time atoms; `read_info_1`'s `catch error:_`
-converts that to `{error, badarg}`. A missing path still returns
-`{error, enoent}` because the stat runs before the conversion.
+OTP's `prim_file.erl:read_info_1/3` stats first, then calls `adjust_times/2`,
+which routes any non-`posix` `TimeType` to `from_posix_seconds/2`
+(`prim_file.erl:909-911`); that has clauses only for `local` / `universal`,
+so an unknown time atom raises `function_clause`. `read_info_1`'s
+`catch error:_` converts that to `{error, badarg}`. A missing path still
+returns `{error, enoent}` because the stat runs before the conversion.
 
 Fix: `time_opt_from_opts` resolves opts to `TimeOpt::Known(f)` or
 `TimeOpt::Badarg`; `read_file_info_with_time_opt` and
@@ -203,6 +216,47 @@ path as C BEAM. chrono is removed as a dependency; `reply.rs`'s
 chrono's second edge divergence: its `Local` falls back to UTC on a missing
 or unparseable `TZ` environment variable, where OTP and erly use
 `localtime_r`.
+
+### NIF-surface fabricated-shape sweep -- swept clean
+
+The full `prim_file` NIF surface was audited against
+`erts/preloaded/src/prim_file.erl` (the Erlang wrapper's expected NIF reply
+shapes) and re-probed against the mise-pinned OTP 29.0.1. Every return shape
+and arg-acceptance contract matches:
+
+- **Path-op wrappers** (`read_file/1`, `delete/1`, `rename/2`, `make_dir/1`,
+  `del_dir/1`, `make_link/2`, `make_symlink/2`, `read_link/1`,
+  `read_link_all/1`, `list_dir/1`, `list_dir_all/1`, `set_cwd/1`, `altname/1`)
+  each wrap `encode_path/1` in `try ... catch error:badarg -> {error, badarg}`,
+  so a non-path argument is the *tuple* `{error, badarg}`, never a raise
+  (`prim_file.erl:564-846`). DREAM's `extract_path` returns `Err(badarg)` and
+  every body translates that to `error_named_reason("badarg")` -- verified by
+  `prim_file_path_bifs_return_badarg_tuple_for_non_path_input` and the
+  per-op badarg tests. Probed: `set_cwd({a,b,c})`, `set_cwd(42)`,
+  `delete({a,b})`, `read_file_info({a,b})` all return `{error, badarg}` on
+  OTP -- the `no_translation` path is for valid-shape-but-untranslatable
+  names, not tuples/ints, so DREAM's `{error, badarg}` matches.
+- **`read_link/1` / `read_link_all/1`** non-symlink -> `{error, einval}`
+  (probed); symlink -> `{ok, Charlist}`. Matches.
+- **`altname/1`** -> `{error, enotsup}` unconditionally on Linux (probed for
+  both existing and missing paths). Matches.
+- **`read_{file,link}_info/2` `{time, T}`** -> `{error, badarg}` for an
+  unknown atom or non-atom value on an existing file; `{error, enoent}` for a
+  missing path (stat-first). Probed: `{time, bogus}` -> `{error, badarg}`,
+  `{time, 123}` -> `{error, badarg}`, missing + `{time, bogus}` ->
+  `{error, enoent}`. Matches (see the badarg section above).
+- **Non-list `Opts`** -> `function_clause` (raised, from `proplist_get_value/3`)
+  -- probed and matched.
+
+All shape tests drive the **registered** BIF through `BIF_REGISTRY` (the
+`lookup(module, function, arity)` helper invokes `entry.func` -- the
+macro-generated shim merged into the real `BifTable`), against the OTP
+wrapper's exact call shapes, using real temp files. No test drives an inner
+helper with a self-invented shape -- the anti-pattern the test-discipline
+stewardship note names is absent from this crate.
+
+The one surface addition from the sweep was `list_dir_all/1` (it was missing;
+the OTP NIF surface includes it). It is registered and pinned by five tests.
 
 ## Definition of done (Phase 1) -- shipped
 
@@ -327,6 +381,17 @@ amendment in ADR 0012.
   deferred -- they ship in Chain F; see `BIF_REGISTRY` in `dispatch.rs`.)
 - **`prim_file:write_file_info/{2,3}`.** Write stat metadata (mtime, mode,
   etc.). Not on any current boot path; deferred until a consumer surfaces.
+- **`list_dir/1` undecodable-name skip (`+fnuw` SkipInvalid=true).**
+  ERLY-OWNED. OTP's `list_dir/1` (`list_dir_1(Name, true)`) *drops* entries
+  whose raw names cannot be decoded under the active `+fn{u|a}{i|e|w}` flag;
+  `list_dir_all/1` (`SkipInvalid=false`) keeps them as raw binaries. erly's
+  `fs_ops::list_dir` returns the raw bytes of every entry without skipping, so
+  DREAM's `list_dir/1` and `list_dir_all/1` currently share the same
+  no-skip path -- byte-identical to OTP on the supported UTF-8 target and
+  diverging only for the rare raw-byte (non-UTF-8) filename, where `list_dir/1`
+  renders (latin-1 fallback) instead of skipping. The faithful skip semantics
+  need a SkipInvalid-aware variant in `erly_file_host_core::fs_ops`; trigger:
+  a consumer relies on undecodable-name filtering, or `+fn*` flag wiring lands.
 
 ## Dependencies
 

@@ -284,25 +284,26 @@ remaining work items.
   sits beneath the R-series release-handler work. Surfaced by the
   2026-06-14 readiness re-audit.
 
-- **Fabricated-shape sweep for NIF-surface BIFs -- `prim_file` paths
-  only (remainder).** The bug class: a shipped NIF-surface BIF whose
-  contract was invented (return shape or argument acceptance diverges
-  from the C `nif_funcs[]` impl) and then pinned by a test that drove
-  an inner helper with a self-invented shape rather than the
-  registered BIF with the OTP wrapper's exact call shape. `prim_buffer`,
-  `prim_inet` shims, and `erts_internal` were swept and verified clean
-  (return shapes match the OTP C impls; tests drive the registered BIF
-  through the real `BifTable` with the wrapper call shapes -- see
+- **Fabricated-shape sweep for NIF-surface BIFs -- residuals.** The bug
+  class: a shipped NIF-surface BIF whose contract was invented (return
+  shape or argument acceptance diverges from the C `nif_funcs[]` impl) and
+  then pinned by a test that drove an inner helper with a self-invented
+  shape rather than the registered BIF with the OTP wrapper's exact call
+  shape. `prim_buffer`, `prim_inet` shims, `erts_internal`, and
+  `prim_file` were swept and verified clean (return shapes match the OTP
+  C impls / wrapper reply shapes; tests drive the registered BIF through
+  the real `BifTable` with the wrapper call shapes -- see
   `crates/dreamvm-bif-erlang/tests/{prim_buffer_bifs,erts_internal_bifs,
-  prim_tty_nif_shapes}.rs` and `crates/dreamvm-bif-inet/tests/
-  prim_inet_nif_shapes.rs`). The two surviving erts_internal
-  divergences (`prim_tty:wcswidth/1` arg-shape, `erts_internal:
-  get_creation/0`) are deferred under *NIF-surface sweep residuals*
-  below. `prim_file` is owned by the file-I/O stream; its NIF surface
-  (`read_file`, `read_file_info`, `list_dir`, `write_file`, `rename`,
-  etc.) still needs the same return-shape + arg-acceptance pin against
-  `erts/preloaded/src/prim_file.erl` + `efile_*` driver returns. See
-  the test-discipline stewardship note (2026-06-11).
+  prim_tty_nif_shapes}.rs`, `crates/dreamvm-bif-inet/tests/
+  prim_inet_nif_shapes.rs`, and `crates/dreamvm-bif-file/tests/
+  prim_file_bifs.rs`). The prim_file sweep re-probed the full path-op +
+  time-opt + list_dir surface against the mise-pinned OTP 29.0.1, added
+  the missing `prim_file:list_dir_all/1`, and documented the swept-clean
+  status in `docs/crates/dreamvm-bif-file.md` (the `list_dir/1`
+  undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
+  The two surviving erts_internal divergences (`prim_tty:wcswidth/1`
+  arg-shape, `erts_internal:get_creation/0`) are deferred under
+  *NIF-surface sweep residuals* below.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
@@ -467,11 +468,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via
   `BifReturn::Trap`, as the current streaming `prim_file` ops already do.)
-- `{time, T}` badarg parity in `prim_file:read_{file,link}_info/2`:
-  unknown time value coerced to `local` instead of OTP's stat-first
-  `{error, badarg}`; fix delegates time rendering to erly's
-  `fs_ops` and retires the duplicate chrono conversion. See
-  `docs/crates/dreamvm-bif-file.md` Deferred.
 
 ## Code loading
 

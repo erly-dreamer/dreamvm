@@ -30,9 +30,9 @@
 //! The registered surface today (see [`BIF_REGISTRY`] for the canonical list):
 //!
 //! - Read side: `prim_file:read_file/1`, `read_file_info/{1,2}`,
-//!   `read_link_info/{1,2}`, `read_link/1`, `read_link_all/1`, `list_dir/1`,
-//!   `get_cwd/0`, `set_cwd/1`, `erl_prim_loader:read_file/1`,
-//!   `file:native_name_encoding/0`.
+//!   `read_link_info/{1,2}`, `read_link/1`, `read_link_all/1`,
+//!   `list_dir/1`, `list_dir_all/1`, `get_cwd/0`, `set_cwd/1`,
+//!   `erl_prim_loader:read_file/1`, `file:native_name_encoding/0`.
 //! - Write side: `write_file/{2,3}`, `open/2`, `write/2`, `close/1`,
 //!   `delete/1`, `rename/2`, `make_dir/1`, `del_dir/1`, `make_link/2`,
 //!   `make_symlink/2`.

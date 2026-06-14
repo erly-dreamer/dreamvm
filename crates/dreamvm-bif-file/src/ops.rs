@@ -153,8 +153,9 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 /// OTP `prim_file.erl:650`). The `time` value selects the encoding of the
 /// `atime` / `mtime` / `ctime` fields; other `Opts` entries are inert.
 /// An unrecognised `{time, Atom}` yields `{error, badarg}` (stat runs first,
-/// consistent with OTP's `adjust_times` raising inside the `catch error:_ ->`
-/// handler at `prim_file.erl:657-664`).
+/// consistent with OTP's `from_posix_seconds/2` raising `function_clause` for an
+/// unknown `TimeType` inside `read_info_1`'s `catch error:_ -> {error, badarg}`
+/// handler at `prim_file.erl:658-664`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
     read_file_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
@@ -163,11 +164,13 @@ pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term
 /// Stat an existing file and render the `#file_info{}` reply with the given
 /// `TimeOpt`.
 ///
-/// OTP stat-first ordering (`prim_file.erl:657-664`):
+/// OTP stat-first ordering (`prim_file.erl:658-664`):
 /// - The stat (`read_info_nif`) runs before `adjust_times`.
 /// - A missing path returns `{error, enoent}` regardless of `time` option.
-/// - `adjust_times` with an unrecognised `TimeType` raises `function_clause`,
-///   caught as `{error, badarg}`.
+/// - `adjust_times(FileInfo, TimeType)` for any non-`posix` `TimeType` calls
+///   `from_posix_seconds/2`, which has clauses only for `local` / `universal`
+///   (`prim_file.erl:909-911`); an unrecognised `TimeType` raises
+///   `function_clause`, caught by `read_info_1` as `{error, badarg}`.
 ///
 /// DREAM delegates time rendering to `erly_file_host_core::fs_ops::read_file_info`
 /// with the resolved `FileTimeFormat` rather than doing a chrono conversion
@@ -210,10 +213,11 @@ fn read_file_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Te
 ///
 /// - `Known(fmt)` -- `posix`, `local`, or `universal`.
 /// - `Badarg` -- the `{time, _}` entry is present but the value is not one of
-///   the three recognised atoms. OTP's `adjust_times/2` has no clause for an
-///   unknown `TimeType`, so it raises `function_clause` which is caught by
+///   the three recognised atoms. OTP's `adjust_times/2` routes any non-`posix`
+///   `TimeType` to `from_posix_seconds/2`, which has no clause for an unknown
+///   `TimeType`, so it raises `function_clause` which is caught by
 ///   `read_info_1`'s outer `catch error:_ -> {error, badarg}`.
-///   (`erts/preloaded/src/prim_file.erl:683-691`)
+///   (`erts/preloaded/src/prim_file.erl:684-691,909-911`)
 pub(crate) enum TimeOpt {
     Known(FileTimeFormat),
     Badarg,
@@ -288,10 +292,45 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 
 /// `prim_file:list_dir(Dirname) -> {ok, [Charlist]} | {error, Posix}`.
 ///
-/// `SkipInvalid=true` is enforced inside `fs_ops::list_dir`, matching OTP's
-/// default `+fnuw` behaviour.
+/// OTP `prim_file.erl:609` `list_dir/1` -> `list_dir_1(Name, true)`
+/// (`SkipInvalid=true`): undecodable entries are normally dropped under the
+/// `+fnuw` default. `fs_ops::list_dir` returns the raw bytes of every entry and
+/// [`crate::reply::ok_charlist_list`] applies a per-byte latin-1 fallback to
+/// names that are not valid UTF-8 rather than skipping them. On a UTF-8
+/// filesystem (the supported target) the result is byte-identical to OTP; the
+/// undecodable-name skip semantics are a latent erly `fs_ops` gap (see
+/// `docs/crates/dreamvm-bif-file.md` Deferred) and the only observable
+/// difference is the rare raw-byte filename, which DREAM renders rather than
+/// drops.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
+    let Ok(path) = extract_path(&dirname) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    match fs_ops::list_dir(&path) {
+        Ok(names) => Ok(ok_charlist_list(names)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:list_dir_all/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:list_dir_all(Dirname) -> {ok, [Charlist | Binary]} | {error, Posix}`.
+///
+/// Like `list_dir/1` but `SkipInvalid=false`: OTP `prim_file.erl:610`
+/// `list_dir_all/1` -> `list_dir_1(Name, false)` returns every entry, falling
+/// back to the raw `binary()` name for entries that cannot be decoded
+/// (`list_dir_convert/3`'s `SkipInvalid =:= false` clause, `prim_file.erl:632`).
+///
+/// `fs_ops::list_dir` already returns the raw bytes of every entry without
+/// skipping, so this is the natural mapping for the all-names contract. DREAM
+/// renders each name through the same `ok_charlist_list` path as `list_dir/1`;
+/// on the supported UTF-8 target the two are byte-identical (probed against OTP
+/// 29.0.1: `list_dir` and `list_dir_all` returned the same list).
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir_all", arity = 1, cost = 5)]
+pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
     };
