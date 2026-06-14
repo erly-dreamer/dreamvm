@@ -105,6 +105,52 @@ factorial 219.32 / 688.33; fib 2383.16 / 50.86; gen_server 20.75 / 2.12.
   BEAM on the bignum-multiply chain. The single named workload that
   meets the bar; unchanged.
 
+### ring lever localisation -- the scheduler/spawn residual is NOT per-slot (2026-06-14, sched/process lane)
+
+A focused profiling pass attacked ring's "scheduler/spawn" residual
+from the `dreamvm-sched` + `dreamvm-process` side. The load-bearing
+finding **redirects the lever** and is recorded here so future lanes do
+not re-chase the wrong layer:
+
+- **ring runs ~90 token hops per scheduler slot, not one.** Instrumenting
+  the per-`run_one` slot clock: `ring(100,1000)` = 100 000 hops drained
+  in **1 103 slots** (~90 hops/slot); `ring(100,100)` = 10 000 hops in
+  200 slots (~50 hops/slot). The 4000-reduction slot budget lets a
+  process run many `receive`/`send`/tail-call cycles before it yields.
+  So all **per-slot** overhead -- the `ProcessBifCtx` rebuild (~15
+  `Arc` clones + 2 `RwLock<Arc<_>>` reads), the trace/profile-hook
+  gates, the heap arena install/exit -- is amortised ~50-90x and is a
+  negligible fraction of per-hop cost.
+- **Per-slot lock-traffic reduction does not move single-thread ring.**
+  A generation-guarded cache that turned the two per-slot
+  `RwLock<Arc<_>>` reads (`init_args` + `modules` dispatch table) into a
+  `Relaxed` atomic load, plus an `AtomicBool` fast-path gate on the
+  unconditional `system_profile` emits, were each built and measured.
+  An interleaved A/B (21 reps each, same host, back-to-back to cancel
+  drift) on `ring(2000,2000)`: before median 355.4 ms / after 354.0 ms
+  (**+0.4%, means identical 358.3 vs 358.5 ms**) -- statistically nil.
+  The RwLock pair costs ~35 ns in an empty loop, but at ~90 hops/slot
+  that is ~0.4 ns/hop. The changes were **reverted** (no measured payoff
+  on the single scheduler the VM runs today; the lock-contention benefit
+  is real only at the N>1 direction, which is not yet wired). Per the
+  "keep only what helps" discipline, they did not land.
+- **The token mailbox queue is not the lever either.** `mailbox_tokens`
+  pushes a 64 B `Option<SeqTraceToken>` per message; a microbench of the
+  steady-state (depth ~1) push_back/pop_front pair measured ~1.4 ns/op,
+  and boxing it to 8 B saved ~0.2 ns/op (~0.2% of ring). Not worth the
+  cross-crate churn.
+- **Where ring's per-hop cost actually lives:** the dispatch-loop
+  opcodes executed ~90x/slot (`op_send` + the `receive`/`LoopRec` drain
+  -- `dreamvm-interp`) and the per-message heap copy
+  (`Process::push_with_token` -> `Term::copy_into` -- `dreamvm-gc` /
+  `dreamvm-term`). These are the SAME dispatch + GC-spine layers that
+  bound fib/sieve, not a distinct substrate lever. ring is best read as
+  a *dispatch + copy* workload with a small spawn-burst prologue, not a
+  scheduler-hand-off workload: the X-register right-size already paid the
+  spawn-prologue win (~99x -> ~54-64x). The remaining gap moves with the
+  dispatch-encoding / IR-count lever (ADR 0018) and the per-message copy
+  path, not with sched/process spawn-or-hand-off code.
+
 ## 2. Per-proc RSS vs C BEAM (`perf-spawn-rss.sh`)
 
 VmHWM peak-RSS at N idle processes (`receive after infinity`),
@@ -274,8 +320,8 @@ NOT the JIT (which buys only ~2x-4x and cannot close fib's ~46x alone).
 | fib        | pure dispatch    | instruction encoding (superinstructions / operand pre-resolution) + IR instruction-count reduction; gated at best-achievable, NOT 1.5x |
 | sieve      | dispatch         | same dispatch-encoding/IR-count attack (GC spine already reclaimed by C4) |
 | gen_server | mailbox+dispatch | mailbox round-trip path + the dispatch lever above              |
-| ring       | spawn/scheduler  | scheduler/spawn path (X-reg right-size already paid ~2x here; the spawn-time + run-queue path is the remainder) |
-| dist small | async RTT path   | NOT the encode/copy allocations (measured: erly `send_into` + reused read buffer = 1.47x both, no move). The residual is the async round-trip: oneshot channel-hop + `select!` driver loop + read/write syscall count. Straddles the bar (1.18x-1.77x, median ~1.46x), host-noise-limited. |
+| ring       | dispatch + copy  | dispatch-encoding/IR-count (per-hop opcodes, ~90/slot) + the per-message heap-copy path -- NOT a per-slot sched/spawn lever (localised 2026-06-14: spawn-prologue already paid by the X-reg right-size; per-slot overhead is amortised ~90x and measured nil on single-thread ring) |
+| dist small | async RTT path   | NOT the encode/copy allocations (measured: erly `send_into` + reused read buffer = 1.47x both, no move). The residual is the async round-trip: oneshot channel-hop + `select!` driver loop + read/write syscall count. Straddles the bar (1.18x-1.77x, median ~1.46x), host-noise-limited; the remaining lever is erly-side async RTT. |
 
 ### What was NOT measured (honest gaps)
 

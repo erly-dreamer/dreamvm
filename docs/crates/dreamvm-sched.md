@@ -1434,6 +1434,27 @@ measurements until that harness lands and records a baseline.
 - Spawn throughput (target): from the `ring.beam` acceptance workload.
 - GC trigger latency: see `dreamvm-gc` performance budget.
 
+### ring localisation note (2026-06-14): per-slot overhead is amortised
+
+A profiling pass found that the `ring` workload runs **~50-90 token hops
+per `run_one` slot** (the 4000-reduction budget lets each process run
+many `receive`/`send`/tail-call cycles before yielding):
+`ring(100,1000)` = 100 000 hops drained in 1 103 slots. Consequence: the
+per-slot scheduler overhead this budget targets (the `ProcessBifCtx`
+rebuild, the trace/profile hooks, the heap arena bracket) is divided
+across ~90 hops and is **not** ring's bottleneck. An interleaved A/B
+that cached the two per-slot `RwLock<Arc<_>>` reads (`init_args` +
+dispatch table) behind a generation counter and gated the unconditional
+`system_profile` emits behind an `AtomicBool` moved single-thread
+`ring(2000,2000)` by +0.4% (within noise) and was reverted under the
+"keep only what helps" discipline. ring's per-hop cost lives in the
+dispatch loop (`dreamvm-interp`) and the per-message heap copy
+(`dreamvm-gc`/`dreamvm-term`), not in sched/process spawn-or-hand-off
+code. See `docs/process/perf-bar-current-2026-06-14.md`
+("ring lever localisation"). The per-slot `RwLock` reads remain a real
+(if currently immaterial) N>1 contention point; revisit them only with a
+multi-scheduler contention measurement, not a single-thread perf goal.
+
 ## Runtime stance
 
 The dispatch core is synchronous: `run_one` drives the interpreter for a

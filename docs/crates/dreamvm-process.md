@@ -400,6 +400,22 @@ Exit signal semantics cited from OTP source:
 - Exit / signal delivery: O(|links| + |monitors|) per process;
   acceptable for BEAM-scale link fan-out.
 
+### per-message delivery cost note (2026-06-14)
+
+A profiling pass on the `ring` workload (the Gate-2 scheduler/spawn
+residual) examined `Process::push_with_token` / the `send` path, which
+runs once per message (~50-90 per scheduler slot in ring). Findings:
+the empty collections in `Process::new` (links/monitors/dictionary maps)
+already allocate nothing until first use (Rust std `HashMap`/`BTreeSet`/
+`VecDeque` are lazy), so there is no eager-allocation lever left here
+after the X-register right-size; the `mailbox_tokens` parallel queue
+pushes a 64 B `Option<SeqTraceToken>` per message, but at steady-state
+depth ~1 that push_back/pop_front pair measured ~1.4 ns/op (boxing it to
+8 B saves ~0.2 ns/op = ~0.2% of ring -- not worth the cross-crate API
+churn). The dominant per-message cost is `Term::copy_into`
+(`dreamvm-gc`/`dreamvm-term`), not the process-crate bookkeeping. See
+`docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation").
+
 ## Test strategy
 
 - **Constructed-input tests** in `src/`:

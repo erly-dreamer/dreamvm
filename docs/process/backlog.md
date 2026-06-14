@@ -90,6 +90,29 @@ Per `docs/stewardship/scope-and-completeness.md`:
   scheduler thread detects `process_count > 2` (evidence push-rebalance fired),
   and the main thread stops all threads only after that signal -- with a 20s
   wall-clock deadline as hang-guard only. Confirmed 15/15 green after fix.
+- **ring's Gate-2 residual is NOT a per-slot sched/spawn lever -- localised
+  + closed for the substrate lanes (2026-06-14).** A `dreamvm-sched` +
+  `dreamvm-process` profiling pass measured that `ring` runs ~50-90 token
+  hops per `run_one` slot (4000-reduction budget; `ring(100,1000)` =
+  100 000 hops in 1 103 slots), so all per-slot overhead (the
+  `ProcessBifCtx` rebuild's ~15 `Arc` clones + 2 `RwLock<Arc<_>>` reads,
+  the trace/profile hooks, the heap-arena bracket) is amortised ~90x and
+  is immaterial. Built + measured two candidate per-slot reductions (a
+  generation-guarded snapshot cache for the `init_args`/dispatch-table
+  RwLock reads; an `AtomicBool` fast-path gate for the unconditional
+  `system_profile` emits): interleaved A/B (21 reps each) moved
+  single-thread `ring(2000,2000)` by +0.4% (noise) -- **reverted** under
+  "keep only what helps". Also confirmed the empty per-spawn collections
+  already allocate nothing (Rust std lazy), and the `mailbox_tokens`
+  64 B-`Option`-per-message queue costs ~1.4 ns/op (boxing saves ~0.2%).
+  **Lever redirected:** ring's per-hop cost is the dispatch loop
+  (`dreamvm-interp`, the ADR-0018 dispatch-encoding/IR-count lever) + the
+  per-message `Term::copy_into` (`dreamvm-gc`/`dreamvm-term`), the same
+  layers that bound fib/sieve -- not a distinct substrate lever. The
+  per-slot `RwLock` reads stay a real N>1 contention point; revisit only
+  with a multi-scheduler contention measurement. See
+  `docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation")
+  + `docs/crates/dreamvm-sched.md` / `dreamvm-process.md`.
 
 ## GC + reduction model (K3 cluster)
 
