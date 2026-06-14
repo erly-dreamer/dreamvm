@@ -311,7 +311,32 @@ cross-core parallelism that would close the `+S 32` gap is the documented
 post-R6 migration follow-on -- working parallelism does NOT yet bring saturation
 toward 1.5x. The synchronous pingpong floor PASSES at `+S 32` (~1.0x, 0 errors,
 0 panics) -- it is latency-bound, so single-vs-multi-scheduler does not matter
-there. See the Class-1 section below +
+there.
+
+**Spawn-placement balancing lane (M6, 2026-06-14): the safe cross-core
+increment did NOT pan out for serving -- inherited-socket hazard, daemon stays
+static.** Root cause of the non-scaling re-confirmed: static spawn placement
+(every per-connection handler stays on the acceptor's scheduler). The hoped-for
+safe fix was OTP's emigrate-at-enqueue (`select_enqueue_run_queue` ->
+`erts_check_emigration_need`, `erl_process.c:6660`) applied to a child's FIRST
+enqueue, on the premise that a never-run child owns no I/O. **MEASURED FALSE for
+serving:** ThousandIsland hands the freshly-accepted connection SOCKET to the
+handler it spawns, so re-homing that child severs the socket -- at `+S 32` the WS
+upgrade never completes (placement-ON => 4/4 clients error, 0 roundtrips;
+placement-OFF => 0 errors, serves). Same async-I/O-migration hazard as
+steal-on-idle, surfacing at spawn time. So the M6 **mechanism** landed +
+proven-to-spread (`tests/spawn_placement_balancing.rs`: fixture children fan out
+across schedulers, routing coherent, no loss) but the **daemon keeps it OFF**;
+the `+S 32` saturation number is UNCHANGED at ~56x (DREAM stays ~1833 rt/s).
+Making spawn-placement safe for serving needs the inherited socket resource to
+migrate WITH the process -- the same deep work as mid-flight I/O migration (the
+sequenced R6 plan in `docs/crates/dreamvm-sched.md`). The lane's honest ceiling
+is unchanged: even perfect parallelism recovers DREAM toward the ~26x per-thread
+floor (C BEAM itself scales only ~2.2x on this workload), so it is
+scaling-hygiene + not-widening, not Gate-2 closure. **Rig note:** the slot's
+acceptance `_build` was found stale (LiveView/Bandit deps un-compiled for prod,
+breaking the WS upgrade on BOTH VMs); `mix compile` in `acceptance/phoenix_app`
+restored it before these measurements. See the Class-1 section below +
 `perf-phoenix-liveview-load-2026-06-14.md` (scheduler-confound section + the two
 new blockers). ADR 0018 is right that the application workloads (not fib) are
 the gate; the finding is that those application workloads do NOT yet clear the

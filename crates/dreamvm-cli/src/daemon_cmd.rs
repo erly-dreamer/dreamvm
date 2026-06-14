@@ -4478,6 +4478,32 @@ async fn drive_scheduler_until_signal(
     for s in set_schedulers.iter_mut() {
         s.set_steal_enabled(false);
     }
+    // Multi-scheduler M6 spawn-placement balancing is held OFF on the serving
+    // daemon -- the SAME async-I/O-migration hazard that keeps steal-on-idle off
+    // (above), surfacing at spawn time. The hoped-for safe increment was to
+    // distribute freshly-spawned children across schedulers at their first
+    // enqueue (OTP's emigrate-at-enqueue, `select_enqueue_run_queue` ->
+    // `erts_check_emigration_need`, `erl_process.c:6660`), on the assumption that
+    // a never-run child owns no I/O and so re-homes cleanly. That assumption is
+    // FALSE for the serving connection-handler pattern: ThousandIsland's acceptor
+    // hands the freshly-accepted CONNECTION SOCKET to the handler process it
+    // spawns, so that child is NOT pristine -- it carries a socket resource whose
+    // reactor registration is bound to the acceptor's scheduler. Re-homing it
+    // severs the socket, and the WS upgrade never completes (MEASURED 2026-06-14:
+    // `+S 32` placement-ON => 4/4 clients error, 0 roundtrips; placement-OFF =>
+    // 0 errors, serves correctly). So the daemon keeps STATIC placement: a child
+    // stays on the scheduler it spawned on, routing kept coherent by the
+    // spawn-time override publish in `drain_spawn_intents`. The M6 mechanism is
+    // compiled + proven to spread load by `tests/spawn_placement_balancing.rs`
+    // (a real `SchedulerSet`, fixture children fan out across schedulers), but it
+    // is only safe for workloads whose spawned children own no inherited I/O;
+    // making it safe for serving needs the socket resource to migrate WITH the
+    // process -- the same deep migration work as mid-flight steal-on-idle (ADR
+    // 0014 "After R6"; see `docs/crates/dreamvm-sched.md` the M6 + R6 plan). Inert
+    // at N=1 regardless (no sibling outbox).
+    for s in set_schedulers.iter_mut() {
+        s.set_spawn_placement_enabled(false);
+    }
     let mut scheduler = set_schedulers.remove(0); // primary = index 0
     let siblings: Vec<Scheduler> = set_schedulers; // the remaining N-1 (empty at N=1)
 

@@ -2658,15 +2658,66 @@ impl Scheduler {
         // process stays put unless explicitly migrated, and every scheduler
         // resolves its owner correctly.
         //
-        // Distribution across cores (re-homing spawn bursts onto idle siblings)
-        // is the documented follow-on; it requires migrating a mid-flight process
-        // coherently, which is the larger R6 migration work. Correctness first:
-        // a process that stays where it spawned with coherent routing serves
-        // correctly; spreading it is an optimisation. Inert at N=1 (no outbox,
-        // so `cross_sched_home` is `None` and nothing is published).
+        // Distribution across cores: multi-scheduler M6 spawn-placement balancing.
+        // A BEAM `spawn` creates its child on THIS scheduler; static placement
+        // (the M3 default) keeps it here, which piles every per-connection handler
+        // of an accept-on-one-scheduler serving workload onto the acceptor's
+        // scheduler while the other N-1 sit idle (DREAM does not scale with cores
+        // on the Phoenix/ThousandIsland saturation workload). OTP balances at the
+        // SAME point: `select_enqueue_run_queue` calls `erts_check_emigration_need`
+        // on every enqueue (incl. a fresh process's first), emigrating an unbound
+        // process toward a less-loaded run queue (`erl_process.c:6660`). M6 applies
+        // that emigrate-at-first-enqueue to DREAM.
+        //
+        // A freshly-spawned child has run ZERO instructions, so it holds no trap
+        // future and no in-flight async I/O of its OWN -- the record-move that
+        // re-homes it carries no scheduler-bound execution state. This makes M6
+        // safe + load-spreading for workloads whose spawned children inherit no
+        // I/O resource (the ring/spawn/compute trees). It is NOT safe for the
+        // SERVING connection-handler, though: ThousandIsland hands the accepted
+        // connection SOCKET to the handler it spawns, so that "fresh" child DOES
+        // carry a socket resource bound to the acceptor's scheduler -- re-homing it
+        // severs the socket and the connection stalls (measured at `+S 32`). So
+        // the serving daemon keeps M6 OFF (`daemon_cmd.rs`); enabling it is for
+        // resource-free spawn workloads only, until the inherited socket resource
+        // can migrate with the process (the sequenced R6 plan, ADR 0014 "After
+        // R6"). This is the same async-I/O-migration hazard that keeps the daemon's
+        // steal-on-idle trigger off, surfacing at spawn time.
+        //
+        // When placement is OFF (default / N=1 / the daemon) the child stays local,
+        // and we
+        // publish `child -> my_home` so the pure `pid.id() % N` resolver agrees
+        // with where it actually lives (the M3 residency-coherence fix). When ON,
+        // each fresh child is re-homed round-robin across the N schedulers; a child
+        // routed to a sibling is packed + handed off here (its first slot runs on
+        // the sibling), spreading the burst across cores. A child whose round-robin
+        // target IS this scheduler stays put (the local override publish). Inert at
+        // N=1 (no outbox -> `cross_sched_home` is `None`).
         if let Some(my_home) = self.table.cross_sched_home() {
-            for child in &freshly_spawned {
-                self.env.migration_override.set(child.clone(), my_home);
+            let n = self.scheduler_count() as usize;
+            for child in std::mem::take(&mut freshly_spawned) {
+                let target = if self.spawn_placement_enabled && n > 1 {
+                    let t = (self.spawn_placement_cursor % n as u64) as usize;
+                    self.spawn_placement_cursor = self.spawn_placement_cursor.wrapping_add(1);
+                    t
+                } else {
+                    my_home
+                };
+                if target == my_home {
+                    // Stays local: keep routing coherent with actual residency.
+                    self.env.migration_override.set(child.clone(), my_home);
+                } else {
+                    // Re-home to a sibling. `pack_and_route_migration` packs the
+                    // (pristine) records and routes the handoff; it declines + keeps
+                    // local for an ineligible child (a system process is
+                    // `!is_migratable`), restoring the run-queue token. A declined
+                    // child is left with NO override entry, so the pure resolver
+                    // would name `pid.id() % N` -- possibly wrong. Publish the local
+                    // override FIRST so a decline leaves coherent routing; the
+                    // successful handoff path overwrites it with the sibling home.
+                    self.env.migration_override.set(child.clone(), my_home);
+                    self.pack_and_route_migration(DreamPid::new(child), target, true);
+                }
             }
         }
 

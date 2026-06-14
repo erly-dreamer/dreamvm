@@ -452,6 +452,31 @@ pub struct Scheduler {
     /// does not tear down the installed `steal` state, so it can be resumed.
     steal_enabled: bool,
 
+    /// Whether freshly-spawned children are distributed across sibling schedulers
+    /// at their first enqueue (multi-scheduler M6 spawn-placement balancing).
+    ///
+    /// `false` by default so N=1 and every existing test stays byte-identical: a
+    /// child spawned on scheduler `k` runs on `k` (static placement). The serving
+    /// daemon turns it ON via [`Self::set_spawn_placement_enabled`] so the
+    /// per-connection handler processes a BEAM `spawn` creates spread across the N
+    /// cores instead of piling onto the acceptor's scheduler. This is OTP's
+    /// emigrate-at-enqueue (`select_enqueue_run_queue` ->
+    /// `erts_check_emigration_need`, `erl_process.c:6660`) applied to a child's
+    /// FIRST enqueue. Safe because a fresh child has run zero instructions: it owns
+    /// no port, holds no trap future, has no in-flight async I/O -- so the
+    /// `MigratableProcess` record-move that re-homes it carries no scheduler-bound
+    /// I/O state (the hazard that keeps mid-flight steal-on-idle off the daemon).
+    spawn_placement_enabled: bool,
+
+    /// Round-robin cursor for spawn-placement balancing (multi-scheduler M6).
+    ///
+    /// Advanced once per freshly-spawned child that is a placement candidate, so a
+    /// spawn burst from one scheduler fans its children out evenly across the N
+    /// homes (`cursor % N`). Seeded from this scheduler's home so two schedulers
+    /// spawning concurrently start their fan-out at different siblings. A plain
+    /// `u64` (single-owner, mutated only on this scheduler's thread).
+    spawn_placement_cursor: u64,
+
     /// Per-scheduler microstate-accounting accumulator (observability: msacc).
     ///
     /// Buckets this scheduler's slot-state nanoseconds (`emulator` / `gc` /
@@ -613,6 +638,8 @@ impl Scheduler {
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
             steal_enabled: true,
+            spawn_placement_enabled: false,
+            spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
         }
@@ -668,6 +695,10 @@ impl Scheduler {
             // (it needs every sibling's stealers + notifies first).
             steal: None,
             steal_enabled: true,
+            spawn_placement_enabled: false,
+            // Seed the fan-out cursor from this sibling's home so concurrent
+            // spawn bursts on different schedulers start at different siblings.
+            spawn_placement_cursor: id.get() as u64,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
         }
@@ -1289,6 +1320,20 @@ impl Scheduler {
     /// effect at N=1 (the probe is already inert there).
     pub fn set_steal_enabled(&mut self, enabled: bool) {
         self.steal_enabled = enabled;
+    }
+
+    /// Enable or disable spawn-placement balancing (multi-scheduler M6). When
+    /// enabled (the serving daemon turns it on at N>1), a freshly-spawned child is
+    /// distributed round-robin across the N sibling schedulers at its first
+    /// enqueue, spreading a spawn burst across cores. When disabled (the default),
+    /// every child stays on the scheduler it spawned on (static placement) -- so
+    /// N=1 and every existing test is byte-identical. Distinct from
+    /// [`Self::set_steal_enabled`]: this re-homes ONLY never-run children (no
+    /// in-flight I/O to lose), whereas steal-on-idle migrates mid-flight processes
+    /// (held off the daemon by the async-I/O hazard). A no-op effect at N=1 (no
+    /// sibling outbox -> `resolve_home` is `None` and the placement pass is inert).
+    pub fn set_spawn_placement_enabled(&mut self, enabled: bool) {
+        self.spawn_placement_enabled = enabled;
     }
 
     /// Whether this scheduler's cross-scheduler inbox is currently empty

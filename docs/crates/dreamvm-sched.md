@@ -483,6 +483,67 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     (`producer_consumer_redistributes_under_push_rebalance`) un-ignored + GREEN; the
     balanced fixture + the M2/M3 regressions stay green; `loom_migration.rs`
     #1/#6/#override still pass.
+- **Spawn-placement balancing (multi-scheduler M6) -- mechanism LANDED, daemon
+  OFF (the async-I/O hazard, measured).** The cross-core load-distribution
+  increment for the SERVING workload, where M2/M5 do not help: a
+  Phoenix/ThousandIsland endpoint accepts every connection on one scheduler and
+  spawns a handler process per connection, so static placement (M3) piles all
+  per-connection work onto the acceptor's scheduler while the other N-1 sit idle
+  -- DREAM does not scale with cores under saturation. M6 distributes a
+  freshly-spawned child round-robin across the N schedulers at its FIRST enqueue,
+  which is exactly where OTP balances: `select_enqueue_run_queue` calls
+  `erts_check_emigration_need` on every enqueue (incl. a new process's first),
+  emigrating an unbound process toward a less-loaded run queue
+  (`erl_process.c:6660`; the initial placement in `erl_create_process` is the
+  parent's run queue via `erts_get_runq_proc`, `erl_process.c:12527`, then
+  balanced at enqueue).
+  - **Mechanism.** `Scheduler::spawn_placement_enabled` (default `false`) +
+    `spawn_placement_cursor` (seeded from home). In `drain_spawn_intents`, after
+    every fresh child has its `Task`, each child's target home is chosen
+    round-robin (`cursor % N`); a child whose target is a sibling is packed +
+    routed via the M1 `pack_and_route_migration(child, target, publish_override =
+    true)` (a fresh child has run no slot, so the record-move is the cheapest
+    empty-state migration); a child that stays local gets the `child -> my_home`
+    override (M3 residency coherence). `Scheduler::set_spawn_placement_enabled`
+    is the control. Inert at N=1 (no outbox -> `cross_sched_home` is `None`).
+  - **Proven to spread.** `tests/spawn_placement_balancing.rs` drives the real
+    `fairness_spawn_burst.beam` (one parent spawning `K=32` children) through a
+    real `SchedulerSet` with M6 ON and steal OFF, asserting the children land on
+    MULTIPLE schedulers, every resident child resolves to its real home via the
+    override directory (routing coherent, no drop), and no child is lost.
+  - **DAEMON KEEPS IT OFF -- the inherited-socket hazard (measured 2026-06-14).**
+    The "fresh child owns no I/O" premise is FALSE for the serving
+    connection-handler: ThousandIsland hands the freshly-accepted CONNECTION
+    SOCKET to the handler process it spawns, so that child carries a socket
+    resource whose reactor registration is bound to the acceptor's scheduler.
+    Re-homing it severs the socket and the WS upgrade never completes. Measured at
+    `+S 32` on the Phoenix load rig: **placement-ON => every client errors, 0
+    roundtrips; placement-OFF => 0 errors, serves correctly.** This is the SAME
+    async-I/O-migration hazard that keeps steal-on-idle off the daemon
+    (`daemon_cmd.rs`), surfacing at spawn time because the socket is inherited at
+    spawn. So `drive_scheduler_until_signal` calls
+    `set_spawn_placement_enabled(false)` alongside `set_steal_enabled(false)`:
+    the daemon keeps static placement (a child stays where it spawned, routing
+    coherent via the spawn-time override), which serves at every `+S`.
+  - **The sequenced R6 cross-core plan (the honest ceiling).** (1) *spawn-time
+    distribution for resource-free children* -- LANDED as the M6 mechanism;
+    safe + load-spreading for workloads whose spawned children inherit no I/O
+    (the ring/spawn/compute trees), unsafe for inherited-socket serving children.
+    (2) *socket-resource migration* -- the next increment: to re-home a serving
+    handler the inherited socket resource (and its reactor registration) must
+    move WITH the process to the destination scheduler's tokio context, so the
+    accept/recv future is re-pollable there. This is the same deep work as (3).
+    (3) *mid-flight migration preserving async I/O* -- re-homing a `TrapWaiting`
+    process (steal-on-idle for serving): its trap future was `handle.spawn`ed and
+    is polled only by its current scheduler (ADR 0014 invariant #5, "trap futures
+    never cross schedulers"); migrating it loses that future. Both (2) and (3)
+    need the reactor-registration-follows-the-process primitive. **Ceiling
+    (honest):** even perfect cross-core parallelism recovers DREAM only toward the
+    ~26x-per-thread dispatch floor under saturation, NOT to 1.5x, because C BEAM
+    itself scales only ~2.2x on this workload (DREAM 1833 rt/s vs C BEAM ~102k at
+    `+S 32`; the ~56x widening past the ~26x `+S 1` floor is the non-scaling this
+    lane targets). This lane is scaling-hygiene + not-widening, not Gate-2 closure
+    (the dispatch cliff is the dominant lever, escalated separately).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

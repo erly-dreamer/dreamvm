@@ -100,6 +100,27 @@ Per `docs/stewardship/scope-and-completeness.md`:
   migration-FIFO-flush loom harness. Per ADR 0014 this is the H6
   port-migration follow-on (ports also pin to their owner scheduler until
   it lands). See `multi-scheduler-runtime.md` "After R6".
+  - **Spawn-placement balancing (M6) attempted 2026-06-14 -- mechanism
+    landed, daemon OFF; the cheap-increment hypothesis FAILED for serving.**
+    The hoped-for shortcut was to distribute freshly-spawned children across
+    schedulers at their first enqueue (OTP's emigrate-at-enqueue,
+    `erts_check_emigration_need`), on the premise that a never-run child owns
+    no I/O and so re-homes safely -- sidestepping mid-flight migration. The
+    mechanism is built (`Scheduler::set_spawn_placement_enabled` +
+    round-robin in `drain_spawn_intents`) and proven to spread load
+    (`tests/spawn_placement_balancing.rs`), but it does NOT help serving: a
+    ThousandIsland handler is spawned WITH the accepted connection socket, so
+    re-homing it severs the socket (MEASURED `+S 32`: placement-ON => clients
+    error, 0 roundtrips; OFF => 0 errors). The daemon therefore keeps M6 OFF
+    (`set_spawn_placement_enabled(false)` next to `set_steal_enabled(false)`),
+    saturation stays ~56x. M6 IS a usable load-spreader for workloads whose
+    spawned children inherit no I/O (ring/spawn/compute trees). To unlock
+    serving it needs (next increment) the inherited socket RESOURCE +
+    reactor-registration to migrate with the process to the destination
+    scheduler's tokio context -- the same primitive the mid-flight piece
+    needs. So the sequenced lever is: socket-resource-migration (re-pollable
+    on any scheduler) THEN re-enable both spawn-placement + steal in the
+    daemon.
 - **Per-seam loom harnesses (ADR 0014 DoD).** The harnesses named in the
   design's "loom concurrency-test DoD" (work-stealing deque integration,
   `DistInboxRouter` sharding, `PortTable` notify race,
