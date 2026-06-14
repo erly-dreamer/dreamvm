@@ -35,5 +35,5 @@ pub mod client;
 mod drive;
 
 pub use blocking_error::BlockingError;
-pub use client::{BlockingClient, DEFAULT_RPC_TIMEOUT};
+pub use client::{BlockingClient, DEFAULT_RPC_TIMEOUT, RunRpcError};
 pub use drive::{DriveError, drive};

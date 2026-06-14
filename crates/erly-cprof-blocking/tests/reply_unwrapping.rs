@@ -10,6 +10,7 @@
 //! - `start` returns `{badrpc, _}` -> `BadRpc`.
 //! - `stop` returns integer -> `Ok(count)`.
 //! - `restart` returns integer -> `Ok(count)`.
+//! - `restart` returns non-integer -> `UnexpectedReply`.
 //! - `analyse` returns valid `{AllCallCount, ModList}` -> `CprofAnalysis`.
 //! - `analyse` returns valid `{Mod, ModCallCount, FuncList}` -> `CprofAnalysis`.
 //! - `analyse` returns non-tuple -> `UnexpectedReply`.
@@ -18,6 +19,7 @@
 //! - `analyse_limit` and `analyse_module` happy paths.
 //! - `sample` happy flow: start(count) + sleep(ok) + analyse + stop(count).
 //! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `sample` start returns `{badrpc, _}` -> `BadRpc` with cleanup.
 //! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
 //! - `sample` stop fails after successful analyse -> stop error discarded,
 //!   analyse Ok returned.
@@ -159,6 +161,22 @@ fn restart_integer_reply_returns_count() {
     let (mut live, _sent) = build_live(vec![Term::SmallInteger(5)]);
     let result = live.restart();
     assert!(matches!(result, Ok(5)), "expected Ok(5), got {result:?}");
+}
+
+#[test]
+fn restart_atom_reply_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.restart().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:restart/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for restart, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +554,36 @@ fn sample_stop_cleanup_after_analyse_failure() {
 }
 
 #[test]
+fn sample_start_badrpc_still_attempts_cprof_stop() {
+    // cprof:start returns {badrpc, nodedown}. Since the start request
+    // reached the remote, sample still issues a cleanup cprof:stop before
+    // returning the BadRpc error.
+    let replies = vec![
+        badrpc(atom_term("nodedown")), // start reply
+        Term::SmallInteger(0),         // stop cleanup reply
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:start/0",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:start/0 in sample, got {err:?}"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        2,
+        "sample must attempt cleanup stop after start badrpc"
+    );
+}
+
+#[test]
 fn sample_sleep_badrpc_surfaces_typed_error() {
     // sample() sequence: start -> Ok(1), timer:sleep -> {badrpc, nodedown}.
     // Before this fix the Ok(_) arm swallowed the badrpc reply and
@@ -546,7 +594,7 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
         badrpc(atom_term("nodedown")), // timer:sleep badrpc
         Term::SmallInteger(1),         // stop count (cleanup still attempted)
     ];
-    let (mut live, _sent) = build_live(replies);
+    let (mut live, sent) = build_live(replies);
     let err = live
         .sample(&CprofScope::All, Duration::from_millis(1))
         .unwrap_err();
@@ -559,5 +607,10 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
             }
         ),
         "expected BadRpc for timer:sleep/1, got {err:?}"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        3,
+        "sample must attempt cleanup stop after sleep badrpc"
     );
 }

@@ -86,9 +86,11 @@ impl<A: Adapter> CprofClient<A> {
         self.0.rpc_timeout()
     }
 
-    /// Set the per-call RPC timeout. Tool builders tune this to their
-    /// deployment: a short timeout for interactive use, a longer one for
-    /// slow operations. Applies to every subsequent query on this client.
+    /// Set the default per-call RPC timeout. Tool builders tune this to
+    /// their deployment: a short timeout for interactive use, a longer
+    /// one for slow operations. Applies to fine-grained cprof calls and
+    /// the start/analyse/stop legs of [`CprofClient::sample`]. The
+    /// sample `timer:sleep/1` leg uses its own window-aware timeout.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -210,12 +212,16 @@ impl<A: Adapter> CprofClient<A> {
     ///
     /// If an error occurs after `start` has been sent (during the reply
     /// wait, reply decode, sleep, or analyse), `cprof:stop` is still
-    /// attempted before the error is returned. This covers:
-    /// - Transport failures (`NodeDown`, `RpcTimeout`) after `start`'s
-    ///   message reached the remote: the remote may have installed
-    ///   breakpoints before the failure, so a best-effort stop is sent.
+    /// attempted before the error is returned. If the shared RPC client
+    /// has already observed `NodeDown`, that cleanup attempt returns the
+    /// cached closed-state error without sending another message. This
+    /// covers:
+    /// - Failures after `start`'s message reached the adapter
+    ///   (`NodeDown`, `RpcTimeout`, or `Adapter` from polling / response
+    ///   traffic): the remote may have installed breakpoints before the
+    ///   failure, so best-effort stop is attempted.
     /// - Reply decode failures: `stop` is attempted as with the above.
-    /// - Adapter send failures (`Adapter` error): the `start` message
+    /// - Initial adapter send failures (`Adapter` error): the `start` message
     ///   never reached the remote, so no cleanup is needed.
     ///
     /// If the stop call itself also fails, the first error is returned.
@@ -239,26 +245,21 @@ impl<A: Adapter> CprofClient<A> {
         // must attempt cprof:stop to avoid leaving breakpoints installed.
         let start_env = encode_start_call(scope)?;
         let start_label = start_env.label;
-        let start_reply = match self.0.run_rpc(start_env) {
+        let start_reply = match self.0.run_rpc_observing_send(start_env) {
             Ok(reply) => reply,
             Err(e) => {
-                // `NodeDown` and `RpcTimeout` mean the start message was
-                // sent (send succeeded) and the remote may have installed
-                // breakpoints before the transport failure. Attempt a
-                // best-effort stop to avoid leaving breakpoints installed
-                // on the remote BEAM.
-                //
-                // `Adapter` errors come from a failed `send` call itself:
-                // the message never reached the remote, so no breakpoints
-                // were installed and no cleanup is needed.
+                // If the start request reached the adapter, the remote may
+                // have installed breakpoints before the failure. Attempt a
+                // best-effort stop to avoid leaving breakpoints installed.
+                // Local send failures do not need cleanup because no remote
+                // state could have changed.
                 //
                 // OTP: `cprof:start/*` installs breakpoints as soon as the
                 // BIF executes on the remote; they persist until
                 // `cprof:stop/0` or BEAM restart.
-                if matches!(
-                    e,
-                    CprofClientError::NodeDown { .. } | CprofClientError::RpcTimeout { .. }
-                ) {
+                let request_sent = e.request_sent();
+                let e = e.into_error();
+                if request_sent {
                     let _ = self.0.run_rpc(encode_stop_call());
                 }
                 return Err(e);
@@ -400,7 +401,8 @@ fn decode_analyse_reply(
 ///
 /// The remote blocks for `duration`; the deadline must include it on top
 /// of the base envelope budget, otherwise any window above 5s would always
-/// trip `RpcTimeout`.
+/// trip `RpcTimeout`. This intentionally uses the crate default base rather
+/// than the client's configured default RPC timeout.
 pub fn sample_sleep_timeout(duration: Duration) -> Duration {
     DEFAULT_RPC_TIMEOUT + duration
 }

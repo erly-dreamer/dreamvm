@@ -91,9 +91,26 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     pub fn close(self);
     pub fn run_rpc(&mut self, RpcEnvelope) -> Result<Term, E>;
     pub fn run_rpc_with_timeout(&mut self, RpcEnvelope, Duration) -> Result<Term, E>;
+    pub fn run_rpc_observing_send(
+        &mut self,
+        RpcEnvelope,
+    ) -> Result<Term, RunRpcError<E>>;
+    pub fn run_rpc_with_timeout_observing_send(
+        &mut self,
+        RpcEnvelope,
+        Duration,
+    ) -> Result<Term, RunRpcError<E>>;
 }
 
 pub const DEFAULT_RPC_TIMEOUT: Duration; // 5s
+
+pub struct RunRpcError<E> { ... }
+
+impl<E> RunRpcError<E> {
+    pub fn request_sent(&self) -> bool;
+    pub fn into_error(self) -> E;
+    pub fn error(&self) -> &E;
+}
 
 pub trait BlockingError: Sized {
     fn from_connect(err: DistBlockingError) -> Self;
@@ -109,6 +126,12 @@ through the adapter, and block (up to the configured deadline) for the
 correlated reply via `drive`. Drive failures are mapped through the
 `BlockingError` constructors so each wrapper keeps its own typed error
 identity while the transport plumbing lives here.
+
+The `run_rpc_*_observing_send` variants return the same wrapper error
+inside `RunRpcError`, plus a `request_sent` flag. Lifecycle wrappers use
+that flag to decide whether remote cleanup may be required: a failed
+initial `send` is local, but timeout, node-down, and adapter failures
+after the initial send mean the remote may have observed the request.
 
 The per-call timeout lives on the client and is configurable via
 `set_rpc_timeout`; `run_rpc_with_timeout` accepts a per-call override for
@@ -169,6 +192,8 @@ out-of-domain above.
 - [x] `DriveError` preserves the typed adapter error (no stringify).
 - [x] `BlockingClient<A, E>` hosts the shared client struct, lifecycle,
   and `run_rpc` / `run_rpc_with_timeout` plumbing.
+- [x] `RunRpcError<E>` and the observing-send methods expose whether the
+  initial request was sent for lifecycle cleanup decisions.
 - [x] `BlockingError` trait with five constructors; 17 `-blocking` wrapper
   crates implement it.
 - [x] Unit tests cover all four exit paths (reply, timeout, node-down,

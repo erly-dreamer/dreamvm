@@ -9,6 +9,7 @@
 //!   for a subsequent `start` call.
 //! - `sample(Duration::ZERO)` short-circuits without sending any RPC.
 //! - `channel_close_after_send` -> `NodeDown`.
+//! - `sample` sleep channel close -> `NodeDown`, with no analyse.
 //! - `failing` adapter -> `Adapter`.
 //! - `peer()` roundtrip.
 
@@ -17,9 +18,49 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
-use erly_erldist::DistMessage;
+use erly_erldist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_otp_harness::mock::{MockAdapter, MockWaker, atom_term, mock_peer_info, mock_rpc};
+
+#[derive(Debug)]
+struct PollBoom;
+
+impl std::fmt::Display for PollBoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("poll failure")
+    }
+}
+
+impl std::error::Error for PollBoom {}
+
+struct PollFailsAfterSend {
+    sent: Arc<Mutex<Vec<DistMessage>>>,
+}
+
+impl PollFailsAfterSend {
+    fn new() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        (Self { sent: sent.clone() }, sent)
+    }
+}
+
+impl Adapter for PollFailsAfterSend {
+    type Error = PollBoom;
+    type Waker = MockWaker;
+
+    fn waker(&self) -> Self::Waker {
+        MockWaker
+    }
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        self.sent.lock().unwrap().push(msg);
+        Ok(())
+    }
+
+    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+        Err(PollBoom)
+    }
+}
 
 fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
@@ -398,6 +439,66 @@ fn sample_rpc_timeout_on_start_still_attempts_cprof_stop() {
         ("cprof", "stop"),
         "second send must be the cleanup cprof:stop attempt"
     );
+}
+
+/// When the remote closes during the timer:sleep leg, sample returns
+/// NodeDown and does not run analyse. Cleanup is still requested by sample,
+/// but the shared RPC client suppresses new sends once it has observed
+/// NodeDown on the connection.
+#[test]
+fn sample_nodedown_on_sleep_does_not_analyse() {
+    let (adapter, sent) = MockAdapter::replies_then_drop(vec![Term::SmallInteger(1)]);
+    let mut live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+
+    assert!(
+        matches!(result, Err(CprofClientError::NodeDown { .. })),
+        "expected NodeDown from timer:sleep, got {result:?}"
+    );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected start + timer:sleep sends before close, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("timer", "sleep"));
+}
+
+/// If the start request is sent and the adapter fails while waiting for the
+/// reply, sample still attempts cprof:stop before returning the adapter error.
+#[test]
+fn sample_adapter_error_after_start_send_attempts_cprof_stop() {
+    let (adapter, sent) = PollFailsAfterSend::new();
+    let mut live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+
+    assert!(
+        matches!(result, Err(CprofClientError::Adapter(_))),
+        "expected Adapter from start poll failure, got {result:?}"
+    );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected start + cleanup stop sends, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("cprof", "stop"));
 }
 
 /// restart records a cprof:restart envelope.

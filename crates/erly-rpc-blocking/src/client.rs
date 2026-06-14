@@ -12,6 +12,52 @@ use erly_symbols::{NodeName, Pid};
 use crate::blocking_error::BlockingError;
 use crate::drive::{DriveError, drive};
 
+/// Error returned by the opt-in `run_rpc_*_observing_send` methods.
+///
+/// The wrapped error is the same per-crate error value that [`run_rpc`]
+/// would return. `request_sent` tells lifecycle wrappers whether the
+/// initial RPC message reached the adapter before the failure surfaced,
+/// which is the decision point for best-effort cleanup.
+///
+/// [`run_rpc`]: BlockingClient::run_rpc
+#[derive(Debug)]
+pub struct RunRpcError<E> {
+    error: E,
+    request_sent: bool,
+}
+
+impl<E> RunRpcError<E> {
+    fn before_send(error: E) -> Self {
+        Self {
+            error,
+            request_sent: false,
+        }
+    }
+
+    fn after_send(error: E) -> Self {
+        Self {
+            error,
+            request_sent: true,
+        }
+    }
+
+    /// Whether the initial RPC message was accepted by the adapter before
+    /// this error occurred.
+    pub fn request_sent(&self) -> bool {
+        self.request_sent
+    }
+
+    /// Consume the wrapper and return the original per-crate error.
+    pub fn into_error(self) -> E {
+        self.error
+    }
+
+    /// Borrow the original per-crate error.
+    pub fn error(&self) -> &E {
+        &self.error
+    }
+}
+
 /// The default per-call RPC round-trip deadline (5s) a freshly-built
 /// [`BlockingClient`] uses until [`BlockingClient::set_rpc_timeout`] overrides it.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,7 +177,8 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     /// [`rpc_timeout`](BlockingClient::rpc_timeout). Returns the raw reply
     /// [`Term`]; the wrapper's query method decodes it.
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
-        self.run_rpc_with_timeout(env, self.rpc_timeout)
+        self.run_rpc_observing_send(env)
+            .map_err(RunRpcError::into_error)
     }
 
     /// Drive one RPC round-trip with an explicit per-call `timeout`, overriding
@@ -139,6 +186,30 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     /// the operation (a `timer:sleep` leg, a long `analyze`) rather than the
     /// caller's general preference.
     pub fn run_rpc_with_timeout(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, E> {
+        self.run_rpc_with_timeout_observing_send(env, timeout)
+            .map_err(RunRpcError::into_error)
+    }
+
+    /// Drive one RPC round-trip with the client's configured
+    /// [`rpc_timeout`](BlockingClient::rpc_timeout), returning an error
+    /// wrapper that records whether the initial request was sent.
+    ///
+    /// Most wrappers should use [`BlockingClient::run_rpc`]. Lifecycle
+    /// wrappers that may need to clean up remote state after a partially
+    /// completed setup use this method to distinguish local send failure
+    /// from failures that occurred after the request reached the adapter.
+    pub fn run_rpc_observing_send(&mut self, env: RpcEnvelope) -> Result<Term, RunRpcError<E>> {
+        self.run_rpc_with_timeout_observing_send(env, self.rpc_timeout)
+    }
+
+    /// Drive one RPC round-trip with an explicit per-call `timeout`,
+    /// returning an error wrapper that records whether the initial request
+    /// was sent.
+    pub fn run_rpc_with_timeout_observing_send(
+        &mut self,
+        env: RpcEnvelope,
+        timeout: Duration,
+    ) -> Result<Term, RunRpcError<E>> {
         let RpcEnvelope {
             module,
             function,
@@ -151,7 +222,7 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
         // closed error and the consumer would see `Adapter(_)` for every
         // call after the first.
         if self.rpc.close_reason().is_some() {
-            return Err(E::from_node_down(label));
+            return Err(RunRpcError::before_send(E::from_node_down(label)));
         }
         let (pending_id, msg) = self.rpc.call(module, function, args);
         if let Err(e) = self.adapter.send(msg) {
@@ -170,12 +241,12 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
             // from the once-closed short-circuit above, which has already
             // observed `NodeDown` and has no fresh transport error to report.
             self.rpc.cancel(pending_id);
-            return Err(E::from_adapter(Box::new(e)));
+            return Err(RunRpcError::before_send(E::from_adapter(Box::new(e))));
         }
         drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
-            DriveError::Timeout => E::from_rpc_timeout(label),
-            DriveError::NodeDown => E::from_node_down(label),
-            DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
+            DriveError::Timeout => RunRpcError::after_send(E::from_rpc_timeout(label)),
+            DriveError::NodeDown => RunRpcError::after_send(E::from_node_down(label)),
+            DriveError::Adapter(e) => RunRpcError::after_send(E::from_adapter(Box::new(e))),
         })
     }
 }

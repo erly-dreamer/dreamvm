@@ -141,7 +141,8 @@ impl<A: Adapter> CprofClient<A> {
     pub fn stop(&mut self) -> Result<u64, CprofClientError>;
     pub fn restart(&mut self) -> Result<u64, CprofClientError>;
 
-    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method
+    // and the non-sleep legs of sample.
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
@@ -222,15 +223,20 @@ pub enum CprofClientError {
 1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
    Once a `start` request reaches the remote (i.e. the send succeeds),
    any subsequent failure attempts a best-effort `stop` to clear the
-   breakpoints the remote may have installed. Failures *before* the
-   send completes (encoding, `Adapter`) short-circuit without a stop
-   attempt because no breakpoints could have been installed. The
+   breakpoints the remote may have installed. If the shared RPC client
+   has already observed `NodeDown`, the cleanup attempt returns the cached
+   closed-state error without sending another message. Failures before the
+   initial send completes short-circuit without a stop attempt because no
+   breakpoints could have been installed. The
    post-start failure branches:
-   - *Transport failure on start reply (`NodeDown` / `RpcTimeout`):*
+   - *Start request failed before send completed (`Adapter`):* no message
+     reached the remote, so no cleanup is needed.
+   - *Start request was sent but the reply failed (`NodeDown`,
+     `RpcTimeout`, or `Adapter` from polling / response traffic):*
      the start message may have reached the remote and installed
      breakpoints before the failure. A best-effort `stop` is attempted
-     before returning the error. `Adapter` errors (send failed) are
-     excluded -- no message reached the remote.
+     before returning the error. If the connection is already closed, the
+     attempt is stopped by the shared RPC client's closed-state guard.
    - *Start reply decode fails:* `stop` is still attempted; the
      original error is returned.
    - *Analyse fails:* the analyse error is returned; `stop` is
@@ -253,7 +259,10 @@ pub enum CprofClientError {
    shapes; `Decode` fires for tuple shapes that fail parse.
 4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
    is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-
-   second window does not trip the baseline 5-second timeout.
+   second window does not trip the baseline 5-second timeout. This leg
+   intentionally does not use the client value from `set_rpc_timeout`;
+   that value covers fine-grained BIF methods and the start/analyse/stop
+   legs of `sample`.
 5. **Decode errors do not invalidate the connection.** A `Decode` or
    `UnexpectedReply` error ends the call but leaves `CprofClient`
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
@@ -320,16 +329,19 @@ pub enum CprofClientError {
     Module; start/2 Function; start/3 Mfa; stop; restart;
     analyse/0,1,2; sleep). Small/Integer boundary verified for limit
     and sleep args.
-  - `tests/lifecycle.rs`: mock-adapter sequencing -- start/analyse/stop
+  - `tests/lifecycle.rs`: mock-adapter sequencing: start/analyse/stop
     records three envelopes; sample records four (start, sleep,
     analyse, stop); drop sends nothing; decode error leaves connection
     usable; zero-duration sample short-circuits; channel close ->
     NodeDown; failing adapter -> Adapter; peer() roundtrip; restart
-    envelope; RpcTimeout on start step still attempts cleanup stop.
+    envelope; RpcTimeout on start step still attempts cleanup stop;
+    Adapter after start send attempts cleanup stop; NodeDown on sleep
+    does not run analyse.
   - `tests/reply_unwrapping.rs`: start/stop/restart integer/atom paths;
     analyse all-form/mod-form; analyse non-tuple/malformed-tuple;
     analyse_limit/analyse_module happy paths; sample happy flow;
-    zero-duration InvalidWindow; decode-then-start sequence.
+    zero-duration InvalidWindow; start/sleep badrpc cleanup;
+    decode-then-start sequence.
   - `src/error.rs` inline unit tests: per-variant display, From impls.
 - Real-OTP integration tests (`tests/realotp.rs`, `OtpFixture`
   self-skip when `epmd` / `erl` are absent):
@@ -382,11 +394,13 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Open questions
 
-1. **Should `sample` expose a configurable per-call timeout?** v0.1
-   uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep
-   step and `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer
-   with very large modules (slow `analyse`) or very tight latency
-   budgets may want to tune this. Same trigger as msacc-blocking and
+1. **Should `sample` expose a configurable sleep timeout base?** v0.1
+   uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step.
+   `set_rpc_timeout` tunes the fine-grained BIF methods and the
+   start/analyse/stop legs of `sample`, but not the sleep leg's
+   additional base budget. A consumer with very large modules (slow
+   `analyse`) or very tight latency budgets may want separate control
+   over these values. Same trigger as msacc-blocking and
    instrument-blocking: surfaces when a consumer hits the default.
 2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
    are deferred. If a consumer builds a multi-scope profiling harness,

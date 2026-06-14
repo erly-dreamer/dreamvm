@@ -96,6 +96,23 @@ fn adapter_send_failure_maps_to_from_adapter() {
 }
 
 #[test]
+fn observing_send_marks_send_failure_as_not_sent() {
+    let (adapter, _sent) = MockAdapter::failing();
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let err = client
+        .run_rpc_observing_send(call("erlang:node"))
+        .unwrap_err();
+
+    assert!(
+        !err.request_sent(),
+        "failed initial send must be marked not sent"
+    );
+    assert!(matches!(err.into_error(), TestError::Adapter(_)));
+}
+
+#[test]
 fn channel_close_before_reply_maps_to_node_down() {
     let (adapter, _sent) = MockAdapter::closing();
     let mut client: BlockingClient<MockAdapter, TestError> =
@@ -103,6 +120,29 @@ fn channel_close_before_reply_maps_to_node_down() {
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
         Err(TestError::NodeDown("erlang:node"))
+    ));
+}
+
+#[test]
+fn observing_send_marks_drive_failure_as_sent() {
+    let (adapter, _sent) = MockAdapter::ticking();
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let err = client
+        .run_rpc_with_timeout_observing_send(
+            call("erlang:node"),
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap_err();
+
+    assert!(
+        err.request_sent(),
+        "timeout after the initial send must be marked sent"
+    );
+    assert!(matches!(
+        err.into_error(),
+        TestError::RpcTimeout("erlang:node")
     ));
 }
 
