@@ -19,8 +19,10 @@ use erly_erldist::{
     HandshakeRole,
 };
 use erly_erldist_tls_tokio::{
-    ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsDistListenerNoEpmd,
-    TlsDistTokioError, TlsServerConfig, TlsServerMode, VerifyError, bind_without_epmd, connect_at,
+    ClientCertVerifier, ConfigError, TlsAcceptOptions, TlsClientMode, TlsConfig,
+    TlsDistListenerNoEpmd, TlsDistTokioError, TlsServerConfig, TlsServerMode, VerifyError,
+    bind_without_epmd, connect_at, tls_config_mutual_auth_from_pem_files,
+    tls_config_server_auth_from_pem_files, tls_server_config_server_auth_from_pem_files,
 };
 use erly_symbols::NodeName;
 
@@ -175,6 +177,65 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
 
 const COOKIE: &str = "test_cookie";
 
+fn unique_tmp_dir(label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("erly_tls_tokio_{label}_{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_pem_cert(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create cert pem");
+    writeln!(f, "-----BEGIN CERTIFICATE-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END CERTIFICATE-----").unwrap();
+}
+
+fn write_pem_key(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create key pem");
+    writeln!(f, "-----BEGIN PRIVATE KEY-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END PRIVATE KEY-----").unwrap();
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as usize;
+        let b1 = if i + 1 < bytes.len() {
+            bytes[i + 1] as usize
+        } else {
+            0
+        };
+        let b2 = if i + 2 < bytes.len() {
+            bytes[i + 2] as usize
+        } else {
+            0
+        };
+        result.push(CHARS[(b0 >> 2) & 0x3f] as char);
+        result.push(CHARS[((b0 << 4) | (b1 >> 4)) & 0x3f] as char);
+        result.push(if i + 1 < bytes.len() {
+            CHARS[((b1 << 2) | (b2 >> 6)) & 0x3f] as char
+        } else {
+            '='
+        });
+        result.push(if i + 2 < bytes.len() {
+            CHARS[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Full connect/accept helper
 // ---------------------------------------------------------------------------
@@ -242,6 +303,108 @@ async fn insecure_mode_connect_accept() {
 }
 
 #[tokio::test]
+async fn accept_with_timeout_returns_none_without_connection() {
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (_addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_millis(10))
+        .await
+        .expect("accept timeout returns Ok");
+    assert!(accepted.is_none(), "listener must time out with None");
+}
+
+#[tokio::test]
+async fn accept_with_timeout_returns_connection_before_deadline() {
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+
+    let server_handle = tokio::spawn(async move {
+        listener
+            .accept_with_timeout(Duration::from_secs(10))
+            .await
+            .expect("accept_with_timeout")
+    });
+
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+    };
+    let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect("connect_at");
+
+    let server_conn = server_handle.await.expect("server task panicked");
+    assert!(
+        server_conn.is_some(),
+        "connection must arrive before timeout"
+    );
+    drop(client_conn);
+}
+
+#[tokio::test]
+async fn accept_surfaces_corrupt_tls_handshake_bytes() {
+    use tokio::io::AsyncWriteExt;
+
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+    let mut raw = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("raw tcp connect");
+    raw.write_all(b"not a tls client hello")
+        .await
+        .expect("write corrupt bytes");
+    raw.shutdown().await.expect("shutdown raw tcp");
+
+    let err = server_handle
+        .await
+        .expect("server task panicked")
+        .expect_err("corrupt TLS bytes must fail accept");
+    assert!(
+        matches!(err, TlsDistTokioError::TlsHandshakeIo(_)),
+        "expected TLS handshake I/O error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn health_check_idle_connection_succeeds() {
+    let certs = generate_test_certs();
+    let (mut client_conn, mut server_conn) =
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
+
+    client_conn.health_check().await.expect("health_check");
+    let events = server_conn.poll().await.expect("server poll");
+    assert!(
+        events.is_empty(),
+        "tick-only health check must not surface application events: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn server_auth_mode_connect_accept() {
     let certs = generate_test_certs();
     let (client_conn, server_conn) = connect_and_accept(server_auth_tls_config(&certs), || {
@@ -251,6 +414,69 @@ async fn server_auth_mode_connect_accept() {
 
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_missing_file_returns_io_error() {
+    let result = tls_config_server_auth_from_pem_files(std::path::Path::new(
+        "/nonexistent/erly-tls-tokio-ca.pem",
+    ));
+    assert!(matches!(result, Err(ConfigError::Io { .. })));
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
+    let certs = generate_test_certs();
+    let tmp = unique_tmp_dir("client_server_auth");
+    let ca_path = tmp.join("ca.pem");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+
+    let cfg = tls_config_server_auth_from_pem_files(&ca_path).expect("client server-auth config");
+    assert!(
+        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
+        "expected ServerAuth client mode"
+    );
+    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
+    let certs = generate_test_certs();
+    let tmp = unique_tmp_dir("client_mutual_auth");
+    let ca_path = tmp.join("ca.pem");
+    let cert_path = tmp.join("client.pem");
+    let key_path = tmp.join("client.key");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+    write_pem_cert(&cert_path, &certs.client_cert_der);
+    write_pem_key(&key_path, &certs.client_key_der);
+
+    let cfg = tls_config_mutual_auth_from_pem_files(&ca_path, &cert_path, &key_path)
+        .expect("client mutual-auth config");
+    assert!(
+        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
+        "expected MutualAuth client mode"
+    );
+    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
+    let certs = generate_test_certs();
+    let tmp = unique_tmp_dir("server_server_auth");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let cfg = tls_server_config_server_auth_from_pem_files(&cert_path, &key_path)
+        .expect("server server-auth config");
+    assert!(
+        matches!(cfg.mode, TlsServerMode::ServerAuth),
+        "expected ServerAuth server mode"
+    );
+    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
 }
 
 #[tokio::test]

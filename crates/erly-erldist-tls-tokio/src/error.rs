@@ -125,10 +125,6 @@ pub enum TlsDistTokioError {
         pending_bytes: usize,
     },
 
-    /// No inbound data was received within `net_ticktime`.
-    #[error("peer not responding: no inbound data within net_ticktime")]
-    PeerNotResponding,
-
     /// An invalid configuration was supplied.
     #[error("invalid configuration: {reason}")]
     InvalidConfig {

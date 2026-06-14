@@ -16,13 +16,12 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-// File-based TLS config helpers (`load_ca_store`, `load_cert_chain`,
-// `load_private_key`, `parse_*_from_bytes`, `tls_config_*_from_pem_files`)
-// are part of the public surface for the eventual `erly-node-tokio` TLS
-// consumer. No in-tree consumer exists yet, hence the crate-level
-// allow. The eligibility for removing this allow is documented in the
-// scope doc's Deferred section (`docs/crates/erly-erldist-tls-tokio.md`,
-// "File-based TLS config helpers" entry).
+// File-based TLS config constructors are public API for operator code that
+// loads PEM material at startup. Their private load/parse helpers have no
+// in-tree consumer outside those constructors, hence the crate-level allow.
+// The eligibility for removing this allow is documented in the scope doc's
+// Deferred section (`docs/crates/erly-erldist-tls-tokio.md`, "File-based TLS
+// config helpers" entry).
 #![allow(dead_code, unused_imports)]
 
 mod config;
@@ -44,8 +43,10 @@ pub use erly_erldist::{
 pub use config::{
     AliveResolution, ClientCertVerifier, ConfigError, DynamicNameAssigner, ServerCertVerifier,
     TlsClientMode, TlsConfig, TlsConnectOptions, TlsServerConfig, TlsServerMode, VerifyError,
+    tls_config_mutual_auth_from_pem_files, tls_config_server_auth_from_pem_files,
+    tls_server_config_server_auth_from_pem_files,
 };
-pub use connection::TlsDistConnection;
+pub use connection::{TlsDistConnection, TlsDistConnectionStats};
 pub use error::TlsDistTokioError;
 pub use handshake::{connect, connect_at};
 pub use listener::{

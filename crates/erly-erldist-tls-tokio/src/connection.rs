@@ -65,6 +65,7 @@ pub(crate) struct TlsDistState {
     local_node_name: NodeName,
     local_creation: u32,
     pub(crate) write_buf: Vec<u8>,
+    read_buf: BytesMut,
 }
 
 impl TlsDistState {
@@ -115,6 +116,7 @@ impl TlsDistState {
             local_node_name,
             local_creation,
             write_buf: Vec::new(),
+            read_buf: BytesMut::with_capacity(4096),
         }
     }
 
@@ -637,9 +639,9 @@ impl AsyncAdapter for TlsDistConnection {
         }
 
         let read_timeout = self.state.tick_interval;
-        let mut buf = BytesMut::with_capacity(4096);
+        self.state.read_buf.clear();
 
-        let n = match time::timeout(read_timeout, stream.read_buf(&mut buf)).await {
+        let n = match time::timeout(read_timeout, stream.read_buf(&mut self.state.read_buf)).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(TlsDistTokioError::Read(e)),
             Err(_elapsed) => {
@@ -654,7 +656,8 @@ impl AsyncAdapter for TlsDistConnection {
             return Ok(events);
         }
 
-        let raw_events = self.state.feed_bytes(&buf[..n]);
+        let bytes = self.state.read_buf.split_to(n);
+        let raw_events = self.state.feed_bytes(&bytes);
 
         let mut out = Vec::with_capacity(raw_events.len());
         for event in raw_events {
@@ -736,7 +739,7 @@ mod tests {
     use erly_erldist_tokio::DistConnectionEvent;
     use erly_symbols::NodeName;
 
-    use super::TlsDistState;
+    use super::{LIFECYCLE_QUEUE_CAPACITY, TlsDistState};
 
     /// Run a sans-io initiator+acceptor handshake to completion and return
     /// the `Connection` for each side. Used to build a `TlsDistState` with a
@@ -953,5 +956,46 @@ mod tests {
         let out = state.drain_event_queue_counted();
         assert_eq!(out.len(), 1, "message must be surfaced to consumer");
         assert_eq!(state.messages_received, 1);
+    }
+
+    #[test]
+    fn lifecycle_queue_overflow_evicts_oldest_event() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        state.drain_lifecycle_events();
+
+        for i in 0..LIFECYCLE_QUEUE_CAPACITY {
+            state.push_lifecycle(DistConnectionEvent::BackpressureWarning {
+                pending_bytes: i,
+                threshold: LIFECYCLE_QUEUE_CAPACITY,
+            });
+        }
+        state.push_lifecycle(DistConnectionEvent::BackpressureWarning {
+            pending_bytes: LIFECYCLE_QUEUE_CAPACITY,
+            threshold: LIFECYCLE_QUEUE_CAPACITY,
+        });
+
+        let lifecycle = state.drain_lifecycle_events();
+        assert_eq!(lifecycle.len(), LIFECYCLE_QUEUE_CAPACITY);
+        assert!(
+            !lifecycle.iter().any(|event| matches!(
+                event,
+                DistConnectionEvent::BackpressureWarning {
+                    pending_bytes: 0,
+                    ..
+                }
+            )),
+            "oldest event must be evicted on overflow"
+        );
+        assert!(
+            lifecycle.iter().any(|event| matches!(
+                event,
+                DistConnectionEvent::BackpressureWarning {
+                    pending_bytes: LIFECYCLE_QUEUE_CAPACITY,
+                    ..
+                }
+            )),
+            "newest event must be retained on overflow"
+        );
     }
 }

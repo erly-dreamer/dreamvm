@@ -317,6 +317,19 @@ impl TlsDistListenerNoEpmd {
         self.run_tls_accept(tcp).await
     }
 
+    /// Accept the next incoming TLS connection, waiting at most `timeout`.
+    ///
+    /// Returns `Ok(None)` if `timeout` elapses before a connection arrives.
+    pub async fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError> {
+        match time::timeout(timeout, self.accept()).await {
+            Ok(result) => result.map(Some),
+            Err(_elapsed) => Ok(None),
+        }
+    }
+
     async fn run_tls_accept(
         &self,
         tcp: tokio::net::TcpStream,

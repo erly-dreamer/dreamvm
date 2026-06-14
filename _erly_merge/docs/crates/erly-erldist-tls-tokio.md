@@ -70,6 +70,18 @@ pub struct TlsConfig {
     pub require_ocsp_staple: bool,
 }
 
+pub struct VerifyError { /* opaque typed verifier failure */ }
+
+pub enum ConfigError {
+    Io { path: PathBuf, source: io::Error },
+    InvalidPem { path: PathBuf, reason: String },
+    InvalidPemBytes { label: &'static str, reason: String },
+    NoCertsInChain { path: PathBuf },
+    NoCertsInBytes { label: &'static str },
+    TlsConfig { source: rustls::Error },
+    VerifierBuild { source: VerifyError },
+}
+
 /// Verification posture for the acceptor (TlsDistListener) side.
 pub enum TlsServerMode {
     ServerAuth,
@@ -159,6 +171,9 @@ impl TlsDistListenerNoEpmd {
     pub fn local_addr(&self) -> SocketAddr;
     pub fn listen_port(&self) -> u16;
     pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError>;
+    pub async fn accept_with_timeout(
+        &mut self, timeout: Duration,
+    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError>;
 }
 
 pub struct TlsAcceptOptions {
@@ -219,7 +234,6 @@ pub enum TlsDistTokioError {
     EncodeOnSend(#[source] DistError),
     DecodeAfterHandshake(#[source] DistError),
     WriteBufferFull { pending_bytes: usize },
-    PeerNotResponding,
     InvalidConfig { reason: &'static str },
     Closed,
     HealthCheckMismatch,
@@ -270,18 +284,16 @@ from a dedicated task.
 
 #### Deferred
 - **File-based TLS config helpers crate-wide `#[allow(dead_code,
-  unused_imports)]`.** The public surface includes `load_ca_store`,
-  `load_cert_chain`, `load_private_key`, the `parse_*_from_bytes`
-  family, and `tls_config_*_from_pem_files` constructors. None has an
-  in-tree consumer yet: `erly-node-tokio` builds TLS connections via the
-  `TlsConfig` shapes constructed from in-memory bytes; the file-based
-  loaders await the Node-tier "load TLS material from filesystem at
-  startup" path. The crate-level allow at `src/lib.rs:25` covers this
-  set; removing it requires either wiring the helpers up to a real
-  consumer (operator-tool style: read PEM files at boot) or moving the
-  helpers behind a feature gate. Trigger to flip: a `erly-node-tokio`
-  consumer or a node-management tool reads TLS material from disk via
-  these helpers in production code.
+  unused_imports)]`.** The public surface includes the
+  `tls_config_*_from_pem_files` constructors for operator code that
+  loads TLS material from disk at startup. The lower-level
+  `load_ca_store`, `load_cert_chain`, `load_private_key`, and
+  `parse_*_from_bytes` helpers remain private implementation details.
+  The crate-level allow in `src/lib.rs` covers those private helpers
+  and their imports until the file constructors are exercised by an
+  in-tree consumer. Trigger to flip: a `erly-node-tokio` consumer or a
+  node-management tool reads TLS material from disk via these helpers in
+  production code.
 - **TLS 1.2 fallback knob.** Default supports TLS 1.2 only (matching OTP
   `inet_tls_dist` default); TLS 1.3 is an explicit opt-in. Fine-grained
   version negotiation knobs deferred until a consumer needs them.
@@ -350,10 +362,17 @@ policy. Decode errors surface typed; format boundary errors do not panic.
 
 ## Performance budget
 
-- Connect: TCP + TLS handshake + dist handshake. Typically
-  <200ms on loopback.
-- Per-send: TLS framing + tokio write.
-- Idle: zero CPU (parked).
+- **Workload.** Establish a loopback TLS distribution connection
+  (TCP connect, TLS handshake, dist handshake) and drive steady-state
+  send/poll on an already-connected socket.
+- **Budget.** Connect should typically stay under 200 ms on loopback.
+  Steady-state send/poll should add only tokio scheduling, rustls
+  framing, and sans-io dist encode/decode work. Idle CPU is zero
+  (parked tasks).
+- **Benchmarks.** Deferred for v0.1 per ADR 0015, matching the
+  plaintext tokio and TLS blocking siblings. The benchmark lands when
+  a consumer provides a representative tokio TLS workload shape rather
+  than a synthetic number guessed from the test harness.
 
 ## Runtime stance
 
