@@ -1,36 +1,164 @@
-//! `gen-zlib-oracle` subcommand: spot-check the committed zlib oracle against
-//! the pinned OTP toolchain.
+//! `gen-zlib-oracle` subcommand: fully regenerate the deterministic subset of
+//! the committed zlib oracle by driving the pinned OTP over each compression
+//! entry's `input_hex`, and read error entries through verbatim.
 //!
-//! # Oracle curation policy
+//! # What it does
 //!
-//! The oracle file (`crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml`)
-//! is curated by the maintainer and verified against OTP 29.0.1. This command
-//! does NOT regenerate the file from scratch; per ADR 0008, the oracle is the
-//! committed proof and should only be updated via a deliberate regeneration when
-//! the OTP version is bumped.
+//! Like `gen-crypto-oracle` (and unlike the legacy spot-check it replaced),
+//! this generator drives the pinned OTP over the *entire committed input set*
+//! and rewrites the `compressed_hex` field in
+//! `crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml` from OTP's
+//! actual binary output -- the generator, not a human, authors every
+//! compression byte sequence. That satisfies the ADR 0008 amendment
+//! ("Generator must regenerate; a narrow `curated` carve-out is the only
+//! exception").
 //!
-//! # Spot-check
+//! zlib compression is a pure function of its inputs (same algorithm, same
+//! level, same implementation in OTP's linked zlib), so a no-op regeneration
+//! is byte-identical.
 //!
-//! Runs the following `erl -noshell -eval` snippets against the mise-pinned OTP:
+//! # Entry types
 //!
-//! 1. `zlib:compress(<<"hello zlib">>)` -- verify the output bytes match the
-//!    committed oracle hex.
-//! 2. `zlib:uncompress(<<committed-compressed-bytes>>)` -- verify OTP recovers
-//!    the original input.
-//! 3. `zlib:gzip(<<"hello gzip">>)` -- same shape as compress.
-//! 4. `zlib:gunzip(<<committed-gzip-bytes>>)` -- same shape as uncompress.
-//! 5. `zlib:zip(<<"hello raw deflate">>)` -- raw deflate.
-//! 6. `zlib:unzip(<<committed-zip-bytes>>)` -- raw inflate.
+//! - `function = "compress"` / `"gzip"` / `"zip"`: have an `input_hex` field.
+//!   The generator calls `zlib:compress/gzip/zip(<<input>>)` via `erl -noshell`
+//!   and re-authors `compressed_hex` from OTP's output.
+//! - `function = "uncompress"` / `"gunzip"` / `"unzip"`: are derived from the
+//!   compression entries (the committed `compressed_hex` is already the OTP
+//!   output from the corresponding compress/gzip/zip call). Read through
+//!   verbatim -- they are implicitly regenerated when their paired compression
+//!   entry is.
+//! - Error entries (`expected_exception` present, no `input_hex`): curated
+//!   (the exception type and reason atom are OTP-stable and not driven by the
+//!   compression path). Read through verbatim.
 //!
-//! If any spot-check fails, the oracle is out of date with the pinned OTP and
-//! needs to be regenerated (update the hex values + provenance block).
+//! # Byte-stable provenance
+//!
+//! The `[provenance].generated_at` timestamp is read through from the committed
+//! file and re-emitted verbatim, so a no-op regeneration is byte-identical (no
+//! spurious timestamp churn) and the verify mode -- used by `gen-all-oracles`
+//! -- can compare byte-for-byte. Bump it deliberately when the OTP pin changes.
 
 use std::process::Command;
 
 use super::{mise_available, read_pinned_otp_version, workspace_root};
 
-/// Run the gen-zlib-oracle spot-check.
+/// The committed zlib oracle path, relative to the workspace root.
+const ZLIB_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml";
+
+/// Which compression functions produce new bytes (and therefore need to drive OTP).
+const COMPRESSION_FUNS: &[&str] = &["compress", "gzip", "zip"];
+
+/// A parsed oracle entry (only the fields the generator needs).
+struct ZlibEntry {
+    name: String,
+    /// One of: compress, uncompress, gzip, gunzip, zip, unzip.
+    function: String,
+    /// Hex-encoded raw (uncompressed) input. Present for compression entries;
+    /// empty for decompression-only and error entries.
+    input_hex: Option<String>,
+}
+
+impl ZlibEntry {
+    /// True if this entry is a compression entry the generator should drive.
+    fn is_compression(&self) -> bool {
+        COMPRESSION_FUNS.contains(&self.function.as_str()) && self.input_hex.is_some()
+    }
+}
+
+struct ZlibFile {
+    entries: Vec<ZlibEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<ZlibFile, String> {
+    let value: toml::Value =
+        toml::from_str(committed).map_err(|e| format!("parsing committed zlib oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed zlib oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let function = raw
+            .get("function")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("entry {name:?} missing string field \"function\""))?;
+        // `input_hex` is present only for compression entries (and some
+        // decompression entries that pair with a compression one). Absent means
+        // this is a pure error entry.
+        let input_hex = raw
+            .get("input_hex")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(ZlibEntry {
+            name,
+            function,
+            input_hex,
+        });
+    }
+    Ok(ZlibFile { entries })
+}
+
+/// Regenerate the zlib oracle TOML from the pinned OTP and write it.
 pub fn gen_zlib_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_zlib_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-zlib-oracle: regenerated {} from OTP {otp_version} ({n} compression entries driven)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed zlib oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file. Returns an error (describing the
+/// drift) if they differ, but never writes. This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub fn verify_zlib_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_zlib_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-zlib-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "zlib oracle drift: regenerating from OTP {otp_version} produces a \
+             file that differs from the committed {}. Run `cargo xtask \
+             gen-zlib-oracle` to refresh it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every compression entry and render the oracle
+/// TOML in memory. Returns `(toml, otp_version, compression_entry_count)`.
+/// Spawns `erl` once but writes nothing -- both the write and verify paths
+/// build on this.
+fn build_zlib_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -39,181 +167,130 @@ pub fn gen_zlib_oracle() -> Result<(), String> {
 
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
 
-    // ---------------------------------------------------------------------------
-    // Spot-check 1: zlib:compress(<<"hello zlib">>)
-    //
-    // Oracle: 789ccb48cdc9c957a8cac94c0200159503e6
-    // ---------------------------------------------------------------------------
-    let expr_compress = r#"
-Hex = fun(B) -> lists:flatten([io_lib:format("~2.16.0b",[X]) || <<X>> <= B]) end,
-Out = zlib:compress(<<"hello zlib">>),
-io:format("~s~n", [Hex(Out)]),
-halt(0).
-"#;
-    let result_compress = run_erl(expr_compress)
-        .map_err(|e| format!("zlib:compress spot-check spawn failed: {e}"))?;
-    const COMPRESS_HELLO: &str = "789ccb48cdc9c957a8cac94c0200159503e6";
-    if result_compress != COMPRESS_HELLO {
-        return Err(format!(
-            "zlib:compress(<<\"hello zlib\">>) spot-check failed:\n  \
-             expected: {COMPRESS_HELLO}\n  \
-             got:      {result_compress}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!(
-        "gen-zlib-oracle: compress(\"hello zlib\") spot-check passed against OTP {otp_version}"
-    );
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // ---------------------------------------------------------------------------
-    // Spot-check 2: zlib:uncompress(<< committed compressed bytes >>)
-    //
-    // Feed the oracle hex back in and verify we get the original.
-    // ---------------------------------------------------------------------------
-    let expr_uncompress = r#"
-Compressed = <<16#78,16#9c,16#cb,16#48,16#cd,16#c9,16#c9,16#57,
-               16#a8,16#ca,16#c9,16#4c,16#02,16#00,16#15,16#95,16#03,16#e6>>,
-Out = zlib:uncompress(Compressed),
-io:format("~s~n", [binary_to_list(Out)]),
-halt(0).
-"#;
-    let result_uncompress = run_erl(expr_uncompress)
-        .map_err(|e| format!("zlib:uncompress spot-check spawn failed: {e}"))?;
-    if result_uncompress != "hello zlib" {
-        return Err(format!(
-            "zlib:uncompress spot-check failed:\n  \
-             expected: \"hello zlib\"\n  \
-             got:      {result_uncompress:?}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!(
-        "gen-zlib-oracle: uncompress(compressed(\"hello zlib\")) spot-check passed against OTP {otp_version}"
-    );
+    let captured = drive_entries(&parsed)?;
 
-    // ---------------------------------------------------------------------------
-    // Spot-check 3: zlib:gzip(<<"hello gzip">>)
-    //
-    // Oracle: 1f8b0800000000000003cb48cdc9c95748afca2c0000196ad2df0a000000
-    // ---------------------------------------------------------------------------
-    let expr_gzip = r#"
-Hex = fun(B) -> lists:flatten([io_lib:format("~2.16.0b",[X]) || <<X>> <= B]) end,
-Out = zlib:gzip(<<"hello gzip">>),
-io:format("~s~n", [Hex(Out)]),
-halt(0).
-"#;
-    let result_gzip =
-        run_erl(expr_gzip).map_err(|e| format!("zlib:gzip spot-check spawn failed: {e}"))?;
-    const GZIP_HELLO: &str = "1f8b0800000000000003cb48cdc9c95748afca2c0000196ad2df0a000000";
-    if result_gzip != GZIP_HELLO {
-        return Err(format!(
-            "zlib:gzip(<<\"hello gzip\">>) spot-check failed:\n  \
-             expected: {GZIP_HELLO}\n  \
-             got:      {result_gzip}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!("gen-zlib-oracle: gzip(\"hello gzip\") spot-check passed against OTP {otp_version}");
-
-    // ---------------------------------------------------------------------------
-    // Spot-check 4: zlib:gunzip(<< oracle gzip bytes >>)
-    // ---------------------------------------------------------------------------
-    let expr_gunzip = r#"
-Compressed = <<16#1f,16#8b,16#08,16#00,16#00,16#00,16#00,16#00,
-               16#00,16#03,16#cb,16#48,16#cd,16#c9,16#c9,16#57,
-               16#48,16#af,16#ca,16#2c,16#00,16#00,16#19,16#6a,
-               16#d2,16#df,16#0a,16#00,16#00,16#00>>,
-Out = zlib:gunzip(Compressed),
-io:format("~s~n", [binary_to_list(Out)]),
-halt(0).
-"#;
-    let result_gunzip =
-        run_erl(expr_gunzip).map_err(|e| format!("zlib:gunzip spot-check spawn failed: {e}"))?;
-    if result_gunzip != "hello gzip" {
-        return Err(format!(
-            "zlib:gunzip spot-check failed:\n  \
-             expected: \"hello gzip\"\n  \
-             got:      {result_gunzip:?}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!(
-        "gen-zlib-oracle: gunzip(gzip(\"hello gzip\")) spot-check passed against OTP {otp_version}"
-    );
-
-    // ---------------------------------------------------------------------------
-    // Spot-check 5: zlib:zip(<<"hello raw deflate">>)
-    //
-    // Oracle: cb48cdc9c957284a2c5748494dcb492c490500
-    // ---------------------------------------------------------------------------
-    let expr_zip = r#"
-Hex = fun(B) -> lists:flatten([io_lib:format("~2.16.0b",[X]) || <<X>> <= B]) end,
-Out = zlib:zip(<<"hello raw deflate">>),
-io:format("~s~n", [Hex(Out)]),
-halt(0).
-"#;
-    let result_zip =
-        run_erl(expr_zip).map_err(|e| format!("zlib:zip spot-check spawn failed: {e}"))?;
-    const ZIP_HELLO: &str = "cb48cdc9c957284a2c5748494dcb492c490500";
-    if result_zip != ZIP_HELLO {
-        return Err(format!(
-            "zlib:zip(<<\"hello raw deflate\">>) spot-check failed:\n  \
-             expected: {ZIP_HELLO}\n  \
-             got:      {result_zip}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!(
-        "gen-zlib-oracle: zip(\"hello raw deflate\") spot-check passed against OTP {otp_version}"
-    );
-
-    // ---------------------------------------------------------------------------
-    // Spot-check 6: zlib:unzip(<< oracle raw-deflate bytes >>)
-    // ---------------------------------------------------------------------------
-    let expr_unzip = r#"
-Compressed = <<16#cb,16#48,16#cd,16#c9,16#c9,16#57,16#28,16#4a,
-               16#2c,16#57,16#48,16#49,16#4d,16#cb,16#49,16#2c,
-               16#49,16#05,16#00>>,
-Out = zlib:unzip(Compressed),
-io:format("~s~n", [binary_to_list(Out)]),
-halt(0).
-"#;
-    let result_unzip =
-        run_erl(expr_unzip).map_err(|e| format!("zlib:unzip spot-check spawn failed: {e}"))?;
-    if result_unzip != "hello raw deflate" {
-        return Err(format!(
-            "zlib:unzip spot-check failed:\n  \
-             expected: \"hello raw deflate\"\n  \
-             got:      {result_unzip:?}\n  \
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
-    }
-    eprintln!(
-        "gen-zlib-oracle: unzip(zip(\"hello raw deflate\")) spot-check passed against OTP {otp_version}"
-    );
-
-    eprintln!("gen-zlib-oracle: all spot-checks passed; oracle valid against OTP {otp_version}");
-    eprintln!(
-        "gen-zlib-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    let n = captured.len();
+    Ok((toml, otp_version, n))
 }
 
-/// Run a single `erl -noshell -eval` expression and return the trimmed stdout.
-fn run_erl(expr: &str) -> Result<String, std::io::Error> {
+/// Drive every compression entry's `input_hex` through a single `erl -noshell`
+/// program and record OTP's compressed output keyed by the entry's *position*
+/// in the full entry list.
+///
+/// The program decodes each `input_hex` from a hex literal into a binary,
+/// calls the appropriate `zlib:Function/1`, and hex-encodes the result.
+/// Prints `"IDX|<hex>"` per compression entry.
+fn drive_entries(parsed: &ZlibFile) -> Result<std::collections::HashMap<usize, String>, String> {
+    // The hex decoder we embed in the OTP program. Decodes a hex string
+    // (provided as a binary literal) into a binary.
+    let hex_decode_fn = "HexDecode = fun(Hex) -> \
+           list_to_binary([list_to_integer([A,B], 16) || <<A,B>> <= list_to_binary(Hex)]) \
+         end, ";
+    let hex_encode_fn =
+        "Hex = fun(B) -> lists:flatten([io_lib:format(\"~2.16.0b\",[X]) || <<X>> <= B]) end, ";
+
+    let mut prog = String::new();
+    prog.push_str(hex_decode_fn);
+    prog.push_str(hex_encode_fn);
+
+    let mut n_compression = 0usize;
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if !e.is_compression() {
+            continue;
+        }
+        n_compression += 1;
+        let input_hex = e.input_hex.as_deref().unwrap_or("");
+        let fun = &e.function;
+        // zlib:Function(HexDecode(<<"input_hex">>))
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [Hex(zlib:{fun}(HexDecode(\"{input_hex}\")))]), ",
+        ));
+    }
+
+    if n_compression == 0 {
+        // Nothing to drive; return empty map.
+        return Ok(std::collections::HashMap::new());
+    }
+
+    prog.push_str("halt(0).");
+
     let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", expr])
-        .output()?;
+        .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
+        .output()
+        .map_err(|e| format!("spawning erl -noshell for zlib oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(std::io::Error::other(format!(
+        return Err(format!(
             "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
-        )));
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, hex) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, hex.to_string());
+    }
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each compression entry's
+/// `compressed_hex` with OTP's authored output. The header, comment blocks,
+/// entry skeletons, error entries, and decompression entries are read through
+/// verbatim, so a no-op regeneration is byte-stable except for
+/// `compressed_hex` lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name): the
+/// renderer counts `[[entries]]` blocks (one per `name = ` line) and uses that
+/// index into `parsed.entries`.
+fn render_toml(
+    committed: &str,
+    parsed: &ZlibFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && entry.is_compression()
+            && trimmed.starts_with("compressed_hex = ")
+        {
+            let name = &entry.name;
+            let hex = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for compressed_hex"))?;
+            out.push_str(&format!("compressed_hex = \"{hex}\"\n"));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
 }

@@ -90,6 +90,17 @@
 //!     granularity differ from OTP's). See gc.rs for the full rationale.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
+//!   - `gen-zlib-oracle`      (zlib_oracle.toml) -- FULL regenerator. Drives
+//!     `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
+//!     -noshell` and re-authors each entry's `compressed_hex` from OTP's
+//!     binary output. zlib compression is deterministic (same level, same
+//!     implementation), so a no-op regeneration is byte-identical. Error entries
+//!     and decompression-only entries are curated -- the exception type/reason
+//!     and the decompression `compressed_hex` are derived from (and
+//!     byte-identical to) the corresponding compression entry's OTP output,
+//!     so they are read through verbatim. `verify_zlib_oracle` is wired into
+//!     `gen-all-oracles` in verify-only mode (regenerate-in-memory + byte-
+//!     compare, never writes, so the aggregate sweep stays clean).
 //!
 //! Both bif and interp render canonical numeric term notation via the shared
 //! `compile_term_formatter` (`dream_oracle_fmt:fmt/1`) rather than `~p`, so
@@ -98,19 +109,24 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   zlib, counters, persistent_term, code_server, ets, pg, application, logger,
-//!   jiffy.
+//!   counters, persistent_term, code_server, ets, pg, application, logger.
 //!
-//!   The `oracle_tag` -> `otp_expr` harness (landed in `gen-maps-oracle`) is the
-//!   reusable unlock for the runtime-shaped spot-checkers whose inputs are not
-//!   in the TOML and whose tests compare a projection of the result rather than
-//!   the raw term: `process`, `mailbox`, `gc`, and similar. The oracle-regenerator
-//!   arc is now complete: all runtime-shaped spot-check generators (process,
-//!   mailbox, gc) have been converted to full regenerators or principled-curated
-//!   partial regenerators. The remaining spot-checkers (zlib, counters,
-//!   persistent_term, code_server, ets, pg, application, logger, jiffy) are
-//!   behavioural-contract guards whose values are not comparable term-for-term
-//!   with OTP (non-deterministic, timing-dependent, or require external tooling).
+//!   Genuine entanglement reasons (not "we haven't gotten to it"):
+//!   - `counters` / `time_bifs`: no TOML oracle file; the behavioural proof
+//!     lives directly in the consuming Rust tests (`counters_bifs.rs`,
+//!     `time_bifs.rs`). Converting to a full regenerator would require inventing
+//!     a TOML schema AND rewriting the consuming tests -- the value is low since
+//!     all deterministic cases are already exact-value spot-checked. Remain
+//!     spot-check by design.
+//!   - `persistent_term`: the TOML entries are stateful (put -> get -> erase
+//!     sequences with test-managed ordering); the consuming test builds that
+//!     state chain itself. Adding `otp_expr` per-entry would require modelling
+//!     inter-entry state in a headless OTP program (not achievable per-entry in
+//!     isolation). Remain spot-check by design.
+//!   - `code_server`, `ets`, `pg`, `application`, `logger`: require live OTP
+//!     application state (gen_server / ETS tables / pg scopes / kernel) that is
+//!     not reconstructable from a per-entry headless expression. Remain
+//!     spot-check by design.
 //!
 //!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
 //!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
@@ -185,6 +201,7 @@ pub use process::gen_process_oracle;
 pub(crate) use process::verify_process_oracle;
 pub use trace::{check_trace_oracle, gen_trace_oracle};
 pub use zlib::gen_zlib_oracle;
+pub(crate) use zlib::verify_zlib_oracle;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

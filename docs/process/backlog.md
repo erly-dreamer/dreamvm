@@ -1361,16 +1361,23 @@ direction already settled.
     `verify_gc_oracle` wired into `gen-all-oracles`. The
     oracle-regenerator arc (maps -> interp -> lists -> process -> mailbox
     -> gc) is now COMPLETE.
-  - REMAINING: the runtime-shaped spot-checkers (zlib, counters,
-    persistent_term, code_server, ets, pg, application, logger). Retro-
-    tag the existing distribution curated entries with
-    `curated = true` + `curated_reason`. The `oracle_tag` -> `otp_expr`
-    harness is the reusable unlock for the ones whose tests compare a
-    projection of a non-term-notation input: give each tagged entry an
-    `otp_expr` and drive + author the same way (pid/ref identity entries
-    stay curated, as in the bif process-BIF carve-out). The xtask oracle
-    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
-    regenerator-vs-spot-check inventory.
+  - RESOLVED (zlib): `gen-zlib-oracle` is now a FULL regenerator -- drives
+    `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
+    -noshell` and re-authors each entry's `compressed_hex` from OTP's
+    binary output. Error entries and decompression-only entries are curated
+    (read through verbatim). `verify_zlib_oracle` wired into
+    `gen-all-oracles` in verify-only mode. Byte-stable: two runs identical;
+    consuming zlib_oracle.rs tests pass (7/7). zlib is the first binary-
+    output oracle converted (crypto uses hex round-trip; zlib writes raw
+    hex directly from OTP binary output).
+  - REMAINING (genuinely-entangled spot-check by design): counters,
+    persistent_term, code_server, ets, pg, application, logger. Specific
+    entanglement reasons documented in `crates/xtask/src/oracle/mod.rs`
+    (spot-check generators section). The xtask oracle module doc carries
+    the live regenerator-vs-spot-check inventory. The `oracle_tag` ->
+    `otp_expr` harness is available for future migrations when/if the
+    entanglement is resolved (e.g., a headless persistent_term harness
+    that runs the full put/get/erase chain in one expression).
   - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
     `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
     `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`

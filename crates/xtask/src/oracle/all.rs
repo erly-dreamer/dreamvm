@@ -16,9 +16,17 @@
 //! # Crate coverage
 //!
 //! Oracles with xtask spot-check generators (OTP-backed):
-//!   dreamvm-bif-erlang     -- gen-zlib-oracle     (zlib_oracle.toml; compress/
-//!                             uncompress/gzip/gunzip/zip/unzip round-trips and
-//!                             cross-compat with OTP-committed compressed bytes)
+//!   dreamvm-bif-erlang     -- gen-zlib-oracle     (zlib_oracle.toml; FULL
+//!                             regenerator -- drives zlib:compress/gzip/zip on
+//!                             each compression entry's input_hex and re-authors
+//!                             compressed_hex from OTP's binary output. Error
+//!                             and decompression-only entries are curated
+//!                             (exception type/reason is OTP-stable; not driven
+//!                             by the compression path). The aggregate sweep runs
+//!                             it in verify-only mode -- regenerate-in-memory +
+//!                             byte-compare, no write -- so it never dirties the
+//!                             worktree. `gen-zlib-oracle` remains the real
+//!                             (writing) regenerator)
 //!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml; full
 //!                             regenerator -- drives apply(erlang,'F',[Args]) per
 //!                             entry. The aggregate sweep runs it in verify-only
@@ -111,9 +119,9 @@
 use super::{
     gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
     gen_jiffy_oracle, gen_logger_oracle, gen_persistent_term_oracle, gen_pg_oracle,
-    gen_zlib_oracle, verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle,
-    verify_exception_oracle, verify_gc_oracle, verify_interp_oracle, verify_lists_oracle,
-    verify_mailbox_oracle, verify_maps_oracle, verify_process_oracle,
+    verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle,
+    verify_gc_oracle, verify_interp_oracle, verify_lists_oracle, verify_mailbox_oracle,
+    verify_maps_oracle, verify_process_oracle, verify_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -138,7 +146,14 @@ pub fn gen_all_oracles() -> Result<(), String> {
     // Table of (subcommand-label, crate, generator-fn).
     // Each entry is tried in order; failures accumulate but do not abort.
     let generators: &[GeneratorRow] = &[
-        ("gen-zlib-oracle", "dreamvm-bif-erlang", gen_zlib_oracle),
+        // verify-only: regenerates in memory from OTP (driving each compression
+        // entry's zlib:Function(<<input>>) via erl -noshell) and compares
+        // compressed_hex byte-for-byte, never writes, so the aggregate sweep
+        // does not dirty the worktree. `gen-zlib-oracle` remains the real
+        // (writing) regenerator. Error and decompression-only entries are
+        // read through verbatim (curated -- the exception type/reason is
+        // OTP-stable and not driven by the compression path).
+        ("gen-zlib-oracle", "dreamvm-bif-erlang", verify_zlib_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // erlang:Function(Args)) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-bif-oracle`
