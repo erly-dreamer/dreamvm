@@ -776,11 +776,51 @@ fn decode_rsa_priv_key(der: &[u8]) -> Result<Term, Exception> {
     ))
 }
 
-/// `der_decode('SubjectPublicKeyInfo', Der)` -> inner public key.
+/// `der_decode('SubjectPublicKeyInfo', Der)` -> the RAW SPKI record.
 ///
-/// OTP: `pem_entry_decode({'SubjectPublicKeyInfo', Der, _})` returns the
-/// inner key (RSAPublicKey or ECPoint tuple).
-fn decode_spki(der: &[u8]) -> Result<Term, Exception> {
+/// OTP's `der_decode('SubjectPublicKeyInfo', Der)` ASN.1-decodes to the
+/// `#'SubjectPublicKeyInfo'{}` record WITHOUT any further key-type decode:
+///
+/// ```erlang
+/// {'SubjectPublicKeyInfo',
+///  {'AlgorithmIdentifier', AlgOid, Params},
+///  KeyDer}
+/// ```
+///
+/// OTP source: `lib/public_key/src/public_key.erl:der_decode/2` (the generic
+/// `'public_key':decode/2` path) and the `#'SubjectPublicKeyInfo'{}` record in
+/// `lib/public_key/include/public_key.hrl`. Live probe (OTP 29.0.1):
+///   - RSA:  `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', {1,2,840,113549,1,1,1}, 'NULL'}, <<KeyDer>>}`
+///   - EC:   `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', {1,2,840,10045,2,1}, {namedCurve, {1,2,840,10045,3,1,7}}}, <<Point>>}`
+///
+/// This is what BOTH `der_decode/2` AND `pem_entry_decode/2`'s `not_encrypted`
+/// clause return (`public_key.erl:499-501`). The DEEP decode into the concrete
+/// key record happens only in `pem_entry_decode/1` -- see [`decode_spki_deep`].
+fn decode_spki_raw(der: &[u8]) -> Result<Term, Exception> {
+    let (_, spki) = SubjectPublicKeyInfo::from_der(der)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    let alg_oid = oid_term(&spki.algorithm.algorithm);
+    let params = spki_alg_params(&spki);
+    let alg_id = record("AlgorithmIdentifier", vec![alg_oid, params]);
+    let key_der = Term::binary(spki.subject_public_key.data.as_ref().to_vec());
+    Ok(record("SubjectPublicKeyInfo", vec![alg_id, key_der]))
+}
+
+/// `pem_entry_decode/1`'s SPKI special clause: deep-decode the inner public key.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:460-480`. OTP takes the
+/// `KeyType` from the AlgorithmIdentifier and decodes the key bytes into the
+/// concrete record:
+///   - `'RSAPublicKey'` -> `der_decode('RSAPublicKey', Key0)` -> `{'RSAPublicKey', N, E}`
+///   - `'ECPoint'`      -> `{#'ECPoint'{point = Key0}, ECCParams}`
+///
+/// Live probe (OTP 29.0.1) confirmed both shapes (see [`decode_spki_raw`] doc).
+/// DSA / ML-DSA / ML-KEM / SLH-DSA SPKI key types are not yet supported by the
+/// DREAM der-decode surface; we honestly raise `notsup` for them rather than
+/// fabricate a record shape (matches OTP's policy of erroring on what it cannot
+/// decode).
+fn decode_spki_deep(der: &[u8]) -> Result<Term, Exception> {
     let (_, spki) = SubjectPublicKeyInfo::from_der(der)
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
 
@@ -797,8 +837,49 @@ fn decode_spki(der: &[u8]) -> Result<Term, Exception> {
             let curve_term = spki_named_curve(&spki);
             Ok(Term::tuple(vec![ec_point_term, curve_term]))
         }
-        _ => Ok(Term::binary(key_data.to_vec())),
+        // Unsupported SPKI key algorithm: OTP would deep-decode it; we cannot,
+        // so raise `notsup` rather than silently return raw bytes (which would
+        // diverge from OTP's `{'RSAPublicKey', ...}`-shaped contract).
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
+}
+
+/// The `parameters` field of an SPKI `AlgorithmIdentifier`, decoded the way
+/// OTP's ASN.1 compiler renders it.
+///
+/// Live probe (OTP 29.0.1): RSA SPKI params decode to the atom `'NULL'`
+/// (explicit DER NULL), EC SPKI params decode to `{namedCurve, OidTuple}`.
+/// OTP source: `lib/public_key/src/public_key.erl` (`ec_decode_params/2`) and
+/// the `#'AlgorithmIdentifier'{}` record.
+fn spki_alg_params(spki: &SubjectPublicKeyInfo<'_>) -> Term {
+    let Some(params) = &spki.algorithm.parameters else {
+        // No params present -> ASN.1 OPTIONAL absent -> asn1_NOVALUE.
+        return Term::atom(atom_novalue().clone());
+    };
+    // RSA: params is an explicit DER NULL (universal tag 5). OTP renders this
+    // as the atom 'NULL'. Check the tag FIRST -- `as_oid()` does not reliably
+    // error on a NULL value (it can yield an empty OID). `Any::tag()` returns
+    // `asn1_rs::Tag(pub u32)`; the universal NULL tag is 5.
+    if params.tag().0 == 0x05 {
+        return Term::atom(atom_null().clone());
+    }
+    // EC: params is a named-curve OID (universal tag 6).
+    if params.tag().0 == 0x06
+        && let Ok(oid) = params.as_oid()
+    {
+        return Term::tuple(vec![
+            Term::atom(atom_named_curve().clone()),
+            oid_bytes_to_term(oid.as_bytes()),
+        ]);
+    }
+    // Anything else we do not model: fall back to asn1_NOVALUE.
+    Term::atom(atom_novalue().clone())
+}
+
+fn atom_null() -> &'static Atom {
+    static A: OnceLock<Atom> = OnceLock::new();
+    // OTP's ASN.1 compiler renders an explicit DER NULL as the atom 'NULL'.
+    A.get_or_init(|| Atom::from_utf8(b"NULL").expect("ascii"))
 }
 
 fn spki_named_curve(spki: &SubjectPublicKeyInfo<'_>) -> Term {
@@ -1231,7 +1312,9 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         "Certificate" | "OTPCertificate" => decode_cert(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
-        "SubjectPublicKeyInfo" => decode_spki(&der),
+        // der_decode returns the RAW SPKI record; only pem_entry_decode/1
+        // deep-decodes (OTP `der_decode/2` vs `pem_entry_decode/1:460`).
+        "SubjectPublicKeyInfo" => decode_spki_raw(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
         "PrivateKeyInfo" => decode_private_key_info(&der),
         _ => Err(Exception::error(Term::tuple(vec![
@@ -1250,9 +1333,35 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
 
 /// `public_key:pem_entry_decode({Tag, DerBin, not_encrypted}) -> term()`
 ///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_decode/1`.
+/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_decode/1`
+/// (clauses at lines 460 and 481). `/1` has a SPECIAL first clause:
+///
+/// ```erlang
+/// pem_entry_decode({'SubjectPublicKeyInfo', Der, _}) -> ... deep decode ...;
+/// pem_entry_decode({Asn1Type, Der, not_encrypted}) when is_atom(Asn1Type),
+///                                                       is_binary(Der) ->
+///     der_decode(Asn1Type, Der).
+/// ```
+///
+/// The first clause matches a `'SubjectPublicKeyInfo'` entry regardless of the
+/// third element and DEEP-decodes the inner key into the concrete record
+/// (`{'RSAPublicKey', N, E}` / `{#'ECPoint'{}, Curve}`). This is the asymmetry
+/// vs `/2`, which returns the RAW `#'SubjectPublicKeyInfo'{}` record (verified
+/// against OTP 29.0.1: `pem_entry_decode/1 =:= /2` is `false` for an SPKI
+/// entry). Non-SPKI entries fall through to the same `not_encrypted` body as
+/// `/2`, so we delegate those to the shared `/2` inner.
 #[bif(module = "public_key", name = "pem_entry_decode", arity = 1, cost = 50)]
 pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
+    // OTP `/1` clause 1: a `'SubjectPublicKeyInfo'` 3-tuple (any third element)
+    // is deep-decoded into the concrete public-key record.
+    if let ReprView::Tuple(f) = pem_entry.view()
+        && f.len() == 3
+        && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+        && let ReprView::Binary(der) = f[1].view()
+    {
+        return decode_spki_deep(der);
+    }
+    // OTP `/1` clause 2 == `/2`'s `not_encrypted` clause: raw der_decode.
     bif_pem_entry_decode_2_inner(pem_entry, Term::nil())
 }
 
@@ -1340,7 +1449,10 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
         "Certificate" | "OTPCertificate" => decode_cert(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
-        "SubjectPublicKeyInfo" => decode_spki(&der),
+        // pem_entry_decode/2's not_encrypted clause is `der_decode(Asn1Type,
+        // Der)` (public_key.erl:499-501) -- the RAW SPKI record, NOT the deep
+        // decode that /1 performs.
+        "SubjectPublicKeyInfo" => decode_spki_raw(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
         "PrivateKeyInfo" => decode_private_key_info(&der),
         _ => bif_der_decode_2_inner(fields[0].clone(), fields[1].clone()),
@@ -1845,6 +1957,146 @@ mod tests {
             Term::binary(vec![0x30, 0x03, 0x02, 0x01, 0x00]),
         )
         .expect_err("malformed PKCS#8 must return badarg");
+    }
+
+    // Fixed RSA SubjectPublicKeyInfo DER, generated deterministically against
+    // OTP 29.0.1:
+    //
+    //   Big = list_to_integer("2547...3487"),  %% the N constant below
+    //   Pub = {'RSAPublicKey', Big, 65537},
+    //   Entry = public_key:pem_entry_encode('SubjectPublicKeyInfo', Pub),
+    //   {_, Der, _} = Entry.
+    //
+    // This is a public key only (no secret material), so committing it is safe.
+    const RSA_SPKI_DER_HEX: &str = "3081b9300d06092a864886f70d01010105000381a7003081a302819b\
+2273d1202084b9c819328c96544522dfb1c29907f3efd97b27b9c91485938256d2b9e30345802bc1dbe0648cb7f0b9\
+5da6fba417f0ae85b970eae45dee01cbf7948ba846bfd62881a2ba1c2b095726966e14bc73f51cd19d6b5e0eb4861b\
+44eeb0af6e8204dfced18ccb8da20b6cd8f2380fb98fdbc9d7f4bfff321a0369c642d6b58f119ed0e900d81352109c\
+3d3ab84205271167b7f80fe579ef0203010001";
+
+    // The raw inner key DER that der_decode('SubjectPublicKeyInfo', Der) -- and
+    // therefore pem_entry_decode/2 -- places in the third element of the
+    // #'SubjectPublicKeyInfo'{} record (OTP 29.0.1 probe: D2_KEYDER_HEX).
+    const RSA_SPKI_INNER_KEY_DER_HEX: &str = "3081a302819b2273d1202084b9c819328c96544522dfb1c\
+29907f3efd97b27b9c91485938256d2b9e30345802bc1dbe0648cb7f0b95da6fba417f0ae85b970eae45dee01cbf79\
+48ba846bfd62881a2ba1c2b095726966e14bc73f51cd19d6b5e0eb4861b44eeb0af6e8204dfced18ccb8da20b6cd8f\
+2380fb98fdbc9d7f4bfff321a0369c642d6b58f119ed0e900d81352109c3d3ab84205271167b7f80fe579ef0203010\
+001";
+
+    // The exact modulus OTP's pem_entry_decode/1 returns (D1 from the probe).
+    // Cross-verified: decoding RSA_SPKI_DER_HEX with OTP 29.0.1's
+    // pem_entry_decode/1 yields this value byte-for-byte.
+    const RSA_SPKI_MODULUS_DEC: &str = "2547852379847502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487";
+
+    fn hex_to_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn rsa_spki_entry() -> Term {
+        Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"SubjectPublicKeyInfo").unwrap()),
+            Term::binary(hex_to_bytes(RSA_SPKI_DER_HEX)),
+            Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
+        ])
+    }
+
+    /// Differential vs OTP 29.0.1: `pem_entry_decode/1` on a `not_encrypted`
+    /// SubjectPublicKeyInfo entry DEEP-decodes to `{'RSAPublicKey', N, E}`,
+    /// while `pem_entry_decode/2` returns the RAW `#'SubjectPublicKeyInfo'{}`
+    /// record. OTP source: `lib/public_key/src/public_key.erl:460` (the special
+    /// `/1` SPKI clause) vs `:499-501` (the `/2` `not_encrypted` clause, which
+    /// is plain `der_decode/2`). Before the fix, DREAM routed both arities
+    /// through one inner function, so `/1` and `/2` returned the same answer and
+    /// this test failed on whichever arity it asserted second.
+    #[test]
+    fn pem_entry_decode_spki_arity_asymmetry_matches_otp() {
+        use std::str::FromStr as _;
+        let entry = rsa_spki_entry();
+
+        // --- /1: deep decode to {'RSAPublicKey', N, E} ---
+        let d1 = bif_pem_entry_decode_1_inner(entry.clone()).unwrap();
+        let ReprView::Tuple(f) = d1.view() else {
+            panic!("/1 must return a tuple, got {:?}", d1)
+        };
+        assert_eq!(f.len(), 3, "/1 SPKI must deep-decode to a 3-tuple");
+        assert!(
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey"),
+            "/1 SPKI tag must be RSAPublicKey, got {:?}",
+            f[0]
+        );
+        let expected_n = num_bigint::BigInt::from_str(RSA_SPKI_MODULUS_DEC).unwrap();
+        match f[1].view() {
+            ReprView::BigInt(n) => assert_eq!(*n, expected_n, "/1 modulus must match OTP exactly"),
+            other => panic!("/1 modulus must be a bignum, got {:?}", other),
+        }
+        assert!(
+            matches!(f[2].view(), ReprView::Int(65537)),
+            "/1 public exponent must be 65537, got {:?}",
+            f[2]
+        );
+
+        // --- /2: RAW #'SubjectPublicKeyInfo'{} record ---
+        let d2 = bif_pem_entry_decode_2_inner(entry, Term::nil()).unwrap();
+        let ReprView::Tuple(g) = d2.view() else {
+            panic!("/2 must return a tuple, got {:?}", d2)
+        };
+        assert_eq!(g.len(), 3, "/2 SPKI must be the 3-field SPKI record");
+        assert!(
+            matches!(g[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo"),
+            "/2 tag must be SubjectPublicKeyInfo (raw), got {:?}",
+            g[0]
+        );
+        // AlgorithmIdentifier = {'AlgorithmIdentifier', {1,2,840,113549,1,1,1}, 'NULL'}
+        let ReprView::Tuple(alg) = g[1].view() else {
+            panic!("/2 AlgorithmIdentifier must be a tuple, got {:?}", g[1])
+        };
+        assert!(
+            matches!(alg[0].view(), ReprView::Atom(a) if a.atom().as_str() == "AlgorithmIdentifier"),
+            "alg tag must be AlgorithmIdentifier, got {:?}",
+            alg[0]
+        );
+        let ReprView::Tuple(oid) = alg[1].view() else {
+            panic!("alg OID must be a tuple, got {:?}", alg[1])
+        };
+        let oid_arcs: Vec<i64> = oid
+            .iter()
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
+                _ => -1,
+            })
+            .collect();
+        assert_eq!(
+            oid_arcs,
+            vec![1, 2, 840, 113549, 1, 1, 1],
+            "rsaEncryption OID must be 1.2.840.113549.1.1.1"
+        );
+        assert!(
+            matches!(alg[2].view(), ReprView::Atom(a) if a.atom().as_str() == "NULL"),
+            "RSA SPKI params must be the atom 'NULL', got {:?}",
+            alg[2]
+        );
+        // Third field = raw inner key DER, byte-exact vs OTP.
+        match g[2].view() {
+            ReprView::Binary(b) => assert_eq!(
+                b.to_vec(),
+                hex_to_bytes(RSA_SPKI_INNER_KEY_DER_HEX),
+                "/2 key DER must byte-match OTP's der_decode output"
+            ),
+            other => panic!("/2 key DER must be a binary, got {:?}", other),
+        }
+
+        // The asymmetry itself: /1 and /2 disagree (OTP: D1 =:= D2 -> false).
+        assert!(
+            !terms_equal(&d1, &d2),
+            "pem_entry_decode/1 and /2 must differ on an SPKI entry (OTP asymmetry)"
+        );
+    }
+
+    fn terms_equal(a: &Term, b: &Term) -> bool {
+        format!("{:?}", a.view()) == format!("{:?}", b.view())
     }
 
     // --- Test helpers ---

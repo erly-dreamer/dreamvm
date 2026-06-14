@@ -588,6 +588,20 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   PKCS#7 unpad -> inner key record). Supported PBES2 ciphers: **AES-128-CBC**
   and **AES-256-CBC** (both differential-tested against OTP 29.0.1; AES-192-CBC
   and legacy PBES1/DES-EDE3 raise honest `notsup` until a consumer drives them).
+  **`/1` vs `/2` SubjectPublicKeyInfo asymmetry (matched).** OTP's `/1` has a
+  SPECIAL first clause (`public_key.erl:460`) for a `'SubjectPublicKeyInfo'`
+  entry: it DEEP-decodes the SPKI into the concrete key record --
+  `{'RSAPublicKey', N, E}` for RSA, `{#'ECPoint'{point=Bytes}, Curve}` for EC.
+  `/2`'s `not_encrypted` clause (`public_key.erl:499-501`) does NOT deep-decode;
+  it is plain `der_decode(Asn1Type, Der)`, returning the RAW
+  `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', AlgOid, Params}, KeyDer}`
+  record (RSA params -> the atom `'NULL'`; EC params -> `{namedCurve, OidTuple}`).
+  Live probe (OTP 29.0.1): `pem_entry_decode/1 =:= /2` is `false` for an SPKI
+  entry. DREAM routes the two arities through separate paths -- `/1` calls the
+  SPKI deep-decoder, `/2` (and `der_decode/2`) call the raw decoder -- so both
+  match OTP. Deep-decode of DSA / ML-DSA / ML-KEM / SLH-DSA SPKI key types is
+  not supported by the der-decode surface; `/1` raises honest `notsup` for them
+  rather than fabricate a record (RSA + EC are covered, which is the v0.6 set).
   **Error-class parity (OTP 29.0.1):** OTP's `pem_entry_decode/{1,2}` is a set
   of guarded pure-BEAM clauses with no catch-all
   (`lib/public_key/src/public_key.erl:460-520`); an entry shape that matches no
@@ -611,8 +625,13 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
     Backend: `rsa::pkcs1::DecodeRsaPublicKey`.
   - `'RSAPrivateKey'`: returns `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`.
     Backend: `rsa::pkcs1::DecodeRsaPrivateKey`.
-  - `'SubjectPublicKeyInfo'`: returns the inner key (RSAPublicKey tuple
-    or `{{'ECPoint', Bytes}, {'namedCurve', OidTuple}}`).
+  - `'SubjectPublicKeyInfo'`: returns the RAW SPKI record
+    `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', AlgOid, Params}, KeyDer}`
+    (RSA params -> `'NULL'`; EC params -> `{namedCurve, OidTuple}`). This is the
+    plain ASN.1 decode -- it does NOT deep-decode into the concrete key record.
+    The deep decode (`{'RSAPublicKey', N, E}` / `{#'ECPoint'{}, Curve}`) is what
+    `pem_entry_decode/1` (and ONLY `/1`) layers on top -- see the
+    `pem_entry_decode/1,2` entry above for the `/1` vs `/2` asymmetry.
   - `'ECPrivateKey'`: returns `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE, asn1_NOVALUE}`.
     OTP record (6-tuple): `{version=ecPrivkeyVer1, privateKey, parameters, publicKey, attributes=asn1_NOVALUE}`.
     OTP ASN.1: `lib/public_key/asn1/ECPrivateKey.asn1`; record: `lib/public_key/include/public_key.hrl:ECPrivateKey`.
@@ -667,7 +686,8 @@ Shapes match OTP's ASN.1-generated records:
 
 ### Tests
 
-14 unit tests in `src/pki.rs` (inside `#[cfg(test)] mod tests`):
+Unit tests in `src/pki.rs` (inside `#[cfg(test)] mod tests`). The key ones for
+the `:public_key` surface:
 - `pem_decode_empty_returns_nil`
 - `pem_decode_non_binary_is_badarg`
 - `pem_decode_cert_produces_certificate_entry`
@@ -688,10 +708,20 @@ Shapes match OTP's ASN.1-generated records:
 - `pem_entry_decode_encrypted_rsa_aes128_matches_otp`
   (differential: modulus byte-for-byte vs OTP 29.0.1)
 - `pem_entry_decode_encrypted_rsa_aes128_wrong_password_errors`
+- `pem_entry_decode_spki_arity_asymmetry_matches_otp`
+  (differential: `/1` deep-decodes an RSA SubjectPublicKeyInfo entry to
+  `{'RSAPublicKey', N, E}` with N byte-for-byte vs OTP 29.0.1, while `/2`
+  returns the raw `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier',
+  {1,2,840,113549,1,1,1}, 'NULL'}, KeyDer}` record -- KeyDer byte-for-byte vs
+  OTP, and `/1 =/= /2` like OTP. Uses a committed RSA SPKI DER generated against
+  OTP 29.0.1; failing-first proven by collapsing the two arities through one
+  decoder.)
 
 Test fixtures generated in-process via `rcgen` (PKCS#8 ECDSA key, self-signed cert)
-and `rsa::RsaPrivateKey::new` (RSA-2048 key pair). No committed .beam fixtures
-required -- these are pure Rust BIF unit tests.
+and `rsa::RsaPrivateKey::new` (RSA-2048 key pair), plus one committed RSA
+SubjectPublicKeyInfo DER (public material only) generated against OTP 29.0.1 for
+the `/1` vs `/2` asymmetry differential. No committed .beam fixtures required --
+these are pure Rust BIF unit tests.
 
 ### New workspace dependencies
 

@@ -1026,6 +1026,21 @@ Items the design deliberately does NOT own (kept here):
     divergence; `pem_entry_decode_2_no_matching_clause_is_function_clause`.
   - Still honest-`notsup` (deferred per consumer): legacy
     PBES1/DES-EDE3/AES-192.
+  - RESOLVED: the `pem_entry_decode/1` vs `/2` SubjectPublicKeyInfo
+    deep-decode asymmetry (flagged by the function_clause / AES-128 lane).
+    OTP's `/1` has a SPECIAL SPKI clause (`public_key.erl:460`) that
+    deep-decodes a `'SubjectPublicKeyInfo'` entry into the concrete key
+    record (`{'RSAPublicKey', N, E}` / `{#'ECPoint'{}, Curve}`), while `/2`
+    (`public_key.erl:499-501`, plain `der_decode/2`) returns the RAW
+    `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', Oid, Params}, KeyDer}`
+    record (RSA params -> `'NULL'`, EC params -> `{namedCurve, Oid}`). Live
+    probe (OTP 29.0.1): `/1 =:= /2` is `false`. DREAM previously routed both
+    arities through one inner function (collapsing the asymmetry) AND its
+    `der_decode('SubjectPublicKeyInfo')` wrongly deep-decoded; both now match
+    OTP. Failing-test-first proved the divergence
+    (`pem_entry_decode_spki_arity_asymmetry_matches_otp`, committed RSA SPKI
+    DER + N/KeyDer byte-for-byte vs OTP). RSA + EC SPKI key types covered;
+    DSA / ML-DSA / ML-KEM / SLH-DSA SPKI deep-decode raises honest `notsup`.
 - **PKCS#12 parsing** (#75) -- `.p12` / `.pfx` cert bundle loading.
   v0.6-CONTINGENT (trigger: operator with PKCS#12 provisioning).
 
