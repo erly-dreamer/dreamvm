@@ -1651,7 +1651,7 @@ impl NodeCore {
         );
     }
 
-    fn send_remote_monitor_down(
+    pub(crate) fn send_remote_monitor_down(
         &self,
         peer: &NodeName,
         from: MonitorTarget,

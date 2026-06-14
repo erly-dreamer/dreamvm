@@ -81,8 +81,10 @@ loop.
   (`record_inbound_monitor` / `record_inbound_named_monitor`). Pid targets are
   indexed directly; Name targets are resolved via `named_processes.whereis` and
   indexed by the resolved pid in a secondary `inbound_named_by_pid` map so
-  `fire_monitor_down_for_pid` fires on that pid's death. `DemonitorP` (op 20)
-  removes the entry via `remove_inbound_monitor`. Mirrors blocking node.rs:1988-2016.
+  `fire_monitor_down_for_pid` fires on that pid's death. An unresolvable Name
+  target sends an immediate `noproc` `MonitorPExit` / `PayloadMonitorPExit`
+  back to the peer and records nothing. `DemonitorP` (op 20) removes the entry
+  via `remove_inbound_monitor`.
 - Outbound EXIT on local pid death: `propagate_links_on_death` now sends
   `DistMessage::Exit` (op 3) to the peer for each remote linked pid. Mirrors
   `erly-node-blocking`'s `propagate_exit_from_kill` remote branch.
@@ -337,7 +339,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - Inbound `MONITOR_P` (op 19) / `DEMONITOR_P` (op 20) recorded /
   removed. Outbound link EXIT on local pid death wired
   (`propagate_links_on_death`). Both covered by
-  `realotp_inbound_monitor.rs` against a real OTP fixture.
+  `realotp_inbound_monitor.rs` against a real OTP fixture. The inbound
+  unresolvable-name monitor path is covered by
+  `mode_b_inbound_monitor_p_unresolvable_name_replies_noproc`.
 - `NodeEvent::SpawnRequest` surfaces on inbound `SPAWN_REQUEST`;
   `reply_spawn_request` dispatches the matching `SPAWN_REPLY`.
   Covered by `mode_b_surfaces_spawn_request_without_handler` and

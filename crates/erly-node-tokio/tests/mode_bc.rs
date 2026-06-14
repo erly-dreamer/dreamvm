@@ -655,13 +655,13 @@ async fn mode_c_registers_with_epmd_and_accepts_lookup_connect() {
 }
 
 #[tokio::test]
-async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
+async fn mode_b_inbound_monitor_p_unresolvable_name_replies_noproc() {
     // A remote peer sending `DOP_MONITOR_P` with an atom target that does not
-    // resolve to any local pid must NOT add an entry to the monitor registry.
+    // resolve to any local pid must get an immediate `noproc` DOWN and must
+    // not add an entry to the monitor registry.
     //
     // OTP behaviour (`dist.c:2405-2408`): immediate `noproc` reply, nothing
-    // recorded. We do not (yet) send the noproc wire-reply, but the
-    // "record nothing" half is faithful.
+    // recorded.
     //
     // Before the fix: the inbound MonitorP arm recorded a
     // `MonitorTarget::Name` entry with no resolved pid. That entry was
@@ -672,6 +672,12 @@ async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
         .expect("server start_no_epmd");
     let client = Node::new(test_config("erly-noproc-mon-client@127.0.0.1")).expect("client new");
     let server_name = server.name().clone();
+    let (watcher, mut watcher_mailbox) = client
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
 
     let handle = client
         .connect_to_addr(
@@ -686,18 +692,41 @@ async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
 
     handle
         .send_raw(DistMessage::MonitorP {
-            from: test_pid("erly-noproc-mon-client@127.0.0.1", 11),
+            from: watcher.clone(),
             to: MonitorTarget::Name(atom("no_such_name")),
             ref_: test_ref("erly-noproc-mon-client@127.0.0.1", 1),
         })
         .expect("send MonitorP for unregistered name");
 
-    // Allow the server's drive task to process the inbound message.
-    for _ in 0..25 {
-        if server._test_monitor_registry_len().await != baseline {
-            break;
+    let event = tokio::time::timeout(Duration::from_secs(2), watcher_mailbox.recv())
+        .await
+        .expect("noproc DOWN timeout")
+        .expect("watcher mailbox recv");
+    match event {
+        MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        } => {
+            assert_eq!(
+                ref_,
+                test_ref("erly-noproc-mon-client@127.0.0.1", 1),
+                "DOWN ref must match the monitor ref"
+            );
+            assert_eq!(
+                target,
+                erly_node_substrate::MonitorDownTarget::Name {
+                    name: atom("no_such_name"),
+                    node: server.name().clone(),
+                },
+                "DOWN object must be the missing name on the server node"
+            );
+            assert!(
+                matches!(&reason, erly_etf::Term::Atom(a) if a.as_str() == "noproc"),
+                "DOWN reason must be noproc; got {reason:?}"
+            );
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        other => panic!("expected MonitorDown, got {other:?}"),
     }
 
     let after = server._test_monitor_registry_len().await;

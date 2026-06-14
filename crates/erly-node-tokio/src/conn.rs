@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_node_substrate::{classify_system_message, try_decode_system_message};
-use erly_symbols::{NodeName, Pid as ErlPid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::core::NodeCore;
@@ -389,11 +389,17 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
                     // pid dies. The name is kept for the DOWN object {Name, Node}.
                     if let Some(resolved) = core.named_processes.whereis(&name) {
                         core.record_name_targeted_monitor(ref_, from, name, resolved);
+                    } else {
+                        core.send_remote_monitor_down(
+                            peer_name,
+                            MonitorTarget::Name(name),
+                            from,
+                            ref_,
+                            Term::Atom(Atom::known("noproc")),
+                        );
                     }
                     // Unresolvable name: OTP replies noproc immediately and
-                    // records nothing (dist.c:2405-2408); we mirror the
-                    // "record nothing" half. The peer-side noproc wire-reply
-                    // itself is a separate deferred item. Recording a
+                    // records nothing (dist.c:2405-2408). Recording a
                     // `MonitorTarget::Name` entry with no resolved pid (as we
                     // did historically) was unreachable for firing and just
                     // leaked memory per noproc-monitor request.
