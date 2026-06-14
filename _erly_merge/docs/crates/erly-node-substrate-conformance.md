@@ -150,6 +150,7 @@ battery does not yet cover and the reason.
 | `link_normal_does_not_propagate` | non-trapping linked process survives a `normal` exit through link | `erl_proc_sig_queue.c` (no `NORMAL_KILLS` flag) |
 | `link_nonnormal_kills` | non-trapping linked process is killed by a non-`normal` exit, carrying the reason | `erl_proc_sig_queue.c` |
 | `link_to_trapping_delivers_exit` | trapping linked process receives cascading exit as a message and survives | `erl_proc_sig_queue.c` |
+| `link_to_missing_pid_returns_error` | link to a same-node pid the substrate never issued returns an error and leaves the caller alive | `bif.c` `link/1` `res_no_proc` |
 | `unlink_stops_propagation` | `unlink` stops exit propagation | `erl_proc_sig_queue.c` |
 | `demonitor_stops_down` | `demonitor` stops the `DOWN` | `erl_proc_sig_queue.c` |
 | `monitor_by_unregistered_name_fires_noproc` | `monitor(self, Name(unregistered))` fires immediate `DOWN(noproc)` | `bif.c` `monitor/2` BIF |
@@ -158,6 +159,10 @@ battery does not yet cover and the reason.
 | `send_to_local_pid_delivers_message` | `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox | `bif.c` `send_2` |
 | `send_to_registered_name_delivers_to_pid` | `send(LocalName, Msg)` resolves the name and delivers `Msg` to the resolved pid | `bif.c` `send_2` via `erts_whereis_name` |
 | `send_to_unregistered_name_fails` | `send(LocalName, Msg)` to an unregistered name returns an error (substrate-level analogue of OTP's `badarg`) | `bif.c` `send_2` resolution |
+| `send_to_remote_pid_records_attempt` | `send(RemotePid, Msg)` accepts the fire-and-forget send and returns `Ok` | `bif.c` `send_2`; `dist.c` `erts_dsig_send` |
+| `send_to_remote_name_records_attempt` | `send({Name, RemoteNode}, Msg)` accepts the fire-and-forget send and returns `Ok` | `bif.c` `send_2`; `dist.c` `erts_dsig_send` |
+| `send_to_alias_ref_records_attempt` | `send(AliasRef, Msg)` accepts the fire-and-forget alias send and returns `Ok` | `dist.h` `DOP_ALIAS_SEND` |
+| `spawn_local_named_name_collision_returns_error` | duplicate named spawn returns an error and leaves the original registration intact | substrate contract; `bif.c` `register_2` |
 | `reply_gen_call_returns_ok` | `reply_gen_call` is infallible: the Mref and Alias paths both return `Ok` even when the caller node is not connected (fire-and-forget per `gen.erl:240-282`) | `gen.erl:240-282` gen_server reply shape |
 | `reply_spawn_request_returns_ok` | `reply_spawn_request` is infallible: the Accepted and Refused paths both return `Ok` even for an unknown ref (no stash entry is a no-op, not an error) | substrate contract; `erl_process.c:13099-13103` SPAWN_REQUEST opts |
 

@@ -113,6 +113,10 @@ pub trait NodeSubstrate {
     fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error>;
 
     /// Establish a link from `from` to `to`.
+    ///
+    /// Local targets must be pids issued by the substrate. Mailbox-less issued
+    /// pids may still be valid hosted process identities; fabricated same-node
+    /// pids fail.
     fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error>;
 
     /// Remove a link from `from` to `to`.

@@ -113,7 +113,10 @@ loop.
 - `Node::reply_spawn_request(ref_, response)` -- answer a stashed
   inbound `SPAWN_REQUEST` by ref; async wrapper over the guard method.
 - `Node::link(from, target)` / `Node::unlink(from, target)` --
-  register / deregister a local link. Async wrappers.
+  register / deregister a local link. Local link targets must be pids
+  issued by this node. Mailbox-less issued pids are accepted for hosted
+  process identities; fabricated same-node pids fail with
+  `NodeError::ProcessNotAlive`. Async wrappers.
 - `Node::terminate_local(pid)` -- unregister name + fire EXIT to
   links + DOWN to monitors + unsubscribe mailbox; async wrapper.
 - `Node::exit_self(self_pid, reason)` -- model OTP `erlang:exit/2`

@@ -212,6 +212,11 @@ fn link_to_trapping_delivers_exit() {
 }
 
 #[test]
+fn link_to_missing_pid_returns_error() {
+    with_node(erly_node_substrate_conformance::link_to_missing_pid_returns_error);
+}
+
+#[test]
 fn unlink_stops_propagation() {
     with_node(erly_node_substrate_conformance::unlink_stops_propagation);
 }

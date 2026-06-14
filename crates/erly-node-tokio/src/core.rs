@@ -1413,6 +1413,12 @@ impl NodeCore {
     ) -> Result<(), NodeError> {
         match to {
             erly_node_substrate::LinkTarget::LocalPid(to_pid) => {
+                if !self.is_local_pid(&to_pid) {
+                    return Err(NodeError::PidNotLocal { pid: to_pid });
+                }
+                if !self.process_registry.has_allocated_pid(&to_pid) {
+                    return Err(NodeError::ProcessNotAlive { pid: to_pid });
+                }
                 self.links.add(from, to_pid);
                 Ok(())
             }

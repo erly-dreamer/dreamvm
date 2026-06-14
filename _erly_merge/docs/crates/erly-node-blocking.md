@@ -630,6 +630,9 @@ impl Node {
     ) -> Result<(), NodeError>;
 
     // -- Links + monitors --
+    /// Local link targets must be pids issued by this node. Mailbox-less
+    /// issued pids are accepted for hosted process identities; fabricated
+    /// same-node pids fail with `NodeError::ProcessNotAlive`.
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
     pub fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
     pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError>;

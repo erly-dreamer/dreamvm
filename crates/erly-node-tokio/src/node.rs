@@ -421,6 +421,9 @@ impl Node {
     /// For a remote `to` pid whose node is currently connected, sends
     /// `DistMessage::Link` to the peer. Records the link locally regardless,
     /// so nodedown EXIT fires even if the wire-send races a disconnect.
+    /// Local targets must be pids issued by this node, including mailbox-less
+    /// hosted process identities. Same-node pids that were never issued fail
+    /// with `ProcessNotAlive`.
     pub async fn link(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         self.core.lock().await.link(from, to)
     }

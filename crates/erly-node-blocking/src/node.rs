@@ -730,7 +730,10 @@ impl Node {
     /// Establish a link from `from` to `to`.
     ///
     /// For local-to-remote links, sends `DistMessage::Link` to the peer and
-    /// records in the link registry. For local-to-local links, records only.
+    /// records in the link registry. For local-to-local links, the target must
+    /// be a pid issued by this node, including mailbox-less hosted process
+    /// identities. Same-node pids that were never issued fail with
+    /// `ProcessNotAlive`.
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         self.core.borrow_mut().link(from, to)
     }
@@ -1103,6 +1106,12 @@ impl NodeCore {
     pub(crate) fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         match to {
             LinkTarget::LocalPid(to_pid) => {
+                if !self.is_local_pid(&to_pid) {
+                    return Err(NodeError::PidNotLocal { pid: to_pid });
+                }
+                if !self.process_registry.has_allocated_pid(&to_pid) {
+                    return Err(NodeError::ProcessNotAlive { pid: to_pid });
+                }
                 self.link_registry.add(from, to_pid);
                 Ok(())
             }

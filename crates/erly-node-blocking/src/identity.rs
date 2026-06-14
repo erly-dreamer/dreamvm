@@ -38,6 +38,15 @@ impl ProcessRegistry {
         Pid::new(self.node.clone(), id, serial, self.creation)
     }
 
+    pub fn has_allocated_pid(&self, pid: &Pid) -> bool {
+        if pid.node() != &self.node || pid.creation() != self.creation {
+            return false;
+        }
+
+        pid.serial() < self.next_serial
+            || (pid.serial() == self.next_serial && pid.id() < self.next_id)
+    }
+
     pub fn allocate_ref(&mut self) -> Ref {
         let (w0, carry) = self.ref_counter[0].overflowing_add(1);
         self.ref_counter[0] = w0;

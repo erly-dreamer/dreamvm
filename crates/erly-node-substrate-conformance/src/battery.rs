@@ -227,11 +227,11 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
 /// The signal tier covers the full OTP exit-signal rule set -- `normal`
 /// (ignored by a non-trapping target), `kill` (untrappable, rewritten to
 /// `killed`), and arbitrary reasons -- across both direct `exit` and link
-/// propagation, plus monitor `DOWN` (by pid and by local registered name)
-/// and the trap-exit message path, plus the basic `send` round-trip in
-/// both pid-targeted and name-targeted forms, plus the reply-tier round-trips
-/// (`reply_gen_call` and `reply_spawn_request`), which pin that both ops are
-/// infallible across all conforming substrates.
+/// propagation, plus link target resolution, plus monitor `DOWN` (by pid and
+/// by local registered name) and the trap-exit message path, plus the basic
+/// `send` round-trip in both pid-targeted and name-targeted forms, plus the
+/// reply-tier round-trips (`reply_gen_call` and `reply_spawn_request`), which
+/// pin that both ops are infallible across all conforming substrates.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -242,6 +242,7 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     link_normal_does_not_propagate(subject);
     link_nonnormal_kills(subject);
     link_to_trapping_delivers_exit(subject);
+    link_to_missing_pid_returns_error(subject);
     unlink_stops_propagation(subject);
     demonitor_stops_down(subject);
     monitor_by_unregistered_name_fires_noproc(subject);
@@ -473,6 +474,37 @@ pub fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
             reason: reason("shutdown")
         }],
         "a trapping linked process must receive the cascading exit as a message"
+    );
+}
+
+/// `link(Pid)` to a same-node pid the substrate never issued returns `noproc`
+/// rather than recording a dangling local link. The exact substrate error type
+/// is implementation-owned, so the battery pins only the observable contract:
+/// the call fails, the caller survives, and no signal is delivered.
+pub fn link_to_missing_pid_returns_error<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (linker, mut lb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn linker");
+    let missing = Pid::new(
+        linker.node().clone(),
+        linker.id(),
+        linker.serial().wrapping_add(1),
+        linker.creation(),
+    );
+    let result = s.link(linker.clone(), LinkTarget::LocalPid(missing));
+    assert!(
+        result.is_err(),
+        "link to a missing local pid must return an error, got {result:?}"
+    );
+    assert!(
+        s.is_process_alive(&linker),
+        "linking to a missing pid must not kill the caller"
+    );
+    assert_eq!(
+        C::observe(&mut lb),
+        vec![],
+        "linking to a missing pid must not deliver a signal"
     );
 }
 

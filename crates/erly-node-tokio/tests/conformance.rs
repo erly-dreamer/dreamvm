@@ -152,6 +152,7 @@ scenario!(kill_is_untrappable);
 scenario!(link_normal_does_not_propagate);
 scenario!(link_nonnormal_kills);
 scenario!(link_to_trapping_delivers_exit);
+scenario!(link_to_missing_pid_returns_error);
 scenario!(unlink_stops_propagation);
 scenario!(demonitor_stops_down);
 scenario!(monitor_by_unregistered_name_fires_noproc);

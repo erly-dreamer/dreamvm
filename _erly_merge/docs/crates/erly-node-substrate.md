@@ -116,7 +116,9 @@ API in `docs/crates/erly-node-blocking.md`):
     `demonitor(&mut self, from: Pid, ref_: Ref)
     -> Result<(), Self::Error>`.
   - `link(&mut self, from: Pid, to: LinkTarget)`,
-    `unlink(&mut self, from: Pid, to: LinkTarget)`.
+    `unlink(&mut self, from: Pid, to: LinkTarget)`. Local link targets
+    must be substrate-issued pids. Mailbox-less issued pids may still
+    be valid hosted process identities; fabricated same-node pids fail.
 
 - **Exit** (non-blocking):
   - `exit(&mut self, to: Pid, reason: Term)
