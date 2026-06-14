@@ -8,15 +8,16 @@
 //!   atom in `name_domain` field (DecodeState), missing `started` key
 //!   (MissingStateKey), missing `name` when started (MissingStateKey),
 //!   missing `name_type` when started (MissingStateKey),
-//!   missing `name_domain` when started (MissingStateKey), non-map reply
-//!   (UnexpectedReply), started=no with name absent (success).
+//!   missing `name_domain` when started (MissingStateKey), non-atom `name`
+//!   value (UnexpectedReply), non-map reply (UnexpectedReply), started=no
+//!   with name absent (success).
 //! - `get_net_ticktime` reply: bare pos_integer (Seconds), bare BigInt
 //!   (Seconds), `{ongoing_change_to, pos_integer()}` (ChangingTo),
 //!   `{ongoing_change_to, BigInt}` (ChangingTo), `ignored` atom (Ignored),
 //!   non-integer bare value (UnexpectedReply), wrong tuple tag
 //!   (UnexpectedReply), non-pos int in tuple (UnexpectedReply), atom reply
 //!   other than ignored (UnexpectedReply), bare SmallInteger(0) and Integer(0)
-//!   (UnexpectedReply -- zero is not a pos_integer).
+//!   (UnexpectedReply), negative Integer and BigInt (UnexpectedReply).
 //! - `get_state` short-circuit: `started => no` with extra keys present is
 //!   short-circuited -- extras are ignored, decoder returns the Stopped state.
 //!
@@ -252,9 +253,9 @@ fn get_state_dynamic_name_undefined_preserved() {
 }
 
 #[test]
-fn get_state_non_atom_name_value_is_decode_state() {
+fn get_state_non_atom_name_value_is_unexpected_reply() {
     // name => SmallInteger(42) is not a valid atom; must surface as a
-    // typed error rather than being coerced or silently truncated.
+    // structural mismatch because name is not an enum-discriminant field.
     let reply = Term::Map(vec![
         (atom_term("started"), atom_term("static")),
         (atom_term("name"), Term::SmallInteger(42)),
@@ -262,10 +263,7 @@ fn get_state_non_atom_name_value_is_decode_state() {
         (atom_term("name_domain"), atom_term("shortnames")),
     ]);
     let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
-    assert!(
-        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name"),
-        "expected DecodeState(name), got {err:?}"
-    );
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
 }
 
 #[test]
@@ -383,6 +381,18 @@ fn get_net_ticktime_list_reply_is_unexpected_reply() {
 fn get_net_ticktime_negative_int_is_unexpected_reply() {
     // pos_integer() means > 0; negative values are invalid.
     let reply = Term::Integer(-60);
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_negative_bigint_is_unexpected_reply() {
+    // Negative BigInt takes the same pos_integer rejection path as negative
+    // Integer, but through the BigInt arm in term_to_u64.
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![60],
+    });
     let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
     assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
 }

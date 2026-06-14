@@ -87,7 +87,8 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, 
 /// Unknown atoms in `started`, `name_type`, or `name_domain` fields surface
 /// as `NetKernelError::DecodeState` so future OTP versions that add new
 /// variants do not produce a panic or silent truncation. A non-atom value
-/// for the `name` field also surfaces as `NetKernelError::DecodeState`.
+/// for the free-form `name` atom is a structural mismatch and surfaces as
+/// `NetKernelError::UnexpectedReply`.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
 /// `handle_call(get_state, ...)` lines 1322-1343;
@@ -168,13 +169,23 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
     // preserve it as-is (net_kernel.erl lines 1330-1332). Non-atom values
     // are a decoder error -- we do not coerce them. A missing `name` key
     // when started != no is also a decoder error.
-    let name = etf_map_get_atom_strict(&pairs, "name")
-        .map_err(|got| NetKernelError::DecodeState {
-            call,
-            field: "name",
-            got,
-        })?
-        .ok_or(NetKernelError::MissingStateKey { call, key: "name" })?;
+    let name = match etf_map_get_atom_strict(&pairs, "name") {
+        Ok(Some(name)) => name,
+        Ok(None) => return Err(NetKernelError::MissingStateKey { call, key: "name" }),
+        Err(_) => {
+            let term = pairs
+                .iter()
+                .find_map(|(k, v)| match k {
+                    Term::Atom(a) if a.as_str() == "name" => Some(v.clone()),
+                    _ => None,
+                })
+                .expect("etf_map_get_atom_strict only errors when key is present");
+            return Err(NetKernelError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    };
 
     let name_type_atom = etf_map_get_atom_strict(&pairs, "name_type")
         .map_err(|got| NetKernelError::DecodeState {
