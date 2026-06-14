@@ -178,7 +178,10 @@ the `ResourceInner` destructor for the leftover allocation.
   (matching `erlang:hibernate/3` semantics).
 - `GcStats`: per-collection diagnostic counters + elapsed time;
   `reduction_cost()` returns OTP's `gc_cost(total_kept, 0)` charge for
-  the scheduler to debit (K3 Gap A). `gc_cost` is also exported free.
+  the scheduler to debit (K3 Gap A); `hibernate_reduction_cost()` returns
+  `gc_cost(total_kept, total_kept)` for the hibernate full-sweep path,
+  matching OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1094-1101`).
+  `gc_cost` is also exported free.
 - `node_accounting`: node-wide GC aggregate (`record_gc` / `gc_totals`)
   feeding `erlang:statistics(garbage_collection) -> {NumGcs,
   WordsReclaimed, 0}`. `dreamvm-sched` calls `record_gc(&stats)` at the
@@ -325,10 +328,12 @@ the `ResourceInner` destructor for the leftover allocation.
   snapshot and `unsafe-arena` Cheney) -- both report `young_kept`/
   `old_kept`. Pinned by `gc_reduction_count_oracle.rs` (exact per-size
   charge + proportional-to-live-heap monotonicity, both builds).
-  *Residual:* the hibernate full-sweep path (`hibernate_roots`) discards
-  its `GcStats` and is not yet charged (OTP charges it at `:1101`);
-  small, separate from the slot-boundary headline, tracked in the K3
-  backlog cluster.
+  *Residual closed (K3 Gap A):* `hibernate` and `hibernate_roots` now
+  return `GcStats`; `GcStats::hibernate_reduction_cost()` uses
+  `gc_cost(total_kept, total_kept)` (OTP `erl_gc.c:1094,1101`), charged
+  at both hibernate call sites in `run_loop/mod.rs` and in
+  `SignalDispatch::hibernate`. Full coverage: snapshot and arena paths,
+  and the BIF-dispatch path.
 - **Allocation-pressure GC trigger.** K3. **Slot-boundary trigger
   landed; `need` parameter still deferred.** The scheduler now fires
   `gc_minor` only when the young generation reaches its occupancy limit
@@ -430,7 +435,9 @@ narrow at v0.3+ when the relevant interp grow items land.
   once per dead term; escalation to major on counter saturation; major
   GC shrinks `old_limit` when survivors collapse below the 25% threshold
   (matching `adjust_after_fullsweep`); hibernate collapses heap; hibernate
-  fires drop hook for dead terms. 28 unit tests + 1 doctest. All pass.
+  fires drop hook for dead terms; hibernate returns `GcStats` with
+  `hibernate_reduction_cost() == gc_cost(live, live)` (K3 residual).
+  31 unit tests + 1 doctest. All pass.
 - **Real fixtures**: a GC-stress `.beam` fixture (compiled from `.erl`
   against pinned OTP) that allocates heavily and exercises promotion.
   Committed under `dreamvm-test-fixtures` at C3.

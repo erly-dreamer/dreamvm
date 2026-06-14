@@ -99,9 +99,11 @@ remaining work items.
   conservative `delta >= 500` bound (the design's 176000 "tighten"
   goal was refuted: the gc_stress accumulator keeps little live data, so
   the GC charge is small vs the instruction baseline, and exact-integer
-  parity is explicitly a non-goal per design 3.2). *Residual (separate,
-  small):* the hibernate full-sweep path discards its `GcStats` and is
-  not yet charged (OTP charges it at `erl_gc.c:1101`).
+  parity is explicitly a non-goal per design 3.2). *Residual (K3 Gap A):*
+  the hibernate full-sweep charge -- CLOSED. `hibernate`/`hibernate_roots`
+  now return `GcStats`; `GcStats::hibernate_reduction_cost()` uses
+  `gc_cost(total_kept, total_kept)` (OTP `erl_gc.c:1094,1101`); charged
+  at both run_loop hibernate sites and in `SignalDispatch::hibernate`.
 - **Allocation-pressure GC trigger -- `need` parameter + inline
   allocate-path trigger.** Best landed with GC reduction charging; not
   required for correctness because the young generation is a
@@ -1183,11 +1185,12 @@ direction already settled.
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **Oracle regenerator project (PARTIAL -- exception + bif + interp +
-  crypto + lists done).** Make the remaining Required-tier generators FULL
-  regenerators driving OTP over the entire committed input set (matching
-  `gen-asn1-oracle`), with the `curated = true` + `curated_reason`
-  carve-out from ADR 0008's Amendments for genuinely-non-reproducible
-  entries.
+  crypto + lists + maps done; the `oracle_tag` -> `otp_expr` harness now
+  unlocks the runtime-shaped spot-checkers).** Make the remaining
+  Required-tier generators FULL regenerators driving OTP over the entire
+  committed input set (matching `gen-asn1-oracle`), with the
+  `curated = true` + `curated_reason` carve-out from ADR 0008's Amendments
+  for genuinely-non-reproducible entries.
   - The `gen-exception-oracle` / `gen-bif-oracle` / `gen-interp-oracle`
     full regenerators have landed (the `curated = true` carve-out
     mechanism in `crates/xtask/src/oracle/exception.rs` is the template

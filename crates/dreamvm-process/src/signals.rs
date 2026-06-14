@@ -567,7 +567,13 @@ impl SignalDispatch {
         // reachable from resume_args (i.e. resources not needed for the
         // resume call) during hibernate's full-sweep GC.
         let hook = ForceCloseResourceDropHook;
-        process.heap.hibernate(resume_args, Some(&hook));
+        // K3 residual: hibernate full-sweep charges reductions.
+        // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
+        // `BUMP_REDS(p, gc_cost(final_size, final_size))`.
+        // `hibernate_reduction_cost` reproduces that formula over `total_kept`.
+        let stats = process.heap.hibernate(resume_args, Some(&hook));
+        let hib_reds = stats.hibernate_reduction_cost();
+        process.reductions = process.reductions.saturating_add(hib_reds as u64);
         process.status = ProcessStatus::Hibernated;
     }
 }

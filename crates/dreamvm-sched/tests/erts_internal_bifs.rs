@@ -11,9 +11,9 @@
 //! - `prepare`          -> `has_old_code` (false when there is no old generation)
 //! - `prepare_on_load`  -> same
 //! - `abort`            -> `false` (OTP `am_abort` returns am_false; the old
-//!                          generation is left in place)
+//!   generation is left in place)
 //! - `complete`         -> `true` iff an old generation existed (then removed);
-//!                          `false` when there was none
+//!   `false` when there was none
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

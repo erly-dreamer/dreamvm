@@ -2230,14 +2230,38 @@ impl Scheduler {
                         }
                         roots.push(&mut task.interp.caught_stacktrace);
                         roots.extend(proc.mailbox.roots_mut());
-                        proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                        // K3 residual: hibernate full-sweep charges reductions.
+                        // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1100-1101`)
+                        // calls `BUMP_REDS(p, gc_cost(final_size, final_size))`.
+                        // `hibernate_reduction_cost` reproduces that formula over
+                        // `total_kept` (the DREAM analogue of `final_size`).
+                        let stats = proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                        let hib_reds = stats.hibernate_reduction_cost();
+                        if hib_reds > 0 {
+                            let scaled = (hib_reds as u64)
+                                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+                                / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                            proc.reductions = proc.reductions.saturating_add(scaled);
+                        }
                         proc.status = ProcessStatus::Waiting;
                     }
                 }
                 #[cfg(not(feature = "unsafe-arena"))]
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     let hook = ForceCloseResourceDropHook;
-                    proc.heap.hibernate(&resume_args, Some(&hook));
+                    // K3 residual: hibernate full-sweep charges reductions.
+                    // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1100-1101`)
+                    // calls `BUMP_REDS(p, gc_cost(final_size, final_size))`.
+                    // `hibernate_reduction_cost` reproduces that formula over
+                    // `total_kept` (the DREAM analogue of `final_size`).
+                    let stats = proc.heap.hibernate(&resume_args, Some(&hook));
+                    let hib_reds = stats.hibernate_reduction_cost();
+                    if hib_reds > 0 {
+                        let scaled = (hib_reds as u64)
+                            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+                            / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                        proc.reductions = proc.reductions.saturating_add(scaled);
+                    }
                     proc.status = ProcessStatus::Waiting;
                 }
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {

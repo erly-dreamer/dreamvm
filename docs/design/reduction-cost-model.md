@@ -421,10 +421,53 @@ What shipped:
     the collector level in `gc_reduction_count_oracle.rs` instead, which
     is the cheap, stable, exact-formula gate.
 
-Residual (not Gap A): the hibernate GC path (`run_loop/mod.rs`
-`hibernate_roots`) discards its `GcStats` and is not charged. OTP does
-charge it (`erl_gc.c:1101`). Small, separate from the slot-boundary
-headline; tracked in the backlog K3 cluster.
+Residual (not Gap A): the hibernate GC path was tracked separately; see
+Chunk 1 Residual below for the follow-on that closed it.
+
+### Chunk 1 Residual -- Hibernate GC reduction charging -- LANDED
+
+Landed `feat(gc,sched): charge hibernate full-sweep GC to process reductions
+(K3 Gap A residual)`.
+
+What shipped:
+
+- **`dreamvm-gc/src/stats.rs`**: `GcStats::hibernate_reduction_cost()` added.
+  OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1094-1101`) returns
+  `gc_cost(final_size, final_size)` where `final_size` is the compacted
+  live-heap size after the full sweep -- double-charging both arguments
+  to reflect the live-word traversal AND the exact-size copy OTP performs.
+  DREAM's analogue of `final_size` is `total_kept` (the terms that survived
+  both young and old generations). `hibernate_reduction_cost()` returns
+  `gc_cost(total_kept, total_kept)` -- i.e. `total_kept/10 + total_kept/100`,
+  floored at 1.
+
+- **`dreamvm-gc/src/heap.rs`**: `hibernate` and `hibernate_roots` now return
+  `GcStats` (previously `()`), forwarding the `GcStats` produced by
+  `gc_major_refs` / `gc_major_arena`. The shrink of `old_limit` follows the
+  GC as before.
+
+- **`dreamvm-sched/src/run_loop/mod.rs`**: both the `unsafe-arena`
+  (`hibernate_roots`) and snapshot (`hibernate`) call sites now capture the
+  returned `GcStats`, call `hibernate_reduction_cost()`, and add the scaled
+  cost to `proc.reductions` with the same `COST_MULTIPLIER` pattern as the
+  slot-boundary minor GC (K3 Gap A).
+
+- **`dreamvm-process/src/signals.rs`**: `SignalDispatch::hibernate` (used by
+  the BIF dispatch path and table-level tests) also captures the returned
+  `GcStats` and charges `process.reductions.saturating_add(hib_reds)`.
+
+Gates (all green):
+
+- `heap::tests::hibernate_reduction_cost_is_proportional_to_live_heap`: 100
+  live terms promoted to old, 10 dead terms allocated, hibernate called; asserts
+  `stats.total_kept() == 100` and `stats.hibernate_reduction_cost() == gc_cost(100, 100)`.
+  Verifies the formula at the collector level without a scheduler harness.
+- All pre-existing hibernate tests pass unchanged (the signature change from `()`
+  to `GcStats` has no observable effect on the test assertions).
+- `just gate` green.
+
+OTP citation: `erl_gc.c:1094` `return gc_cost(final_size, final_size)`;
+`erl_gc.c:1100-1101` `int reds = garbage_collect_hibernate(p, 1); BUMP_REDS(p, reds)`.
 
 ### Chunk 2 -- Size-proportional BIF costs (Gap B) -- LANDED
 

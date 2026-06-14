@@ -944,11 +944,12 @@ impl ProcessHeap {
     ///
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
-    pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) {
+    pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let refs: Vec<&Term> = roots.iter().collect();
-        self.gc_major_refs(&refs, hook);
+        let stats = self.gc_major_refs(&refs, hook);
         // Shrink old limit to minimal (INITIAL_HEAP_SIZE floor).
         self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+        stats
     }
 
     /// Hibernate from the complete `&mut`-slot [`Rootset`] (C4 S0). See
@@ -957,17 +958,19 @@ impl ProcessHeap {
         &mut self,
         roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
-    ) {
+    ) -> GcStats {
         #[cfg(feature = "unsafe-arena")]
         {
-            self.gc_major_arena(roots, hook);
+            let stats = self.gc_major_arena(roots, hook);
             self.old_limit = INITIAL_HEAP_SIZE.max(self.old_region.len() + 1);
+            stats
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
             let refs: Vec<&Term> = roots.iter().collect();
-            self.gc_major_refs(&refs, hook);
+            let stats = self.gc_major_refs(&refs, hook);
             self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+            stats
         }
     }
 }
@@ -1401,6 +1404,55 @@ mod tests {
             "hook fired for all 3 dead terms during hibernate"
         );
         assert_eq!(heap.old_len(), 0, "no survivors when roots is empty");
+    }
+
+    // K3 residual: hibernate full-sweep charges a reduction cost proportional
+    // to the live heap, matching OTP `erts_garbage_collect_hibernate`
+    // (`erl_gc.c:1098-1102`): `BUMP_REDS(p, gc_cost(final_size, final_size))`.
+    //
+    // With N live words after the sweep, `hibernate_reduction_cost()` must
+    // equal `gc_cost(N, N)` = `N/10 + N/100`, floored at 1.  This exercises
+    // the K3 residual without a scheduler harness: the GcStats path is proven
+    // correct at the heap level, and the run_loop charge site is the same
+    // pattern already tested by the slot-boundary GC.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))]
+    fn hibernate_reduction_cost_is_proportional_to_live_heap() {
+        use crate::stats::gc_cost;
+
+        let mut heap = ProcessHeap::new();
+        // Put 100 live terms on the heap via minor GC (promotes to old gen).
+        let roots: Vec<Term> = (0..100).map(int).collect();
+        for r in &roots {
+            heap.alloc(r.clone());
+        }
+        heap.gc_minor(&roots, None);
+        // 10 dead terms: not in roots, will be collected by hibernate.
+        for i in 100..110 {
+            heap.alloc(int(i));
+        }
+
+        let stats = heap.hibernate(&roots, None);
+
+        // After hibernate: 100 survivors in old gen, young cleared.
+        assert_eq!(heap.old_len(), 100, "only live roots survive");
+        assert_eq!(heap.young_len(), 0, "young cleared by hibernate");
+
+        // GcStats must reflect the 100 survivors.
+        assert_eq!(stats.total_kept(), 100, "GcStats: 100 live words kept");
+
+        // hibernate_reduction_cost must match gc_cost(100, 100).
+        let expected = gc_cost(100, 100);
+        assert_eq!(
+            stats.hibernate_reduction_cost(),
+            expected,
+            "hibernate_reduction_cost must match gc_cost(live, live) = {expected}"
+        );
+        // Sanity: cost must be >= 1 (OTP floor) and > 0 for a non-trivial heap.
+        assert!(
+            stats.hibernate_reduction_cost() >= 1,
+            "hibernate_reduction_cost must be at least 1"
+        );
     }
 
     #[test]
