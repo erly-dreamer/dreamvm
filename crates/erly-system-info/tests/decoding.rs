@@ -815,6 +815,31 @@ fn system_flag_previous_unsigned_integer() {
 }
 
 #[test]
+fn system_flag_previous_unsigned_integer_above_u32_max() {
+    use erly_etf::{BigInt, Sign};
+
+    let value = u32::MAX as u64 + 1;
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: {
+            let mut digits = Vec::new();
+            let mut rest = value;
+            while rest > 0 {
+                digits.push((rest & 0xff) as u8);
+                rest >>= 8;
+            }
+            digits
+        },
+    });
+    let flag = SystemFlag::BacktraceDepth(20);
+    let prev = parse_system_flag_reply(reply, &flag, SYSTEM_FLAG).unwrap();
+    assert_eq!(
+        prev,
+        erly_system_info::SystemFlagPrevious::UnsignedInteger(value)
+    );
+}
+
+#[test]
 fn system_flag_previous_boolean() {
     let flag = SystemFlag::SchedulerWallTime(true);
     let prev = parse_system_flag_reply(atom_term("false"), &flag, SYSTEM_FLAG).unwrap();

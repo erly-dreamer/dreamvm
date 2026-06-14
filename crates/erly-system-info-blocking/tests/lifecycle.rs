@@ -14,9 +14,11 @@ use std::sync::Mutex;
 use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_symbols::NodeName;
 use erly_system_info_blocking::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoClient,
-    SystemInfoClientError, SystemInfoKey,
+    MemoryType, MicrostateAccountingAction, NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions,
+    StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoClient, SystemInfoClientError,
+    SystemInfoKey,
 };
 
 fn build_live_with_replies(
@@ -83,6 +85,43 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
         panic!("F is atom");
     };
     (m.as_str().to_string(), f.as_str().to_string())
+}
+
+fn extract_call_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    let Term::List { elements, tail } = &request[3] else {
+        panic!("request args is a proper list");
+    };
+    assert_eq!(**tail, Term::Nil, "request args should be proper");
+    elements.clone()
+}
+
+fn nodes_with_info_reply(entries: Vec<(&str, Vec<(&str, Term)>)>) -> Term {
+    Term::List {
+        elements: entries
+            .into_iter()
+            .map(|(name, pairs)| {
+                Term::Tuple(vec![
+                    atom_term(name),
+                    Term::Map(
+                        pairs
+                            .into_iter()
+                            .map(|(key, value)| (atom_term(key), value))
+                            .collect(),
+                    ),
+                ])
+            })
+            .collect(),
+        tail: Box::new(Term::Nil),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +347,40 @@ fn nodes_with_info_sends_one_envelope_and_accepts_empty_reply() {
     assert_eq!(f, "nodes");
 }
 
+#[test]
+fn nodes_with_info_decodes_non_empty_reply() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@host",
+        vec![
+            ("connection_id", uint(42)),
+            ("node_type", atom_term("hidden")),
+        ],
+    )]);
+    let (mut live, sent) = build_live_with_replies(vec![reply]);
+    let opts = NodesInfoOptions {
+        connection_id: true,
+        node_type: true,
+    };
+
+    let infos = live
+        .nodes_with_info(NodeFilter::Connected, opts)
+        .expect("nodes_with_info");
+
+    assert_eq!(
+        infos,
+        vec![NodeInfo {
+            name: NodeName::parse("peer@host").expect("valid node name"),
+            connection_id: Some(Some(42)),
+            node_type: Some(NodeTypeInfo::Hidden),
+        }]
+    );
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1, "expected one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "nodes");
+}
+
 // ---------------------------------------------------------------------------
 // nodes_with_info_iter
 // ---------------------------------------------------------------------------
@@ -351,6 +424,30 @@ fn nodes_with_info_iter_single_node_yields_one_ok_item() {
     assert_eq!(info.name.to_string(), "peer@host");
 }
 
+#[test]
+fn nodes_with_info_iter_decode_error_yields_one_err_then_stops() {
+    let reply = nodes_with_info_reply(vec![(
+        "peer@host",
+        vec![("connection_id", atom_term("not_an_integer"))],
+    )]);
+    let (mut live, _sent) = build_live_with_replies(vec![reply]);
+    let opts = NodesInfoOptions {
+        connection_id: true,
+        node_type: false,
+    };
+    let mut iter = live.nodes_with_info_iter(NodeFilter::Connected, opts);
+
+    let first = iter.next();
+    assert!(
+        matches!(first, Some(Err(SystemInfoClientError::DecodeKey { .. }))),
+        "expected one Err(DecodeKey), got {first:?}"
+    );
+    assert!(
+        iter.next().is_none(),
+        "iterator must end after the Err item"
+    );
+}
+
 /// RPC-level failure: `nodes_with_info_iter` over a failing adapter yields
 /// exactly one `Err` item and then ends.
 ///
@@ -370,4 +467,56 @@ fn nodes_with_info_iter_rpc_failure_yields_one_err_then_stops() {
     );
     let second = iter.next();
     assert!(second.is_none(), "iterator must end after the Err item");
+}
+
+#[test]
+fn system_flag_variants_send_expected_flag_atoms_and_decode_previous_values() {
+    let replies = vec![uint(10), uint(4), uint(2), uint(128), atom_term("true")];
+    let (mut live, sent) = build_live_with_replies(replies);
+
+    assert_eq!(
+        live.system_flag(SystemFlag::FullsweepAfter(7))
+            .expect("fullsweep_after"),
+        SystemFlagPrevious::UnsignedInteger(10)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::SchedulersOnline(2))
+            .expect("schedulers_online"),
+        SystemFlagPrevious::UnsignedInteger(4)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::DirtyCpuSchedulersOnline(1))
+            .expect("dirty_cpu_schedulers_online"),
+        SystemFlagPrevious::UnsignedInteger(2)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::OutstandingSystemRequestsLimit(64))
+            .expect("outstanding_system_requests_limit"),
+        SystemFlagPrevious::UnsignedInteger(128)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::MicrostateAccounting(
+            MicrostateAccountingAction::TrueAction
+        ))
+        .expect("microstate_accounting"),
+        SystemFlagPrevious::Boolean(true)
+    );
+
+    let messages = sent.lock().unwrap();
+    let expected = [
+        "fullsweep_after",
+        "schedulers_online",
+        "dirty_cpu_schedulers_online",
+        "outstanding_system_requests_limit",
+        "microstate_accounting",
+    ];
+    assert_eq!(messages.len(), expected.len());
+    for (message, flag_name) in messages.iter().zip(expected) {
+        let (m, f) = extract_call_target(message);
+        assert_eq!(m, "erlang");
+        assert_eq!(f, "system_flag");
+        let args = extract_call_args(message);
+        assert_eq!(args.len(), 2, "system_flag args");
+        assert_eq!(args[0], atom_term(flag_name));
+    }
 }

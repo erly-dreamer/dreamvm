@@ -238,6 +238,8 @@ fn cluster_live_verbs_against_real_otp() {
         .expect("system_flag backtrace_depth");
     match previous_backtrace {
         SystemFlagPrevious::UnsignedInteger(previous) => {
+            let previous = u32::try_from(previous)
+                .expect("current OTP backtrace_depth previous value fits u32");
             let _ = live
                 .system_flag(SystemFlag::BacktraceDepth(previous))
                 .expect("restore system_flag backtrace_depth");

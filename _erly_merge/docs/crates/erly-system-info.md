@@ -120,6 +120,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `MultiScheduling`, ...) with their typed value shapes.
   Associated payload types carried by `SystemFlag` and
   `SystemFlagPrevious` variants:
+  - `SystemFlagPrevious::UnsignedInteger(u64)` -- previous
+    non-negative integer flag value, matching OTP's
+    `non_neg_integer()` / `pos_integer()` return specs.
   - `MicrostateAccountingAction` -- the `enable | disable |
     reset` action value sent to
     `system_flag(microstate_accounting, Action)`.
@@ -273,7 +276,7 @@ bytes of a real OTP reply.
 
 - **`tests/encoding.rs`** (152 tests): verify each encoder's
   wire shape.
-- **`tests/decoding.rs`** (122 tests): construct reply `Term`
+- **`tests/decoding.rs`** (123 tests): construct reply `Term`
   values directly and call `parse_*_reply` functions; assert
   typed results and per-error-variant shape. Sans-io; no
   `Adapter`, no `SystemInfoClient`.

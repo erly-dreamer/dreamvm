@@ -1120,14 +1120,7 @@ pub fn parse_system_flag_reply(
         | SystemFlag::OutstandingSystemRequestsLimit(_) => {
             // Previous value is an unsigned integer.
             let n = expect_nonneg_integer(&term, ErrorKey::SystemFlag(flag_name), call)?;
-            if n > u32::MAX as u64 {
-                return Err(SystemInfoError::DecodeKey {
-                    call,
-                    key: ErrorKey::SystemFlag(flag_name),
-                    got: TermDescription::Integer(n as i64),
-                });
-            }
-            Ok(SystemFlagPrevious::UnsignedInteger(n as u32))
+            Ok(SystemFlagPrevious::UnsignedInteger(n))
         }
     }
 }

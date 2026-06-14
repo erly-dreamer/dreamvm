@@ -754,7 +754,7 @@ impl MultiSchedulingBlockState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemFlagPrevious {
     /// The previous value was an unsigned integer.
-    UnsignedInteger(u32),
+    UnsignedInteger(u64),
     /// The previous value was a boolean.
     Boolean(bool),
     /// The previous value was a multi-scheduling state atom.
