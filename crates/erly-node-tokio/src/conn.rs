@@ -20,7 +20,7 @@ use erly_symbols::{NodeName, Pid as ErlPid};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::core::NodeCore;
-use crate::events::NodeDownCause;
+use crate::events::{NodeDownCause, NodeEvent};
 use crate::gen_call::GenCallEnvelope;
 use crate::mailbox::MailboxEvent;
 
@@ -370,12 +370,13 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // arriving here is unsolicited; no pending table to match against.
         // Mirrors blocking node.rs:2099-2107.
         DistMessage::SpawnReply { .. } => {}
-        // Op 7: GROUP_LEADER -- Deferred: needs a new NodeEvent::IncomingGroupLeader
-        // variant on the public API surface to surface to the consumer.
-        // Trigger: a consumer that needs cross-node group_leader/2 setup
-        // observability. Mirrors blocking node.rs:2080-2086 which fires
-        // NodeEvent::IncomingGroupLeader.
-        DistMessage::GroupLeader { .. } => {}
+        // Op 7: GROUP_LEADER. Surface it to the consumer so group-leader
+        // ownership can be tracked outside the node core, matching the
+        // blocking sibling's event model.
+        DistMessage::GroupLeader { from, to } => {
+            core.pending_events
+                .push_back(NodeEvent::IncomingGroupLeader { from, to });
+        }
         // Op 19: MONITOR_P -- a peer is monitoring one of our local pids or
         // names. Record in the monitor registry so that when the local pid exits
         // the peer receives a MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT (fired by

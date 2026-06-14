@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use erly_symbols::NodeName;
+use erly_symbols::{NodeName, Pid};
 
 use crate::spawn::SpawnRequest;
 
@@ -45,5 +45,17 @@ pub enum NodeEvent {
         /// The fully-decoded request; reply by `request.ref_`. Boxed to keep
         /// `NodeEvent` small (the request carries the full arg-list term).
         request: Box<SpawnRequest>,
+    },
+    /// An inbound `GROUP_LEADER` (DOP op 7) message arrived from a peer.
+    ///
+    /// `erlang:group_leader/2` across node boundaries generates this op.
+    /// erly-node-tokio does not maintain per-process group-leader state
+    /// internally; this event surfaces the request to the consumer so it can
+    /// update its own process state as needed.
+    IncomingGroupLeader {
+        /// The new group leader pid.
+        from: Pid,
+        /// The process whose group leader is being updated.
+        to: Pid,
     },
 }

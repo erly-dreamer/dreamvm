@@ -440,6 +440,48 @@ async fn mode_b_routes_altact_sig_send_message_to_local_pid() {
 }
 
 #[tokio::test]
+async fn mode_b_group_leader_surfaces_as_event() {
+    let server = Node::start_no_epmd(test_config("erly-gl-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-gl-client@127.0.0.1")).expect("client new");
+
+    let server_name = server.name().clone();
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    let from = test_pid("erly-gl-client@127.0.0.1", 1);
+    let to = test_pid("erly-gl-client@127.0.0.1", 2);
+    handle
+        .send_raw(DistMessage::GroupLeader {
+            from: from.clone(),
+            to: to.clone(),
+        })
+        .expect("send group leader");
+
+    let event = wait_for_event(&server, |event| {
+        matches!(event, NodeEvent::IncomingGroupLeader { .. })
+    })
+    .await;
+    match event {
+        NodeEvent::IncomingGroupLeader {
+            from: got_from,
+            to: got_to,
+        } => {
+            assert_eq!(got_from, from);
+            assert_eq!(got_to, to);
+        }
+        _ => panic!("expected IncomingGroupLeader"),
+    }
+}
+
+#[tokio::test]
 async fn mode_b_routes_altact_sig_send_exit_to_local_pid() {
     // A pid-targeted exit AltactSigSend (FLG_EXIT) must be delivered as an
     // exit signal to the local pid, carrying the wire `from`. For a

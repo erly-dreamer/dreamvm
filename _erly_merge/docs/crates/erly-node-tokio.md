@@ -73,6 +73,10 @@ loop.
   the peer sender and records nothing. Matches `dist.c:2244-2271`. See
   also `docs/by-design.md` "Inbound Link to dead local pid".
 - Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
+- Inbound `GROUP_LEADER` (op 7) surfaces as
+  `NodeEvent::IncomingGroupLeader { from, to }` so the consumer can update
+  its own process state. erly-node-tokio does not maintain internal
+  per-process group-leader state.
 - Inbound `MONITOR_P` (op 19) records the entry in the monitor registry
   (`record_inbound_monitor` / `record_inbound_named_monitor`). Pid targets are
   indexed directly; Name targets are resolved via `named_processes.whereis` and
@@ -158,10 +162,6 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **`GroupLeader` inbound (op 7)**: silently dropped. Routing it requires
-  a new `NodeEvent::IncomingGroupLeader` variant (public API addition).
-  **Trigger**: a consumer that needs cross-node `group_leader/2` setup
-  observability. Mirrors `erly-node-blocking`'s `NodeEvent::IncomingGroupLeader`.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
   DropNewest`): bounded-drop semantics require `AsyncMailbox` and
   `MailboxSlot` to carry a bounded channel (`mpsc::Receiver` rather
@@ -342,6 +342,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `reply_spawn_request` dispatches the matching `SPAWN_REPLY`.
   Covered by `mode_b_surfaces_spawn_request_without_handler` and
   `mode_b_spawn_request_consumer_replies_via_reply_spawn_request`.
+- `NodeEvent::IncomingGroupLeader` surfaces inbound `GROUP_LEADER`;
+  covered by `mode_b_group_leader_surfaces_as_event`.
 - `substrate.rs` drives the full `NodeSubstrate` surface
   (identity allocation, `spawn_local_named`, `send`, `reply_gen_call`,
   `reply_spawn_request` for unknown ref) against a guard.
