@@ -87,17 +87,18 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`CprofTokioClientError::RpcTimeout`]).
-    /// Defaults to 5s. For `sample(duration)` the effective deadline is
-    /// this value plus `duration`.
+    /// Defaults to 5s. Applies to fine-grained cprof calls and the
+    /// start/analyse/stop legs of [`CprofTokioClient::sample`]. The
+    /// sample `timer:sleep/1` leg uses its own window-aware timeout.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
-    /// slow operations. Applies to every subsequent query on this client.
-    /// For `sample(duration)` the effective deadline is this value plus
-    /// `duration`.
+    /// slow operations. Applies to fine-grained cprof calls and the
+    /// start/analyse/stop legs of [`CprofTokioClient::sample`]. The
+    /// sample `timer:sleep/1` leg uses its own window-aware timeout.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -253,16 +254,15 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
         let start_reply = match self.0.run_rpc(start_env).await {
             Ok(reply) => reply,
             Err(e) => {
-                // `NodeDown` and `RpcTimeout` mean the start message was
-                // sent (send succeeded) and the remote may have installed
-                // breakpoints before the transport failure. Attempt a
-                // best-effort stop to avoid leaving breakpoints installed
-                // on the remote BEAM.
+                // `NodeDown` and `RpcTimeout` mean the start request reached
+                // the async driver and the remote may have installed
+                // breakpoints before the failure. Attempt a best-effort stop;
+                // if the driver already closed, that cleanup request cannot
+                // cross the closed command channel.
                 //
-                // `Adapter` and `DriverGone` errors indicate the send itself
-                // failed or the driver exited; the message never reached the
-                // remote, so no breakpoints were installed and no cleanup is
-                // needed.
+                // `Adapter` and `DriverGone` mean the async driver is not in
+                // a state where this handle can send cleanup. Preserve the
+                // original failure instead of masking it with another call.
                 //
                 // OTP: `cprof:start/*` installs breakpoints as soon as the
                 // BIF executes on the remote; they persist until

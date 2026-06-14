@@ -13,6 +13,7 @@
 //! - `analyse` returns valid `{AllCallCount, ModList}` -> `CprofAnalysis`.
 //! - `analyse` returns non-tuple -> `UnexpectedReply`.
 //! - `analyse` returns `{badrpc, _}` -> `BadRpc`.
+//! - `analyse_limit` and `analyse_module` preserve error labels.
 //! - `sample` happy flow: start(count) + sleep(ok) + analyse + stop(count).
 //! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
 //! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
@@ -224,6 +225,59 @@ async fn analyse_limit_valid_reply_returns_analysis() {
 }
 
 #[tokio::test]
+async fn analyse_limit_list_reply_is_unexpected() {
+    let bad = Term::List {
+        elements: vec![atom_term("foo")],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![bad]);
+    let err = live.analyse_limit(1).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:analyse/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for analyse_limit, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_limit_malformed_tuple_yields_decode_error() {
+    let bad = Term::Tuple(vec![Term::SmallInteger(1), atom_term("notalist")]);
+    let live = build_live(vec![bad]);
+    let err = live.analyse_limit(1).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::Decode {
+                call: "cprof:analyse/1",
+                ..
+            }
+        ),
+        "expected Decode for analyse_limit, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_limit_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live.analyse_limit(1).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::BadRpc {
+                call: "cprof:analyse/1",
+                ..
+            }
+        ),
+        "expected BadRpc for analyse_limit, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn analyse_module_valid_reply_returns_analysis() {
     // Single-module reply: {Mod, ModCallCount, FuncList}
     let mfa = Term::Tuple(vec![
@@ -240,6 +294,68 @@ async fn analyse_module_valid_reply_returns_analysis() {
     let live = build_live(vec![mod_reply]);
     let result = live.analyse_module(&Atom::known("lists"), 1).await;
     assert!(result.is_ok(), "expected Ok(CprofAnalysis), got {result:?}");
+}
+
+#[tokio::test]
+async fn analyse_module_list_reply_is_unexpected() {
+    let bad = Term::List {
+        elements: vec![atom_term("foo")],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![bad]);
+    let err = live
+        .analyse_module(&Atom::known("lists"), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for analyse_module, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_module_malformed_tuple_yields_decode_error() {
+    let bad = Term::Tuple(vec![Term::SmallInteger(1), atom_term("notalist")]);
+    let live = build_live(vec![bad]);
+    let err = live
+        .analyse_module(&Atom::known("lists"), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::Decode {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected Decode for analyse_module, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_module_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live
+        .analyse_module(&Atom::known("lists"), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::BadRpc {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected BadRpc for analyse_module, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +399,7 @@ async fn sample_sleep_badrpc_surfaces_as_badrpc() {
         badrpc(atom_term("timeout")), // timer:sleep -> badrpc
         Term::SmallInteger(0),        // stop (cleanup)
     ];
-    let live = build_live(replies);
+    let (live, sent) = build_live_with_sent(replies);
     let err = live
         .sample(&CprofScope::All, Duration::from_millis(1))
         .await
@@ -297,6 +413,19 @@ async fn sample_sleep_badrpc_surfaces_as_badrpc() {
             }
         ),
         "expected BadRpc for sleep, got {err:?}"
+    );
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        3,
+        "expected 3 sends (start + sleep + cleanup stop), got {}",
+        messages.len()
+    );
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(
+        (m2.as_str(), f2.as_str()),
+        ("cprof", "stop"),
+        "third send must be cleanup cprof:stop"
     );
 }
 
@@ -633,15 +762,46 @@ async fn sample_analyse_unexpected_reply_still_attempts_stop() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn sample_node_down_on_start_attempts_cleanup_stop() {
+async fn sample_rpc_timeout_on_start_attempts_cleanup_stop() {
+    // A timeout means the start request was sent and the driver is still
+    // alive, so the cleanup stop attempt is observable as a second send.
+    let (live, sent) = build_live_with_sent(vec![]);
+    let mut live = live;
+    live.set_rpc_timeout(Duration::ZERO);
+
+    let result = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .await;
+    assert!(
+        matches!(result, Err(CprofTokioClientError::RpcTimeout { .. })),
+        "expected RpcTimeout from start, got {result:?}"
+    );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 sends (start + cleanup stop), got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(
+        (m1.as_str(), f1.as_str()),
+        ("cprof", "stop"),
+        "second send must be cleanup cprof:stop"
+    );
+}
+
+#[tokio::test]
+async fn sample_node_down_on_start_surfaces_closed_start() {
     // In the async tier, a NodeDown from start means the message was sent.
-    // A best-effort stop must be attempted before returning the error.
-    // We simulate NodeDown by using the dropping_after_send adapter: it
-    // emits Closed after the first send, which the async driver converts to
-    // NodeDown on all pending wakers.
-    //
-    // After NodeDown the driver is gone, so the cleanup stop also returns
-    // NodeDown -- but the send itself IS recorded in the sent buffer.
+    // The driver exits when it observes Closed, so a cleanup stop attempt
+    // cannot cross the closed driver. The observable contract is that start
+    // was sent and NodeDown is returned.
     let (adapter, sent) = MockAsyncAdapter::dropping_after_send();
     let mut live = CprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     live.set_rpc_timeout(Duration::from_millis(100));
@@ -653,11 +813,10 @@ async fn sample_node_down_on_start_attempts_cleanup_stop() {
         "expected NodeDown from start, got {result:?}"
     );
     let messages = sent.lock().unwrap();
-    // At minimum one send (cprof:start). The cleanup stop send may also be
-    // recorded depending on driver shutdown timing.
-    assert!(
-        !messages.is_empty(),
-        "at least the cprof:start send must be recorded"
+    assert_eq!(
+        messages.len(),
+        1,
+        "only the start send can cross before the driver closes"
     );
     let (m0, f0) = extract_call_target(&messages[0]);
     assert_eq!(

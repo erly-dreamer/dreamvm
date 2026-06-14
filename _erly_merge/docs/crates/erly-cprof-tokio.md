@@ -69,7 +69,8 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// `MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
-    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method
+    // and the non-sleep legs of sample.
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
@@ -121,7 +122,7 @@ pub enum CprofTokioClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     WireEncode(WireEncodeError),
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(ZeroCreation),
     DriverGone { call: &'static str },
 }
@@ -139,12 +140,21 @@ itself exits unexpectedly mid-call.
 ### Behavioural guarantees
 
 1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
-   The remote BIF breakpoints are removed regardless of whether the
-   start reply arrived. `stop` is attempted in all post-start failure
-   branches:
+   The remote BIF breakpoints are removed on every path where the async
+   driver can still accept a cleanup request. `stop` is attempted after
+   start failures where the request may have reached the remote:
+   `RpcTimeout`, `NodeDown`, and malformed start replies. If the driver
+   has already closed, the cleanup attempt may not cross the closed
+   command channel.
    - *Start reply is a `{badrpc,_}` or non-integer shape:* `stop` is
      attempted before returning the decode error. Breakpoints may have
      been installed before the bad reply was sent.
+   - *Start reply times out:* `stop` is attempted before returning
+     `RpcTimeout`.
+   - *Start observes `NodeDown`:* `stop` is attempted, but the closed
+     driver can prevent a second wire send.
+   - *Start returns `DriverGone` or `Adapter`:* no cleanup RPC can be
+     issued through this handle; the original error is returned.
    - *Sleep step fails:* `stop` is always attempted after
      `sample_after_start` returns (error or ok), so breakpoints are
      removed even on sleep failure.
@@ -168,7 +178,9 @@ itself exits unexpectedly mid-call.
    `Decode` fires for tuple shapes that fail parse.
 4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
    is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-second
-   window does not trip the baseline 5-second timeout.
+   window does not trip the baseline 5-second timeout. This leg does
+   not use the client value from `set_rpc_timeout`; that value covers
+   fine-grained BIF methods and the start/analyse/stop legs of `sample`.
 5. **`is_badrpc` is checked before any term-level match.** `extract_count`
    and `decode_analyse_reply` both call `is_badrpc(&reply)` before
    pattern-matching the success shape, per the phase-9.5 codec discipline
@@ -247,16 +259,20 @@ itself exits unexpectedly mid-call.
 - Analysis output types re-exported from `erly-cprof`.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
-- Unit tests (25 total):
-  - `src/error.rs` inline (9): per-variant display, From<DriveError>
-    for Timeout, NodeDown, Adapter, DriverGone paths; Connect, InvalidWindow,
-    RpcTimeout, NodeDown variant coverage.
-  - `tests/reply_unwrapping.rs` (16): `start` SmallInteger / Integer /
-    atom (UnexpectedReply) / badrpc (BadRpc); `stop` and `restart` count
-    paths; `analyse` valid all-call-count / non-tuple (UnexpectedReply) /
-    badrpc; `analyse_limit` and `analyse_module` happy paths; `sample`
-    zero-duration (InvalidWindow) / happy path / sleep-badrpc cleanup;
-    failing-adapter surfaces as NodeDown; peer() roundtrip.
+- Unit tests:
+  - `src/error.rs` inline: per-variant display, `From<DriveError>`
+    mappings for Timeout, NodeDown, Adapter, and DriverGone paths;
+    Connect, InvalidWindow, RpcTimeout, NodeDown, spawn-negotiation,
+    and wire-encode variant coverage.
+  - `tests/reply_unwrapping.rs`: `start` SmallInteger / Integer /
+    atom / tuple / badrpc paths; `stop` and `restart` count paths;
+    `stop` atom path; `analyse`, `analyse_limit`, and
+    `analyse_module` happy, BadRpc, UnexpectedReply, and Decode paths;
+    BigInt count paths; decode-error connection recovery; `sample`
+    zero-duration, happy path, sleep-badrpc cleanup, start malformed
+    reply cleanup, analyse failure cleanup, start-timeout cleanup, and
+    start-NodeDown closed-driver behavior; failing-adapter NodeDown;
+    peer() roundtrip.
 - All five preflight gates green.
 - Roadmap row added as `ready (v0.1)`.
 
@@ -275,8 +291,8 @@ itself exits unexpectedly mid-call.
 ## Test strategy
 
 - **Unit tests** for per-error-variant display coverage and
-  `From<DriveError<E>>` mapping (9 tests in `src/error.rs`).
-- **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`, 30 tests):
+  `From<DriveError<E>>` mapping in `src/error.rs`.
+- **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`):
   drive BIF methods through `MockAsyncAdapter`; exercise `BadRpc`,
   `UnexpectedReply`, `NodeDown`, `InvalidWindow`, and `sample` cleanup
   paths.
@@ -296,12 +312,14 @@ the hot path.
 
 ## Open questions
 
-1. **Should `sample` expose a configurable per-call timeout?** v0.1 uses
-   `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step and
-   `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer with very large
-   modules (slow `analyse`) or very tight latency budgets may want to
-   tune this. Same trigger as the blocking sibling: surfaces when a
-   consumer hits the default.
+1. **Should `sample` expose a configurable sleep timeout base?** v0.1
+   uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step.
+   `set_rpc_timeout` tunes the fine-grained BIF methods and the
+   start/analyse/stop legs of `sample`, but not the sleep leg's
+   additional base budget. A consumer with very large modules (slow
+   `analyse`) or very tight latency budgets may want separate control
+   over these values. Same trigger as the blocking sibling: surfaces
+   when a consumer hits the default.
 2. **Scoped `stop/restart`.** Deferred; see Out of scope. If a consumer
    builds a multi-scope profiling harness, scoped teardown becomes
    necessary. The `CprofScope` enum is already in place; encoding
