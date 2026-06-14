@@ -357,6 +357,64 @@ registry itself (`load_module`, soft/hard purge) remains synchronous;
 only the file-read step is async per ADR 0002 (the sans-io discipline
 applies to foundation layers 4-6, not layer 7).
 
+## Concurrency model (multi-scheduler, ADR 0014) -- verified safe
+
+Under the N-thread multi-scheduler runtime, the runtime module registry is
+read on the cross-module-dispatch hot path from every scheduler thread and
+mutated by load / purge / rollback. That access is concurrency-safe; the
+mechanism, verified end to end during the "module-table cache + concurrent
+registry safety" backlog assessment, is:
+
+- **`CodeServer` carries no interior mutability.** It is a plain
+  `HashMap<Atom, ModuleEntry>` of `Arc<DreamModule>` / `Arc<ModuleRepr>`
+  generations. It is shared across the N scheduler threads as a single
+  `Arc<Mutex<CodeServer>>` on the shared `Arc<Environment>`
+  (`Environment::code_server`). The mutex serialises every write -- load,
+  upgrade, `remove_old`, `rollback_to_old`, `finish_after_on_load` -- mirroring
+  OTP's global staging model where code loading flips one active code index
+  (`code_ix.h`). The mutex is held only for the operation, never across a
+  scheduler slot, and is touched only on the load/purge slow path
+  (`run_loop/module_load.rs`, the auto-load + reload BIFs), never per dispatch.
+
+- **The hot dispatch path does not touch the code-server mutex.** Cross-module
+  MFA resolution goes through `Environment::modules`, a
+  `RwLock<ModuleRegistry>` whose payload is an
+  `Arc<HashMap<AtomIndex, Arc<DreamModule>>>`. Each scheduler slot takes the
+  read lock once, `Arc::clone`s the inner map (a refcount bump), drops the lock,
+  and runs the entire slot lock-free against that private snapshot
+  (`run_loop/mod.rs`'s `ProcessBifCtx { module_table: ... }`). A load installs
+  via copy-on-write: `ModuleRegistry::register` builds a new `HashMap` and swaps
+  the `Arc` under the write lock, held for microseconds -- the OTP active-code-
+  index flip. Readers never block readers; in-flight snapshots keep the old map.
+  Per-MFA resolution within a module is itself O(1) via the module's own
+  `function_index` cache (`DreamModule::resolve_function`), so module lookup is
+  one lock-free hash probe on the snapshot followed by one cached entry probe.
+  **No module-resolution cache is needed** -- the snapshot read is already
+  lock-free and O(1); a cache would only add an invalidation hazard for no
+  measurable gain.
+
+- **Two-version purge composes with the lock-free reads -- no UAF.** An
+  executing frame holds its own `Arc<DreamModule>` (snapshotted at dispatch
+  time). A concurrent purge that drops `entry.old` (or a reload that swaps the
+  registry's `Arc`) only releases the *registry's* reference; the module's
+  storage stays alive until the last live frame drops its `Arc`. This is exactly
+  the contract the R-series live-frame scan relies on: `soft_purge` refuses while
+  a process holds a live old frame (the interpreter-layer O4d `check_process_code`
+  scan), and `remove_old` runs only after the scan clears, so a thread can never
+  free code another thread is still running.
+
+- **`Send + Sync` by construction.** Every field is `Send + Sync`
+  (`Arc<HashMap<.., Arc<DreamModule>>>`, `Arc<ExportRegistry>`, `Arc<Mutex<..>>`),
+  so the shared `Arc<Environment>` is `Send + Sync` with no `unsafe impl`. No
+  `unsafe` is used anywhere on this path.
+
+Proven by `dreamvm-sched`'s `module_registry_concurrent.rs`: four reader
+threads snapshotting + resolving while a writer hot-reloads the same module in a
+tight loop never tear or free a module under a reader, and a snapshot taken
+before a swap keeps pinning its own generation across hundreds of concurrent
+swaps (the old-version-retention property). The single-threaded
+`module_registry_snapshot.rs` proves the structural reader-snapshot invariant.
+
 ## Dependencies (v0.5)
 
 - `dreamvm-term` (path dep) -- `Term`, `AtomIndex`.

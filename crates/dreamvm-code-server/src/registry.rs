@@ -305,9 +305,29 @@ pub struct ModuleSnapshot {
 ///
 /// # Concurrency
 ///
-/// At v0.3 the code server is single-threaded (no interior mutability or
-/// locking). The scheduler owns a `CodeServer` exclusively; concurrent access
-/// is a v0.4+ concern alongside multi-queue scheduling.
+/// `CodeServer` itself carries no interior mutability or locking: it is a plain
+/// `HashMap<Atom, ModuleEntry>` of `Arc<DreamModule>` / `Arc<ModuleRepr>`
+/// generations. Under the multi-scheduler runtime (ADR 0014) the N scheduler
+/// threads share one instance as `Arc<Mutex<CodeServer>>` on the shared
+/// `Environment`, and the mutex serialises every load / purge / rollback /
+/// finish-after-on-load -- matching OTP's global staging model where code
+/// loading flips a single active code index (`code_ix.h`). The mutex is held
+/// only for the operation, never across a scheduler slot.
+///
+/// Crucially, the code server is **not** on the hot cross-module dispatch path.
+/// Dispatch resolves an MFA through the per-slot lock-free
+/// `Arc<HashMap<AtomIndex, Arc<DreamModule>>>` snapshot in `ProcessBifCtx`
+/// (taken once per slot from `Environment::modules`'s `RwLock` with a
+/// read-lock-then-`Arc::clone`); a load/reload installs into that table with a
+/// copy-on-write `Arc<HashMap>` swap under the write lock. So the registry
+/// mutex never contends with dispatch. See the dreamvm-code-server scope doc's
+/// "Concurrency model" section and `module_registry_concurrent.rs`.
+///
+/// The two-version model composes with this lock-free read path because an
+/// executing frame holds its own `Arc<DreamModule>` (snapshotted at dispatch
+/// time): a concurrent purge that drops `entry.old` only releases the registry's
+/// reference, so the module stays alive until the last live frame drops its
+/// `Arc` -- no use-after-free of code a thread is still running.
 pub struct CodeServer {
     /// Map from module name atom to entry (curr + old).
     ///

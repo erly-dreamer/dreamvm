@@ -479,7 +479,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   (setelement/3, caller_y_top, ets:foldl frame -- all fixed, see
   `mnesia-smoke-investigation.md`) with boot-instruction coverage.
 - Cover-compiled module support.
-- Module-table cache + concurrent registry safety.
 
 ## Application / OTP
 
