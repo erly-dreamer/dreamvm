@@ -27,6 +27,19 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
             .intern(atom.as_str())
             .expect("atom table cap exceeded in on-demand IR lowering")
     }
+
+    // On-demand code load is the loader / user-bytecode path: a malformed
+    // `.beam` whose atoms overflow the table cap (or whose names exceed OTP's
+    // 255-codepoint limit) must degrade to a typed error rather than crash
+    // the scheduler thread (see `docs/stewardship/resilience.md`).
+    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
 }
 
 // ---------------------------------------------------------------------------

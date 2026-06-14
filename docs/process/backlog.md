@@ -1314,14 +1314,17 @@ direction already settled.
 
 ### Resilience / infra
 
-- **`AtomLowerer::lower_atom` fallible (pervasive).** Returns `AtomIndex`
-  (not `Result`) at ~40 sites across ir/interp/sched/cli/jit; the same
-  `expect("atom table cap")` panics on atom-cap exhaustion. The top-level
-  `dreamvm` facade entry points now return typed `VmError`, but deep interning
-  sites still panic. DECISION: low priority (atom exhaustion is pathological,
-  single-tenant); if closed end-to-end, prefer making only the loader / user-
-  bytecode path fallible and leaving truly-internal interning as a framework-
-  invariant panic (resilience.md).
+- **`try_lower_atom` override for the interp + cli loader wrappers
+  (narrow residual).** The fallible loader-path atom-lowering seam shipped:
+  `AtomLowerer::try_lower_atom` is fallible, `dreamvm_ir::lower()` threads it
+  to `IrError::AtomLowering`, and the `dreamvm` + `dreamvm-sched` loader
+  wrappers override it to degrade gracefully on a cap-exceeded / over-long
+  atom. `dreamvm-interp`'s `AtomTableLowerer` (the `code:*` load path) and
+  `dreamvm-cli`'s `IrAtomLowerer` (escript/erlc load) still inherit the
+  default delegation, so they panic via `lower_atom`'s `expect` on that same
+  pathological input. Each needs the same ~6-line `try_lower_atom` override
+  (mirror `dreamvm::TableLowerer`). Left out of the seam commit only to avoid
+  colliding with the in-flight interp/cli lanes; mechanical follow-on.
 - **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
   `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
   overload-protection supervision in the scheduler/boot substrate.

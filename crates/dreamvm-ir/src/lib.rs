@@ -2840,14 +2840,51 @@ pub struct FunctionIr {
 /// The lowering pass calls this for every atom operand it encounters.
 /// Implementations must be pure and deterministic: the same `Atom` always
 /// produces the same `AtomIndex` within a single VM instance.
+///
+/// # Fallible vs infallible interning
+///
+/// Two interning entry points exist, drawing the resilience boundary
+/// (`docs/stewardship/resilience.md`) between the *loader / user-bytecode*
+/// path and the *by-construction* runtime path:
+///
+/// - [`AtomLowerer::lower_atom`] is **infallible**. It is the right entry
+///   for callers whose `Atom`s come from already-validated in-VM
+///   construction, where an interning failure is a framework invariant
+///   violation (panic per resilience.md "panic only for invariant
+///   violations").
+/// - [`AtomLowerer::try_lower_atom`] is **fallible**. The IR-lowering pass
+///   ([`crate::lower`]) uses *only* this method, because it builds a
+///   [`DreamModule`] from a `.beam` that passed the loader's structural
+///   validation but could still carry a pathological atom table (e.g. an
+///   atom count that overflows the table cap, or a name exceeding OTP's
+///   255-codepoint limit). On that format boundary a crashing VM is worse
+///   than a typed error, so the failure surfaces as
+///   [`IrError::AtomLowering`] rather than a panic.
+///
+/// The default `try_lower_atom` delegates to `lower_atom` (so existing
+/// infallible implementors keep working, treating any failure as a
+/// by-construction invariant). Implementors that wrap a real atom table on
+/// the loader path **override** `try_lower_atom` to surface the table's
+/// interning error instead of panicking.
 pub trait AtomLowerer {
-    /// Intern `atom` and return its in-VM `AtomIndex`.
+    /// Intern `atom` and return its in-VM `AtomIndex`, panicking on failure.
     ///
-    /// This function must not fail for valid atom names. Implementations
-    /// that can fail (e.g. due to table capacity) should panic or
-    /// propagate via an infallible wrapper -- the lowering pass has no
-    /// provision for atom-table errors.
+    /// This is the by-construction / runtime entry: callers using it assert
+    /// that the atom is well-formed and the table has headroom. For the
+    /// loader / user-bytecode path use [`AtomLowerer::try_lower_atom`].
     fn lower_atom(&self, atom: &Atom) -> AtomIndex;
+
+    /// Intern `atom` and return its in-VM `AtomIndex`, or an
+    /// [`IrError::AtomLowering`] if interning fails.
+    ///
+    /// This is the entry the IR-lowering pass uses for atoms sourced from
+    /// loaded bytecode. The default implementation delegates to the
+    /// infallible [`AtomLowerer::lower_atom`]; implementors that wrap a
+    /// real, cap-bounded atom table on the loader path override this to
+    /// return the typed error instead of panicking.
+    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, IrError> {
+        Ok(self.lower_atom(atom))
+    }
 }
 
 // Re-export BifResolver from dreamvm-term so callers only need to import
@@ -2896,6 +2933,24 @@ pub enum IrError {
     LabelOutOfRange {
         /// The offending label value.
         label: u32,
+    },
+
+    /// An atom from loaded bytecode could not be interned into the in-VM
+    /// atom table.
+    ///
+    /// Raised on the loader / user-bytecode path when a `.beam` that passed
+    /// the loader's structural validation still carries an un-internable
+    /// atom -- e.g. the atom table overflows the table cap, or a name
+    /// exceeds OTP's 255-codepoint limit. Per `docs/stewardship/
+    /// resilience.md`, malformed user bytecode degrades to a typed error at
+    /// this format boundary rather than panicking the VM.
+    #[error("could not lower atom {atom:?}: {reason}")]
+    AtomLowering {
+        /// The atom name that could not be interned.
+        atom: String,
+        /// Human-readable description of why interning failed (the atom
+        /// table's error rendering).
+        reason: String,
     },
 
     /// Failure decoding a whole-chunk ETF blob (Attr or CInf). Distinct

@@ -3344,3 +3344,112 @@ fn user_drv_beam_lowers_without_error() {
         panic!("user_drv.beam must lower without error (opcode 139 bs_skip_utf8): {e:?}")
     });
 }
+
+// ---------------------------------------------------------------------------
+// Fallible loader-path atom lowering (resilience.md format boundary)
+//
+// `AtomLowerer::try_lower_atom` is the entry the lowering pass uses for atoms
+// sourced from loaded bytecode. When the underlying atom table cannot intern
+// (cap-exceeded / over-long name), the lowering pass must surface a typed
+// `IrError::AtomLowering` rather than panic. These tests drive a REAL
+// cap-bounded `AtomTable` (no mocks) through a wrapper whose `try_lower_atom`
+// mirrors the production loader-path wrappers in `dreamvm` and `dreamvm-sched`.
+// ---------------------------------------------------------------------------
+
+/// Loader-path lowerer over a real (possibly cap-bounded) `AtomTable`.
+///
+/// `lower_atom` keeps the by-construction panic; `try_lower_atom` surfaces the
+/// table's interning error as `IrError::AtomLowering` -- the exact shape the
+/// production wrappers use on the user-bytecode path.
+struct CapBoundedLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for CapBoundedLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0
+            .intern(atom.as_str())
+            .expect("atom table cap exceeded (by-construction path)")
+    }
+
+    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
+}
+
+#[test]
+fn well_formed_module_lowers_identically_via_try_lower_atom() {
+    // Test (a): a well-formed module lowers exactly as before. The lowering
+    // pass now calls `try_lower_atom` everywhere; an ample-capacity table must
+    // produce a byte-identical `DreamModule` to the infallible path.
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+
+    let table_default = AtomTable::default();
+    let dm_default = lower(&module, &TableLowerer(&table_default), &make_bif_table())
+        .expect("default lowerer must lower factorial cleanly");
+
+    let table_ample = AtomTable::default();
+    let dm_fallible = lower(&module, &CapBoundedLowerer(&table_ample), &make_bif_table())
+        .expect("fallible lowerer must lower factorial cleanly when the table has headroom");
+
+    // Same atom-interning order on both paths => identical lowered output.
+    assert_eq!(
+        format!("{dm_default:?}"),
+        format!("{dm_fallible:?}"),
+        "fallible try_lower_atom path must produce an identical DreamModule"
+    );
+}
+
+#[test]
+fn cap_exceeded_atom_yields_typed_error_not_panic() {
+    // Test (b): a malformed atom reference on the loader path (here: the atom
+    // table is at its cap when lowering needs to intern a new name) yields a
+    // typed `IrError::AtomLowering` -- NOT a panic, NOT a silent success.
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+
+    // A cap of 1 admits a single atom, then refuses every subsequent novel
+    // name. factorial has many distinct atoms (module name, function names,
+    // exports, ...), so lowering must hit the cap.
+    let tiny = AtomTable::new(1);
+    let lowerer = CapBoundedLowerer(&tiny);
+
+    let result = lower(&module, &lowerer, &make_bif_table());
+
+    match result {
+        Err(IrError::AtomLowering { atom, reason }) => {
+            assert!(!atom.is_empty(), "error must name the un-internable atom");
+            assert!(
+                reason.contains("cap"),
+                "reason must describe the cap failure, got: {reason}"
+            );
+        }
+        Err(other) => panic!("expected IrError::AtomLowering, got {other:?}"),
+        Ok(_) => panic!("lowering a module past the atom cap must not succeed"),
+    }
+}
+
+#[test]
+fn cap_exceeded_lowering_does_not_unwind() {
+    // Belt-and-braces proof that the cap-exceeded loader path returns rather
+    // than panics: catch_unwind must observe Ok (no unwind), and the inner
+    // closure must itself observe an Err.
+    let outcome = std::panic::catch_unwind(|| {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let module = parse_beam(bytes).unwrap();
+        let tiny = AtomTable::new(1);
+        lower(&module, &CapBoundedLowerer(&tiny), &make_bif_table()).is_err()
+    });
+
+    match outcome {
+        Ok(saw_err) => assert!(
+            saw_err,
+            "cap-exceeded lowering must return Err, not Ok and not panic"
+        ),
+        Err(_) => panic!("cap-exceeded lowering panicked; it must degrade to a typed error"),
+    }
+}

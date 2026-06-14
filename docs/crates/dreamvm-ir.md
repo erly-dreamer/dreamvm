@@ -171,7 +171,29 @@ directly.
   Converts an `erly_symbols::Atom` reference into a DREAM `AtomIndex`
   (which wraps the canonical `erly_symbols` atom identity per ADR 0004;
   the trait does not fork the identity type). The canonical implementor is
-  `dreamvm_atom_table::AtomTable` (via a wrapper).
+  `dreamvm_atom_table::AtomTable` (via a wrapper). Two interning entry
+  points draw the resilience boundary (`docs/stewardship/resilience.md`)
+  between the by-construction runtime path and the loader / user-bytecode
+  path:
+  - `fn lower_atom(&self, &Atom) -> AtomIndex` -- **infallible**. The
+    by-construction / runtime entry: the caller asserts the atom is
+    well-formed and the table has headroom, so an interning failure is a
+    framework invariant violation (panic per resilience.md "panic only for
+    invariant violations").
+  - `fn try_lower_atom(&self, &Atom) -> Result<AtomIndex, IrError>` --
+    **fallible**, and the *only* method the `lower()` pass calls. It builds
+    a `DreamModule` from a `.beam` that passed the loader's structural
+    validation but could still carry a pathological atom table (an atom
+    count that overflows the table cap, or a name exceeding OTP's
+    255-codepoint limit). On that format boundary a crashing VM is worse
+    than a typed error, so the failure surfaces as `IrError::AtomLowering`
+    rather than a panic. The default impl delegates to `lower_atom` (so
+    infallible implementors keep working, treating any failure as a
+    by-construction invariant); loader-path wrappers (`dreamvm`'s
+    `TableLowerer`, `dreamvm-sched`'s `SchedAtomLowerer`) **override** it
+    to surface the atom table's interning error. Scope of this fallibility
+    is the loader / user-bytecode path only -- truly-internal interning on
+    the runtime side stays an infallible framework-invariant panic.
 
 - **`pub trait BifResolver`** (re-exported from `dreamvm-term`) -- trait for
   resolving BIF MFA triples to `BifRef` indices. Defined in `dreamvm-term`
@@ -228,6 +250,12 @@ directly.
   - `ChunkDecode { chunk, reason }` -- a whole-chunk ETF decode failure
     while building `ModuleMetadata` (the Attr and CInf chunks), raised by
     `convert_etf_to_term` during metadata lowering
+  - `AtomLowering { atom: String, reason: String }` -- an atom from loaded
+    bytecode could not be interned into the in-VM atom table (cap-exceeded
+    or over-long name). Raised on the loader / user-bytecode path via
+    `AtomLowerer::try_lower_atom`, the format-boundary degradation
+    (resilience.md) that replaces the prior `expect("atom table cap")`
+    panic in the loader-path wrappers.
   Derives `thiserror::Error`.
 
 ### Binary-match lowering (v0.5 A1)

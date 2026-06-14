@@ -55,7 +55,7 @@ pub fn lower(
     // return. Inert with the flip OFF (the arena is not consulted).
     let _off_heap = dreamvm_term::OffHeapScope::enter();
 
-    let name: AtomIndex = atom_table.lower_atom(&module.name);
+    let name: AtomIndex = atom_table.try_lower_atom(&module.name)?;
 
     let mut instructions: Vec<Instruction> = Vec::new();
     let mut label_offsets = LabelOffsets::new();
@@ -70,7 +70,7 @@ pub fn lower(
         // We need the function's name as an AtomIndex. The name comes from
         // `func_info`'s second operand; we use `func.name` directly here
         // since `erly-beam-disasm` already resolved it.
-        let func_name_idx = atom_table.lower_atom(&func.name);
+        let func_name_idx = atom_table.try_lower_atom(&func.name)?;
 
         functions.push(FunctionIr {
             name: func_name_idx,
@@ -147,8 +147,8 @@ pub fn lower(
     let exports: Vec<(AtomIndex, u32)> = module
         .exports
         .iter()
-        .map(|e| (atom_table.lower_atom(&e.name), e.arity))
-        .collect();
+        .map(|e| Ok((atom_table.try_lower_atom(&e.name)?, e.arity)))
+        .collect::<Result<Vec<_>, IrError>>()?;
 
     // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
     // once at load time so the runtime returns it verbatim. Chunk-level
@@ -341,8 +341,8 @@ fn lower_instruction_into(
             let module_atom = require_atom(op, args, 0, "module atom")?;
             let func_atom = require_atom(op, args, 1, "function atom")?;
             let arity = require_u(op, args, 2, "arity")?;
-            let module_idx = atom_table.lower_atom(&module_atom);
-            let func_idx = atom_table.lower_atom(&func_atom);
+            let module_idx = atom_table.try_lower_atom(&module_atom)?;
+            let func_idx = atom_table.try_lower_atom(&func_atom)?;
             out.push(Instruction::FuncInfo {
                 module: module_idx,
                 function: func_idx,
@@ -802,7 +802,7 @@ fn lower_instruction_into(
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let arity = require_u(op, args, 2, "arity")?;
             let tag = require_atom(op, args, 3, "tag")?;
-            let tag_idx = atom_table.lower_atom(&tag);
+            let tag_idx = atom_table.try_lower_atom(&tag)?;
             out.push(Instruction::IsTaggedTuple {
                 fail,
                 src,
@@ -1716,8 +1716,8 @@ fn lower_instruction_into(
             for item in &env_list {
                 env.push(lower_operand_val(op, item, "env_item", atom_table)?);
             }
-            let module_idx = atom_table.lower_atom(&lambda.module);
-            let function_idx = atom_table.lower_atom(&lambda.function);
+            let module_idx = atom_table.try_lower_atom(&lambda.module)?;
+            let function_idx = atom_table.try_lower_atom(&lambda.function)?;
             // `lambda.arity` from FunT is the TOTAL arity including free vars.
             // The IR MakeFun3.arity field documents the callable arity (args
             // visible to the caller, not counting env). Adjust here so the IR
@@ -3050,7 +3050,7 @@ fn lower_operand_val(
             Ok(Operand::Register(Register::Y(idx)))
         }
         DisasmOperand::Atom(Some(atom)) => {
-            let atom_idx = atom_table.lower_atom(atom);
+            let atom_idx = atom_table.try_lower_atom(atom)?;
             Ok(Operand::Literal(Term::atom_indexed(atom_idx)))
         }
         DisasmOperand::Atom(None) => {
@@ -3095,8 +3095,8 @@ fn lower_operand_val(
             // free variables). The callable arity (arguments passed by the
             // caller) is `total_arity - num_free`. Store the callable arity so
             // CallFun/CallFun2 comparisons work correctly.
-            let module = atom_table.lower_atom(&lambda.module);
-            let function = atom_table.lower_atom(&lambda.function);
+            let module = atom_table.try_lower_atom(&lambda.module)?;
+            let function = atom_table.try_lower_atom(&lambda.function)?;
             let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
             Ok(Operand::Literal(Term::fun(dreamvm_term::FunClosure {
                 module,
@@ -3342,8 +3342,8 @@ fn require_ext_func(
             function,
             arity,
         } => Ok(ExtFunc {
-            module: atom_table.lower_atom(module),
-            function: atom_table.lower_atom(function),
+            module: atom_table.try_lower_atom(module)?,
+            function: atom_table.try_lower_atom(function)?,
             arity: *arity,
         }),
         other => Err(mismatch(
@@ -3373,13 +3373,17 @@ fn require_bif(
             module,
             function,
             arity,
-        } => bif_resolver
-            .resolve_bif(module, function, *arity)
-            .ok_or_else(|| IrError::UnknownBif {
-                module: atom_table.lower_atom(module),
-                function: atom_table.lower_atom(function),
+        } => match bif_resolver.resolve_bif(module, function, *arity) {
+            Some(bif) => Ok(bif),
+            // Intern the names only to label the UnknownBif error. If
+            // interning itself fails on this malformed path, that is the
+            // more fundamental failure -- surface it as AtomLowering.
+            None => Err(IrError::UnknownBif {
+                module: atom_table.try_lower_atom(module)?,
+                function: atom_table.try_lower_atom(function)?,
                 arity: *arity,
             }),
+        },
         other => Err(mismatch(
             op,
             name,
@@ -3500,7 +3504,7 @@ fn lower_to_term(
             Ok(Term::from(signed))
         }
         DisasmOperand::Atom(Some(atom)) => {
-            let atom_idx = atom_table.lower_atom(atom);
+            let atom_idx = atom_table.try_lower_atom(atom)?;
             Ok(Term::atom_indexed(atom_idx))
         }
         DisasmOperand::Atom(None) => Ok(term_nil()),
@@ -3603,7 +3607,7 @@ fn convert_etf_to_term(
         E::Integer(n) => Ok(Term::from(*n)),
         E::Float(v) => Ok(Term::from(v.value())),
         E::Atom(a) => {
-            let atom_idx = atom_table.lower_atom(a);
+            let atom_idx = atom_table.try_lower_atom(a)?;
             Ok(Term::atom_indexed(atom_idx))
         }
         E::Nil => Ok(term_nil()),
@@ -3661,8 +3665,8 @@ fn convert_etf_to_term(
             // (the `fun_label` is unused for external funs, hence the sentinel).
             //
             // OTP source: `erts/emulator/beam/erl_fun.h:87` (`is_external_fun`).
-            let module = atom_table.lower_atom(&export.module);
-            let function = atom_table.lower_atom(&export.function);
+            let module = atom_table.try_lower_atom(&export.module)?;
+            let function = atom_table.try_lower_atom(&export.function)?;
             Ok(Term::fun(dreamvm_term::FunClosure {
                 module,
                 function,
@@ -3698,7 +3702,7 @@ fn convert_etf_to_term(
             // NEW_FUN_EXT carries no function-name atom; OTP derives the name
             // from the resolved fun entry. Until the entry is resolved DREAM
             // has no name, so `function` mirrors `module` as a placeholder.
-            let module = atom_table.lower_atom(&new_fun.module);
+            let module = atom_table.try_lower_atom(&new_fun.module)?;
             let function = module.clone();
             let env: Result<Vec<Term>, IrError> = new_fun
                 .free_vars

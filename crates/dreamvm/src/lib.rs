@@ -265,8 +265,12 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// Adapter that makes [`dreamvm_atom_table::AtomTable`] implement
 /// [`dreamvm_ir::AtomLowerer`].
 ///
-/// Panics on cap-exceeded; that condition does not arise in normal v0.1
-/// operation.
+/// `lower_atom` panics on cap-exceeded (the by-construction runtime entry).
+/// `try_lower_atom` -- the entry the IR-lowering pass uses on the loader /
+/// user-bytecode path -- surfaces the table's interning error as
+/// [`dreamvm_ir::IrError::AtomLowering`] so a malformed `.beam` degrades to a
+/// typed error rather than crashing the VM (see `docs/stewardship/
+/// resilience.md`).
 struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
 
 impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
@@ -274,6 +278,15 @@ impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
         self.0
             .intern(atom.as_str())
             .expect("atom table cap exceeded in IR lowering")
+    }
+
+    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
     }
 }
 
