@@ -1,5 +1,16 @@
 # Perf-bar measurement -- 2026-06-14 (C4 flip SHIPPED default-ON)
 
+> **SUPERSEDED (throughput + RSS tables) by
+> `perf-bar-current-2026-06-14.md`.** This doc was the FIRST flip-ON
+> re-measurement. After it, the X-register right-size and C16 dispatch
+> opt landed, which moved **ring (~99-109x -> ~54-64x)** and **per-proc
+> RSS (~11.5 kB -> ~4.0 kB/proc, ~5x -> ~1.7x C BEAM)**. The
+> sieve/fib/gen_server/factorial numbers here still roughly hold, but
+> for the current authoritative tables (plus cold-start PASS at ~80 ms
+> and the dist-throughput legs) read `perf-bar-current-2026-06-14.md`.
+> This doc is retained as the C4-flip-headline record + the BifTable-Arc
+> RSS root-cause analysis.
+
 The first perf-bar re-measurement after the C4 cons-cell copying
 collector shipped **default-ON** (`default = ["unsafe-arena"]` on
 `dreamvm` + `dreamvm-cli`). The prior authoritative numbers
