@@ -396,13 +396,57 @@ surface is still future work.
   |------------|------------------------------|-------------------------------|
   | `+P <N>`   | Max processes                | Yes. Wires `ProcessTable::set_max_processes`. |
   | `+Q <N>`   | Max ports                    | Logged; port table cap not yet exposed. |
-  | `+S <N>`   | Scheduler count              | Logged; v0.6 multi-scheduler target. |
+  | `+S <N>`   | Scheduler count              | Yes. `vm_flags.schedulers` -> `config.scheduler.scheduler_count` -> the non-distributed serve path's N-thread `SchedulerSet` (`drive_scheduler_until_signal`). Default 1. See **Multi-scheduler serving** below. |
   | `+t <N>`   | Atom table size              | Yes. Wired pre-boot via `extract_atom_table_size` + `AtomTable::new(cap)`. |
   | `+e <N>`   | Max ETS tables               | Yes. Wires `EtsRegistry::set_max_tables`. |
   | `+A <N>`   | Async pool size              | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
   | `+zdbbl <N>` | Dist buffer busy limit     | Yes. Wires `set_dist_buf_busy_limit`. |
   | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Logged; handler fixed at v0.5. |
   | `+W w/e/i` | Driver warning mode          | Logged; port layer not wired. |
+
+  **Multi-scheduler serving (`+S > 1`, ADR 0014).** The non-distributed
+  serve path (`drive_scheduler_until_signal`) builds an N-thread
+  `SchedulerSet` over one shared `Arc<Environment>`: a primary OS thread
+  (holds the AC + boot fixtures, busy-loops `run_one`) plus N-1 sibling
+  threads that run `run_one` and park on `park_for_io` when idle. The
+  multi-scheduler IO-serving correctness rules the daemon enforces:
+
+  - **Owner-resident IO drains.** The per-VM `socket_delivery` registry
+    and `inet_async` inbox are shared across the N scheduler threads but a
+    connection's process lives in exactly one scheduler's table. Each
+    scheduler drains only deliveries whose owner resides in its own table
+    (`drain_where(|p| table.contains(p))`), leaving the rest queued for the
+    owning scheduler -- without this filter a sibling consumes and drops a
+    connection's `{ssl,_,_}` / `{inet_async,_}` message and the request
+    hangs (`dreamvm-sched::run_loop::drain`).
+  - **Residency-coherent routing.** A BEAM `spawn` places the child on the
+    spawning scheduler ("local at R6"), but the `pid.id() % N` resolver may
+    name a different home. `drain_spawn_intents` publishes each child's REAL
+    home into the shared override directory so every scheduler's
+    cross-scheduler sends route to where the child lives (instead of
+    dropping at the wrong sibling). `try_route_cross_sched` pokes the
+    destination's inbox notify so a parked sibling drains the routed signal
+    promptly (`dreamvm-process::ProcessTable::set_cross_sched_waker`).
+  - **No mid-flight migration; clean sibling teardown.** The daemon
+    disables steal-on-idle migration (`set_steal_enabled(false)`): migrating
+    a process trapped on `ssl:transport_accept` or blocked on a socket recv
+    stalls that connection (the in-flight async I/O does not resume on the
+    new home). On shutdown the daemon sets `stop`, pokes every sibling's
+    inbox notify, then wake-then-joins them with a 200 ms bound BEFORE the
+    tokio runtime is dropped -- so a sibling parked in `park_for_io`'s
+    `block_on(tokio::time::sleep)` returns instead of panicking
+    (`entry.rs:602` "context being shutdown") when the time driver shuts
+    down. A genuinely wedged sibling past the bound is detached (process
+    exit reaps it), preserving the never-hang-shutdown posture.
+
+  **Status.** `+S 1/4/32` serve Phoenix WS with 0 errors and 0 panics;
+  synchronous pingpong is at parity with C BEAM (~1.0x). Because placement
+  is static (no migration), serving work concentrates on the boot
+  scheduler, so cross-core PARALLELISM (the `+S32`-vs-`+S32` saturation
+  ratio) is the documented post-R6 follow-on -- it needs a migration
+  handoff that preserves a process's in-flight async I/O. See
+  `docs/process/backlog.md` "Substrate / scheduler readiness" +
+  `docs/process/perf-bar-current-2026-06-14.md`.
 
   **`+A N` wiring detail (#cg-2).** The tokio multi-thread runtime's
   `worker_threads` count must be supplied to the builder before `build()`;

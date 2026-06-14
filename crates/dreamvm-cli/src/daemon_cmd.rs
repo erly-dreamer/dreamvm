@@ -3293,15 +3293,13 @@ fn configure_vm_flags(
     report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
 
     // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
-    // supplied on the command line (the highest-precedence source). The
-    // scheduler does not currently have a `set_scheduler_count` API (v0.5 is
-    // single-scheduler), so log a note and document the gap.
+    // supplied on the command line (the highest-precedence source). It flows into
+    // `config.scheduler.scheduler_count` (see `vm_config.rs`), which the
+    // non-distributed serve path turns into an N-thread `SchedulerSet`
+    // (`drive_scheduler_until_signal`). Logged here at the parse point for
+    // operator visibility; the actual N-thread spawn happens later.
     if let Some(n) = vm_flags.schedulers {
-        // TODO(v0.6): wire into multi-scheduler spawn when the pool supports N>1.
-        tracing::info!(
-            schedulers = n,
-            "+S flag accepted; multi-scheduler is a v0.6 target (single-scheduler at v0.5)"
-        );
+        tracing::info!(schedulers = n, "+S: BEAM scheduler count set");
     }
 
     // +P: wire into the ProcessTable limit.
@@ -4463,6 +4461,23 @@ async fn drive_scheduler_until_signal(
     // wind down via the shared halt cell (R5) + the stop flag.
     let n = scheduler_count.max(1);
     let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
+    // Multi-scheduler ADR 0014: disable steal-on-idle process MIGRATION on the
+    // serving daemon. Cross-table migration of a *mid-flight I/O-bound* process
+    // (a Phoenix/ThousandIsland acceptor or per-connection handler trapped on
+    // `ssl:transport_accept` / blocked on `{ssl, _, _}`) stalls that connection:
+    // an idle sibling steals the process from the busy primary, but the in-flight
+    // accept/recv work does not resume coherently on the new home, so the request
+    // hangs. Static placement (a process stays on the scheduler it spawned on,
+    // routing kept coherent by the spawn-time override publish in
+    // `drain_spawn_intents`) serves correctly at every `+S`. Spreading serving
+    // work across cores by migrating in-flight processes is the documented
+    // post-R6 follow-on (ADR 0014 "After R6"); it needs migration to preserve a
+    // process's in-flight async I/O, which the current handoff does not. The
+    // migration machinery stays compiled + exercised by the stress harness; only
+    // the daemon's reactive steal trigger is held off. Inert at N=1 (no siblings).
+    for s in set_schedulers.iter_mut() {
+        s.set_steal_enabled(false);
+    }
     let mut scheduler = set_schedulers.remove(0); // primary = index 0
     let siblings: Vec<Scheduler> = set_schedulers; // the remaining N-1 (empty at N=1)
 
@@ -4604,6 +4619,19 @@ async fn drive_scheduler_until_signal(
     // remains the authoritative shutdown/halt coordinator (it holds the AC);
     // siblings are detached like the primary (a wedged sibling must not hang
     // shutdown -- process exit reaps them).
+    // Capture each sibling's inbox notify before its `Scheduler` moves into its
+    // thread. On shutdown we poke these so a sibling parked in `park_for_io`'s
+    // `block_on(tokio::time::sleep)` wakes immediately, re-checks `stop`, and
+    // returns -- BEFORE the tokio runtime is dropped at the end of this stack.
+    // Without the poke a sibling can still be inside that `block_on` when the
+    // runtime's time driver shuts down, which makes the `sleep` poll panic with
+    // "A Tokio 1.x context was found, but it is being shutdown" (one panic per
+    // sibling, N-1 at `+S N`). The panics are teardown-only (the daemon is
+    // already exiting) but write a crashdump each, so we wake-then-join cleanly.
+    let sibling_inbox_notifies: Vec<Arc<tokio::sync::Notify>> = siblings
+        .iter()
+        .map(|s| s.cross_sched_inbox_notify())
+        .collect();
     let sibling_handles: Vec<std::thread::JoinHandle<()>> = siblings
         .into_iter()
         .enumerate()
@@ -4746,12 +4774,36 @@ async fn drive_scheduler_until_signal(
     // (e.g. a wedged BIF) must not hang shutdown; the process exit
     // reaps the thread cleanly.
     drop(drive_handle);
-    // Detach the sibling drive threads (R6, none at N=1) for the same reason:
-    // `stop` is set, the shared halt cell is published, and a sibling parked in
-    // `park_for_io` wakes within one bounded interval -- but a wedged sibling
-    // must not hang shutdown, so we detach rather than join. Process exit reaps
-    // them.
-    drop(sibling_handles);
+
+    // Wind the sibling drive threads down (R6, none at N=1) BEFORE the tokio
+    // runtime is dropped at the end of this stack. Set `stop`, then poke every
+    // sibling's inbox notify so any sibling parked in
+    // `park_for_io`'s `block_on(tokio::time::sleep)` wakes immediately and
+    // returns instead of being caught inside that `block_on` when the runtime's
+    // time driver shuts down (the teardown panic). Then join with a short bound:
+    // a sibling that wakes returns within a slot; a genuinely wedged sibling (in
+    // a runaway BIF) must not hang shutdown, so after the bound we stop waiting
+    // and let process exit reap it -- the original detach posture, now only for
+    // the wedged case rather than the common one.
+    stop.store(true, Ordering::Relaxed);
+    for n in &sibling_inbox_notifies {
+        n.notify_one();
+    }
+    let join_deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    for h in sibling_handles {
+        // Poll for the sibling to finish within the bound (cheap `is_finished`
+        // checks; a woken sibling returns within a slot). A genuinely wedged
+        // sibling (runaway BIF) must NOT hang shutdown, so once the deadline
+        // passes we detach by dropping the handle (process exit reaps it) rather
+        // than calling the blocking `join()`.
+        while !h.is_finished() && std::time::Instant::now() < join_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+        // else: drop(h) detaches -- left for process-exit reaping.
+    }
 
     // Return the exit code recorded by the drive thread, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);

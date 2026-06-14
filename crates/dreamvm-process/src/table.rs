@@ -920,6 +920,19 @@ pub struct CrossSchedOutbox {
     /// home-from-pid encoding (+ the migration override); in the R2 test it is
     /// an explicit closure the test supplies.
     home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    /// Wake the scheduler at the given home index after a signal is routed onto
+    /// its inbox (multi-scheduler R6 wakeup). Type-erased so this layer holds no
+    /// tokio dependency: the scheduler (L7) installs a closure that pokes the
+    /// destination's `sched_inbox_notify`. `None` when no waker was installed
+    /// (the R2 routing unit test, which polls the inbox directly), in which case
+    /// the destination still drains within one bounded `park_for_io` interval.
+    ///
+    /// Without this poke a cross-scheduler send only became visible at the
+    /// receiver's next bounded park expiry. The serving-IO chain (an acceptor
+    /// handing a connection to a handler/supervisor process on a sibling) makes
+    /// many such hops per request, so the per-hop park latency compounded into a
+    /// stall under load -- the multi-scheduler inbound-IO bug (ADR 0014).
+    wake_home: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CrossSchedOutbox {
@@ -1481,7 +1494,26 @@ impl ProcessTable {
             home,
             senders,
             home_of,
+            wake_home: None,
         });
+    }
+
+    /// Install the cross-scheduler wakeup poke (multi-scheduler R6).
+    ///
+    /// `wake_home(home)` wakes the scheduler at `home` so a parked sibling drains
+    /// a freshly-routed signal promptly instead of waiting out its bounded park.
+    /// The scheduler (L7) supplies a closure that pokes the destination's
+    /// `sched_inbox_notify`; this layer stays tokio-free. Must be called after
+    /// [`Self::install_cross_sched_outbox`]; a no-op (and warning in debug) if no
+    /// outbox is installed.
+    pub fn set_cross_sched_waker(&mut self, wake_home: Box<dyn Fn(usize) + Send + Sync>) {
+        match &mut self.cross_sched {
+            Some(outbox) => outbox.wake_home = Some(wake_home),
+            None => debug_assert!(
+                false,
+                "set_cross_sched_waker called before install_cross_sched_outbox"
+            ),
+        }
     }
 
     /// Whether a cross-scheduler outbox is installed (multi-scheduler R6 / R2
@@ -1546,10 +1578,16 @@ impl ProcessTable {
         if home == outbox.home {
             return false; // self-owned: local fast path.
         }
-        // Sibling-owned: enqueue onto its inbox. The sibling notify is the
-        // scheduler's concern (it holds the Notify); the transport is FIFO per
-        // sender, satisfying the per-sender message-order invariant.
+        // Sibling-owned: enqueue onto its inbox, then poke its wakeup so a parked
+        // sibling drains promptly. The transport is FIFO per sender, satisfying
+        // the per-sender message-order invariant. The wake must follow the send
+        // (enqueue-then-signal) so the woken sibling sees the signal already in
+        // its inbox. `wake_home` is `None` only in the R2 routing unit test,
+        // which polls the inbox directly; production (R6) always installs it.
         outbox.senders[home].send(signal);
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
         true
     }
 

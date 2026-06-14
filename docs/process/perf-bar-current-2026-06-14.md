@@ -299,11 +299,19 @@ removing C BEAM's 32-way parallelism HALVES the gap but does NOT close it -- the
 pure single-thread dispatch+copy gap is ~26x, still a hard FAIL of the same
 order as fib/sieve. **fan-out is unchanged at matched schedulers (~2.34x) -- it
 was never a scheduler artifact.** The fair `+S 32` vs `+S 32` (full-parallelism)
-number is BLOCKED: DREAM does not serve inbound WS traffic at N>1 (a real
-multi-scheduler IO-serving bug -- the daemon stalls the WS handshake and, under
-load, tears down with a sibling-thread tokio-shutdown panic storm). So the
-confound exaggerated the gap ~2x but did NOT create it; the dispatch cliff is
-real and Gate-2 saturation still FAILs by ~26x. See the Class-1 section below +
+number is now MEASURABLE (the multi-scheduler WS-serving bug was FIXED
+2026-06-14, ADR 0014 -- N>1 now serves with 0 errors + 0 panics; see
+`docs/crates/dreamvm-cli.md` "Multi-scheduler serving"): **`+S 32` saturation =
+~56x throughput vs C BEAM** (DREAM 1833 rt/s vs C BEAM 102 170 rt/s, 16 clients
+x pipeline 8). That is WORSE than the matched `+S 1` ~26x because DREAM keeps
+STATIC placement (no mid-flight process migration -- migrating an in-flight IO
+process stalls its connection), so serving stays effectively single-scheduler
+while C BEAM uses all 32. So the dispatch cliff (~26x at `+S 1`) is real AND the
+cross-core parallelism that would close the `+S 32` gap is the documented
+post-R6 migration follow-on -- working parallelism does NOT yet bring saturation
+toward 1.5x. The synchronous pingpong floor PASSES at `+S 32` (~1.0x, 0 errors,
+0 panics) -- it is latency-bound, so single-vs-multi-scheduler does not matter
+there. See the Class-1 section below +
 `perf-phoenix-liveview-load-2026-06-14.md` (scheduler-confound section + the two
 new blockers). ADR 0018 is right that the application workloads (not fib) are
 the gate; the finding is that those application workloads do NOT yet clear the
@@ -332,9 +340,12 @@ load = 9):
   the binary-share + copy_into-immediate landings: both unchanged within noise --
   the messaging residual is dispatch-bound, not copy-bound** (the fan-out payload
   is below the 64-B share cutoff; saturation carries no binaries at all). The
-  fair `+S 32` vs `+S 32` parallel-throughput number is BLOCKED on a DREAM
-  multi-scheduler WS-serving bug (N>1 stalls the WS handshake + panics under
-  load). Class-1 **presence churn** is BLOCKED on a DREAM Tracker interp bug.
+  fair `+S 32` vs `+S 32` parallel-throughput number is now MEASURABLE (the N>1
+  WS-serving bug was FIXED 2026-06-14, ADR 0014): `+S 32` saturation = **~56x**
+  (DREAM stays effectively single-scheduler under static placement vs C BEAM's
+  32; closing it is the post-R6 mid-flight-migration follow-on -- see backlog
+  "Substrate / scheduler readiness"). Class-1 **presence churn** is BLOCKED on a
+  DREAM Tracker interp bug.
 - **STRADDLE / noise-limited (1):** dist small-msg throughput (C/D
   1.18x-1.77x, median ~1.45-1.47x) -- on the bar, host-noise-dominated,
   not a stable miss. The obvious "per-message encode/copy" lever was
@@ -446,14 +457,18 @@ Full methodology + verbatim output for all modes:
 
 ### What was NOT measured (honest gaps)
 
-- **Class-1 Phoenix-LiveView: saturation + fan-out NOW MEASURED (and FAIL);
-  Presence churn BLOCKED; `+S 32`-vs-`+S 32` parallel-throughput BLOCKED;
-  browser render still not measured.** The sync floor PASSES; at a MATCHED
-  `+S 1` saturation (~26-27x, corrected from the confounded ~63-64x) and fan-out
-  (~2.34x) FAIL (re-measured 2026-06-14 post binary-share; unchanged --
-  dispatch-bound, not copy-bound). The fair `+S 32`-vs-`+S 32` number is blocked
-  on a DREAM multi-scheduler WS-serving bug (N>1 stalls the handshake + panics
-  under load). Presence churn is blocked on a DREAM Tracker interp bug
+- **Class-1 Phoenix-LiveView: saturation + fan-out + `+S 32`-vs-`+S 32` NOW
+  MEASURED (and FAIL); Presence churn BLOCKED; browser render still not
+  measured.** The sync floor PASSES (`+S 32` ~1.0x, 0 errors, 0 panics); at a
+  MATCHED `+S 1` saturation (~26-27x, corrected from the confounded ~63-64x) and
+  fan-out (~2.34x) FAIL (re-measured 2026-06-14 post binary-share; unchanged --
+  dispatch-bound, not copy-bound). The fair `+S 32`-vs-`+S 32` number is now
+  MEASURABLE (the N>1 WS-serving bug was FIXED 2026-06-14, ADR 0014) and =
+  **~56x** saturation -- WORSE than matched `+S 1` because DREAM keeps static
+  placement (no mid-flight migration), so serving stays effectively
+  single-scheduler vs C BEAM's 32. Closing it (working cross-core parallelism)
+  is the post-R6 mid-flight-migration follow-on; it does NOT yet bring saturation
+  toward 1.5x. Presence churn is blocked on a DREAM Tracker interp bug
   (`down_replicas/1` map-comprehension). 3 of 4 sub-workloads now have a DREAM
   number; the gate is no longer "PASS".
 - **Class-1 fan-out of LARGE payloads (>64 B).** The binary-share win benefits

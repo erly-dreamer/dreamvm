@@ -78,3 +78,36 @@ pub fn push(to: Pid, msg: Term) {
 pub fn drain() -> Vec<InetAsyncCompletion> {
     std::mem::take(&mut inbox().lock().expect("inet_async_inbox poisoned"))
 }
+
+/// Drain only the completions whose destination process satisfies `keep`,
+/// leaving the rest queued for another scheduler's slot.
+///
+/// # Why the destination filter exists (multi-scheduler correctness)
+///
+/// This inbox is process-global (one buffer shared by the `N` scheduler
+/// threads), but the `prim_inet:async_accept/2` caller awaiting an
+/// `{inet_async, ...}` reply lives in exactly one scheduler's process table.
+/// A scheduler that drained a completion for a process it does not own would
+/// find the destination absent from its local table and drop the message --
+/// the accepted connection's reply is lost and the acceptor hangs.
+///
+/// `keep` lets each scheduler take only its own completions
+/// (`ProcessTable::home_is_local`), leaving every other completion queued for
+/// the owning scheduler. At `N == 1` the call site passes `|_| true`, so the
+/// behaviour is byte-identical to [`drain`].
+pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
+    let mut buf = inbox().lock().expect("inet_async_inbox poisoned");
+    // Partition in place: matching completions move to `taken`, the rest stay
+    // (order-preserving for both partitions, so per-destination FIFO holds).
+    let mut taken = Vec::new();
+    let mut remain = Vec::with_capacity(buf.len());
+    for c in std::mem::take(&mut *buf) {
+        if keep(&c.to) {
+            taken.push(c);
+        } else {
+            remain.push(c);
+        }
+    }
+    *buf = remain;
+    taken
+}

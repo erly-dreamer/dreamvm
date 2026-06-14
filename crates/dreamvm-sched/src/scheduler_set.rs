@@ -222,6 +222,20 @@ impl SchedulerSet {
                     senders_for_i,
                     Box::new(move |pid: &ErlPid| resolver(pid)),
                 );
+                // R6 wakeup: poke the destination sibling's inbox notify after a
+                // cross-scheduler route, so a parked sibling drains the signal
+                // within the same loop trip instead of waiting out its bounded
+                // `park_for_io` interval. Without this the serving-IO chain (an
+                // acceptor handing a connection to a handler on a sibling) stalls
+                // under load -- the multi-scheduler inbound-IO bug (ADR 0014).
+                let notifies_for_i = notifies.clone();
+                sched
+                    .process_table_mut()
+                    .set_cross_sched_waker(Box::new(move |home: usize| {
+                        if let Some(n) = notifies_for_i.get(home) {
+                            n.notify_one();
+                        }
+                    }));
                 // Install the steal-on-idle state (multi-scheduler M2): the full
                 // sibling stealer + notify vectors (index = home), so scheduler `i`'s
                 // idle-arm probe can reach any sibling's run queue and poke any

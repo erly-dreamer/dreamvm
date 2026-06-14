@@ -344,11 +344,38 @@ impl SocketDeliveryRegistry {
     /// applying the active-mode state machine. See the [`drain`] free-function
     /// docs for the per-message semantics.
     pub fn drain(&self) -> Vec<PendingDelivery> {
+        self.drain_where(|_| true)
+    }
+
+    /// Drain pending socket messages only for registrations whose controlling
+    /// process satisfies `owner_keep`, applying the active-mode state machine.
+    ///
+    /// # Why the owner filter exists (multi-scheduler correctness)
+    ///
+    /// The registry is per-VM (shared across the `N` scheduler threads), but a
+    /// socket's controlling process lives in exactly one scheduler's process
+    /// table. The pull from a registration's channel is *destructive* (each
+    /// `try_recv` consumes a message), so a scheduler that drains a socket it
+    /// does not own would consume that socket's data and then drop it (the
+    /// owner is absent from its local table) -- the data is gone forever and
+    /// the owning process never receives `{tcp,_,_}` / `{ssl,_,_}`.
+    ///
+    /// `owner_keep` lets each scheduler pull only the sockets it owns
+    /// (`ProcessTable::home_is_local`), leaving every other socket's data in
+    /// its channel for the owning scheduler's next slot. At `N == 1` the call
+    /// site passes `|_| true` (every local pid is self-owned), so the behaviour
+    /// is byte-identical to the pre-multi-scheduler drain.
+    pub fn drain_where(&self, owner_keep: impl Fn(&Pid) -> bool) -> Vec<PendingDelivery> {
         let mut out = Vec::new();
         let mut reg = self.inner.lock().expect("socket registry poisoned");
 
         for s in reg.sockets.values_mut() {
             if s.finished {
+                continue;
+            }
+            // Skip sockets this scheduler does not own: do not even peek at the
+            // channel, so the message stays buffered for the owning scheduler.
+            if !owner_keep(&s.owner) {
                 continue;
             }
             let Some(rx) = s.rx.as_ref() else {

@@ -62,13 +62,44 @@ Per `docs/stewardship/scope-and-completeness.md`:
 > cross-scheduler send. The entries below are the residuals the runtime
 > buildout did not close.
 
-- **Cross-table process migration mid-flight.** A *running* process is
-  not migrated between scheduler tables once it materializes; the
-  `Stealer` seam (`PriorityQueue::stealers()` / `Pool::stealers()`) is
-  in place but the steal-on-idle migration policy + the
-  migration-FIFO-flush loom harness are owed. Per ADR 0014 this is the
-  H6 port-migration follow-on (ports also pin to their owner scheduler
-  until it lands). See `multi-scheduler-runtime.md` "After R6".
+- **Multi-scheduler (`+S > 1`) inbound-IO serving -- FIXED (2026-06-14,
+  ADR 0014).** `+S > 1` could not serve inbound WS/TCP: every client got
+  0 roundtrips and sibling threads stormed `entry.rs:602` tokio panics on
+  teardown. Three coupled defects, all fixed: (1) the per-VM
+  `socket_delivery` registry + `inet_async` inbox were drained
+  destructively by EVERY scheduler each slot, so a sibling that did not
+  own a connection's process consumed and dropped its `{ssl,_,_}` /
+  `{inet_async,_}` message -- now drained owner-resident-only
+  (`drain_where(|p| table.contains(p))`); (2) BEAM-spawned processes live
+  on the spawning scheduler but the `pid.id() % N` resolver named a
+  different home, so cross-scheduler sends to them routed to the wrong
+  sibling and dropped -- `drain_spawn_intents` now publishes each child's
+  REAL home into the override directory so routing agrees with residency
+  (replaces the M3 re-home, which moved mid-flight IO processes and stalled
+  them); `try_route_cross_sched` also pokes the destination notify so a
+  parked sibling drains promptly; (3) the daemon disables steal-on-idle
+  MIGRATION (migrating a mid-flight `ssl:transport_accept`/recv-blocked
+  process stalls that connection) and wakes-then-joins siblings on
+  shutdown (the teardown timer panic). Verified: `+S 1/4/32` serve
+  Phoenix WS with 0 errors, pingpong at parity vs C BEAM (~1.0x), 0
+  panics. See `docs/crates/dreamvm-cli.md` + `perf-bar-current-2026-06-14.md`.
+- **Cross-table process migration mid-flight -- the parallelism residual
+  (ADR 0014 "After R6").** A *running* process is not migrated between
+  scheduler tables coherently: migrating a mid-flight I/O-bound process
+  (acceptor/handler) stalls its connection, so the serving daemon keeps
+  static placement (a process stays where it spawned). Consequence: at
+  `+S N` serving work concentrates on the scheduler the app booted on (no
+  cross-core spread), so the `+S32`-vs-`+S32` SATURATION ratio vs C BEAM
+  is ~56x (DREAM single-effective-scheduler vs C BEAM's 32) even though
+  serving is now correct. Closing this -- migrating a process WITHOUT
+  losing its in-flight async I/O, then re-enabling steal in the daemon --
+  is the headline Gate-2 parallelism lever. The `Stealer` seam
+  (`PriorityQueue::stealers()` / `Pool::stealers()`) + the override
+  directory are in place; what is owed is a migration handoff that
+  preserves a process's pending trap / socket-reader binding, plus the
+  migration-FIFO-flush loom harness. Per ADR 0014 this is the H6
+  port-migration follow-on (ports also pin to their owner scheduler until
+  it lands). See `multi-scheduler-runtime.md` "After R6".
 - **Per-seam loom harnesses (ADR 0014 DoD).** The harnesses named in the
   design's "loom concurrency-test DoD" (work-stealing deque integration,
   `DistInboxRouter` sharding, `PortTable` notify race,

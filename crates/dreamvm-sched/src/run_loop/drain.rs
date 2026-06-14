@@ -2039,8 +2039,37 @@ impl Scheduler {
     /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
     /// `deliver_read_message`.
     pub(super) fn deliver_async_io_messages(&mut self) {
+        // Multi-scheduler correctness: the socket-delivery registry and the
+        // inet_async inbox are per-VM (shared across the N scheduler threads),
+        // but every socket-owning / accept-awaiting process lives in exactly
+        // one scheduler's table. Both drains are destructive, so a scheduler
+        // that consumed a delivery for a process it does not own would drop the
+        // message (owner absent from its local table) and the data would be
+        // lost forever -- the connection hangs and never reaches the app.
+        //
+        // Each scheduler therefore takes only the deliveries whose owner is
+        // actually present in its own table, leaving the rest queued for the
+        // owning scheduler's next slot. We filter on `ProcessTable::contains`
+        // (actual residency) rather than `home_is_local` (the pid.id() % N
+        // resolver) because BEAM `spawn` placement is LOCAL at R6: a process is
+        // created on the scheduler running the spawning code, which need not be
+        // the home the modulo resolver names. Residency is the authoritative
+        // truth; the resolver is only a routing hint that can disagree with it
+        // for a locally-spawned child. At N=1 every local-node pid resides in
+        // the single table, so the filter keeps everything -- byte-identical to
+        // the pre-multi-scheduler drain.
+        //
+        // The table borrow lives only for the duration of each `drain_where`
+        // call (it returns an owned Vec), so the loop bodies below are free to
+        // re-borrow `self` mutably for mailbox delivery.
+
         // --- Sockets (A7) ---
-        for delivery in self.env.socket_delivery_registry.drain() {
+        let table = &self.table;
+        let socket_deliveries = self
+            .env
+            .socket_delivery_registry
+            .drain_where(|owner| table.contains(owner.inner()));
+        for delivery in socket_deliveries {
             let owner: ErlPid = delivery.owner.clone().into_inner();
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by
@@ -2077,7 +2106,9 @@ impl Scheduler {
         //
         // OTP shape: `inet_drv.c` `async_reply` ->
         // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
-        for completion in inet_async_inbox::drain() {
+        let table = &self.table;
+        let completions = inet_async_inbox::drain_where(|to| table.contains(to.inner()));
+        for completion in completions {
             let owner: ErlPid = completion.to.into_inner();
             if self.table.get(&owner).is_none() {
                 continue; // owner exited before completion; drop silently
@@ -2606,16 +2637,37 @@ impl Scheduler {
             }
         }
 
-        // Multi-scheduler M3: spawn-placement re-homing. A child created above
-        // lives on THIS scheduler (the spawning one), but home-by-pid-id places
-        // it on `child.id() % N`. If that home is a sibling, re-home the child
-        // there now -- before its first slot, while it carries no accumulated
-        // execution state (the cheapest possible migration: an empty-stack,
-        // empty-heap-delta process). This restores R6's placement coherence for
-        // spawn bursts proactively, complementing M2's reactive steal-on-idle.
-        // Inert at N=1 (`rehome_spawned_child` resolves no sibling home).
-        for child in freshly_spawned {
-            self.rehome_spawned_child(&child);
+        // Multi-scheduler R6: make routing agree with where a child ACTUALLY
+        // lives. A BEAM `spawn` creates its child on THIS scheduler (the one
+        // running the spawning code -- "spawn placement is local at R6"), but
+        // the pure `pid.id() % N` resolver names a possibly-different home. That
+        // disagreement silently drops every cross-scheduler signal aimed at a
+        // locally-spawned child: the sender routes by the resolver to the wrong
+        // sibling, whose table does not contain the child, so the signal (a
+        // message, a monitor DOWN, a gen_server reply) is dropped -- the
+        // multi-scheduler inbound-IO stall (ADR 0014). The Phoenix/ThousandIsland
+        // serving chain spawns its acceptor and per-connection handler processes
+        // this way, so the request never completes.
+        //
+        // Publish each freshly-spawned child's REAL home (this scheduler's home
+        // index) into the shared override directory, so the wrapped resolver
+        // (`override.get(pid).unwrap_or(pure)`) routes every scheduler's signals
+        // to where the child resides. The entry is scrubbed on the child's exit
+        // (`exit_policy.rs`), keeping the directory bounded. This is the
+        // residency-truth analogue of OTP's per-process scheduler binding: a
+        // process stays put unless explicitly migrated, and every scheduler
+        // resolves its owner correctly.
+        //
+        // Distribution across cores (re-homing spawn bursts onto idle siblings)
+        // is the documented follow-on; it requires migrating a mid-flight process
+        // coherently, which is the larger R6 migration work. Correctness first:
+        // a process that stays where it spawned with coherent routing serves
+        // correctly; spreading it is an optimisation. Inert at N=1 (no outbox,
+        // so `cross_sched_home` is `None` and nothing is published).
+        if let Some(my_home) = self.table.cross_sched_home() {
+            for child in &freshly_spawned {
+                self.env.migration_override.set(child.clone(), my_home);
+            }
         }
 
         // Wake observers of early-exit children. An MFA-not-found child (above)
@@ -2677,55 +2729,5 @@ impl Scheduler {
                 .expect("atom table cap exceeded"),
         );
         dreamvm_term::Term::tuple(vec![undef, stacktrace])
-    }
-
-    /// Re-home a freshly-spawned child to its pid-id home if that home is a
-    /// sibling (multi-scheduler M3).
-    ///
-    /// The child was just enqueued onto this (the spawning) scheduler's run queue
-    /// by [`Self::drain_spawn_intents`]. Home-by-pid-id places it on
-    /// `child.id() % N`; when that resolves to a sibling, this pushes the child
-    /// there over the M1 handoff -- the same record-move steal-on-idle (M2) uses,
-    /// but *initiated by the placement policy* rather than an idle thief. Because
-    /// the child has not run a slot yet, its `Process` (empty mailbox / links /
-    /// monitors) and `Task` (interp at the entry IP, empty stacks) are trivially
-    /// small to move; this is the design's "cheapest empty-state migration".
-    ///
-    /// Reuses [`Self::pack_and_route_migration`] with `publish_override = false`:
-    /// it packs both records and routes the `Migrate` handoff to the home's inbox,
-    /// but does NOT write the override directory -- the child moves TO its
-    /// pure-resolver home (`child.id() % N`), so the pure resolver already routes
-    /// there and an override entry would be redundant. This is the design's M3 DoD
-    /// guarantee that the directory "stays empty" for spawn-placement re-homing.
-    /// The child has no port (port ownership is acquired by running `open_port`,
-    /// which it has not) and no cooldown stamp (it has never migrated), so it is
-    /// always eligible -- the re-home proceeds for any sibling-homed child.
-    ///
-    /// No-op when:
-    /// - N=1 (no outbox): `resolve_home` returns `None`.
-    /// - the child's home is THIS scheduler: it already lives where it belongs,
-    ///   so it stays local (the common case when `child.id() % N == my_home`).
-    /// - the child is a remote-node pid (never, for a locally-spawned child) or
-    ///   has already exited before this pass.
-    pub(super) fn rehome_spawned_child(&mut self, child: &ErlPid) {
-        // Steal/migration paused (deterministic settle code): leave placement
-        // as-is rather than initiate fresh migration traffic.
-        if !self.steal_enabled {
-            return;
-        }
-        let Some(my_home) = self.table.cross_sched_home() else {
-            return; // N=1: no sibling to re-home to.
-        };
-        let Some(child_home) = self.table.resolve_home(child) else {
-            return; // remote-node pid (impossible for a local child) -- skip.
-        };
-        if child_home == my_home {
-            return; // already homed here: stays local (the placement-coherent case).
-        }
-        // Sibling-homed: push the child over the M1 handoff to its pid-id home.
-        // `publish_override = false`: the destination IS the child's pure-resolver
-        // home, so the pure `pid.id() % N` resolver already routes there -- no
-        // override entry is needed (the directory stays empty for spawn-placement).
-        self.pack_and_route_migration(DreamPid::new(child.clone()), child_home, false);
     }
 }
