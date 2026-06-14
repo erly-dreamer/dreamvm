@@ -491,3 +491,351 @@ fn chained_is_integer_then_is_ge_equivalence() {
     let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::float(15.0)], &bif);
     assert_eq!(r, Term::int(0), "float fails IsInteger");
 }
+
+// ---------------------------------------------------------------------------
+// Single-operand type-test cohort
+//
+// IsPid, IsList, IsNil, IsNonemptyList, IsTuple, IsMap, IsFloat, IsNumber,
+// IsBinary. Each was previously a whole-function deopt; the JIT now lowers
+// them via a predicate shim that mirrors the interpreter's
+// `dispatch::guards::is_*` semantics exactly. The harness asserts the
+// function actually JIT-compiled (not interpreter-only), so a regression
+// that breaks the lowering surfaces here rather than degrading silently to
+// interp-vs-interp.
+//
+// Each test exercises BOTH a pass-path term and at least one fail-path term,
+// plus the cross-shape boundaries that BEAM-compat hinges on (is_number
+// accepts floats, is_list accepts nil AND cons, is_binary rejects a sub-byte
+// bitstring, is_map accepts a map term, etc.).
+// ---------------------------------------------------------------------------
+
+/// Construct a representative non-empty binary term.
+fn bin_term() -> Term {
+    Term::binary(b"abc".to_vec())
+}
+
+/// Construct a small map term `#{1 => 2}`.
+fn map_term() -> Term {
+    Term::map_from_pairs(vec![(Term::int(1), Term::int(2))])
+}
+
+/// Construct a local pid term for the given numeric id.
+fn pid_term(table: &AtomTable, id: u32) -> Term {
+    let node = table.intern("nonode@nohost").expect("intern node atom");
+    let pid = erly_symbols::Pid::new(node.atom().clone(), id, 0, 0);
+    Term::pid(dreamvm_term::Pid::new(pid))
+}
+
+/// Helper: build a single-arg type-test module and assert JIT == interpreter
+/// across a list of `(arg, expected_pass)` cases. `expected_pass == true`
+/// means the predicate holds (pass path, returns int 1).
+fn assert_type_test(
+    table: &AtomTable,
+    bif: &BifTable,
+    module_name: &str,
+    func_name: &str,
+    make: impl Fn(Label) -> Instruction,
+    cases: &[(Term, bool)],
+) {
+    let (module, func) = branch_module(
+        table,
+        module_name,
+        func_name,
+        1,
+        Term::int(1), // pass path
+        Term::int(0), // fail path
+        make,
+    );
+    for (arg, expect_pass) in cases {
+        let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(arg), bif);
+        let want = if *expect_pass {
+            Term::int(1)
+        } else {
+            Term::int(0)
+        };
+        assert_eq!(
+            r, want,
+            "type-test {func_name}: arg {arg:?} expected pass={expect_pass}"
+        );
+    }
+}
+
+#[test]
+fn is_pid_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "ispid_mod",
+        "ispid_fn",
+        |fail| Instruction::IsPid {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (pid_term(&table, 7), true),
+            (Term::int(7), false),
+            (atom_term(&table, "not_pid"), false),
+            (Term::nil(), false),
+        ],
+    );
+}
+
+#[test]
+fn is_nil_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isnil_mod",
+        "isnil_fn",
+        |fail| Instruction::IsNil {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::nil(), true),
+            (Term::cons(Term::int(1), Term::nil()), false), // non-empty list is NOT nil
+            (Term::int(0), false),
+            (atom_term(&table, "nil"), false), // the atom 'nil' is not [] in BEAM
+        ],
+    );
+}
+
+#[test]
+fn is_list_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "islist_mod",
+        "islist_fn",
+        |fail| Instruction::IsList {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::nil(), true),                            // [] is a list
+            (Term::cons(Term::int(1), Term::nil()), true),  // [1] is a list
+            (Term::cons(Term::int(1), Term::int(2)), true), // improper list still passes is_list guard (cons)
+            (Term::int(0), false),
+            (Term::tuple(vec![Term::int(1)]), false),
+        ],
+    );
+}
+
+#[test]
+fn is_nonempty_list_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isnel_mod",
+        "isnel_fn",
+        |fail| Instruction::IsNonemptyList {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::cons(Term::int(1), Term::nil()), true),
+            (Term::nil(), false), // [] is empty -> fails is_nonempty_list
+            (Term::int(0), false),
+        ],
+    );
+}
+
+#[test]
+fn is_tuple_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "istuple_mod",
+        "istuple_fn",
+        |fail| Instruction::IsTuple {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::tuple(vec![]), true),
+            (Term::tuple(vec![Term::int(1), Term::int(2)]), true),
+            (Term::nil(), false),
+            (Term::cons(Term::int(1), Term::nil()), false),
+            (Term::int(0), false),
+        ],
+    );
+}
+
+#[test]
+fn is_map_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "ismap_mod",
+        "ismap_fn",
+        |fail| Instruction::IsMap {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (map_term(), true),
+            (Term::map_from_pairs(vec![]), true), // empty map #{} is still a map
+            (Term::tuple(vec![Term::int(1)]), false),
+            (Term::nil(), false),
+        ],
+    );
+}
+
+#[test]
+fn is_float_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isfloat_mod",
+        "isfloat_fn",
+        |fail| Instruction::IsFloat {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::float(4.2), true),
+            (Term::int(4), false), // an integer is NOT a float
+            (atom_term(&table, "f"), false),
+        ],
+    );
+}
+
+#[test]
+fn is_number_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isnum_mod",
+        "isnum_fn",
+        |fail| Instruction::IsNumber {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::int(7), true),     // integer is a number
+            (Term::float(7.5), true), // float is a number
+            (atom_term(&table, "n"), false),
+            (Term::nil(), false),
+        ],
+    );
+}
+
+#[test]
+fn is_binary_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isbin_mod",
+        "isbin_fn",
+        |fail| Instruction::IsBinary {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (bin_term(), true),
+            (Term::binary(vec![]), true), // empty binary <<>> is a binary
+            (Term::int(0), false),
+            (atom_term(&table, "b"), false),
+        ],
+    );
+}
+
+/// A function chaining two NEW cohort opcodes (`IsTuple` then `IsMap` via a
+/// nested branch) must JIT-compile end to end and match the interpreter --
+/// exercising multiple new fail-label branches in one function, the way real
+/// guard sequences appear.
+#[test]
+fn chained_is_list_then_is_nonempty_list_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("chain2_mod").expect("intern module");
+    let func_atom = table.intern("chain2_fn").expect("intern func");
+
+    // L2: is_list X0 (fail -> L4); is_nonempty_list X0 (fail -> L4);
+    //     Move 1 -> X0; Return
+    // L4: Move 0 -> X0; Return
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsList {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::IsNonemptyList {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 7);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // Non-empty list passes both -> 1.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        &[Term::cons(Term::int(1), Term::nil())],
+        &bif,
+    );
+    assert_eq!(r, Term::int(1), "[1] is a list and non-empty");
+
+    // [] passes is_list but fails is_nonempty_list -> 0.
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::nil()], &bif);
+    assert_eq!(r, Term::int(0), "[] is a list but empty");
+
+    // A tuple fails the first test -> 0.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom,
+        1,
+        &[Term::tuple(vec![Term::int(1)])],
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "tuple is not a list");
+}

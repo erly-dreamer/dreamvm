@@ -63,9 +63,10 @@ use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
-    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_eq_exact,
-    shim_is_ge, shim_is_integer, shim_is_lt, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
-    shim_move_x_y, shim_move_y_x, shim_select_val,
+    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_binary,
+    shim_is_eq_exact, shim_is_float, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
+    shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_tuple,
+    shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_select_val,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -255,6 +256,15 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_lt", shim_is_lt as *const u8);
         jit_builder.symbol("shim_is_integer", shim_is_integer as *const u8);
         jit_builder.symbol("shim_is_atom", shim_is_atom as *const u8);
+        jit_builder.symbol("shim_is_pid", shim_is_pid as *const u8);
+        jit_builder.symbol("shim_is_nil", shim_is_nil as *const u8);
+        jit_builder.symbol("shim_is_list", shim_is_list as *const u8);
+        jit_builder.symbol("shim_is_nonempty_list", shim_is_nonempty_list as *const u8);
+        jit_builder.symbol("shim_is_tuple", shim_is_tuple as *const u8);
+        jit_builder.symbol("shim_is_map", shim_is_map as *const u8);
+        jit_builder.symbol("shim_is_float", shim_is_float as *const u8);
+        jit_builder.symbol("shim_is_number", shim_is_number as *const u8);
+        jit_builder.symbol("shim_is_binary", shim_is_binary as *const u8);
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -462,6 +472,15 @@ fn compile_one(
         is_lt: declare_shim(jit_module, "shim_is_lt", &sig)?,
         is_integer: declare_shim(jit_module, "shim_is_integer", &sig)?,
         is_atom: declare_shim(jit_module, "shim_is_atom", &sig)?,
+        is_pid: declare_shim(jit_module, "shim_is_pid", &sig)?,
+        is_nil: declare_shim(jit_module, "shim_is_nil", &sig)?,
+        is_list: declare_shim(jit_module, "shim_is_list", &sig)?,
+        is_nonempty_list: declare_shim(jit_module, "shim_is_nonempty_list", &sig)?,
+        is_tuple: declare_shim(jit_module, "shim_is_tuple", &sig)?,
+        is_map: declare_shim(jit_module, "shim_is_map", &sig)?,
+        is_float: declare_shim(jit_module, "shim_is_float", &sig)?,
+        is_number: declare_shim(jit_module, "shim_is_number", &sig)?,
+        is_binary: declare_shim(jit_module, "shim_is_binary", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
     };
 
@@ -885,6 +904,52 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // Additional single-operand type-test predicates. Same shape and
+            // codegen as IsInteger / IsAtom: encode the source operand, call
+            // the matching predicate shim (which mirrors the interpreter's
+            // `dispatch::guards::is_*` semantics exactly -- BEAM-identical), and
+            // branch to the fail label when the shim returns 0. Y-register
+            // sources are deopted by the pre-scan, as for IsInteger/IsAtom.
+            Instruction::IsPid { fail, src }
+            | Instruction::IsList { fail, src }
+            | Instruction::IsNil { fail, src }
+            | Instruction::IsNonemptyList { fail, src }
+            | Instruction::IsTuple { fail, src }
+            | Instruction::IsMap { fail, src }
+            | Instruction::IsFloat { fail, src }
+            | Instruction::IsNumber { fail, src }
+            | Instruction::IsBinary { fail, src } => {
+                if block_terminated {
+                    continue;
+                }
+                let shim_id = match instr {
+                    Instruction::IsPid { .. } => shim_ids.is_pid,
+                    Instruction::IsList { .. } => shim_ids.is_list,
+                    Instruction::IsNil { .. } => shim_ids.is_nil,
+                    Instruction::IsNonemptyList { .. } => shim_ids.is_nonempty_list,
+                    Instruction::IsTuple { .. } => shim_ids.is_tuple,
+                    Instruction::IsMap { .. } => shim_ids.is_map,
+                    Instruction::IsFloat { .. } => shim_ids.is_float,
+                    Instruction::IsNumber { .. } => shim_ids.is_number,
+                    Instruction::IsBinary { .. } => shim_ids.is_binary,
+                    // The outer pattern restricts `instr` to exactly the nine
+                    // variants above; no other case is reachable.
+                    _ => unreachable!("type-test arm reached with non-type-test instruction"),
+                };
+                let e = encode_cmp_operand(&mut state, src);
+                let v = builder.ins().iconst(I64, e as i64);
+                let ret = call_shim!(
+                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, v, zero, zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                // ret==1: predicate holds (continue), ret==0: branch to fail.
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             Instruction::SelectVal { src, fail, cases } => {
                 if block_terminated {
                     continue;
@@ -1042,6 +1107,15 @@ struct ShimIds {
     is_lt: FuncId,
     is_integer: FuncId,
     is_atom: FuncId,
+    is_pid: FuncId,
+    is_nil: FuncId,
+    is_list: FuncId,
+    is_nonempty_list: FuncId,
+    is_tuple: FuncId,
+    is_map: FuncId,
+    is_float: FuncId,
+    is_number: FuncId,
+    is_binary: FuncId,
     select_val: FuncId,
 }
 
@@ -1379,6 +1453,42 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
             if is_y_reg(src) { Some("IsAtom-YReg") } else { None }
         }
 
+        // --- Single-operand type-test cohort: supported at Tier 1 with an
+        // X-register or literal source; deopt if src is a Y-register (same
+        // restriction as IsInteger/IsAtom -- the shim receives an X-register
+        // index or a pinned literal pointer, never a Y slot). ---
+        Instruction::IsPid { src, .. } => {
+            if is_y_reg(src) { Some("IsPid-YReg") } else { None }
+        }
+        Instruction::IsList { src, .. } => {
+            if is_y_reg(src) { Some("IsList-YReg") } else { None }
+        }
+        Instruction::IsNil { src, .. } => {
+            if is_y_reg(src) { Some("IsNil-YReg") } else { None }
+        }
+        Instruction::IsNonemptyList { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsNonemptyList-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::IsTuple { src, .. } => {
+            if is_y_reg(src) { Some("IsTuple-YReg") } else { None }
+        }
+        Instruction::IsMap { src, .. } => {
+            if is_y_reg(src) { Some("IsMap-YReg") } else { None }
+        }
+        Instruction::IsFloat { src, .. } => {
+            if is_y_reg(src) { Some("IsFloat-YReg") } else { None }
+        }
+        Instruction::IsNumber { src, .. } => {
+            if is_y_reg(src) { Some("IsNumber-YReg") } else { None }
+        }
+        Instruction::IsBinary { src, .. } => {
+            if is_y_reg(src) { Some("IsBinary-YReg") } else { None }
+        }
+
         // --- SelectVal: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
             if is_y_reg(src) { Some("SelectVal-YReg") } else { None }
@@ -1402,17 +1512,11 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::GetTl { .. } => Some("GetTl"),
         Instruction::GetList { .. } => Some("GetList"),
         Instruction::IsTaggedTuple { .. } => Some("IsTaggedTuple"),
-        Instruction::IsPid { .. } => Some("IsPid"),
-        Instruction::IsList { .. } => Some("IsList"),
-        Instruction::IsNil { .. } => Some("IsNil"),
         Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
         Instruction::IsNativeRecord { .. } => Some("IsNativeRecord"),
         Instruction::GetRecordElements { .. } => Some("GetRecordElements"),
         Instruction::IsRecordAccessible { .. } => Some("IsRecordAccessible"),
         Instruction::GetRecordField { .. } => Some("GetRecordField"),
-        Instruction::IsNonemptyList { .. } => Some("IsNonemptyList"),
-        Instruction::IsMap { .. } => Some("IsMap"),
-        Instruction::IsTuple { .. } => Some("IsTuple"),
         Instruction::Send => Some("Send"),
         Instruction::LoopRec { .. } => Some("LoopRec"),
         Instruction::LoopRecEnd { .. } => Some("LoopRecEnd"),

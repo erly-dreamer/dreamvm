@@ -25,7 +25,10 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
 - Cranelift IR lowering for the `DreamModule` IR subset covering leaf
   functions (no inter-function calls). The substantive operations are
   `Move`, `Allocate`, `Deallocate`, `GcBif2`, `GcBif1`, `Bif2`, `Bif1`,
-  `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`, `SelectVal`,
+  `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`, the single-operand
+  type-test cohort `IsPid` / `IsList` / `IsNil` / `IsNonemptyList` /
+  `IsTuple` / `IsMap` / `IsFloat` / `IsNumber` / `IsBinary` (each mirrors
+  `dreamvm-interp::dispatch::guards::is_*` exactly), `SelectVal`,
   `Swap`. The structural opcodes `Label`, `Line`, `TestHeap`, `Trim`,
   `FuncInfo`, `Return`, and `InitYregs` are also handled (as block
   terminators, no-ops, or Y-register init) so a leaf function compiles
@@ -319,3 +322,94 @@ i.e. explicitly downstream of the substrate baseline), so deferring Tier 2
 is consistent with the bar, not a deviation from it. The `JitFrame::fcalls`
 reservation and the Y->X pre-materialization note above remain the Tier 2
 design hooks for when (if) it triggers.
+
+## Current state -> Gate-2 (sequenced path, honest)
+
+This section is the pickup map for the next agent. **Read it with the
+trigger above: the JIT is NOT the current Gate-2 lever and is not on the
+critical path.** ADR 0017 + 0018 adjudicate that the measured perf gap
+(sieve/fib/ring/gen_server still fail 1.5x post-substrate) is rooted in
+interpreter-side cost (dispatch mechanism: switch-over-592-variant-enum
+vs OTP's computed-goto threaded code; per-instruction dispatch; X-reg
+footprint) -- a layer **below** the JIT. C BEAM's own JIT (BeamAsm) is a
+~2x template JIT; DREAM's residual after the substrate wins is far larger
+than 2x and dispatch-shaped, so the interpreter dispatch levers
+(instruction encoding / superinstructions, IR instruction-count
+reduction, switch->threaded dispatch) come **first**. Tier 2 arms only
+after those are exhausted AND a workload's residual is both
+dispatch-attributable and within the ~2x-4x a template JIT can plausibly
+close. As of this writing fib's ~61x is not.
+
+Given that, the JIT's own readiness frontier -- the work that makes it a
+*viable* execution path the day the trigger fires -- is, in order:
+
+1. **Widen the leaf-function opcode set (in progress).** This is where the
+   single-operand type-test cohort (`IsPid`/`IsList`/`IsNil`/
+   `IsNonemptyList`/`IsTuple`/`IsMap`/`IsFloat`/`IsNumber`/`IsBinary`)
+   landed: it removed nine whole-function deopt triggers, each lowered via
+   a predicate shim that mirrors the interpreter guard exactly. Remaining
+   cheap, scheduler-independent cohorts of the same shape:
+   `IsReference`, `IsPort`, `IsFunction`, `IsBitstring`, `IsBoolean`
+   (single `ReprView`/`Term::is_*` predicate, `{fail, src}` shape) and the
+   two-operand `IsTaggedTuple` / `TestArity` / `SelectTupleArity` (need a
+   tuple-arity + element read shim). Each is one shim + one codegen arm +
+   one equivalence test. **None require scheduler wiring.**
+2. **Data-access opcodes** (`GetTupleElement`, `GetHd`, `GetTl`,
+   `GetList`, `PutList`, `PutTuple`). These need allocation shims
+   (cons/tuple construction touches the process heap) and a boxed-term
+   read shim. The allocation shims are the first place the JIT must
+   interact with the GC/arena -- the GC-safepoint design (per-basic-block
+   stack maps, currently a documented decision but **not emitted**) has to
+   become real here, because a JIT'd `PutList` can trigger a collection.
+   This is the boundary between "leaf arithmetic/guards" and "real BEAM
+   function bodies."
+3. **GC safepoints (currently a decision, not an implementation).** The
+   per-basic-block stack-map decision (lib.rs, "Stack-map granularity")
+   is recorded but the compiler emits **no** stack maps today. Before any
+   JIT'd code that allocates can be GC-correct, Cranelift's `stack_map`
+   support must be wired and the rootset (live X/Y slots at each
+   safepoint) handed to the collector. This is a prerequisite for step 2
+   and for any non-leaf JIT, and it is the single largest correctness gap
+   between "compiles some opcodes" and "can run a real hot function."
+4. **Reduction accounting (correctness, IN not CONTINGENT).** Already
+   documented above as a deferred gap: the JIT decrements no `fcalls` and
+   charges no per-BIF cost, so a JIT'd function with a backward branch can
+   spin without yielding. This is a **correctness** item the moment any
+   looping (non-leaf) function is JIT'd. Must land with step 5.
+5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`).**
+   The structural cliff: this is what lets a function past the leaf
+   boundary, and it is the FIRST increment that requires the
+   scheduler/hot-loop integration point. Needs (a) a JIT->JIT call ABI
+   threading `JitFrame`, (b) a JIT->interpreter trampoline for callees
+   that did not compile, (c) the `call_stack` field in `ShimCtx` (reserved
+   today) made live, and (d) yield-safe suspension points so a JIT'd call
+   chain can be preempted (`JitFrame::fcalls` + the `Yielded` machinery
+   the interpreter already has -- see backlog "Mid-run preemption (JIT
+   only)"). **This is the scheduler-integration milestone and must not be
+   attempted as a single pass.**
+6. **Scheduler hot-loop integration.** The JIT is standalone today: no
+   `dreamvm_jit` reference exists in interp or sched. Wiring is: a hotness
+   counter per `{module, function, arity}` that, past a threshold, routes a
+   call through `run_or_interpret` instead of `call_function`; a tiering
+   policy (compile-on-Nth-call); and the `unsafe-jit` feature enabled in a
+   build that carries criterion evidence of >=20% on a realistic workload
+   per ADR 0009. Until step 5 lands, this only ever runs leaf functions,
+   so its standalone-ness is not currently blocking anything.
+7. **Tier 2 (type specialisation + `dreamvm-types`).** Only if the trigger
+   above fires after all interpreter dispatch levers are exhausted. Not on
+   the v0.6 critical path.
+
+**Honest bottom line for the next agent:** steps 1-2 are real,
+self-contained increments that widen the JIT cheaply and are fully
+testable via the `tests/equivalence.rs` interp-differential harness
+without touching the scheduler. But steps 3-6 (GC safepoints, reduction
+accounting, inter-function calls, scheduler integration) are the load-
+bearing distance to "the JIT can close Gate-2," and they are large,
+sequenced, and gated on the substrate-vs-JIT trigger that currently says
+*not yet*. The framing that "the JIT closes Gate-2" is optimistic: even
+fully realized, a Tier 1 shim-dispatch JIT pays the boxed-term/shim-call
+cost on every operation, and the dispatch-mechanism and X-reg-footprint
+levers in the interpreter are both ahead of it in priority and cheaper to
+land. Treat JIT work as *readiness investment*, not as the Gate-2
+critical path, until ADR 0018's trigger conditions are met and
+re-measured.

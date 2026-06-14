@@ -1694,6 +1694,31 @@ says it does. "We might need this someday" is not a trigger.
   ADR 0017; `docs/crates/dreamvm-jit-cranelift.md` + `dreamvm-types.md`.
 - **JIT y_stack model port** -- only if JIT grows cross-catch
   unwinding.
+- **JIT readiness sequencing (current state -> Gate-2).** The Tier 1
+  JIT is standalone (no `dreamvm_jit` reference in interp/sched) and
+  leaf-only. The single-operand type-test cohort (`IsPid`/`IsList`/
+  `IsNil`/`IsNonemptyList`/`IsTuple`/`IsMap`/`IsFloat`/`IsNumber`/
+  `IsBinary`) now lowers (removed nine whole-function deopts; each a
+  predicate shim mirroring `dispatch::guards::is_*`, equivalence-tested).
+  Ordered remaining increments, per the "Current state -> Gate-2" section
+  in `docs/crates/dreamvm-jit-cranelift.md`: (1) more cheap leaf cohorts
+  (`IsReference`/`IsPort`/`IsFunction`/`IsBitstring`/`IsBoolean`, then
+  arity-shaped `IsTaggedTuple`/`TestArity`/`SelectTupleArity`) -- shim +
+  arm + equivalence test each, NO scheduler wiring; (2) data-access opcodes
+  (`Get*`/`Put*`) -- need alloc shims that touch the GC; (3) **GC
+  safepoints** -- the per-basic-block stack-map decision is recorded but
+  NOT emitted; prerequisite for any allocating/non-leaf JIT and the
+  largest correctness gap; (4) reduction accounting (the entry below);
+  (5) inter-function calls (`Call*`) -- first scheduler-integration
+  increment, needs JIT->JIT ABI + JIT->interp trampoline + yield-safe
+  suspension; (6) scheduler hot-loop integration (hotness counter, tiering
+  policy, `unsafe-jit` in a build with ADR-0009 evidence). **DEFER per ADR
+  0017/0018: NOT the Gate-2 critical path.** The measured residual is
+  interpreter-dispatch-shaped (switch-vs-threaded-code) + X-reg footprint,
+  both below the JIT and ahead of Tier 2 in priority; a Tier 1 shim JIT
+  still pays the boxed-term/shim-call cost per op. Steps 1-2 are
+  worthwhile cheap readiness investment; steps 3-6 are large and gated on
+  the trigger.
 - **JIT reduction accounting (Tier 1)** -- correctness item
   (currently 0 reductions = JIT can spin infinitely). **IN, not
   CONTINGENT** despite living in JIT scope.

@@ -521,6 +521,135 @@ mod shims_impl {
     }
 
     // -----------------------------------------------------------------------
+    // Shim: additional single-operand type-test predicates
+    //
+    // Each mirrors the corresponding interpreter guard in
+    // `dreamvm-interp::dispatch::guards` EXACTLY (same `ReprView` match or the
+    // same `Term::is_*` single-source-of-truth call), so a JIT'd function
+    // observes BEAM-identical guard semantics. Returns 1 if the predicate
+    // holds (continue), 0 if it fails (caller branches to the fail label) --
+    // the same convention as `shim_is_integer` / `shim_is_atom`.
+    // -----------------------------------------------------------------------
+
+    /// `is_pid`: returns 1 if src is a pid. Mirrors `guards::is_pid`.
+    pub extern "C" fn shim_is_pid(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Pid(_)))
+    }
+
+    /// `is_nil`: returns 1 if src is nil (the empty list). Mirrors `guards::is_nil`.
+    pub extern "C" fn shim_is_nil(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Nil))
+    }
+
+    /// `is_list`: returns 1 if src is nil or a cons. Mirrors `guards::is_list`.
+    pub extern "C" fn shim_is_list(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Nil | ReprView::Cons(_, _)))
+    }
+
+    /// `is_nonempty_list`: returns 1 if src is a cons. Mirrors `guards::is_nonempty_list`.
+    pub extern "C" fn shim_is_nonempty_list(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Cons(_, _)))
+    }
+
+    /// `is_tuple`: returns 1 if src is a tuple. Mirrors `guards::is_tuple`.
+    pub extern "C" fn shim_is_tuple(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Tuple(_)))
+    }
+
+    /// `is_map`: returns 1 if src is a map. Mirrors `guards::is_map`, which uses
+    /// `Term::is_map` as the single source of truth (covers both the small-map
+    /// `Map` and the large-map `HamtMap` representations -- a `ReprView::Map`
+    /// match alone would wrongly fail `is_map/1` on maps above the small-map
+    /// limit).
+    pub extern "C" fn shim_is_map(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(v.is_map())
+    }
+
+    /// `is_float`: returns 1 if src is a float. Mirrors `guards::is_float`.
+    pub extern "C" fn shim_is_float(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Float(_)))
+    }
+
+    /// `is_number`: returns 1 if src is an integer, bignum, or float. Mirrors
+    /// `guards::is_number`.
+    pub extern "C" fn shim_is_number(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(
+            v.view(),
+            ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_)
+        ))
+    }
+
+    /// `is_binary`: returns 1 if src is a (byte-aligned) binary. Mirrors
+    /// `guards::is_binary` -- note this is `Repr::Binary` only, NOT the
+    /// bitstring superset (a sub-byte `BitBinary` fails `is_binary/1`).
+    pub extern "C" fn shim_is_binary(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Binary(_)))
+    }
+
+    // -----------------------------------------------------------------------
     // Shim: SelectVal
     // -----------------------------------------------------------------------
 
@@ -593,10 +722,19 @@ mod shims_impl {
     pub use shim_bif2 as shim_bif2_impl;
     pub use shim_deallocate as shim_deallocate_impl;
     pub use shim_is_atom as shim_is_atom_impl;
+    pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_eq_exact as shim_is_eq_exact_impl;
+    pub use shim_is_float as shim_is_float_impl;
     pub use shim_is_ge as shim_is_ge_impl;
     pub use shim_is_integer as shim_is_integer_impl;
+    pub use shim_is_list as shim_is_list_impl;
     pub use shim_is_lt as shim_is_lt_impl;
+    pub use shim_is_map as shim_is_map_impl;
+    pub use shim_is_nil as shim_is_nil_impl;
+    pub use shim_is_nonempty_list as shim_is_nonempty_list_impl;
+    pub use shim_is_number as shim_is_number_impl;
+    pub use shim_is_pid as shim_is_pid_impl;
+    pub use shim_is_tuple as shim_is_tuple_impl;
     pub use shim_move_lit_x as shim_move_lit_x_impl;
     pub use shim_move_lit_y as shim_move_lit_y_impl;
     pub use shim_move_x_x as shim_move_x_x_impl;
@@ -654,6 +792,15 @@ mod shims_safe {
     safe_stub!(shim_is_lt_impl);
     safe_stub!(shim_is_integer_impl);
     safe_stub!(shim_is_atom_impl);
+    safe_stub!(shim_is_pid_impl);
+    safe_stub!(shim_is_nil_impl);
+    safe_stub!(shim_is_list_impl);
+    safe_stub!(shim_is_nonempty_list_impl);
+    safe_stub!(shim_is_tuple_impl);
+    safe_stub!(shim_is_map_impl);
+    safe_stub!(shim_is_float_impl);
+    safe_stub!(shim_is_number_impl);
+    safe_stub!(shim_is_binary_impl);
     safe_stub!(shim_select_val_impl);
 }
 
@@ -665,21 +812,30 @@ mod shims_safe {
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_is_atom_impl as shim_is_atom,
-    shim_is_eq_exact_impl as shim_is_eq_exact, shim_is_ge_impl as shim_is_ge,
-    shim_is_integer_impl as shim_is_integer, shim_is_lt_impl as shim_is_lt,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
-    shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
-    take_frame_exception,
+    shim_is_binary_impl as shim_is_binary, shim_is_eq_exact_impl as shim_is_eq_exact,
+    shim_is_float_impl as shim_is_float, shim_is_ge_impl as shim_is_ge,
+    shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
+    shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
+    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
+    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
+    shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
+    shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_select_val_impl as shim_select_val, take_frame_exception,
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_is_atom_impl as shim_is_atom,
-    shim_is_eq_exact_impl as shim_is_eq_exact, shim_is_ge_impl as shim_is_ge,
-    shim_is_integer_impl as shim_is_integer, shim_is_lt_impl as shim_is_lt,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
-    shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
+    shim_is_binary_impl as shim_is_binary, shim_is_eq_exact_impl as shim_is_eq_exact,
+    shim_is_float_impl as shim_is_float, shim_is_ge_impl as shim_is_ge,
+    shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
+    shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
+    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
+    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
+    shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
+    shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_select_val_impl as shim_select_val,
 };

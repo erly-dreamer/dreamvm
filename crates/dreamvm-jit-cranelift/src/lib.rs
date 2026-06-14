@@ -63,6 +63,10 @@
 //! - `GcBif2`, `GcBif1`, `Bif2`, `Bif1` (BIF dispatch via shim, X-reg operands only)
 //! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims + branch,
 //!   X-reg and literal operands only; Y-reg operands trigger deopt)
+//! - `IsPid`, `IsList`, `IsNil`, `IsNonemptyList`, `IsTuple`, `IsMap`, `IsFloat`,
+//!   `IsNumber`, `IsBinary` (single-operand type-test predicate shims + branch;
+//!   each mirrors the interpreter's `dispatch::guards::is_*` semantics exactly;
+//!   X-reg and literal src only, Y-reg src triggers deopt)
 //! - `SelectVal` (linear scan shim, X-reg and literal src only)
 //! - `Swap` (X-reg pairs only; Y-reg pairs trigger deopt)
 //!
