@@ -1,37 +1,158 @@
-//! `gen-code-server-oracle` subcommand: spot-check the committed
-//! `dreamvm-code-server` oracle against the pinned OTP toolchain.
+//! `gen-code-server-oracle` subcommand: PARTIAL regenerator for the committed
+//! `dreamvm-code-server` oracle via the shared `otp_expr` harness, with an
+//! honest curated carve-out for the bulk of the file.
 //!
-//! # Oracle curation policy
+//! # Why a PARTIAL regenerator (and not a full one)
 //!
-//! The oracle file
-//! (`crates/dreamvm-code-server/tests/oracles/code_server_oracle.toml`)
-//! is curated by the maintainer and verified manually against OTP. This command
-//! does NOT regenerate the file from scratch; per ADR 0008, the oracle is the
-//! committed proof and should only be updated via a deliberate regeneration
-//! when the OTP version is bumped.
+//! `code_server` is the canonical case the ADR 0008 amendment carves out: most
+//! of its committed entries assert DREAM-internal mechanisms whose "OTP value"
+//! is a *semantic concept*, not a scalar projectable from a headless `code:`
+//! call. There is nothing for the `otp_expr` harness to drive:
 //!
-//! # Spot-check
+//!   - **Two-version model** (`load_fresh` / `load_upgrade` / `load_not_purged`):
+//!     `loaded` / `upgraded` / `not_purged` are DREAM `LoadResult` variants that
+//!     name OTP's *private* `code_server.erl::load_code/4` state machine. No
+//!     `code:` BIF returns these atoms from a headless expression.
+//!   - **Boot-script parser** (10 `boot_*` + `on_load_*`): assert the structural
+//!     shape DREAM's `parse_boot_script` ETF parser yields. OTP's equivalent is
+//!     `init.erl`'s private `eval_script/2`, not callable headless, and the
+//!     assertions are shape checks (variant + arity), not scalar projections.
+//!   - **Purge** (`soft_purge_*` / `hard_purge_*`): exercise DREAM's internal
+//!     registry `remove_old`; no headless `code:` projection mirrors them.
 //!
-//! Runs representative `code:` operations against `erl -noshell -eval` to
-//! verify the pinned OTP is available and producing the expected results.
+//! These 14 entries are read through verbatim as `curated = true` with a concrete
+//! `curated_reason` (manually verified against the OTP source cited per entry).
 //!
-//! Chosen cases (all verified against OTP 28.3):
-//! - Two-version model: `code:ensure_loaded/1` on a known-loaded module returns
-//!   `{module, Module}`.
-//! - Soft purge: `code:soft_purge/1` on an unloaded module returns `true`.
-//! - Boot-script ETF structure: `term_to_binary({script,{test,<<"1.0">>},[]})`
-//!   round-trips through `binary_to_term/1`.
+//! # The driveable subset (`otp_expr`)
 //!
-//! OTP citations:
-//! - `code:ensure_loaded/1`: `lib/kernel/src/code.erl:578`.
-//! - `code:soft_purge/1`: `lib/kernel/src/code.erl:351` + `erts_code_purger.erl:144`.
-//! - `.boot` format: `erts/preloaded/src/init.erl:1317`.
+//! Three `code:` BIFs DO project a deterministic scalar that is stable across
+//! OTP's install and DREAM's environment -- by projecting the *classification*,
+//! never an absolute path:
+//!
+//!   - `code:which(<absent>)`     -> `non_existing` (a deterministic atom).
+//!   - `code:is_loaded(<absent>)` -> `false`.
+//!   - `code:is_loaded(<loaded>)` -> projected to `file_tuple` (the `{file, _}`
+//!     SHAPE, dropping the absolute path OTP and DREAM would never agree on).
+//!
+//! Each carries an `otp_expr`; the generator drives it through `erl -noshell`
+//! and authors `expected_value` from OTP's actual output via
+//! `dream_oracle_fmt:fmt/1`. The consuming test runs the BEAM-observable
+//! equivalent against the *real* DREAM `CodePath` / `CodeServer` (no mocks).
+//!
+//! # What is preserved vs authored
+//!
+//! - **Authored from OTP**: every non-curated `expected_value`.
+//! - **Read through verbatim**: the file header, every per-entry comment block,
+//!   the entry skeletons, `[provenance]`, and every curated entry in full -- so a
+//!   no-op regeneration is byte-stable.
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
 
+/// The committed code_server oracle path, relative to the workspace root.
+const CODE_SERVER_ORACLE_REL: &str =
+    "crates/dreamvm-code-server/tests/oracles/code_server_oracle.toml";
+
+/// A parsed oracle entry (the fields the generator needs to drive OTP +
+/// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
+struct CodeServerEntry {
+    name: String,
+    /// The canonical OTP expression projecting a deterministic, environment-
+    /// stable scalar. `None` for curated entries (no `otp_expr` field).
+    otp_expr: Option<String>,
+}
+
+impl CodeServerEntry {
+    /// True if this entry has no `otp_expr` (curated; read through verbatim).
+    fn curated(&self) -> bool {
+        self.otp_expr.is_none()
+    }
+}
+
+/// The whole committed oracle, used only to enumerate entries for the OTP drive.
+struct CodeServerFile {
+    entries: Vec<CodeServerEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<CodeServerFile, String> {
+    let value: toml::Value = toml::from_str(committed)
+        .map_err(|e| format!("parsing committed code_server oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed code_server oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let otp_expr = raw
+            .get("otp_expr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(CodeServerEntry { name, otp_expr });
+    }
+    Ok(CodeServerFile { entries })
+}
+
+/// Regenerate the deterministic subset of the code_server oracle TOML from the
+/// pinned OTP and write it.  Curated entries are read through.
 pub fn gen_code_server_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_code_server_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-code-server-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed code_server oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file.  Returns an error (describing the
+/// drift) if they differ, but never writes.  This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub(crate) fn verify_code_server_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_code_server_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-code-server-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "code_server oracle drift: regenerating from OTP {otp_version} produces a file that \
+             differs from the committed {}. Run `cargo xtask gen-code-server-oracle` to refresh \
+             it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every non-curated entry and render the oracle TOML
+/// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
+/// but writes nothing -- both the write and verify paths build on this.
+fn build_code_server_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -40,104 +161,132 @@ pub fn gen_code_server_oracle() -> Result<(), String> {
 
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
 
-    // Spot-check 1: code:ensure_loaded/1 on `erlang` returns {module, erlang}.
-    //
-    // OTP source: code.erl:578 -- ensure_loaded/1 returns {module, Module}
-    // when the module is already loaded.
-    let spot1_expr = "{module, erlang} = code:ensure_loaded(erlang), \
-                      io:format(\"ok~n\"), halt(0).";
-    run_spot_check(
-        "spot-check 1 (ensure_loaded/1 on loaded module)",
-        spot1_expr,
-        "ok",
-        &otp_version,
-    )?;
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // Spot-check 2: code:soft_purge/1 on a non-existent module returns true.
-    //
-    // OTP source: erts_code_purger.erl:144 -- do_soft_purge/2 returns true
-    // when erts_internal:purge_module/2 returns false (no old version).
-    let spot2_expr = "true = code:soft_purge(no_such_module_xyz), \
-                      io:format(\"ok~n\"), halt(0).";
-    run_spot_check(
-        "spot-check 2 (soft_purge/1 on absent module returns true)",
-        spot2_expr,
-        "ok",
-        &otp_version,
-    )?;
+    // Compile the canonical numeric term formatter (see compile_term_formatter).
+    let fmt_dir = compile_term_formatter()?;
 
-    // Spot-check 3: .boot ETF format round-trip.
-    //
-    // OTP source: init.erl:1317 -- the .boot term structure is
-    // {script, {Name, Vsn}, [Instruction]}. We verify this via term_to_binary
-    // and binary_to_term.
-    let spot3_expr = "T = {script, {test, <<\"1.0\">>}, []}, \
-                      B = term_to_binary(T), \
-                      T = binary_to_term(B), \
-                      io:format(\"ok~n\"), halt(0).";
-    run_spot_check(
-        "spot-check 3 (boot ETF structure round-trip)",
-        spot3_expr,
-        "ok",
-        &otp_version,
-    )?;
+    let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    // Spot-check 4: two-version model -- is_loaded on a loaded module.
-    //
-    // OTP source: code.erl:752 -- is_loaded/1 returns {file, Loaded} or false.
-    let spot4_expr = "case code:is_loaded(erlang) of \
-                        {file, _} -> io:format(\"ok~n\"); \
-                        false -> io:format(\"fail~n\") \
-                      end, halt(0).";
-    run_spot_check(
-        "spot-check 4 (is_loaded on loaded module)",
-        spot4_expr,
-        "ok",
-        &otp_version,
-    )?;
-
-    eprintln!(
-        "gen-code-server-oracle: all spot-checks passed against OTP {otp_version}:\n\
-         - code:ensure_loaded(erlang) = {{module, erlang}}\n\
-         - code:soft_purge(no_such_module_xyz) = true\n\
-         - boot ETF term round-trips correctly\n\
-         - code:is_loaded(erlang) = {{file, ...}}"
-    );
-    eprintln!("gen-code-server-oracle: oracle still valid against OTP {otp_version}");
-    eprintln!(
-        "gen-code-server-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-code-server/tests/oracles/code_server_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    Ok((toml, otp_version, parsed.entries.len()))
 }
 
-fn run_spot_check(
-    label: &str,
-    erlang_expr: &str,
-    expected_stdout: &str,
-    otp_version: &str,
-) -> Result<(), String> {
-    let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", erlang_expr])
-        .output()
-        .map_err(|e| format!("spawning erl -noshell for {label}: {e}"))?;
+/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// program and record OTP's output keyed by the entry's *position* in the full
+/// entry list.  Positional (not name) keying is robust to any future duplicate
+/// `name` value and keeps the renderer's walk in lock-step with the captured map.
+fn drive_entries(
+    fmt_dir: &std::path::Path,
+    parsed: &CodeServerFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
+    let mut prog = String::new();
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if e.curated() {
+            continue;
+        }
+        let expr = e.otp_expr.as_deref().ok_or_else(|| {
+            format!(
+                "entry {:?}: non-curated entry has no otp_expr (the harness requires a \
+                 canonical OTP expression for every driveable entry; ADR 0008)",
+                e.name
+            )
+        })?;
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
+            idx = idx,
+            expr = expr,
+        ));
+    }
+    prog.push_str("halt(0).");
 
+    let out = Command::new("mise")
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-pa",
+            &fmt_dir.display().to_string(),
+            "-eval",
+            &prog,
+        ])
+        .output()
+        .map_err(|e| format!("spawning erl -noshell for code_server oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "{label} erl -noshell failed (exit {}):\n{}",
+            "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if actual != expected_stdout {
-        return Err(format!(
-            "{label} failed: expected '{expected_stdout}', got '{actual}'\n\
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, term) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, term.to_string());
     }
-    Ok(())
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output.  The header, comment blocks,
+/// entry skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name).
+fn render_toml(
+    committed: &str,
+    parsed: &CodeServerFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line.  Each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && !entry.curated()
+            && trimmed.starts_with("expected_value = ")
+        {
+            let name = &entry.name;
+            let value = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

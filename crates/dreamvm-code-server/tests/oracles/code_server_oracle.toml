@@ -1,6 +1,13 @@
 # Differential oracle for dreamvm-code-server.
 #
-# Hand-curated; values verified against OTP 29.0.1 per ADR 0008.
+# PARTIAL regenerator (ADR 0008 amendment): the deterministic `code:` BIF
+# subset (the `otp_expr` entries) is authored from the pinned OTP by
+# `cargo xtask gen-code-server-oracle`; the rest are `curated = true` with a
+# concrete `curated_reason` (genuinely non-driveable through a headless
+# `code:` expression -- see each entry + the module doc in
+# crates/xtask/src/oracle/code_server.rs).
+#
+# Values verified against OTP 29.0.1 per ADR 0008.
 #
 # Boot-script oracle entries verify DREAM's ETF parser produces the same
 # instruction structure that OTP's init.erl would process. We use
@@ -9,6 +16,8 @@
 # path dependencies.
 #
 # OTP citations:
+# - code:which/1: code.erl:1782 -> where_is_file/2 (code.erl:1817)
+# - code:is_loaded/1: code.erl:752 -> {file, Loaded} | false
 # - parse_boot_script: init.erl:1317 eval_script/2
 # - preLoaded instruction: init.erl:1321
 # - progress instruction: init.erl:1317
@@ -23,117 +32,195 @@
 
 [provenance]
 otp_version = "29.0.1"
-generated_by = "hand-curated"
-note = "Boot-script parser + two-version model; verified against OTP 29.0.1"
+generated_by = "partial-regenerator"
+note = "code: BIF subset authored from OTP 29.0.1; mechanism entries curated"
 
 # ---------------------------------------------------------------------------
-# Two-version model entries
+# Driveable `code:` BIF subset (otp_expr; authored from OTP)
+#
+# Each projects a deterministic, environment-stable scalar -- the
+# CLASSIFICATION of the result, never an absolute path (OTP's install and
+# DREAM's would never agree on the path). The consuming test runs the
+# BEAM-observable equivalent against the real DREAM CodePath / CodeServer.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "code_which_absent_is_non_existing"
+description = "code:which/1 on an absent module returns the non_existing atom"
+oracle_tag = "which_absent"
+otp_expr = "code:which(no_such_module_xyz_qqq)"
+expected_value = "non_existing"
+
+[[entries]]
+name = "code_is_loaded_absent_is_false"
+description = "code:is_loaded/1 on an absent module returns false"
+oracle_tag = "is_loaded_absent"
+otp_expr = "case code:is_loaded(no_such_module_xyz_qqq) of false -> false; {file,_} -> file_tuple end"
+expected_value = "false"
+
+[[entries]]
+name = "code_is_loaded_loaded_is_file_tuple"
+description = "code:is_loaded/1 on a loaded module returns {file, _}; projected to the file_tuple shape (absolute path dropped -- OTP/DREAM never agree on it)"
+oracle_tag = "is_loaded_loaded"
+otp_expr = "case code:is_loaded(lists) of {file,_} -> file_tuple; false -> false end"
+expected_value = "file_tuple"
+
+# ---------------------------------------------------------------------------
+# Two-version model entries (curated)
+#
+# loaded / upgraded / not_purged are DREAM LoadResult variants naming OTP's
+# PRIVATE code_server.erl::load_code/4 state machine. No code: BIF returns
+# these atoms from a headless expression, so they cannot be driven; verified
+# manually against the cited OTP source.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "load_fresh_module_gives_loaded"
 description = "First load of a module returns Loaded"
 oracle_tag = "load_fresh"
+curated = true
+curated_reason = "DREAM LoadResult::Loaded mirrors OTP code_server.erl::load_code/4's first-load leg; no headless code: BIF projects this state-machine atom"
 expected_value = "loaded"
 
 [[entries]]
 name = "second_load_same_module_gives_upgraded"
 description = "Second load promotes curr to old, returns Upgraded"
 oracle_tag = "load_upgrade"
+curated = true
+curated_reason = "DREAM LoadResult::Upgraded mirrors OTP code_server.erl::load_code/4's curr->old promotion; not a headless code: BIF projection"
 expected_value = "upgraded"
 
 [[entries]]
 name = "third_load_blocked_when_old_occupied"
 description = "Third load without purge returns NotPurged"
 oracle_tag = "load_not_purged"
+curated = true
+curated_reason = "DREAM LoadResult::NotPurged mirrors OTP code_server.erl::load_code/4 blocking a third load while old is occupied; not a headless code: BIF projection"
 expected_value = "not_purged"
 
 # ---------------------------------------------------------------------------
-# Boot-script parser entries
+# Boot-script parser entries (curated)
+#
+# These assert the structural shape DREAM's parse_boot_script ETF parser
+# yields for each .boot instruction. OTP's equivalent is init.erl's PRIVATE
+# eval_script/2 (not callable headless), and the assertions are variant +
+# arity shape checks, not scalar projections. Verified against the cited
+# init.erl lines.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "boot_preloaded_instruction_parsed"
 description = "preLoaded instruction round-trips through parser"
 oracle_tag = "boot_pre_loaded"
+curated = true
+curated_reason = "structural parse-shape check of DREAM's parse_boot_script vs init.erl:1321 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_prim_load_instruction_parsed"
 description = "primLoad instruction round-trips through parser"
 oracle_tag = "boot_prim_load"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1338 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_progress_instruction_parsed"
 description = "progress instruction round-trips through parser"
 oracle_tag = "boot_progress"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1317 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_kernel_process_instruction_parsed"
 description = "kernelProcess instruction round-trips through parser"
 oracle_tag = "boot_kernel_process"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1348 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_apply_instruction_parsed"
 description = "apply instruction round-trips through parser"
 oracle_tag = "boot_apply"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1352 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_empty_script_has_no_instructions"
 description = "Empty instruction list produces zero instructions"
 oracle_tag = "boot_empty"
+curated = true
+curated_reason = "structural parse-shape check (instruction count) vs init.erl private eval_script/2; no headless code: projection"
 expected_value = "0"
 
 [[entries]]
 name = "boot_path_instruction_parsed"
 description = "path instruction round-trips through parser; init.erl:1323"
 oracle_tag = "boot_path"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1323 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_kernel_load_completed_instruction_parsed"
 description = "kernel_load_completed instruction round-trips through parser; init.erl:1336"
 oracle_tag = "boot_kernel_load_completed"
+curated = true
+curated_reason = "structural parse-shape check vs init.erl:1336 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
 name = "boot_unknown_instruction_rejected"
 description = "a {stop,_} term (no eval_script clause; init.erl:1317-1358) is rejected, not parsed into a fabricated variant"
 oracle_tag = "boot_unknown_instruction_rejected"
+curated = true
+curated_reason = "negative parse-shape check (reject unknown tag) vs init.erl:1317-1358 closed eval_script/2 set; no headless code: projection"
 expected_value = "rejected"
 
 # ---------------------------------------------------------------------------
-# on_load detection entry
+# on_load detection entry (curated)
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "on_load_detected_from_code_chunk"
 description = "on_load_function reads the Code-chunk on_load instruction; beam_asm.erl:117-122, emu_load.c:1474"
 oracle_tag = "on_load_attribute_detected"
+curated = true
+curated_reason = "DREAM loader reads the Code-chunk on_load instruction from a real .beam fixture (beam_asm.erl:117-122, emu_load.c:1474); not a headless code: BIF projection"
 expected_value = "ok"
 
 # ---------------------------------------------------------------------------
-# Soft/hard purge entries
+# Soft/hard purge entries (curated)
+#
+# These exercise DREAM's internal registry remove_old for the
+# nothing-live-in-old legs. OTP's soft_purge/1 + purge/1 verdicts depend on
+# live-frame inspection inside erts_code_purger; the headless return value
+# (true) does not capture the registry decision the consuming test asserts.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "soft_purge_on_absent_module"
 description = "soft_purge on unregistered module returns true"
 oracle_tag = "soft_purge_absent"
+curated = true
+curated_reason = "DREAM registry remove_old no-op for an absent module mirrors OTP soft_purge/1 returning true (erts_code_purger.erl:144); the registry-state assertion is not a headless code: projection"
 expected_value = "true"
 
 [[entries]]
 name = "soft_purge_clears_old_when_no_consumers"
 description = "soft_purge removes old generation when no processes are running it"
 oracle_tag = "soft_purge_no_consumers"
+curated = true
+curated_reason = "DREAM registry remove_old clears old when no consumers, mirroring OTP soft_purge/1 (erts_code_purger.erl:144); the old-gone registry assertion is not a headless code: projection"
 expected_value = "true"
 
 [[entries]]
 name = "hard_purge_removes_old_generation"
 description = "hard_purge always clears old generation"
 oracle_tag = "hard_purge_clears_old"
+curated = true
+curated_reason = "DREAM registry remove_old unconditionally clears old, mirroring OTP purge/1 (erts_code_purger.erl:120); the old-gone registry assertion is not a headless code: projection"
 expected_value = "true"

@@ -1587,8 +1587,30 @@ direction already settled.
     `gen-all-oracles` in verify-only mode. The pre-existing `counters_bifs.rs`
     unit tests (shape validation + cost registration) are retained as
     complementary coverage.
-  - REMAINING (genuinely-entangled spot-check by design): code_server, pg,
-    application, logger. Specific entanglement reasons documented in
+  - RESOLVED (code_server, PARTIAL): `gen-code-server-oracle` is now a
+    PARTIAL regenerator via the `otp_expr` harness (code_server_oracle.toml).
+    Honest determinism assessment: most `code:` results are stateful and
+    environment-dependent (code path, what is loaded, absolute filesystem
+    paths that differ between OTP's install and DREAM), so the bulk is
+    genuinely non-reproducible. 3 driveable entries project a stable
+    CLASSIFICATION (never an absolute path): `code:which(<absent>)` ->
+    `non_existing`, `code:is_loaded(<absent>)` -> `false`,
+    `code:is_loaded(<loaded>)` -> `file_tuple` (the `{file, _}` shape, path
+    dropped). The generator drives each `otp_expr` through `erl -noshell` and
+    authors `expected_value` from OTP; the consuming test runs the BEAM-
+    observable equivalent against the real DREAM `CodePath` / `CodeServer`
+    (no mocks). 16 curated carve-outs read through verbatim, each with a
+    concrete `curated_reason` citing OTP source: the two-version model
+    (`loaded`/`upgraded`/`not_purged` name OTP's PRIVATE
+    `code_server.erl::load_code/4` state machine -- no headless `code:` BIF
+    returns them), the boot-script parser (`boot_*` + on_load: structural
+    shape checks of DREAM's `parse_boot_script` vs `init.erl`'s private
+    `eval_script/2`, not scalar projections), and registry purge (DREAM
+    `remove_old` legs). Byte-stable (two runs identical);
+    `verify_code_server_oracle` wired into `gen-all-oracles` in verify-only
+    mode (19/19 entries dispatch; 3 OTP-authored + 16 curated).
+  - REMAINING (genuinely-entangled spot-check by design): pg, application,
+    logger. Specific entanglement reasons documented in
     `crates/xtask/src/oracle/mod.rs` (spot-check generators section). The
     xtask oracle module doc carries the live regenerator-vs-spot-check
     inventory. The `oracle_tag` -> `otp_expr` harness is available for

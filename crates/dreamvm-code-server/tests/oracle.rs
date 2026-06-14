@@ -6,11 +6,16 @@
 //!
 //! # Oracle curation policy
 //!
-//! The oracle file is curated by the maintainer and verified against OTP 29.0.1
-//! (the `mise.toml`-pinned toolchain).
-//! Per ADR 0008, this command spot-checks committed expectations; it does not
-//! regenerate from scratch. Use `cargo xtask gen-code-server-oracle` to
-//! re-verify the oracle against the pinned OTP toolchain.
+//! PARTIAL regenerator (ADR 0008 amendment). The deterministic `code:` BIF
+//! subset (the `otp_expr` entries: `which_absent`, `is_loaded_absent`,
+//! `is_loaded_loaded`) is authored from the pinned OTP 29.0.1 by
+//! `cargo xtask gen-code-server-oracle`; each projects a stable CLASSIFICATION
+//! (never an absolute path) and is dispatched here against the real DREAM
+//! `CodePath` / `CodeServer`. The remaining entries are `curated = true` with a
+//! concrete `curated_reason` -- they assert DREAM-internal mechanisms (the
+//! two-version model, the boot-script parser, on_load detection, registry
+//! purge) whose OTP value is a semantic concept, not a scalar projectable from
+//! a headless `code:` call. See `crates/xtask/src/oracle/code_server.rs`.
 //!
 //! # OTP citations
 //!
@@ -22,7 +27,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{BootInstruction, CodeServer, LoadResult, parse_boot_script};
+use dreamvm_code_server::{BootInstruction, CodePath, CodeServer, LoadResult, parse_boot_script};
 use dreamvm_ir::{DreamModule, FunctionIr, Label};
 use dreamvm_loader::ModuleRepr;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};
@@ -134,6 +139,47 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
     let tag = entry.oracle_tag.as_deref()?;
 
     let result = match tag {
+        // ----- code: BIF subset (driveable otp_expr entries) -----
+        // Each projects the BEAM-observable CLASSIFICATION OTP's headless
+        // code: call yields -- never an absolute path -- run against the real
+        // DREAM CodePath / CodeServer.
+        "which_absent" => {
+            // OTP code:which(absent) -> non_existing; DREAM CodePath::which
+            // returns None for an absent module (an empty path has nothing).
+            let cp = CodePath::new();
+            match cp.which(&make_atom("no_such_module_xyz_qqq")) {
+                None => "non_existing".to_string(),
+                Some(_) => "beam_file_path".to_string(),
+            }
+        }
+
+        "is_loaded_absent" => {
+            // OTP code:is_loaded(absent) -> false; DREAM is_loaded -> false.
+            let cs = CodeServer::new();
+            if cs.is_loaded(&make_atom("no_such_module_xyz_qqq")) {
+                "file_tuple".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+
+        "is_loaded_loaded" => {
+            // OTP code:is_loaded(Loaded) -> {file, _}; DREAM: load a module and
+            // record a source path, then project the {file, _} shape. The path
+            // itself is intentionally NOT compared (OTP/DREAM never agree).
+            let mut cs = CodeServer::new();
+            let (dm, repr) = make_module("loadedmod");
+            cs.load_module(dm, repr);
+            cs.set_source_path(&make_atom("loadedmod"), "/dream/loadedmod.beam".into());
+            let loaded = cs.is_loaded(&make_atom("loadedmod"));
+            let has_path = cs.source_path(&make_atom("loadedmod")).is_some();
+            if loaded && has_path {
+                "file_tuple".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+
         // ----- Two-version model -----
         "load_fresh" => {
             let mut cs = CodeServer::new();

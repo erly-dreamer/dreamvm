@@ -144,6 +144,24 @@
 //!     verify path both skip gracefully when the NIF-build toolchain (git + cc +
 //!     mise/erl + erl_nif.h) is unavailable. `verify_jiffy_oracle` is wired into
 //!     `gen-all-oracles` in verify-only mode.
+//!   - `gen-code-server-oracle` (code_server_oracle.toml) -- PARTIAL
+//!     regenerator via the `otp_expr` harness. Three `code:` BIFs project a
+//!     deterministic, environment-stable scalar -- the CLASSIFICATION of the
+//!     result, never an absolute path: `code:which(<absent>)` -> `non_existing`,
+//!     `code:is_loaded(<absent>)` -> `false`, `code:is_loaded(<loaded>)` ->
+//!     `file_tuple` (the `{file, _}` shape, dropping the path OTP and DREAM
+//!     never agree on). The generator drives each through `erl -noshell` and
+//!     authors `expected_value` from OTP; the consuming test runs the BEAM-
+//!     observable equivalent against the real DREAM `CodePath` / `CodeServer`.
+//!     Curated carve-out (18 entries, read through verbatim): the two-version
+//!     model (`load_*`: `loaded`/`upgraded`/`not_purged` name OTP's PRIVATE
+//!     `code_server.erl::load_code/4` state machine -- no headless `code:` BIF
+//!     returns them), the boot-script parser (`boot_*` + `on_load_*`: structural
+//!     shape checks of DREAM's `parse_boot_script` vs `init.erl`'s private
+//!     `eval_script/2`), and registry purge (`*_purge_*`: DREAM registry
+//!     `remove_old` legs). Each curated entry carries a concrete `curated_reason`
+//!     citing its OTP source. The aggregate sweep runs
+//!     `verify_code_server_oracle` in verify-only mode.
 //!   - `gen-zlib-oracle`      (zlib_oracle.toml) -- FULL regenerator. Drives
 //!     `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
 //!     -noshell` and re-authors each entry's `compressed_hex` from OTP's
@@ -163,13 +181,12 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   code_server, pg, application, logger.
+//!   pg, application, logger.
 //!
 //!   Genuine entanglement reasons (not "we haven't gotten to it"):
-//!   - `code_server`, `pg`, `application`, `logger`: require live OTP
-//!     application state (gen_server / pg scopes / kernel) that is not
-//!     reconstructable from a per-entry headless expression. Remain
-//!     spot-check by design.
+//!   - `pg`, `application`, `logger`: require live OTP application state
+//!     (gen_server / pg scopes / kernel) that is not reconstructable from a
+//!     per-entry headless expression. Remain spot-check by design.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -210,6 +227,7 @@ pub(crate) use asn1::verify_asn1_oracle;
 pub use bif::gen_bif_oracle;
 pub(crate) use bif::verify_bif_oracle;
 pub use code_server::gen_code_server_oracle;
+pub(crate) use code_server::verify_code_server_oracle;
 pub use counters::gen_counters_oracle;
 pub(crate) use counters::verify_counters_oracle;
 pub use crypto::gen_crypto_oracle;

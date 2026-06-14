@@ -44,8 +44,11 @@
 //!   the pinned OTP.
 //! - `gen-persistent-term-oracle` -- spot-check the committed persistent_term:*
 //!   oracle against the pinned OTP. Verifies put/get/erase/info spot-checks.
-//! - `gen-code-server-oracle` -- spot-check the committed code-server oracle
-//!   against the pinned OTP. Verifies ensure_loaded, soft_purge, boot ETF.
+//! - `gen-code-server-oracle` -- PARTIAL regenerator for the committed
+//!   code-server oracle. Authors the 3 driveable code: BIF entries
+//!   (which/is_loaded classification projections) from the pinned OTP; the
+//!   mechanism entries (two-version model, boot-script parser, purge) are
+//!   curated.
 //! - `gen-ets-oracle`     -- spot-check the committed ETS oracle against the
 //!   pinned OTP. Verifies new/insert/lookup/first/select/bag semantics.
 //! - `gen-crypto-oracle`  -- spot-check the committed crypto:hash oracle
@@ -251,7 +254,9 @@ fn usage() {
     eprintln!(
         "  gen-persistent-term-oracle  spot-check the persistent_term:* oracle against pinned OTP"
     );
-    eprintln!("  gen-code-server-oracle      spot-check the code-server oracle against pinned OTP");
+    eprintln!(
+        "  gen-code-server-oracle      regenerate the driveable code: BIF subset of the code-server oracle from pinned OTP"
+    );
     eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
     eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
     eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");

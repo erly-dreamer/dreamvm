@@ -86,7 +86,16 @@
 //!                             expected_value from OTP. Curated: get0/info0 (global OTP node
 //!                             state), erase0 (DREAM extension), exception entries (harness
 //!                             is value-only). The aggregate sweep runs it in verify-only mode)
-//!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
+//!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml;
+//!                             PARTIAL regenerator -- drives the 3 driveable
+//!                             code: BIF entries' otp_expr (which/is_loaded
+//!                             classification projections, never an absolute
+//!                             path) and authors expected_value from OTP. The 18
+//!                             curated entries (two-version model, boot-script
+//!                             parser, on_load detection, registry purge) are
+//!                             non-driveable through a headless code: call and
+//!                             read through verbatim. The aggregate sweep runs it
+//!                             in verify-only mode)
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml; PARTIAL regenerator --
 //!                             drives each entry's otp_expr (self-contained table construct
 //!                             + BIF call + scalar projection) and authors expected_value from
@@ -141,8 +150,8 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_code_server_oracle, gen_logger_oracle, gen_pg_oracle,
-    verify_asn1_oracle, verify_bif_oracle, verify_counters_oracle, verify_crypto_oracle,
+    gen_application_oracle, gen_logger_oracle, gen_pg_oracle, verify_asn1_oracle,
+    verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
     verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
     verify_jiffy_oracle, verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle,
     verify_persistent_term_oracle, verify_process_oracle, verify_zlib_oracle,
@@ -249,10 +258,18 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "dreamvm-persistent-term",
             verify_persistent_term_oracle,
         ),
+        // verify-only: regenerates code_server_oracle.toml in memory from OTP
+        // (driving the 3 driveable code: BIF entries' otp_expr -- which/is_loaded
+        // classifications) and compares byte-for-byte, never writes, so the
+        // aggregate sweep does not dirty the worktree. `gen-code-server-oracle`
+        // remains the real (writing) regenerator. The 18 curated entries (the
+        // two-version model, boot-script parser, on_load detection, registry
+        // purge -- all non-driveable through a headless code: call) are read
+        // through verbatim.
         (
             "gen-code-server-oracle",
             "dreamvm-code-server",
-            gen_code_server_oracle,
+            verify_code_server_oracle,
         ),
         // verify-only: regenerates ets_oracle.toml in memory from OTP (driving
         // each entry's otp_expr -- self-contained table-construct + BIF call +
