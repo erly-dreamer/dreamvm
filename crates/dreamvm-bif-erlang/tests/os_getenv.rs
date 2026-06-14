@@ -239,6 +239,168 @@ fn env_0_values_preserve_equals_signs() {
 }
 
 // ---------------------------------------------------------------------------
+// os:putenv/2 + os:unsetenv/1 -- mutate the VM-owned env table
+//
+// These BIFs write a VM table (`dreamvm_resources::env_store`), not the C
+// environ, so the tests can round-trip through the real registered BIFs
+// without any unsafe `set_var`.  Each test uses a unique key to avoid
+// cross-test interference on the shared process-global table.
+//
+// OTP semantics matched (confirmed against the pinned OTP + `erl_bif_os.c` /
+// `erl_osenv.c`): putenv returns `true`; getenv after putenv sees the value;
+// putenv overwrites; unsetenv removes (getenv -> false); unsetenv of an absent
+// key returns `true`; a key containing `=` is `badarg`; an atom value is
+// `badarg`; an empty value is accepted.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn putenv_then_getenv_round_trips() {
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_PUTENV_RT_7f3a";
+    let got =
+        call_os(&t, "putenv", &[charlist(key), charlist("round-trip-val")]).expect("os:putenv/2");
+    assert_eq!(got, atom_term("true"), "putenv must return true");
+
+    let read = call_os(&t, "getenv", &[charlist(key)]).expect("os:getenv/1");
+    assert_eq!(
+        flatten_charlist(&read).as_deref(),
+        Some("round-trip-val"),
+        "getenv must see the value putenv wrote"
+    );
+}
+
+#[test]
+fn putenv_overwrites_existing() {
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_PUTENV_OW_2b91";
+    call_os(&t, "putenv", &[charlist(key), charlist("first")]).expect("putenv first");
+    call_os(&t, "putenv", &[charlist(key), charlist("second")]).expect("putenv second");
+    let read = call_os(&t, "getenv", &[charlist(key)]).expect("getenv");
+    assert_eq!(flatten_charlist(&read).as_deref(), Some("second"));
+}
+
+#[test]
+fn unsetenv_removes_var() {
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_UNSETENV_RM_c4d0";
+    call_os(&t, "putenv", &[charlist(key), charlist("doomed")]).expect("putenv");
+    let got = call_os(&t, "unsetenv", &[charlist(key)]).expect("os:unsetenv/1");
+    assert_eq!(got, atom_term("true"), "unsetenv must return true");
+    let read = call_os(&t, "getenv", &[charlist(key)]).expect("getenv after unset");
+    assert_eq!(
+        read,
+        atom_term("false"),
+        "getenv must return false after unsetenv"
+    );
+}
+
+#[test]
+fn unsetenv_of_absent_key_returns_true() {
+    // OTP's erts_osenv_unset_native returns success even when nothing was
+    // removed, so os:unsetenv returns true for an absent key.
+    let t = BifTable::new();
+    let got = call_os(
+        &t,
+        "unsetenv",
+        &[charlist("DREAMVM_TEST_UNSETENV_ABSENT_e8f2_never_set")],
+    )
+    .expect("os:unsetenv/1");
+    assert_eq!(got, atom_term("true"));
+}
+
+#[test]
+fn putenv_empty_value_is_accepted() {
+    // os:putenv("K", "") returns true in OTP; getenv then returns [].
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_PUTENV_EMPTY_a107";
+    let got = call_os(&t, "putenv", &[charlist(key), nil()]).expect("putenv empty value");
+    assert_eq!(got, atom_term("true"));
+    let read = call_os(&t, "getenv", &[charlist(key)]).expect("getenv");
+    assert_eq!(
+        flatten_charlist(&read).as_deref(),
+        Some(""),
+        "empty value must round-trip as the empty charlist"
+    );
+}
+
+#[test]
+fn putenv_key_with_equals_is_badarg() {
+    // convert_key_to_native rejects '=' in the key -> badarg (non-Windows).
+    let t = BifTable::new();
+    let err = call_os(&t, "putenv", &[charlist("BAD=KEY"), charlist("v")])
+        .expect_err("key with '=' must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+#[test]
+fn putenv_atom_value_is_badarg() {
+    // convert_value_to_native rejects atoms -> badarg.
+    let t = BifTable::new();
+    let err = call_os(
+        &t,
+        "putenv",
+        &[
+            charlist("DREAMVM_TEST_PUTENV_ATOMVAL_d3"),
+            atom_term("not_a_string"),
+        ],
+    )
+    .expect_err("atom value must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+#[test]
+fn putenv_non_string_key_is_badarg() {
+    let t = BifTable::new();
+    let err = call_os(&t, "putenv", &[Term::from(99i64), charlist("v")])
+        .expect_err("integer key must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+#[test]
+fn unsetenv_key_with_equals_is_badarg() {
+    let t = BifTable::new();
+    let err =
+        call_os(&t, "unsetenv", &[charlist("BAD=KEY")]).expect_err("key with '=' must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+#[test]
+fn env_0_includes_a_putenv_pair() {
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_ENV0_PAIR_91bc";
+    call_os(&t, "putenv", &[charlist(key), charlist("env0-val")]).expect("putenv");
+    let result = call_os(&t, "env", &[]).expect("os:env/0");
+    let mut found: Option<String> = None;
+    walk_env_list(result, |k, v| {
+        if k == key {
+            found = Some(v);
+        }
+    });
+    assert_eq!(
+        found.as_deref(),
+        Some("env0-val"),
+        "os:env/0 must include the putenv'd pair"
+    );
+}
+
+#[test]
+fn putenv_accepts_binary_key_and_value() {
+    let t = BifTable::new();
+    let got = call_os(
+        &t,
+        "putenv",
+        &[
+            Term::binary(b"DREAMVM_TEST_PUTENV_BIN_44".to_vec()),
+            Term::binary(b"bin-val".to_vec()),
+        ],
+    )
+    .expect("putenv binary");
+    assert_eq!(got, atom_term("true"));
+    let read = call_os(&t, "getenv", &[charlist("DREAMVM_TEST_PUTENV_BIN_44")]).expect("getenv");
+    assert_eq!(flatten_charlist(&read).as_deref(), Some("bin-val"));
+}
+
+// ---------------------------------------------------------------------------
 // erlang:pre_loaded/0 -- separate from os:getenv but parked here because the
 // same test file already wires the BifTable + atom helpers, and adding a
 // dedicated tests/erlang_pre_loaded.rs for one assertion would be busywork.

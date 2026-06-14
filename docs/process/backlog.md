@@ -393,11 +393,6 @@ file/unicode/re/zlib/lower-priority). Most surfaced gaps were fixed in
 the v0.6 stdlib batches (git log has the per-function detail). REMAINING
 OPEN gaps:
 
-- **`os:putenv/2` + `os:unsetenv/1`** -- DEFERRED. `std::env::set_var`/
-  `remove_var` are `unsafe fn` (edition 2024); the workspace
-  `forbid(unsafe_code)` blocks them. Needs a feature-gate / lint
-  decision (see plan.md open question + ADR 0009 context). Callers
-  (`release_handler`) get `undef` until then.
 - **`ets:is_compiled_ms/1`** -- returns true for a compiled match spec;
   tied to the magic-ref repr (see the ETS compiled-MS magic-ref item).
 - **`erts_internal:spawn_request/4`** -- deferred; promote when a real

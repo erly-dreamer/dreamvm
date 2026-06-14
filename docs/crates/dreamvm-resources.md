@@ -111,6 +111,44 @@ becomes a priority.
   by the scheduler at slot entry. See below.
 - `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
   events delivered to the signal-handler process. See below.
+- `env_store` module (v0.6): the VM-owned environment-variable table backing
+  `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
+  environment. See below.
+
+## `env_store` -- VM-owned environment table (v0.6)
+
+The `env_store` module is the single process-global environment table that
+backs the `os:*` env BIFs and supplies the base environment for children
+spawned via `open_port({spawn, ...})` and `os:cmd`. It is a
+`BTreeMap<String, String>` behind an `RwLock` in a `OnceLock`, seeded from
+`std::env::vars()` on first access.
+
+API: `get(&str) -> Option<String>`, `snapshot() -> Vec<(String, String)>`
+(key-sorted), `put(String, String)`, `unset(&str)`. Argument validation
+(rejecting a key with `=`, rejecting atom values, etc.) lives in the BIF
+bodies next to their OTP citations, not here -- this store accepts owned
+strings.
+
+Why it lives here (layer placement): two crates need the table and they do
+not depend on each other -- `dreamvm-bif-erlang` (L6) owns the `os:*` BIFs
+that read and write it, and `dreamvm-port` (L7) reads it to build a child's
+base environment. `dreamvm-resources` (L5) is the lowest crate both reach
+downward, the same reasoning that placed `socket_delivery` here rather than
+beside `PortTable`.
+
+Why a VM table, not the C environ: OTP keeps its environment in a VM-owned
+`erts_osenv_t` (`erl_osenv.c`); DREAM mirrors that, and additionally cannot
+soundly mutate the C `environ` because `std::env::set_var` / `remove_var` are
+`unsafe fn` in edition 2024 (concurrent `setenv`/`getenv` across the multi-
+scheduler threads is UB). The table is plain safe Rust, keeping
+`dreamvm-bif-erlang`'s `#![forbid(unsafe_code)]`.
+
+Single-tenant scope: unlike the per-VM registries threaded through
+`CURRENT_VM`, this is one process-global instance. DREAM is single-tenant for
+v0.6 (multi-tenant is v0.6-OUT), and OTP keeps exactly one `global_env`, so a
+process-global table is the faithful analogue. The documented `std::env`
+boundary (a Rust/NIF path reading `std::env::var` directly does not see
+`putenv` changes) is covered in `docs/crates/dreamvm-bif-erlang.md`.
 
 ## `async_bif` -- async-BIF ownership attribution (K1 remnant)
 

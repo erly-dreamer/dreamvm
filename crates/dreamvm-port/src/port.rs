@@ -309,7 +309,28 @@ impl Port {
             cmd.current_dir(cd);
         }
 
-        // Apply environment overrides from the `{env, [...]}` option.
+        // Base environment: the VM-owned env table, NOT the C environ.
+        //
+        // `os:putenv/2` writes a VM table (`dreamvm_resources::env_store`)
+        // rather than the global C environ -- mutating `environ` from a multi-
+        // scheduler VM would be unsound (`std::env::set_var` is `unsafe` in
+        // edition 2024).  So a child must take its base environment from that
+        // table, otherwise `os:putenv("K","V")` followed by
+        // `open_port({spawn, ...})` would not show `K` to the child.  We clear
+        // the inherited environ and re-seed from the table snapshot; the table
+        // is itself seeded from `std::env::vars()` on first access, so a child
+        // still sees the host environment a fresh VM was started with.
+        //
+        // OTP: the port driver spawns the child with the global `erts_osenv_t`
+        // (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`) as the base,
+        // then merges the per-port `{env, [...]}` overrides on top.
+        cmd.env_clear();
+        for (key, val) in dreamvm_resources::env_store::snapshot() {
+            cmd.env(key, val);
+        }
+
+        // Apply environment overrides from the `{env, [...]}` option on top of
+        // the table base.
         //
         // OTP: `erts/emulator/sys/unix/sys_drivers.c` `open_driver` passes
         // each `{Key, Val}` pair to the child's environment; `{Key, false}`

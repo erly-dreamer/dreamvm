@@ -1725,6 +1725,60 @@ mod tests {
         table.close_port(port_id, &handle);
     }
 
+    #[test]
+    fn open_port_child_sees_vm_env_table_putenv() {
+        // The real use case: `os:putenv("K","V")` writes the VM env table
+        // (`dreamvm_resources::env_store`), and a child spawned via open_port
+        // (with NO per-port {env,...} override) must see K=V because the spawn
+        // path uses the table as the child's base environment.
+        //
+        // OTP: the port driver spawns the child with the global erts_osenv_t as
+        // its base, so a prior os:putenv is visible to the child.
+        let key = "DREAMVM_TEST_PORT_TABLE_BASE_5d2c";
+        dreamvm_resources::env_store::put(key.to_string(), "from-table".to_string());
+
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![
+            atom_term("spawn_executable"),
+            Term::binary(b"/usr/bin/env".to_vec()),
+        ]);
+        // No {env, ...} option -- the child's base env is the VM table alone.
+        let opts = Term::nil();
+
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("open_port without env option must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+        let msgs = table.drain_port_messages();
+        let output: Vec<u8> = msgs
+            .into_iter()
+            .filter(|(id, _, _)| id.id() == port_id)
+            .filter_map(|(_, _, m)| {
+                if let crate::port::PortMessage::Data(b) = m {
+                    Some(b)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        let output_str = String::from_utf8_lossy(&output);
+        assert!(
+            output_str.contains(&format!("{key}=from-table")),
+            "child env must contain the VM-table var {key}=from-table; got: {output_str:?}"
+        );
+        table.close_port(port_id, &handle);
+
+        // Clean up the shared process-global table for sibling tests.
+        dreamvm_resources::env_store::unset(key);
+    }
+
     // ------------------------------------------------------------------
     // port_command
     // ------------------------------------------------------------------

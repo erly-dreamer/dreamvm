@@ -1844,77 +1844,99 @@ returns `18446744073709551615` (2^64-1, a bignum) for unsigned atomics.
 DREAM clamps to `i64::MAX`. Already documented in the v0.5 deferred
 section above; confirmed by the sweep.
 
-## v0.6 os environment BIF: `os:env/0`
+## v0.6 os environment BIFs: the VM-owned env table
 
-`os:env/0` is the NIF primitive that `os:getenv/0` (pure-Erlang wrapper
-in `lib/kernel/src/os.erl`) calls:
+`os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` all
+read and write a single **VM-owned environment table**
+(`dreamvm_resources::env_store`), not the C `environ`. The table is an
+ordered `BTreeMap<String, String>` behind an `RwLock`, seeded from
+`std::env::vars()` on first access, so a fresh VM sees exactly the host
+environment.
 
-```erlang
-getenv() ->
-    [lists:flatten([Key, $=, Value]) || {Key, Value} <- os:env()].
-```
+### Why a VM table and not the C environ
 
-Without `os:env/0` registered, the pure-Erlang `os:getenv/0` would
-raise `undef`, breaking any code that enumerates all environment
-variables (release handlers, diagnostics, `init:get_argument/1`
-fallback paths).
+OTP keeps its environment in a VM-owned table (`erts_osenv_t`, the
+global `global_env` guarded by `erts_sys_rwlock_global_osenv`) rather
+than mutating the C `environ` directly; all the `os:*` BIFs read and
+write that table, and child spawns merge it in (`erl_bif_os.c`,
+`erl_osenv.c`). DREAM mirrors this design for a second, harder reason:
+`std::env::set_var` / `remove_var` are `unsafe fn` in Rust edition 2024
+(concurrent `setenv`/`getenv` across threads is UB) and DREAM is
+multi-scheduler (multi-threaded), so mutating the global C environ from a
+BIF body would be genuinely unsound. The VM table is plain safe Rust
+behind an `RwLock`, keeping this crate's `#![forbid(unsafe_code)]`.
 
-### Implemented
+The table lives in `dreamvm-resources` (layer 5) rather than this crate,
+because the port-spawn path (`dreamvm-port`, layer 7) also consults it to
+build a child's base environment and the two crates do not depend on each
+other. Layer 5 is the lowest crate both reach downward -- the same
+placement reasoning that put `socket_delivery` there.
 
-- `os:env/0` (in `src/stdlib.rs`) -- returns `[{KeyCharlist,
-  ValueCharlist}]`: a proper list of 2-tuples where each element is a
-  `{nonempty_string(), string()}` pair of charlists. Values that
-  contain `=` characters are preserved in the value field intact;
-  the `=`-joining into `"KEY=VALUE"` form is done by the pure-Erlang
-  `os:getenv/0` wrapper, not here. Backed by `std::env::vars()`.
+### Implemented BIFs (all in `src/stdlib.rs`)
 
-OTP source: `lib/kernel/src/os.erl:123` (`env() ->
-erlang:nif_error(undef)`); the NIF backing is in
-`erts/emulator/beam/erl_bif_os.c` (`os_env_0`).
+- `os:env/0` -- returns `[{KeyCharlist, ValueCharlist}]`: a proper list
+  of 2-tuples, sourced from the table snapshot (key-sorted). Values that
+  contain `=` are preserved intact; the `=`-joining into `"KEY=VALUE"`
+  form is done by the pure-Erlang `os:getenv/0` wrapper, not here.
+- `os:getenv/1` -- table lookup; value charlist on hit, `false` on miss.
+- `os:getenv/2` -- table lookup; value charlist on hit, the default term
+  on miss.
+- `os:putenv/2` -- insert/overwrite KEY -> VALUE in the table, returns
+  `true`. Argument validation matches OTP's `convert_key_to_native` /
+  `convert_value_to_native` (`erl_osenv.c`): a key containing `=` is
+  `badarg`; an atom value is `badarg`; a non-string key or value is
+  `badarg`; an empty value is accepted (`os:putenv("K", "")` -> `true`),
+  and an empty key is accepted (confirmed against the pinned OTP). Key
+  and value may be a UTF-8 binary or a proper charlist.
+- `os:unsetenv/1` -- remove KEY from the table, returns `true` even when
+  the key was absent (OTP's `erts_osenv_unset_native` returns success
+  regardless). `badarg` only on key-conversion failure (non-string, or a
+  key containing `=`).
 
-OTP probe (OTP 29.0.1):
-- `os:env()` returns `[{"KEY", "VALUE"}, ...]` pairs.
-- Values containing `=` (e.g. `{"K", "a=b=c"}`) are kept intact
-  in the value field.
-- `os:getenv()` calls `os:env/0` and maps each pair to a `"KEY=VALUE"`
-  charlist.
+`os:cmd/{1,2}` and port spawns (`open_port({spawn, ...})`) use the table
+as the child's base environment, so `os:putenv` then `os:cmd` /
+`open_port` makes the child see the var (the primary real use case --
+e.g. `release_handler`).
+
+OTP source: `lib/kernel/src/os.erl` (the `nif_error(undef)` stubs +
+specs); `erts/emulator/beam/erl_bif_os.c` (`os_env_0`, `os_getenv_1`,
+`os_putenv_2`, `os_unsetenv_1`); `erts/emulator/sys/common/erl_osenv.c`
+(arg validation: `convert_key_to_native` rejects `=`,
+`convert_value_to_native` rejects atoms, `erts_osenv_unset_native`
+succeeds on absent).
+
+### The documented `std::env` boundary (additive, single-tenant)
+
+After a `putenv`, the change is visible to `os:getenv`, `os:cmd`, and
+port spawns -- the paths that consult the table. It is **not** visible to
+Rust / NIF code that reads `std::env::var` directly, because DREAM
+deliberately does not (cannot soundly) write the C environ. This is an
+acceptable, documented additive boundary for single-tenant v0.6: the
+common BEAM consumers all route through the table, and the inverse
+(reading a host var set before the VM started) works because the table is
+seeded from `std::env::vars()` on first access. Multi-tenant is
+explicitly v0.6-OUT; OTP itself keeps exactly one `global_env`, so a
+single process-global table is the faithful analogue.
 
 ### Test coverage
 
-`tests/os_getenv.rs` (extended):
-- `env_0_is_registered` -- BIF table lookup succeeds.
-- `env_0_returns_proper_list_of_kv_pairs` -- non-empty list of
-  `{charlist, charlist}` pairs.
-- `env_0_contains_path_with_correct_value` -- `PATH` entry matches
-  `std::env::var("PATH")`.
-- `env_0_values_preserve_equals_signs` -- shape well-formed for all
-  entries (vacuously covers `=`-in-value contract).
+`tests/os_getenv.rs` (drives the registered BIFs through the real
+`BifTable`):
+- `env_0_*` -- registration, proper-list shape, `PATH` value, `=`-in-
+  value preservation, includes a `putenv`'d pair.
+- `getenv_1_*` / `getenv_2_*` -- hit/miss, binary name, badarg on empty
+  charlist / non-string, default-on-miss.
+- `putenv_then_getenv_round_trips`, `putenv_overwrites_existing`,
+  `putenv_empty_value_is_accepted`, `putenv_accepts_binary_key_and_value`.
+- `unsetenv_removes_var`, `unsetenv_of_absent_key_returns_true`.
+- `putenv_key_with_equals_is_badarg`, `putenv_atom_value_is_badarg`,
+  `putenv_non_string_key_is_badarg`, `unsetenv_key_with_equals_is_badarg`.
 
-Tests use existing host env state; `std::env::set_var` is `unsafe` in
-Rust edition 2024 and forbidden by the workspace `unsafe_code = "forbid"`
-lint.
-
-### Deferred: `os:putenv/2` and `os:unsetenv/1`
-
-`os:putenv/2` and `os:unsetenv/1` (the env-mutation BIFs) are backed by
-`std::env::set_var` and `std::env::remove_var`. Both are declared
-`pub unsafe fn` in Rust edition 2024. The workspace lint
-`unsafe_code = "forbid"` (and the crate-level `#![forbid(unsafe_code)]`)
-block any `unsafe {}` block in this crate, making it impossible to call
-these functions directly.
-
-Engineering reason for deferral: a feature gate (`unsafe-env-mutation`)
-or a crate-level lint downgrade from `forbid` to `deny` (which would
-allow per-function `#[allow(unsafe_code)]`) is needed. ADR 0009 governs
-unsafe code in DREAM; the benchmark-evidence requirement applies to
-performance use cases -- the env-mutation case is a correctness
-requirement, not a performance opt-in. A follow-up decision is needed on
-the right escape hatch. See backlog entry "os:putenv/2 + os:unsetenv/1
--- blocked on edition 2024 unsafe constraint".
-
-The BIFs in `os.erl` are NIF stubs (`erlang:nif_error(undef)`); callers
-that reach them (e.g. `release_handler` during OTP upgrades) will get
-`undef` until these are landed.
+`dreamvm-resources` `env_store` unit tests cover the store directly
+(round-trip, overwrite, unset, absent-unset no-op, key-sorted snapshot,
+host seeding). `dreamvm-port` `open_port_child_sees_vm_env_table_putenv`
+proves a child spawned via `open_port` (no per-port `{env, ...}`
+override) sees a var written with `env_store::put`.
 
 ## v0.6 stdlib coverage sweep: small-BIF batch (gaps #2, #3, #6, #7)
 

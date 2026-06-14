@@ -4266,18 +4266,32 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
 /// in the `"KEY=VALUE"` form is done by the pure-Erlang `getenv/0` wrapper,
 /// not here.
 ///
-/// Note: `os:putenv/2` and `os:unsetenv/1` (env-mutation BIFs) require
-/// `std::env::set_var` / `std::env::remove_var`, which are `unsafe fn` in
-/// Rust edition 2024.  This crate has `#![forbid(unsafe_code)]` (workspace
-/// lint).  Those two BIFs are therefore deferred until a design decision is
-/// made about the right approach (feature gate, edition shim, or equivalent
-/// safe abstraction).  See backlog entry "os:putenv/2 + os:unsetenv/1 --
-/// blocked on unsafe edition 2024 constraint".
+/// ## Env model: a VM-owned table, not the C environ
+///
+/// `os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` all read
+/// and write a single VM-owned environment table
+/// ([`dreamvm_resources::env_store`]) -- they do *not* touch the C `environ`.
+/// This mirrors OTP, which keeps its environment in `erts_osenv_t`
+/// (`erts_sys_rlock_global_osenv` in `erl_bif_os.c`), and is also the only
+/// sound option for DREAM: `std::env::set_var` / `remove_var` are `unsafe fn`
+/// in Rust edition 2024 (concurrent `setenv`/`getenv` is UB) and DREAM is
+/// multi-scheduler, so mutating the global environ from a BIF body would be
+/// genuinely unsound.  The table is plain safe Rust behind an `RwLock`, keeping
+/// this crate's `#![forbid(unsafe_code)]`.
+///
+/// The table is seeded from `std::env::vars()` on first access, so a fresh VM
+/// sees exactly the host environment.  Port spawns (`open_port({spawn, ...})`)
+/// and `os:cmd` use the table as the child's base environment, so a `putenv`
+/// then a port spawn makes the child see the var.  The one documented boundary:
+/// a Rust/NIF path that reads `std::env::var` directly will *not* see `putenv`
+/// changes -- acceptable and additive for single-tenant v0.6, since the common
+/// BEAM consumers (`os:getenv`, `os:cmd`, `open_port`) all consult the table.
 #[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
 pub fn bif_os_env_0() -> Result<Term, Exception> {
     let mut list = Term::nil();
-    // Collect in reverse so the final list preserves iteration order.
-    let pairs: Vec<(String, String)> = std::env::vars().collect();
+    // Collect from the VM env table in reverse so the final list preserves
+    // the table's key-sorted iteration order.
+    let pairs = dreamvm_resources::env_store::snapshot();
     for (key, val) in pairs.into_iter().rev() {
         let key_cl = string_to_charlist(&key);
         let val_cl = string_to_charlist(&val);
@@ -4356,9 +4370,9 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
 pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match std::env::var(&name) {
-        Ok(val) => Ok(string_to_charlist(&val)),
-        Err(_) => Ok(atom_false()),
+    match dreamvm_resources::env_store::get(&name) {
+        Some(val) => Ok(string_to_charlist(&val)),
+        None => Ok(atom_false()),
     }
 }
 
@@ -4372,10 +4386,104 @@ pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
 pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match std::env::var(&name) {
-        Ok(val) => Ok(string_to_charlist(&val)),
-        Err(_) => Ok(default),
+    match dreamvm_resources::env_store::get(&name) {
+        Some(val) => Ok(string_to_charlist(&val)),
+        None => Ok(default),
     }
+}
+
+// ---------------------------------------------------------------------------
+// os:putenv/2 + os:unsetenv/1 -- mutate the VM-owned env table
+// ---------------------------------------------------------------------------
+
+/// Decode an env *value* (binary or charlist) into a host string. Unlike a
+/// key, a value may be empty.
+///
+/// OTP's `convert_value_to_native` (`erts/emulator/sys/common/erl_osenv.c`)
+/// rejects atoms (`if(is_atom(term)) return NULL;`) -- which becomes `badarg`
+/// in `os_putenv_2` -- and otherwise converts any iolist/binary to native
+/// bytes.  DREAM accepts a UTF-8 binary or a proper charlist of codepoints and
+/// raises `error:badarg` on anything else (atoms included).
+fn term_to_env_value(value: &Term) -> Result<String, Exception> {
+    match value.view() {
+        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Exception::badarg_no_interner()),
+        // Empty value is valid (`os:putenv("K", "")` returns true in OTP).
+        ReprView::Nil => Ok(String::new()),
+        ReprView::Cons(_, _) => {
+            let mut buf = String::new();
+            let mut cur = value.clone();
+            loop {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(head, tail) => {
+                        let cp = match head.view() {
+                            ReprView::Int(n) if n >= 0 => n as u32,
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
+                        buf.push(ch);
+                        cur = tail;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            Ok(buf)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Decode an env *key* for `putenv`/`unsetenv`. The key follows the same
+/// value-conversion rules (binary or charlist, atoms rejected, *empty
+/// allowed*) but additionally must not contain a `=` character.
+///
+/// OTP source: `convert_key_to_native` in `erts/emulator/sys/common/erl_osenv.c`
+/// runs the value conversion, then scans the result for `=` and returns NULL
+/// (-> `badarg`) if any is found.  On non-Windows there is no leading-`=`
+/// exemption, so *any* `=` in the key is `badarg`.  An empty key is accepted by
+/// OTP (`os:putenv("", "v")` returns true, confirmed against the pinned OTP),
+/// so unlike `term_to_env_name` (which mirrors `getenv`'s `nonempty_string`
+/// spec) this decoder does not reject the empty string.
+fn term_to_env_key(key: &Term) -> Result<String, Exception> {
+    let decoded = term_to_env_value(key)?;
+    if decoded.contains('=') {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(decoded)
+}
+
+/// `os:putenv/2` -- insert or overwrite `VarName` -> `Value` in the VM env
+/// table. Returns `true`.
+///
+/// OTP source: `os_putenv_2` in `erts/emulator/beam/erl_bif_os.c` calls
+/// `erts_osenv_put_term`, which converts the key (rejecting `=`) and value
+/// (rejecting atoms), then writes the global `erts_osenv_t`; on conversion
+/// failure it raises `badarg`, otherwise returns `am_true`.  DREAM writes the
+/// VM-owned table instead of the C environ (see `bif_os_env_0` docs for why),
+/// matching the same argument validation and return value.
+#[dreamvm_bif_macro::bif(module = "os", name = "putenv", arity = 2, cost = 10)]
+pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
+    let key = term_to_env_key(&var_name)?;
+    let val = term_to_env_value(&value)?;
+    dreamvm_resources::env_store::put(key, val);
+    Ok(atom_true())
+}
+
+/// `os:unsetenv/1` -- remove `VarName` from the VM env table. Returns `true`
+/// even when the variable was not set.
+///
+/// OTP source: `os_unsetenv_1` in `erts/emulator/beam/erl_bif_os.c` calls
+/// `erts_osenv_unset_term`; `erts_osenv_unset_native` returns success whether
+/// or not a node was removed, so `os_unsetenv` raises `badarg` only on key
+/// conversion failure and otherwise returns `am_true`.  DREAM matches: badarg
+/// on a bad key (non-string, or a key containing `=`), `true` otherwise.
+#[dreamvm_bif_macro::bif(module = "os", name = "unsetenv", arity = 1, cost = 10)]
+pub fn bif_os_unsetenv_1(var_name: Term) -> Result<Term, Exception> {
+    let key = term_to_env_key(&var_name)?;
+    dreamvm_resources::env_store::unset(&key);
+    Ok(atom_true())
 }
 
 // ---------------------------------------------------------------------------
@@ -4498,9 +4606,16 @@ fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
 /// in the port driver). The result is a charlist per OTP `do_cmd/2` line 612:
 /// `String = unicode:characters_to_list(Bytes)`.
 fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd_str)
+    // The child inherits the VM-owned env table (so `os:putenv` then `os:cmd`
+    // round-trips), not the C environ.  We clear the inherited set and re-seed
+    // it from the table snapshot.  OTP: `os:cmd` opens a port, which the driver
+    // spawns with the global `erts_osenv_t` as its base environment.
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(cmd_str).env_clear();
+    for (key, val) in dreamvm_resources::env_store::snapshot() {
+        command.env(key, val);
+    }
+    let output = command
         .output()
         .map_err(|_| Exception::badarg_no_interner())?;
 

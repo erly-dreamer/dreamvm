@@ -70,8 +70,30 @@ command.
 - `open_port/2` for `{spawn, Cmd}` (via `/bin/sh -c Cmd`, matching C BEAM
   semantics) and `{spawn_executable, Path}` (direct exec with explicit args).
 - Port option parsing: `{args, [String]}` (spawn_executable only), `{cd, Dir}`,
-  `binary`, `eof`, `exit_status`, `{packet, N}` (0/raw/1/2/4/line).
-  Unknown options raise `badarg` per OTP.
+  `{env, [{Key, Val | false}]}`, `binary`, `eof`, `exit_status`,
+  `{packet, N}` (0/raw/1/2/4/line). Unknown options raise `badarg` per OTP.
+
+### Child-spawn environment: the VM env table is the base
+
+A spawned child's environment is built in two steps, matching OTP's port
+driver (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`):
+
+1. **Base**: the VM-owned env table (`dreamvm_resources::env_store`), not
+   the parent's C `environ`. `os:putenv/2` writes that table rather than the
+   C environ (mutating `environ` from a multi-scheduler VM is unsound --
+   `std::env::set_var` is `unsafe` in edition 2024). So `Port::spawn` calls
+   `cmd.env_clear()` and re-seeds every `(key, value)` from the table
+   snapshot. The table is itself seeded from `std::env::vars()` on first
+   access, so a child still sees the host environment the VM was started
+   with. Net effect: `os:putenv("K","V")` then `open_port({spawn, ...})`
+   makes the child see `K=V` (the primary use case, e.g. `release_handler`).
+2. **Overrides**: the per-port `{env, [{Key, Val}]}` / `{Key, false}` option
+   is then applied on top of that base via `cmd.env` / `cmd.env_remove`,
+   preserving OTP's merge-and-remove semantics.
+
+See `docs/crates/dreamvm-bif-erlang.md` ("the VM-owned env table") for the
+env model and the documented `std::env` boundary. The crate depends on
+`dreamvm-resources` (layer 5, downward) for `env_store`.
 - `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.
 - `port_close/1`: close the port; delivers `{Port, closed}` to owner.
 - `port_connect/2`: transfer port ownership to a new Pid. Registered in BIF
