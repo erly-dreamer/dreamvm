@@ -378,21 +378,28 @@ remaining work items.
   local_death_emits_reverse_dop_exit_and_receiver_link_exits` (DOP_EXIT round-
   trips + receiver delivers a link-propagated `Signal::Exit`) and the
   `dreamvm-process` `exit_process_queues_reverse_dop_exit_*` unit tests.
-  - **STILL OPEN -- independent residual:** the live 2-daemon probe
-    `dist_remote_link_exit_propagation_matching_c_beam` stays `#[ignore]`'d
-    because the n2 target *never dies*. `kill_target/1` does
-    `Pid ! {self_exit, boom}` with the target pid the test received *over
-    distribution* (its `creation` is the EPMD value, e.g. 1781443644), but
-    n2's local process is keyed `creation=0` in `ProcessTable.processes`, so
-    the local send (`deliver_send` -> `send_with_token`) finds no matching
-    process and drops the message. The target stays parked in `receive`, never
-    enters `exit_process`, so the back-prop above never fires in this probe.
-    Fix needed: normalize (strip) creation when a `Pid !`/`send` target is a
-    *local-node* pid that round-tripped through distribution, so it resolves
-    against the creation-0 local table key -- mirroring `normalize_inbound_pid`
-    on the dist receive path. Lives in the local-send path
-    (`dreamvm-process::ProcessTable::deliver_send` / the `!` operator), NOT the
-    link-exit wiring. Un-ignore the e2e once it lands.
+  - **RESOLVED -- local-pid creation normalization at lookup.** The defect:
+    a local pid received *over distribution* carries the live EPMD creation
+    (e.g. 1781443644), but n2's local process is keyed `creation=0` in
+    `ProcessTable.processes`, so a local `Pid ! Msg` / `is_process_alive/1` /
+    `exit/2` to it hash-missed the table and silently dropped. Fix:
+    `ProcessTable::localize_pid_for_lookup` (`dreamvm-process`) rewrites a
+    target pid naming *this* node to the generator's local-key creation before
+    every table lookup; a foreign-node pid (or one already at that creation)
+    passes through borrowed, no allocation. Applied in `deliver_send`,
+    `send_with_token`, and the public `get` / `get_mut` / `contains` accessors,
+    so the same one helper covers the `!` operator send path AND
+    `is_process_alive/1`, `exit/2`, `process_info/1`, and every other
+    BIF-facing pid lookup. Mirrors OTP `dec_pid`'s external->internal pid
+    conversion, which drops creation when the pid names this node
+    (`external.c:3125`, gated on `dec_is_this_node` `external.c:3107`;
+    internal pids carry no creation, `erl_term.h:660`). Proven by
+    `dreamvm-process` `deliver_send_to_dist_round_tripped_local_pid_delivers`
+    and `is_alive_for_dist_round_tripped_local_pid` (failing-first verified).
+    Remaining work to flip the e2e green is OWNED BY THE LINK-EXIT LANE:
+    un-ignore `dist_remote_link_exit_propagation_matching_c_beam` once the
+    reverse DOP_EXIT back-prop also lands -- with this fix the n2 target now
+    receives `{self_exit, boom}`, dies, and enters `exit_process`.
 - **Cross-node timer delivery (`start_timer`/`send_after` to a remote
   pid) -- RESOLVED; the filed premise was wrong about OTP.** The Gate-1
   2-daemon lane saw a remote-pid timer fire but the message go nowhere and

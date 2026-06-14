@@ -223,6 +223,27 @@ Exit signal semantics cited from OTP source:
     creation-`0` default keeps the distribution ETF encoder's "locally
     minted, stamp the live EPMD creation at wire time" path
     (`dreamvm-distribution::local_identity`) unchanged.
+  - **Local-pid creation normalization at lookup (`localize_pid_for_lookup`).**
+    `processes` keys local PCBs under the generator's creation (`0` in
+    production -- the daemon seeds only the lifecycle-global creation, never
+    the generator). A local pid that round-trips over Erlang distribution
+    comes back carrying the *live EPMD creation* the encoder stamped on the
+    way out, so hashing it against the `creation = 0` key MISSES. Without
+    normalization a local `Pid ! Msg` (and `is_process_alive/1`, `exit/2`,
+    `process_info/1`, ...) to such a pid silently DROPS the message / reports
+    dead. `deliver_send`, `send_with_token`, and the public `get` / `get_mut`
+    / `contains` accessors first run the target through
+    `localize_pid_for_lookup`: a pid naming this node is rewritten to the
+    generator's creation before the table lookup; a foreign-node pid (or one
+    already at the generator's creation) is passed through untouched (no
+    allocation on the hot path). This is the DREAM analogue of OTP `dec_pid`'s
+    external->internal conversion: an inbound pid naming this node becomes an
+    *internal* pid via `make_internal_pid`, which drops creation entirely
+    (`external.c:3125`, gated on `dec_is_this_node`, `external.c:3107`;
+    `_unchecked_internal_pid_node` is always `erts_this_node`,
+    `erl_term.h:660`). Same shape as `normalize_timer_ref_for_lookup` in
+    `dreamvm-bif-erlang`, which strips a round-tripped timer ref's creation at
+    lookup time.
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.

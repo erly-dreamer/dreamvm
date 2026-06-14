@@ -1235,7 +1235,11 @@ impl ProcessTable {
 
         match to.view() {
             ReprView::Pid(p) => {
-                let target = p.inner().clone();
+                // Normalize a local-node pid to the table's key shape before
+                // routing: a dist-round-tripped local pid carries the live
+                // EPMD creation, but our processes are keyed under the
+                // generator's creation. See `localize_pid_for_lookup`.
+                let target = self.localize_pid_for_lookup(p.inner()).into_owned();
                 if target.node() == self.local_node() {
                     if self.send_with_token(&target, msg, sender_token) {
                         if wake_target_on_success {
@@ -1343,6 +1347,50 @@ impl ProcessTable {
     /// HashMap.
     pub fn local_node(&self) -> &erly_symbols::Atom {
         self.pid_gen.node()
+    }
+
+    /// Normalize a lookup-target pid to this table's local-key shape.
+    ///
+    /// A pid naming *this* node identifies one of our own processes, and our
+    /// own processes are keyed in [`Self::processes`] under the creation the
+    /// [`PidGenerator`] mints with (`self.pid_gen.creation()` -- `0` in
+    /// production, since the daemon seeds only the lifecycle-global creation,
+    /// not the generator; see `dreamvm-distribution::local_identity`). But a
+    /// local pid that has round-tripped over Erlang distribution comes back
+    /// carrying the live EPMD-assigned creation that
+    /// `LocalNodeIdentity::resolve` stamped on the way out. Hashing that
+    /// stamped pid against the `creation = 0` table key MISSES, so a local
+    /// `Pid ! Msg` to a dist-round-tripped local pid would silently drop the
+    /// message. This restores the table key.
+    ///
+    /// The rule mirrors OTP exactly: a *local* pid carries no creation in its
+    /// internal representation at all. `dec_pid` (`external.c:3125`) converts
+    /// an inbound external pid to an *internal* one via `make_internal_pid` --
+    /// dropping creation -- whenever `dec_is_this_node(sysname, cre)` holds
+    /// (`external.c:3107`: the node name matches `erts_this_node->sysname`),
+    /// and `_unchecked_internal_pid_node` is *always* `erts_this_node`
+    /// (`erl_term.h:660`), so an internal pid's identity is purely
+    /// `(num, ser)`. DREAM keys local processes by the full [`ErlPid`], so the
+    /// equivalent of "drop creation" is "rewrite creation to the generator's
+    /// local-key value" -- done here at the lookup boundary rather than at
+    /// decode time, the same shape as `normalize_timer_ref_for_lookup` in
+    /// `dreamvm-bif-erlang`.
+    ///
+    /// A pid naming a foreign node, or one whose creation already matches the
+    /// generator's, is returned borrowed unchanged (no allocation on the hot
+    /// path). Only a same-node pid with a divergent creation is re-minted.
+    fn localize_pid_for_lookup<'a>(&self, pid: &'a ErlPid) -> std::borrow::Cow<'a, ErlPid> {
+        let local_creation = self.pid_gen.creation();
+        if pid.node() == self.local_node() && pid.creation() != local_creation {
+            std::borrow::Cow::Owned(ErlPid::new(
+                pid.node().clone(),
+                pid.id(),
+                pid.serial(),
+                local_creation,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(pid)
+        }
     }
 
     /// Return a clone of the `Arc<PidGenerator>` for callers that need to mint
@@ -1858,18 +1906,30 @@ impl ProcessTable {
     // -----------------------------------------------------------------------
 
     /// Look up a process by PID.
+    ///
+    /// A local-node pid is normalized to the table key shape first, so a
+    /// dist-round-tripped local pid (carrying the live EPMD creation) resolves
+    /// to the process keyed under the generator's creation. This is the single
+    /// point that makes `is_process_alive/1`, `exit/2`, `process_info/1`, and
+    /// every other BIF-facing pid lookup creation-agnostic for local pids; see
+    /// `localize_pid_for_lookup`.
     pub fn get(&self, pid: &ErlPid) -> Option<&Process> {
-        self.processes.get(pid)
+        self.processes
+            .get(self.localize_pid_for_lookup(pid).as_ref())
     }
 
-    /// Mutable lookup.
+    /// Mutable lookup. Normalizes a local-node pid to the table key shape
+    /// first; see [`Self::get`].
     pub fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
-        self.processes.get_mut(pid)
+        let key = self.localize_pid_for_lookup(pid).into_owned();
+        self.processes.get_mut(&key)
     }
 
-    /// Whether a PID is registered in the table.
+    /// Whether a PID is registered in the table. Normalizes a local-node pid
+    /// to the table key shape first; see [`Self::get`].
     pub fn contains(&self, pid: &ErlPid) -> bool {
-        self.processes.contains_key(pid)
+        self.processes
+            .contains_key(self.localize_pid_for_lookup(pid).as_ref())
     }
 
     // -----------------------------------------------------------------------
@@ -2092,6 +2152,13 @@ impl ProcessTable {
         msg: Term,
         token: Option<SeqTraceToken>,
     ) -> bool {
+        // Normalize a local-node target to the table key shape: a
+        // dist-round-tripped local pid carries the live EPMD creation while
+        // our processes are keyed under the generator's creation. Without this
+        // the lookup misses and the message is silently dropped. See
+        // `localize_pid_for_lookup`.
+        let target = self.localize_pid_for_lookup(target).into_owned();
+        let target = &target;
         if let Some(proc) = self.processes.get_mut(target) {
             // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
             // pending io_reply_waiters slot registered by the synchronous
@@ -3843,6 +3910,90 @@ mod tests {
         assert!(
             t.take_pending_dist_sends().is_empty(),
             "no dist send for dead local alias"
+        );
+    }
+
+    /// A local pid that round-tripped over Erlang distribution comes back
+    /// carrying the live EPMD-assigned creation (`LocalNodeIdentity::resolve`
+    /// stamps it on the way out), but our processes are keyed under the
+    /// generator's creation (`0`). A local `Pid ! Msg` to such a pid must
+    /// still find the process and deliver -- not silently drop on a hash miss.
+    ///
+    /// OTP reference: `dec_pid` converts an inbound external pid naming this
+    /// node to an *internal* pid via `make_internal_pid`, dropping creation
+    /// (`external.c:3125`, gated on `dec_is_this_node`, `external.c:3107`);
+    /// an internal pid carries no creation (`erl_term.h:660`). DREAM does the
+    /// equivalent normalization at lookup time.
+    #[test]
+    fn deliver_send_to_dist_round_tripped_local_pid_delivers() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        // Spawned at the generator's creation (0 in production).
+        let target = t.spawn(SpawnOpts::default());
+        assert_eq!(
+            target.creation(),
+            0,
+            "newly spawned local pid is keyed at creation 0"
+        );
+
+        // Reconstruct the SAME process's pid as it returns from the wire:
+        // identical node/id/serial, but the live EPMD creation stamped on.
+        const LIVE_CREATION: u32 = 1_781_443_644;
+        let round_tripped = ErlPid::new(
+            target.node().clone(),
+            target.id(),
+            target.serial(),
+            LIVE_CREATION,
+        );
+        assert_ne!(
+            round_tripped, target,
+            "the round-tripped pid must NOT hash-equal the table key \
+             (different creation) -- this is the bug surface"
+        );
+
+        let to = Term::pid(Pid::new(round_tripped.clone()));
+        let msg = Term::from(42i64);
+
+        let result = t.deliver_send(&caller, &to, msg, false);
+        assert!(result.is_ok(), "send must resolve, not error");
+        assert_eq!(
+            result.unwrap(),
+            Some(target.clone()),
+            "send must resolve to the local process under its table key"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "a local pid (any creation) must route locally, never via the dist queue"
+        );
+        let target_proc = t.get(&target).expect("target must still exist");
+        assert_eq!(
+            target_proc.mailbox.len(),
+            1,
+            "message must land in the target's mailbox, not be dropped"
+        );
+    }
+
+    /// The same normalization must make `is_alive` (the engine behind
+    /// `is_process_alive/1`) creation-agnostic for a dist-round-tripped local
+    /// pid, since it shares the `get` lookup boundary.
+    #[test]
+    fn is_alive_for_dist_round_tripped_local_pid() {
+        let mut t = table();
+        let target = t.spawn(SpawnOpts::default());
+
+        let round_tripped = ErlPid::new(
+            target.node().clone(),
+            target.id(),
+            target.serial(),
+            7_654_321,
+        );
+        assert!(
+            t.is_alive(&round_tripped),
+            "is_alive must resolve a local pid regardless of its creation field"
+        );
+        assert!(
+            t.contains(&round_tripped),
+            "contains must resolve a local pid regardless of its creation field"
         );
     }
 
