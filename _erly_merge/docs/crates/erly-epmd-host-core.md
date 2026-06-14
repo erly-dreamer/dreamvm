@@ -89,7 +89,8 @@ plus a connection directive.
 - `CreationClock` -- the sans-io seam for OTP's `current_time(g)` seed; the
   tokio driver supplies a wall-clock impl, tests a deterministic one.
 - `RequestError` -- `Empty`, `UnknownTag`, `Truncated`, `FieldOverrun`,
-  `NameContainsNul`, `BadUtf8InName`.
+  `NameLengthExceeded`, `ExtraLengthExceeded`, `NameContainsNul`,
+  `BadUtf8InName`, `UnknownNodeType`, `UnknownProtocol`.
 - `EPMD_PORT` -- 4369 (`epmd.h:ERLANG_EPMD_PORT`).
 
 ### The connection-liveness model
@@ -126,8 +127,14 @@ decoding and response encoding to OTP. Additional unit tests cover the
 duplicate-name refusal (creation=99), re-registration creation bump,
 legacy low-version `ALIVE2_RESP`, `KILL` honoured-when-empty /
 refused-when-populated, `STOP` (`STOPPED` / `NOEXIST`), and the
-malformed-frame typed errors. The strongest end-to-end proof -- a real
-`erly-epmd-tokio` client driving the daemon over TCP -- lives in
+malformed-frame typed errors, including ALIVE2 name / extra limits,
+field overruns, unknown discriminator bytes, PORT2 NUL / UTF-8 /
+character-limit checks, STOP empty / UTF-8 checks, non-empty extra
+echoing, multiple `NAMES_RESP` entries, empty-registry `NAMES_RESP`,
+and multi-registration connection drops. STOP treats the first NUL as
+the end of the name, matching OTP's C-string lookup path rather than
+rejecting it as a malformed node name. The strongest end-to-end proof, a
+real `erly-epmd-tokio` client driving the daemon over TCP, lives in
 `erly-epmd-host-tokio`'s integration test.
 
 Per ADR 0036, this `-host-{core,tokio}` pair is a thin bridge over the

@@ -9,12 +9,15 @@
 
 use std::fmt;
 
+use erly_epmd::NameLimitKind;
+
 /// A request frame could not be decoded into a known EPMD request.
 ///
 /// Mirrors the conditions on which OTP's `epmd_srv.c::do_request`
 /// abandons a request without replying: an empty frame, an unknown tag
-/// byte, a body shorter than the fixed header the tag requires, or an
-/// internal length field that overruns the frame.
+/// byte, a body shorter than the fixed header the tag requires, an
+/// internal length field that overruns the frame, or a name / extra /
+/// discriminator value rejected by the daemon's validators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
     /// The request frame was empty (no tag byte).
@@ -51,6 +54,27 @@ pub enum RequestError {
         /// The field whose length overran: `"name"` or `"extra"`.
         field: &'static str,
     },
+    /// A node name exceeded one of OTP's EPMD limits.
+    ///
+    /// Reference: `epmd_srv.c:869-873` (`PORT2_REQ`) and
+    /// `epmd_srv.c:1371-1385` (`ALIVE2_REQ` via `node_reg2`).
+    NameLengthExceeded {
+        /// Which cap was exceeded: bytes or characters.
+        kind: NameLimitKind,
+        /// The rejected length in the unit indicated by `kind`.
+        len: usize,
+        /// The maximum permitted length in that unit.
+        max: usize,
+    },
+    /// An `ALIVE2_REQ` extra field exceeded the daemon's MAXSYMLEN cap.
+    ///
+    /// Reference: `epmd_srv.c:1387-1392`.
+    ExtraLengthExceeded {
+        /// The rejected extra length in bytes.
+        len: usize,
+        /// The maximum permitted byte length.
+        max: usize,
+    },
     /// A node name in the request contained an ASCII NUL byte.
     ///
     /// Reference: `epmd_srv.c:807-811` (`ALIVE2_REQ`), `:857-862`
@@ -64,6 +88,16 @@ pub enum RequestError {
     /// OTP runs `verify_utf8` on names (`epmd_srv.c:869`, `:1378`); a
     /// name that fails is rejected.
     BadUtf8InName,
+    /// An `ALIVE2_REQ` carried an unknown node-type byte.
+    UnknownNodeType {
+        /// The unrecognised byte value.
+        value: u8,
+    },
+    /// An `ALIVE2_REQ` carried an unknown protocol byte.
+    UnknownProtocol {
+        /// The unrecognised byte value.
+        value: u8,
+    },
 }
 
 impl fmt::Display for RequestError {
@@ -80,11 +114,26 @@ impl fmt::Display for RequestError {
             Self::FieldOverrun { field } => {
                 write!(f, "EPMD ALIVE2_REQ {field} length overruns the frame")
             }
+            Self::NameLengthExceeded { kind, len, max } => {
+                write!(f, "node name is {len} {kind}; EPMD limit is {max} {kind}")
+            }
+            Self::ExtraLengthExceeded { len, max } => write!(
+                f,
+                "extra field is {len} bytes; EPMD MAXSYMLEN limit is {max} bytes"
+            ),
             Self::NameContainsNul { position } => write!(
                 f,
                 "node name contains NUL byte at position {position}; EPMD rejects it"
             ),
             Self::BadUtf8InName => f.write_str("node name in EPMD request was not valid UTF-8"),
+            Self::UnknownNodeType { value } => write!(
+                f,
+                "ALIVE2_REQ contained unknown NodeType byte {value:#04x}; expected 77 or 72"
+            ),
+            Self::UnknownProtocol { value } => write!(
+                f,
+                "ALIVE2_REQ contained unknown Protocol byte {value:#04x}; expected 0"
+            ),
         }
     }
 }

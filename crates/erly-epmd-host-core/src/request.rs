@@ -9,9 +9,13 @@
 //! Field offsets and validation mirror `epmd_srv.c::do_request`.
 
 use erly_epmd::tags;
-use erly_epmd::{NodeType, Protocol};
+use erly_epmd::{NameLimitKind, NodeType, Protocol};
 
 use crate::error::RequestError;
+
+const MAXSYMLEN: usize = 1020;
+const ALIVE2_MAX_CHARS: usize = 255;
+const PORT2_MAX_CHARS: usize = 254;
 
 /// A decoded EPMD request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,12 +121,27 @@ fn decode_alive2_req(body: &[u8]) -> Result<Alive2Req, RequestError> {
     }
 
     let name_bytes = &body[name_start..name_end];
+    if name_bytes.len() > MAXSYMLEN {
+        return Err(RequestError::NameLengthExceeded {
+            kind: NameLimitKind::Bytes,
+            len: name_bytes.len(),
+            max: MAXSYMLEN,
+        });
+    }
     if let Some(position) = name_bytes.iter().position(|&b| b == 0) {
         return Err(RequestError::NameContainsNul { position });
     }
     let name = std::str::from_utf8(name_bytes)
         .map_err(|_| RequestError::BadUtf8InName)?
         .to_owned();
+    let char_count = name.chars().count();
+    if char_count > ALIVE2_MAX_CHARS {
+        return Err(RequestError::NameLengthExceeded {
+            kind: NameLimitKind::Chars,
+            len: char_count,
+            max: ALIVE2_MAX_CHARS,
+        });
+    }
 
     let elen = u16::from_be_bytes([body[name_end], body[name_end + 1]]) as usize;
     let extra_start = name_end + 2;
@@ -130,21 +149,22 @@ fn decode_alive2_req(body: &[u8]) -> Result<Alive2Req, RequestError> {
     if extra_end > body.len() {
         return Err(RequestError::FieldOverrun { field: "extra" });
     }
+    if elen > MAXSYMLEN {
+        return Err(RequestError::ExtraLengthExceeded {
+            len: elen,
+            max: MAXSYMLEN,
+        });
+    }
     let extra = body[extra_start..extra_end].to_vec();
 
-    // Unknown nodetype / protocol bytes are tolerated at decode time the
-    // way OTP tolerates them: it stores the raw byte and echoes it back in
-    // PORT2_RESP without validating. We map through the typed enums where
-    // the value is known; an unknown value is preserved as the raw byte is
-    // not representable, so we fall back to the closest faithful behaviour:
-    // treat unknown as the registered byte by surfacing a decode that the
-    // typed enums accept. NodeType/Protocol TryFrom rejects unknowns, so we
-    // accept only known values here and reject the rest as malformed, which
-    // is stricter than OTP but never fabricates an identity.
-    let node_type = NodeType::try_from(nodetype_byte)
-        .map_err(|_| RequestError::FieldOverrun { field: "nodetype" })?;
-    let protocol = Protocol::try_from(protocol_byte)
-        .map_err(|_| RequestError::FieldOverrun { field: "protocol" })?;
+    let node_type =
+        NodeType::try_from(nodetype_byte).map_err(|_| RequestError::UnknownNodeType {
+            value: nodetype_byte,
+        })?;
+    let protocol =
+        Protocol::try_from(protocol_byte).map_err(|_| RequestError::UnknownProtocol {
+            value: protocol_byte,
+        })?;
 
     Ok(Alive2Req {
         name,
@@ -182,6 +202,14 @@ fn decode_port_please2_req(body: &[u8]) -> Result<String, RequestError> {
     let name = std::str::from_utf8(name_bytes)
         .map_err(|_| RequestError::BadUtf8InName)?
         .to_owned();
+    let char_count = name.chars().count();
+    if char_count > PORT2_MAX_CHARS {
+        return Err(RequestError::NameLengthExceeded {
+            kind: NameLimitKind::Chars,
+            len: char_count,
+            max: PORT2_MAX_CHARS,
+        });
+    }
     Ok(name)
 }
 
@@ -191,8 +219,8 @@ fn decode_port_please2_req(body: &[u8]) -> Result<String, RequestError> {
 /// name is NUL-terminated for `strcmp` in `node_unreg`.
 fn decode_stop_req(body: &[u8]) -> Result<String, RequestError> {
     let mut name_bytes = &body[1..];
-    if name_bytes.last() == Some(&0) {
-        name_bytes = &name_bytes[..name_bytes.len() - 1];
+    if let Some(position) = name_bytes.iter().position(|&b| b == 0) {
+        name_bytes = &name_bytes[..position];
     }
     if name_bytes.is_empty() {
         return Err(RequestError::Truncated {

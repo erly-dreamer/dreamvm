@@ -44,8 +44,9 @@ pub use response::{
 mod tests {
     use super::*;
     use erly_epmd::{
-        PortResponse, RegisterRequest, decode_names_response, decode_port_response,
-        decode_register_response, encode_names, encode_port_please, encode_register,
+        NameLimitKind, NodeType, PortResponse, Protocol, RegisterRequest, decode_names_response,
+        decode_port_response, decode_register_response, encode_names, encode_port_please,
+        encode_register,
     };
 
     /// Deterministic creation clock for tests: hands out a fixed seed so
@@ -61,6 +62,36 @@ mod tests {
     /// daemon decoder works on the request body (the driver does framing).
     fn body(frame: &[u8]) -> &[u8] {
         &frame[2..]
+    }
+
+    fn alive2_body_with(name: &[u8], extra: &[u8], node_type: u8, protocol: u8) -> Vec<u8> {
+        let mut body = vec![erly_epmd::tags::ALIVE2_REQ];
+        body.extend_from_slice(&9100u16.to_be_bytes());
+        body.push(node_type);
+        body.push(protocol);
+        body.extend_from_slice(&6u16.to_be_bytes());
+        body.extend_from_slice(&6u16.to_be_bytes());
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        body.extend_from_slice(&(extra.len() as u16).to_be_bytes());
+        body.extend_from_slice(extra);
+        body
+    }
+
+    fn alive2_body(name: &[u8], extra: &[u8]) -> Vec<u8> {
+        alive2_body_with(name, extra, NodeType::Normal as u8, Protocol::TcpIpv4 as u8)
+    }
+
+    fn port2_body(name: &[u8]) -> Vec<u8> {
+        let mut body = vec![erly_epmd::tags::PORT2_REQ];
+        body.extend_from_slice(name);
+        body
+    }
+
+    fn stop_body(name: &[u8]) -> Vec<u8> {
+        let mut body = vec![erly_epmd::tags::STOP_REQ];
+        body.extend_from_slice(name);
+        body
     }
 
     /// The headline round-trip, end to end through BOTH crates' codecs:
@@ -128,6 +159,56 @@ mod tests {
             PortResponse::Found(_) => panic!("node should be gone after connection close"),
         }
         assert!(daemon.registry().is_empty());
+    }
+
+    #[test]
+    fn register_with_hidden_node_and_extra_is_echoed_in_port2_resp() {
+        let mut daemon = EpmdDaemon::new(EPMD_PORT, FixedClock(100));
+        let req = RegisterRequest {
+            node_type: NodeType::Hidden,
+            extra: vec![0xDE, 0xAD],
+            ..RegisterRequest::new("hidden", 9101)
+        };
+        let reg_frame = encode_register(&req).unwrap();
+        let outcome = daemon.handle(ConnId(1), decode_request(body(&reg_frame)).unwrap());
+        assert_eq!(outcome.directive, ConnDirective::Keep);
+
+        let port_frame = encode_port_please("hidden").unwrap();
+        let outcome = daemon.handle(ConnId(2), decode_request(body(&port_frame)).unwrap());
+        match decode_port_response(&outcome.reply.unwrap()).unwrap() {
+            PortResponse::Found(reg) => {
+                assert_eq!(reg.port, 9101);
+                assert_eq!(reg.node_type, NodeType::Hidden);
+                assert_eq!(reg.protocol, Protocol::TcpIpv4);
+                assert_eq!(reg.extra, vec![0xDE, 0xAD]);
+            }
+            PortResponse::NotFound { .. } => panic!("expected hidden node to be found"),
+        }
+    }
+
+    #[test]
+    fn names_response_encodes_multiple_entries() {
+        let reply = encode_names_resp(EPMD_PORT, [("alice", 9100), ("bob", 9101)]);
+        let names = decode_names_response(&reply).unwrap();
+
+        assert_eq!(names.epmd_port, u32::from(EPMD_PORT));
+        assert_eq!(names.entries.len(), 2);
+        assert_eq!(names.entries[0].name, "alice");
+        assert_eq!(names.entries[0].port, 9100);
+        assert_eq!(names.entries[1].name, "bob");
+        assert_eq!(names.entries[1].port, 9101);
+    }
+
+    #[test]
+    fn names_response_is_empty_when_registry_is_empty() {
+        let mut daemon = EpmdDaemon::new(EPMD_PORT, FixedClock(100));
+        let names_frame = encode_names();
+        let outcome = daemon.handle(ConnId(1), decode_request(body(&names_frame)).unwrap());
+        let names = decode_names_response(&outcome.reply.unwrap()).unwrap();
+
+        assert_eq!(outcome.directive, ConnDirective::Close);
+        assert_eq!(names.epmd_port, u32::from(EPMD_PORT));
+        assert!(names.entries.is_empty());
     }
 
     #[test]
@@ -245,6 +326,55 @@ mod tests {
     }
 
     #[test]
+    fn drop_connection_removes_all_matching_nodes_and_ignores_empty_connections() {
+        let mut registry = Registry::new(FixedClock(10));
+        assert!(registry.drop_connection(ConnId(99)).is_empty());
+
+        assert_eq!(
+            registry.register(
+                "a",
+                1,
+                NodeType::Normal,
+                Protocol::TcpIpv4,
+                6,
+                6,
+                Vec::new(),
+                ConnId(1)
+            ),
+            RegisterOutcome::Accepted { creation: 11 }
+        );
+        registry.register(
+            "b",
+            2,
+            NodeType::Hidden,
+            Protocol::TcpIpv4,
+            6,
+            6,
+            Vec::new(),
+            ConnId(1),
+        );
+        registry.register(
+            "c",
+            3,
+            NodeType::Normal,
+            Protocol::TcpIpv4,
+            6,
+            6,
+            Vec::new(),
+            ConnId(2),
+        );
+
+        let mut dropped = registry.drop_connection(ConnId(1));
+        dropped.sort();
+
+        assert_eq!(dropped, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(registry.lookup("a").is_none());
+        assert!(registry.lookup("b").is_none());
+        assert_eq!(registry.lookup("c").unwrap().port, 3);
+        assert!(registry.drop_connection(ConnId(99)).is_empty());
+    }
+
+    #[test]
     fn unknown_tag_and_truncated_frames_are_typed_errors() {
         assert_eq!(decode_request(&[]).unwrap_err(), RequestError::Empty);
         assert_eq!(
@@ -258,5 +388,141 @@ mod tests {
             decode_request(&short).unwrap_err(),
             RequestError::Truncated { .. }
         ));
+    }
+
+    #[test]
+    fn decode_port_please2_rejects_empty_nul_bad_utf8_and_long_names() {
+        let port2_max_name = "\u{00E9}".repeat(254);
+        assert_eq!(
+            decode_request(&port2_body(port2_max_name.as_bytes())).unwrap(),
+            Request::PortPlease2 {
+                name: port2_max_name
+            }
+        );
+        assert!(matches!(
+            decode_request(&port2_body(&[])).unwrap_err(),
+            RequestError::Truncated {
+                tag: erly_epmd::tags::PORT2_REQ,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_request(&port2_body(&[0])).unwrap_err(),
+            RequestError::Truncated {
+                tag: erly_epmd::tags::PORT2_REQ,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_request(&port2_body(b"a\0b")).unwrap_err(),
+            RequestError::NameContainsNul { position: 1 }
+        );
+        assert_eq!(
+            decode_request(&port2_body(&[0xFF])).unwrap_err(),
+            RequestError::BadUtf8InName
+        );
+        let port2_too_long_name = "\u{00E9}".repeat(255);
+        assert_eq!(
+            decode_request(&port2_body(port2_too_long_name.as_bytes())).unwrap_err(),
+            RequestError::NameLengthExceeded {
+                kind: NameLimitKind::Chars,
+                len: 255,
+                max: 254
+            }
+        );
+    }
+
+    #[test]
+    fn decode_stop_req_rejects_empty_and_bad_utf8_but_treats_nul_as_terminator() {
+        assert!(matches!(
+            decode_request(&stop_body(&[])).unwrap_err(),
+            RequestError::Truncated {
+                tag: erly_epmd::tags::STOP_REQ,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_request(&stop_body(&[0])).unwrap_err(),
+            RequestError::Truncated {
+                tag: erly_epmd::tags::STOP_REQ,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_request(&stop_body(&[0xFF])).unwrap_err(),
+            RequestError::BadUtf8InName
+        );
+        assert_eq!(
+            decode_request(&stop_body(b"victim\0ignored")).unwrap(),
+            Request::Stop {
+                name: "victim".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn decode_alive2_req_rejects_malformed_name_extra_and_discriminators() {
+        let max_name = "\u{1F600}".repeat(255);
+        assert!(matches!(
+            decode_request(&alive2_body(max_name.as_bytes(), &[])).unwrap(),
+            Request::Alive2(Alive2Req { name, .. }) if name == max_name
+        ));
+
+        assert_eq!(
+            decode_request(&alive2_body(b"a\0b", &[])).unwrap_err(),
+            RequestError::NameContainsNul { position: 1 }
+        );
+        assert_eq!(
+            decode_request(&alive2_body(&[0xFF], &[])).unwrap_err(),
+            RequestError::BadUtf8InName
+        );
+        assert_eq!(
+            decode_request(&alive2_body(&[b'a'; 1021], &[])).unwrap_err(),
+            RequestError::NameLengthExceeded {
+                kind: NameLimitKind::Bytes,
+                len: 1021,
+                max: 1020
+            }
+        );
+        assert_eq!(
+            decode_request(&alive2_body("\u{00E9}".repeat(256).as_bytes(), &[])).unwrap_err(),
+            RequestError::NameLengthExceeded {
+                kind: NameLimitKind::Chars,
+                len: 256,
+                max: 255
+            }
+        );
+        assert_eq!(
+            decode_request(&alive2_body(b"ok", &[0; 1021])).unwrap_err(),
+            RequestError::ExtraLengthExceeded {
+                len: 1021,
+                max: 1020
+            }
+        );
+
+        let mut name_overrun = alive2_body(b"ok", &[]);
+        name_overrun[9..11].copy_from_slice(&5u16.to_be_bytes());
+        assert_eq!(
+            decode_request(&name_overrun).unwrap_err(),
+            RequestError::FieldOverrun { field: "name" }
+        );
+
+        let mut extra_overrun = alive2_body(b"ok", &[]);
+        extra_overrun[13..15].copy_from_slice(&5u16.to_be_bytes());
+        assert_eq!(
+            decode_request(&extra_overrun).unwrap_err(),
+            RequestError::FieldOverrun { field: "extra" }
+        );
+
+        assert_eq!(
+            decode_request(&alive2_body_with(b"ok", &[], 0xFF, Protocol::TcpIpv4 as u8))
+                .unwrap_err(),
+            RequestError::UnknownNodeType { value: 0xFF }
+        );
+        assert_eq!(
+            decode_request(&alive2_body_with(b"ok", &[], NodeType::Normal as u8, 0xFF))
+                .unwrap_err(),
+            RequestError::UnknownProtocol { value: 0xFF }
+        );
     }
 }
