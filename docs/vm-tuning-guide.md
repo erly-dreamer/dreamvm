@@ -342,9 +342,10 @@ OTP semantics: controls how driver/port warnings are surfaced.
 | `e` | Treat driver warnings as errors. |
 | `i` | Ignore driver warnings. |
 
-DREAM: parsed and stored. Readable via `erlang:system_info(driver_version)`
-(the OTP field that includes the warning mode). Not yet wired into the port
-driver layer.
+DREAM: parsed and stored. The mapped warning level is what OTP exposes via
+`error_logger:warning_map/0` (not `system_info`); `+W` does not affect
+`system_info(driver_version)`, which reports the driver ABI version `"3.3"`.
+Not yet wired into the port driver layer.
 
 **vm.args**
 

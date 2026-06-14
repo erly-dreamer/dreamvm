@@ -833,6 +833,21 @@ Items the design deliberately does NOT own (kept here):
   are classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
   multi_time_warp), `kernel_poll` (false vs true).
+- **`system_info` build-identity keys -- RESOLVED.** The introspection
+  sweep (2026-06-14, differential vs OTP 29.0.1 `erl_bif_info.c`) found four
+  tool-relevant `system_info/1` keys raising `badarg` where OTP returns a
+  deterministic value: `build_type`/`emu_type` -> atom `opt` (release build;
+  `erl_bif_info.c:2799-2822`), `emu_flavor` -> atom `emu` (interpreter
+  dispatch, not BEAMASM; `:2824-2831`), `driver_version` -> charlist `"3.3"`
+  (`erl_driver.h:71-72`), `nif_version` -> charlist `"2.18"`
+  (`erl_nif.h:67-68`). `crashdump_viewer`/recon build banners + code-loading
+  read these. Closed in `dreamvm-interp::dispatch::runtime_system_info` with
+  failing-test-first unit coverage (charlist round-trip + atom shape). The
+  `process_info/{1,2}`, `statistics/1`, and remaining `system_info/1` key
+  surfaces were re-diffed against OTP's full `pi_args[]`, statistics spec,
+  and `system_info_1` arms and are key-complete (no further `badarg`-on-
+  valid-key gaps). The vm-tuning-guide's stale `+W -> system_info(
+  driver_version)` claim was corrected in the same pass.
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of

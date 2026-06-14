@@ -190,6 +190,11 @@ OTP source: `erts/emulator/beam/erl_trace.c::erts_trace_call`.
 
 The `CallExt` / `CallExtOnly` path resolves runtime-state BIFs
 (`erlang:system_info/1`, `memory`, `statistics`, the code-loading arms) and
+-- `system_info/1`'s key surface in `dispatch::runtime_system_info` is
+diffed key-complete against OTP 29.0.1 `erl_bif_info.c::system_info_1`,
+including the build-identity keys `build_type`/`emu_type` (`opt`),
+`emu_flavor` (`emu`), `driver_version` (`"3.3"`), and `nif_version`
+(`"2.18"`) that `crashdump_viewer`/recon banners read --
 the process-dictionary BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
 `get_keys/{0,1}`) through interp-level intercepts that run *before* the
 static `BifTable` lookup -- the registered bodies for these MFAs are stubs

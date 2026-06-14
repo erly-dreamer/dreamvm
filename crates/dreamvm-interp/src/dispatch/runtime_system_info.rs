@@ -40,6 +40,18 @@ const PINNED_OTP_VERSION: &str = "29.0.1";
 /// arm returning `"BEAM"`.
 const PINNED_ERTS_VERSION: &str = "17.0.1";
 
+/// The driver ABI version, reported by `system_info(driver_version)` as a
+/// charlist `"MAJOR.MINOR"`. Tracks ERTS, not OTP: OTP 29 pins
+/// `ERL_DRV_EXTENDED_{MAJOR,MINOR}_VERSION = 3.3`
+/// (`erts/emulator/beam/erl_driver.h:71-72`). Bump with the OTP version
+/// when `mise.toml` moves.
+const DRIVER_VERSION: &str = "3.3";
+
+/// The NIF ABI version, reported by `system_info(nif_version)` as a charlist
+/// `"MAJOR.MINOR"`. OTP 29 pins `ERL_NIF_{MAJOR,MINOR}_VERSION = 2.18`
+/// (`erts/emulator/beam/erl_nif.h:67-68`). Bump with the OTP version.
+const NIF_VERSION: &str = "2.18";
+
 /// Build a charlist (proper list of code points) from a Rust `&str`.
 fn charlist_from_str(s: &str) -> Term {
     let mut acc = Term::nil();
@@ -155,6 +167,29 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 Some(atom("big"))
             }
         }
+
+        // `build_type` / `emu_type` -- the runtime build variant. A default
+        // (release) build returns the atom `opt`; DEBUG/asan/valgrind/... builds
+        // return their respective tags. DREAM's shipped `dream` binary is a
+        // release build -> `opt`. `crashdump_viewer` and recon read this for
+        // their build banners; pure `opt` keeps those displays correct.
+        // OTP source: `erl_bif_info.c:2799-2822` (`am_build_type`/`am_emu_type`
+        // both map to `am_opt` for the default build).
+        "build_type" | "emu_type" => Some(atom("opt")),
+
+        // `emu_flavor` -- `jit` under BEAMASM, else `emu`. The shipped `dream`
+        // binary runs the interpreter dispatch loop (the Cranelift JIT is an
+        // opt-in path, not the BEAMASM whole-module JIT), so `emu` is the
+        // faithful answer. OTP source: `erl_bif_info.c:2824-2831`.
+        "emu_flavor" => Some(atom("emu")),
+
+        // `driver_version` -- the driver ABI version as a charlist
+        // `"MAJOR.MINOR"`. OTP source: `erl_bif_info.c:3235-3241`.
+        "driver_version" => Some(charlist_from_str(DRIVER_VERSION)),
+
+        // `nif_version` -- the NIF ABI version as a charlist `"MAJOR.MINOR"`.
+        // OTP source: `erl_bif_info.c:3242-3248`.
+        "nif_version" => Some(charlist_from_str(NIF_VERSION)),
 
         // ---------------------------------------------------------------------------
         // v0.6 Chain B Batch 2: new system_info keys
@@ -1164,6 +1199,83 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// Decode a charlist (cons-list of code-point integers) back to a String.
+    /// Returns None if the term is not a proper list of small integers.
+    fn charlist_to_string(list: &Term) -> Option<String> {
+        let mut out = String::new();
+        let mut cur = list.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return Some(out),
+                ReprView::Cons(h, t) => {
+                    let ReprView::Int(cp) = h.view() else {
+                        return None;
+                    };
+                    out.push(char::from_u32(u32::try_from(cp).ok()?)?);
+                    cur = t.clone();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn build_type_is_atom_opt() {
+        // OTP erl_bif_info.c:2799-2822: a default (non-DEBUG/ASAN/...) build
+        // returns the atom `opt`. DREAM's shipped `dream` binary is a release
+        // build, so `opt` is the faithful answer. `crashdump_viewer` and recon
+        // banners read this key.
+        for key in ["build_type", "emu_type"] {
+            let t = si(key).unwrap_or_else(|| panic!("system_info({key}) must be Some"));
+            let ReprView::Atom(a) = t.view() else {
+                panic!("system_info({key}) must be an atom, got {t:?}");
+            };
+            assert_eq!(
+                a.atom().as_str(),
+                "opt",
+                "system_info({key}) must be `opt` for a default build"
+            );
+        }
+    }
+
+    #[test]
+    fn emu_flavor_is_atom_emu() {
+        // OTP erl_bif_info.c:2824-2831: `jit` under BEAMASM, else `emu`. The
+        // shipped `dream` binary runs the interpreter loop (the Cranelift JIT
+        // is opt-in and not BEAMASM), so `emu` is the faithful answer.
+        let t = si("emu_flavor").expect("system_info(emu_flavor) must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("system_info(emu_flavor) must be an atom, got {t:?}");
+        };
+        assert_eq!(a.atom().as_str(), "emu");
+    }
+
+    #[test]
+    fn driver_version_is_charlist_3_3() {
+        // OTP erl_bif_info.c:3235-3241 returns "MAJOR.MINOR" as a charlist;
+        // ERL_DRV_EXTENDED_{MAJOR,MINOR}_VERSION = 3.3 in OTP 29
+        // (erts/emulator/beam/erl_driver.h:71-72).
+        let t = si("driver_version").expect("system_info(driver_version) must be Some");
+        assert_eq!(
+            charlist_to_string(&t).as_deref(),
+            Some(super::DRIVER_VERSION),
+            "system_info(driver_version) must be the charlist \"3.3\""
+        );
+    }
+
+    #[test]
+    fn nif_version_is_charlist() {
+        // OTP erl_bif_info.c:3242-3248 returns "MAJOR.MINOR" as a charlist;
+        // ERL_NIF_{MAJOR,MINOR}_VERSION = 2.18 in OTP 29
+        // (erts/emulator/beam/erl_nif.h:67-68).
+        let t = si("nif_version").expect("system_info(nif_version) must be Some");
+        assert_eq!(
+            charlist_to_string(&t).as_deref(),
+            Some(super::NIF_VERSION),
+            "system_info(nif_version) must be the charlist \"2.18\""
+        );
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
