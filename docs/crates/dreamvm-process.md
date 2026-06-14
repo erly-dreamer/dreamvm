@@ -46,8 +46,24 @@ redefine it.
   shared via `Arc`. See `docs/crates/dreamvm-interp.md` (`ProcessImpl::bif_table`
   / `x_regs`) and `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
-- **mailbox_tokens** (`VecDeque<Option<SeqTraceToken>>`): the per-message
-  seq_trace token, positionally parallel to `mailbox`. **Invariant:** element
+- **mailbox_tokens** (`VecDeque<Option<Box<SeqTraceToken>>>`): the per-message
+  seq_trace token, positionally parallel to `mailbox`. The token is `Box`ed so
+  each slot is one pointer (8 bytes), matching the 8-byte `Term` slot in
+  `mailbox`. seq_trace is OFF for almost every message, so almost every slot is
+  `None` (a null pointer) -- free to push, and the `Some` heap allocation is
+  paid only when seq_trace is actually active. Boxing was a measured fan-out
+  envelope win: an unboxed `Option<SeqTraceToken>` is 64 bytes (the niche-packed
+  token), making the token queue 8x the per-message memory traffic of the
+  mailbox and allocating 8x the bytes on each fresh mailbox's first-push
+  realloc; one publish to N subscribers pays that N times. Boxing cut the
+  send-envelope microbench (`benches/send_envelope.rs`, immediate payload so the
+  copy is a no-op-shaped word copy) ~17% at fan-out 64 and ~10% at fan-out 256
+  under `--features unsafe-arena`. OTP carries the token inline on the off-heap
+  `ErlMessage` (`ERL_MESSAGE_TOKEN`) with no per-message cost when it is
+  `am_undefined`; the box gives DREAM's parallel queue the same "free when
+  absent" property. `push_with_token` / `consume_current_message_token` still
+  take and return an owned `Option<SeqTraceToken>`; the box is an internal
+  storage detail (re-boxed on push, unboxed on consume). **Invariant:** element
   `mailbox_tokens[i]` is the token of `mailbox[i]`; the two queues stay the same
   length AND aligned by index. They are pushed together (`push_with_token`) and
   removed at the SAME index together. The receive path uses
@@ -424,13 +440,38 @@ runs once per message (~50-90 per scheduler slot in ring). Findings:
 the empty collections in `Process::new` (links/monitors/dictionary maps)
 already allocate nothing until first use (Rust std `HashMap`/`BTreeSet`/
 `VecDeque` are lazy), so there is no eager-allocation lever left here
-after the X-register right-size; the `mailbox_tokens` parallel queue
-pushes a 64 B `Option<SeqTraceToken>` per message, but at steady-state
-depth ~1 that push_back/pop_front pair measured ~1.4 ns/op (boxing it to
-8 B saves ~0.2 ns/op = ~0.2% of ring -- not worth the cross-crate API
-churn). The dominant per-message cost is `Term::copy_into`
+after the X-register right-size. The dominant per-message cost on the
+ring (gen_server-shaped, mailbox depth ~1) is `Term::copy_into`
 (`dreamvm-gc`/`dreamvm-term`), not the process-crate bookkeeping. See
 `docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation").
+
+### send-envelope fan-out lever (2026-06-14, DONE)
+
+A second profiling pass isolated the **send ENVELOPE** -- the non-copy
+half of a send (mailbox node + token slot + enqueue bookkeeping) -- at
+**fan-out scale** (one publish to N subscribers), the Phoenix-PubSub
+shape ring does not exercise. `benches/send_envelope.rs` pushes an
+immediate-integer payload (so `copy_into` is a no-op-shaped word copy and
+the measurement reflects the envelope, not the copy) to N fresh mailboxes.
+Baseline under `--features unsafe-arena`: ~30.5 ns/elem at fan-out 64,
+~39.7 ns/elem at fan-out 256.
+
+The 64 B unboxed `Option<SeqTraceToken>` slot **is** a measurable lever at
+fan-out scale (the earlier "~0.2% on ring" estimate held only at depth ~1):
+the token slot is 8x the 8 B `Term` slot, so every fresh subscriber mailbox
+pays a token-queue realloc 8x larger than its message queue, and a publish
+pays it N times. Boxing the slot to `Option<Box<SeqTraceToken>>` (8 B; `None`
+is a null pointer, free) cut the bench **~17% at fan-out 64 and ~10% at
+fan-out 256**, with `None` allocating nothing and the `Some` heap allocation
+paid only when seq_trace is active. The "cross-crate API churn" the earlier
+note feared did not materialise: `Box`'s `Deref` made every external (test-
+only) read site in `dreamvm-bif-erlang` / `dreamvm-interp` /
+`dreamvm-distribution` compile unchanged, and the public
+`push_with_token` / `consume_current_message_token` signatures stayed
+`Option<SeqTraceToken>`. seq_trace lockstep (the desync-fix tests) verified
+green both flip states. The residual fan-out-256 cost is allocator/cache-
+bound (the two per-mailbox `VecDeque` first-push reallocs + working-set
+pressure across N fresh processes), a deeper lever than the token slot.
 
 ## Test strategy
 

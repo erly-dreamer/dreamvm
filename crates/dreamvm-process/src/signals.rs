@@ -607,7 +607,11 @@ pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &ErlRef) {
             found = true;
             continue;
         }
-        proc.push_with_token(msg, tok);
+        // Unbox the token: the parallel queue stores `Option<Box<..>>` but
+        // `push_with_token` takes an owned `Option<SeqTraceToken>` and re-boxes
+        // on the way back in. Re-push order is preserved, so the lockstep
+        // invariant (token[i] aligns with mailbox[i]) holds.
+        proc.push_with_token(msg, tok.map(|boxed| *boxed));
     }
 }
 

@@ -136,10 +136,28 @@ Per `docs/stewardship/scope-and-completeness.md`:
     OTP gen_server interpreted stack, ADR-0018 dispatch-encoding/IR-count)
     + the per-message `Term::copy_into` -- the same layers that bound
     ring/fib/sieve, NOT a distinct process-side lever.
-  - **The `mailbox_tokens` parallel-`VecDeque` lever was already measured +
-    rejected** (the ring entry above: 64 B `Option<SeqTraceToken>`/msg,
-    ~1.4 ns/op, boxing saves ~0.2%). gen_server's token is always `None`,
-    so the fraction is even smaller. No change.
+  - **The `mailbox_tokens` token-slot box -- DONE at FAN-OUT scale
+    (2026-06-14).** The ring/gen_server pass rejected it at mailbox depth ~1
+    (64 B `Option<SeqTraceToken>`/msg, ~1.4 ns/op, ~0.2% on ring). That verdict
+    held only for the gen_server shape; the **fan-out** shape (one publish to N
+    subscribers, the Phoenix-PubSub workload, NOT exercised by ring) amplifies
+    it: the token slot is 8x the 8 B `Term` slot, so every fresh subscriber
+    mailbox pays a token-queue realloc 8x larger than its message queue, N times
+    per broadcast. A focused fan-out microbench (`dreamvm-process`
+    `benches/send_envelope.rs`, immediate payload so the copy is a word copy and
+    the envelope dominates) measured boxing the slot to
+    `Option<Box<SeqTraceToken>>` at **~17% (fan-out 64) / ~10% (fan-out 256)**
+    faster under `--features unsafe-arena`; `None` is a free null pointer and the
+    `Some` heap allocation is paid only when seq_trace is active (mirrors OTP's
+    inline `ERL_MESSAGE_TOKEN`, free when `am_undefined`). The feared cross-crate
+    API churn was zero: `Box`'s `Deref` made every external (test-only) read
+    site compile unchanged and the public `push_with_token` /
+    `consume_current_message_token` signatures stayed `Option<SeqTraceToken>`.
+    seq_trace lockstep (the desync-fix tests) green both flip states. The
+    residual fan-out-256 cost is the two per-mailbox `VecDeque` first-push
+    reallocs + working-set pressure across N fresh processes -- a deeper
+    allocator/cache lever, separate from the token slot. See
+    `docs/crates/dreamvm-process.md` ("send-envelope fan-out lever").
   - **Two genuine findings recorded as separate follow-ups (NOT perf
     levers, do not chase for Gate-2):** (1) `Mailbox` remove-on-match is
     `VecDeque::remove(i)` = O(n) for a *mid-queue* match, where OTP's

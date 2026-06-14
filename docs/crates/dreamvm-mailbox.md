@@ -260,6 +260,21 @@ Per ADR 0002, layer-5 crates are foundation tier.
   on a plain `VecDeque<Term>` (folding a token into every element would touch
   all of those for no observable gain), and it closes the desync class just as
   completely.
+- **token slot boxed for the fan-out envelope (DONE -- 2026-06-14).** The
+  parallel token queue lives on `Process` (`mailbox_tokens`), not on the
+  `Mailbox` struct, but it is the per-message envelope companion to this
+  queue, so the decision is recorded here too. The slot was an unboxed
+  `Option<SeqTraceToken>` (64 B), 8x the 8 B `Term` slot in this `Mailbox`.
+  At fan-out scale (one publish to N subscribers) that asymmetry costs N
+  oversized token-queue reallocs per broadcast. Boxing the slot to
+  `Option<Box<SeqTraceToken>>` (8 B; `None` = null pointer, free) cut the
+  `dreamvm-process` `send_envelope` fan-out microbench ~17% (fan-out 64) /
+  ~10% (fan-out 256) under `--features unsafe-arena`, with the heap
+  allocation paid only when seq_trace is actually active -- mirroring OTP's
+  inline `ERL_MESSAGE_TOKEN` (free when `am_undefined`). The lockstep
+  invariant is unchanged (push re-boxes, consume unboxes; positions stay
+  aligned). See `docs/crates/dreamvm-process.md` (`mailbox_tokens` field +
+  "send-envelope fan-out lever").
 
 ### v0.3 post-mortem follow-ups (v0.4 pickup)
 

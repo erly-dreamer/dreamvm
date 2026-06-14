@@ -1718,7 +1718,24 @@ pub struct Process {
     /// OTP source: `erts/emulator/beam/erl_message.c:739` (send path,
     /// `seq_trace_update_serial` + token embed); `emu/msg_instrs.tab:179`
     /// (receive path, `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
-    pub mailbox_tokens: VecDeque<Option<SeqTraceToken>>,
+    ///
+    /// # Boxing rationale (fan-out envelope cost)
+    ///
+    /// The token is `Box`ed so each slot is one pointer (8 bytes) rather than
+    /// the full 64-byte `SeqTraceToken`. seq_trace is OFF for the overwhelming
+    /// majority of messages, so almost every slot is `None` -- a null pointer
+    /// that costs nothing to push and zeroes a single word. This matters at
+    /// fan-out scale: one publish to N subscribers pushes N token slots, and an
+    /// unboxed `Option<SeqTraceToken>` made the token queue 8x the per-message
+    /// memory traffic of the `mailbox` itself (which holds 8-byte `Term`s) and
+    /// allocated 8x the bytes on each fresh mailbox's first-push realloc. With
+    /// the box, the token queue's footprint matches the mailbox's and the
+    /// `Some` path -- a single heap allocation -- is paid only when seq_trace is
+    /// actually active. OTP keeps the token inline on the off-heap `ErlMessage`
+    /// (`ERL_MESSAGE_TOKEN`), which carries no per-message slot cost when the
+    /// token is `am_undefined`; DREAM's parallel queue gets the same "free when
+    /// absent" property by boxing.
+    pub mailbox_tokens: VecDeque<Option<Box<SeqTraceToken>>>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -2050,7 +2067,10 @@ impl Process {
         let mut dest = dreamvm_term::Arena::current();
         let msg = msg.copy_into(&mut dest);
         self.mailbox.push(msg);
-        self.mailbox_tokens.push_back(token);
+        // Box the token so the (overwhelmingly common) `None` slot is a single
+        // null pointer rather than a full 64-byte inline `SeqTraceToken`. See
+        // the `mailbox_tokens` field doc for the fan-out rationale.
+        self.mailbox_tokens.push_back(token.map(Box::new));
     }
 
     /// Consume the matched message at the save pointer together with its
@@ -2098,8 +2118,12 @@ impl Process {
         // Remove the token slot at the SAME index so message and token stay in
         // lockstep. `remove` returns `None` if the index is out of range, which
         // collapses with the `flatten()` of an empty token slot -- both mean "no
-        // token for this message."
-        self.mailbox_tokens.remove(save_ptr).flatten()
+        // token for this message." Unbox the token back to an owned value so the
+        // boxed storage is an internal detail of the parallel queue.
+        self.mailbox_tokens
+            .remove(save_ptr)
+            .flatten()
+            .map(|boxed| *boxed)
     }
 
     /// Apply a received seq_trace token to this process's own token state.
