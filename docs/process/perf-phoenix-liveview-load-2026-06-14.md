@@ -15,6 +15,47 @@ are message/IO-bound, exactly where a BeamAsm-class JIT contributes ~1x and
 the substrate (scheduler + mailbox + IO), not dispatch, is the lever. This
 rig measures that gate on the slice that runs on a headless box.
 
+> ## CORRECTION (2026-06-14, scheduler-confound lane) -- the ~52-70x saturation number was a MATCHED-SCHEDULER artifact; the honest gap is ~26x
+>
+> The original saturation run below compared **DREAM on 1 BEAM scheduler vs C
+> BEAM on 32**: the rig passed no `+S` to either VM, so each used its own
+> default -- OTP `erl` defaults `+S` to the logical-core count (32 on this
+> host), the DREAM daemon defaults `scheduler_count` to **1**
+> (`daemon_cmd.rs`). Confirmed empirically: the dist-less DREAM daemon spawns
+> exactly **1** scheduler OS thread at its default and **32** at `+S 32` (OS
+> thread count 34 -> 65); C BEAM reports `schedulers_online` 1 and 32 under
+> `+S 1` / `+S 32`. So the ~52-70x was part confound, part real dispatch gap.
+>
+> **At a MATCHED scheduler count the saturation gap is ~26-27x, not ~52-70x:**
+>
+> | comparison                | DREAM rt/s | C BEAM rt/s | ratio   | verdict |
+> |---------------------------|-----------:|------------:|--------:|---------|
+> | `+S 1` vs `+S 1` (run 1)  |     1863.7 |     48667.3 | **26.1x** | FAIL |
+> | `+S 1` vs `+S 1` (run 2)  |     1731.4 |     47025.3 | **27.2x** | FAIL |
+> | original (1 vs 32, default)|    ~1870  |    98k-131k | ~52-70x | FAIL |
+>
+> DREAM's saturated throughput is ~1730-1870 rt/s **regardless of `+S`** (it
+> was always effectively 1 -- see the multi-sched blocker). C BEAM's drops from
+> ~98-131k (32 sched) to ~47-49k (1 sched), a ~2-2.7x parallel-scaling factor.
+> Halving out C BEAM's parallelism HALVES the gap (~52-70x -> ~26x) -- but
+> **~26x is still a hard FAIL**, the SAME order as fib/sieve. fan-out is
+> UNCHANGED at matched `+S 1` (~2.34x deliveries, ~4.24x p50) -- it was never a
+> scheduler artifact.
+>
+> **The MATCHED `+S 32` vs `+S 32` comparison cannot be taken:** DREAM cannot
+> serve WS traffic at N>1 today (a real multi-scheduler IO-serving bug -- see
+> the new section "Multi-scheduler under WS load is BROKEN" below). So the
+> honest single-thread-vs-single-thread number (~26x) is the fair dispatch-cost
+> isolation; the parallel-throughput comparison is blocked on that bug.
+>
+> **Net for the Gate-2 escalation:** the confound REDUCED the saturation gap by
+> ~2x but did NOT collapse it -- the dispatch cliff is real and Gate-2 saturation
+> still FAILs by ~26x at matched schedulers. The escalation STANDS (with the
+> number corrected from ~52-70x to ~26x). See the new sections below + the
+> readiness-audit Gate-2 box. NB: DREAM's default `+S 1` is itself an
+> OTP-divergence (OTP defaults to ncpu) worth a follow-up once multi-sched
+> serving is fixed.
+
 ## Headline
 
 **The Gate-2 app-workload PASS holds only on the latency-bound floor; under
@@ -378,6 +419,131 @@ sharply with size). That quantifies which real Phoenix workloads (large
 assigns, big JSON frames) the binary-share actually helps. Filed to the
 acceptance/rig backlog.
 
+## Scheduler-count confound + matched-scheduler re-measurement (2026-06-14, scheduler-confound lane)
+
+The CORRECTION box at the top of this doc summarises the finding; this section
+records the evidence and the new measurements verbatim.
+
+### The confound: DREAM defaulted to 1 scheduler, C BEAM to 32
+
+The rig (before this lane) passed no `+S` to either VM, so each used its own
+default. OTP `erl` defaults `+S` to the logical-core count; the DREAM daemon
+defaults `config.scheduler.scheduler_count` to **1** (`daemon_cmd.rs`, the
+`unwrap_or(1)`). On this 32-core host that means the saturation run compared
+**DREAM on 1 BEAM scheduler vs C BEAM on 32** -- an apples-to-oranges
+throughput comparison for a throughput-bound workload.
+
+Confirmed empirically (not asserted):
+
+- **C BEAM**: `erl +S 1 -eval 'erlang:system_info(schedulers_online)'` -> `1`;
+  `+S 32` -> `32`. Default (no flag) -> `32` (= ncpu).
+- **DREAM**: the dist-less daemon spawns its scheduler OS threads in
+  `drive_scheduler_until_signal` (one `dreamvm-scheduler-N` thread per `+S`).
+  Counting `/proc/<pid>/task` on the daemon's exact rig-boot shape:
+  default (no `+S`) and `+S 1` -> **34** OS threads, **0** sibling scheduler
+  threads (N=1); `+S 32` -> **65** OS threads, **31** named sibling scheduler
+  threads (+ the primary = 32). The `+S` flag parses into
+  `vm_flags.schedulers` -> `config.scheduler.scheduler_count` -> the N-thread
+  `SchedulerSet` (`vm_config.rs`, `daemon_cmd.rs`). So the rig's DREAM leg ran
+  on exactly **1** scheduler; the wiring to lift it is live.
+
+  (Note: `daemon_cmd.rs` still logs a stale "multi-scheduler is a v0.6 target
+  (single-scheduler at v0.5)" INFO line on `+S`; the text is outdated -- the
+  N-thread set IS spawned -- but it is harmless. Flagged for cleanup, not
+  touched in this docs/rig lane.)
+
+### `+S` is now a rig knob (`SCHEDULERS` env)
+
+`scripts/perf-phoenix-liveview-load.sh` gained a `SCHEDULERS` env var that
+passes `+S N` to BOTH legs (DREAM via `daemon -- +S N`, C BEAM via `erl +S N`),
+so the comparison can be taken at a matched count. Unset (the default) preserves
+the prior each-VM-default behaviour but the printed header now flags it
+`MISMATCHED`. `SCHEDULERS=1` is the honest single-thread isolation;
+`SCHEDULERS=32` is the full-parallelism gate (currently blocked on DREAM -- see
+below).
+
+### Matched `+S 1` vs `+S 1` -- the honest dispatch-cost isolation
+
+16 clients, pipeline 8, 5000ms. Both VMs single-threaded -> zero parallelism
+confound -> the ratio is the pure per-message dispatch + copy + mailbox cost.
+Verbatim (two runs + the standalone fanout):
+
+```
+  metric                         DREAM        C BEAM     ratio  verdict
+  pp throughput (rt/s)           369.0         380.6     1.03x     PASS
+  pp latency p50 (us)          42037.0       41013.0     1.02x     PASS
+  sat throughput rt/s           1863.7       48667.3    26.11x     FAIL   (run 1)
+  sat throughput rt/s           1731.4       47025.3    27.16x     FAIL   (run 2)
+  sat latency p50 (us)         62840.0        2481.0    25.33x     FAIL   (run 1)
+  sat latency p50 (us)         68743.0        2484.0    27.67x     FAIL   (run 2)
+  sat latency p99 (us)        169292.0        4133.0    40.96x     FAIL   (run 1)
+  errors: DREAM=0 C BEAM=0
+```
+
+```
+  metric (fanout, 8 subs, 50 bumps, +S 1 standalone)
+                                 DREAM        C BEAM     ratio  verdict
+  deliveries/sec                1808.8        4234.8     2.34x     FAIL
+  fanout p50 (us)              99950.0       23572.0     4.24x     FAIL
+  fanout p99 (us)             138317.0       42146.0     3.28x     FAIL
+  errors: DREAM=0 C BEAM=0   (400/400 deliveries both VMs)
+```
+
+Reading:
+
+- **Saturation: ~26-27x at matched `+S 1`** (was ~52-70x at 1-vs-32). DREAM's
+  saturated throughput is ~1730-1870 rt/s, IDENTICAL to its number in every
+  prior run (it was always on 1 scheduler). C BEAM's drops from ~98-131k (32
+  sched) to ~47-49k (1 sched) -- a ~2-2.7x parallel-scaling factor. Removing C
+  BEAM's parallelism HALVES the gap, confirming roughly half the original
+  ~52-70x was the scheduler-default confound. **But the residual ~26x is the
+  pure single-thread dispatch gap, still the SAME order as fib/sieve, still a
+  hard FAIL.** The dispatch cliff is real, not a measurement artifact.
+- **fan-out: ~2.34x deliveries, ~4.24x p50 at matched `+S 1`** -- unchanged
+  from the original ~2.0-2.2x. fan-out was NEVER a scheduler artifact: at 8
+  subscribers neither VM parallelises the fan-out much, so matching schedulers
+  does not move it. It is a genuine ~2-3x dispatch-bound gap.
+- **pingpong: ~1.03x PASS** -- the latency-bound floor holds at matched
+  schedulers (it always did; it is RTT-bound, not throughput-bound).
+
+### Multi-scheduler under WS load is BROKEN -- `+S 32` vs `+S 32` cannot be measured
+
+The honest full-parallelism comparison (DREAM `+S 32` vs C BEAM `+S 32`) is
+**blocked by a real DREAM multi-scheduler defect**: the dist-less daemon at N>1
+does not service inbound WebSocket traffic.
+
+Observed (all reproducible):
+
+- `+S 32`, 16 clients: **every client errors, 0 roundtrips**, and the daemon
+  emits "shutdown complete" almost immediately followed by a storm of ~30+
+  `PANIC ... A Tokio 1.x context was found, but it is being shutdown` (the N=32
+  sibling scheduler threads touch tokio timers after the runtime began tearing
+  down) -> repeated `erl_crash.dump` writes.
+- Isolated to load, not boot: `+S 32` **idle** with the app started stays alive
+  8s+ with **0 panics**. The teardown is TRIGGERED by inbound WS traffic.
+- `+S 32`, **1 client, pipeline 1**: the daemon does NOT crash, but the single
+  client still gets **0 roundtrips / 1 error / a ~15s timeout**. The TCP connect
+  succeeds (the port is bound) but the TLS+WS handshake never completes -- the
+  request never reaches the app (no further daemon log activity after boot).
+
+Diagnosis (from the daemon source + the symptom): the dist-less N>1 path spawns
+N scheduler OS threads over the shared `Arc<Environment>`, but the inbound-IO
+serving path (Bandit / ThousandIsland acceptor + per-connection handler
+processes driven by mio readiness) is not correctly driven across siblings: a
+connection-handler process scheduled on a sibling never makes progress on its
+socket, so the handshake stalls; under multi-connection load the stall escalates
+into a teardown + the sibling-thread tokio-shutdown panic storm. The primary
+drive thread also lacks the `park_for_io` backoff the siblings have (it busy-
+loops on `Drained`), a separate smell on the same path.
+
+**This is a critical, loud finding: DREAM multi-scheduler is NOT production-ready
+for IO-bound inbound serving.** It is the gating reason the `+S 32`-vs-`+S 32`
+fair-parallelism number cannot be produced today; it must be fixed before DREAM
+can claim parallel-throughput parity (or before its default `+S` can be raised
+to ncpu to match OTP). The N=1 path (the shipped default, and what the
+acceptance suite + every differential oracle exercises) is unaffected and
+remains correct. Filed as a blocker below.
+
 ## Reading the numbers
 
 - **The absolute p50 (~44ms) is the synchronous round-trip pattern, not a VM
@@ -432,6 +598,25 @@ NOT MEASURED / BLOCKED (remaining Class-1 gaps):
 - **Rolling reload mid-traffic.** Acceptance proves correctness
   (`g1b_rolling_reload`); a latency-variance-under-reload measurement is owed.
 
+## Blocker filed -- multi-scheduler (N>1) does not serve inbound WS traffic
+
+The dist-less DREAM daemon at `+S N` (N>1) accepts the TCP connect (port binds)
+but never completes the TLS+WS handshake -- the request never reaches the app.
+Under multi-connection load this escalates into an immediate "shutdown complete"
++ a storm of `PANIC ... A Tokio 1.x context was found, but it is being shutdown`
+from the sibling scheduler threads (crashdumps written repeatedly). Isolated to
+inbound IO load (an `+S 32` daemon idle with the app started stays up cleanly;
+1 client gets 0 roundtrips + a 15s timeout with no crash; 16 clients crash the
+node). Root area: the N>1 inbound-IO serving path (Bandit/ThousandIsland
+acceptor + per-connection handler processes driven by mio readiness) is not
+correctly driven across sibling schedulers; the primary drive thread also
+busy-loops on `Drained` without the siblings' `park_for_io` backoff. **This
+blocks the fair `+S 32` vs `+S 32` parallel-throughput measurement and is the
+gating defect for any "DREAM multi-scheduler is production-ready" claim.** The
+shipped N=1 default path (and all differential oracles) is unaffected. Routed to
+the sched/process/cli multi-scheduler lane (out of acceptance/bench/scripts
+scope). See the readiness-audit Gate-2 box + the backlog.
+
 ## Blocker filed -- Phoenix.Tracker map-comprehension crash
 
 `for {k, v} <- replicas_map` in `Phoenix.Tracker.State.down_replicas/1` yields
@@ -457,6 +642,11 @@ MODE=presence scripts/perf-phoenix-liveview-load.sh   # BLOCKED on DREAM (bug)
 # tune load: clients/subscribers, duration, pipeline depth, bumps, churns
 CLIENTS=16 DURATION_MS=5000 PIPELINE=8 scripts/perf-phoenix-liveview-load.sh
 
+# MATCHED scheduler count (the fair comparison). Unset = each VM's own default
+# (erl=ncpu, dream daemon=1 -- MISMATCHED, the original confound).
+SCHEDULERS=1  scripts/perf-phoenix-liveview-load.sh   # both single-threaded (dispatch isolation)
+SCHEDULERS=32 scripts/perf-phoenix-liveview-load.sh   # both full-parallel (BLOCKED on DREAM N>1 WS bug)
+
 # every mode in one daemon (fanout/presence then unreliable on DREAM)
 MODE=all scripts/perf-phoenix-liveview-load.sh
 
@@ -477,9 +667,19 @@ interp bug.** Of the four Class-1 sub-workloads, 3 are now measured on DREAM
 | Sub-workload          | ratio (DREAM vs C BEAM)          | verdict |
 |-----------------------|----------------------------------|---------|
 | pingpong (sync floor) | ~1.0-1.1x throughput + latency   | PASS    |
-| saturation (pipeline) | ~63-64x throughput, ~122-130x p50| FAIL    |
-| fanout (PubSub amp.)  | ~2.1-2.2x rate, ~3.2-3.4x latency| FAIL    |
+| saturation (`+S 1` vs `+S 1`) | **~26-27x** throughput, ~25-28x p50 | FAIL |
+| fanout (`+S 1` vs `+S 1`) | ~2.34x rate, ~4.24x latency  | FAIL    |
 | presence churn        | not measurable (Tracker crash)   | BLOCKED |
+| saturation (`+S 32` vs `+S 32`) | not measurable (DREAM N>1 WS bug) | BLOCKED |
+
+(**Corrected 2026-06-14, scheduler-confound lane.** The earlier saturation
+numbers (~63-64x throughput, ~122-130x p50) were DREAM-on-1-scheduler vs
+C-BEAM-on-32 -- the rig passed no `+S` and the VMs' defaults differ (erl=ncpu,
+dream daemon=1). At a MATCHED `+S 1` the saturation gap is ~26-27x: removing
+C BEAM's 32-way parallelism halves the gap but does NOT close it -- the pure
+single-thread dispatch gap is ~26x, the SAME order as fib/sieve. fan-out is
+unchanged (never a scheduler artifact). The fair `+S 32` vs `+S 32` number is
+BLOCKED on a DREAM multi-scheduler IO-serving bug, see the blocker above.)
 
 (Re-measured 2026-06-14 after the binary-share + copy_into-immediate landings:
 fanout + saturation unchanged within noise -- the messaging gap is
@@ -488,10 +688,16 @@ dispatch-bound, not copy-bound. See the re-measurement section above.)
 **The earlier "Gate-2 app-workload PASSES" headline was true only for the
 latency-bound synchronous floor.** Under saturation (throughput-bound) and
 fan-out (message-amplified) -- the dimensions the bar's "messages/sec" and
-"sessions at saturation" bullets actually name -- DREAM is over the bar, the
-saturation gap being the SAME ~50-70x order as the dispatch microbenches. So
-the dispatch cliff DOES carry into the application path once the workload stops
-being RTT-bound. The lever is the same one `perf-bar-current` names:
-dispatch-encoding/IR-count + per-message mailbox/copy, not the JIT. fan-out's
-~2-3x is the within-reach part; saturation's ~50-70x is the hard part and is the
-real Class-1 perf story for v0.6.
+"sessions at saturation" bullets actually name -- DREAM is over the bar. At a
+MATCHED single scheduler the saturation gap is ~26x (corrected from the
+confounded ~52-70x; see the scheduler-confound section) -- still the SAME order
+as the dispatch microbenches. So the dispatch cliff DOES carry into the
+application path once the workload stops being RTT-bound; the scheduler-default
+confound exaggerated it ~2x but did not create it. The lever is the same one
+`perf-bar-current` names: dispatch-encoding/IR-count + per-message mailbox/copy,
+not the JIT. fan-out's ~2-3x is the within-reach part; saturation's ~26x is the
+hard part and is the real Class-1 perf story for v0.6. (Separately, the fair
+`+S 32` vs `+S 32` parallel-throughput number is blocked on a DREAM N>1
+WS-serving bug -- DREAM cannot yet use multiple schedulers to serve inbound load
+at all, which must be fixed before parallel-throughput parity can even be
+attempted.)

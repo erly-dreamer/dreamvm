@@ -76,6 +76,12 @@
 #   PIPELINE     in-flight requests/client for saturation mode (default 8).
 #   BUMPS        broadcasts the publisher fires in fanout mode (default 50).
 #   CHURNS       join/leave cycles in presence mode (default 30).
+#   SCHEDULERS   `+S N` for BOTH VMs -- the MATCHED BEAM-scheduler count. Unset
+#                (default) lets each VM use its own default, which is a confound:
+#                OTP erl defaults to ncpu (32 here), the DREAM daemon defaults to
+#                1. Set SCHEDULERS=32 for the fair full-parallelism gate, or
+#                SCHEDULERS=1 to isolate per-message dispatch cost (both
+#                single-threaded). The header below records the value used.
 #   DREAM_BIN    release dreamvm-cli path (default: auto-built).
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
@@ -93,6 +99,15 @@ DURATION_MS="${DURATION_MS:-5000}"
 PIPELINE="${PIPELINE:-8}"
 BUMPS="${BUMPS:-50}"
 CHURNS="${CHURNS:-30}"
+# SCHEDULERS -- `+S N` for BOTH VMs, so the comparison is at a MATCHED scheduler
+# (BEAM-scheduler) count. Unset (the default) lets each VM use its OWN default,
+# which is APPLES-TO-ORANGES: OTP `erl` defaults `+S` to the logical-core count
+# (32 on this host) while the DREAM daemon defaults to 1 (daemon_cmd.rs). That
+# default mismatch was a confound in the first saturation run -- DREAM on 1
+# scheduler vs C BEAM on 32. For a FAIR throughput comparison set SCHEDULERS:
+#   SCHEDULERS=32 ... # both at full default-parallelism (the honest gate)
+#   SCHEDULERS=1  ... # both single-threaded (isolates per-message dispatch cost)
+SCHEDULERS="${SCHEDULERS:-}"
 # Default modes: pingpong + saturation + fanout. `presence` is NOT in the
 # default set -- it is a real driver, but on DREAM it currently hits a
 # Phoenix.Tracker heartbeat crash (a map-comprehension interp bug, see the perf
@@ -306,7 +321,13 @@ DREAM_TOML="$TMP/dream.toml"
 } > "$DREAM_TOML"
 
 note "booting DREAM daemon on HTTPS port $DREAM_PORT ..."
+# `+S N` (after `--`) sets the DREAM BEAM-scheduler thread count; parses into
+# vm_flags.schedulers -> config.scheduler.scheduler_count -> the N-thread
+# SchedulerSet (daemon_cmd.rs). Omitted -> the daemon default (1 scheduler).
+DREAM_S_ARGS=()
+[ -n "$SCHEDULERS" ] && DREAM_S_ARGS=( -- +S "$SCHEDULERS" )
 "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
+  "${DREAM_S_ARGS[@]}" \
   > "$TMP/dream.log" 2>&1 &
 DREAM_PID=$!
 if ! wait_port "$DREAM_PORT" 60 "$DREAM_PID"; then
@@ -337,9 +358,14 @@ PA_ARGS=()
 for d in "${EBIN_DIRS[@]}"; do PA_ARGS+=( -pa "$d" ); done
 
 note "booting C BEAM (erl) on HTTPS port $CBEAM_PORT ..."
+# `+S N` matches the DREAM leg's scheduler count. Omitted -> erl's own default
+# (the logical-core count -- 32 here), which is what the first run used.
+CBEAM_S_ARGS=()
+[ -n "$SCHEDULERS" ] && CBEAM_S_ARGS=( +S "$SCHEDULERS" )
 # -noshell + ensure_all_started + idle. mise exec routes to pinned OTP 29.0.1.
 mise exec -- erl \
   -noshell \
+  "${CBEAM_S_ARGS[@]}" \
   "${PA_ARGS[@]}" \
   -config "$CBEAM_SYS_BASE" \
   -eval 'application:ensure_all_started(dream_acceptance), io:format("dream_acceptance started~n").' \
@@ -370,6 +396,7 @@ echo "  app    : dream_acceptance (real TLS WS; ping/pong + LiveView fan-out)"
 echo "  DREAM  : $DREAM_BIN (shipped flip-ON)"
 echo "  C BEAM : mise OTP $OTP_REL (29.0.1 pinned)"
 echo "  host   : $(uname -sm), $(nproc) CPUs"
+echo "  +S     : ${SCHEDULERS:-<each VM default: erl=ncpu, dream daemon=1 -- MISMATCHED>}"
 echo "  load   : $CLIENTS clients/subscribers, ${DURATION_MS}ms; pipeline $PIPELINE, bumps $BUMPS, churns $CHURNS"
 echo "  Convention: rate ratio = C-BEAM/DREAM, latency ratio = DREAM/C-BEAM."
 echo "  Lower is better; <=1.5 PASSES the v0.6 bar; >1.5 means DREAM slower."
