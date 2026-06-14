@@ -219,12 +219,39 @@ Per ADR 0002, layer-5 crates are foundation tier.
   `was_waiting` hint comes from `dreamvm-process`. Re-evaluate at B1 when
   the ProcessState CAS is co-located. The current single-threaded `push`
   is the right interface at v0.2.
-- **Remove-on-match O(n) cost.** `VecDeque::remove(i)` shifts elements.
-  For mailboxes with long non-matching prefixes under selective receive this
-  is quadratic across multiple receives. Measure at C4 (criterion); if the
-  cost is visible in the ring.beam benchmark, consider a linked-list-based
-  structure or an explicit removal-cursor approach. Hold until profiling data
-  exists.
+- **Remove-on-match O(n) cost -- PROFILED 2026-06-14; HOLD reaffirmed.**
+  `VecDeque::remove(i)` shifts elements, where OTP's linked-list
+  `erts_msgq_unlink_msg_set_save_first` (`erl_proc_sig_queue.h:2366`) splices
+  the matched node out in O(1). This is a complexity-class divergence for a
+  *mid-queue* match. A profile-guided pass (the gen_server Gate-2 messaging
+  lever) measured the criterion harness on the shipped collector
+  (`--features unsafe-arena`): `front_match` ~14 ns, `back_match/10` ~36 ns,
+  `/100` ~310 ns, `/1000` ~2.7 us (O(n) confirmed), `interleaved` ~554 ns.
+  **The gen_server round-trip is a front match** (steady-state mailbox depth
+  ~1, save_ptr=0), where `VecDeque::remove(0)` is already O(1) -- the
+  ~14 ns mailbox cost is < 0.1% of the ~18-21 us/call gen_server total.
+  The O(n) remove only bites deep-prefix selective receive, which the named
+  Gate-2 workloads do not exercise; gen_server's residual is dispatch + the
+  per-message `Term::copy_into`, not the mailbox. **Verdict: hold.** A
+  linked/slab structure to reach O(1) mid-removal would complicate the GC
+  root scan (`roots_mut`), the `iter`/`peek_all` accounting, and the
+  parallel token queue for a path no measured workload hits -- over-
+  engineering per the simplicity discipline. Revisit only if a real
+  workload surfaces hot deep-prefix selective receive.
+- **Latent seq_trace token desync on selective receive (correctness, not
+  perf -- separate lane).** The interpreter's `op_remove_message` calls
+  `mailbox.consume_current()` (removes the message at `save_ptr`) then
+  `Process::pop_mailbox_token()` (pops the FRONT of the parallel
+  `mailbox_tokens` queue). These align only when `save_ptr == 0`. A
+  selective receive that skips K messages under an active seq_trace token
+  therefore installs the token of message[0] instead of message[save_ptr].
+  seq_trace-only and rarely exercised, but a real divergence from OTP
+  (`emu/msg_instrs.tab:179` reads the token of the *matched* `ErlMessage`).
+  Fix in a focused correctness lane: fold the token into the queue element
+  (`VecDeque<(Term, Option<SeqTraceToken>)>`, which also removes the
+  parallel-queue class entirely) or pop at the save-pointer index. Not a
+  perf change; do not bundle with a Gate-2 mailbox lever. Cross-ref
+  `docs/crates/dreamvm-process.md` (`mailbox_tokens` positional invariant).
 
 ### v0.3 post-mortem follow-ups (v0.4 pickup)
 

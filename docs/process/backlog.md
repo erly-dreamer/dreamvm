@@ -113,6 +113,50 @@ Per `docs/stewardship/scope-and-completeness.md`:
   with a multi-scheduler contention measurement. See
   `docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation")
   + `docs/crates/dreamvm-sched.md` / `dreamvm-process.md`.
+- **gen_server's Gate-2 residual is NOT the process-side mailbox -- the
+  mailbox is already optimal for the call/reply round-trip (localised
+  2026-06-14, `dreamvm-process`/`dreamvm-mailbox` lane).** A profile-guided
+  pass attacked gen_server's "mailbox + dispatch" residual from the mailbox
+  data-structure side. Findings, with `erl_message.c` /
+  `erl_proc_sig_queue.h` comparison:
+  - **Save-pointer optimisation is present and BEAM-correct.** `Mailbox`
+    carries `save_ptr`; `try_receive` / `peek_current` + `advance_save` +
+    `consume_current` + `reset_save` implement OTP's
+    `erts_msgq_set_save_first/_next/_end` exactly: scan from the save
+    pointer, advance to the tail on a failed scan (skipping the rejected
+    prefix on re-entry), reset to head on consume, reset to head on timeout.
+    DREAM is NOT re-scanning from the head per arrival. The O(n^2)
+    selective-receive trap the lever brief feared does not exist.
+  - **Enqueue is O(1)** (`VecDeque::push_back`); the gen_server reply match
+    is a **front match** (mailbox depth ~1 in the steady state, save_ptr=0),
+    and `VecDeque::remove(0)` is O(1) (it pops the near end). The whole
+    mailbox round-trip costs **~14 ns** (criterion `mailbox/front_match`);
+    against the ~18-21 us/call gen_server total that is < 0.1%. The mailbox
+    is not the lever; gen_server's residual is the **dispatch loop** (the
+    OTP gen_server interpreted stack, ADR-0018 dispatch-encoding/IR-count)
+    + the per-message `Term::copy_into` -- the same layers that bound
+    ring/fib/sieve, NOT a distinct process-side lever.
+  - **The `mailbox_tokens` parallel-`VecDeque` lever was already measured +
+    rejected** (the ring entry above: 64 B `Option<SeqTraceToken>`/msg,
+    ~1.4 ns/op, boxing saves ~0.2%). gen_server's token is always `None`,
+    so the fraction is even smaller. No change.
+  - **Two genuine findings recorded as separate follow-ups (NOT perf
+    levers, do not chase for Gate-2):** (1) `Mailbox` remove-on-match is
+    `VecDeque::remove(i)` = O(n) for a *mid-queue* match, where OTP's
+    linked-list `erts_msgq_unlink_msg_set_save_first` is O(1) -- a
+    complexity-class divergence that only bites deep-prefix selective
+    receive (`mailbox/back_match/1000` ~2.7 us), which gen_server does not
+    exercise; the scope doc's standing "hold until profiling shows it
+    matters" verdict is reaffirmed (profiling shows it does not).
+    (2) **Latent seq_trace token desync:** `op_remove_message` calls
+    `consume_current()` (removes at `save_ptr`) then `pop_mailbox_token()`
+    (pops the FRONT token) -- aligned only when `save_ptr == 0`. A
+    selective receive that skips K messages under an active seq_trace token
+    pops the wrong token. seq_trace-only, rarely exercised; needs a focused
+    correctness lane (fold the token into the queue element, or pop at
+    `save_ptr`), not a perf change. See
+    `docs/crates/dreamvm-mailbox.md` ("Remove-on-match cost") +
+    `docs/crates/dreamvm-process.md` (mailbox_tokens invariant).
 
 - **Per-message `Term::copy_into` immediate fast path -- DONE (2026-06-14,
   `dreamvm-term` lane).** The first half of the redirected ring/gen_server
