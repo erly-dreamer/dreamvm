@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 description = "Tree-sitter-backed source parsing for Erlang, Elixir, and Gleam, producing rowan green/red trees plus byte-range and line-column projections."
 
-# Layer 2: no workspace dependencies; tree-sitter + rowan only.
+# Layer 2: no erly-* crate dependencies; tree-sitter + rowan only.
 # Sans-io per ADR 0002. No unsafe. No salsa. No tokio.
 # Public surface declared in docs/crates/erly-source.md.
 

@@ -172,3 +172,15 @@ fn line_column_at_u32_max_does_not_panic() {
     // column must be u32::MAX (saturating_add(1) on u32::MAX yields u32::MAX).
     assert_eq!(lc.column, u32::MAX);
 }
+
+#[test]
+fn offset_large_column_does_not_wrap() {
+    let map = LineMap::new("a\nb");
+    assert_eq!(
+        map.offset(LineColumn {
+            line: 2,
+            column: u32::MAX
+        }),
+        None
+    );
+}

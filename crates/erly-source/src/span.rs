@@ -130,7 +130,7 @@ impl LineMap {
             return None;
         }
         let col_offset = lc.column - 1;
-        let byte_offset = line_start + col_offset;
+        let byte_offset = line_start.checked_add(col_offset)?;
         // Check that we have not run past the next line's start (mid-file lines)
         // or past the total source length (last line).
         //

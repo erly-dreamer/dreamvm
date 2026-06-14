@@ -178,7 +178,7 @@ impl LineMap {
 /// rely on the `kind_strings` field of `ParsedSource` for grammar-
 /// level classification. The kind values are stable within a
 /// erly-source release but not across releases (treat as opaque).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyntaxKind(pub u16);
 
 /// Type alias for the rowan SyntaxNode parameterised over a
