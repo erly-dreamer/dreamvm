@@ -860,44 +860,39 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard` in a 3-daemon
   run to confirm and identify the crash reason. Investigation notes
   in `docs/process/tracker-noproc-investigation.md`.
-- **`Phoenix.Tracker.State.down_replicas/1` crash -- MAPS-LANE
-  HYPOTHESIS REFUTED; rerouted (SINGLE-node, `nonode@nohost`).**
-  Surfaced by the Class-1 fan-out / presence load rig
-  (`scripts/perf-phoenix-liveview-load.sh`,
-  `perf-phoenix-liveview-load-2026-06-14.md`): once 2+ presences are
-  tracked, the Tracker's 1500ms heartbeat raises
-  `FunctionClauseError in Phoenix.Tracker.State.down_replicas/1` with the
-  bare KEY tuple `{nonode@nohost, vsn}` as the arg. The ORIGINAL
-  diagnosis -- "the `for {replica, :down} <- replicas` generator yields
-  the key instead of a `{key, value}` pair, a DREAM map-enumeration
-  bug" -- was a HYPOTHESIS and is now DISPROVEN by differential
-  `.beam` execution. Mechanism traced: Elixir `for {K,V} <- Map`
-  does NOT use the `K := V <- Map` map-generator opcode; it lowers to
-  `Elixir.Enum.reduce/3`, which for a plain map calls
-  **`maps:fold(Fun, Acc, Map)`** with `Fun(K, V, Acc)` (verified via
-  `beam_disasm` of `Elixir.Enum.beam`, label 623 -> `call_ext
-  maps:fold/3`). DREAM runs `maps.beam`'s `fold/3` body via the
-  iterator protocol (`iterator/1` + `next/1` + `fold_1/4`, native
-  `erts_internal:map_next/3`). Drove the EXACT shapes through DREAM
-  (the `dreamvm` Vm loading the real Elixir+stdlib `.beam`): `for
-  {k,v} <- Map`, `for {replica,:down} <- replicas, do: replica`, and
-  the struct form `down_replicas(%State{replicas: replicas})` -- over
-  both flatmap (3 entries) and HamtMap (40 entries) reps, with 2-tuple
-  keys. ALL match OTP 29.0.1 exactly: pairs come out as `{Key,Value}`,
-  the down-filter yields the down KEYS. **The maps/interp enumeration
-  is correct; it is NOT the down_replicas defect.** Locked in by the
-  committed `map_enum_tuplekey` real-`.beam` fixture (5 oracle entries,
-  every enumeration lowering, green default + `unsafe-arena`). The
-  live crash means `down_replicas/1` receives a bare `{node,vsn}`
-  where a `%State{}` is expected -- i.e. the State struct is corrupted
-  / mis-passed UPSTREAM (Tracker merge/clock/delta logic, or dist
-  term decode of a received `replicas` map). REROUTE the
-  investigation off the maps lane: trace the actual caller arg with
-  `DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard` (or instrument
-  the heartbeat) to find where a replica name is substituted for the
-  State at a `down_replicas(state)` call site. Repro:
-  `MODE=fanout CLIENTS=2 BUMPS=4` with the publish settle raised above
-  1500ms, or `MODE=presence`. The C4 flip / X-reg work is unrelated.
+- **`Phoenix.Tracker.State.down_replicas/1` crash -- ROOT-CAUSED + FIXED
+  (tail-HO-BIF cross-module closure dispatch bug, `dreamvm-interp`).**
+  Full diagnosis in `docs/process/tracker-presence-investigation-2026-06-14.md`.
+  Surfaced by the presence load rig (`scripts/perf-phoenix-liveview-load.sh`,
+  `MODE=presence`): once 2+ presences are tracked, the Tracker heartbeat
+  raised `FunctionClauseError in Phoenix.Tracker.State.down_replicas/1` with
+  `{nonode@nohost, vsn}` as the arg. The maps-enumeration hypothesis was
+  correctly refuted earlier (the `map_enum_tuplekey` fixture proves DREAM's
+  `for {k,v} <- Map` / `maps:fold` enumeration matches OTP). The arg was NOT a
+  corrupted State either: Phoenix builds the State with
+  `State.new(Replica.ref(replica), _)`, so `state.replica` is legitimately a
+  `{node, vsn}` tuple -- the WRONG CODE ran and was handed the State's
+  `replica` field. The reported stack (`do_push -> Clock."-inlined-__info__/1-"
+  -> clocks/1 -> down_replicas/1`) is internally impossible (`do_push` calls
+  `State.merge_deltas/2`, not `clocks/1`), which was the tell. **Root cause:**
+  `merge_deltas/2` tail-calls `Clock.lowerbound/2` /`upperbound/2`, whose body
+  is `Map.merge(c1, c2, fun)` -- a TAIL call (`call_ext_only`) into the HO BIF
+  `maps:merge_with/3` with a closure DEFINED IN `Clock`. DREAM's tail-HO-BIF
+  path (`ho_tail_apply_fun_call`) restored `cur_module` to the caller before
+  returning `InterpError::ApplyFunRequested`, and the generic `Err(e)` arm in
+  `Dispatcher::run` then clobbered the `dispatch_module` that
+  `setup_closure_entry` had set to the closure's module. The next slot decoded
+  the closure body's `ip` against the wrong module -> garbage / interpreter
+  fault (`InstructionPointerOutOfRange`). Enum.reduce/`maps:fold`-based HO BIFs
+  were unaffected (regular CallFun dispatch, not the `setup_closure_entry` trap
+  path); only `merge_with`/`intersect_with`/fun-`iterator/2` use the trap path,
+  and only the tail form clobbered. **Fix:** one match arm in
+  `crates/dreamvm-interp/src/lib.rs` `Dispatcher::run` -- return
+  `ApplyFunRequested` without overwriting `dispatch_module` (already set by
+  `setup_closure_entry`). **Repro/regression:** minimal 2-module fixtures
+  `cross_module_ho_fun_{caller,callee}` + `crates/dreamvm/tests/
+  cross_module_ho_fun.rs` (fails-before-fix verified). Rig `MODE=presence` now
+  PASSES (errors DREAM=0, was 14). The C4 flip / X-reg work is unrelated.
 
 ## Compat-binary tree
 

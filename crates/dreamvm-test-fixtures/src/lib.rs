@@ -98,6 +98,16 @@ static CROSS_MODULE_TRY_CALLER_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_try_caller.beam");
 static CROSS_MODULE_TRY_CALLEE_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_try_callee.beam");
+// `cross_module_ho_fun_caller` calls `cross_module_ho_fun_callee:min_clock/2`,
+// whose body tail-calls a higher-order BIF (`maps:merge_with/3`) with a
+// closure defined in the CALLEE module. Regression fixture for the
+// tail-HO-BIF cross-module closure dispatch bug: the closure resume must run
+// against the callee's instruction stream, not the caller's. Before the fix
+// it returned garbage or faulted the interpreter (ip-out-of-range).
+static CROSS_MODULE_HO_FUN_CALLER_BEAM: &[u8] =
+    include_bytes!("../fixtures/cross_module_ho_fun_caller.beam");
+static CROSS_MODULE_HO_FUN_CALLEE_BEAM: &[u8] =
+    include_bytes!("../fixtures/cross_module_ho_fun_callee.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
 // erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
@@ -1067,6 +1077,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
         "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
+        "cross_module_ho_fun_caller" => CROSS_MODULE_HO_FUN_CALLER_BEAM,
+        "cross_module_ho_fun_callee" => CROSS_MODULE_HO_FUN_CALLEE_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
@@ -1429,6 +1441,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "cons_ops_test",
         "conv_bif_oracle",
+        "cross_module_ho_fun_callee",
+        "cross_module_ho_fun_caller",
         "cross_module_try_callee",
         "cross_module_try_caller",
         "ct_util_probe",

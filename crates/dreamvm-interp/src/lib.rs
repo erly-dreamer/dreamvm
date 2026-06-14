@@ -6876,6 +6876,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                 }
+                // `ApplyFunRequested` already had `dispatch_module` set to the
+                // CLOSURE's defining module by `setup_closure_entry`; the next
+                // slot's `Dispatcher::new` takes that as `cur_module` and decodes
+                // the closure body's `ip` against it. The generic "save cur_module
+                // as the resume module" below would clobber it -- and for a HO BIF
+                // reached via a TAIL call (`ho_tail_apply_fun_call`), `cur_module`
+                // was just restored to the *caller's* module, so the save would
+                // resume the closure body against the wrong module's instruction
+                // stream (out-of-range ip / wrong function). Leave the
+                // setup_closure_entry-set `dispatch_module` intact.
+                Err(e @ InterpError::ApplyFunRequested { .. }) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                     return Err(e);
