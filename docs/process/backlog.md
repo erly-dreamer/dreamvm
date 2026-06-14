@@ -1334,16 +1334,27 @@ direction already settled.
 
 ### Test-infra + oracle discipline (ADR 0008)
 
-- **Oracle regenerator project.** Make `gen-bif-oracle` /
-  `gen-interp-oracle` / `gen-exception-oracle` FULL regenerators driving
-  OTP over the entire committed input set (matching `gen-asn1-oracle`),
-  tag genuinely-non-reproducible entries (e.g. distribution handshake
-  nonces) with the `curated = true` + `curated_reason` carve-out
-  formalized in ADR 0008's Amendments, and retro-tag the existing jiffy /
-  distribution curated entries. Also folds in `xtask gen-jiffy-oracle`
-  (reads a hardcoded list, not the committed TOML; clones unpinned
-  upstream jiffy) and the lists/maps HO oracle drivers (inert `args=[]`
-  rows; need an interp-driven harness to run an HO BIF end-to-end).
+- **Oracle regenerator project (PARTIAL -- exception done).** Make the
+  remaining Required-tier generators FULL regenerators driving OTP over
+  the entire committed input set (matching `gen-asn1-oracle`), with the
+  `curated = true` + `curated_reason` carve-out from ADR 0008's
+  Amendments for genuinely-non-reproducible entries.
+  - DONE: `gen-exception-oracle` is now a full regenerator -- drives
+    `erl -noshell` try/catch over all 10 scenarios and rewrites
+    `exception_oracle.toml` from OTP's exact `~p` output (byte-stable
+    verify wired into `gen-all-oracles`). The `curated` carve-out
+    mechanism is implemented in `crates/xtask/src/oracle/exception.rs`
+    (the `Scenario.curated` field) and is the template for the rest.
+  - REMAINING: convert `gen-bif-oracle` and `gen-interp-oracle` (still
+    spot-check shape -- drive OTP over their BIF-call / interpreted-
+    fixture input sets and rewrite the TOMLs). Retro-tag the existing
+    jiffy / distribution curated entries with `curated = true` +
+    `curated_reason`. Fold in `gen-jiffy-oracle` (reads a hardcoded
+    list, not the committed TOML; clones unpinned upstream jiffy) and
+    the lists/maps HO oracle drivers (inert `args=[]` rows; need an
+    interp-driven harness to run an HO BIF end-to-end). The xtask oracle
+    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
+    regenerator-vs-spot-check inventory.
 - **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
   `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
   placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +

@@ -47,7 +47,11 @@
 //!                             10 exception scenarios: badarg / badarith /
 //!                             badmatch / function_clause / case_clause /
 //!                             if_clause / undef / badfun / badarity /
-//!                             system_limit; see ADR 0008)
+//!                             system_limit. `gen-exception-oracle` fully
+//!                             regenerates from OTP; the aggregate sweep here
+//!                             runs it in verify-only mode -- regenerate-in-
+//!                             memory + byte-compare, no write -- so it never
+//!                             dirties the worktree. See ADR 0008)
 //!
 //! Conditionally-live oracles (require external build; skip gracefully when unavailable):
 //!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; jiffy is a
@@ -64,10 +68,10 @@
 
 use super::{
     gen_application_oracle, gen_bif_oracle, gen_code_server_oracle, gen_counters_oracle,
-    gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle, gen_interp_oracle,
-    gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle, gen_interp_oracle, gen_jiffy_oracle,
+    gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
     gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
-    verify_asn1_oracle,
+    verify_asn1_oracle, verify_exception_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -129,10 +133,13 @@ pub fn gen_all_oracles() -> Result<(), String> {
             gen_application_oracle,
         ),
         ("gen-logger-oracle", "dreamvm-logging", gen_logger_oracle),
+        // verify-only: regenerates in memory from OTP and compares byte-for-byte,
+        // never writes, so the aggregate sweep does not dirty the worktree.
+        // `gen-exception-oracle` remains the real (writing) regenerator.
         (
             "gen-exception-oracle",
             "dreamvm-error",
-            gen_exception_oracle,
+            verify_exception_oracle,
         ),
         // gen-jiffy-oracle: conditionally-live; skips gracefully when build
         // toolchain (git + cc) is unavailable. Included here so it surfaces in

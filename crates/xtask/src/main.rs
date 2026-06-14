@@ -57,10 +57,14 @@
 //!   `TEST_ERL_SNAME`).
 //! - `gen-zlib-oracle`    -- spot-check the committed zlib:* oracle against the
 //!   pinned OTP. Verifies compress/uncompress, gzip/gunzip, zip/unzip outputs.
-//! - `gen-exception-oracle` -- spot-check the committed exception oracle against
-//!   the pinned OTP. Verifies the reason term and class for all ten known
-//!   exception-raising scenarios (badarg, badarith, badmatch, function_clause,
-//!   case_clause, if_clause, undef, badfun, badarity, system_limit). See ADR 0008.
+//! - `gen-exception-oracle` -- fully regenerate the committed exception oracle
+//!   from the pinned OTP (matching `gen-asn1-oracle`): each entry's reason is
+//!   captured from `try <expr> catch Class:R -> io:format("~p~n",[R]) end`, so
+//!   the committed value is OTP's actual output, not a transcription. Covers all
+//!   ten exception-raising scenarios (badarg, badarith, badmatch,
+//!   function_clause, case_clause, if_clause, undef, badfun, badarity,
+//!   system_limit). The `gen-all-oracles` sweep runs it in verify-only mode
+//!   (regenerate-in-memory + byte-compare, no write). See ADR 0008.
 //! - `gen-trace-oracle`   -- the systematized ADR-0008 trace differential
 //!   (observability O7). Runs a curated set of trace scenarios (call / return /
 //!   message / procs / timestamp variants / dbg-smoke) under the pinned OTP via

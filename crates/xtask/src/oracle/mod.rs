@@ -1,9 +1,51 @@
-//! Oracle subcommands: spot-check committed oracles against the pinned OTP.
+//! Oracle subcommands: regenerate / spot-check committed oracles against the
+//! pinned OTP.
 //!
 //! Each oracle generator lives in its own module. Helpers that are genuinely
 //! shared across generators live here so per-module code stays minimal.
 //!
-//! See ADR 0008 for the oracle curation policy.
+//! See ADR 0008 (and its "Generator must regenerate" amendment) for the oracle
+//! curation policy.
+//!
+//! # Regenerator inventory + reproducibility state
+//!
+//! The ADR 0008 amendment requires every Required-tier oracle to have a *full
+//! regenerator*: `gen-<name>-oracle` drives the pinned OTP over the entire
+//! committed input set and rewrites the oracle from OTP's actual output, with a
+//! narrow `curated = true` carve-out for genuinely-non-reproducible entries.
+//!
+//! Migration to that shape is in progress. Current state:
+//!
+//! Full regenerators (write the oracle from OTP output; verify mode compares
+//! byte-for-byte and is what `gen-all-oracles` runs):
+//!   - `gen-asn1-oracle`      (asn1_ber_oracle.toml) -- drives asn1rt_nif.
+//!   - `gen-exception-oracle` (exception_oracle.toml) -- drives `erl -noshell`
+//!     try/catch over all 10 scenarios; reasons are OTP's exact `~p` output.
+//!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
+//!     tracer-message sequence via an embedded escript (audited regeneration).
+//!
+//! Spot-check generators (drive OTP over a representative subset to confirm the
+//! pinned toolchain still produces the committed shapes, but do NOT rewrite the
+//! file -- the per-entry values remain hand-captured with OTP citations):
+//!   bif, interp, crypto, lists, maps, zlib, counters, process, mailbox, gc,
+//!   persistent_term, code_server, ets, pg, application, logger, jiffy.
+//!
+//!   `gen-bif-oracle`, `gen-interp-oracle` are the two Required-tier generators
+//!   still on the spot-check shape; converting them to full regenerators
+//!   (driving OTP over their fixture / BIF-call input sets) is the remaining
+//!   half of the "Oracle regenerator project" backlog item. `gen-jiffy-oracle`
+//!   additionally reads a hardcoded list rather than the committed TOML and
+//!   clones unpinned upstream jiffy -- folding it into the committed input set
+//!   plus a curated tag for its 6 documented divergences is tracked there too.
+//!
+//! Hand-curated (no spot-check generator; conformance via integration tests):
+//!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
+//!     nonces are non-reproducible (the canonical `curated` carve-out case).
+//!
+//! When converting a spot-check generator to a full regenerator, follow the
+//! asn1 / exception shape: a `build_<name>_oracle_toml` that drives OTP and
+//! renders the TOML in memory, a writing `gen_*` wrapper, and a read-only
+//! `verify_*` wrapper that `gen-all-oracles` calls so the sweep stays clean.
 
 mod all;
 mod application;
@@ -39,6 +81,7 @@ pub use crypto::gen_crypto_oracle;
 pub use distribution::gen_distribution_oracle;
 pub use ets::gen_ets_oracle;
 pub use exception::gen_exception_oracle;
+pub(crate) use exception::verify_exception_oracle;
 pub use gc::gen_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub use jiffy::gen_jiffy_oracle;
