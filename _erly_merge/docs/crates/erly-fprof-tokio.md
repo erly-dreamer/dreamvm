@@ -143,8 +143,8 @@ pub enum FprofTokioClientError {
 is 30 s (not 5 s); the longer budget covers the profile step, which reads
 potentially large trace files on the remote. For `sample`, the sleep leg uses
 `FPROF_RPC_TIMEOUT + duration` (window-aware timeout). The `with_adapter`
-constructor does not override the default; it keeps the `AsyncClient` default
-of 5 s unless the caller calls `set_rpc_timeout`.
+constructor sets the same 30 s fprof timeout as `connect`; callers can still
+override it with `set_rpc_timeout`.
 
 `DriverGone` is the async-only variant: the async driver task exited
 unexpectedly while the call was in flight. Not present on the blocking sibling.
@@ -180,6 +180,9 @@ until the reply arrives. Bounded by `FPROF_RPC_TIMEOUT`; returns
   `trace_stop` + `profile_file`.
 - `connect` (gleader bootstrap + `AsyncClient::spawn`), `with_adapter`
   (ADR-0024), `peer`, `close`, `probe`.
+- Async receiver shape: read/query methods, including `probe`, take `&self`
+  and await the shared async driver; timeout configuration remains `&mut self`
+  to match the workspace `AsyncClient` convention.
 - `DEFAULT_TRACE_FILE` and `FPROF_RPC_TIMEOUT` constants exported.
 - Re-exports listed above present.
 - Test files `tests/bootstrap_timeout.rs` and

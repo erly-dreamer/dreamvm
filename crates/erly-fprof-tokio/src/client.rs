@@ -268,6 +268,20 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected client-side.
     /// `filename` must not be empty.
+    ///
+    /// **Error handling.** Failures in step 1 (`trace_start`) split by kind:
+    ///
+    /// - A transport error from `run_rpc` (driver gone, RPC timeout, adapter
+    ///   failure, node down) means the RPC did not complete, so no cleanup is
+    ///   attempted and the error propagates immediately.
+    /// - A reply-shape error means the remote may have started tracing despite
+    ///   the malformed reply. `trace_stop` is attempted defensively before the
+    ///   step-1 error is returned. If cleanup also fails, the original step-1
+    ///   error is what the caller sees.
+    ///
+    /// If `trace_start` succeeds and the sleep, stop, or profile step fails,
+    /// `trace_stop` is attempted before returning that leg error. If both the
+    /// leg error and cleanup fail, the leg error is returned.
     // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
     // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
     // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
@@ -363,6 +377,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 /// On elapse a [`FprofTokioClientError::RpcTimeout`] is returned. Dropping
 /// the inner future on timeout is safe -- it owns `adapter`/`rpc` locally
 /// via `&mut` borrows, so cancellation leaves no half-built client state.
+///
+/// If `whereis(user)` returns the atom `undefined` (for example an embedded
+/// BEAM without the standard IO stack), the default gleader remains unset and
+/// the legacy `self_pid` behavior applies. In that environment the documented
+/// fprof IO hang remains unavoidable without a real local IO server.
 #[doc(hidden)]
 pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
     adapter: &mut A,
