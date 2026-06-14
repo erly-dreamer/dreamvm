@@ -3003,7 +3003,7 @@ impl NodeCore {
                     &handle.peer,
                     &handle.to,
                     handle.request_id,
-                    SpawnResponse::default_refused(),
+                    SpawnResponse::refused_system_limit(),
                     handle.link,
                     handle.monitor,
                 );

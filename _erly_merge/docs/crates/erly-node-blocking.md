@@ -190,8 +190,8 @@ ecosystem follows their lead):
     fails with `SYSTEM_LIMIT` (process table full, etc.).
     This is the closest match for a node that *chooses* not
     to spawn -- we are saying "we hit a self-imposed limit."
-    erly-node-blocking's default refuse atom
-    (`SpawnResponse::default_refused()`) is `system_limit` for
+    erly-node-blocking's convenience refuse atom
+    (`SpawnResponse::refused_system_limit()`) is `system_limit` for
     this alignment.
   - `argument_list_decode_failure` (preloaded
     `erts_internal:dist_spawn_init/1` line 1065) when the
@@ -947,7 +947,7 @@ pub enum SpawnResponse {
     /// SPAWN_REPLY with the pid plus appropriate flags.
     Accepted { pid: Pid },
     /// Refused: reply with this error reason atom. The
-    /// OTP-aligned default (`SpawnResponse::default_refused()`)
+    /// OTP-aligned convenience (`SpawnResponse::refused_system_limit()`)
     /// is `atom("system_limit")` -- "we hit a self-imposed
     /// limit." Other OTP-canonical atoms are `badopt` and
     /// `argument_list_decode_failure`; consumers may also supply
@@ -958,8 +958,14 @@ pub enum SpawnResponse {
 }
 
 impl SpawnResponse {
+    /// `SpawnResponse::Accepted { pid }`.
+    pub fn accepted(pid: Pid) -> SpawnResponse;
+
+    /// `SpawnResponse::Refused { reason }`.
+    pub fn refused(reason: Atom) -> SpawnResponse;
+
     /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
-    pub fn default_refused() -> SpawnResponse;
+    pub fn refused_system_limit() -> SpawnResponse;
 }
 
 // The node stashes a `pub(crate) SpawnRequestHandle` (peer name,
@@ -2714,8 +2720,8 @@ are tempting:
   node that wants to be a real peer for a cooperating cluster
   replies `Accepted`; a node that wants to be visible but inert (a
   forensic probe, an observability agent that should not run
-  peer-supplied code) replies `Refused` (the convenience
-  `SpawnResponse::default_refused()` is `system_limit`, the
+  peer-supplied code) replies `Refused` (the named convenience
+  `SpawnResponse::refused_system_limit()` is `system_limit`, the
   OTP-canonical atom emitted on the same wire path at
   `dist.c:3003` when the runtime cannot spawn -- "we hit a
   self-imposed limit" is the closest honest framing for a

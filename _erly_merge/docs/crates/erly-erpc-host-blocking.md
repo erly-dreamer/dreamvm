@@ -52,13 +52,15 @@ stable across the supported range.
   On a `SubstrateEvent::SpawnRequest`:
   - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
     the request args); a non-erpc MFA or malformed args is refused via
-    `reply_spawn_request(&request.ref_, &request.from, SpawnResponse::default_refused())`
+    `reply_spawn_request(&request.ref_, &request.from,
+    SpawnResponse::refused_system_limit())`
     (the `&request.from` requester is OTP's `DOP_SPAWN_REPLY` `To`).
   - Else allocates `substrate.local_pid()`, enqueues the work to the pool
-    FIRST, and only then replies `Accepted { pid }`. If the pool is shut down
-    the enqueue fails, so it replies `Refused` instead (the erpc caller fails
-    fast via `{spawn_reply, ReqId, error, Reason}` rather than monitoring a
-    process that never emits a DOWN) and surfaces `ErpcEvent::PoolShutdown`.
+    FIRST, and only then replies `SpawnResponse::accepted(pid)`. If the pool
+    is shut down the enqueue fails, so it replies `Refused` instead (the erpc
+    caller fails fast via `{spawn_reply, ReqId, error, Reason}` rather than
+    monitoring a process that never emits a DOWN) and surfaces
+    `ErpcEvent::PoolShutdown`.
   - There is no shared pending map: the decode + decide + reply all happen in
     one place (the event model removed the `Arc<Mutex<SharedState>>` the old
     synchronous handler shared with the drive loop).

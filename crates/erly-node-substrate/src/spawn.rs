@@ -241,10 +241,19 @@ pub enum SpawnResponse {
 }
 
 impl SpawnResponse {
-    /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
-    pub fn default_refused() -> SpawnResponse {
-        let reason = Atom::from_utf8(b"system_limit").expect("system_limit is valid UTF-8");
+    /// `SpawnResponse::Accepted { pid }`.
+    pub fn accepted(pid: Pid) -> SpawnResponse {
+        SpawnResponse::Accepted { pid }
+    }
+
+    /// `SpawnResponse::Refused { reason }`.
+    pub fn refused(reason: Atom) -> SpawnResponse {
         SpawnResponse::Refused { reason }
+    }
+
+    /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
+    pub fn refused_system_limit() -> SpawnResponse {
+        SpawnResponse::refused(Atom::known("system_limit"))
     }
 }
 

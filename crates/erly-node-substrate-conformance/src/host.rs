@@ -198,7 +198,7 @@ impl<S: NodeSubstrate> EchoHost<S> {
                 substrate.reply_spawn_request(
                     &request.ref_,
                     &request.from,
-                    SpawnResponse::Accepted { pid },
+                    SpawnResponse::accepted(pid),
                 )?;
                 self.observations
                     .push(EchoObservation::SpawnRequestReplied { accepted: true });

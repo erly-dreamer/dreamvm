@@ -230,7 +230,7 @@ async fn reply_spawn_request_for_unknown_ref_is_noop_ok() {
         &mut sub,
         &unknown_ref,
         &requester,
-        erly_node_substrate::SpawnResponse::default_refused(),
+        erly_node_substrate::SpawnResponse::refused_system_limit(),
     )
     .expect("reply to unknown ref must be a no-op Ok");
 }

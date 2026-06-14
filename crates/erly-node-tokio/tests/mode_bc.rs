@@ -241,7 +241,10 @@ async fn mode_b_spawn_request_consumer_replies_via_reply_spawn_request() {
         NodeEvent::SpawnRequest { request } => {
             let ref_ = request.ref_.clone();
             server
-                .reply_spawn_request(&ref_, erly_node_tokio::SpawnResponse::default_refused())
+                .reply_spawn_request(
+                    &ref_,
+                    erly_node_tokio::SpawnResponse::refused_system_limit(),
+                )
                 .await
                 .expect("reply_spawn_request");
         }

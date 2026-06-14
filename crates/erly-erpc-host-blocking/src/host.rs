@@ -250,7 +250,7 @@ impl ErpcHost {
                     .reply_spawn_request(
                         &request.ref_,
                         &request.from,
-                        SpawnResponse::Refused { reason },
+                        SpawnResponse::refused(reason),
                     )
                     .map_err(ErpcHostError::Substrate)?;
                 return Ok(());
@@ -273,17 +273,13 @@ impl ErpcHost {
                 .reply_spawn_request(
                     &request.ref_,
                     &request.from,
-                    SpawnResponse::default_refused(),
+                    SpawnResponse::refused_system_limit(),
                 )
                 .map_err(ErpcHostError::Substrate)?;
             events.push(ErpcEvent::PoolShutdown);
         } else {
             substrate
-                .reply_spawn_request(
-                    &request.ref_,
-                    &request.from,
-                    SpawnResponse::Accepted { pid },
-                )
+                .reply_spawn_request(&request.ref_, &request.from, SpawnResponse::accepted(pid))
                 .map_err(ErpcHostError::Substrate)?;
         }
         Ok(())

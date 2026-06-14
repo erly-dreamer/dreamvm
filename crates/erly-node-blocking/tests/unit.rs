@@ -11,7 +11,7 @@
 //! - `NamedProcessRegistry`: register / whereis / unregister round trip;
 //!   duplicate-registration error carries existing pid; unregister-absent errors;
 //!   `registered_names` is sorted.
-//! - `SpawnResponse::default_refused`: reason atom is `system_limit`.
+//! - `SpawnResponse::refused_system_limit`: reason atom is `system_limit`.
 //! - `NodeError::PidNotLocal`: construction carries the foreign pid.
 //! - `Node::start_no_epmd`: binds a real listener; `listen_addr` returns the
 //!   bound port (non-zero for port-0 bind).
@@ -340,8 +340,8 @@ fn named_registry_registered_names_sorted() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn spawn_response_default_refused_is_system_limit() {
-    let resp = SpawnResponse::default_refused();
+fn spawn_response_refused_system_limit_is_system_limit() {
+    let resp = SpawnResponse::refused_system_limit();
     match resp {
         SpawnResponse::Refused { reason } => {
             assert_eq!(reason.as_str(), "system_limit");

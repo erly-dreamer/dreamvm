@@ -548,7 +548,7 @@ fn outbound_reg_send_delivers_to_otp() {
 }
 
 /// SPAWN_REQUEST round-trip: fixture issues `erlang:spawn/4` targeting
-/// erly-node-blocking; the drive loop replies `default_refused` (`system_limit`)
+/// erly-node-blocking; the drive loop replies `refused_system_limit` (`system_limit`)
 /// to the surfaced `NodeEvent::SpawnRequest`; the OTP side observes the
 /// expected error.
 #[test]
@@ -636,7 +636,7 @@ run() ->
     .expect("spawn RPC failed");
 
     // Drive the node: it surfaces the inbound SPAWN_REQUEST as a
-    // `NodeEvent::SpawnRequest`, and we reply `default_refused` (`system_limit`)
+    // `NodeEvent::SpawnRequest`, and we reply `refused_system_limit` (`system_limit`)
     // by ref so the SPAWN_REPLY reaches the fixture.
     let mut refused = false;
     let drive_deadline = Instant::now() + Duration::from_secs(10);
@@ -648,7 +648,7 @@ run() ->
             }
         }
         for req_ref in to_refuse {
-            node.reply_spawn_request(&req_ref, SpawnResponse::default_refused())
+            node.reply_spawn_request(&req_ref, SpawnResponse::refused_system_limit())
                 .expect("reply_spawn_request");
             refused = true;
         }

@@ -87,7 +87,7 @@ pub struct NodeConfig {
     /// `spawn_request`.
     ///
     /// When `Some(d)`, each poll sweeps the stash and auto-refuses any entry
-    /// older than `d` with `SpawnResponse::default_refused()` (reason atom
+    /// older than `d` with `SpawnResponse::refused_system_limit()` (reason atom
     /// `system_limit`). The sweep runs at most once per `d/4` to avoid
     /// iterating the stash on every tight-loop poll cycle. Set `d` to a value
     /// shorter than the peer's own `?DIST_SPAWN_REQUEST_TIMEOUT` (~5 s default

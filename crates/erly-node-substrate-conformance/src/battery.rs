@@ -880,7 +880,7 @@ pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
         .spawn_local(SpawnOptions::default())
         .expect("spawn for spawn reply");
     assert!(
-        s.reply_spawn_request(&request_ref, &requester, SpawnResponse::Accepted { pid })
+        s.reply_spawn_request(&request_ref, &requester, SpawnResponse::accepted(pid))
             .is_ok(),
         "reply_spawn_request(Accepted) must return Ok even for an unknown ref \
          (no pending stash entry -- no-op, not an error)"
@@ -890,7 +890,7 @@ pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let request_ref2 = s.local_ref();
     let reason = Atom::known("system_limit");
     assert!(
-        s.reply_spawn_request(&request_ref2, &requester, SpawnResponse::Refused { reason })
+        s.reply_spawn_request(&request_ref2, &requester, SpawnResponse::refused(reason))
             .is_ok(),
         "reply_spawn_request(Refused) must return Ok even for an unknown ref"
     );

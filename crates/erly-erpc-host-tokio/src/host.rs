@@ -241,7 +241,7 @@ impl ErpcHost {
                     .reply_spawn_request(
                         &request.ref_,
                         &request.from,
-                        SpawnResponse::Refused { reason },
+                        SpawnResponse::refused(reason),
                     )
                     .map_err(ErpcHostError::Substrate)?;
                 return Ok(());
@@ -276,11 +276,7 @@ impl ErpcHost {
         });
 
         substrate
-            .reply_spawn_request(
-                &request.ref_,
-                &request.from,
-                SpawnResponse::Accepted { pid },
-            )
+            .reply_spawn_request(&request.ref_, &request.from, SpawnResponse::accepted(pid))
             .map_err(ErpcHostError::Substrate)?;
 
         Ok(())

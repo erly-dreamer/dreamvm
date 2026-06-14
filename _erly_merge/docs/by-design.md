@@ -1094,10 +1094,10 @@ would require implementing the lock-and-resolve consensus
 protocol, which is out of scope. Documented in
 `docs/crates/erly-node-blocking.md` Notes on design choices.
 
-## Why does `SpawnResponse::default_refused()` refuse with `system_limit`?
+## Why does `SpawnResponse::refused_system_limit()` refuse with `system_limit`?
 
 When a host refuses a SPAWN_REQUEST via
-`SpawnResponse::default_refused()` (e.g. the erpc host on a non-erpc MFA, or
+`SpawnResponse::refused_system_limit()` (e.g. the erpc host on a non-erpc MFA, or
 a pool-shutdown refuse), why does it return `system_limit` and not the more
 familiar `noproc`? (Pre-ADR-0035 this was the blocking node's default
 `SpawnHandler`; the synchronous handler is gone, but the refuse atom and its
