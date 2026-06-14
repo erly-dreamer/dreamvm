@@ -336,7 +336,30 @@ B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
 **DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP).** *Oracle (ADR 0008):*
+summary + exit code match OTP). [IN PROGRESS 2026-06-14 cont'd -- CT now
+boots its full framework tree; blocked on B-CT-GL + B-CT-TRAP, see
+`backlog.md` §10.]** Empirical state: `dream ct_run -dir suites -suite
+trivial_SUITE -logdir <d> -no_auto_compile` boots distributed (B-DIST
+done), clears the AC `unset_env` call (B-CT-AC done) and the
+`io_lib:format("~4.10.0B",...)` timestamp path (B-CT-IOLIB done via
+`integer_to_list/2`), and brings up the **entire CT framework server
+tree** (`ct_util_server`, `ct_event`, `ct_config_server`,
+`ct_default_gl`, `ct_logs`, `test_server_io`, `cth_log_redirect`, the
+log `file_io_server` fds) -- then deadlocks before any testcase runs:
+the boot-MFA process's `group_leader()` is **self, not the registered
+`user`** io server, so CT's first `io:format` posts an `io_request` to a
+non-io-server process that never replies; the io caller goes
+`TrapWaiting`, the tree parks, the run queue drains, and the executor
+reports `run queue drained while boot driver still alive`. The C BEAM
+oracle for this exact suite IS captured: `ct:run_test/1` ->
+`{2,2,{0,0}}` with the full logdir tree (index.html, all_runs.html,
+per-suite ctlog.html, ct_default.css + jquery, totals.info), exit 0 for
+the programmatic API (the `ct_run` CLI exit-code contract is `1` for the
+failed cases). DT-CT-2 completes once B-CT-GL (boot-MFA GL ->`user`) and
+B-CT-TRAP (top-level tail-call BIF trap) land -- both sibling-crate
+(sched/interp/process), not launcher.
+
+*Oracle (ADR 0008):*
 1. Author a minimal `trivial_SUITE.erl` with `all/0 -> [pass_case,
    fail_case].`, `pass_case(_) -> ok.`, `fail_case(_) -> ?assertEqual(1,2)`
    (or a bare `1 = 2` match fail). Compile it on **C BEAM** OTP 29.0.1 to

@@ -2176,11 +2176,24 @@ C BEAM and run both ways:
   per-suite ctlog.html, ct_default.css + jquery assets, totals.info).
   Exit 0 (the programmatic API; the `ct_run` exit-code contract is
   `1` for failed cases via `halt(ExitStatus)`).
-- **DREAM:** the launcher fires, flags reach `init:get_arguments/0`,
-  `ct_run`/`common_test` modules auto-load, **distribution now boots via
-  DREAM's native dist** (B-DIST RESOLVED, below), and
-  `Common Test v1.31 starting` prints -- CT then hits a NEW downstream
-  blocker, B-CT-AC below.
+- **DREAM (2026-06-14 cont'd):** the launcher fires, flags reach
+  `init:get_arguments/0`, `ct_run`/`common_test` modules auto-load,
+  **distribution boots via DREAM's native dist** (B-DIST RESOLVED),
+  `Common Test v1.31 starting` prints, the AC `unset_env` call returns
+  (B-CT-AC RESOLVED, below), `io_lib:format("~4.10.0B",...)` returns
+  `"2026"` (B-CT-IOLIB RESOLVED, below), and CT brings up its **whole
+  framework server tree** -- `ct_util_server`, `ct_event`,
+  `ct_config_server`, `ct_default_gl`, `ct_logs`, `test_server_io`,
+  `cth_log_redirect`, the two `file_io_server` log fds -- before
+  deadlocking at the *next* blocker, **B-CT-GL** (the boot-MFA process's
+  group leader is self, not `user`, so the first `io:format` in CT's
+  spawned runner tree posts an `io_request` to a process that is not an
+  io server and never gets a reply). The previously-named "B-RUN-DRAIN"
+  wedge IS this deadlock's symptom on the CT path: once every CT process
+  is parked waiting on an io reply that never arrives, the run queue
+  drains and the boot executor reports "run queue drained while boot
+  driver still alive". See **B-CT-GL** below. This is the current CT
+  gate.
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
@@ -2217,34 +2230,76 @@ C BEAM and run both ways:
   `@`-qualified). 3 new unit tests (`configure_init_args_withholds_*` /
   `_keeps_sname_*`) cover the init-arg withholding. See
   `docs/crates/dreamvm-cli.md` **## erl-mode native distribution (B-DIST)**.
-- **B-CT-AC (NEW, surfaced past B-DIST; crate: `dreamvm-sched`/interp
-  application_controller).** With dist up, `ct_run` boots distributed,
-  `ct_run:script_start/0` runs, `Common Test v1.31 starting` prints, and
-  the Eshell comes up -- then CT crashes with
-  `{timeout,{gen_server,call,[application_controller,{unset_env,common_test,decrypt,[]}]}}`.
-  CT's `script_start` calls `application:unset_env(common_test, decrypt)`,
-  which `gen_server:call`s the `application_controller`; the call times
-  out (5s default). The AC either is not answering `{unset_env, App, Key}`
-  or the call never reaches it in this boot shape. **Repro:**
-  `cd <suitedir> && dream ct_run -dir suites -suite trivial_SUITE -logdir
-  logs -no_auto_compile` (a trivial 1-case suite reproduces it; exit 2,
-  "Test run crashed"). This is the next CT gate -- distinct from the
-  `-run` drain race below and from any dist concern. **This blocker now
-  gates the CT empirical loop** (DT-CT-2..6).
-- **B-RUN-DRAIN (SECONDARY; crate: `dreamvm-cli` boot driver / sched).**
-  Even bypassing dist (non-distributed `erl -boot no_dot_erlang -pa
-  suites -run ctdriver go`, where `ctdriver:go/0` calls
-  `ct:run_test/1`), the kernel boots fully (logger, AC, kernel_sup,
-  code_server, file_server_2, rex, global all up) but the run dies with
-  `run queue drained while boot driver still alive`:
-  `ct:run_test/1` spawns supervised runner processes and the
-  synchronous `-run` boot-driver apply returns/yields before CT's
-  spawned tree completes, draining the run queue with CT procs still
-  Waiting. `-run`/boot-driver completion semantics for a long-running
-  synchronous call that fans out to spawned workers need to keep the
-  scheduler alive until the boot proc truly returns. (Filed as a
-  distinct gap; not the ct_run flow itself, but it blocks any
-  non-distributed CT escape hatch.)
+- **B-CT-AC (RESOLVED 2026-06-14 cont'd; crate: `dreamvm-sched`/interp
+  application_controller).** The `application:unset_env(common_test,
+  decrypt)` -> `gen_server:call(application_controller, {unset_env,...})`
+  no longer times out: the live process snapshot from a current
+  `dream ct_run` run shows `application_controller` up and idle
+  (`status=Waiting mbox=0`) and CT progresses well past `script_start`
+  into the framework-server startup (all of `ct_util_server`,
+  `ct_event`, `ct_config_server`, `ct_logs`, `test_server_io` come up).
+  No `unset_env`/`gen_server,call` timeout appears anywhere in the run.
+  CT now blocks one step further downstream at **B-CT-GL**.
+- **B-CT-IOLIB (RESOLVED 2026-06-14 cont'd; closed by `integer_to_list/2`,
+  commit "fix(bif-erlang): integer_to_list/2 ...").** `ct_logs:
+  log_timestamp/1` does `lists:flatten(io_lib:format("~4.10.0B",[2026]))`
+  through OTP's `io_lib.beam` -> `io_lib_format.beam` (the
+  `~N.P.PadB`-with-pad path). **Verified:** on DREAM via the OTP
+  `io_lib.beam` chain, `io_lib:format("~4.10.0B",[2026])` -> `"2026"`
+  and `io_lib:format("~4.10.0B",[59])` -> `"0059"` -- byte-identical to
+  C BEAM. The `~B` radix/pad path bottoms out in `integer_to_list/2`,
+  which now exists, so the prior `badarg` is gone. (Repro:
+  `dream erl -noshell -pa <d> -run <mod> go` where `<mod>` flattens those
+  two formats; both match the C BEAM oracle.)
+- **B-CT-GL (NEW, the current CT gate; crate: `dreamvm-sched`
+  boot_executor + `dreamvm-process` spawn-GL fallback / interp `user`
+  registration).** The process that runs the boot MFA (`-s`/`-run`, and
+  the `ct_run:script_start` chain underneath the launcher) has its
+  `group_leader()` left as **self** instead of the registered `user`
+  io server. Cascade: `ct_run:script_start1` (and every CT runner it
+  spawns) inherits that self-GL, so its first `io:format`/`io:put_chars`
+  posts an `{io_request, From, Ref, {put_chars,...}}` to the boot-MFA
+  process -- which is parked in its own top-level `receive` (waiting for
+  the test result), is NOT an io server, and never sends `{io_reply,...}`.
+  The io caller goes `TrapWaiting` forever; with the whole CT tree
+  eventually parked, the run queue drains and the boot executor reports
+  `run queue drained while boot driver still alive`. **This is the same
+  wedge previously filed as B-RUN-DRAIN; root cause is now identified as
+  the GL misassignment, not a `-run` drain race.**
+  **Root cause in code:** `dreamvm-process/src/table.rs:1947-1956`
+  inherits the parent's GL but falls back to **the parent's own pid**
+  (`or_else(|| Some(p_pid.clone()))`) when the parent has no GL; and the
+  boot driver process spawned in
+  `dreamvm-sched/src/controllers/boot_executor.rs:277` (via
+  `scheduler.spawn(... SpawnOpts::default())`) has **no GL at all**,
+  so it self-reports and seeds the whole tree with a self-GL.
+  **Fix direction (sibling-owned):** after kernel boot registers `user`
+  (`dreamvm_user_io` -> `register(user, ...)`), set the boot-MFA /
+  boot-driver process's `group_leader` to `whereis(user)` -- exactly as
+  OTP's `init` runs `-s`/`-run` MFAs in a process whose GL is the `user`
+  server. **OTP-verified oracle:** under C BEAM
+  `erl -noshell -pa <d> -run <mod> go` with
+  `go() -> GL = group_leader(), io:format("~p~n",[{GL,
+  process_info(GL,[registered_name]), whereis(user)}])` prints
+  `{<0.70.0>, [{registered_name,user}], <0.70.0>}` -- the boot-MFA GL
+  IS the `user` process. DREAM prints `PARENT_GL=<36.0> self=<36.0>`
+  (GL == self). **Repro:** any `dream erl -noshell -pa <d> -run <mod> go`
+  where the MFA `spawn`s a child that calls `io:format` -- the child's
+  io deadlocks (its GL is the non-io-server boot process). A trivial
+  `gltest:go/0` reproduces it without any of CT.
+- **B-CT-TRAP (NEW, secondary; crate: `dreamvm-interp`).** When a
+  top-level **tail-call** BIF that needs to trap is hit at the top of a
+  process with no return frame (e.g. a spawned `fun` whose body ends in
+  `io:format(...)` as a `CallExtOnly`, which traps for the io_request
+  round-trip), the interp raises
+  `UnsupportedInstruction { opcode: 0, name: "trap_from_top_level_tail_call" }`
+  and the scheduler turns it into a `PANIC` (catch-all at
+  `dreamvm-sched/src/run_loop/mod.rs:2593`). Already documented by
+  `crates/dreamvm/tests/top_level_trapping_tail_call.rs`. This surfaces
+  on the CT runner path too (testcase bodies tail-call into io), so it
+  must be closed alongside B-CT-GL for CT to complete -- fixing B-CT-GL
+  alone removes the io *deadlock* but a tail-call io trap still panics.
+  Source: `crates/dreamvm-interp/src/lib.rs:10436,10452,12598,12748,12765`.
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
   (`ct:run_test([{dir,"suites"},...]), init:stop().`) failed in
@@ -2257,15 +2312,30 @@ C BEAM and run both ways:
 
 The previously-named blocker (Chain A `file_server_2` for the full
 ct_log path) is downstream of CT actually running -- the log/HTML output
-(DT-CT-3, GAP-2) is unreachable until CT gets past B-CT-AC. file_server_2
-IS already installed on the daemon path (observed in the non-dist run
-above as a live `file_server_2` host pid), so the log-write substrate
-is likely ready once CT runs.
+(DT-CT-3, GAP-2) is unreachable until CT runs cases. `file_server_2` and
+the per-log `file_io_server` fds are already up (observed in the current
+run as live host pids), so the log-write substrate is ready once CT
+clears B-CT-GL/B-CT-TRAP.
 
-Trigger: B-DIST is RESOLVED (native dist on the erl-mode `-sname`/`-name`
-boot path). The new gating fix is B-CT-AC (the `application_controller`
-`unset_env` timeout); DT-CT-2 (the MVP differential) runs as soon as a
-distributed `ct_run` gets past it.
+**Gap roadmap (current, ordered):**
+1. **B-CT-GL** (DOMINANT) -- boot-MFA GL must be `user`, not self.
+   `dreamvm-sched` boot_executor + `dreamvm-process` spawn-GL fallback.
+   Closes the io_request deadlock that drains the run queue.
+2. **B-CT-TRAP** (paired) -- top-level tail-call BIF trap must not panic.
+   `dreamvm-interp`. CT testcase bodies tail-call into io; both 1 and 2
+   are required for any io-producing testcase to complete.
+3. With 1+2 closed, **DT-CT-2** (the MVP differential) should run: a
+   prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
+   a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce
+   `{2,2,{0,0}}` + the timestamped logdir tree, matching the captured
+   **C BEAM oracle** (`ct:run_test/1` -> `{2,2,{0,0}}`; index.html,
+   all_runs.html, per-suite ctlog.html, ct_default.css + jquery,
+   totals.info). Then **DT-CT-3** (log/HTML sanity, GAP-2/GAP-3).
+
+Trigger: B-DIST + B-CT-AC + B-CT-IOLIB are RESOLVED. The new gating
+fixes are **B-CT-GL** (boot-MFA group leader) and **B-CT-TRAP**
+(top-level tail-call trap), both sibling-crate (sched/interp/process).
+DT-CT-2 runs as soon as those clear.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

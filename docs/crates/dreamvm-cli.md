@@ -527,9 +527,18 @@ surface is still future work.
     OTP-stock-`net_kernel` dist-boot gap (B-DIST) that previously crashed
     CT before it started is RESOLVED -- `ct_run` now boots distributed via
     DREAM's native dist (see **## erl-mode native distribution (B-DIST)**
-    below) and `Common Test v1.31` starts. CT itself is now blocked one
-    step further downstream (an `application_controller` `unset_env`
-    `gen_server:call` timeout, B-CT-AC) -- see `docs/process/backlog.md` §10.
+    below) and `Common Test v1.31` starts. As of 2026-06-14 (cont'd) CT
+    boots its **whole framework server tree** on DREAM (B-CT-AC's
+    `application_controller` `unset_env` timeout and B-CT-IOLIB's
+    `io_lib:format("~4.10.0B",...)` timestamp path are both RESOLVED).
+    The remaining CT gate is **not** a launcher gap: it is **B-CT-GL**
+    (the boot-MFA process's `group_leader()` is self, not the registered
+    `user` io server, so CT's first `io:format` deadlocks) plus the paired
+    **B-CT-TRAP** (top-level tail-call BIF trap panics) -- both
+    sibling-crate (`dreamvm-sched` boot_executor / `dreamvm-process`
+    spawn-GL / `dreamvm-interp`). See `docs/process/backlog.md` §10 for
+    repros + OTP-verified oracles. The launcher (`ct_run_erl_flags` +
+    flag-rename pass) needs no further work for the MVP.
   - `dialyzer` -- dedicated launcher (`dialyzer_erl_flags`): prepends
     `-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra`.
   - `typer` -- dedicated launcher (`typer_erl_flags`): prepends `-noinput
