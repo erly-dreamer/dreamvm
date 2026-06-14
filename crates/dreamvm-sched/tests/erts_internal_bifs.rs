@@ -7,10 +7,13 @@
 //!
 //! Expected return values per the v0.5 simplification documented in
 //! `dispatch_erts_internal_bif`:
-//! - `prepare`          -> `false` (no old generation to purge)
-//! - `prepare_on_load`  -> `false` (same)
-//! - `abort`            -> `true`  (abort accepted; no state to roll back)
-//! - `complete`         -> `true`  (old generation "deleted"; no-op at v0.5)
+//! Wired to the two-version code-server model (no longer the v0.5 stub):
+//! - `prepare`          -> `has_old_code` (false when there is no old generation)
+//! - `prepare_on_load`  -> same
+//! - `abort`            -> `false` (OTP `am_abort` returns am_false; the old
+//!                          generation is left in place)
+//! - `complete`         -> `true` iff an old generation existed (then removed);
+//!                          `false` when there was none
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,9 +100,11 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 
 /// `erts_internal:purge_module/2` returns the correct atom for each Op.
 ///
-/// The v0.5 simplification:
-/// - `prepare` / `prepare_on_load` -> `false` (nothing to purge)
-/// - `abort` / `complete`          -> `true`  (accepted / done)
+/// Wired to the two-version model; for a never-loaded module (no old
+/// generation) all four ops report `false`:
+/// - `prepare` / `prepare_on_load` -> `false` (no old generation)
+/// - `abort`                       -> `false` (OTP am_abort -> am_false)
+/// - `complete`                    -> `false` (nothing to remove)
 #[test]
 fn erts_internal_purge_module_returns_correct_op_shapes() {
     let Some(erlc) = erlc_path() else {
@@ -146,17 +151,18 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
         "false",
         "purge_module(_, prepare_on_load) must return false at v0.5"
     );
-    // abort -> true
+    // abort -> false (OTP `am_abort` returns am_false; beam_bif_load.c:2218)
     assert_eq!(
         atom_str(&elems[2]),
-        "true",
-        "purge_module(_, abort) must return true at v0.5"
+        "false",
+        "purge_module(_, abort) returns false per OTP (am_abort -> am_false)"
     );
-    // complete -> true
+    // complete -> false: some_module has no old generation, so there is
+    // nothing to remove (the two-version `has_old_code` check is false).
     assert_eq!(
         atom_str(&elems[3]),
-        "true",
-        "purge_module(_, complete) must return true at v0.5"
+        "false",
+        "purge_module(_, complete) returns false when there is no old generation"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
