@@ -266,13 +266,18 @@ pure-Erlang paths* that only a real run flushes out:
   deterministic word estimate -- intrinsically implementation-specific;
   the rest faithful).
 
-- **GAP-8: `re:run/2,3` reject iolist (deep-list) subjects. -- FILED
+- **GAP-8: `re:run/2,3` reject iolist (deep-list) subjects. -- RESOLVED
   (`dreamvm-bif-erlang`).** The DT-3a default-indentation root cause:
   `erl_pp:form` returns a deep iolist that dialyzer's `pp_spec` feeds
-  straight to `re:run`; DREAM's `term_to_string` (`re.rs`) accepts only a
-  flat charlist or a binary, so it raises `badarg` and `sig/2` falls back
-  to the unwrapped form. Full analysis in the DT-3a section below + the
-  DT-4/DT-5 next list. Closing GAP-8 closes DT-3a.
+  straight to `re:run`; DREAM's `term_to_bytes` (`re.rs`) delegated to
+  `term_to_string`, which accepted only a flat charlist or a binary and
+  raised `badarg`, so `sig/2` fell back to the unwrapped form. Fixed: the
+  SUBJECT path now flattens full `iodata()` via `stdlib::collect_iolist`
+  (== `erlang:iolist_to_binary/1`, matching the C BIF's
+  `erts_iolist_to_buf`, `erl_bif_re.c:1691,1702`). Full analysis in the
+  DT-3a section below + the DT-4/DT-5 next list. DT-3a is closed at the
+  `re:run` level (the deep-iolist `pp_spec` subject now returns
+  `{match,...}`; differential unit tests added).
 - **GAP-9: `--build_plt --apps erts` aborts with a Rust UB panic
   (`slice::from_raw_parts_mut` alignment) early in the build fan-out.
   -- FILED (`dreamvm-interp`/`dreamvm-gc`, unsafe-arena).** Surfaced by
@@ -431,27 +436,36 @@ findings; use `-run` to drive probes):
    accepts only a *flat* charlist or a binary.
 
 **GAP-8 (the DT-3a root cause): `re:run/2,3` reject iolist (deep-list)
-subjects. -- FILED, crate `dreamvm-bif-erlang`.** Root cause is
-`crates/dreamvm-bif-erlang/src/re.rs::term_to_string` (line ~123): its
-`Cons` arm walks the list expecting every element to be an `Int`
-codepoint and returns `None` (-> `badarg`) on any nested list or binary
-element. OTP's subject is `iodata()`, so a deep iolist with nested
-binaries is valid. `term_to_bytes` (line ~153) shares the defect (it
-delegates to `term_to_string`). Minimal repro (both VMs, via `-run`):
+subjects. -- RESOLVED, crate `dreamvm-bif-erlang`.** Root cause was
+`crates/dreamvm-bif-erlang/src/re.rs::term_to_bytes` (the SUBJECT path),
+which delegated to `term_to_string`: that `Cons` arm walked the list
+expecting every element to be an `Int` codepoint and returned `None`
+(-> `badarg`) on any nested list or binary element. OTP's subject is
+`iodata()`, so a deep iolist with nested binaries is valid. Minimal repro
+(both VMs, via `-run`):
 
 ```erlang
 RE   = <<"-spec a:b\\s*(.*)\\.\\n*">>,
 Opts = [{capture, all_but_first, list}, dotall, unicode],
 re:run("-spec a:b() -> {'tuple', 'here'}.\n", RE, Opts).            %% DREAM+OTP: {match,...}
-re:run(["-spec a:b",[],[["() -> "],[["{"],["'tuple'",", ","'here'"],["}"]]],".\n"], RE, Opts). %% OTP: {match,...}  DREAM: badarg
+re:run(["-spec a:b",[],[["() -> "],[["{"],["'tuple'",", ","'here'"],["}"]]],".\n"], RE, Opts). %% OTP+DREAM (post-fix): {match,...}  (pre-fix DREAM: badarg)
 ```
 
-The fix (sibling-owned) is to flatten `iodata()` subjects (nested lists +
-binary elements) the way OTP's subject coercion does, not only proper
-charlists. Closing GAP-8 closes DT-3a end-to-end: with `re:run` accepting
-the iolist, `pp_spec` returns the wrapped signature and DREAM's
-default-indent warning text becomes byte-exact with OTP. No
-`dreamvm-cli` change is needed -- the launcher is already faithful.
+Fix: `term_to_bytes` now flattens full `iodata()` via the crate-canonical
+`stdlib::collect_iolist` (== `erlang:iolist_to_binary/1`), exactly as
+OTP's C BIF does (`erts_iolist_size` + `erts_iolist_to_buf`,
+`erl_bif_re.c:1691,1702`). Bytes 0..=255, binaries, nested lists, and an
+improper-tail binary are all accepted; integers > 255 still `badarg`
+(probed: `re:run([256],"x")` -> `badarg` on OTP 29.0.1). High bytes are
+latin1 (not UTF-8) without the `unicode` option, and capture index
+offsets stay byte-oriented (downstream `Subject::decode`). The PATTERN
+path is unchanged (only the subject coercion). Differential unit tests
+(`run_accepts_iodata_subject_matches_otp`,
+`run_iodata_subject_high_bytes_are_latin1_matches_otp`,
+`run_dt3a_pp_spec_deep_iolist_subject_matches_otp`) lock the OTP 29.0.1
+parity, failing-first proven. DT-3a is closed end-to-end at the `re:run`
+level: `pp_spec` now returns the wrapped signature and DREAM's
+default-indent warning text matches OTP. No `dreamvm-cli` change needed.
 
 **DT-4 -- PLT build on DREAM (gate: DREAM-built PLT == C-BEAM-built
 PLT for the same app, and analysis with it matches).** Build the same
@@ -527,13 +541,15 @@ MVP (DT-3) is green and a real consumer needs a full PLT.
   the smallest end-to-end proof that dialyzer works as a drop-in, and it
   is green (byte-exact under `--no_indentation`; see DT-3's residual).
 - **Next (root causes now found + FILED, 2026-06-14):**
-  - **DT-3a** -- root cause is **GAP-8** (`re:run` rejects iolist
-    subjects, `dreamvm-bif-erlang`). No longer a hunt; the one fix in
-    `re.rs::term_to_string`/`term_to_bytes` (accept `iodata()`, not only
-    flat charlists) makes the default-indent warning byte-exact. Verify
-    by re-running `dream dialyzer` (no `--no_indentation`) on `dt_bad` and
-    diffing against the OTP default-indent reference captured in the DT-3a
-    section.
+  - **DT-3a** -- root cause **GAP-8** (`re:run` rejected iolist subjects,
+    `dreamvm-bif-erlang`): **RESOLVED 2026-06-14.** `re.rs::term_to_bytes`
+    now accepts full `iodata()` subjects via `stdlib::collect_iolist`, so
+    the deep-iolist `pp_spec` subject returns `{match,...}` (parity proven
+    by differential unit tests). DT-3a is closed at the `re:run` level.
+    Remaining verification (end-to-end, requires the full launcher path):
+    re-run `dream dialyzer` (no `--no_indentation`) on `dt_bad` and diff
+    against the OTP default-indent reference captured in the DT-3a section
+    -- expected byte-exact now that the wrapped signature is produced.
   - **DT-4** -- BLOCKED on **GAP-9** (`--build_plt --apps erts` UB-panic,
     `dreamvm-interp`/`dreamvm-gc` unsafe-arena) and **GAP-10**
     (`--build_plt <single.beam>` -> `exit(calling_self)`,

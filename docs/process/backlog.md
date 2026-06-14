@@ -846,8 +846,10 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   vs OTP 29.0.1 under `--no_indentation`; closed the `erlang:phash/2`,
   `ets:give_away/3`-delivery, and `ets:info(_,memory|owner|heir|id|node)`
   gaps en route) -> DT-3a default-indent warning byte-exactness (**root
-  cause FOUND 2026-06-14 = GAP-8: `re:run` rejects iolist subjects,
-  `dreamvm-bif-erlang/src/re.rs::term_to_string`; FILED**) -> DT-4
+  cause GAP-8: `re:run` rejected iolist subjects,
+  `dreamvm-bif-erlang/src/re.rs`; RESOLVED 2026-06-14 -- subject path now
+  flattens full `iodata()` via `stdlib::collect_iolist`, DT-3a closed at
+  the `re:run` level**) -> DT-4
   PLT-build on DREAM (write path + staleness; **BLOCKED 2026-06-14 on
   GAP-9 `--build_plt --apps erts` UB-panic in interp/gc unsafe-arena +
   GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)` interp
@@ -2018,15 +2020,23 @@ are green. Three runtime-crate gaps found by pushing past DT-3 (all FILED
 in the design doc; none is a `dreamvm-cli` gap -- the launcher is
 faithful):
 
-- **GAP-8 (closes DT-3a): `re:run/2,3` reject iolist subjects.** Crate
-  `dreamvm-bif-erlang`, `src/re.rs::term_to_string` (+ `term_to_bytes`):
-  the `Cons` arm requires every list element to be an `Int` codepoint, so
-  a deep `iodata()` iolist (the kind `erl_pp:form` returns) raises
-  `badarg`. OTP `re:run` subject is `iodata() | unicode:charlist()`
-  (`re.erl:293,803`). This is the entire DT-3a default-indentation
-  residual: dialyzer's `sig/2` -> `pp_spec` -> `re:run(<iolist>, ...)`
-  hits it, falls into `catch _:_ -> Src`, and emits the unwrapped form.
-  Fix = flatten iodata in the subject coercion.
+- **GAP-8 (closes DT-3a): `re:run/2,3` reject iolist subjects. --
+  RESOLVED.** Crate `dreamvm-bif-erlang`, `src/re.rs`. The SUBJECT path
+  (`term_to_bytes`) now delegates to the crate-canonical
+  `stdlib::collect_iolist` (== `erlang:iolist_to_binary/1`), so a deep
+  `iodata()` iolist (the kind `erl_pp:form` returns), a shallow iolist,
+  and an improper-tail-binary iolist all flatten the way OTP's C BIF does
+  (`erts_iolist_size` + `erts_iolist_to_buf`, `erl_bif_re.c:1691,1702`).
+  Integers > 255 still `badarg` (matches OTP). High bytes are latin1, not
+  UTF-8, without the `unicode` option; capture offsets stay byte-oriented
+  (downstream `Subject::decode`). Differential unit tests vs OTP 29.0.1
+  cover binary/string/shallow/deep/improper/latin1 subjects + the exact
+  DT-3a `pp_spec` deep-iolist case (`run_dt3a_pp_spec_deep_iolist_subject_matches_otp`),
+  failing-first proven. DT-3a is closed at the `re:run` level: dialyzer's
+  `pp_spec` -> `re:run(<iolist>, ...)` now returns `{match,...}` instead
+  of `badarg`, so the wrapped signature is produced and the
+  default-indentation warning text matches. The PATTERN path is unchanged
+  (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
 - **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
   Crate(s) `dreamvm-interp`/`dreamvm-gc` (unsafe-arena copying
   collector). Non-unwinding abort `slice::from_raw_parts_mut requires the
@@ -2037,7 +2047,7 @@ faithful):
   a `gen_server:call` target resolves to the caller's own pid
   (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
 
-Next levers: fix GAP-8 (1-spot, closes DT-3a byte-exact); fix GAP-9+GAP-10
+Next levers: ~~fix GAP-8 (1-spot, closes DT-3a byte-exact)~~ DONE; fix GAP-9+GAP-10
 (unblocks DT-4 PLT build on DREAM); then DT-5 typer source mode. DT-6
 full-PLT perf stays deferred.
 

@@ -150,13 +150,28 @@ fn term_to_string(term: &Term) -> Option<String> {
     }
 }
 
+/// Flatten an `re:run`/`re:replace`/`re:split` SUBJECT term to its raw bytes.
+///
+/// OTP accepts `Subject :: iodata() | unicode:charlist()` (`re.erl:293,803`).
+/// Without the `unicode` option a subject is byte-oriented `iodata()`: the C
+/// BIF flattens it with `erts_iolist_size` + `erts_iolist_to_buf`
+/// (`erts/emulator/beam/erl_bif_re.c:1691,1702`), i.e. exactly
+/// `erlang:iolist_to_binary/1` semantics -- a (possibly improper-tail-binary)
+/// list whose elements are bytes (0..=255), binaries, or nested iodata lists.
+/// Integers outside 0..=255 raise `badarg` (probed: `re:run([256],"x")` ->
+/// `badarg` on OTP 29.0.1), matching `collect_iolist`'s `Err` path. The
+/// latin1-vs-UTF-8 interpretation of those bytes happens downstream in
+/// [`Subject::decode`], not here -- this stage is byte-faithful.
+///
+/// This reuses the crate-canonical `iolist_to_binary` walker so the SUBJECT
+/// path accepts every shape `erlang:iolist_to_binary/1` does; previously the
+/// `Cons` arm delegated to `term_to_string`, which required every element to
+/// be a bare codepoint and rejected real iolists (deep nesting, embedded
+/// binaries, improper tails).
 fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
-    match term.view() {
-        ReprView::Binary(bytes) => Some(bytes.to_vec()),
-        ReprView::Nil => Some(Vec::new()),
-        ReprView::Cons(_, _) => term_to_string(term).map(String::into_bytes),
-        _ => None,
-    }
+    let mut buf = Vec::new();
+    crate::stdlib::collect_iolist(term, &mut buf).ok()?;
+    Some(buf)
 }
 
 /// A subject decoded into a `&str` for `fancy-regex`, plus the information
@@ -1811,6 +1826,188 @@ mod tests {
             },
             _ => panic!("expected non-empty capture list"),
         }
+    }
+
+    /// `re:run/2` must accept a full `iodata()` SUBJECT, not just a binary or
+    /// a flat codepoint charlist. OTP's subject spec is
+    /// `iodata() | unicode:charlist()` (`re.erl:293`); the C BIF flattens it
+    /// with `erts_iolist_to_buf` == `erlang:iolist_to_binary/1`
+    /// (`erl_bif_re.c:1691,1702`). Ground truth probed against OTP 29.0.1
+    /// (`re:run(Subject, "b")` and capture variants):
+    ///   <<"abc">>                       -> {match,[{1,1}]}
+    ///   "abc"                           -> {match,[{1,1}]}
+    ///   [<<"ab">>, $c]                  -> {match,[{1,1}]}   (shallow iolist)
+    ///   [<<"a">>, [$b, <<"c">>], $d]    -> {match,[{1,1}]}   (deep iolist)
+    ///   [$a, $b | <<"c">>]              -> {match,[{1,1}]}   (improper tail)
+    /// and the deep iolist with a captured group `(bc)`     -> {match,[{1,2},{1,2}]}.
+    ///
+    /// Before the fix the `Cons` subject arm delegated to `term_to_string`,
+    /// which `badarg`s on every iolist that is not a flat codepoint list.
+    fn assert_match_span(r: &Term, want: &[(i64, i64)]) {
+        let captures = match r.view() {
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match") =>
+            {
+                elems[1].clone()
+            }
+            _ => panic!("expected {{match, [...]}}, got {:?}", r),
+        };
+        let mut got: Vec<(i64, i64)> = Vec::new();
+        let mut cur = captures;
+        while let ReprOwned::Cons(h, tl) = cur.into_repr_owned() {
+            match h.view() {
+                ReprView::Tuple(span) if span.len() == 2 => {
+                    let s = match span[0].view() {
+                        ReprView::Int(n) => n,
+                        _ => panic!("start not int: {:?}", span[0]),
+                    };
+                    let l = match span[1].view() {
+                        ReprView::Int(n) => n,
+                        _ => panic!("len not int: {:?}", span[1]),
+                    };
+                    got.push((s, l));
+                }
+                _ => panic!("expected {{Start,Length}}, got {:?}", h),
+            }
+            cur = tl;
+        }
+        assert_eq!(got, want, "capture spans diverge from OTP 29.0.1");
+    }
+
+    #[test]
+    fn run_accepts_iodata_subject_matches_otp() {
+        // Binary subject (already worked) -- baseline.
+        assert_match_span(
+            &bif_re_run_2_inner(bin("abc"), bin("b")).unwrap(),
+            &[(1, 1)],
+        );
+        // Flat codepoint charlist (already worked).
+        assert_match_span(
+            &bif_re_run_2_inner(
+                list(vec![
+                    Term::int(b'a' as i64),
+                    Term::int(b'b' as i64),
+                    Term::int(b'c' as i64),
+                ]),
+                bin("b"),
+            )
+            .unwrap(),
+            &[(1, 1)],
+        );
+        // Shallow iolist: [<<"ab">>, $c].
+        let shallow = list(vec![bin("ab"), Term::int(b'c' as i64)]);
+        assert_match_span(&bif_re_run_2_inner(shallow, bin("b")).unwrap(), &[(1, 1)]);
+        // Deep iolist: [<<"a">>, [$b, <<"c">>], $d].
+        let deep = || {
+            list(vec![
+                bin("a"),
+                list(vec![Term::int(b'b' as i64), bin("c")]),
+                Term::int(b'd' as i64),
+            ])
+        };
+        assert_match_span(&bif_re_run_2_inner(deep(), bin("b")).unwrap(), &[(1, 1)]);
+        // Deep iolist with a captured group: {match,[{1,2},{1,2}]}.
+        assert_match_span(
+            &bif_re_run_2_inner(deep(), bin("(bc)")).unwrap(),
+            &[(1, 2), (1, 2)],
+        );
+        // Improper-tail-binary iolist: [$a, $b | <<"c">>].
+        let improper = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(Term::int(b'b' as i64), bin("c")),
+        );
+        assert_match_span(&bif_re_run_2_inner(improper, bin("b")).unwrap(), &[(1, 1)]);
+    }
+
+    /// High-byte iodata subject is treated as latin1 bytes (NOT UTF-8) without
+    /// the `unicode` option, and index offsets stay byte-accurate. The
+    /// subject `[200, <<201>>]` flattens to the two raw bytes `<<200, 201>>`;
+    /// each is one byte to the byte-oriented engine. OTP 29.0.1 ground truth:
+    ///   re:run([200, <<201>>], "^..$")  -> {match,[{0,2}]}  (exactly 2 bytes)
+    ///   re:run([200, $b, <<201>>], "b") -> {match,[{1,1}]}  (byte at offset 1)
+    /// Confirms the SUBJECT flattens to raw bytes 0..255 and `Subject::decode`'s
+    /// latin1 path keeps capture offsets byte-oriented. (A high byte is a
+    /// latin1 byte, not a UTF-8-encoded codepoint -- OTP only UTF-8-encodes a
+    /// subject under the `unicode` option, and even then rejects codepoints
+    /// > 255 in an iodata subject via `erts_iolist_to_buf`.)
+    #[test]
+    fn run_iodata_subject_high_bytes_are_latin1_matches_otp() {
+        let subject = list(vec![Term::int(200), Term::binary(vec![201])]);
+        assert_match_span(
+            &bif_re_run_2_inner(subject, bin("^..$")).unwrap(),
+            &[(0, 2)],
+        );
+
+        let subject2 = list(vec![
+            Term::int(200),
+            Term::int(b'b' as i64),
+            Term::binary(vec![201]),
+        ]);
+        assert_match_span(&bif_re_run_2_inner(subject2, bin("b")).unwrap(), &[(1, 1)]);
+    }
+
+    /// DT-3a end-to-end regression: dialyzer's `pp_spec/1` calls
+    /// `re:run(Sig, RE, [{capture,all_but_first,list},dotall,unicode])` where
+    /// `Sig` is the **deep iolist** `erl_pp:form/2` returns. Before GAP-8 this
+    /// `badarg`'d, so DREAM fell into the unwrapped-signature fallback and the
+    /// default-indentation warning text diverged from C BEAM. With the iodata
+    /// subject path, the captured group matches OTP byte-for-byte. Ground
+    /// truth (OTP 29.0.1, both flat and deep subjects):
+    ///   {match,["() -> {'tuple', 'here'}"]}
+    #[test]
+    fn run_dt3a_pp_spec_deep_iolist_subject_matches_otp() {
+        // RE = <<"-spec a:b\s*(.*)\.\n*">>
+        let re = bin(r"-spec a:b\s*(.*)\.\n*");
+        let opts = list(vec![
+            Term::tuple(vec![atom("capture"), atom("all_but_first"), atom("list")]),
+            atom("dotall"),
+            atom("unicode"),
+        ]);
+        // Deep iolist exactly as erl_pp:form returns it through pp_spec:
+        // ["-spec a:b",[],[["() -> "],[["{"],["'tuple'",", ","'here'"],["}"]]],".\n"]
+        let cl = |s: &str| {
+            s.bytes()
+                .rev()
+                .fold(Term::nil(), |acc, b| Term::cons(Term::int(b as i64), acc))
+        };
+        let deep = list(vec![
+            cl("-spec a:b"),
+            Term::nil(),
+            list(vec![
+                list(vec![cl("() -> ")]),
+                list(vec![
+                    list(vec![cl("{")]),
+                    list(vec![cl("'tuple'"), cl(", "), cl("'here'")]),
+                    list(vec![cl("}")]),
+                ]),
+            ]),
+            cl(".\n"),
+        ]);
+        let r = bif_re_run_3_inner(deep, re, opts).unwrap();
+        // {match, ["() -> {'tuple', 'here'}"]} -- one capture, a charlist.
+        let cap_list = match r.view() {
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match") =>
+            {
+                elems[1].clone()
+            }
+            _ => panic!("expected {{match, [...]}}, got {:?}", r),
+        };
+        let ReprOwned::Cons(cap, _) = cap_list.into_repr_owned() else {
+            panic!("expected non-empty capture list");
+        };
+        let mut got = String::new();
+        let mut cur = cap;
+        while let ReprOwned::Cons(h, tl) = cur.into_repr_owned() {
+            match h.view() {
+                ReprView::Int(n) => got.push(char::from_u32(n as u32).unwrap()),
+                _ => panic!("capture charlist elem not int: {:?}", h),
+            }
+            cur = tl;
+        }
+        assert_eq!(got, "() -> {'tuple', 'here'}");
     }
 
     #[test]

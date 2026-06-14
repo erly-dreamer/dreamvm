@@ -779,6 +779,27 @@ the surface without grepping the registry.
 - `re:run/{2,3}` -- match against subject. Supports `global`, named
   captures via `{capture, [Name|Idx], Type}`. Type: `index` (default
   `{Start, Length}`), `binary`, `list`. Source: `src/re.rs`.
+  - **Subject is full `iodata()`** (GAP-8, RESOLVED). OTP's subject is
+    `Subject :: iodata() | unicode:charlist()` (`re.erl:293,803`); the
+    C BIF flattens it with `erts_iolist_size` + `erts_iolist_to_buf`
+    (`erl_bif_re.c:1691,1702`), i.e. `erlang:iolist_to_binary/1`
+    semantics. DREAM's `term_to_bytes` (the SUBJECT path) delegates to
+    the crate-canonical `stdlib::collect_iolist`, so a deep iolist
+    (`[<<"a">>, [$b, <<"c">>], $d]`), a shallow iolist, and an
+    improper-tail-binary iolist (`[$a, $b | <<"c">>]`) all flatten the
+    way OTP does. Integers outside `0..=255` raise `badarg` (probed:
+    `re:run([256], "x")` -> `badarg` on OTP 29.0.1). Without the
+    `unicode` option a high byte is a **latin1 byte**, not a
+    UTF-8-encoded codepoint: `re:run([200, <<201>>], "^..$")` ->
+    `{match,[{0,2}]}` -- two raw bytes, byte-oriented index offsets
+    (the latin1-vs-UTF-8 interpretation of the flattened bytes is
+    handled downstream by `Subject::decode`, keeping capture offsets
+    byte-accurate). This closes the DT-3a default-indentation
+    divergence: dialyzer's `pp_spec` -> `re:run(<deep iolist from
+    erl_pp:form>, ...)` previously `badarg`'d and fell into the
+    unwrapped-signature fallback. The PATTERN path is unchanged (still
+    `term_to_string`); a non-UTF-8 / iodata *pattern* is a separate,
+    out-of-scope gap.
 - `re:inspect/2` -- introspect compiled regex's named captures.
 - **Engine**: `fancy-regex` (see *re: engine decision* below). OTP's
   PCRE2 lookahead / lookbehind / backreferences / conditionals are
