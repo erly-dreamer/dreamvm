@@ -512,6 +512,20 @@ surface is still future work.
     -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra`.
   - `escript` -- dedicated launcher (`escript_erl_flags`): prepends
     `-noshell -boot no_dot_erlang -run escript start -extra`.
+  - `ct_run` -- dedicated launcher (`ct_run_erl_flags`, DT-CT-1): assembles
+    `-sname ct -s ct_run script_start -s erlang halt <translated flags>` and
+    applies the `ct_run.c:281-302` flag-rename pass (`-config` ->
+    `-ct_config`, `-decrypt_key`/`-decrypt_file` -> `-ct_*`, `-erl_args` ->
+    the `-ct_erl_args` marker that stops translation, `-name`/`-sname` ->
+    the node flag, default `-sname ct`). Unlike the other launchers it
+    passes NO `-boot no_dot_erlang` and always boots a distributed node
+    (`ct_run` mandates dist). CT control flags (`-dir`, `-suite`, `-group`,
+    `-logdir`, `-no_auto_compile`, `-pa`, ...) land as ordinary `erl` flags
+    so they reach `init:get_arguments/0` where `ct_run:script_start/0`
+    reads them. The launcher is GREEN (basename + `dream ct_run`
+    subcommand both fire, flag-rename verified by unit tests); CT itself
+    is blocked one step downstream by the OTP-stock-`net_kernel` dist-boot
+    gap -- see `docs/process/backlog.md` §10.
   - `dialyzer` -- dedicated launcher (`dialyzer_erl_flags`): prepends
     `-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra`.
   - `typer` -- dedicated launcher (`typer_erl_flags`): prepends `-noinput

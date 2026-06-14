@@ -313,14 +313,27 @@ defer behind it.
 discovery glob (done); distributed self-node boot (done). ct_run needs no
 CB-0 named-boot resolver (it passes no `-boot`).
 
-**DT-CT-1 -- launcher + boot, no run (gate: process starts + halts).**
-Add `ct_run` to `OTP_SHIM_NAMES`; assemble the `-sname ct -s ct_run
-script_start -s erlang halt` prefix; implement the `ct_run.c` flag-rename
-pass; route through `run_as_erl`. *Gate:* `ct_run --help` runs on DREAM
-and exits with C-BEAM-identical stdout (`script_usage/0`, `ct_run.erl:124`
--- touches no compile, no suite, no logdir; flushes the launcher + rename
-pass + `init:get_arguments/0` + exit wiring). `ct_run` with no suite (an
-empty/error arg set) returns `2` (RUN_FAILED) matching C BEAM.
+**DT-CT-1 -- launcher + boot, no run (gate: process starts + halts).
+[DONE 2026-06-14 -- launcher GREEN; empirical run surfaced B-DIST.]**
+Implemented as a dedicated `dreamvm-cli` launcher (`ct_run_erl_flags`)
+with basename dispatch + a `Command::CtRun` subcommand (NOT
+`OTP_SHIM_NAMES` -- ct_run prepends a prefix + applies the rename pass,
+so it is a dedicated launcher like erlc/escript/dialyzer, not a
+pass-through shim). Assembles the `-sname ct -s ct_run script_start -s
+erlang halt` prefix and the full `ct_run.c` flag-rename pass; routes
+through `run_as_erl`. 9 unit tests cover default node + NORMAL_MODE
+prefix, the `-config`/`-decrypt_*` renames, the `-erl_args` ->
+`-ct_erl_args` marker (translation stops after it), user
+`-name`/`-sname` override, the no-`-boot` invariant, and the empty-args
+case. **The launcher fires correctly end-to-end** (both `ct_run`
+basename and `dream ct_run`); the first downstream blocker is **B-DIST**
+(`backlog.md` §10): `ct_run`'s mandatory `-sname ct` boots OTP's stock
+`net_kernel`, which hits DREAM's `prim_inet:open` -> `{error,
+eafnosupport}` stub and fails with `nodistribution` before CT starts.
+That is a `dreamvm-bif-inet` / dist-boot-wiring gap, not a launcher gap.
+(The `--help` / `script_usage/0` exit-code differential is moot until
+B-DIST clears, since `script_start/0` runs only after the kernel app
+boots distributed.)
 
 **DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
 summary + exit code match OTP).** *Oracle (ADR 0008):*

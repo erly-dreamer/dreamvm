@@ -431,6 +431,118 @@ fn which_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// DT-CT-1: assemble the `erl_flags` vector for a `ct_run` invocation, consuming
+/// OTP's own `ct_run.beam` and the whole `common_test` OTP app (~80 modules,
+/// `test_server*` folded in) rather than reimplementing common_test (ADR 0012).
+///
+/// Mirrors `erts/etc/common/ct_run.c`, the thin C front-end that assembles an
+/// `erl` argv and `exec`s it. Unlike erlc/escript/dialyzer/typer it dispatches
+/// via `-s` (not `-run`) and does NOT push `-boot no_dot_erlang`; it always
+/// boots a distributed node (`-sname ct` by default). The NORMAL_MODE argv,
+/// verified against the source (`ct_run.c:267-302`):
+///
+/// ```text
+/// erl -sname ct -s ct_run script_start -s erlang halt <translated user flags>
+/// ```
+///
+/// The load-bearing pieces DREAM reproduces:
+///
+/// - `-sname ct` (default) or `-name <n>`/`-sname <n>` if the user gave one.
+///   `ct_run` always boots distributed, even for a local single-suite run
+///   (`ct_run.c:196-220`). DREAM's dist self-node is already up (v0.5 cluster
+///   work), so the self-node is free.
+/// - `-s ct_run script_start` -- the entry (`ct_run.c:276`); with no trailing
+///   args this is `apply(ct_run, script_start, [])`, i.e.
+///   `ct_run:script_start/0`, which reads its flags from `init:get_arguments/0`.
+/// - `-s erlang halt` appended in NORMAL_MODE (`ct_run.c:277`) as the
+///   belt-and-suspenders terminator (`script_start/1` also halts itself with the
+///   exit-status code via `halt(ExitStatus, [{flush,false}])`).
+///
+/// The **flag-rename pass** (`ct_run.c:281-302`) is the one place ct_run differs
+/// materially from the erlc/dialyzer launchers. ct_run renames three user flags
+/// so they reach `init` without colliding with `erl`'s own flags, consumes the
+/// `-sname`/`-name` it already turned into the node flag, and passes everything
+/// else through verbatim:
+///
+/// | User flag        | Pushed to erl as                       | Evidence            |
+/// |------------------|----------------------------------------|---------------------|
+/// | `-config <f>`    | `-ct_config <f>`                       | `ct_run.c:289-290`  |
+/// | `-decrypt_key`   | `-ct_decrypt_key`                      | `ct_run.c:291-292`  |
+/// | `-decrypt_file`  | `-ct_decrypt_file`                     | `ct_run.c:293-294`  |
+/// | `-erl_args`      | `-ct_erl_args` (marker; rest stays raw) | `ct_run.c:282-283` |
+/// | `-sname`/`-name` | consumed into the node flag            | `ct_run.c:285-287`  |
+/// | everything else  | passed through unchanged               | `ct_run.c:295-300`  |
+///
+/// The CT control flags (`-dir`, `-suite`, `-group`, `-case`, `-logdir`, `-pa`,
+/// `-ct_config`, ...) land as ordinary `erl` flags (NOT after `-extra`), so they
+/// reach `init:get_arguments/0` -- exactly where `script_start/0` reads them.
+/// `-erl_args` is the split point: everything after the `-ct_erl_args` marker is
+/// for the emulator, not CT, so the rename pass stops at it.
+///
+/// Non-NORMAL modes (`-shell`/`-vts`/`-ctmaster`/`-ctname`) are deferred to
+/// DT-CT-6; this launcher implements only NORMAL_MODE.
+///
+/// Reference: `erts/etc/common/ct_run.c:174-302`,
+/// `lib/common_test/src/ct_run.erl:46-48,83-229`.
+fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    // First pass: consume any user-supplied `-name <n>` / `-sname <n>` into the
+    // node flag (the user's choice overrides the default `-sname ct`,
+    // `ct_run.c:211-220`). The remaining args are run through the rename pass.
+    let mut node_flag: Vec<String> = vec!["-sname".to_string(), "ct".to_string()];
+    let mut rest: Vec<String> = Vec::new();
+    // `while let` (not `for`): the `-name`/`-sname` arm consumes the following
+    // token as the node value, so we must advance the iterator inside the loop.
+    let mut iter = user_args.into_iter();
+    #[allow(clippy::while_let_on_iterator)]
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-name" | "-sname" => {
+                if let Some(value) = iter.next() {
+                    node_flag = vec![arg, value];
+                } else {
+                    // Dangling `-name`/`-sname` with no value: keep the default
+                    // node flag and forward the bare flag so CT/init reports it.
+                    rest.push(arg);
+                }
+            }
+            _ => rest.push(arg),
+        }
+    }
+
+    // Second pass: the `ct_run.c` flag-rename pass. Translation stops at the
+    // `-erl_args` marker -- everything after it is for the emulator, untouched.
+    let mut translated: Vec<String> = Vec::new();
+    let mut after_erl_args = false;
+    for arg in rest {
+        if after_erl_args {
+            translated.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "-erl_args" => {
+                translated.push("-ct_erl_args".to_string());
+                after_erl_args = true;
+            }
+            "-config" => translated.push("-ct_config".to_string()),
+            "-decrypt_key" => translated.push("-ct_decrypt_key".to_string()),
+            "-decrypt_file" => translated.push("-ct_decrypt_file".to_string()),
+            _ => translated.push(arg),
+        }
+    }
+
+    let mut flags = node_flag;
+    flags.extend([
+        "-s".to_string(),
+        "ct_run".to_string(),
+        "script_start".to_string(),
+        "-s".to_string(),
+        "erlang".to_string(),
+        "halt".to_string(),
+    ]);
+    flags.extend(translated);
+    flags
+}
+
 /// DT-1: assemble the `erl_flags` vector for a `dialyzer` invocation, consuming
 /// OTP's own `dialyzer.beam` (and the ~25 modules of the `dialyzer` app) rather
 /// than reimplementing the analyzer (ADR 0012).
@@ -699,6 +811,26 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Run a Common Test suite with OTP's `ct_run` / `common_test` (DT-CT-1).
+    ///
+    /// A faithful `ct_run`: boots a distributed node (`-sname ct` by default)
+    /// with `-s ct_run script_start -s erlang halt` and forwards the translated
+    /// CT control flags (`-dir`, `-suite`, `-group`, `-logdir`, `-no_auto_compile`,
+    /// `-pa`, ...) as ordinary `erl` flags so they reach `init:get_arguments/0`.
+    /// Applies the `ct_run.c` flag-rename pass (`-config` -> `-ct_config`,
+    /// `-decrypt_key`/`-decrypt_file` -> `-ct_*`, `-erl_args` -> the
+    /// `-ct_erl_args` marker, `-name`/`-sname` -> the node flag). Per ADR 0012
+    /// DREAM runs OTP's own `ct_run.beam` + the `common_test` app -- it does not
+    /// reimplement common_test. The exit code is ct_run's contract (0 success /
+    /// 1 test-case failed / 2 run failed). Equivalent to invoking the `ct_run`
+    /// symlink to `dream`.
+    #[command(name = "ct_run")]
+    CtRun {
+        /// The ct_run arguments, forwarded after the flag-rename pass (e.g.
+        /// `-dir suites -suite trivial_SUITE -logdir logs -no_auto_compile`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
     /// Run the discrepancy analyzer with OTP's `dialyzer` (DT-1).
     ///
     /// A faithful `dialyzer`: boots the emulator with `-noinput -boot
@@ -833,6 +965,19 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl(escript_erl_flags(user_args));
     }
 
+    // DT-CT-1: `ct_run` launcher. When invoked as `ct_run` (a symlink to
+    // `dream`, or `dream ct_run ...`), assemble OTP's ct_run flag prefix
+    // (`-sname ct -s ct_run script_start -s erlang halt <translated flags>`),
+    // apply the `ct_run.c` flag-rename pass, and route through `run_as_erl`. Per
+    // ADR 0012 DREAM consumes OTP's own `ct_run.beam` + the `common_test` app --
+    // it does not reimplement common_test.
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "ct_run"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(ct_run_erl_flags(user_args));
+    }
+
     // DT-1: `dialyzer` launcher. When invoked as `dialyzer` (a symlink to
     // `dream`, or `dream dialyzer ...`), assemble OTP's dialyzer flag prefix
     // (`-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra <args>`) and
@@ -928,6 +1073,7 @@ fn main() -> ExitCode {
         }
         Command::Erlc { args } => daemon_cmd::run_as_erl(erlc_erl_flags(args)),
         Command::Escript { args } => daemon_cmd::run_as_erl(escript_erl_flags(args)),
+        Command::CtRun { args } => daemon_cmd::run_as_erl(ct_run_erl_flags(args)),
         Command::Dialyzer { args } => daemon_cmd::run_as_erl(dialyzer_erl_flags(args)),
         Command::Typer { args } => daemon_cmd::run_as_erl(typer_erl_flags(args)),
         Command::Elixir { args } => daemon_cmd::run_as_erl(elixir_erl_flags(args)),
@@ -1855,6 +2001,149 @@ mod unit_tests {
         // An unreadable/missing script is non-fatal here -- escript:start/0
         // reports it with OTP's own diagnostic downstream.
         assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_empty());
+    }
+
+    // -- DT-CT-1: ct_run launcher flag assembly --
+
+    #[test]
+    fn ct_run_is_not_a_passthrough_shim_name() {
+        // `ct_run`, like `erlc`/`escript`/`dialyzer`, is a dedicated launcher
+        // (prepends a flag prefix + applies the rename pass), not a member of
+        // the pass-through `OTP_SHIM_NAMES` set.
+        assert!(!OTP_SHIM_NAMES.contains(&"ct_run"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_default_node_and_normal_mode_prefix() {
+        // NORMAL_MODE (ct_run.c:267-278): `-sname ct -s ct_run script_start
+        // -s erlang halt` followed by the translated user flags. The CT control
+        // flags are ordinary `erl` flags (NOT after `-extra`) so they reach
+        // init:get_arguments/0 where script_start/0 reads them.
+        let flags = ct_run_erl_flags(vec![
+            "-dir".into(),
+            "suites".into(),
+            "-suite".into(),
+            "trivial_SUITE".into(),
+            "-no_auto_compile".into(),
+        ]);
+        assert_eq!(
+            flags,
+            vec![
+                "-sname",
+                "ct",
+                "-s",
+                "ct_run",
+                "script_start",
+                "-s",
+                "erlang",
+                "halt",
+                "-dir",
+                "suites",
+                "-suite",
+                "trivial_SUITE",
+                "-no_auto_compile",
+            ]
+        );
+    }
+
+    #[test]
+    fn ct_run_erl_flags_renames_config_to_ct_config() {
+        // ct_run.c:289-290: `-config <f>` -> `-ct_config <f>` so it does not
+        // collide with `erl`'s own `-config` flag.
+        let flags = ct_run_erl_flags(vec!["-config".into(), "test.cfg".into()]);
+        let pos = flags.iter().position(|f| f == "-ct_config").unwrap();
+        assert_eq!(flags[pos + 1], "test.cfg");
+        assert!(!flags.iter().any(|f| f == "-config"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_renames_decrypt_flags() {
+        // ct_run.c:291-294: `-decrypt_key`/`-decrypt_file` -> `-ct_decrypt_*`.
+        let flags = ct_run_erl_flags(vec![
+            "-decrypt_key".into(),
+            "secret".into(),
+            "-decrypt_file".into(),
+            "key.pem".into(),
+        ]);
+        assert!(flags.iter().any(|f| f == "-ct_decrypt_key"));
+        assert!(flags.iter().any(|f| f == "-ct_decrypt_file"));
+        assert!(
+            !flags
+                .iter()
+                .any(|f| f == "-decrypt_key" || f == "-decrypt_file")
+        );
+    }
+
+    #[test]
+    fn ct_run_erl_flags_user_sname_overrides_default() {
+        // ct_run.c:211-220: a user `-sname`/`-name` overrides the default
+        // `-sname ct` and is consumed into the node flag (not forwarded to CT).
+        let flags = ct_run_erl_flags(vec![
+            "-sname".into(),
+            "myct".into(),
+            "-suite".into(),
+            "foo_SUITE".into(),
+        ]);
+        assert_eq!(&flags[0], "-sname");
+        assert_eq!(&flags[1], "myct");
+        // exactly one `-sname` (the default `ct` was replaced, not appended).
+        assert_eq!(flags.iter().filter(|f| *f == "-sname").count(), 1);
+        assert!(!flags.iter().any(|f| f == "ct"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_user_name_overrides_default() {
+        let flags = ct_run_erl_flags(vec!["-name".into(), "ct@host".into()]);
+        assert_eq!(&flags[0], "-name");
+        assert_eq!(&flags[1], "ct@host");
+        assert!(!flags.iter().any(|f| f == "-sname"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_erl_args_marker_stops_translation() {
+        // ct_run.c:282-283: `-erl_args` -> `-ct_erl_args` marker; everything
+        // after it is for the emulator and must NOT be rename-translated (a
+        // post-marker `-config` stays `-config`).
+        let flags = ct_run_erl_flags(vec![
+            "-suite".into(),
+            "foo_SUITE".into(),
+            "-erl_args".into(),
+            "-config".into(),
+            "emu.cfg".into(),
+        ]);
+        assert!(flags.iter().any(|f| f == "-ct_erl_args"));
+        // The post-marker `-config` is untouched (emulator flag, not CT's).
+        assert!(flags.iter().any(|f| f == "-config"));
+        assert!(!flags.iter().any(|f| f == "-ct_config"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_no_boot_no_dot_erlang() {
+        // Unlike erlc/escript/dialyzer, ct_run.c does NOT push `-boot
+        // no_dot_erlang`; it relies on the default distributed boot.
+        let flags = ct_run_erl_flags(vec!["-suite".into(), "foo_SUITE".into()]);
+        assert!(!flags.iter().any(|f| f == "-boot"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_empty_user_args_still_boots_and_halts() {
+        // `ct_run` with no args still assembles the full NORMAL_MODE prefix
+        // (script_start/0 will report the empty arg set; the run-failed exit
+        // code is CT's contract, asserted in the differential test).
+        let flags = ct_run_erl_flags(vec![]);
+        assert_eq!(
+            flags,
+            vec![
+                "-sname",
+                "ct",
+                "-s",
+                "ct_run",
+                "script_start",
+                "-s",
+                "erlang",
+                "halt",
+            ]
+        );
     }
 
     // -- DT-1: dialyzer / typer launcher flag assembly --
