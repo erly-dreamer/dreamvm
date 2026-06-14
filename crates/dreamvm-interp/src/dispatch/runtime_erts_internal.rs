@@ -103,56 +103,94 @@ pub(crate) fn dispatch_erts_internal_bif(
         // this BIF requests with Op in `prepare | prepare_on_load | abort |
         // complete`. The BIF manages the old/new code generation swap in the
         // code index. Callers: `erts_code_purger.erl` lines 121, 127, 145,
-        // 151, 172, 179, 393, 403, 407, 417 (OTP 28 source).
+        // 151, 172, 179, 393, 403, 407, 417 (OTP source).
         //
-        // DREAM v0.5 simplification: DREAM's code server does not yet
-        // distinguish old vs. current generations (two-version swap is Phase
-        // 3+ work, tracked in `docs/crates/dreamvm-code-server.md`). The
-        // simplest faithful stance:
+        // The C BIF (`erts/emulator/beam/beam_bif_load.c::
+        // erts_internal_purge_module_2`) keys every op off whether the module
+        // has an OLD generation in the code index -- C BEAM's
+        // `modp->old.code_hdr != NULL`. DREAM's `CodeServer` tracks exactly
+        // that with the two-version current/old model (`has_old_code` /
+        // `remove_old`, both landed in the R-series), so the arm wires
+        // straight to it:
         //
-        // - `prepare` / `prepare_on_load`: returns `false` ("no old generation
-        //   present, nothing to purge"). OTP callers interpret `false` as
-        //   "already clean; nothing to do" and proceed without error.
-        // - `abort`: no-op; returns `true` ("abort accepted").
-        // - `complete`: no-op; returns `true` ("old generation deleted").
+        // - `prepare` / `prepare_on_load`: `true` iff an old generation exists
+        //   for `Mod` (something to purge), else `false`. Mirrors the C
+        //   `res = modp->old.code_hdr ? am_true : am_false` branch
+        //   (`beam_bif_load.c:2143-2160`). OTP callers read `false` as
+        //   "already clean; nothing to do" and skip the scan.
+        // - `complete`: remove/free the old generation, then report `true` if
+        //   there was one to remove (`false` if not). Mirrors the C
+        //   `complete` arm that clears `modp->old.code_hdr` and returns
+        //   `am_true`, or `am_false` when there is no old code
+        //   (`beam_bif_load.c:2244-2289`). After this, `check_old_code/1`
+        //   reports `false`.
+        // - `abort`: cancel a soft-purge that found live references. DREAM has
+        //   no fun-purge markers to roll back (the live-frame scan and the
+        //   actual old-gen drop are driven by the interpreter-layer purge
+        //   orchestrator, not this BIF), so abort leaves the old generation in
+        //   place and returns `false` -- matching the C `abort` arm, which
+        //   returns `am_false` and does NOT drop the old code
+        //   (`beam_bif_load.c:2191-2220`).
         //
-        // All return values are `true` or `false` (atoms), never an error.
-        // The purger process will continue gracefully whether the return is
-        // `true` or `false` -- the distinction only affects whether it sends
-        // kill signals to processes still running old code.
+        // DREAM's `code:soft_purge/1` / `code:purge/1` do NOT route through
+        // OTP's `erts_code_purger` gen_server; the interpreter intercepts them
+        // and runs its own real per-process live-frame scan
+        // (`try_purge_orchestrate`, observability O4d). So this BIF is the
+        // direct-call surface (OTP code or tests invoking
+        // `erts_internal:purge_module/2` straight). The contract above is the
+        // observable one a direct caller checks via `check_old_code/1`; the C
+        // BIF's internal `purge_state.module` in-progress marker guards the
+        // single `erts_code_purger` process's protocol and is not observable
+        // through that post-condition, so DREAM keys off the code server's
+        // old-gen state directly rather than reproducing a VM-wide marker for
+        // a path DREAM does not take.
         //
-        // TODO(Phase 3): wire `prepare` / `complete` into the real two-version
-        // code swap once `CodeServer::rollback_to_old` is extended to expose
-        // old-generation tracking (`docs/crates/dreamvm-code-server.md`).
+        // All return values are `true` / `false` (atoms), or `badarg` for a
+        // non-atom Mod/Op or an unknown Op.
         ("purge_module", 2) => {
             // Validate: Mod must be an atom, Op must be an atom.
-            match args[0].view() {
-                ReprView::Atom(_) => {}
+            let module_name = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
-            }
+            };
             let op = match args[1].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                ReprView::Atom(a) => match parse_purge_op(a.atom().as_str()) {
+                    Some(op) => op,
+                    // Unknown Op: badarg per OTP (the purger only uses the four
+                    // above; anything else is a programming error).
+                    None => return Some(Err(Exception::badarg_no_interner())),
+                },
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            let result = match op.as_str() {
-                // `prepare` / `prepare_on_load`: would check for an old
-                // generation to purge. DREAM has no old-gen tracking at v0.5;
-                // return `false` ("nothing old to purge").
-                "prepare" | "prepare_on_load" => atom("false"),
-                // `abort`: cancel an in-progress purge. No state to roll back
-                // at v0.5; return `true` ("abort accepted").
-                "abort" => atom("true"),
-                // `complete`: commit the purge (delete the old generation).
-                // No old-gen tracking at v0.5; return `true` ("done").
-                "complete" => atom("true"),
-                // Unknown Op: badarg per OTP (the purger only uses the four
-                // above; anything else is a programming error).
-                _ => return Some(Err(Exception::badarg_no_interner())),
+
+            // Without a code server wired (no scheduler context), there is no
+            // old-generation tracking reachable: report "nothing to purge".
+            let Some(server_arc) = ctx.code_server.as_deref() else {
+                let result = match op {
+                    PurgeOp::Prepare => atom("false"),
+                    PurgeOp::Complete | PurgeOp::Abort => atom("false"),
+                };
+                return Some(Ok(result));
             };
-            // Suppress unused-variable warning on ctx (will be used when the
-            // real implementation checks ctx.code_server for the old gen).
-            let _ = ctx;
-            Some(Ok(result))
+
+            let mut server = server_arc.lock().expect("code server lock poisoned");
+            let result = match op {
+                // `prepare` / `prepare_on_load`: is there an old generation?
+                PurgeOp::Prepare => server.has_old_code(&module_name),
+                // `complete`: free the old generation; `true` iff there was
+                // one (matches the C `modp->old.code_hdr` check + removal).
+                PurgeOp::Complete => {
+                    let had_old = server.has_old_code(&module_name);
+                    if had_old {
+                        server.remove_old(&module_name);
+                    }
+                    had_old
+                }
+                // `abort`: leave the old generation; report `false` (the C BIF
+                // returns `am_false` and does not drop the old code).
+                PurgeOp::Abort => false,
+            };
+            Some(Ok(atom(if result { "true" } else { "false" })))
         }
 
         // erts_internal:ets_raw_first(Tab) -> Key | '$end_of_table'
@@ -199,5 +237,64 @@ pub(crate) fn dispatch_erts_internal_bif(
         }
 
         _ => None,
+    }
+}
+
+/// The four `erts_internal:purge_module/2` operations.
+///
+/// `prepare` and `prepare_on_load` are folded into a single [`PurgeOp::Prepare`]
+/// because DREAM keys both off the same code-server old-generation state: the C
+/// BIF's `prepare_on_load` extra step (swapping `modp->on_load` into
+/// `modp->old`) is handled inside DREAM's on_load-finish path
+/// (`PurgerState::finish_after_on_load`), so by the time `purge_module/2` is
+/// called the old generation already reflects what is to be purged.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl::purge_module/2` spec
+/// (`Op :: 'prepare' | 'prepare_on_load' | 'abort' | 'complete'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurgeOp {
+    /// `prepare` / `prepare_on_load`: probe for an old generation to purge.
+    Prepare,
+    /// `complete`: free the old generation.
+    Complete,
+    /// `abort`: cancel a soft-purge; leave the old generation in place.
+    Abort,
+}
+
+/// Parse the `Op` atom of `erts_internal:purge_module/2`.
+///
+/// Returns `None` for any atom outside the OTP-defined set (`badarg`).
+fn parse_purge_op(op: &str) -> Option<PurgeOp> {
+    match op {
+        "prepare" | "prepare_on_load" => Some(PurgeOp::Prepare),
+        "complete" => Some(PurgeOp::Complete),
+        "abort" => Some(PurgeOp::Abort),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // purge_module/2 Op parsing -- the badarg boundary (OTP contract)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_purge_op_maps_the_four_otp_ops() {
+        assert_eq!(parse_purge_op("prepare"), Some(PurgeOp::Prepare));
+        assert_eq!(parse_purge_op("prepare_on_load"), Some(PurgeOp::Prepare));
+        assert_eq!(parse_purge_op("complete"), Some(PurgeOp::Complete));
+        assert_eq!(parse_purge_op("abort"), Some(PurgeOp::Abort));
+    }
+
+    #[test]
+    fn parse_purge_op_rejects_unknown_op_as_badarg() {
+        // OTP raises BADARG for any Op outside the defined set; `None` is the
+        // signal the dispatch arm turns into `Exception::badarg`.
+        assert_eq!(parse_purge_op("frobnicate"), None);
+        assert_eq!(parse_purge_op(""), None);
+        assert_eq!(parse_purge_op("Prepare"), None);
     }
 }

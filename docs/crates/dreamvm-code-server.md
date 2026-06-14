@@ -53,6 +53,16 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `check_process_code` `is_CP` frame scan out to every process and
   collects; the registry exposes only the decision-free `remove_old` /
   `kill_pids_in_old` primitives.
+- `erts_internal:purge_module/2` two-phase surface: the direct-call BIF
+  (`dreamvm-interp::dispatch::runtime_erts_internal`) keys every op off
+  the registry's old-generation state -- C BEAM's `modp->old.code_hdr`
+  check. `prepare`/`prepare_on_load` report `has_old_code`;
+  `complete` runs `remove_old` (reporting whether there was one);
+  `abort` leaves the old generation in place (reports `false`). DREAM's
+  `code:soft_purge/1` / `code:purge/1` do NOT route through this BIF
+  (the interpreter orchestrator above intercepts them directly), so this
+  is the surface for direct callers; the registry's `has_old_code` /
+  `remove_old` are the load-bearing primitives.
 - `on_load` hook: detect the `on_load` function in a loaded module and expose
   `finish_after_on_load` for callers to commit or roll back the load. Detection
   reads the Code chunk, not the Attr chunk: OTP's compiler deletes the `on_load`
