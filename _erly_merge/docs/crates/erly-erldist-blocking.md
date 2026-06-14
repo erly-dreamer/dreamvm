@@ -1171,11 +1171,11 @@ deferred for concrete engineering reasons.
 `std::net` only. No async, no `tokio` /
 `async-std` / `mio` / `socket2`. No salsa, no logging.
 `Send + 'static` value types where useful;
-`DistConnection` is `Send` (so the consumer can move it
-between threads if they wish) but not `Sync` (concurrent
-calls to `send` and `poll` from two threads would race
-on the internal buffer; consumers needing that wrap with
-their own `Mutex`).
+`DistConnection` is `Send + Sync`: the consumer can move it
+between threads, and the type can live behind an
+`Arc<Mutex<DistConnection>>`. The driver methods still take
+`&mut self`, so concurrent calls to `send` and `poll` require
+consumer-owned synchronization around the value.
 
 The adapter does **not** spawn threads internally. The
 consumer drives the connection via `poll` from whichever
