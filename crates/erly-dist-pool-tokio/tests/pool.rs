@@ -113,6 +113,51 @@ both_layouts!(
     }
 );
 
+async fn assert_add_peer_idempotent_on_up(layout: PoolLayout) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_for_connector = Arc::clone(&connects);
+    let pool: Pool<MockAsyncAdapter> = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        layout,
+        move |_node| {
+            connects_for_connector.fetch_add(1, Ordering::SeqCst);
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("idempotent@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let snapshots = pool.peers();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(pool.healthy_count(), 1);
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshots[0].failure_count, 0);
+}
+
+#[tokio::test]
+async fn add_peer_idempotent_on_up_task_per_peer() {
+    assert_add_peer_idempotent_on_up(PoolLayout::TaskPerPeer).await;
+}
+
+#[tokio::test]
+async fn add_peer_idempotent_on_up_multiplexed() {
+    assert_add_peer_idempotent_on_up(PoolLayout::Multiplexed {
+        peers_per_task: std::num::NonZeroUsize::new(4).unwrap(),
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // with_peer: happy path
 // ---------------------------------------------------------------------------
@@ -665,6 +710,47 @@ async fn adapter_close_emits_peerdown_with_mapped_reason() {
     );
 }
 
+/// `ConnectionClosed` carries its own public reason rather than collapsing
+/// into the net-tick timeout bucket.
+#[tokio::test]
+async fn adapter_connection_closed_emits_closed_reason() {
+    use erly_erldist::NodeDownReason;
+
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let (adapter, _sent) =
+                MockAsyncAdapter::closing_with_reason(NodeDownReason::ConnectionClosed);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+
+    let node = test_node("closed@localhost");
+    pool.add_peer(node.clone()).await;
+
+    let mut saw = None;
+    for _ in 0..50 {
+        let events = pool.poll_events(Duration::from_millis(20)).await;
+        if let Some(reason) = events.iter().find_map(|e| match e {
+            PoolEvent::PeerDown {
+                node: n, reason, ..
+            } if n == &node => Some(reason.clone()),
+            _ => None,
+        }) {
+            saw = Some(reason);
+            break;
+        }
+    }
+
+    let reason = saw.expect("expected a PeerDown for the closing peer");
+    assert!(
+        matches!(reason, PeerDownReason::Closed),
+        "ConnectionClosed must map to Closed; got: {reason:?}"
+    );
+}
+
 /// An adapter that delivers an inbound application message (an alias-send
 /// reply) must have it handled by the actor's Rpc state machine without
 /// tearing the peer down. The peer stays `Up` and remains usable.
@@ -1159,6 +1245,99 @@ async fn gave_up_fires_when_max_attempts_greater_than_one() {
     assert!(
         gave_up,
         "expected ReconnectGaveUp after max_attempts=3; got: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn add_peer_with_policy_overrides_pool_reconnect_policy() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_connector = Arc::clone(&attempts);
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::None,
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let attempt = attempts_for_connector.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                    ConnectError::Underlying("first failure".into()),
+                ))
+            } else {
+                let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+            }
+        },
+    );
+
+    let node = test_node("policy@localhost");
+    pool.add_peer_with_policy(
+        node.clone(),
+        ReconnectPolicy::FixedDelay {
+            delay: Duration::from_millis(10),
+            max_attempts: Some(2),
+        },
+    )
+    .await;
+
+    for _ in 0..50 {
+        if pool.healthy_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(pool.healthy_count(), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn max_attempts_zero_fails_without_reconnect_attempt() {
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(10),
+                max_attempts: Some(0),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        |_node| {
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                ConnectError::Underlying("permanent failure".into()),
+            ))
+        },
+    );
+
+    let node = test_node("zero@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let snapshot = pool
+        .peers()
+        .into_iter()
+        .find(|peer| peer.node == node)
+        .expect("peer remains registered");
+    assert!(matches!(snapshot.state, PeerState::Failed { .. }));
+
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::ReconnectGaveUp { attempts: 1, .. })),
+        "expected immediate gave-up event; got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::ReconnectAttempt { .. })),
+        "max_attempts=0 must not schedule a reconnect attempt; got {events:?}"
     );
 }
 

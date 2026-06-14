@@ -185,7 +185,7 @@ fn do_connect<A>(
     config: &PoolConfig,
     attempt: u32,
     is_reconnect: bool,
-    failure_count: &mut u32,
+    failure_count: &mut u64,
 ) -> WorkerState
 where
     A: Adapter + Send + 'static,
@@ -206,7 +206,7 @@ where
             if let Some(e) = probe_err {
                 let error_str = e.to_string();
                 let now = Instant::now();
-                *failure_count += 1;
+                *failure_count = failure_count.saturating_add(1);
                 // Emit PeerDown with the typed LivenessProbeFailed reason,
                 // preserving the source chain per the resilience discipline.
                 let _ = event_tx.send(WorkerEvent::PeerDown {
@@ -278,7 +278,7 @@ where
         Err(e) => {
             let error_str = e.to_string();
             let now = Instant::now();
-            *failure_count += 1;
+            *failure_count = failure_count.saturating_add(1);
             let _ = event_tx.send(WorkerEvent::ReconnectFailed {
                 node: node.clone(),
                 attempt,
@@ -315,7 +315,7 @@ fn poll_loop<A>(
     cmd_rx: &Receiver<PeerCmd<A>>,
     event_tx: &Sender<WorkerEvent>,
     config: &PoolConfig,
-    failure_count: &mut u32,
+    failure_count: &mut u64,
 ) -> WorkerState
 where
     A: Adapter + Send + 'static,
@@ -328,7 +328,7 @@ where
                 let msg = e.to_string();
                 let reason = classify_adapter_error(e);
                 let now = Instant::now();
-                *failure_count += 1;
+                *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
                     reason,
@@ -358,7 +358,7 @@ where
                 let msg = e.to_string();
                 let reason = classify_adapter_error(e);
                 let now = Instant::now();
-                *failure_count += 1;
+                *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
                     reason,
@@ -383,7 +383,7 @@ where
                 let detail = nodedown_detail(reason);
                 let peer_reason = map_nodedown_reason(reason.clone());
                 let now = Instant::now();
-                *failure_count += 1;
+                *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
                     reason: peer_reason,
@@ -435,7 +435,7 @@ fn emit_snapshot(
     event_tx: &Sender<WorkerEvent>,
     node: &NodeName,
     state: &WorkerState,
-    failure_count: u32,
+    failure_count: u64,
     connected_at: Option<Instant>,
 ) {
     let (peer_state, conn_at) = match state {
@@ -649,7 +649,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 // discarded when the closure exits.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut state = WorkerState::Connecting;
-                    let mut failure_count: u32 = 0;
+                    let mut failure_count: u64 = 0;
 
                     loop {
                         match state {
@@ -1073,7 +1073,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 // (same path as add_peer on a Failed entry). The old channel
                 // is already disconnected; join is a no-op.
                 if let Some(mut handle) = self.peers.remove(&node) {
-                    handle.snapshot.failure_count += 1;
+                    handle.snapshot.failure_count = handle.snapshot.failure_count.saturating_add(1);
                     if let Some(worker) = handle.worker.take() {
                         // The thread panicked, so join() returns Err -- discard.
                         let _ = worker.join();
@@ -1174,7 +1174,7 @@ fn compute_next_state(
                 return NextReconnect::Failed;
             }
             NextReconnect::Reconnecting {
-                attempt: current_attempt + 1,
+                attempt: current_attempt.saturating_add(1),
                 next_try_at: now + *delay,
                 last_error,
             }
@@ -1203,7 +1203,7 @@ fn compute_next_state(
             };
             let final_nanos = (capped + jitter).max(0.0) as u64;
             NextReconnect::Reconnecting {
-                attempt: current_attempt + 1,
+                attempt: current_attempt.saturating_add(1),
                 next_try_at: now + Duration::from_nanos(final_nanos),
                 last_error,
             }
@@ -1308,5 +1308,46 @@ mod tests {
             classify_adapter_error(TestError("connection is already closed")),
             PeerDownReason::Closed
         ));
+    }
+
+    #[test]
+    fn fixed_delay_reconnect_attempt_saturates_at_u32_max() {
+        let state = compute_next_state(
+            &ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(1),
+                max_attempts: None,
+            },
+            u32::MAX,
+            "still down".to_owned(),
+            Instant::now(),
+            0.0,
+        );
+
+        match state {
+            NextReconnect::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextReconnect::Failed => panic!("unlimited retries should keep reconnecting"),
+        }
+    }
+
+    #[test]
+    fn exponential_reconnect_attempt_saturates_at_u32_max() {
+        let state = compute_next_state(
+            &ReconnectPolicy::ExponentialBackoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_secs(1),
+                multiplier: 2.0,
+                jitter_fraction: 0.0,
+                max_attempts: None,
+            },
+            u32::MAX,
+            "still down".to_owned(),
+            Instant::now(),
+            0.0,
+        );
+
+        match state {
+            NextReconnect::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextReconnect::Failed => panic!("unlimited retries should keep reconnecting"),
+        }
     }
 }

@@ -228,6 +228,37 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_erldist::{DFlags, DistMessage};
+    use erly_otp_harness::mock_async::mock_local_caller;
+
+    #[derive(Debug)]
+    struct TestError;
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("poll failed")
+        }
+    }
+
+    impl std::error::Error for TestError {}
+
+    struct TestAdapter;
+
+    impl AsyncAdapter for TestAdapter {
+        type Error = TestError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
 
     /// Every `NodeDownReason` maps to its own distinct `PeerDownReason`; the
     /// mapping is 1:1 so the OTP `nodedown_reason` identity survives the pool
@@ -245,6 +276,17 @@ mod tests {
         assert!(matches!(
             map_nodedown_reason(NodeDownReason::send_net_tick_failed_for_test("test")),
             PeerDownReason::SendNetTickFailed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_error_closes_actor_with_adapter_error() {
+        let mut actor = PeerActor::new(TestAdapter, Rpc::new(mock_local_caller(), false));
+        let outcome = actor.step_inbound(Err(TestError)).await;
+
+        assert!(matches!(
+            outcome,
+            StepOutcome::Closed(PeerDownReason::AdapterError { .. })
         ));
     }
 }

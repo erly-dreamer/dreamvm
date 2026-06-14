@@ -100,7 +100,7 @@ impl PeerHost {
 
 struct PeerEntry<A: AsyncAdapter> {
     state: PeerInternalState<A>,
-    failure_count: u32,
+    failure_count: u64,
     reconnect: ReconnectPolicy,
 }
 
@@ -1275,7 +1275,7 @@ fn on_connect_failure_inner<A>(
 
             // Now mutate the entry (releases the contains_key borrow).
             let entry = inner_g.peers.get_mut(node).unwrap();
-            entry.failure_count += 1;
+            entry.failure_count = entry.failure_count.saturating_add(1);
             match &next_state {
                 NextState::Reconnecting {
                     attempt: next_attempt,
@@ -1366,7 +1366,7 @@ fn on_peer_exit_inner<A>(
         }
 
         let reconnect = entry.reconnect.clone();
-        entry.failure_count += 1;
+        entry.failure_count = entry.failure_count.saturating_add(1);
         let next_state = compute_next_state(&reconnect, 1, reason_str.clone(), now, jitter_rand);
 
         let (new_state, retry, follow_event) = match &next_state {
@@ -1655,7 +1655,7 @@ fn compute_next_state(
                 return NextState::Failed;
             }
             NextState::Reconnecting {
-                attempt: current_attempt + 1,
+                attempt: current_attempt.saturating_add(1),
                 next_try_at: now + *delay,
                 last_error,
             }
@@ -1689,7 +1689,7 @@ fn compute_next_state(
             let delay = Duration::from_nanos(final_nanos);
 
             NextState::Reconnecting {
-                attempt: current_attempt + 1,
+                attempt: current_attempt.saturating_add(1),
                 next_try_at: now + delay,
                 last_error,
             }
@@ -1798,7 +1798,9 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::emit_clean_disconnect;
+    use super::{NextState, compute_next_state, emit_clean_disconnect};
+    use erly_dist_pool_types::ReconnectPolicy;
+    use std::time::{Duration, Instant};
 
     /// The normal clean-removal case: no entry holds the slot when the
     /// notice is processed, so the departure is emitted.
@@ -1820,5 +1822,46 @@ mod tests {
     #[test]
     fn clean_disconnect_emits_when_same_generation_still_up() {
         assert!(emit_clean_disconnect(Some(7), 7));
+    }
+
+    #[test]
+    fn fixed_delay_reconnect_attempt_saturates_at_u32_max() {
+        let state = compute_next_state(
+            &ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(1),
+                max_attempts: None,
+            },
+            u32::MAX,
+            "still down".to_owned(),
+            Instant::now(),
+            0.0,
+        );
+
+        match state {
+            NextState::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextState::Failed => panic!("unlimited retries should keep reconnecting"),
+        }
+    }
+
+    #[test]
+    fn exponential_reconnect_attempt_saturates_at_u32_max() {
+        let state = compute_next_state(
+            &ReconnectPolicy::ExponentialBackoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_secs(1),
+                multiplier: 2.0,
+                jitter_fraction: 0.0,
+                max_attempts: None,
+            },
+            u32::MAX,
+            "still down".to_owned(),
+            Instant::now(),
+            0.0,
+        );
+
+        match state {
+            NextState::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextState::Failed => panic!("unlimited retries should keep reconnecting"),
+        }
     }
 }

@@ -405,7 +405,7 @@ pub struct PeerSnapshot {
     /// connection. A future change that bumped `failure_count` while a peer
     /// stayed `Up` would silently break that consumer (spuriously dropping
     /// live in-flight calls); do not do it.
-    pub failure_count: u32,
+    pub failure_count: u64,
 }
 
 // ---------------------------------------------------------------------------

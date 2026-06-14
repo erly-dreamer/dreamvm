@@ -80,10 +80,11 @@ pub(crate) async fn run_coordinator(
                     // Reached only when `peers` is non-empty (the outer
                     // `if peers.is_empty()` guard above); `next()` on a
                     // non-empty `FuturesUnordered` resolves to `Some(_)`.
-                    debug_assert!(
-                        completion.is_some(),
-                        "FuturesUnordered::next returned None on a non-empty stream",
-                    );
+                    let Some(()) = completion else {
+                        unreachable!(
+                            "FuturesUnordered::next returned None on a non-empty stream"
+                        );
+                    };
                     // A peer's future completed (normal exit, adapter close,
                     // or caught panic). Decrement so the pool can reuse the
                     // slot.

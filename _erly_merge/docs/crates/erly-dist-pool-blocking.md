@@ -99,7 +99,7 @@ pub struct PeerSnapshot {
     pub node: NodeName,
     pub state: PeerState,
     pub connected_at: Option<Instant>,
-    pub failure_count: u32,
+    pub failure_count: u64,
 }
 
 pub enum PeerState {

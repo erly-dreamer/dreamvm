@@ -381,10 +381,11 @@ they ship before the `ready` flip.
 
 - **Unit tests** per public method.
 - **MockAsyncAdapter integration tests** (`erly-otp-harness`
-  with `mock-tokio` feature) parameterised over both layouts
-  via the `both_layouts!` macro: every shared-behaviour test
-  runs once for `TaskPerPeer` and once for `Multiplexed
-  { peers_per_task = 4 }`.
+  with `mock-tokio` feature). Core shared-behaviour tests and
+  coordinator-sensitive regressions run over both `TaskPerPeer`
+  and `Multiplexed { peers_per_task = 4 }`; single-layout tests
+  cover behavior whose implementation path is layout-neutral or
+  whose setup is specific to one layout.
 - **Cancellation-state-safety tests** at every `.await` point
   on public APIs.
 - **Per-peer panic-isolation tests** under both layouts (the
