@@ -774,6 +774,32 @@ impl Scheduler {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Set the DREAM-only off-heap (in-transit) signal-queue hard cap (M5).
+    ///
+    /// `0` means OFF / unbounded (the default). A non-zero `N` arms the
+    /// additive cap: a process whose typed signal queue reaches `N` is
+    /// terminated with `{signal_queue_overflow, N}` at its next scheduler slot
+    /// boundary (the M3-colocated check in `run_loop`). OTP places no length
+    /// bound on the in-transit signal queue, so this is an additive DREAM
+    /// correctness bound; with the default (`0`) the signal-queue path stays
+    /// byte-for-byte C BEAM. Signals are never dropped or reordered.
+    ///
+    /// Takes `&self` (interior mutability via `AtomicU64`), like
+    /// [`Self::set_max_message_queue_len`].
+    pub fn set_max_signal_queue_len(&self, cap: u64) {
+        self.env
+            .max_signal_queue_len
+            .store(cap, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Return the configured signal-queue hard cap (`0` = OFF). Companion getter
+    /// for [`Self::set_max_signal_queue_len`].
+    pub fn max_signal_queue_len(&self) -> u64 {
+        self.env
+            .max_signal_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Set the code-loading mode for this scheduler (task #109).
     ///
     /// The daemon calls this from `run_node` after `Scheduler::with_node`,

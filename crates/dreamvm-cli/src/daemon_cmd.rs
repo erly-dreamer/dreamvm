@@ -1574,6 +1574,19 @@ async fn run_node(
         );
     }
 
+    // M5: wire the DREAM-only off-heap (in-transit) signal-queue hard cap
+    // (`[resilience] max_signal_queue_len`). Same OFF-by-default contract as the
+    // mailbox cap above; a non-zero value arms the additive cap enforced at the
+    // same M3 slot-boundary check, so the two caps compose.
+    if let Some(cap) = config.scheduler.max_signal_queue_len {
+        scheduler.set_max_signal_queue_len(cap);
+        tracing::info!(
+            max_signal_queue_len = cap,
+            "[resilience] signal-queue hard cap armed; processes exceeding it are \
+             terminated with {{signal_queue_overflow, N}}"
+        );
+    }
+
     // Cgroup v2 memory-limit awareness: read the container memory limit and
     // apply advisory scaled defaults for max_processes and atom_table_size.
     // This only takes effect when the operator has NOT explicitly set `+P` or

@@ -249,11 +249,6 @@ remaining work items.
 
 ## Process model + signals
 
-- **Off-heap signal-queue length cap.** The on-heap `max_heap_size`
-  msgq word accounting (BEAM-faithful fold) and the additive
-  `max_message_queue_len` cap both landed (M1-M4). The remaining open
-  item is the *off-heap* signal queue: incoming signals that have not
-  yet been moved into the process mailbox are not bounded by either cap.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live

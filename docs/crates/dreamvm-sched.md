@@ -560,6 +560,25 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
     Default OFF keeps the mailbox path byte-for-byte C BEAM. See
     `docs/design/mailbox-oom-resilience.md` (incl. the two implementation
     deviations: structural-word-size fold + VM-wide atomic vs per-process flag).
+  - **M5 (additive cap -- off-heap signal queue):** the `max_signal_queue_len`
+    hard cap (`Environment::max_signal_queue_len`, set via
+    `Scheduler::set_max_signal_queue_len`; 0 = OFF, the default) bounds the
+    OUTER (in-transit) signal queue -- the typed `Process::signal_queue` of
+    Exit / Down / Monitor / Link / Unlink signals not yet folded into the
+    mailbox. OTP places NO length bound on this queue (`sig_inq` is an unbounded
+    linked list; `erl_message.h`'s `ErtsSignalInQueue` carries no length field
+    and `erl_proc_sig_queue.c` never rejects an enqueue), so this is an
+    additive DREAM correctness bound, NOT an OTP-mirrored one. Unlike M3 it is
+    checked at SLOT ENTRY (before the dispatcher drains the queue at LoopRec /
+    the reduction-yield boundary), because that is the only moment the peak
+    in-transit backlog is observable -- a post-dispatch check would always see a
+    near-empty queue. On breach the owning process is terminated with the
+    trappable `{signal_queue_overflow, N}` (distinct from M3's
+    `{message_queue_overflow, N}` and OTP's `killed` so a crash report names the
+    bound that tripped) via the normal exit cascade -- never dropping or
+    reordering a signal. The two caps compose: a process can breach either
+    independently. Default OFF keeps the signal path byte-for-byte C BEAM. Tests:
+    `tests/signal_queue_cap.rs`.
 
 ### Out of scope
 

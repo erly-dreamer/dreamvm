@@ -425,6 +425,85 @@ impl Scheduler {
             proc.status = ProcessStatus::Running;
         }
 
+        // M5: DREAM-only off-heap (in-transit) signal-queue hard cap
+        // (`[resilience] max_signal_queue_len`).
+        //
+        // The M3 mailbox cap (below, post-dispatch) bounds the INNER queue
+        // (folded messages); this bounds the OUTER queue -- the typed
+        // `Process::signal_queue` of Exit / Down / Monitor / Link / Unlink
+        // signals that have arrived but not yet been folded into the mailbox by
+        // the interp's LoopRec / reduction-boundary drain. OTP places no length
+        // bound on this queue (`sig_inq` is an unbounded linked list;
+        // `erl_message.h`'s `ErtsSignalInQueue` carries no length field, and
+        // `erl_proc_sig_queue.c` never rejects an enqueue), so the cap is an
+        // additive DREAM correctness bound: it prevents a flood of in-transit
+        // signals (e.g. a fast producer link/monitor/exit-signalling a slower
+        // target across many of its own slots) from exhausting memory.
+        //
+        // Checked HERE -- at slot entry, BEFORE the dispatch drains the queue --
+        // rather than in the M3 post-dispatch epilogue, because the dispatcher
+        // drains the whole signal queue every slot (at LoopRec and at the
+        // reduction-yield boundary, `drain_signals` in dreamvm-interp). A
+        // post-dispatch check would always observe a near-empty queue and never
+        // see the accumulated peak. Slot entry is the moment the in-transit
+        // backlog is at its largest for this process, so it is the faithful
+        // memory bound. It still COMPOSES with the M3 mailbox cap: a process can
+        // breach either independently, with a reason naming exactly which.
+        //
+        // A process that keeps up drains to a small queue each slot, so it sits
+        // well under any reasonable cap and never trips. Only a genuine backlog
+        // of `>= N` un-drained signals terminates the OWNING process with the
+        // trappable reason `{signal_queue_overflow, N}` (distinct from M3's
+        // `{message_queue_overflow, N}` and OTP's `killed`, so a crash report
+        // names the bound that tripped). Signals are NEVER dropped or reordered:
+        // the whole queue is reclaimed by the normal exit cascade.
+        //
+        // Default OFF (cap == 0): a single Relaxed load and a branch, then bails
+        // -- the signal path stays byte-for-byte C BEAM.
+        let sig_cap = self
+            .env
+            .max_signal_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let sigq_over_cap = sig_cap > 0
+            && self
+                .table
+                .get(&erl_pid)
+                .is_some_and(|proc| (proc.signal_queue.len() as u64) >= sig_cap);
+        if sigq_over_cap {
+            let sq_len = self
+                .table
+                .get(&erl_pid)
+                .map(|p| p.signal_queue.len())
+                .unwrap_or(0);
+            tracing::warn!(
+                pid = %erl_pid,
+                signal_queue_len = sq_len,
+                cap = sig_cap,
+                "signal-queue hard cap (max_signal_queue_len) breached; terminating \
+                 process with {{signal_queue_overflow, N}}"
+            );
+            let overflow_atom = self
+                .env
+                .atom_table
+                .intern("signal_queue_overflow")
+                .expect("atom table cap");
+            let reason = Term::tuple(vec![
+                Term::atom_indexed(overflow_atom),
+                Term::int(sig_cap as i64),
+            ]);
+            self.pool.remove_task(&erl_pid);
+            self.close_owned_ports(&erl_pid);
+            self.cleanup_owned_ets_tables(&erl_pid);
+            let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
+            maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
+            self.table
+                .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
+            if let Some(node_reason) = node_down {
+                return RunResult::NodeTerminated(node_reason);
+            }
+            return RunResult::Exited(erl_pid, ExitReason::Abnormal(reason), Term::from(0i64));
+        }
+
         // Sync the trace-flag cache on ProcessImpl from the authoritative
         // Process.flags.trace_flags at slot entry.  This keeps the fast-path
         // `process.trace_flags != 0` guard in maybe_emit_call_trace accurate

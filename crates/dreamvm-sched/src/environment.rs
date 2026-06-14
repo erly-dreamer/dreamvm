@@ -417,6 +417,32 @@ pub struct Environment {
     /// the module-level rationale. See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: AtomicU64,
 
+    /// DREAM-only off-heap (in-transit) signal-queue hard cap (M5; the
+    /// `max_message_queue_len` sibling for the outer signal queue).
+    ///
+    /// `0` (the default) means OFF / unbounded: the signal-queue path is
+    /// byte-for-byte C BEAM. OTP places NO length bound on the in-transit
+    /// signal queue (`sig_inq` is an unbounded linked list; `erl_message.h`
+    /// `ErtsSignalInQueue` carries no length field, and `erl_proc_sig_queue.c`
+    /// never rejects an enqueue), so this is an additive DREAM correctness
+    /// bound, not an OTP-mirrored one.
+    ///
+    /// A non-zero `N` arms the cap: a process whose typed signal queue
+    /// (`Process::signal_queue` -- the not-yet-folded Exit / Down / Monitor /
+    /// Link / Unlink signals) reaches `N` is terminated with
+    /// `{signal_queue_overflow, N}` at its next scheduler slot boundary (the
+    /// M3-colocated check in `run_loop`). Signals are never dropped or
+    /// reordered: the whole queue is reclaimed as part of teardown. Every
+    /// signal push that targets a parked process wakes it (Waiting -> Runnable),
+    /// so a flooded target always gets a slot for the check to fire.
+    ///
+    /// VM-wide rather than per-process for the same reason as
+    /// [`Self::max_message_queue_len`]: the single-tenant operator sets one
+    /// policy; a per-process field every process shares unchanged would be a
+    /// costume. `AtomicU64` for `Arc<Environment>` readiness; `Relaxed` per the
+    /// module-level rationale.
+    pub max_signal_queue_len: AtomicU64,
+
     /// VM-global halt trigger (multi-scheduler R5 / decomposition H7).
     ///
     /// Set by whichever scheduler observes a halt request (`init:stop`,
@@ -516,6 +542,7 @@ impl Environment {
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             max_message_queue_len: AtomicU64::new(0),
+            max_signal_queue_len: AtomicU64::new(0),
             halt_cell: SharedHaltCell::new(),
             // R5: single-scheduler at v0.6. The R6 flip sets this to `+S`.
             scheduler_count: AtomicU32::new(1),

@@ -555,6 +555,22 @@ pub struct SchedulerConfig {
     /// so this is a DREAM-only `dream.toml` knob, not a `vm.args` passthrough.
     /// See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: Option<u64>,
+
+    /// `[resilience] max_signal_queue_len` -- DREAM-only hard cap on a
+    /// process's off-heap (in-transit) signal-queue length (M5).
+    ///
+    /// `None` (the default, and the `0` sentinel) means OFF / unbounded: the
+    /// signal-queue path is byte-for-byte C BEAM. OTP places no length bound on
+    /// the in-transit signal queue, so like [`Self::max_message_queue_len`]
+    /// the only provably-additive default is OFF.
+    ///
+    /// `Some(N)` (N > 0) arms the additive resilience bound: when a process's
+    /// typed signal queue (not-yet-folded Exit / Down / Monitor / Link / Unlink
+    /// signals) reaches `N`, the owning process is terminated with the trappable
+    /// exit reason `{signal_queue_overflow, N}` at its next scheduler slot
+    /// boundary (see `dreamvm-sched`'s M3-colocated check). Signals are never
+    /// dropped or reordered.
+    pub max_signal_queue_len: Option<u64>,
 }
 
 /// Distribution knobs.
@@ -1187,6 +1203,9 @@ pub struct SchedulerTable {
 /// # Kill a process whose mailbox reaches this many messages. 0 / absent =
 /// # OFF (unbounded -- the C BEAM default). DREAM-only; OTP has no analogue.
 /// max_message_queue_len = 100000
+/// # Kill a process whose off-heap (in-transit) signal queue reaches this many
+/// # signals. 0 / absent = OFF (unbounded). DREAM-only; OTP has no analogue.
+/// max_signal_queue_len = 50000
 /// ```
 ///
 /// See `docs/design/mailbox-oom-resilience.md`.
@@ -1196,6 +1215,11 @@ pub struct ResilienceTable {
     /// `max_message_queue_len = N`. Hard cap on a process's mailbox length.
     /// `0` and absent both mean OFF (unbounded); any `N > 0` arms the cap.
     pub max_message_queue_len: Option<u64>,
+
+    /// `max_signal_queue_len = N`. Hard cap on a process's off-heap
+    /// (in-transit) signal-queue length (M5). `0` and absent both mean OFF
+    /// (unbounded); any `N > 0` arms the cap.
+    pub max_signal_queue_len: Option<u64>,
 }
 
 /// `[dist]` table.
@@ -1792,6 +1816,13 @@ pub fn resolve(
             .max_message_queue_len
             .filter(|&n| n > 0)
             .or(defaults.scheduler.max_message_queue_len),
+        // DREAM-only signal-queue hard cap (M5). Same file-rung-only contract
+        // and `0`-normalises-to-None semantics as the mailbox cap above.
+        max_signal_queue_len: file
+            .resilience
+            .max_signal_queue_len
+            .filter(|&n| n > 0)
+            .or(defaults.scheduler.max_signal_queue_len),
     };
 
     // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
@@ -3166,6 +3197,65 @@ mod tests {
             &VmFlags::default(),
         );
         assert_eq!(cfg.scheduler.max_message_queue_len, Some(100_000));
+    }
+
+    // -- M5: [resilience] max_signal_queue_len round-trip ----------------------
+
+    #[test]
+    fn resilience_max_signal_queue_len_absent_resolves_none() {
+        // No [resilience] section: the signal-queue cap defaults OFF (None).
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_signal_queue_len, None);
+    }
+
+    #[test]
+    fn resilience_max_signal_queue_len_zero_normalises_to_none() {
+        // The `0` sentinel means OFF, indistinguishable from an absent key.
+        let file = DreamToml::parse("[resilience]\nmax_signal_queue_len = 0\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_signal_queue_len, None);
+    }
+
+    #[test]
+    fn resilience_max_signal_queue_len_positive_resolves_some() {
+        // A non-zero value arms the cap.
+        let file =
+            DreamToml::parse("[resilience]\nmax_signal_queue_len = 50000\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_signal_queue_len, Some(50_000));
+    }
+
+    #[test]
+    fn resilience_both_caps_resolve_independently() {
+        // The mailbox cap and the signal-queue cap are independent knobs in the
+        // same [resilience] table -- proof they compose at the config rung.
+        let file = DreamToml::parse(
+            "[resilience]\nmax_message_queue_len = 100000\nmax_signal_queue_len = 20000\n",
+        )
+        .expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_message_queue_len, Some(100_000));
+        assert_eq!(cfg.scheduler.max_signal_queue_len, Some(20_000));
     }
 
     // -- RELEASE_VSN / RELEASE_ROOT / RELEASE_TMP / RELEASE_PROG (#102) --------
