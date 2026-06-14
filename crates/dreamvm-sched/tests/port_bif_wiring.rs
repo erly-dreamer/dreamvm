@@ -385,3 +385,103 @@ fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same malformed-port-send badsig, but via the `!` SEND OPERATOR rather
+/// than `erlang:send/2`. OTP routes both `Dest ! Msg` and `erlang:send/2`
+/// through the shared `do_send` (`bif.c`), so a malformed `Port ! BadMsg`
+/// surfaces the identical `{'EXIT', Port, badsig}` to a trapping owner. DREAM's
+/// `op_send` opcode and `try_intercept_send` BIF path both funnel into
+/// `dispatch_port_bang_op`; this test pins the OPERATOR leg independently of the
+/// `erlang:send/2` BIF leg above so a regression in either dispatch site is
+/// caught.
+///
+/// Differential reference (OTP 29.0.1):
+/// ```erlang
+/// process_flag(trap_exit, true),
+/// P = open_port({spawn_executable, "/bin/cat"}, []),
+/// P ! not_a_valid_port_message,
+/// receive {'EXIT', Port, Reason} -> {is_port(Port), Reason} end
+/// %% => {true, badsig}
+/// ```
+/// OTP source: `erts/emulator/beam/io.c::erts_port_command` (io.c:3987-4010)
+/// rejects the non-`{Pid, command|connect|close}` term and calls
+/// `bad_port_signal` -> `send_badsig` (io.c:1246-1254), delivering a `badsig`
+/// exit signal to the port's connected (owner) process; the sender's `!`
+/// returns the message and the port survives.
+#[test]
+fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("bang-port-badsig");
+    compile(
+        &erlc,
+        &dir,
+        "bang_port_badsig_test",
+        "-module(bang_port_badsig_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             process_flag(trap_exit, true),\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             Ret = (P ! not_a_valid_port_message),\n\
+             %% `!` returns its RHS unchanged; the port stays alive.\n\
+             Alive = erlang:is_port(P),\n\
+             receive\n\
+                 {'EXIT', Port, Reason} -> {is_port(Port), Reason, Ret, Alive}\n\
+             after 2000 -> timeout\n\
+             end.\n",
+    );
+
+    let value = drive_with_tokio(&dir, "bang_port_badsig_test");
+    match value.view() {
+        ReprView::Tuple(t) if t.len() == 4 => {
+            match t[0].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "true",
+                    "the EXIT `From` must be a port (is_port(Port) =:= true)"
+                ),
+                other => panic!("expected is_port boolean, got {other:?}"),
+            }
+            match t[1].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "badsig",
+                    "malformed `Port ! Msg` must surface reason `badsig` (OTP 29.0.1)"
+                ),
+                other => panic!("expected `badsig` atom, got {other:?}"),
+            }
+            // `!` returns its RHS unchanged.
+            match t[2].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "not_a_valid_port_message",
+                    "`Port ! Msg` must return Msg unchanged (OTP `!` semantics)"
+                ),
+                other => panic!("expected the sent message returned, got {other:?}"),
+            }
+            // The port survives the badsig (only the owner is signalled).
+            match t[3].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "true",
+                    "the port must stay alive after a malformed send (badsig hits \
+                     the owner, not the port; OTP io.c:1246-1254)"
+                ),
+                other => panic!("expected port-alive boolean, got {other:?}"),
+            }
+        }
+        ReprView::Atom(a) if a.atom().as_str() == "timeout" => {
+            panic!("no `{{'EXIT', Port, badsig}}` arrived -- badsig dropped on the `!` path")
+        }
+        _ => panic!("expected {{IsPort, Reason, Ret, Alive}} 4-tuple, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1686,6 +1686,24 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// never leaks into an unrelated later call.
     pub failed_autoload: Option<AtomIndex>,
 
+    /// One-shot: terminate the process with `x_regs[0]` at the next slot entry.
+    ///
+    /// Set when a trapping BIF is tail-called as the LAST expression of a
+    /// top-level function (empty call stack). OTP compiles such a site to a
+    /// bare `call_ext_only` whose saved CP is the process-exit continuation:
+    /// when the BIF traps and later resumes, BEAM "returns" into that CP and
+    /// the process terminates with the BIF's result. DREAM has no real frame to
+    /// pop (the call stack is empty), so it parks with `InterpError::Trapped`
+    /// and arms this flag; `resume_completed_traps` writes the future's result
+    /// into `x_regs[0]` and re-enters `Dispatcher::run`, which observes the flag
+    /// at slot entry, clears it, and returns `Ok(x_regs[0])` -- terminating the
+    /// process with the trap result, exactly as the OTP CP-return would.
+    ///
+    /// One-shot (cleared on the slot that consumes it) so it never leaks into a
+    /// later, unrelated resume. Checked at slot entry only -- the hot dispatch
+    /// loop is untouched.
+    pub terminate_on_resume: bool,
+
     /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
     /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
@@ -4980,6 +4998,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
+            terminate_on_resume: false,
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
             caught_stacktrace: Term::nil(),
@@ -5613,19 +5632,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // BIF wins so the boot does not die on the first
         // `fun lists:member/2` invoked through a HO path.
         //
-        // Known gap: interp-level intercepts -- runtime-state
-        // (`dispatch_runtime_bif`: system_info, memory, ...) AND the pdict
-        // MFAs -- are NOT reachable through this external-fun path. A
-        // `fun erlang:system_info/1` or `fun erlang:erase/1` dispatched by a
-        // native HO BIF (`lists:foreach`, `maps:map`, ...) routes into the
-        // BifTable stub and raises (undef / dream_pdict_misroute). The five
-        // proc_ctx-bearing dynamic-apply sites route both families
-        // (`Dispatcher::dispatch_pdict_bif_for_apply` +
-        // `dispatch_runtime_bif_for_apply`), but the HO-BIF path is more
-        // involved: the scheduler-side `BifProcess::apply_fun` wraps the
-        // dispatch, so a pre-check here does not fire. Closing it needs its
-        // own investigation; rides the backlog entry "Interp-level intercepts
-        // unreachable via dynamic apply" (extended to cover pdict).
+        // Interp-level intercept precedence, identical to the direct
+        // `op_call_ext` path (ADR 0008): an external `fun M:F/A` dispatched
+        // by a native HO BIF (`lists:foreach`, `lists:map`, `maps:map`, ...)
+        // must reach the same pdict / runtime-state / synchronous-family
+        // intercepts the direct call does, BEFORE the native BifTable lookup.
+        // Before these arms a `fun erlang:erase/1` raised
+        // `dream_pdict_misroute` and a `fun erlang:system_info/1` /
+        // `fun code:which/1` autoloaded the target `.beam` and ran its
+        // `nif_error(undefined)` stub (-> `undef`), where C BEAM serves the
+        // dictionary / runtime info / code lookup. The intercept families
+        // covered below: pdict, `dispatch_runtime_bif` (system_info, memory,
+        // erts_internal, ...), `persistent_term`, `prim_file`/`file`
+        // (`dispatch_file_bif`), and `code` (`dispatch_code_bif`). All are
+        // synchronous on this path (the async `code:soft_purge`/`purge`
+        // orchestration is op_call_ext-only and cannot be reached through a
+        // synchronous `apply_fun_inner`).
         if closure.fun_label == u32::MAX {
             let bif_table = match self.bif_table.as_ref() {
                 Some(b) => Arc::clone(b),
@@ -5684,6 +5706,71 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             {
                 return rt_result;
+            }
+            // 3. Synchronous non-runtime CallExt intercept families the direct
+            //    `op_call_ext` path threads but the external-fun arm previously
+            //    skipped, routing an external `fun M:F/A` of these into the
+            //    target module's `nif_error` stub (-> `undef`) instead of the
+            //    intercept C BEAM serves. Each is synchronous (no trap / no
+            //    ApplyFunCall) so it returns a `Term`/`Exception` directly,
+            //    matching apply_fun_inner's return shape. Checked AFTER the
+            //    pdict + runtime-state families above and BEFORE the native
+            //    BIF lookup, mirroring the `op_call_ext` ordering (ADR 0008).
+            //
+            //    * `persistent_term:{get,put,erase,info}` -- reads from the
+            //      slice; needs only the shared `PersistentTermTable`.
+            //    * `prim_file:*` (`dispatch_file_bif`) -- the synchronous
+            //      `file`/`prim_file` intercepts; reads from the slice.
+            if mod_name == "persistent_term"
+                && let Some(c) = ctx.as_deref_mut()
+                && let Some(table) = c.persistent_term_table.clone()
+                && let Some(result) = dreamvm_persistent_term::dispatch::dispatch(
+                    &mod_name,
+                    &fun_name,
+                    closure.arity,
+                    args,
+                    &table,
+                )
+            {
+                return match result {
+                    Ok(BifReturn::Term(v)) => Ok(v),
+                    Ok(BifReturn::Trap(_)) => {
+                        unreachable!("persistent_term BIFs do not trap")
+                    }
+                    Ok(BifReturn::ApplyFunCall { .. }) => {
+                        unreachable!("persistent_term BIFs are not HO BIFs")
+                    }
+                    Err(exc) => Err(exc),
+                };
+            }
+            if let Some(file_result) =
+                dispatch_file_bif(args, bif_table.as_ref(), &fun_name, closure.arity)
+            {
+                return file_result;
+            }
+            //    * `code:*` (`dispatch_code_bif`) -- the synchronous code
+            //      intercepts (`which`, `ensure_loaded`, `is_loaded`, ...).
+            //      Reads its args from `self.x_regs[0..arity]`, so splat the
+            //      slice into the registers first (the module-dispatch fallback
+            //      below splats too; doing it here is idempotent for that path).
+            //      The async `code:soft_purge`/`purge` orchestration lives in
+            //      `try_intercept_code` (op_call_ext only) and is not reachable
+            //      via a synchronous `apply_fun_inner`, so the sync arm is the
+            //      complete code surface here.
+            if mod_name == "code" && ctx.is_some() {
+                let arity_usize = closure.arity as usize;
+                if arity_usize > 0 {
+                    self.ensure_x(arity_usize - 1);
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    self.x_regs[i] = arg.clone();
+                }
+                if let Some(c) = ctx.as_deref_mut()
+                    && let Some(code_result) =
+                        dispatch_code_bif(self, c, &fun_name, closure.arity, bif_table.as_ref())
+                {
+                    return code_result;
+                }
             }
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
                 return bif_table.dispatch(bif_ref, args).map(|br| match br {
@@ -6743,6 +6830,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // with Err). Route it through `raise_exception` so catch/try frames are
         // consulted before the exception propagates to the scheduler.
         if let Some(exc) = self.process.exception.take() {
+            // An Err-resolved trap clears any armed top-level terminate one-shot:
+            // the exception propagates instead of a normal termination.
+            self.process.terminate_on_resume = false;
             let cur = &*self.cur_module;
             match raise_exception(self.process, cur, exc) {
                 Ok((handler_ip, handler_mod)) => {
@@ -6754,6 +6844,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
             }
+        }
+        // Top-level trapping-tail-call termination (one-shot). A trapping BIF
+        // tail-called as the last expression of a top-level function parked with
+        // this flag armed (empty call stack -> no frame to resume into). The
+        // scheduler has now written the resolved trap result into `x_regs[0]`;
+        // terminate the process with it, mirroring OTP's CP-return into the
+        // process-exit continuation. Checked once per slot entry, never in the
+        // hot loop.
+        if self.process.terminate_on_resume {
+            self.process.terminate_on_resume = false;
+            return Ok(self.process.x_regs[0].clone());
         }
         // Hold the active module's `Arc` in a loop-local, detached from the
         // `&mut self` borrow that `dispatch_instr` needs. This is the A1
@@ -7015,6 +7116,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             closure_entry_ip,
             resume_ip,
             cont: Box::new(cont),
+        })
+    }
+
+    /// Trap from a trapping BIF tail-called as the LAST expression of a
+    /// top-level function (empty call stack -- no caller frame to resume into).
+    ///
+    /// OTP compiles such a site to a bare `call_ext_only` whose saved CP is the
+    /// process-exit continuation: the BIF traps, the scheduler later reschedules
+    /// it, and the resume "returns" into that CP, terminating the process with
+    /// the BIF's result. DREAM has no real frame to pop, so it arms the
+    /// `terminate_on_resume` one-shot and parks with `InterpError::Trapped`. On
+    /// wake, `resume_completed_traps` writes the future's result into
+    /// `x_regs[0]`; the next `Dispatcher::run` slot entry observes the flag and
+    /// terminates the process with `x_regs[0]` (the OTP CP-return semantics).
+    ///
+    /// `resume_ip` is set to the current `ip` (the `call_ext_only` site). It is
+    /// never actually dispatched -- the slot-entry one-shot returns before the
+    /// loop runs -- but a valid in-range IP keeps the scheduler's bookkeeping
+    /// (trace hooks, `ip`-reading diagnostics) well-defined on the resume slot.
+    fn trap_terminating_top_level(
+        &mut self,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.terminate_on_resume = true;
+        Err(InterpError::Trapped {
+            resume_ip: self.process.ip,
+            future: DebugFuture(future),
         })
     }
 
@@ -12455,12 +12583,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         future: DebugFuture(future),
                                     });
                                 }
-                                None => {
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        opcode: 0,
-                                        name: "trap_from_top_level_tail_call",
-                                    });
-                                }
+                                // Empty stack: a trapping BIF tail-called as the
+                                // last expression of a top-level function. No
+                                // caller frame to resume into -- park and arm the
+                                // top-level terminate one-shot so the resume's
+                                // result becomes the process's exit value (OTP's
+                                // CP-return-into-process-exit semantics).
+                                None => return self.trap_terminating_top_level(future),
                             }
                         }
                         Ok(BifReturn::ApplyFunCall { cont }) => {

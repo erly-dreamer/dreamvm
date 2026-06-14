@@ -1512,19 +1512,30 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply intercept gaps (the non-runtime families remain).**
-  RESOLVED part: `apply_fun_inner`'s external-fun arm now applies the
-  same MFA precedence as the other sites -- pdict + runtime-state
-  intercepts, then the `ProcessBifTable` (threading the `ProcessBifCtx`)
-  -- so a `fun erlang:get/1` / `fun erlang:system_info/1` /
-  `fun erlang:is_process_alive/1` handed to a native HO BIF
-  (`lists:filtermap/2`, ...) dispatches identically to a direct call.
-  Covered by `interp_intercepts_via_higher_order_bif_apply_fun`.
-  REMAINING: the non-runtime intercept families (code / init / file /
-  port / persistent_term CallExt intercepts) are still unreachable via
-  dynamic apply -- e.g. `apply(persistent_term, get, [K])` from
-  erl_eval. Sweep the same way (add the intercept arms to the
-  apply/2,3 + Apply-opcode + call_fun + apply_fun_inner sites).
+- **Dynamic-apply intercept gaps -- RESOLVED (Gate-3 item 1, 2026-06-14).**
+  `apply_fun_inner`'s external-fun arm applies the same MFA precedence as
+  the direct `op_call_ext` path: pdict + runtime-state intercepts, then the
+  synchronous non-runtime CallExt families (`persistent_term` via
+  `dreamvm_persistent_term::dispatch`, `prim_file`/`file` via
+  `dispatch_file_bif`, `code` via `dispatch_code_bif`), then the
+  `ProcessBifTable` (threading the `ProcessBifCtx`), then the native
+  `BifTable`, then user-module dispatch. So a `fun erlang:get/1` /
+  `fun erlang:system_info/1` / `fun erlang:is_process_alive/1` /
+  `fun code:is_loaded/1` handed to a native HO BIF (`lists:filtermap/2`,
+  ...) dispatches identically to a direct call -- previously the
+  non-runtime families autoloaded the target `.beam` and ran its
+  `nif_error` stub (-> `undef`). Covered by
+  `interp_intercepts_via_higher_order_bif_apply_fun` (pdict + ProcessBif)
+  and `pdict_via_higher_order_bif_apply_fun` (code intercept) in
+  `dreamvm-sched/tests/erlang_runtime_bifs.rs`. The async
+  `code:soft_purge`/`purge` orchestration is op_call_ext-only and cannot be
+  reached through a synchronous `apply_fun_inner`, so the sync arm is the
+  complete code surface here. NOTE: the `erlang:apply/2,3` (`try_intercept_
+  apply2/3`) sites still thread only pdict/runtime/init/standard_error/halt/
+  ets (NOT the full code/file/persistent_term set); extend them
+  per-consumer if `apply(persistent_term, get, [K])` from erl_eval surfaces
+  as a real gap (the HO-BIF apply_fun path -- the actual Gate-3 item -- is
+  closed).
 - **Match-spec `IsFunctionArity` requires a literal N at compile time.**
   OTP compiles guard-BIF args as general expressions, so
   `{is_function, '$1', '$2'}` is plausibly legal but a DREAM compile
@@ -1619,10 +1630,21 @@ direction already settled.
   the `line` opcodes the OTP compiler chose to emit (one per source statement,
   not per IR instruction) -- this is OTP-faithful, not a gap; `-include`d
   header lines carry their own `LineFile::Named` file string verbatim.
-- **Top-level bare tail-call into a trapping BIF -> `UnsupportedInstruction`.**
-  OTP rewrites heavy tail-BIF sites into a resumable `i_call_ext + deallocate_return`
-  frame; DREAM's `Deallocate + CallExtOnly` with an empty stack has no frame to
-  resume into. FIX: synthesize a top-level resume frame (interp substrate).
+- **Top-level bare tail-call into a trapping BIF -> `UnsupportedInstruction`
+  -- RESOLVED (Gate-3 item 4, 2026-06-14).** OTP compiles a trapping-BIF
+  tail-call (last expression, empty Y-stack) to a bare `call_ext_only` whose
+  saved CP is the process-exit continuation: the BIF traps, reschedules, and
+  the resume returns into that CP, terminating the process with the result.
+  DREAM's `Deallocate + CallExtOnly` empty-stack case had no frame to resume
+  into and raised `UnsupportedInstruction`. FIX: the static-BIF Trap arm's
+  empty-stack `None` case now calls `trap_terminating_top_level`, which arms
+  the `ProcessImpl::terminate_on_resume` one-shot and parks with `Trapped`; on
+  wake, the next `Dispatcher::run` slot entry (after the exception drain so an
+  Err-resolved trap propagates) terminates the process with `x_regs[0]`. The
+  one-shot is checked once per slot entry, never in the hot loop. Covered by
+  `crates/dreamvm/tests/top_level_trapping_tail_call.rs` (real `prim_file:sync/1`
+  fixture). Still fail-fast: the `APPLY_FUN_RETURN_SENTINEL` sentinel-frame edge
+  (closure body trapping under `apply_fun`) -- a different shape, not top-level.
 - **Export dual-source-of-truth** (investigate first). `function_exported/3`
   answers from the ExpT-derived registry while external dispatch scans
   `module.functions`. A mutated `.beam` (ExpT `fact/99` vs body `fact/1`) yields a

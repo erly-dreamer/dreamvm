@@ -2883,6 +2883,59 @@ fn interp_intercepts_via_higher_order_bif_apply_fun() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Non-runtime intercept families via a native higher-order BIF
+/// (`apply_fun_inner` external-fun arm).
+///
+/// The sibling test `interp_intercepts_via_higher_order_bif_apply_fun` proves
+/// the pdict + ProcessBifTable intercepts reach an external `fun M:F/A`
+/// dispatched through a native HO BIF (`lists:filtermap/2`). This test extends
+/// that proof to the synchronous `code:*` intercept family
+/// (`dispatch_code_bif`), which the direct `op_call_ext` path threads but the
+/// external-fun arm previously skipped: an external `fun code:is_loaded/1`
+/// handed to `lists:filtermap/2` fell through the external-fun arm to module
+/// dispatch, autoloaded `code.beam`, and ran its `nif_error` stub (-> `undef`),
+/// where C BEAM serves the code lookup.
+///
+/// `lists:filtermap/2` is one of the HO BIFs DREAM serves natively (not via
+/// `lists.beam`), so its callback invocation lands in `apply_fun_inner`. The
+/// fun is `fun code:is_loaded/1`: for an unknown module C BEAM's
+/// `code:is_loaded/1` returns `false`, which `filtermap` drops -- so the list
+/// is empty. The point is the ABSENCE of the `undef` raise: pre-fix the apply
+/// path raised; post-fix the code intercept answers `false` and `filtermap`
+/// yields `[]`.
+///
+/// OTP 29.0.1 oracle:
+///   `lists:filtermap(fun code:is_loaded/1, [no_such_mod_xyz])` -> `[]`
+#[test]
+fn pdict_via_higher_order_bif_apply_fun() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply-fun-nonruntime");
+    compile(
+        &erlc,
+        &dir,
+        "af_nonruntime",
+        "-module(af_nonruntime).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             lists:filtermap(fun code:is_loaded/1, [no_such_mod_xyz]).\n",
+    );
+    let value = drive_caller(&dir, "af_nonruntime");
+    // [] -- code:is_loaded(no_such_mod_xyz) returned false (dropped by
+    // filtermap). The load-bearing assertion is that this did NOT raise undef:
+    // the synchronous code intercept fired through apply_fun_inner's
+    // external-fun arm instead of autoloading code.beam's nif_error stub.
+    assert!(
+        matches!(value.view(), ReprView::Nil),
+        "code:is_loaded(unknown) via filtermap must yield the empty list [] \
+         (false dropped), got {value:?} -- a raise here means the code \
+         intercept did not reach the external-fun apply path"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // process_limit / port_limit -- OTP-default reporting + `system_limit` cap
 // ---------------------------------------------------------------------------

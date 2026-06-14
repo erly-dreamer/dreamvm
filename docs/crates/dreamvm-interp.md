@@ -20,14 +20,26 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
   scheduler's `resume_completed_traps` exits trap-park. Adds a downward dep on
   `dreamvm-resources` (L7 -> L5). Convention:
   `docs/design/03-concurrency-run-loop.md`.
-  - **Known fail-fast (not a wedge):** a trap from a top-level *bare* tail call
-    -- a process whose entire body is `gen_tcp:accept(L)` with no caller frame
-    to resume into -- returns `InterpError::UnsupportedInstruction { name:
-    "trap_from_top_level_tail_call" }`. This shape does not occur on any real
-    OTP-behaviour path (acceptor/handler loops call the blocking BIF from inside
-    a function body, the `CallExt`/`Apply` sites, never as a bare top-level tail
-    call), so per `resilience.md` it fails fast rather than fabricating a
-    synthetic continuation. A future need can add a top-level resume frame.
+  - **Top-level bare trapping tail-call -- RESOLVED (Gate-3 item 4).** A trap
+    from a top-level *bare* tail call -- a process whose last expression is a
+    trapping BIF (`f(S) -> gen_tcp:recv(S, 0).`, `sync_tail(Fd) ->
+    prim_file:sync(Fd).`) with an empty call stack and no caller frame to
+    resume into -- previously returned `InterpError::UnsupportedInstruction {
+    name: "trap_from_top_level_tail_call" }`. OTP compiles this site to a bare
+    `call_ext_only` whose saved CP is the process-exit continuation: the BIF
+    traps, reschedules, and the resume "returns" into that CP, terminating the
+    process with the BIF's result. DREAM now mirrors that: the static-BIF Trap
+    arm's empty-stack `None` case calls `trap_terminating_top_level`, which arms
+    the `ProcessImpl::terminate_on_resume` one-shot and parks with
+    `InterpError::Trapped`. On wake, `resume_completed_traps` writes the future's
+    result into `x_regs[0]`; the next `Dispatcher::run` slot entry observes the
+    flag (after the exception drain so an Err-resolved trap propagates instead),
+    clears it, and returns `Ok(x_regs[0])` -- terminating with the trap result.
+    The one-shot is checked once per slot entry, never in the hot loop. Covered
+    by `crates/dreamvm/tests/top_level_trapping_tail_call.rs` (real
+    `prim_file:sync/1` fixture, failing-first verified). Still fail-fast: the
+    `APPLY_FUN_RETURN_SENTINEL` sentinel-frame edge (a closure body trapping
+    under `apply_fun`) -- a genuinely different shape not on the top-level path.
   - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
     intercept (`op_nif_start_bif_intercept`, the local-call arm for a
     `-nifs`-declared function whose MFA resolves to a native BIF) threads
@@ -205,14 +217,27 @@ BIFs in `HO_BIF_REGISTRY` DREAM serves without OTP's `lists.beam`) -- reaches
 That method's external-fun arm now applies the same precedence as the other
 sites: **pdict** intercept (served directly against `self.pdict_*` -- `self`
 *is* the live process here, so no `ProcessBifCtx` is needed), then the
-**runtime-state** intercept (`dispatch_runtime_bif`), then the
-**`ProcessBifTable`** (threading the `ProcessBifCtx` so a dynamically-applied
-`spawn` / `monitor` / `is_process_alive` / aggregated ssl/inet/pg process BIF
-dispatches identically to a direct call -- ADR 0008), then the native
-`BifTable`, then user-module dispatch. `apply_fun_inner` is synchronous and
-returns `Result<Term, Exception>`; process BIFs do not trap (see the
-`op_call_ext` ProcessBif arm), so `Trap` / `ApplyFunCall` are `unreachable!`
-here. Covered by `interp_intercepts_via_higher_order_bif_apply_fun` in
+**runtime-state** intercept (`dispatch_runtime_bif`), then the synchronous
+**non-runtime CallExt families** the direct `op_call_ext` path threads --
+**`persistent_term`** (`dreamvm_persistent_term::dispatch`), **`prim_file`/
+`file`** (`dispatch_file_bif`), and **`code`** (`dispatch_code_bif`; reads its
+args from `self.x_regs`, so the slice is splatted into the registers first) --
+then the **`ProcessBifTable`** (threading the `ProcessBifCtx` so a
+dynamically-applied `spawn` / `monitor` / `is_process_alive` / aggregated
+ssl/inet/pg process BIF dispatches identically to a direct call -- ADR 0008),
+then the native `BifTable`, then user-module dispatch (Gate-3 item 1). Before
+the non-runtime families were swept here, a `fun code:is_loaded/1` /
+`fun code:which/1` handed to `lists:filtermap/2` fell through to module
+dispatch, autoloaded `code.beam`, and ran its `nif_error` stub (-> `undef`),
+where C BEAM serves the code lookup. The async `code:soft_purge`/`purge`
+orchestration lives in `try_intercept_code` (op_call_ext-only) and is not
+reachable through a synchronous `apply_fun_inner`, so the sync arm is the
+complete code surface here. `apply_fun_inner` is synchronous and returns
+`Result<Term, Exception>`; the swept families are all synchronous (no trap / no
+`ApplyFunCall`) and process BIFs do not trap (see the `op_call_ext` ProcessBif
+arm), so `Trap` / `ApplyFunCall` are `unreachable!` here. Covered by
+`interp_intercepts_via_higher_order_bif_apply_fun` (pdict + ProcessBif) and
+`pdict_via_higher_order_bif_apply_fun` (code intercept) in
 `dreamvm-sched/tests/erlang_runtime_bifs.rs`.
 
 The `call_fun` opcode path (`dispatch_call_fun_term`) already carried this
