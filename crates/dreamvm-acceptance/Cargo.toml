@@ -33,8 +33,21 @@ path = "src/lib.rs"
 [dependencies]
 # In-harness PKI: a CA + per-node dist certs + a client-facing HTTPS cert.
 rcgen = { workspace = true }
+# The Phoenix-LiveView load driver (`src/ws_load.rs` + `src/bin/ws-load-client.rs`):
+# a real TLS WebSocket Phoenix-Channel ping/pong load client used by the v0.6
+# Workload class 1 perf rig (`scripts/perf-phoenix-liveview-load.sh`). These are
+# normal deps (not dev-deps) so the `[[bin]]` builds under the gate's clippy
+# sweep. Same crypto backend (rustls/ring) as the dist-TLS stack so the rig and
+# the VM agree. The crate stays test-infra: the binary drives the shipped
+# `dreamvm-cli` + a C BEAM node over real sockets and links no runtime crate.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
+# `process` is the dev-only extra the OS-process tests need on top of the
+# load-driver feature set declared under [dependencies].
 tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "macros", "net", "io-util"] }
 # All runtime crates below are consumed strictly as test-only dev-dependencies
 # (no link into a shipped artifact), so the crate stays test-infra and exempt

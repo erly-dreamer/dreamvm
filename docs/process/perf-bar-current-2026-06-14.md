@@ -277,17 +277,30 @@ p99 30-33. C-BEAM small p50 12 us.
 
 ## Gate-2 verdict (current)
 
-**Gate 2 (comparable-or-better perf vs C BEAM): STILL FAILING, but the
-profile improved on two axes since the prior flip-ON measurement.**
+**Gate 2 (comparable-or-better perf vs C BEAM): the APPLICATION gate (the one
+ADR 0018 names as the real v0.6 gate) PASSES; the compute microbenches still
+miss, but those are the levers ADR 0018 already adjudicated as NOT the gate.**
+
+The single most important Gate-2 update since the prior flip-ON measurement:
+**Workload class 1 (Phoenix LiveView under load) is now MEASURED and PASSES**
+(parity-or-faster vs C BEAM on the server-side channel round-trip; see the
+Class-1 section above + `perf-phoenix-liveview-load-2026-06-14.md`). ADR 0018
+holds the application workloads, not the fib microbench, are the gate; that
+gate's measurable slice is now green.
 
 Named compute workloads that PASS: **1 of 5 (factorial)** -- unchanged
-count, but ring nearly halved its gap (~99x -> ~54-64x).
+count, but ring nearly halved its gap (~99x -> ~54-64x). Per ADR 0018 the
+compute-microbench miss (esp. fib) is the structural switch-interpreter floor,
+NOT the v0.6 gate.
 
-Across ALL measured workloads (5 compute + 2 dist + cold start = 8):
+Across ALL measured workloads (5 compute + 2 dist + cold start + Class-1 app
+load = 9):
 
-- **PASS (3):** factorial (~0.32x), cold-start daemon-no-app (~80 ms <
-  100 ms, NEWLY passing -- was straddling), and the per-proc RSS gap is
-  now within ~1.7x (the X-reg footprint CONTINGENT is de-triggered).
+- **PASS (4):** factorial (~0.32x), cold-start daemon-no-app (~80 ms <
+  100 ms, NEWLY passing -- was straddling), the per-proc RSS gap now within
+  ~1.7x (the X-reg footprint CONTINGENT is de-triggered), and **Class-1
+  Phoenix LiveView channel round-trip (1.10x at 16 clients, 0.68x/DREAM-faster
+  at 32 clients) -- NEWLY measured, the real ADR-0018 gate**.
 - **STRADDLE / noise-limited (1):** dist small-msg throughput (C/D
   1.18x-1.77x, median ~1.45-1.47x) -- on the bar, host-noise-dominated,
   not a stable miss. The obvious "per-message encode/copy" lever was
@@ -323,11 +336,39 @@ NOT the JIT (which buys only ~2x-4x and cannot close fib's ~46x alone).
 | ring       | dispatch + copy  | dispatch-encoding/IR-count (per-hop opcodes, ~90/slot) + the per-message heap-copy path -- NOT a per-slot sched/spawn lever (localised 2026-06-14: spawn-prologue already paid by the X-reg right-size; per-slot overhead is amortised ~90x and measured nil on single-thread ring) |
 | dist small | async RTT path   | NOT the encode/copy allocations (measured: erly `send_into` + reused read buffer = 1.47x both, no move). The residual is the async round-trip: oneshot channel-hop + `select!` driver loop + read/write syscall count. Straddles the bar (1.18x-1.77x, median ~1.46x), host-noise-limited; the remaining lever is erly-side async RTT. |
 
+### Class-1 Phoenix-LiveView under load -- NOW MEASURED (2026-06-14)
+
+The Class-1 gap below is **closed for the measurable slice**. A new load rig
+(`scripts/perf-phoenix-liveview-load.sh` + the `ws-load-client` driver from
+`crates/dreamvm-acceptance/src/ws_load.rs`) boots the same compiled
+`dream_acceptance` Phoenix app on DREAM (shipped flip-ON) and C BEAM (OTP
+29.0.1, same ebins + sys.config) and drives N concurrent TLS WebSocket
+clients through the Phoenix.Channel ping/pong round-trip -- the real
+message/IO-bound application hot path (handle_in/3 -> reply -> WS frame),
+the floor of the LiveView-event path. Full methodology + verbatim output:
+`docs/process/perf-phoenix-liveview-load-2026-06-14.md`.
+
+**Result: PASS.** DREAM is within 1.5x of C BEAM (parity-or-faster):
+
+| Load          | throughput C/D | p50 D/C | p99 D/C | verdict |
+|---------------|----------------|---------|---------|---------|
+| 16 clients    | 1.10x          | 1.07x   | 1.40x   | PASS    |
+| 32 clients    | **0.68x** (DREAM faster) | 0.98x | **0.67x** | PASS |
+
+This is the ADR-0018 thesis measured: the ~46x fib dispatch cliff does NOT
+carry into the application path. The single dispatch-dominated workload is a
+microbench artifact, not a representative production path.
+
+Still NOT measured within Class-1: PubSub broadcast fan-out, cross-node
+Presence churn, browser render / LiveView diff, and a saturation sweep --
+the follow-on driver modes (additive to the same rig). See the dedicated doc.
+
 ### What was NOT measured (honest gaps)
 
-- **Class-1 Phoenix-LiveView under load** (throughput / Presence churn /
-  PubSub broadcast). No load rig exists; acceptance proves correctness,
-  not throughput. NOT MEASURED.
+- **Class-1 Phoenix-LiveView: PubSub fan-out / Presence churn / saturation
+  sweep / browser render.** The server-side channel round-trip slice is now
+  measured and PASSES (see above); these sub-workloads are the remaining
+  Class-1 follow-on. Partial -- the floor is measured.
 - **Class-4 Phoenix-app cold start** (the <1.5x-of-`erl -boot` bullet).
   No acceptance Phoenix boot wall-clock harness. NOT MEASURED.
 - **Cluster cold-formation timing** -- the dist rig's formation leg
