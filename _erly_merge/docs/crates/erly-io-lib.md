@@ -117,9 +117,10 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
   fields and inserts `...`. Tied to the same pretty-layout
   machinery; deferred with it. `write_limited`'s *depth* limit
   (the common case) is implemented.
-- **`maps_order` (`k`/`K` modifiers)** (deferred). Requires a
+- **`maps_order` `K` comparator modifier** (deferred). Requires a
   comparator-fun argument; `Term::Map` carries entries in decode
-  order, which is what the default (`undefined`) renders.
+  order, which is what the default (`undefined`) renders. Lowercase
+  `k` is accepted as the ordered/default no-op.
 - **Record pretty-printing via a `RecDefFun`** (out-of-domain;
   no record-definition source is available to a sans-io renderer;
   `Term::NativeRecord` renders structurally).
@@ -138,7 +139,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (18 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (21 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported

@@ -269,6 +269,16 @@ fn printable_binary() {
 }
 
 #[test]
+fn p_binary_and_tp_binary_use_default_latin1_printable_range() {
+    let utf8 = Term::Binary(vec![195, 169]);
+    assert_eq!(
+        format("~p", std::slice::from_ref(&utf8)).unwrap(),
+        "<<\"Ã©\">>"
+    );
+    assert_eq!(format("~tp", &[utf8]).unwrap(), "<<\"Ã©\">>");
+}
+
+#[test]
 fn p_with_l_modifier_disables_strings() {
     // ~lp on a charlist keeps it as integers.
     let cl = list(vec![si(104), si(105)]);

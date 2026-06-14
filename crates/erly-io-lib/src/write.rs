@@ -19,6 +19,8 @@
 //! `printable_unicode_list/1`, `write_string/2`; `io_lib_pretty.erl`
 //! `print_length/7`.
 
+use std::fmt::Write as _;
+
 use erly_etf::{BigInt, Sign, Term};
 
 use crate::float::fwrite_g_shortest;
@@ -29,8 +31,9 @@ pub(crate) enum Mode {
     /// `~w` / `io_lib:write`: no string detection.
     Write,
     /// `~p`: printable lists/binaries render as strings; `strings`
-    /// controls whether detection is enabled (the `l` modifier disables it).
-    Print { strings: bool },
+    /// controls whether detection is enabled (the `l` modifier disables it);
+    /// `unicode` is true for the `t` modifier.
+    Print { strings: bool, unicode: bool },
 }
 
 /// Render a term with no depth limit in write mode (`io_lib:write/1`).
@@ -53,21 +56,21 @@ pub fn write_limited(term: &Term, depth: i32) -> String {
 }
 
 /// Entry point used by the `~p` directive. Single-line pretty form.
-pub(crate) fn print_single_line(term: &Term, depth: i32, strings: bool) -> String {
+pub(crate) fn print_single_line(term: &Term, depth: i32, strings: bool, unicode: bool) -> String {
     let mut out = String::new();
     if depth == 0 {
         out.push_str("...");
         return out;
     }
-    write_term(&mut out, term, depth, Mode::Print { strings });
+    write_term(&mut out, term, depth, Mode::Print { strings, unicode });
     out
 }
 
 /// The shared recursive renderer. `depth` follows OTP's `D` convention.
 fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
     match term {
-        Term::SmallInteger(v) => out.push_str(itoa(i64::from(*v)).as_str()),
-        Term::Integer(v) => out.push_str(itoa(i64::from(*v)).as_str()),
+        Term::SmallInteger(v) => push_i64(out, i64::from(*v)),
+        Term::Integer(v) => push_i64(out, i64::from(*v)),
         Term::BigInt(b) => write_bigint(out, b),
         Term::Float(f) => out.push_str(&fwrite_g_shortest(f.value())),
         Term::Atom(a) => erly_symbols::push_atom_name(out, a.as_str()),
@@ -88,14 +91,14 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
             // index; the index is not in the wire Term, so this cannot be
             // byte-faithful. Render the available fields in the OTP shape.
             out.push('<');
-            out.push_str(itoa(i64::from(p.id())).as_str());
+            push_i64(out, i64::from(p.id()));
             out.push('.');
-            out.push_str(itoa(i64::from(p.serial())).as_str());
+            push_i64(out, i64::from(p.serial()));
             out.push('>');
         }
         Term::Port(p) => {
             out.push_str("#Port<");
-            out.push_str(itoa(p.id() as i64).as_str());
+            push_i64(out, p.id() as i64);
             out.push('>');
         }
         Term::Reference(r) => {
@@ -104,7 +107,7 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
                 if i > 0 {
                     out.push('.');
                 }
-                out.push_str(itoa(i64::from(*id)).as_str());
+                push_i64(out, i64::from(*id));
             }
             out.push('>');
         }
@@ -114,7 +117,7 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
             out.push(':');
             erly_symbols::push_atom_name(out, e.function.as_str());
             out.push('/');
-            out.push_str(itoa(i64::from(e.arity)).as_str());
+            push_i64(out, i64::from(e.arity));
         }
         Term::NewFun(_) => out.push_str("#Fun<...>"),
     }
@@ -123,7 +126,7 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
 fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode: Mode) {
     // Print mode: printable-list detection. OTP's pretty path only treats a
     // *proper* list (Nil tail) made of printable codepoints as a string.
-    if let Mode::Print { strings: true } = mode
+    if let Mode::Print { strings: true, .. } = mode
         && matches!(tail, Term::Nil)
         && let Some(codepoints) = as_printable_codepoints(elements)
     {
@@ -259,7 +262,7 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
 
 /// `io_lib:write_binary/3` (write mode) and the printable-binary `~p` path.
 fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
-    if let Mode::Print { strings: true } = mode {
+    if let Mode::Print { strings: true, .. } = mode {
         // io_lib_pretty: a binary whose bytes are a printable latin1 string
         // renders as <<"...">>. Under the default `printable_range` (latin1)
         // each byte is a latin1 codepoint
@@ -286,7 +289,7 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(itoa(i64::from(*b)).as_str());
+        push_i64(out, i64::from(*b));
         d -= 1;
     }
     out.push_str(">>");
@@ -318,7 +321,7 @@ fn write_bit_binary(out: &mut String, bb: &erly_etf::BitBinary, depth: i32) {
             out.push(',');
         }
         first = false;
-        out.push_str(itoa(i64::from(*b)).as_str());
+        push_i64(out, i64::from(*b));
         d -= 1;
     }
     if let Some(byte) = last {
@@ -327,9 +330,9 @@ fn write_bit_binary(out: &mut String, bb: &erly_etf::BitBinary, depth: i32) {
         }
         // Trailing partial byte: the significant bits are the high `bits`.
         let value = byte >> (8 - bits);
-        out.push_str(itoa(i64::from(value)).as_str());
+        push_i64(out, i64::from(value));
         out.push(':');
-        out.push_str(itoa(i64::from(bits)).as_str());
+        push_i64(out, i64::from(bits));
     }
     out.push_str(">>");
 }
@@ -349,17 +352,18 @@ fn bigint_decimal(digits: &[u8]) -> String {
         return "0".to_string();
     }
     let mut out = Vec::new();
-    while be.iter().any(|&d| d != 0) {
+    let mut start = 0usize;
+    while be[start..].iter().any(|&d| d != 0) {
         let mut rem = 0u32;
-        for d in be.iter_mut() {
+        for d in &mut be[start..] {
             let acc = rem * 256 + *d;
             *d = acc / 10;
             rem = acc % 10;
         }
         out.push(b'0' + rem as u8);
         // Trim leading zeros to keep the loop bounded.
-        while be.len() > 1 && be[0] == 0 {
-            be.remove(0);
+        while start + 1 < be.len() && be[start] == 0 {
+            start += 1;
         }
     }
     out.reverse();
@@ -462,8 +466,6 @@ fn write_quoted_string(out: &mut String, cps: &[u32]) {
     out.push('"');
 }
 
-/// Local integer-to-string without allocation churn; small helper so the
-/// renderer keeps a single linear pass per term.
-fn itoa(v: i64) -> String {
-    v.to_string()
+fn push_i64(out: &mut String, v: i64) {
+    let _ = write!(out, "{v}");
 }
