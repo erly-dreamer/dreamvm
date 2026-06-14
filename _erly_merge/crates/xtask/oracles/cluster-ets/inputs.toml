@@ -1,7 +1,7 @@
 # inputs.toml -- curated oracle scenarios for erly-cluster ets inline parsers.
 #
 # Goal: one scenario per distinct decode branch in the ets submodule.
-# The probe creates four ETS tables with distinct properties on a real OTP
+# The probe creates five ETS tables with distinct properties on a real OTP
 # peer and fixes one of them so the fixation-state parsers produce non-trivial
 # results.
 #
@@ -9,6 +9,7 @@
 #   oracle_named_set      -- named, public, set       (fixed via safe_fixtable)
 #   oracle_named_bag      -- named, protected, bag    (not fixed)
 #   oracle_named_ordered  -- named, private, ordered_set (not fixed)
+#   oracle_named_duplicate_bag -- named, public, duplicate_bag (not fixed)
 #   an unnamed set        -- reference-identified, public
 #
 # Decoder branches covered:
@@ -18,6 +19,7 @@
 #   ets:info undefined   -> `undefined` atom; missing-table path
 #   ets:info ordered_set -> `type` = ordered_set
 #   ets:info bag         -> `type` = bag, `protection` = protected
+#   ets:info duplicate_bag -> `type` = duplicate_bag
 #   ets:info private     -> `protection` = private
 #   ets:info fixed true  -> `true` atom; table is fixed
 #   ets:info fixed false -> `false` atom; table is not fixed
@@ -52,6 +54,11 @@ call_arg    = "-"
 [[input]]
 description = "ets info named bag table has bag type and protected protection"
 op          = "info_bag"
+call_arg    = "-"
+
+[[input]]
+description = "ets info named duplicate_bag table has duplicate_bag type"
+op          = "info_duplicate_bag"
 call_arg    = "-"
 
 [[input]]

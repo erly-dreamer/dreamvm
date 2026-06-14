@@ -7,12 +7,13 @@
 //! - `op`        -- which ets verb was invoked.
 //! - `call_arg`  -- provenance only.
 //!
-//! The probe creates four ETS tables on a real OTP peer with distinct
+//! The probe creates five ETS tables on a real OTP peer with distinct
 //! properties, fixes one via `ets:safe_fixtable/2`, then queries:
 //!
 //!   oracle_named_set      -- named, public, set     (fixed)
 //!   oracle_named_bag      -- named, protected, bag  (not fixed)
 //!   oracle_named_ordered  -- named, private, ordered_set
+//!   oracle_named_duplicate_bag -- named, public, duplicate_bag
 //!   unnamed               -- reference-identified, public
 //!
 //! Table-identity fields (Pid, Ref) are run-specific. Assertions check
@@ -147,6 +148,7 @@ fn cluster_ets_parsers_match_otp() {
             "info_undefined" => assert_info_undefined(entry, reply, &mut rpc),
             "info_ordered_set" => assert_info_ordered_set(entry, reply, &mut rpc),
             "info_bag" => assert_info_bag(entry, reply, &mut rpc),
+            "info_duplicate_bag" => assert_info_duplicate_bag(entry, reply, &mut rpc),
             "fixed_true" => assert_fixed(entry, reply, &mut rpc, Some(true)),
             "fixed_false" => assert_fixed(entry, reply, &mut rpc, Some(false)),
             "fixed_undefined" => assert_fixed(entry, reply, &mut rpc, None),
@@ -192,6 +194,9 @@ fn assert_all(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let has_named_ordered = ids
         .iter()
         .any(|id| matches!(id, EtsTableId::Name(a) if a.as_str() == "oracle_named_ordered"));
+    let has_named_duplicate_bag = ids
+        .iter()
+        .any(|id| matches!(id, EtsTableId::Name(a) if a.as_str() == "oracle_named_duplicate_bag"));
     assert!(
         has_named_set,
         "{}: oracle_named_set must be in ets:all",
@@ -205,6 +210,11 @@ fn assert_all(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     assert!(
         has_named_ordered,
         "{}: oracle_named_ordered must be in ets:all",
+        entry.description
+    );
+    assert!(
+        has_named_duplicate_bag,
+        "{}: oracle_named_duplicate_bag must be in ets:all",
         entry.description
     );
 }
@@ -269,6 +279,12 @@ fn assert_info_named(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     assert!(
         named_table,
         "{}: oracle_named_set must have named_table = true",
+        entry.description
+    );
+    assert_eq!(
+        info.decentralized_counters,
+        Some(false),
+        "{}: oracle_named_set must decode decentralized_counters",
         entry.description
     );
     // Owner pid must be present and valid.
@@ -408,6 +424,26 @@ fn assert_info_bag(entry: &Entry, reply: Term, rpc: &mut Rpc) {
         prot,
         EtsProtection::Protected,
         "{}: oracle_named_bag must have Protected protection",
+        entry.description
+    );
+}
+
+/// `ets:info/1` for the named duplicate_bag table -- type = DuplicateBag.
+fn assert_info_duplicate_bag(entry: &Entry, reply: Term, rpc: &mut Rpc) {
+    let parser = info_named_parser(rpc);
+    let info = parser.parse(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: ets:info duplicate_bag parse failed: {e:?}",
+            entry.description
+        )
+    });
+    let table_type = info
+        .table_type
+        .unwrap_or_else(|| panic!("{}: ets:info must return a type field", entry.description));
+    assert_eq!(
+        table_type,
+        EtsType::DuplicateBag,
+        "{}: oracle_named_duplicate_bag must have type DuplicateBag",
         entry.description
     );
 }

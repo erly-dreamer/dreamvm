@@ -8,13 +8,14 @@
 %%
 %% Architecture:
 %%   The probe starts one real OTP peer node via the `peer` module.
-%%   Before running scenarios it creates four ETS tables on the peer,
+%%   Before running scenarios it creates five ETS tables on the peer,
 %%   all owned by a single long-lived guardian process so they survive
 %%   the `peer:call` call boundary. The guardian process:
 %%
 %%     - Creates named tables: oracle_named_set (public set),
 %%       oracle_named_bag (protected bag), oracle_named_ordered
-%%       (private ordered_set).
+%%       (private ordered_set), oracle_named_duplicate_bag
+%%       (public duplicate_bag).
 %%     - Creates one unnamed table (public set), returns the ref.
 %%     - Calls `ets:safe_fixtable(oracle_named_set, true)` on itself
 %%       so the fixation-state scenarios return a non-trivial Fixed
@@ -41,6 +42,8 @@
 %%     fixation_undefined -- ets:info(oracle_absent, safe_fixed_monotonic_time)
 %%     info_ordered_set -- ets:info(oracle_named_ordered)  [ordered_set type]
 %%     info_bag         -- ets:info(oracle_named_bag)      [bag type]
+%%     info_duplicate_bag -- ets:info(oracle_named_duplicate_bag)
+%%                         [duplicate_bag type]
 %%     info_private     -- ets:info(oracle_named_ordered)  [private protection]
 %%
 %%   call_arg: currently unused (use `-` for all ops).
@@ -65,6 +68,8 @@ guardian_src() ->
     "            [named_table, protected, bag]),\n"
     "    ets:new(oracle_named_ordered,\n"
     "            [named_table, private, ordered_set]),\n"
+    "    ets:new(oracle_named_duplicate_bag,\n"
+    "            [named_table, public, duplicate_bag]),\n"
     "    Ref = ets:new(oracle_unnamed,\n"
     "                  [public, set]),\n"
     "    ets:safe_fixtable(oracle_named_set, true),\n"
@@ -160,6 +165,8 @@ invoke_op(PeerNode, _UnnamedRef, "info_ordered_set") ->
     rpc:call(PeerNode, ets, info, [oracle_named_ordered]);
 invoke_op(PeerNode, _UnnamedRef, "info_bag") ->
     rpc:call(PeerNode, ets, info, [oracle_named_bag]);
+invoke_op(PeerNode, _UnnamedRef, "info_duplicate_bag") ->
+    rpc:call(PeerNode, ets, info, [oracle_named_duplicate_bag]);
 invoke_op(PeerNode, _UnnamedRef, "info_private") ->
     rpc:call(PeerNode, ets, info, [oracle_named_ordered]).
 
