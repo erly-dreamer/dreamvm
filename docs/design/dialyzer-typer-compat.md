@@ -484,23 +484,30 @@ against the same OTP 29.0.1 install surfaced two blockers (the DT-3 read
 path stays green throughout):
 
 - **GAP-9: `dialyzer --build_plt --apps erts` aborts with a Rust UB
-  panic. -- FILED, crate(s) `dreamvm-interp` / `dreamvm-gc`
-  (unsafe-arena copying collector).** The process aborts (non-unwinding,
-  no Erlang stack) with `unsafe precondition(s) violated:
+  panic. -- FILED; RE-ATTRIBUTED to `dreamvm-interp` /
+  `dreamvm-bif-erlang` (NOT the arena/GC).** The process aborts
+  (non-unwinding, no Erlang stack) with `unsafe precondition(s) violated:
   slice::from_raw_parts_mut requires the pointer to be aligned and
-  non-null ...` (`alloc/src/vec/mod.rs:1669`). It dies *early* (before
-  any "Creating PLT"/"Proceeding" progress line) and the crashdump shows
-  **0 processes** -- i.e. during the PLT-build setup / multi-process
-  `spawn_monitor` fan-out across the ~hundreds of `erts` modules, while
-  the GC is moving terms. The `from_raw_parts_mut` alignment violation +
-  the heavy concurrent allocation strongly implicate the default-ON
-  unsafe-arena copying collector under the build fan-out. Repro:
-  `dream dialyzer --build_plt --output_plt p.plt --apps erts` against the
-  pinned OTP root. The fix owner should reproduce with the safe
-  reference build (`--no-default-features`, flip-OFF) to confirm whether
-  it is the arena, and capture under ASan/Miri the way the C-series GC
-  blockers were closed. This is a single-tenant resilience defect (a
-  crashing VM, not a typed error) per resilience.md.
+  non-null ...` (`alloc/src/vec/mod.rs:1669`) -- or, nondeterministically,
+  `tagged.rs:408 null pointer dereference` in `boxed_mut`. It dies *early*
+  (before "Creating PLT") and the crashdump shows **0 processes**.
+  **Root-cause investigation (slot-4, 2026-06-14): NOT the unsafe-arena
+  copying collector.** The crash is a SINGLE-THREAD UAF (the daemon
+  defaults to `scheduler_count = 1`) of a boxed `Arc<Boxed::Fun>` whose
+  reference was over-released by an UPSTREAM interp/BIF operation (a
+  malformed `0x0` null-boxed `Term` reaches the GC's `classify_word` ->
+  `visit_boxed_interior_slots` -> `boxed_mut`; the same corrupt term also
+  hits the non-GC `view_mut` path). `op_make_fun3` capture is clean and
+  stubbing `dreamvm-gc::reclaim_dead` does NOT fix it, so the `Arc` frees
+  via normal `Term` `Drop` (`boxed_drop`) -- a missing `clone_word`/Arc
+  increment when a boxed word is duplicated into a cons cell, or an
+  over-drop. A flip-OFF DAEMON reference is unachievable (workspace feature
+  unification re-enables `unsafe-arena` for the cli binary); the flip-OFF
+  reference is crate-level only. Repro: `dream dialyzer --build_plt
+  --output_plt p.plt --apps erts` against the pinned OTP root. Full
+  bisection evidence in `docs/process/backlog.md` GAP-9. This is a
+  single-tenant resilience defect (a crashing VM, not a typed error) per
+  resilience.md.
 - **GAP-10: `dialyzer --build_plt <single.beam>` raises
   `exit(calling_self)`. -- FILED, crate `dreamvm-interp`
   (process registration / `whereis`-resolves-to-self).** OTP builds a

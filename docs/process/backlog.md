@@ -2039,10 +2039,62 @@ faithful):
   default-indentation warning text matches. The PATTERN path is unchanged
   (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
 - **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
-  Crate(s) `dreamvm-interp`/`dreamvm-gc` (unsafe-arena copying
-  collector). Non-unwinding abort `slice::from_raw_parts_mut requires the
-  pointer to be aligned and non-null` early in the build fan-out
-  (crashdump 0 processes). Single-tenant resilience defect.
+  Crate `dreamvm-interp` / `dreamvm-bif-erlang` (NOT the arena kernel --
+  see RE-ATTRIBUTION below). Non-unwinding abort `slice::from_raw_parts_mut
+  requires the pointer to be aligned and non-null` (or, equivalently and
+  nondeterministically, `tagged.rs:408 null pointer dereference` in
+  `boxed_mut`) early in the build fan-out (crashdump 0 processes).
+  Single-tenant resilience defect.
+
+  **RE-ATTRIBUTION (slot-4 root-cause investigation, 2026-06-14).** The
+  defect is NOT in the arena kernel (`dreamvm-term::arena_kernel`) or the
+  `dreamvm-gc` copying collector. It is an UPSTREAM over-release of a boxed
+  `Arc<Boxed>` reference (a malformed `0x0` null-boxed `Term`) produced by
+  the interpreter / a BIF, which the arena GC trace then trips on (it is
+  the most frequent *messenger*, not the *cause*). Evidence:
+  - Deterministic native repro: `dream dialyzer --build_plt --output_plt
+    p.plt --apps erts` against the pinned OTP root aborts before the
+    "Creating PLT" line (default flip-ON build; the run is single-scheduler
+    -- `scheduler_count` defaults to 1 -- so this is a SINGLE-THREAD
+    lifetime bug, not a data race).
+  - The bad word is exactly `0x0` (tag `0b000` = boxed with a NULL pointer
+    -- not a valid `Term`; `nil` is `0x6`). A backtrace at the read site
+    shows it inside a `Boxed::Fun` env Vec, reached via
+    `classify_word` -> `visit_boxed_interior_slots` -> `boxed_mut`. The
+    SAME corrupt term is also dereferenceable via the non-GC
+    `tagged::view_mut` -> `boxed_mut` path, so the corruption is
+    term-value-level, not GC-exclusive.
+  - `op_make_fun3`'s env capture is CLEAN (instrumented: it never captures
+    a `0x0`), so the `0x0` arrives in the env AFTER capture -- i.e. the
+    `Arc<Boxed::Fun>` allocation is freed (its env Vec backing reads zeroed
+    / its Vec header reads garbage -> the two symptoms) while a live arena
+    cons cell still holds the Fun word.
+  - BISECTION: stubbing `dreamvm-gc::collector::reclaim_dead` to a total
+    no-op does NOT fix the crash (same `tagged.rs:408` null deref) -- so
+    the premature `Arc` free is NOT the GC's `reclaim_dead`; it is the
+    NORMAL `Term` `Drop` path (`tagged::boxed_drop`, an `Arc` decrement).
+    Conclusion: an interp/BIF operation duplicates a boxed term word into a
+    cons cell / register / data structure WITHOUT the matching
+    `clone_word` (`Arc::increment_strong_count`), or drops a boxed `Term`
+    one time too many; the `Arc<Boxed::Fun>` frees while a cons cell still
+    references it -> UAF.
+  - The arena-kernel `Arc` accounting was audited and is balanced
+    (evac raw-copies a boxed head word but the from-space cell is
+    forwarding-marked, so the reference cleanly MOVES to to-space; no
+    inc/dec needed; `reclaim_dead` drops a dead cell's head exactly once).
+  - Diagnostics that perturb allocator timing (`DREAMVM_GC_LEAK_POISON`,
+    `MALLOC_PERTURB_`) make the crash vanish, the classic UAF
+    reused-memory window.
+  Fix owner: trace the boxed-`Arc` refcount in `dreamvm-interp` /
+  `dreamvm-bif-erlang` during the dialyzer PLT-build boot fan-out; the
+  closure (Fun) path is the observed victim. NOTE: a `--no-default-features`
+  flip-OFF DAEMON reference build is NOT achievable (feature unification
+  across the workspace re-enables `unsafe-arena` for the cli binary); the
+  flip-OFF reference is crate-level only (`-p dreamvm-term -p dreamvm-gc
+  --no-default-features`), so this UAF can only be reproduced via the
+  flip-ON daemon. A masking guard in the arena hot path was deliberately
+  NOT added: it would mask an upstream correctness bug (anti-pattern) and
+  regress the dispatch/codegen-sensitive hot path.
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
   `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
   a `gen_server:call` target resolves to the caller's own pid

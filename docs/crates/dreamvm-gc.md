@@ -296,6 +296,20 @@ the `ResourceInner` destructor for the leftover allocation.
   graphs, improper lists, 50k-deep iterative spine, multi-slab roll-over,
   dead-cells-never-visited). See `docs/design/c4-copying-collector.md` (S2) and
   ADR 0009.
+
+  **GAP-9 (2026-06-14): the `dialyzer --build_plt` UB abort is NOT a
+  collector defect.** Investigation traced it to an upstream over-release
+  of a boxed `Arc<Boxed::Fun>` in `dreamvm-interp`/`dreamvm-bif-erlang`:
+  a freed `Arc` (read back as a `0x0` null-boxed `Term`) reaches
+  `cheney_collect`'s `evacuate_word` -> `classify_word` ->
+  `visit_boxed_interior_slots`, the most frequent *tripper* of the
+  corruption, not its cause. Bisection: stubbing `reclaim_dead` to a no-op
+  does NOT fix the crash, so the premature `Arc` free is the normal `Term`
+  `Drop` path, not the GC's boxed-head reclamation. `reclaim_dead` drops a
+  dead from-space cell's head/tail exactly once and the evac path MOVES a
+  boxed reference into to-space via the forwarding mark (no inc/dec), so the
+  collector's `Arc` accounting is balanced. Full evidence:
+  `docs/process/backlog.md` GAP-9.
 - **C4 copying collector, S3a (the scheduler arena seam) LANDED in this
   crate.** `ProcessHeap` (`heap.rs`) gained a per-process young `Region` field
   (`young_region`, behind `unsafe-arena`, default OFF) -- the real arena the

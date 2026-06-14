@@ -135,6 +135,27 @@ identity remains in erly.
   and DEFAULT-ON (C2 + C15). See `docs/design/c4-copying-collector.md` (S2 +
   9.11.18) and ADR 0009.
 
+  **Caller invariant: every word the kernel classifies is a VALID `Term`
+  encoding (GAP-9 finding, 2026-06-14).** `classify_word` /
+  `visit_boxed_interior_slots` / the `boxed_ref`/`boxed_mut` helpers
+  REQUIRE a live, well-formed term word from their callers: a `0b000`
+  (boxed) word's pointer bits MUST be a non-null, 8-aligned live
+  `Arc<Boxed>` / `Box<Boxed>` address. A `0x0` word (tag `0b000`, NULL
+  pointer) is NOT a valid `Term` -- `nil` is `0x6`, `non_value` `0xe` --
+  so the kernel never produces one and treats its appearance as a caller
+  invariant violation, not a case to handle. GAP-9 (`dialyzer --build_plt
+  --apps erts` UB abort) was traced to such a `0x0` boxed word reaching the
+  GC trace inside a `Boxed::Fun` env: the `Arc<Boxed::Fun>` had been freed
+  by an UPSTREAM over-release in `dreamvm-interp` / `dreamvm-bif-erlang`
+  (the `Arc` freed via normal `Term` `Drop`, NOT the GC's `reclaim_dead` --
+  proven by a stub bisection; `op_make_fun3` capture is clean) while a live
+  arena cons cell still held the word. The arena kernel's `Arc` accounting
+  was audited and is balanced (evac raw-copies a boxed head word but the
+  from-space cell is forwarding-marked, so the reference cleanly MOVES to
+  to-space). No masking guard was added to the hot deref path (it would
+  mask an upstream correctness bug and regress the dispatch-sensitive hot
+  loop). See `docs/process/backlog.md` GAP-9 for the full bisection.
+
   **`Term::copy_into` immediate fast path (Gate-2 messaging lever).**
   `copy_into` is the cross-boundary deep copy a message send pays into the
   receiver's arena (OTP's `copy_object_x` -> `copy_struct`,
