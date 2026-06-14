@@ -80,6 +80,43 @@ or drain scenarios.
 
 ---
 
+## Live cluster-ops sweep (2026-06-14)
+
+Before the gated `release_handler` scenarios, a direct sweep drove the
+clustered-app + operator operation surface across real 2-node DREAM daemon
+clusters (private/embedded EPMD, plaintext + mTLS dist), differential vs an
+OTP 29.0.1 `erl -name` cluster where relevant.  Purpose: validate the
+just-landed dist reply-routing fix (`gen_server:call`/RPC replies were being
+lost on distributed nodes) end to end, and find any remaining gap.
+
+**Verdict: the distributed-operations surface is SOLID after the reply-routing
+fix.** Every operation a clustered Erlang/Elixir app + an operator rely on
+works against real daemons EXCEPT OTP `global` multi-node convergence.
+
+| Op | Lever | Result |
+|----|-------|--------|
+| Connectivity (ping / EPMD / handshake / `nodes/0` / monitor_nodes) | `cluster ping`, `cluster.rs`, `tls_mesh`, `partition_heal`, `dynamic_member` | WORKS |
+| RPC round-trip + return-value correctness (`rpc:call/4`) | R5b/R6 `cluster app-status`, `cluster status` (differential vs C BEAM oracle) | WORKS -- reply-routing fix confirmed |
+| Cross-node spawn / link / monitor / `exit/2` + DOP_EXIT/DOWN + nodedown | `dist_exit_link_e2e`, `dist_spawn_link_monitor`, `multi_peer_remote_monitor` (live 2-daemon differential) | WORKS |
+| pg join/leave/get_members convergence | `dynamic_member` | WORKS (pg matches bare `{nodeup, Node}`) |
+| Distributed-app placement / failover / takeover | R5b/R6 (differential) | WORKS |
+| **OTP `global` register/whereis/sync cross-node convergence** | live-daemon log + OTP differential | **BROKEN -- nodeup Info-shape mismatch** |
+
+**The `global` gap (filed in `backlog.md` §7 Sweep results):** OTP 29's
+`global_name_server` subscribes `monitor_nodes(true, #{connection_id => true})`
+and its nodeup `handle_info` clauses require a **map** Info
+`#{connection_id := CId}` (`global.erl:1433`).  DREAM's nodeup-drain
+(`dreamvm-sched/src/run_loop/helpers.rs::apply_nodeup_to_subscribers`) emits the
+legacy **proplist** Info `{nodeup, Node, [{node_type, visible}]}`, which matches
+none of global's clauses -> "received an unexpected message" -> the cross-node
+registry never syncs.  Deterministically reproduced (2 daemons + OTP ebins log
+the rejected `handle_info({nodeup,'nN@...',[{node_type,visible}]}, _)`); OTP's
+2-node cluster CONVERGES the same scenario.  Fix is in runtime crates
+(`dreamvm-sched` emit + `dreamvm-bif-erlang`/`dreamvm-process` per-subscription
+option tracking), NOT acceptance-harness-owned.
+
+---
+
 ## Scenario 1: Release handler rolling upgrade across 3 nodes
 
 ### What it exercises

@@ -696,11 +696,19 @@ byte-identical values.
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-- **`global` module** auto-loads and runs through interp unchanged.
-  Remaining blockers for full single-node smoke: Chain A AC proper
-  boot needed for auto-start through kernel supervisor. Multi-node
-  gaps: `erlang:system_info(creation)` system_info key (backlogged
-  separately under BIF surface gap-fill).
+- **`global` module** auto-loads and runs through interp unchanged;
+  single-node `register_name`/`whereis_name` round-trips (see
+  `dreamvm-sched/tests/global_smoke.rs`). Remaining blockers for full
+  single-node smoke: Chain A AC proper boot needed for auto-start
+  through kernel supervisor. **Multi-node convergence is BROKEN by the
+  nodeup Info-shape mismatch** -- DREAM emits the legacy proplist
+  `{nodeup, Node, [{node_type, visible}]}` but OTP 29's
+  `global_name_server` requires the map Info `#{connection_id := CId}`,
+  so global rejects every nodeup as "unexpected" and the cross-node
+  registry never syncs. Full root cause, deterministic repro, OTP
+  differential, and fix location filed under §7 *Cluster ops smoke ->
+  Sweep results*. Also needs `erlang:system_info(creation)` system_info
+  key (backlogged separately under BIF surface gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -2030,6 +2038,100 @@ partition + heal; node drain; dynamic add / remove. Plan doc at
 `docs/process/cluster-ops-smoke-plan.md`. Remaining piece: full
 release_handler end-to-end, gated on Chain A.
 Trigger: after `release_handler` scaffolding + Chain A land.
+
+### Sweep results (2026-06-14, real multi-daemon DREAM cluster)
+
+Booted real 2-node `dreamvm-cli daemon` clusters (private EPMD,
+plaintext + TLS dist) and exercised the clustered-app + operator
+operation surface against the just-landed dist reply-routing fix.
+Differential vs an OTP 29.0.1 `erl -name` cluster where relevant.
+Verdict: **the distributed-operations surface is SOLID after the
+reply-routing fix -- every op works EXCEPT OTP `global` multi-node
+convergence**, which has one precise root cause filed below.
+
+WORKING (validated live against real daemons):
+
+- **Connectivity** -- `net_adm:ping` (`cluster ping`), EPMD discovery
+  + dist handshake (plaintext + mTLS), `nodes/0`, `monitor_nodes`
+  nodeup/nodedown. Proven by `cluster.rs` formation/crash,
+  `tls_mesh`, `partition_heal`, `dynamic_member`.
+- **RPC round-trip + return-value correctness** -- `rpc:call/4` over
+  real dist returns the right value from the remote node (this is the
+  cousin of the just-fixed `gen_server:call`-over-dist reply path).
+  Validated end to end by R5b/R6 (`cluster app-status` reads
+  `application:which_applications/0` + `loaded_applications/0` return
+  values over RPC, differential vs the committed C BEAM oracle -- both
+  GREEN, ~120s each) and `cluster status` (`erlang:nodes/1` +
+  `erlang:statistics(uptime)` return values). The reply-routing fix
+  is confirmed: replies are no longer lost on distributed nodes.
+- **Distributed processes** -- cross-node `spawn_request/4`
+  `[link]`/`[monitor]`, remote-pid death -> `DOP_EXIT` /
+  `DOP_MONITOR_P_EXIT`, `exit/2` to a remote pid, link/unlink,
+  nodedown -> `{'EXIT', _, noconnection}`. Live 2-daemon differential
+  GREEN (`dist_exit_link_e2e`, `dist_spawn_link_monitor`,
+  `multi_peer_remote_monitor`).
+- **pg** (Phoenix.PubSub substrate) -- join/leave/get_members
+  replicate across nodes; group membership converges on dynamic
+  join/leave. GREEN (`dynamic_member`). pg matches the bare 2-tuple
+  `{nodeup, Node}` so it is unaffected by the global gap below.
+- **Distributed application bits** -- `application:which_applications`
+  on a remote node via RPC, distributed-app placement / failover /
+  takeover. GREEN (R5b/R6).
+
+GAP FILED -- **OTP `global` multi-node registry never converges
+(nodeup Info-shape mismatch).** OTP's `global_name_server` (kernel
+11.0.1, `global.erl:800`) subscribes with
+`net_kernel:monitor_nodes(true, #{connection_id => true})` and its
+`handle_info` nodeup clauses (`global.erl:1427,1433`) require EITHER
+`Node =:= node()` OR a **map** Info `#{connection_id := CId}`. DREAM's
+scheduler nodeup-drain emits the legacy **proplist** Info
+`{nodeup, Node, [{node_type, visible}]}`
+(`crates/dreamvm-sched/src/run_loop/helpers.rs:581-597`,
+`apply_nodeup_to_subscribers`), which matches NONE of global's clauses
+-> falls to the catch-all "received an unexpected message" warning
+(`global.erl:1660`) -> global never records `{connection_id, Node}` ->
+`handle_nodeup` never runs -> the cross-node name registry never syncs.
+The `dreamvm-bif-erlang` comment at `process.rs:3791-3795` asserting
+`[{node_type, visible}]` "is enough for global / global_group's
+pattern-matched `handle_info({nodeup, _Node, _Info}, ...)` clauses"
+is FACTUALLY WRONG for OTP 29 -- global has no such proplist-accepting
+wildcard clause.
+  - Repro (deterministic): boot 2 DREAM daemons with the OTP ebins on
+    `[code] paths` + `start_apps = ["kernel","stdlib"]`; each daemon's
+    `n*.log` shows `handle_info({nodeup,'nN@127.0.0.1',[{node_type,
+    visible}]}, _)` rejected 2x. Observable in any live-daemon
+    acceptance run (`dist_exit_link_e2e` logs it).
+  - Differential: an OTP 29.0.1 2-node cluster
+    (`global:register_name(myglobal, self())` on n1, `global:sync()`,
+    `rpc:call(n2, global, whereis_name, [myglobal])`) returns the
+    cross-node pid (CONVERGES). DREAM does not.
+  - Fix (runtime crates -- NOT acceptance-harness-owned, so filed not
+    fixed): track which `monitor_nodes` subscriptions requested the
+    map-option shape (`connection_id`/`nodedown_reason`/`node_type`
+    payload, parsed in `dreamvm-bif-erlang/src/stdlib.rs::~966` but
+    currently collapsed to a single `with_info_count` in
+    `dreamvm-process` flags), then have `apply_nodeup_to_subscribers`
+    (+ the nodedown counterpart) emit
+    `#{connection_id => CId, node_type => visible}` map Info for those
+    subscribers instead of the proplist. Needs a real per-peer
+    `connection_id` (the pool already tracks `connection_id` per peer,
+    see `dreamvm-node/src/node.rs`). Pairs with the `system_info(
+    creation)` multi-node note under `global` in the OTP section.
+  - Scope: blocks `global` / `global_group` cluster-wide name
+    registration + `global:trans` serialisation; does NOT affect pg,
+    rpc, spawn/link/monitor, or distributed-app placement (all GREEN).
+
+GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
+ping|nodes|status` ignore the EPMD address.** Only `cluster
+app-status` exposes `--epmd-address`; the other three subcommands
+hardcode `127.0.0.1:4369` (`ProbeArgs` has no flag; `DreamNode::start`
++ `probe_status`'s `ConnectOptions::default()` both default to 4369)
+and do not honour `ERL_EPMD_PORT`, so they cannot probe a cluster
+running on a private/embedded EPMD on an ephemeral port (the CB-5
+embedded-EPMD shape the acceptance harness + R5b/R6 use). Fix
+(`dreamvm-cli` crate): add `--epmd-address` to `ProbeArgs` and thread
+it into `DreamNode::with_epmd` / `ConnectOptions.epmd_address`, exactly
+as `AppStatusArgs` already does. Low risk; operator-ergonomics only.
 
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
