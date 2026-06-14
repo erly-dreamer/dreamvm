@@ -734,6 +734,38 @@ the surface without grepping the registry.
   as opaque so this works for the boot path but pattern-matching the
   OTP shape (rare; mostly inside `re.erl`) would fail.
 
+### iter 53
+
+- **`io:format/3` / `io:fwrite/3` / `io:put_chars/{2,3}` to a Pid
+  device now route through the OTP io_protocol** (was: mis-routed to
+  stdout). A non-raw `file:open(File, [write])` returns a
+  `file_io_server` Pid (not a `{file_descriptor, prim_file, _}` fd
+  tuple). The device classifier (`classify_device` / `classify_device_3`)
+  only recognised `standard_error`, the `standard_io` -> GL alias, and
+  the prim_file fd tuple, so a Pid device fell into the `Device::Stdout`
+  arm: the bytes went to host stdout and the open file was left EMPTY
+  (the R4 `release_handler:do_write_release/3` bug). The BIFs now check
+  for a Pid device first and forward the rendered output as
+  `{io_request, From, ReplyAs, {put_chars, unicode, Binary}}` to the
+  device pid via the existing `send_io_request_to_pid` helper, trapping
+  on `{io_reply, ReplyAs, ok}` (`BifReturn::Trap`). For a remote device
+  pid the send is best-effort fire-and-forget; for a dead pid the BIF
+  returns `ok` without parking the caller. `io:put_chars/{2,3}` gained
+  `wants_process = true` and registry entries in `PROCESS_BIF_REGISTRY`
+  (they were inventory-registered before; `put_chars/1` stays a plain
+  BIF -- no device argument). `io:write/2` has no DREAM BIF: it runs as
+  autoloaded `io.beam` bytecode and sends to the device mailbox directly,
+  so it rides the same device infra. OTP source:
+  `lib/stdlib/src/io.erl` `request(Pid, _, _) when is_pid(Pid)` ->
+  `execute_request/3` -> `io_request(Pid, {format,_,_} | {put_chars,_,_})`
+  -> `{put_chars, Enc, Binary}`; served by
+  `erts/preloaded/src/file_io_server.erl::io_request({put_chars,Enc,Chars}, _)`.
+  Proven end-to-end (real kernel boot + real `file_io_server` + bytes
+  read back from the file) by
+  `crates/dreamvm/tests/io_format_to_file_device_probe.rs`; unit-level
+  io_request-shape coverage in `io_format.rs`'s `pid_device_routing_tests`.
+  Source: `src/io_format.rs`, `src/process.rs`.
+
 ## re: engine decision (DECIDED -- fancy-regex)
 
 **Decision: back `re:` with the pure-Rust `fancy-regex` crate.**

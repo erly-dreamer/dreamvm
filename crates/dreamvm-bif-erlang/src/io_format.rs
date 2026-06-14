@@ -633,6 +633,63 @@ fn send_io_request_to_pid(
     Ok(BifReturn::Trap(fut))
 }
 
+/// Render `Format`/`Args` to a string and forward it to an io_server `Pid`
+/// device as a `{put_chars, unicode, Binary}` io_request, trapping for the
+/// reply.
+///
+/// This is the path for a non-raw `file:open(File, [write])` device pid (a
+/// `file_io_server`), and for any other process that speaks the io_protocol.
+/// Without this routing the device pid fell into `Device::Stdout`, so
+/// `io:format/3` to an open file wrote to stdout and left the file empty.
+///
+/// OTP source: `lib/stdlib/src/io.erl` --
+///   `format(Io, Format, Args) -> o_request(format, [Io, Format, Args])`
+///   `request(Pid, Request, ErrorTag) when is_pid(Pid) ->
+///        execute_request(Pid, io_request(Pid, Request), ErrorTag)`
+///   `io_request(Pid, {format,Format,Args}) ->
+///        bc_req(Pid, {put_chars,unicode,io_lib,format,[Format,Args]}, false)`
+/// For a new (non-bc) io_server, `io_request(Pid, {put_chars,Enc,Chars})`
+/// converts the rendered chardata to a binary and sends `{put_chars, Enc,
+/// Binary}`. DREAM renders `Format`/`Args` here (the format-string
+/// interpreter lives BIF-side), so it sends the already-rendered binary
+/// form directly. `file_io_server.erl::io_request({put_chars,Enc,Chars}, _)`
+/// (`lib/kernel/src/file_io_server.erl:341`) serves it against the open handle.
+fn format_to_io_pid(
+    caller: &Pid,
+    io_pid_term: &Term,
+    format: &Term,
+    args: &Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    let s = format_to_string(format, args)?;
+    put_chars_to_io_pid(caller, io_pid_term, s.into_bytes(), table)
+}
+
+/// Forward already-rendered IoData `bytes` to an io_server `Pid` device as a
+/// `{put_chars, unicode, Binary}` io_request, trapping for the reply.
+///
+/// Shared by `io:format/3`, `io:fwrite/3`, `io:put_chars/{2,3}`, and
+/// `io:write/2` when the device argument is a pid.
+///
+/// OTP source: `lib/stdlib/src/io.erl::io_request(Pid, {put_chars,Enc,Chars})`
+/// -> `{put_chars, Enc, Binary}`; served by
+/// `erts/preloaded/src/file_io_server.erl::io_request({put_chars,Enc,Chars}, _)`.
+fn put_chars_to_io_pid(
+    caller: &Pid,
+    io_pid_term: &Term,
+    bytes: Vec<u8>,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    let request = Term::tuple(vec![
+        term_atom("put_chars"),
+        term_atom("unicode"),
+        Term::binary(bytes),
+    ]);
+    // put_chars/format always return ok regardless of the io_server reply
+    // body, so use the discard-reply future (passthrough_reply = false).
+    send_io_request_to_pid(caller, io_pid_term, request, false, table)
+}
+
 /// The empty argument list, used by the arity-1 forms.
 #[inline]
 fn nil() -> Term {
@@ -716,6 +773,14 @@ pub fn bif_io_format_3(
     args: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
+    // An explicit Pid device (e.g. a file_io_server returned by a non-raw
+    // file:open/2) speaks the io_protocol: forward the rendered output as an
+    // {io_request, From, ReplyAs, {put_chars, unicode, Binary}} and trap for
+    // the reply. Without this the device pid fell into Device::Stdout and the
+    // bytes went to stdout instead of the file.
+    if matches!(device.view(), ReprView::Pid(_)) {
+        return format_to_io_pid(caller, &device, &format, &args, table);
+    }
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -791,6 +856,10 @@ pub fn bif_io_fwrite_3(
     args: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
+    // Pid device -> io_protocol round-trip (see bif_io_format_3).
+    if matches!(device.view(), ReprView::Pid(_)) {
+        return format_to_io_pid(caller, &device, &format, &args, table);
+    }
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -893,12 +962,32 @@ pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
 
 /// `io:put_chars/2` -- write IoData to Device.
 ///
-/// `standard_error` routes to stderr; all other devices route to stdout.
+/// A Pid device (e.g. a `file_io_server` from a non-raw `file:open/2`) speaks
+/// the io_protocol: forward the bytes as `{io_request, From, ReplyAs,
+/// {put_chars, unicode, Binary}}` and trap for the reply. `standard_error`
+/// routes to stderr; all other devices route to stdout.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `put_chars/2 -> o_request(put_chars, [Io, Chars])`.
-#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 2, cost = 1)]
-pub fn bif_io_put_chars_2(device: Term, chars: Term) -> Result<Term, Exception> {
-    put_chars_to(classify_device(&device), &chars)
+/// OTP source: `lib/stdlib/src/io.erl` `put_chars/2 -> o_request(put_chars, [Io, Chars])`
+/// -> `request(Pid, {put_chars, latin1, Chars})` -> `io_request(Pid,
+/// {put_chars,Enc,Chars})` -> `{put_chars, Enc, Binary}` to the io_server.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "put_chars",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_put_chars_2(
+    caller: &Pid,
+    device: Term,
+    chars: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    if matches!(device.view(), ReprView::Pid(_)) {
+        let bytes = iodata_to_bytes(&chars)?;
+        return put_chars_to_io_pid(caller, &device, bytes, table);
+    }
+    put_chars_to(classify_device(&device), &chars).map(BifReturn::Term)
 }
 
 /// `io:put_chars/3` -- write IoData to Device with explicit Encoding.
@@ -910,13 +999,31 @@ pub fn bif_io_put_chars_2(device: Term, chars: Term) -> Result<Term, Exception> 
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `put_chars/3 -> o_request(put_chars,
 /// [Io, Encoding, Chars])`.
-#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 3, cost = 1)]
-pub fn bif_io_put_chars_3(device: Term, encoding: Term, chars: Term) -> Result<Term, Exception> {
+///
+/// A Pid device routes through the io_protocol (see `bif_io_put_chars_2`).
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "put_chars",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_put_chars_3(
+    caller: &Pid,
+    device: Term,
+    encoding: Term,
+    chars: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
     match encoding.view() {
         ReprView::Atom(a) if matches!(a.atom().as_str(), "unicode" | "latin1") => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    put_chars_to(classify_device(&device), &chars)
+    if matches!(device.view(), ReprView::Pid(_)) {
+        let bytes = iodata_to_bytes(&chars)?;
+        return put_chars_to_io_pid(caller, &device, bytes, table);
+    }
+    put_chars_to(classify_device(&device), &chars).map(BifReturn::Term)
 }
 
 // ---------------------------------------------------------------------------
@@ -3404,5 +3511,204 @@ mod prim_file_fd_routing_tests {
             written, "line1\nline2\n",
             "successive writes must accumulate"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pid-device io_protocol routing tests
+// ---------------------------------------------------------------------------
+//
+// A non-raw `file:open(File, [write])` returns a `file_io_server` Pid, not a
+// raw fd tuple. `io:format/3` / `io:put_chars/{2,3}` previously classified a
+// Pid device as `Device::Stdout`, so output went to stdout and the file was
+// left empty (the R4 release_handler:do_write_release/3 bug). The fix routes a
+// Pid device through the OTP io_protocol: it sends `{io_request, From, ReplyAs,
+// {put_chars, unicode, Binary}}` to the device pid and traps for the reply.
+//
+// These unit tests assert the BIF returns a Trap and the correctly-shaped
+// io_request lands in the device pid's mailbox. The full host-driven round-trip
+// (device serves the request, writes to the open file, replies `ok`, the file
+// content matches OTP) is proven end-to-end by the real-`.beam` probe
+// `crates/dreamvm/tests/io_format_to_file_device_probe.rs`.
+//
+// OTP source: `lib/stdlib/src/io.erl` `request(Pid, _, _) when is_pid(Pid)` ->
+// `execute_request/3` -> `{io_request, self(), Mref, {put_chars, Enc, Binary}}`;
+// served by `erts/preloaded/src/file_io_server.erl::io_request({put_chars,...})`.
+#[cfg(test)]
+mod pid_device_routing_tests {
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_error::BifReturn;
+    use dreamvm_mailbox::RecvResult;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::Term;
+
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn estr(s: &str) -> Term {
+        let mut acc = Term::nil();
+        for c in s.chars().rev() {
+            acc = Term::cons(Term::from(c as i64), acc);
+        }
+        acc
+    }
+
+    fn elist(items: Vec<Term>) -> Term {
+        let mut acc = Term::nil();
+        for it in items.into_iter().rev() {
+            acc = Term::cons(it, acc);
+        }
+        acc
+    }
+
+    /// Spawn a caller and a separate "device" process. The device stands in for
+    /// a `file_io_server`: it has a real ProcessTable mailbox slot, so an
+    /// io_request to it lands there.
+    fn make_table_caller_and_device() -> (ProcessTable, Pid, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+        let device = Pid::new(table.spawn(SpawnOpts::default()));
+        (table, caller, device)
+    }
+
+    /// Drain the device's single mailbox message.
+    fn take_device_msg(table: &mut ProcessTable, device: &Pid) -> Term {
+        let proc = table.get_mut(device.inner()).expect("device alive");
+        match proc.mailbox.try_receive(|_| true) {
+            RecvResult::Consumed(msg) => msg,
+            other => panic!("device mailbox must hold one io_request, got {other:?}"),
+        }
+    }
+
+    /// Assert `msg` is `{io_request, FromPid, _ReplyAsRef, {put_chars, unicode,
+    /// <<expected>>}}` and return nothing.
+    fn assert_put_chars_io_request(msg: &Term, from: &Pid, expected: &[u8]) {
+        let ReprView::Tuple(t) = msg.view() else {
+            panic!("io_request must be a 4-tuple, got {msg:?}");
+        };
+        assert_eq!(t.len(), 4, "io_request arity: {t:?}");
+        assert!(
+            matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
+            "tag must be io_request: {:?}",
+            t[0]
+        );
+        match t[1].view() {
+            ReprView::Pid(p) => assert_eq!(p.inner(), from.inner(), "From must be the caller pid"),
+            other => panic!("From must be a pid, got {other:?}"),
+        }
+        assert!(
+            matches!(t[2].view(), ReprView::Ref(_)),
+            "ReplyAs must be a fresh ref, got {:?}",
+            t[2]
+        );
+        let ReprView::Tuple(inner) = t[3].view() else {
+            panic!("request must be a tuple, got {:?}", t[3]);
+        };
+        assert_eq!(inner.len(), 3, "put_chars request arity: {inner:?}");
+        assert!(
+            matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
+            "request tag must be put_chars: {:?}",
+            inner[0]
+        );
+        assert!(
+            matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "unicode"),
+            "encoding must be unicode: {:?}",
+            inner[1]
+        );
+        match inner[2].view() {
+            ReprView::Binary(b) => assert_eq!(b, expected, "rendered bytes mismatch"),
+            other => panic!("put_chars payload must be a binary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn io_format_3_to_pid_device_sends_put_chars_io_request() {
+        let (mut table, caller, device) = make_table_caller_and_device();
+        let device_term = Term::pid(device.clone());
+
+        // io:format(DevicePid, "~p~n", [{tag, 1}]) -> "{tag,1}\n"
+        let ret = bif_io_format_3_inner(
+            &caller,
+            device_term,
+            estr("~p~n"),
+            elist(vec![Term::tuple(vec![atom("tag"), Term::int(1)])]),
+            &mut table,
+        )
+        .expect("format to a live device pid must not error");
+
+        assert!(
+            matches!(ret, BifReturn::Trap(_)),
+            "a live local device pid must produce a Trap (awaiting io_reply)"
+        );
+        let msg = take_device_msg(&mut table, &device);
+        assert_put_chars_io_request(&msg, &caller, b"{tag,1}\n");
+    }
+
+    #[test]
+    fn io_put_chars_2_to_pid_device_sends_put_chars_io_request() {
+        let (mut table, caller, device) = make_table_caller_and_device();
+        let device_term = Term::pid(device.clone());
+
+        let ret = bif_io_put_chars_2_inner(&caller, device_term, estr("plain\n"), &mut table)
+            .expect("put_chars to a live device pid must not error");
+
+        assert!(
+            matches!(ret, BifReturn::Trap(_)),
+            "a live local device pid must produce a Trap"
+        );
+        let msg = take_device_msg(&mut table, &device);
+        assert_put_chars_io_request(&msg, &caller, b"plain\n");
+    }
+
+    #[test]
+    fn io_put_chars_3_to_pid_device_sends_put_chars_io_request() {
+        let (mut table, caller, device) = make_table_caller_and_device();
+        let device_term = Term::pid(device.clone());
+
+        let ret = bif_io_put_chars_3_inner(
+            &caller,
+            device_term,
+            atom("unicode"),
+            Term::binary(b"bytes".to_vec()),
+            &mut table,
+        )
+        .expect("put_chars/3 to a live device pid must not error");
+
+        assert!(matches!(ret, BifReturn::Trap(_)), "live device pid -> Trap");
+        let msg = take_device_msg(&mut table, &device);
+        assert_put_chars_io_request(&msg, &caller, b"bytes");
+    }
+
+    #[test]
+    fn io_format_3_to_dead_pid_device_returns_ok_without_hanging() {
+        // A pid that names no live process: deliver_send fails, the BIF returns
+        // ok immediately (the caller is never parked on a reply that can't come).
+        // OTP's execute_request/3 surfaces {error, terminated} via the monitor
+        // DOWN; DREAM's resilience posture degrades to ok rather than hanging.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+        let dead = Pid::new(table.spawn(SpawnOpts::default()));
+        table.exit_process(dead.inner(), dreamvm_process::ExitReason::Normal);
+
+        let ret = bif_io_format_3_inner(
+            &caller,
+            Term::pid(dead),
+            estr("~p~n"),
+            elist(vec![atom("x")]),
+            &mut table,
+        )
+        .expect("format to a dead device pid must not error");
+        match ret {
+            BifReturn::Term(t) => assert!(
+                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                "dead device pid must return ok, got {t:?}"
+            ),
+            other => panic!("dead device pid must return Term(ok), got {other:?}"),
+        }
     }
 }

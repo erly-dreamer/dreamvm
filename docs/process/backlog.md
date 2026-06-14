@@ -525,19 +525,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-  - **`io:format/3` to a non-raw `file:open` device mis-routes to
-    stdout** (surfaced by R4). `file:open(File, [write, {encoding,
-    utf8}])` is a NON-raw open: on OTP it returns a `file_io_server` pid,
-    and `io:format(Fd, ...)` drives it via the `io_request`
-    `{put_chars, ...}` protocol. With the `file_io_server` device
-    deferred, DREAM's `io:format/3` classifies that device as
-    `Device::Stdout` (it is neither `standard_error` nor a
-    `{file_descriptor, prim_file, _}` tuple), so the formatted bytes go
-    to stdout and the file is left empty. This is why R4's driver routes
-    around it (`io_lib:format/2` + `file:write_file/2`). When the native
-    `file_io_server` device lands (chunk 1), `io:format/3` to its pid
-    should route through `io_request`; until then, `release_handler:
-    do_write_release/3` verbatim cannot write `RELEASES` on DREAM.
 - **`global` module** auto-loads and runs through interp unchanged.
   Remaining blockers for full single-node smoke: Chain A AC proper
   boot needed for auto-start through kernel supervisor. Multi-node

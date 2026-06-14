@@ -693,17 +693,22 @@ hand-authored term literals.
     byte-identical, to OTP's `~tp`. `erly-release` is the registry
     *reader* R3 observes the shape with; it is NOT the byte oracle for
     R4. The byte gate runs OTP's own formatter on DREAM.)
-  - *Substrate gap surfaced + filed separately (NOT folded in):* calling
-    `release_handler:do_write_release/3` verbatim mis-routes -- its
+  - *Substrate gap surfaced during R4 -- now RESOLVED:* calling
+    `release_handler:do_write_release/3` verbatim used to mis-route -- its
     `file:open(File, [write, {encoding, utf8}])` is a NON-raw open, which
     on OTP returns a `file_io_server` pid that `io:format/3` talks to via
-    the `io_request` protocol. DREAM's `file_io_server` streaming device
-    is deferred (Chain A, `docs/crates/dreamvm-bif-file.md`), so
-    `io:format/3` to that device currently mis-routes to stdout and leaves
-    the file empty. The driver routes around it via `io_lib:format/2` +
-    `file:write_file/2` (a working DREAM BIF), isolating R4's gate from
-    the gap. Filed under the `file_io_server` / Chain A backlog
-    (`io:format/3` to a non-raw file device).
+    the `io_request` protocol. DREAM's `io:format/3` / `io:put_chars/{2,3}`
+    classified that device pid as `Device::Stdout`, so the bytes went to
+    stdout and the file was left empty. The driver routed around it via
+    `io_lib:format/2` + `file:write_file/2` to isolate R4's gate from the
+    gap. The classification is now fixed: a Pid device routes through the
+    OTP io_protocol (`{io_request, From, ReplyAs, {put_chars, unicode,
+    Binary}}` to the device pid, trapping for the reply), served by the
+    `file_io_server` streaming device. The R4 driver's `io_lib:format/2` +
+    `file:write_file/2` workaround still works and is left in place (it is
+    its own valid path; rewiring it to the direct `io:format/3` device
+    form is optional and not worth re-baselining R4's byte oracle). Proven
+    by `crates/dreamvm/tests/io_format_to_file_device_probe.rs`.
 - **R5 -- distributed-app load + `sync_nodes` startup barrier. LANDED
   (R5a placement + R5b 2-daemon e2e).**
   - **R5a -- boot-time placement. LANDED.** `dreamvm_dist_ac` now implements

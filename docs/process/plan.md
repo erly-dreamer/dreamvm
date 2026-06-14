@@ -168,9 +168,10 @@ R-series sequencing:
    to C BEAM at each step -- a raw-byte gate, achievable because the
    serialiser is OTP code on both sides
    (`crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`). R4 also
-   surfaced (filed separately, NOT folded in) that `io:format/3` to a
-   non-raw `file:open` device mis-routes to stdout while the
-   `file_io_server` device stays deferred. **R5 (distributed-app load +
+   surfaced that `io:format/3` to a non-raw `file:open` device mis-routed
+   to stdout; that classification bug is now FIXED -- a Pid device routes
+   through the OTP io_protocol to the `file_io_server` streaming device
+   (`crates/dreamvm/tests/io_format_to_file_device_probe.rs`). **R5 (distributed-app load +
    `sync_nodes` startup barrier) is fully LANDED -- R5a placement + R5b the
    2-daemon e2e.** R5a put the simplified `dist_take_control` /
    `find_start_node` rule in `dreamvm_dist_ac.erl`: at init it registers as
