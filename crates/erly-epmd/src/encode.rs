@@ -104,8 +104,7 @@ fn validate_name_port_please(name: &str) -> Result<(), EpmdError> {
 /// `Err(EpmdError::NameLengthExceeded)` for names exceeding the byte or
 /// character cap, `Err(EpmdError::NameContainsNul)` for names containing
 /// NUL bytes, `Err(EpmdError::ExtraLengthExceeded)` for an `extra` field
-/// exceeding MAXSYMLEN (1020 bytes), and `Err(EpmdError::RequestTooLong)`
-/// if the total body length would overflow the 2-byte length prefix.
+/// exceeding MAXSYMLEN (1020 bytes).
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl:438-447`.
 pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
@@ -132,20 +131,10 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
     //              + highvsn(2) + lowvsn(2) + nlen(2) + name + elen(2) + extra
     // Reference: erl_epmd.erl:437 Len = 1+2+1+1+2+2+2+length(Name)+2+Elen
     // The fixed 13-byte overhead plus the two variable-length fields.
-    // Use checked arithmetic to avoid wrapping before the u16 cast.
-    let body_len_usize: usize = 13usize
-        .checked_add(nlen_usize)
-        .and_then(|n| n.checked_add(elen_usize))
-        .ok_or(EpmdError::RequestTooLong {
-            body_len: usize::MAX,
-            max: u16::MAX as usize,
-        })?;
-    let body_len: u16 = body_len_usize
-        .try_into()
-        .map_err(|_| EpmdError::RequestTooLong {
-            body_len: body_len_usize,
-            max: u16::MAX as usize,
-        })?;
+    // The prior validations cap name and extra to 1020 bytes each, so the
+    // maximum body length is 2053 and always fits in the u16 wire field.
+    let body_len_usize: usize = 13 + nlen_usize + elen_usize;
+    let body_len = body_len_usize as u16;
 
     // After the body_len narrowing succeeds, both nlen and elen also fit
     // in u16: nlen <= 1020 (validated by validate_name_register) and

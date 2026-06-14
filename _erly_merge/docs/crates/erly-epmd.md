@@ -156,11 +156,12 @@ RegisterRequest {
 }
 ```
 
-`NodeType` is `Normal` (77, `'M'`) or `Hidden` (72, `'H'`); both
-implement `TryFrom<u8>`. `Protocol` is `TcpIpv4` (0); IPv6 is
-**not a separate protocol value** at this layer -- it is carried
-by the address family of the underlying socket, which is the
-adapter's concern. `Protocol` implements `TryFrom<u8>`.
+`NodeType` is `Normal` (77, `'M'`) or `Hidden` (72, `'H'`); it
+implements `Default` (`Normal`) and `TryFrom<u8>`. `Protocol` is
+`TcpIpv4` (0); IPv6 is **not a separate protocol value** at this
+layer. It is carried by the address family of the underlying socket,
+which is the adapter's concern. `Protocol` implements
+`Default` (`TcpIpv4`) and `TryFrom<u8>`.
 `highest_version` and `lowest_version` default to `6` per
 `dist.hrl`'s `ERL_DIST_VER_LOW` / `ERL_DIST_VER_HIGH` (both 6
 in OTP 25+); we expose them as fields rather than constants so a
@@ -173,10 +174,10 @@ Name validation applies OTP's two-tier check: byte length <= 1020
 names are rejected (`epmd_srv.c:771-775`). Rejection is at encode
 time; a malformed request never reaches the wire.
 
-`RegisterRequest::new(name: String, port: u16) -> Self` is the
-default-everything constructor; consumers that need hidden-node
-registration or non-default version fields go through the
-struct-literal path.
+`RegisterRequest::new(name: impl Into<String>, port: u16) -> Self`
+is the default-everything constructor; consumers that need
+hidden-node registration or non-default version fields go through
+the struct-literal path.
 
 ### `PortResponse` shape
 
@@ -245,11 +246,6 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
   surface them so a regression in the format is visible.
 - `KillResponseUnknown { bytes: [u8; 2] }` -- the kill reply was
   neither `b"OK"` nor `b"NO"`.
-- `RequestTooLong { body_len: usize, max: usize }` -- the encoder
-  rejected a `RegisterRequest` whose body would exceed the 2-byte
-  length-prefix capacity (`u16::MAX`). Fires when `extra` is
-  large enough that `13 + name.len() + extra.len() > 65535`.
-  Encoder-side reject; decode never emits this.
 - `UnknownNodeType { value: u8 }` -- a `PORT2_RESP` carried a
   `NodeType` byte that is neither `Normal` (77) nor `Hidden` (72).
 - `UnknownProtocol { value: u8 }` -- a `PORT2_RESP` carried a
@@ -435,7 +431,7 @@ registration; `accepted()` must be checked.
   name, name byte length exceeded, name character count exceeded
   (multibyte CJK), name containing nul, unknown NodeType, unknown
   Protocol, malformed names line, unknown kill response, oversized
-  extra (MAXSYMLEN), oversized request body. Plus positive tests
+  extra (MAXSYMLEN). Plus positive tests
   asserting 254-char names pass `PORT_PLEASE2_REQ`, 255-char names
   pass `ALIVE2_REQ`, max-extra (1020 bytes) passes `ALIVE2_REQ`, and
   multibyte names within the two-tier cap are accepted.

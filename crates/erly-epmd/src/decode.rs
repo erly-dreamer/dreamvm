@@ -236,10 +236,9 @@ pub fn decode_names_response(bytes: &[u8]) -> Result<NamesResponse, EpmdError> {
 
     let mut entries = Vec::new();
     for line in rest.split('\n') {
-        // An empty string produced by a trailing newline is structural -- skip
-        // silently. OTP's epmd_srv.c always terminates each entry with \n and
-        // split('\n') produces an empty final element for those. Same for an
-        // entirely empty body.
+        // Empty strings produced by trailing newlines, repeated newlines, or an
+        // entirely empty body are structural separators. Non-empty malformed
+        // lines still surface as typed errors below.
         if line.is_empty() {
             continue;
         }

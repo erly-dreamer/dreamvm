@@ -8,10 +8,11 @@ use crate::error::EpmdError;
 /// Wire values from `dist.hrl`: `Normal` is `'M'` (77), `Hidden` is
 /// `'H'` (72). Reference: `erl_dist_protocol.md` EPMD section and
 /// `erl_epmd.erl:435-447`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum NodeType {
     /// A normal (visible) Erlang node. Wire value: 77 (`'M'`).
+    #[default]
     Normal = 77,
     /// A hidden node (does not proactively initiate connections; visibility
     /// in `NAMES_RESP` and to global is unaffected). Wire value: 72 (`'H'`).
@@ -36,11 +37,12 @@ impl TryFrom<u8> for NodeType {
 /// Only `TcpIpv4` (0) is used. IPv6 is not a separate protocol value
 /// at this layer -- it is an address-family concern for the adapter.
 /// Reference: `erl_dist_protocol.md` EPMD section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Protocol {
     /// TCP/IPv4. Wire value: 0. IPv6 is carried by the socket address
     /// family at the adapter layer, not by this field.
+    #[default]
     TcpIpv4 = 0,
 }
 
@@ -93,12 +95,12 @@ impl RegisterRequest {
     ///
     /// Consumers that need hidden-node registration or non-default
     /// version fields go through the struct-literal path.
-    pub fn new(name: String, port: u16) -> Self {
+    pub fn new(name: impl Into<String>, port: u16) -> Self {
         Self {
-            name,
+            name: name.into(),
             port,
-            node_type: NodeType::Normal,
-            protocol: Protocol::TcpIpv4,
+            node_type: NodeType::default(),
+            protocol: Protocol::default(),
             highest_version: 6,
             lowest_version: 6,
             extra: Vec::new(),

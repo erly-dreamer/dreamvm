@@ -117,16 +117,6 @@ pub enum EpmdError {
         /// The two bytes of the unrecognised reply.
         bytes: [u8; 2],
     },
-    /// The encoder rejected a `RegisterRequest` because its body would
-    /// exceed the 2-byte length-prefix capacity (`u16::MAX`). Fires
-    /// when `req.extra` is large enough that
-    /// `13 + name.len() + extra.len() > 65535`.
-    RequestTooLong {
-        /// The body length the request would have produced, in bytes.
-        body_len: usize,
-        /// The maximum permitted body length (`u16::MAX`).
-        max: usize,
-    },
     /// A `PORT2_RESP` carried a `NodeType` byte that is not a known
     /// variant (neither `Normal` (77) nor `Hidden` (72)).
     ///
@@ -205,11 +195,6 @@ impl fmt::Display for EpmdError {
             Self::KillResponseUnknown { bytes } => write!(
                 f,
                 "unrecognised KILL reply {bytes:?}; expected b\"OK\" or b\"NO\""
-            ),
-            Self::RequestTooLong { body_len, max } => write!(
-                f,
-                "EPMD request body is {body_len} bytes; the 2-byte length \
-                 prefix caps the body at {max} bytes"
             ),
             Self::UnknownNodeType { value } => write!(
                 f,

@@ -28,7 +28,7 @@ fn encode_register_default() {
     // body_len = 1(tag) + 2(port) + 1(type) + 1(proto) + 2(hi) + 2(lo)
     //           + 2(nlen) + 3(name) + 2(elen) + 0(extra) = 16 = 0x0010
     // Frame: [0x00, 0x10, 120, 0x15, 0xB3, 77, 0, 0, 6, 0, 6, 0, 3, b'f', b'o', b'o', 0, 0]
-    let req = RegisterRequest::new("foo".to_owned(), 5555);
+    let req = RegisterRequest::new("foo", 5555);
     let frame = encode_register(&req).expect("should succeed");
 
     #[rustfmt::skip]
@@ -126,12 +126,9 @@ fn encode_register_custom_versions() {
 }
 
 #[test]
-fn encode_register_rejects_oversized_request() {
-    // An extra of 65268 bytes exceeds both the MAXSYMLEN cap (1020) and the
-    // u16-length-prefix cap. The MAXSYMLEN check fires first and returns
-    // ExtraLengthExceeded, not RequestTooLong: with extra bounded to <= 1020
-    // and name bounded to <= 1020, the max body_len is 13 + 1020 + 1020 = 2053,
-    // which fits in u16, so RequestTooLong is no longer reachable for valid inputs.
+fn encode_register_rejects_extra_beyond_maxsymlen() {
+    // Extra bytes are independently capped at MAXSYMLEN. With both name and
+    // extra bounded to 1020 bytes, the register body always fits in u16.
     let req = RegisterRequest {
         name: "a".repeat(255),
         port: 1,
