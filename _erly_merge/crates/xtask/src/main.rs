@@ -1252,14 +1252,15 @@ fn gleam_toml_deps_stdlib_only(text: &str) -> bool {
 /// (erly-project-probe); their third-party packages may drift
 /// independently of our toolchain pin.
 fn compile_gleam_fixtures(files: &[PathBuf]) -> Result<(usize, usize), String> {
-    // Find unique project roots for the collected files.
-    let mut project_roots: HashSet<PathBuf> = HashSet::new();
+    // Count files per project root once so per-root reporting does not
+    // repeatedly walk the same fixture list.
+    let mut project_counts: HashMap<PathBuf, usize> = HashMap::new();
     let mut skipped = 0usize;
 
     for f in files {
         match find_gleam_project_root(f) {
             Some(root) => {
-                project_roots.insert(root);
+                *project_counts.entry(root).or_default() += 1;
             }
             None => {
                 skipped += 1;
@@ -1268,16 +1269,12 @@ fn compile_gleam_fixtures(files: &[PathBuf]) -> Result<(usize, usize), String> {
     }
 
     let mut checked = 0usize;
-    let mut roots: Vec<PathBuf> = project_roots.into_iter().collect();
+    let mut roots: Vec<PathBuf> = project_counts.keys().cloned().collect();
     roots.sort();
 
     for root in &roots {
+        let count = project_counts.get(root).copied().unwrap_or(0);
         if !gleam_project_is_eligible(root) {
-            // Count how many of our collected files belong to this project.
-            let count = files
-                .iter()
-                .filter(|f| find_gleam_project_root(f).as_deref() == Some(root))
-                .count();
             skipped += count;
             continue;
         }
@@ -1296,11 +1293,6 @@ fn compile_gleam_fixtures(files: &[PathBuf]) -> Result<(usize, usize), String> {
                 stderr.trim()
             ));
         }
-        // Count the gleam files in this project root (for the summary).
-        let count = files
-            .iter()
-            .filter(|f| find_gleam_project_root(f).as_deref() == Some(root))
-            .count();
         checked += count;
     }
 
@@ -1962,6 +1954,10 @@ fn check_named_types(
     if rs_files.is_empty() {
         return;
     }
+    let source_texts: Vec<String> = rs_files
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect();
 
     for (line_no, line) in content.lines().enumerate() {
         let line_no = line_no + 1;
@@ -2027,10 +2023,7 @@ fn check_named_types(
             // We look for the trailing name as an identifier (not inside a string).
             // A simple grep for the bare name is enough -- if the variant
             // exists in this crate's src it will appear as an identifier.
-            let found = rs_files.iter().any(|path| {
-                let Ok(text) = std::fs::read_to_string(path) else {
-                    return false;
-                };
+            let found = source_texts.iter().any(|text| {
                 // Check if trailing_clean appears as a word boundary match.
                 // Simple containment is sufficient given the CamelCase shape
                 // -- false matches are rare for multi-word names.
@@ -3597,7 +3590,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
         Err(format!(
             "{} badrpc-discipline violation(s) -- every reply decoder / inline RPC matcher must \
              call is_badrpc() / check_badrpc() before pattern-matching the success shape; see \
-             CLAUDE.md \"Skipping `is_badrpc` detection in a new phase-9.5 BIF codec crate\"",
+             AGENTS.md \"Skipping `is_badrpc` detection in a new phase-9.5 BIF codec crate\"",
             violations.len()
         ))
     }

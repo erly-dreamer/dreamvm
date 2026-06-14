@@ -49,10 +49,16 @@ pub fn gen_core_erlang_oracle() -> Result<(), String> {
 
     // Run the probe for each input.
     for input in &inputs {
-        let stem = std::path::Path::new(input)
+        let input_path = std::path::Path::new(input);
+        let stem = input_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
+            .ok_or_else(|| {
+                format!(
+                    "input path has no UTF-8 file stem: {}",
+                    input_path.display()
+                )
+            })?
             .to_string();
 
         eprintln!("gen-core-erlang-oracle: compiling {stem}...");
