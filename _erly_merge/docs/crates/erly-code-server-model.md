@@ -547,7 +547,7 @@ model.
 - **OTP post-condition fidelity proptests** (`tests/otp_fidelity.rs`,
   9 cases): post-conditions from `beam_bif_load.c` and
   `code_server.erl` encoded as checkable proptest invariants (the
-  `not_purged` guard at line 446 of `code_server.erl`, the
+  `not_purged` guard at line 446 of `beam_bif_load.c`, the
   `beam_make_current_old` skip at lines 2468-2475, the
   `erts_finish_loading` write-curr-only at line 307, the
   `do_finish_loading` atomic-load pass). Explicitly separated from
