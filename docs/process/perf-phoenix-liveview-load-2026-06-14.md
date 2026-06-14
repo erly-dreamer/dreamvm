@@ -226,6 +226,158 @@ the second presence appears, which is why the fan-out burst is timed to complete
 inside that window. It also matches the symptom family in
 `docs/process/tracker-noproc-investigation.md`. Filed as the blocker below.
 
+## Re-measurement after the binary-share + copy_into-immediate landings (2026-06-14, slot-2 measurement lane)
+
+Two messaging-cost changes landed AFTER the numbers above and were expected to
+move the fan-out path (which pays one heap-copy per subscriber delivery):
+
+1. **Large refc-binary message-copy share** (`docs/crates/dreamvm-term.md`):
+   binaries over the on-heap limit (`ONHEAP_BINARY_LIMIT` = 64 B) are now shared
+   across the copy boundary via an `Arc<Boxed>` refcount bump instead of a
+   byte-copy. `term_copy` criterion: binary1m **~15.1 us -> ~10.7 ns (~1400x)**,
+   binary64k ~617 ns -> ~11 ns. **binary64 stays ~27-29 ns -- on-heap, still
+   copied inline** (it is below the share cutoff).
+2. **`copy_into` immediate fast path** -- bare-word terms short-circuit the
+   arena-copy setup.
+
+This lane rebuilt the shipped flip-ON release (`default = ["unsafe-arena"]`,
+binary-share commit in branch history) and re-ran `MODE=fanout` (standalone, the
+valid-DREAM-number invocation) + the default `pingpong`+`saturation` set against
+the same OTP 29.0.1 oracle. Verbatim.
+
+### fanout re-measured -- 8 subscribers, 50 bumps, 3 standalone runs
+
+```
+  metric                         DREAM        C BEAM     ratio  verdict
+  deliveries/sec                2049.9        4469.9     2.18x     FAIL   (run 1)
+  deliveries/sec                2081.9        4459.2     2.14x     FAIL   (run 2)
+  deliveries/sec                1937.4        4333.2     2.24x     FAIL   (run 3)
+  fanout p50 (us)              82818.0       24204.0     3.42x     FAIL   (run 1)
+  fanout p50 (us)              82388.0       24204.0     3.40x     FAIL   (run 2)
+  fanout p50 (us)              81603.0       25468.0     3.20x     FAIL   (run 3)
+  fanout p99 (us)             128036.0       41348.0     3.10x     FAIL   (run 1)
+  errors: DREAM=0 C BEAM=0   (400/400 deliveries every run on both VMs)
+```
+
+### saturation + pingpong re-measured -- 16 clients, pipeline 8, 5000ms, 2 runs
+
+```
+  metric                         DREAM        C BEAM     ratio  verdict
+  pp throughput (rt/s)           365.0         378.4     1.04x     PASS   (run A)
+  pp throughput (rt/s)           368.1         378.8     1.03x     PASS   (run B)
+  pp latency p50 (us)          42518.0       41007.0     1.04x     PASS   (run A)
+  sat throughput rt/s           1829.9      117881.4    64.42x     FAIL   (run A)
+  sat throughput rt/s           1799.9      114199.2    63.45x     FAIL   (run B)
+  sat latency p50 (us)         63872.0         491.0   130.09x     FAIL   (run A)
+  sat latency p50 (us)         66070.0         540.0   122.35x     FAIL   (run B)
+  errors: DREAM=0 C BEAM=0
+```
+
+### The binary-share moved fan-out by ZERO -- and that is the load-bearing finding
+
+| Sub-workload | prior ratio          | re-measured ratio    | delta from binary-share |
+|--------------|----------------------|----------------------|-------------------------|
+| fanout rate  | ~2.0-2.2x            | **~2.14-2.24x**      | **none (within noise)** |
+| fanout p50   | ~3.0-3.3x            | **~3.20-3.42x**      | **none (within noise)** |
+| saturation rate | ~52-70x           | **~63-64x**          | **none (within noise)** |
+| saturation p50  | ~105-112x         | **~122-130x**        | none (within noise)     |
+| pingpong rate   | ~1.0-1.1x         | **~1.03-1.04x**      | flat (still PASS)       |
+
+The ~1400x binary-copy win is real and enormous on the `term_copy` microbench,
+but it does **not move the Phoenix fan-out path one bit**. The reason is in the
+payload shapes, verified against the app source (`page_live.ex`):
+
+- **The broadcast term is `{:bump, 1}`** (`page_live.ex:56`) -- a 2-tuple of an
+  atom and a small integer. That is the message `copy_into`-ed into each of the
+  N subscriber mailboxes. It is NOT a binary at all; it is a tiny on-heap tuple
+  (the `1` already takes the `copy_into` immediate fast path). The binary-share
+  branch is never reached.
+- **The diff frame is the changed counter** (`render/1`:
+  `<div id="counter">{@count}</div>`) -- the LV diff is a few bytes of JSON
+  (`{"0":"N"}`-ish). Serialized that is an **on-heap binary under 64 B**, which
+  the term.md note explicitly says is **still copied inline** (binary64 ~27-29
+  ns, unchanged). Below the share cutoff by construction.
+
+So real Phoenix PubSub/LiveView fan-out at this payload size sees no benefit
+from the large-binary share: every message on the path is either a small term
+or a sub-64-B binary, both still copied. The binary-share win lands on a
+**different** workload -- large JSON frames (>64 B), big LiveView assigns, file
+or asset payloads -- not the small-diff counter fan-out the rig drives.
+
+### Payload size is NOT tunable in the rig (docs-only lane)
+
+The fan-out payload (`{:bump, 1}` + the counter diff) is fixed by the
+`dream_acceptance` app; `BUMPS` controls broadcast *count*, not *size*, and the
+`ws-load-client` driver exposes no `--payload-size` knob. Adding one is a
+crate-source change (out of this measurement lane's scope). The right framing of
+the binary-share win for fan-out is therefore **conditional**: it benefits
+fan-out *of large payloads* (the share scales with payload size); the
+small-diff counter path the rig measures is below the cutoff and is unmoved.
+A payload-size sweep is the follow-on that would quantify the crossover -- filed
+below.
+
+### Decomposing the residual -- it is DISPATCH-bound, not copy-bound
+
+With the copy half now proven NOT to be the fan-out lever, the residual
+decomposes as follows. Per delivery on the fan-out path the VM pays:
+
+1. **PubSub broadcast walk** -- one `Phoenix.PubSub.broadcast` looks up the
+   topic's subscriber set (an ETS registry) and sends `{:bump, 1}` to each of N
+   subscriber pids. N mailbox enqueues.
+2. **N mailbox copies** -- each enqueue `copy_into`s the `{:bump, 1}` 2-tuple
+   into the target process heap. Tiny + immediate-fast-pathed; **this is the
+   only "copy" cost and it is already minimal** (the binary-share doesn't touch
+   it; the immediate fast path already does).
+3. **N process wakeups + scheduler hand-offs** -- each subscriber LV is
+   scheduled, runs `handle_info({:bump, by}, ...)` -> `update(:count)`.
+4. **N LiveView re-renders + diff computations** -- the heaviest interpreted
+   work: `Phoenix.LiveView.Diff` walks the template, computes the changed
+   fragment. Pure interpreted Elixir, all dispatch.
+5. **N JSON serializations + N WS frames** -- Jason encodes the diff to a small
+   binary; Bandit frames it. Interpreted serialize + IO.
+
+Steps 3-5 are **interpreter dispatch + scheduler hand-off**, not copy. The
+copy (step 2) was the *hypothesised* lever the binary-share would attack, and
+the re-measurement proves it was the wrong hypothesis for this payload size:
+moving copy from ~enormous-on-large-binaries to O(1) changed the fan-out ratio
+by zero, because the fan-out path never carried a large binary. **The fan-out
+residual is the same dispatch cliff that bounds fib/sieve/saturation, paid N
+times per publish over the per-LV re-render + diff + serialize path** -- exactly
+the "per-message dispatch + heap-copy work, the lever `perf-bar-current` names
+for ring/sieve" that the original doc already suspected, now confirmed by the
+null result of the copy fix.
+
+Saturation tells the same story even more sharply: it carries NO binaries at all
+(ping/pong is a fixed `"ping"`/`{"pong":true}` text frame), so the ~63-64x gap
+is **100% per-message dispatch + scheduler**, and the binary-share predictably
+moved it by zero. Saturation is the cleanest single-number proxy for the
+dispatch cliff carried into the application path.
+
+### Headline: the messaging gap is DISPATCH-bound, not copy-bound
+
+**After the ~1400x large-binary-copy win, the Phoenix messaging gap (fan-out
+~2.2x, saturation ~64x) is unchanged. The fan-out and saturation residuals are
+the interpreter dispatch cliff (per-delivery re-render + diff + serialize +
+scheduler hand-off), not message-copy cost.** The binary-share is a huge
+*absolute* win and the correct fix for large-payload fan-out, but at the
+small-diff payload the rig drives it lands below the cutoff and does NOT flip
+the Class-1 bar. The copy lever is spent for this workload; the remaining lever
+is the dispatch-encoding / IR-count attack (ADR 0018) + the scheduler/mailbox
+hand-off path -- the same lever that bounds the compute microbenches. Closing
+fan-out/saturation needs the dispatch cliff addressed, not more copy work.
+
+### Follow-on filed -- payload-size fan-out sweep
+
+The binary-share win's *crossover payload size* for fan-out is unmeasured: the
+rig has no `--payload-size` knob, so the small-diff counter path (below 64 B) is
+the only fan-out shape measurable today. A follow-on (crate-source, not this
+lane) would add a tunable broadcast-payload size to `ws_load.rs` + the
+`dream_acceptance` app and sweep it, to find the payload size at which the
+binary-share starts moving fan-out (predicted: just above 64 B, growing
+sharply with size). That quantifies which real Phoenix workloads (large
+assigns, big JSON frames) the binary-share actually helps. Filed to the
+acceptance/rig backlog.
+
 ## Reading the numbers
 
 - **The absolute p50 (~44ms) is the synchronous round-trip pattern, not a VM
@@ -325,9 +477,13 @@ interp bug.** Of the four Class-1 sub-workloads, 3 are now measured on DREAM
 | Sub-workload          | ratio (DREAM vs C BEAM)          | verdict |
 |-----------------------|----------------------------------|---------|
 | pingpong (sync floor) | ~1.0-1.1x throughput + latency   | PASS    |
-| saturation (pipeline) | ~52-70x throughput, ~105-112x p50| FAIL    |
-| fanout (PubSub amp.)  | ~2.0-2.2x rate, ~3.0-3.3x latency| FAIL    |
+| saturation (pipeline) | ~63-64x throughput, ~122-130x p50| FAIL    |
+| fanout (PubSub amp.)  | ~2.1-2.2x rate, ~3.2-3.4x latency| FAIL    |
 | presence churn        | not measurable (Tracker crash)   | BLOCKED |
+
+(Re-measured 2026-06-14 after the binary-share + copy_into-immediate landings:
+fanout + saturation unchanged within noise -- the messaging gap is
+dispatch-bound, not copy-bound. See the re-measurement section above.)
 
 **The earlier "Gate-2 app-workload PASSES" headline was true only for the
 latency-bound synchronous floor.** Under saturation (throughput-bound) and

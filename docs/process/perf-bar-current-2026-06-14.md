@@ -310,11 +310,14 @@ load = 9):
   0.68x/DREAM-faster at 32) -- PASS only on the latency-bound floor (see the
   saturation FAIL below)**.
 - **FAIL, NEWLY measured Class-1 application sub-workloads (2):** Class-1
-  **saturation** (pipeline 8: ~52-70x throughput, ~105-112x p50 -- the SAME
+  **saturation** (pipeline 8: ~63-64x throughput, ~122-130x p50 -- the SAME
   dispatch order as fib/sieve, rock-stable) and Class-1 **fanout** (PubSub
-  broadcast amplification: ~2-3x). These are the deeper application shapes the
-  bar names; both over 1.5x. Class-1 **presence churn** is BLOCKED on a DREAM
-  Tracker interp bug.
+  broadcast amplification: ~2.1-2.2x rate, ~3.2-3.4x p50). These are the deeper
+  application shapes the bar names; both over 1.5x. **Re-measured 2026-06-14
+  after the binary-share + copy_into-immediate landings: both unchanged within
+  noise -- the messaging residual is dispatch-bound, not copy-bound** (the
+  fan-out payload is below the 64-B share cutoff; saturation carries no binaries
+  at all). Class-1 **presence churn** is BLOCKED on a DREAM Tracker interp bug.
 - **STRADDLE / noise-limited (1):** dist small-msg throughput (C/D
   1.18x-1.77x, median ~1.45-1.47x) -- on the bar, host-noise-dominated,
   not a stable miss. The obvious "per-message encode/copy" lever was
@@ -370,9 +373,27 @@ longer a clean PASS:
 | Sub-workload (mode)   | ratio (DREAM vs C BEAM)            | verdict |
 |-----------------------|------------------------------------|---------|
 | pingpong (sync floor) | 1.03-1.10x throughput + latency    | PASS    |
-| saturation (pipeline 8)| **~52-70x** throughput, ~105-112x p50 | **FAIL** |
-| fanout (PubSub amp.)  | ~2.0-2.2x deliveries/s, ~3.0-3.3x p50 | **FAIL** |
+| saturation (pipeline 8)| **~63-64x** throughput, ~122-130x p50 | **FAIL** |
+| fanout (PubSub amp.)  | ~2.1-2.2x deliveries/s, ~3.2-3.4x p50 | **FAIL** |
 | presence churn        | not measurable (DREAM Tracker crash) | BLOCKED |
+
+**Re-measured 2026-06-14 (slot-2 lane) after the large-binary message-copy share
+(`term_copy` binary1m ~1400x) + the `copy_into` immediate fast path: fan-out and
+saturation are UNCHANGED within noise.** The copy half of the messaging cost
+improved enormously on the microbench but moved the Phoenix path by zero,
+because the fan-out payload is below the share cutoff -- the broadcast term is
+the tiny on-heap tuple `{:bump, 1}` (not a binary; the int already takes the
+immediate fast path) and the LiveView diff serializes to a sub-64-B on-heap
+binary (still copied inline). The residual is **dispatch-bound, not copy-bound**:
+the N per-delivery re-render + diff + JSON-serialize + scheduler hand-offs are
+interpreter dispatch, the same cliff that bounds fib/sieve/saturation. Saturation
+carries no binaries at all and is ~100% dispatch+scheduler -- the cleanest proxy
+for the cliff carried into the app path. The copy lever is now spent for this
+workload; closing fan-out/saturation needs the dispatch-encoding / IR-count
+lever (ADR 0018) + scheduler/mailbox, not more copy work. The binary-share is
+the correct fix for *large-payload* fan-out (big assigns / large JSON frames /
+asset pushes), which the current rig cannot exercise (no `--payload-size` knob).
+Full re-measurement + decomposition: `perf-phoenix-liveview-load-2026-06-14.md`.
 
 Original synchronous ping/pong (still holds, the latency-bound floor):
 16 clients 1.10x throughput / 1.07x p50 / 1.40x p99 PASS; 32 clients 0.68x
@@ -381,12 +402,14 @@ throughput (DREAM faster) PASS.
 **Revised reading:** the earlier "Gate-2 app-workload PASSES" was true only for
 the latency-bound synchronous request shape. The **saturation** mode (pipeline
 of in-flight requests per client) makes the SAME app workload throughput-bound
-and the gap jumps to ~52-70x -- the SAME order as the fib/sieve dispatch
-microbenches, and rock-stable across runs (DREAM ~1870 rt/s vs C BEAM ~98k-131k
-rt/s). So the dispatch cliff DOES carry into the application path once it stops
-being RTT-bound. **fanout** (1 publish -> N LV re-render diffs) is ~2-3x
-(modest, within reach); 400/400 deliveries correct every run (BEAM-compat
-intact). **presence churn** is blocked by a real DREAM interp bug: the
+and the gap jumps to ~63-64x -- the SAME order as the fib/sieve dispatch
+microbenches, and rock-stable across runs (DREAM ~1800-1830 rt/s vs C BEAM
+~114k-118k rt/s). So the dispatch cliff DOES carry into the application path once
+it stops being RTT-bound. **fanout** (1 publish -> N LV re-render diffs) is
+~2.1-2.2x (modest, within reach); 400/400 deliveries correct every run
+(BEAM-compat intact). The 2026-06-14 binary-share + copy_into-immediate landings
+left both UNCHANGED within noise -- the messaging residual is dispatch, not copy
+(see the re-measurement note in the table above). **presence churn** is blocked by a real DREAM interp bug: the
 Phoenix.Tracker heartbeat crashes (`FunctionClauseError in
 Phoenix.Tracker.State.down_replicas/1` -- a `for {k,v} <- map` comprehension
 yields the wrong shape). Filed; routed to the interp/maps lane.
@@ -398,9 +421,16 @@ Full methodology + verbatim output for all modes:
 
 - **Class-1 Phoenix-LiveView: saturation + fan-out NOW MEASURED (and FAIL);
   Presence churn BLOCKED; browser render still not measured.** The sync floor
-  PASSES, saturation (~52-70x) and fan-out (~2-3x) FAIL, presence churn is
-  blocked on a DREAM Tracker interp bug (`down_replicas/1` map-comprehension).
-  3 of 4 sub-workloads now have a DREAM number; the gate is no longer "PASS".
+  PASSES, saturation (~63-64x) and fan-out (~2.1-2.2x) FAIL (re-measured
+  2026-06-14 post binary-share; unchanged -- dispatch-bound, not copy-bound),
+  presence churn is blocked on a DREAM Tracker interp bug (`down_replicas/1`
+  map-comprehension). 3 of 4 sub-workloads now have a DREAM number; the gate is
+  no longer "PASS".
+- **Class-1 fan-out of LARGE payloads (>64 B).** The binary-share win benefits
+  fan-out of large payloads, but the rig's fan-out payload (`{:bump, 1}` + a
+  sub-64-B counter diff) is below the cutoff, so the share is unexercised here.
+  No `--payload-size` knob exists; a payload-size sweep (crate-source follow-on)
+  is owed to find the crossover at which the binary-share starts moving fan-out.
 - **Class-4 Phoenix-app cold start** (the <1.5x-of-`erl -boot` bullet).
   No acceptance Phoenix boot wall-clock harness. NOT MEASURED.
 - **Cluster cold-formation timing** -- the dist rig's formation leg
