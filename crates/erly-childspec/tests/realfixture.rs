@@ -292,9 +292,19 @@ fn sup_partial_static_branch_child_fields() {
 
 #[test]
 fn non_supervisor_returns_none() {
-    // None of these fixtures (arith, funs, map, records) export init/1.
-    // Verify that non-supervisor modules return None.
-    for name in ["arith", "funs", "map", "records"] {
+    // None of these general Core Erlang fixtures export supervisor-shaped
+    // init/1. Verify that non-supervisor modules return None.
+    for name in [
+        "apply_refs",
+        "arith",
+        "binary",
+        "case_expr",
+        "funs",
+        "map",
+        "receive_block",
+        "records",
+        "try_catch",
+    ] {
         let Some(module) = load_module(name) else {
             continue;
         };

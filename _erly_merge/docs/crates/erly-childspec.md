@@ -273,10 +273,11 @@ matched as a child list).
   exercise map-form, legacy 6-tuple, simple_one_for_one, partial
   branches, supervisor-typed children (for the `infinity` shutdown
   default), mixed-literal-dynamic Cons-spine lists, the `significant`
-  flag, and seq-wrapped bodies. Non-supervisor fixtures (arith, funs,
-  map, records, etc.) plus the `gen_server_tuple_state` shape-check
-  fixture assert `None`. Fixtures are committed to the core-erlang
-  oracle inputs and compiled by `cargo xtask gen-core-erlang-oracle`.
+  flag, and seq-wrapped bodies. Non-supervisor fixtures (`apply_refs`,
+  `arith`, `binary`, `case_expr`, `funs`, `map`, `receive_block`,
+  `records`, `try_catch`) plus the `gen_server_tuple_state` shape-check
+  fixture assert `None`. Fixtures are committed to the core-erlang oracle
+  inputs and compiled by `cargo xtask gen-core-erlang-oracle`.
 - `SupervisorChildSpecs`, `ChildSpec` (with the `significant` field),
   `Resolved<T>`, `Completeness`,
   `StartMfa`, `RestartType`, `Shutdown`, `ChildType`, `Modules` all
@@ -300,8 +301,10 @@ total over the typed tree.
 - Workload: a single supervisor module; `init/1` is typically shallow
   (1-3 levels of `let` wrapping, one `case` with 2-10 clauses). The
   extractor does not walk the full module tree -- it targets only `init/1`.
-- Budget: O(depth of `init/1` body + total child-spec count). In
-  practice sub-microsecond per module.
+- Budget: O(depth of `init/1` body + total child-spec count). The
+  let-binding environment is updated in place with push/restore
+  semantics, so nested `let` chains do not clone the accumulated
+  environment at each level. In practice sub-microsecond per module.
 - Benchmarks: deferred -- the dominant cost is `erly-core-erlang`
   decode upstream. *Engineering reason:* no consumer has surfaced a
   performance concern at this layer.
@@ -332,21 +335,28 @@ total over the typed tree.
     before the return; tests the `c_seq` recursion arm.
   - `gen_server_tuple_state`: gen_server returning `{ok, {state_a, 0}}`
     (literal 2-tuple state); asserts `None` (the B2 shape-check rejection).
-  Non-supervisor fixtures (arith, funs, map, records, and the other
-  general core-erlang inputs in the same oracle) assert `None`.
-- **Inline unit tests** (`src/extract.rs`, 6 tests): `Shutdown` type
-  boundary conditions -- small integer, positive integer, negative integer
+  Non-supervisor fixtures (`apply_refs`, `arith`, `binary`, `case_expr`,
+  `funs`, `map`, `receive_block`, `records`, `try_catch`) assert `None`.
+- **Inline unit tests** (`src/extract.rs`, 17 tests): `Shutdown` type
+  boundary conditions (small integer, positive integer, negative integer
   rejection, BigInt fitting u64, BigInt overflow rejection, negative BigInt
-  rejection. These exercise OTP's `infinity` / `brutal_kill` / millisecond
-  u64 range including BigInt boundary paths that the real-fixture corpus
-  does not reach (OTP source files use named timeout constants, not
-  boundary integers).
+  rejection); env-resolving regression tests for partial map and tuple
+  specs, let-binding restoration across sibling clauses, and nested
+  shadowed-let restoration; empty child-list and unrecognised
+  child-spec-shape branches; and focused helper tests for match-fail
+  detection, list-shape detection, term-list spine counting, and
+  `modules` field extraction. These exercise OTP's `infinity` /
+  `brutal_kill` / millisecond u64 range including BigInt boundary paths
+  that the real-fixture corpus does not reach (OTP source files use named
+  timeout constants, not boundary integers).
 - **No new oracle.** Per ADR 0010, this crate inherits the
   erly-core-erlang oracle: the typed `Module` it consumes is already
   validated against OTP's cerl output. Extraction is structural selection
   over a validated input; no childspec-specific differential is needed.
-- **Non-supervisor gate.** Four existing non-supervisor fixtures (arith,
-  funs, map, records) plus `gen_server_tuple_state` assert `None` return.
+- **Non-supervisor gate.** The general non-supervisor fixtures
+  (`apply_refs`, `arith`, `binary`, `case_expr`, `funs`, `map`,
+  `receive_block`, `records`, `try_catch`) plus `gen_server_tuple_state`
+  assert `None` return.
 - **OTP-defaults coverage.** Separate assertions confirm that omitted
   map-form fields produce the correct OTP defaults (permanent restart,
   5000ms shutdown for workers, infinity for supervisor-type children,

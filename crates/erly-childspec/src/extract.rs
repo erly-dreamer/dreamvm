@@ -102,28 +102,41 @@ impl ExtractCtx {
     /// Analyse the body of `init/1` (or a branch body), threading a
     /// let-binding environment down through `c_let` wrappers.
     fn analyse_body(&mut self, node: &Cerl) {
-        self.analyse_with_env(node, &HashMap::new());
+        self.analyse_with_env(node, &mut HashMap::new());
     }
 
-    fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
+    fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &mut HashMap<&'a VarName, &'a Cerl>) {
         match node {
             // let <Var> = Rhs in Body -- extend the environment and recurse.
             Cerl::Let(CLet {
                 vars, arg, body, ..
             }) => {
-                let mut new_env = env.clone();
                 // vars is a list of c_var nodes; arg is the bound value.
                 // Only handle the single-var case (the common form for let
                 // inside supervisor init/1). The variable name can be a
                 // user-visible atom (e.g. `ChildSpecs`) or a compiler-
                 // generated numeric id (e.g. `_2` -- `VarName::Integer(2)`);
                 // both are bindable.
-                if vars.len() == 1
+                let binding = if vars.len() == 1
                     && let Cerl::Var(CVar { name, .. }) = &vars[0]
                 {
-                    new_env.insert(name, arg.as_ref());
+                    Some((name, env.insert(name, arg.as_ref())))
+                } else {
+                    None
+                };
+
+                self.analyse_with_env(body, env);
+
+                if let Some((name, old)) = binding {
+                    match old {
+                        Some(previous) => {
+                            env.insert(name, previous);
+                        }
+                        None => {
+                            env.remove(name);
+                        }
+                    }
                 }
-                self.analyse_with_env(body, &new_env);
             }
 
             // case Arg of Clauses end -- analyse each clause body.
@@ -881,6 +894,7 @@ fn is_atom_ok(node: &Cerl) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_core_erlang::{CCons, CPrimop};
     use erly_etf::{BigInt, Sign};
 
     #[test]
@@ -984,6 +998,243 @@ mod tests {
             anno: Vec::new(),
             name: VarName::Atom(Atom::known(name)),
         })
+    }
+
+    fn proper_term_list(elements: Vec<Term>) -> Term {
+        if elements.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    fn literal_supervisor_return(child_list: Term) -> Cerl {
+        lit_term(Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Tuple(vec![Term::Map(Vec::new()), child_list]),
+        ]))
+    }
+
+    fn cerl_supervisor_return(child_list: Cerl) -> Cerl {
+        Cerl::Tuple(CTuple {
+            anno: Vec::new(),
+            es: vec![
+                lit_atom("ok"),
+                Cerl::Tuple(CTuple {
+                    anno: Vec::new(),
+                    es: vec![lit_term(Term::Map(Vec::new())), child_list],
+                }),
+            ],
+        })
+    }
+
+    #[test]
+    fn empty_child_list_is_complete_supervisor_shape() {
+        let node = literal_supervisor_return(Term::Nil);
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&node);
+
+        assert!(ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
+        assert_eq!(ctx.completeness, Completeness::Complete);
+    }
+
+    #[test]
+    fn unrecognised_child_spec_shape_marks_partial() {
+        let node = literal_supervisor_return(proper_term_list(vec![Term::Atom(Atom::known(
+            "not_a_child_spec",
+        ))]));
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&node);
+
+        assert!(ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
+        assert_eq!(
+            ctx.completeness,
+            Completeness::Partial("unrecognised child spec shape (neither map nor 6-tuple)")
+        );
+    }
+
+    #[test]
+    fn is_match_fail_body_detects_direct_and_let_wrapped_primop() {
+        let primop = Cerl::Primop(CPrimop {
+            anno: Vec::new(),
+            name: Box::new(lit_atom("match_fail")),
+            args: Vec::new(),
+        });
+        assert!(is_match_fail_body(&primop));
+
+        let wrapped = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![ssa_var("Ignored")],
+            arg: Box::new(primop),
+            body: Box::new(lit_atom("unreached")),
+        });
+        assert!(is_match_fail_body(&wrapped));
+        assert!(!is_match_fail_body(&lit_atom("match_fail")));
+    }
+
+    #[test]
+    fn is_list_shaped_distinguishes_non_lists_from_ambiguous_nodes() {
+        assert!(is_list_shaped(&lit_term(Term::Nil)));
+        assert!(is_list_shaped(&Cerl::Cons(CCons {
+            anno: Vec::new(),
+            hd: Box::new(lit_atom("child")),
+            tl: Box::new(lit_term(Term::Nil)),
+        })));
+        assert!(is_list_shaped(&ssa_var("RuntimeValue")));
+
+        assert!(!is_list_shaped(&lit_atom("not_a_list")));
+        assert!(!is_list_shaped(&Cerl::Tuple(CTuple {
+            anno: Vec::new(),
+            es: Vec::new(),
+        })));
+        assert!(!is_list_shaped(&Cerl::Map(CMap {
+            anno: Vec::new(),
+            arg: Box::new(lit_term(Term::Map(Vec::new()))),
+            es: Vec::new(),
+            is_pat: false,
+        })));
+    }
+
+    #[test]
+    fn count_term_list_spine_counts_only_proper_terms() {
+        assert_eq!(count_term_list_spine(&Term::Nil), Some(0));
+        assert_eq!(
+            count_term_list_spine(&proper_term_list(vec![
+                Term::Atom(Atom::known("a")),
+                Term::Atom(Atom::known("b")),
+            ])),
+            Some(2)
+        );
+        assert_eq!(count_term_list_spine(&Term::Atom(Atom::known("a"))), None);
+        assert_eq!(
+            count_term_list_spine(&Term::List {
+                elements: vec![Term::Atom(Atom::known("a"))],
+                tail: Box::new(Term::Atom(Atom::known("tail"))),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_modules_handles_dynamic_lists_and_unknown_shapes() {
+        assert_eq!(
+            extract_modules(&Term::Atom(Atom::known("dynamic"))),
+            Resolved::Known(Modules::Dynamic)
+        );
+        assert_eq!(
+            extract_modules(&Term::Nil),
+            Resolved::Known(Modules::List(Vec::new()))
+        );
+        assert_eq!(
+            extract_modules(&proper_term_list(vec![
+                Term::Atom(Atom::known("worker_a")),
+                Term::Atom(Atom::known("worker_b")),
+            ])),
+            Resolved::Known(Modules::List(vec![
+                Atom::known("worker_a"),
+                Atom::known("worker_b"),
+            ]))
+        );
+        assert_eq!(
+            extract_modules(&proper_term_list(vec![Term::Integer(1)])),
+            Resolved::Unknown
+        );
+        assert_eq!(
+            extract_modules(&Term::List {
+                elements: vec![Term::Atom(Atom::known("worker_a"))],
+                tail: Box::new(Term::Atom(Atom::known("tail"))),
+            }),
+            Resolved::Unknown
+        );
+    }
+
+    #[test]
+    fn let_binding_does_not_leak_between_case_clauses() {
+        let child_specs_var = ssa_var("ChildSpecs");
+        let first_clause_body = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![child_specs_var.clone()],
+            arg: Box::new(lit_term(Term::Nil)),
+            body: Box::new(cerl_supervisor_return(child_specs_var.clone())),
+        });
+        let second_clause_body = cerl_supervisor_return(child_specs_var);
+        let case = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(lit_atom("ignored")),
+            clauses: vec![
+                Cerl::Clause(CClause {
+                    anno: Vec::new(),
+                    pats: Vec::new(),
+                    guard: Box::new(lit_atom("true")),
+                    body: Box::new(first_clause_body),
+                }),
+                Cerl::Clause(CClause {
+                    anno: Vec::new(),
+                    pats: Vec::new(),
+                    guard: Box::new(lit_atom("true")),
+                    body: Box::new(second_clause_body),
+                }),
+            ],
+        });
+
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&case);
+
+        assert!(ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
+        assert_eq!(
+            ctx.completeness,
+            Completeness::Partial("non-literal child list (helper call or variable)")
+        );
+    }
+
+    #[test]
+    fn shadowed_let_binding_restores_previous_value() {
+        let child_specs_var = ssa_var("ChildSpecs");
+        let singleton_child_list = proper_term_list(vec![Term::Map(Vec::new())]);
+        let first_clause_body = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![child_specs_var.clone()],
+            arg: Box::new(lit_term(singleton_child_list)),
+            body: Box::new(cerl_supervisor_return(child_specs_var.clone())),
+        });
+        let second_clause_body = cerl_supervisor_return(child_specs_var.clone());
+        let case = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(lit_atom("ignored")),
+            clauses: vec![
+                Cerl::Clause(CClause {
+                    anno: Vec::new(),
+                    pats: Vec::new(),
+                    guard: Box::new(lit_atom("true")),
+                    body: Box::new(first_clause_body),
+                }),
+                Cerl::Clause(CClause {
+                    anno: Vec::new(),
+                    pats: Vec::new(),
+                    guard: Box::new(lit_atom("true")),
+                    body: Box::new(second_clause_body),
+                }),
+            ],
+        });
+        let outer = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![child_specs_var],
+            arg: Box::new(lit_term(Term::Nil)),
+            body: Box::new(case),
+        });
+
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&outer);
+
+        assert!(ctx.found_sup_shape);
+        assert_eq!(ctx.specs.len(), 1);
+        assert_eq!(ctx.completeness, Completeness::Complete);
     }
 
     #[test]
