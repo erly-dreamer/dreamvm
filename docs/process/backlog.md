@@ -1250,15 +1250,16 @@ direction already settled.
   half (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs ~4604-4660)
   is still deferred. (Related: the `apply_fun` substrate smell in the
   cross-cutting observations.)
-- **`controlling_process/2` mailbox flush + non-erlang `PROCESS_BIF_REGISTRY`
-  wiring.** Owner-gate done in inet+ssl; the FLUSH (re-deliver queued
-  `{tcp,..}`/`{ssl,..}` from old owner to new) needs cross-process mailbox
-  access in `dreamvm-sched`. AND the interp only loads
-  `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`; ssl/inet export their own that
-  is never wired (`extend_process_bif_resolver` in `dreamvm` / interp).
-  DECISION: wire all crates' PROCESS_BIF_REGISTRY into the aggregation (bounded);
-  the mailbox-flush is part of the shared "scheduler mailbox-manipulation from a
-  BIF" capability below.
+- **`controlling_process/2` mailbox flush.** Owner-gate done in inet+ssl; the
+  FLUSH (re-deliver queued `{tcp,..}`/`{ssl,..}` from old owner to new) needs
+  cross-process mailbox access in `dreamvm-sched` -- part of the shared
+  "scheduler mailbox-manipulation from a BIF" capability below. (The
+  non-erlang `PROCESS_BIF_REGISTRY` aggregation half is DONE: `ProcessBifTable`
+  now seeds from `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY` and is extended at
+  `Environment::new` (`dreamvm-sched`) with `dreamvm_bif_ssl::PROCESS_BIF_REGISTRY`
+  via `ProcessBifTable::extend_from`, so `ssl:controlling_process/2` resolves
+  through the process-BIF dispatch path. `-inet`/`-pg` have no process-aware
+  registry, so nothing to wire there.)
 - **Scheduler mailbox-manipulation capability** (unblocks several): pg
   `demonitor/2` flush, `controlling_process/2` flush. All need a way for a BIF
   to drain/rewrite another process's mailbox via the scheduler. Design it once.

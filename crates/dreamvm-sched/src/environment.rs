@@ -518,9 +518,25 @@ impl Environment {
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
     ) -> Self {
+        // Process-aware BIFs: the `erlang:*` surface (seeded by
+        // `ProcessBifTable::new`) plus other crates' process-aware registries.
+        // `dreamvm-bif-ssl` is the one such crate -- its
+        // `ssl:controlling_process/2` needs `&mut ProcessTable` for the
+        // mailbox-flush owner-handover, so it lives in a process-BIF registry
+        // rather than the stateless `BifTable`. `-inet` and `-pg` have no
+        // process-aware BIFs (inet's `controlling_process/2` is a stateless
+        // `BifFn`; pg dispatches through its own async path), so there is
+        // nothing to aggregate from them. See `docs/crates/dreamvm-bif-erlang.md`.
+        let mut process_bif_table = ProcessBifTable::new();
+        process_bif_table.extend_from(
+            dreamvm_bif_ssl::PROCESS_BIF_REGISTRY
+                .iter()
+                .map(|e| (e.module, e.function, e.arity, e.cost, e.func)),
+        );
+
         let bifs = Arc::new(BifDispatch {
             bif_table,
-            process_bif_table: ProcessBifTable::new(),
+            process_bif_table,
             lists_ho_bif_table: ListsHoBifTable::new(),
             maps_ho_bif_table: MapsHoBifTable::new(),
             ets_bif_table: EtsBifTable::new(),

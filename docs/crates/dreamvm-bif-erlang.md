@@ -234,6 +234,30 @@ At v0.3 F1 these three BIFs were migrated to `#[bif(wants_process = true)]`
 compatibility with `dreamvm-interp`'s dispatch loop, which holds a reference
 to it via `ProcessBifCtx`. The v0.2 partial-ADR-0003 exception is now closed.
 
+#### Cross-crate process-BIF aggregation
+
+`ProcessBifTable` owns its dispatch slots (a `Vec<ProcessBifSlot>` indexed by
+the `by_mfa` map) rather than indexing the `PROCESS_BIF_REGISTRY` static
+directly. This lets process-aware BIFs from *other* crates be aggregated into
+the same table the interpreter consults. A crate cannot depend on
+`dreamvm-bif-erlang` (layer DAG), so each one declares its own
+structurally-identical `ProcessBifEntry`/`ProcessBifFn`; the destructured
+fields feed into `ProcessBifTable::extend_from`, which is type-agnostic
+(`Item = (&'static str, &'static str, u32, u32, ProcessBifFn)`). The `func`
+fn-pointer type is identical across crates because it is built from the shared
+lower-tier crates (`dreamvm-term`, `dreamvm-process`, `dreamvm-error`).
+
+The table is seeded from `PROCESS_BIF_REGISTRY` (`new`) and extended at VM
+startup in `Environment::new` (`dreamvm-sched`):
+`dreamvm_bif_ssl::PROCESS_BIF_REGISTRY` (`ssl:controlling_process/2`, whose
+mailbox-flush owner-handover needs `&mut ProcessTable`) is folded in there.
+`dreamvm-bif-inet` and `dreamvm-bif-pg` have no process-aware BIFs
+(inet's `controlling_process/2` is a stateless `BifFn`; pg dispatches through
+its own async path), so there is nothing to aggregate from them. The
+interpreter's `lookup`/`dispatch` consult API is unchanged; `extend_from`
+only feeds more entries into the table it already reads. A duplicate MFA across
+registries panics (a framework-invariant violation).
+
 ### v0.3 F1: process BIF expansion
 
 F1 migrates the 3 v0.2 hand-rolls and adds the full v0.3 process BIF surface.

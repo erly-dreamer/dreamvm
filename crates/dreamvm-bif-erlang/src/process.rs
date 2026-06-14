@@ -8580,28 +8580,93 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     },
 ];
 
+/// A resolved process-BIF slot: the dispatchable function plus the static
+/// reduction cost.
+///
+/// The dispatch table owns a `Vec` of these so that process-aware BIFs from
+/// *other* crates (e.g. `dreamvm-bif-ssl`'s `ssl:controlling_process/2`, whose
+/// mailbox-flush path needs `&mut ProcessTable`) can be aggregated in alongside
+/// `erlang:*`. Each of those crates declares its own structurally-identical
+/// `ProcessBifEntry`/`ProcessBifFn` (it cannot depend on `dreamvm-bif-erlang`
+/// without inverting the layer DAG); the aggregation feeds the components into
+/// [`ProcessBifTable::extend_from`], which is type-agnostic by construction --
+/// every crate's `ProcessBifFn` resolves to the same fn-pointer type built from
+/// the shared lower-tier crates (`dreamvm-term`, `dreamvm-process`,
+/// `dreamvm-error`).
+#[derive(Clone, Copy)]
+struct ProcessBifSlot {
+    cost: u32,
+    func: ProcessBifFn,
+}
+
 /// Runtime dispatch table for process-aware BIFs.
 ///
 /// Built once at VM startup alongside `BifTable`. Preserved for backward
 /// compatibility with `dreamvm-interp`'s `ProcessBifCtx` dispatch path.
 /// The BIF bodies now call macro-generated `_inner` functions (ADR 0003).
+///
+/// The table is seeded from [`PROCESS_BIF_REGISTRY`] (the `erlang:*` surface)
+/// and extended at startup with other crates' process-aware registries via
+/// [`ProcessBifTable::extend_from`]. `lookup` returns an index into the owned
+/// `slots` Vec; `dispatch` runs the slot at that index. The interpreter's
+/// `lookup`/`dispatch` consult API is unchanged.
 pub struct ProcessBifTable {
     by_mfa: HashMap<(String, String, u32), usize>,
+    slots: Vec<ProcessBifSlot>,
 }
 
 impl ProcessBifTable {
     /// Build the table from [`PROCESS_BIF_REGISTRY`].
     pub fn new() -> Self {
-        let mut by_mfa = HashMap::with_capacity(PROCESS_BIF_REGISTRY.len());
-        for (idx, entry) in PROCESS_BIF_REGISTRY.iter().enumerate() {
-            let key = (
-                entry.module.to_string(),
-                entry.function.to_string(),
+        let mut table = Self {
+            by_mfa: HashMap::with_capacity(PROCESS_BIF_REGISTRY.len()),
+            slots: Vec::with_capacity(PROCESS_BIF_REGISTRY.len()),
+        };
+        for entry in PROCESS_BIF_REGISTRY {
+            table.insert(
+                entry.module,
+                entry.function,
                 entry.arity,
+                entry.cost,
+                entry.func,
             );
-            by_mfa.insert(key, idx);
         }
-        Self { by_mfa }
+        table
+    }
+
+    /// Register one process-aware BIF. Panics on a duplicate MFA (a
+    /// framework-invariant violation: two registries must not both claim the
+    /// same MFA).
+    fn insert(&mut self, module: &str, function: &str, arity: u32, cost: u32, func: ProcessBifFn) {
+        let key = (module.to_string(), function.to_string(), arity);
+        let idx = self.slots.len();
+        assert!(
+            !self.by_mfa.contains_key(&key),
+            "duplicate process BIF table entry for {module}:{function}/{arity}",
+        );
+        self.by_mfa.insert(key, idx);
+        self.slots.push(ProcessBifSlot { cost, func });
+    }
+
+    /// Aggregate another crate's process-aware BIF registry into this table.
+    ///
+    /// `entries` is an iterator of `(module, function, arity, cost, func)`
+    /// tuples -- the destructured fields of that crate's `ProcessBifEntry`. It
+    /// is type-agnostic so a crate (e.g. `dreamvm-bif-ssl`) that declares its
+    /// own `ProcessBifEntry`/`ProcessBifFn` -- it cannot depend on
+    /// `dreamvm-bif-erlang` -- can feed its registry in without a shared type.
+    /// The `func` fn-pointer type is identical across crates (built from the
+    /// shared lower-tier crates), so the assignment is sound.
+    ///
+    /// Called once per crate at VM startup, after [`ProcessBifTable::new`].
+    /// Panics on a duplicate MFA.
+    pub fn extend_from<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (&'static str, &'static str, u32, u32, ProcessBifFn)>,
+    {
+        for (module, function, arity, cost, func) in entries {
+            self.insert(module, function, arity, cost, func);
+        }
     }
 
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.
@@ -8611,9 +8676,10 @@ impl ProcessBifTable {
             .copied()
     }
 
-    /// Retrieve the `ProcessBifEntry` at `idx`.
-    pub fn entry(&self, idx: usize) -> Option<&'static ProcessBifEntry> {
-        PROCESS_BIF_REGISTRY.get(idx)
+    /// The static reduction cost declared for the process BIF at `idx`, as
+    /// carried by its registry entry. `None` for an out-of-range index.
+    pub fn cost(&self, idx: usize) -> Option<u32> {
+        self.slots.get(idx).map(|slot| slot.cost)
     }
 
     /// Dispatch a process BIF by index.
@@ -8642,14 +8708,15 @@ impl ProcessBifTable {
         args: &[Term],
         table: &mut ProcessTable,
     ) -> Result<BifReturn, Exception> {
-        let entry = PROCESS_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
+        let slot = self.slots.get(idx).unwrap_or_else(|| {
             panic!(
                 "ProcessBifTable index {} out of range (len {})",
                 idx,
-                PROCESS_BIF_REGISTRY.len()
+                self.slots.len()
             )
         });
-        Self::dispatch_isolated(|| (entry.func)(caller, args, table))
+        let func = slot.func;
+        Self::dispatch_isolated(|| func(caller, args, table))
     }
 
     /// Invoke a process-BIF body `call`, isolating a panic into a typed
@@ -11301,6 +11368,86 @@ mod tests {
     fn process_bif_table_lookup_unknown_returns_none() {
         let t = ProcessBifTable::new();
         assert!(t.lookup("erlang", "nonexistent", 0).is_none());
+    }
+
+    /// `extend_from` aggregates a foreign crate's process-aware BIF registry
+    /// into the table (Audit round 2, B#2). A crate such as `dreamvm-bif-ssl`
+    /// declares its own structurally-identical `ProcessBifEntry`/`ProcessBifFn`
+    /// (it cannot depend on `dreamvm-bif-erlang`); the destructured components
+    /// feed in here. After extension the foreign MFA resolves and dispatches,
+    /// while the seed `erlang:*` surface is untouched.
+    #[test]
+    fn extend_from_aggregates_a_foreign_process_bif() {
+        fn foreign_bif(
+            _caller: &Pid,
+            _args: &[Term],
+            _table: &mut ProcessTable,
+        ) -> Result<BifReturn, Exception> {
+            Ok(BifReturn::Term(Term::int(99)))
+        }
+
+        let mut t = ProcessBifTable::new();
+        // Pre-condition: the foreign MFA is absent before aggregation.
+        assert!(
+            t.lookup("ssl", "controlling_process", 2).is_none(),
+            "foreign MFA must be absent before extend_from"
+        );
+
+        t.extend_from(std::iter::once((
+            "ssl",
+            "controlling_process",
+            2u32,
+            5u32,
+            foreign_bif as ProcessBifFn,
+        )));
+
+        // The seed registry survives the extension.
+        assert!(
+            t.lookup("erlang", "self", 0).is_some(),
+            "the seeded erlang:* surface must survive extend_from"
+        );
+
+        // The foreign MFA now resolves, carries its registry cost, and
+        // dispatches to its body.
+        let idx = t
+            .lookup("ssl", "controlling_process", 2)
+            .expect("foreign MFA must resolve after extend_from");
+        assert_eq!(t.cost(idx), Some(5), "the foreign slot must carry its cost");
+
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let result = t
+            .dispatch(idx, &caller, &[], &mut pt)
+            .expect("foreign process BIF must dispatch");
+        assert!(
+            matches!(result, BifReturn::Term(term) if term == Term::int(99)),
+            "dispatch must run the aggregated foreign body"
+        );
+    }
+
+    /// A duplicate MFA across registries is a framework-invariant violation:
+    /// `extend_from` must panic loudly rather than silently shadow.
+    #[test]
+    #[should_panic(expected = "duplicate process BIF table entry")]
+    fn extend_from_panics_on_duplicate_mfa() {
+        fn dup_bif(
+            _caller: &Pid,
+            _args: &[Term],
+            _table: &mut ProcessTable,
+        ) -> Result<BifReturn, Exception> {
+            Ok(BifReturn::Term(Term::nil()))
+        }
+
+        let mut t = ProcessBifTable::new();
+        // `erlang:self/0` is already seeded.
+        t.extend_from(std::iter::once((
+            "erlang",
+            "self",
+            0u32,
+            1u32,
+            dup_bif as ProcessBifFn,
+        )));
     }
 
     // -----------------------------------------------------------------------
