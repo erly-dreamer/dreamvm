@@ -17070,12 +17070,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
         // Construct the exception using the appropriate class constructor.
-        // Stacktrace (X[2]) is dropped at v0.4 (no real trace support).
-        let exc = match class {
+        let mut exc = match class {
             dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason),
             dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason),
             dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason),
         };
+        // Preserve the caller-supplied stacktrace (X[2]) VERBATIM, matching
+        // OTP `raise_3` (`bif.c:1634`: `c_p->ftrace = stacktrace`). The
+        // `raw_raise` opcode is the inline form the compiler emits for
+        // `erlang:raise/3` at a call site; X[2] is the Stacktrace argument.
+        // A later `try ... catch C:R:S` then returns this exact term.
+        //
+        // The opcode form skips structural validation (OTP's `raw_raise`
+        // instruction trusts the compiler-supplied operands and only checks
+        // the class; the `badarg`-on-malformed-trace path belongs to the
+        // `erlang:raise/3` BIF, `bif_raise_3`). The interpreter caps the
+        // trace at `backtrace_depth` when it materialises the caught value,
+        // matching OTP's depth truncation.
+        let supplied_trace = self.process.x_regs[2].clone();
+        exc.provided_stacktrace = Some(Box::new(supplied_trace));
         Err(InterpError::Exception(exc))
     }
 
@@ -17997,6 +18010,81 @@ fn build_backtrace_text(
 /// as `[{error_info, Map}]` in `c_p->ftrace`, and `build_stacktrace`
 /// (beam_common.c:1253,1285) passes it to `erts_build_mfa_item` as the `loc`
 /// argument for the top frame.
+///
+/// Prepend `{file, FileCharlist}` and `{line, Line}` to a stack frame's Loc
+/// proplist when the frame's module carries source-line info for `ip`.
+///
+/// Returns `[{file, File}, {line, Line} | base_loc]` (file first, matching
+/// OTP `erts_build_mfa_item`, `utils.c:3437-3444`, which cons'es `{line,_}`
+/// then `{file,_}` onto `loc` so file ends up at the head). Returns
+/// `base_loc` unchanged when the module has no `Line` chunk or `ip` precedes
+/// the first `line` marker -- the OTP-faithful no-location case.
+///
+/// The file term is a charlist (string), matching OTP, where the line
+/// table's fname entries are the file-name string literals from the `.beam`.
+fn prepend_file_line(m: &DreamModule, ip: usize, base_loc: Term) -> Term {
+    let Some(loc) = m.location_at_ip(ip) else {
+        return base_loc;
+    };
+    use std::sync::OnceLock;
+    static FILE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    static LINE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let file_atom = FILE_ATOM
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"file").expect("file is a valid ASCII atom"))
+        .clone();
+    let line_atom = LINE_ATOM
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"line").expect("line is a valid ASCII atom"))
+        .clone();
+    let file_tuple = Term::tuple(vec![Term::atom(file_atom), charlist_from_str(&loc.file)]);
+    let line_tuple = Term::tuple(vec![Term::atom(line_atom), Term::int(loc.line as i64)]);
+    // Cons line first, then file, so the list reads [{file,_}, {line,_} | loc].
+    let with_line = Term::cons(line_tuple, base_loc);
+    Term::cons(file_tuple, with_line)
+}
+
+/// Truncate a caller-supplied `raise/3` stacktrace list to the VM's
+/// configured `backtrace_depth`, matching OTP `raise_3` (`bif.c:1617-1627`):
+/// a supplied trace deeper than `erts_backtrace_depth` is copied up to the
+/// cap (with a floor of one element when the cap is 0). A trace at or below
+/// the cap is returned unchanged so the verbatim round-trip is exact.
+///
+/// The input is assumed to be a proper list (the `raise/3` BIF validates the
+/// shape before this runs; the `raw_raise` opcode trusts the compiler). A
+/// non-list or improper tail is returned unchanged -- the caller already owns
+/// the badarg decision.
+fn cap_provided_stacktrace(trace: &Term) -> Term {
+    let raw_cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+    // OTP keeps at least one frame even when backtrace_depth is 0, for
+    // consistency with auto-generated traces (`bif.c:1619-1625`).
+    let cap = raw_cap.max(1);
+
+    // Collect up to `cap` elements, then rebuild the list. Walking once keeps
+    // this O(cap) on the common (already-short) trace. The loop stops at the
+    // proper-list end or any non-list / improper tail (left verbatim below).
+    let mut elems: Vec<Term> = Vec::with_capacity(cap);
+    let mut cur = trace.clone();
+    let mut truncated = false;
+    while let ReprView::Cons(h, t) = cur.view() {
+        if elems.len() == cap {
+            truncated = true;
+            break;
+        }
+        elems.push(h.clone());
+        cur = t.clone();
+    }
+    if !truncated {
+        // Within the cap (or not a list): return the original term verbatim so
+        // the round-trip is byte-identical, including any improper tail the
+        // caller chose to pass through `raw_raise`.
+        return trace.clone();
+    }
+    let mut list = Term::nil();
+    for e in elems.into_iter().rev() {
+        list = Term::cons(e, list);
+    }
+    list
+}
+
 fn build_stacktrace_term(
     cur_module: &DreamModule,
     cur_ip: usize,
@@ -18022,9 +18110,14 @@ fn build_stacktrace_term(
     // `[]` as the location.
     //
     // OTP: `erts_build_mfa_item` (utils.c:3429) takes a `loc` argument that
-    // becomes the 4th element after prepending `{file,_}` / `{line,_}` when
-    // source info is available.  DREAM has no source info yet so `loc` is
-    // the entire 4th element.
+    // becomes the 4th element after prepending `{file, File}` then `{line,
+    // Line}` when source info is available, producing
+    // `[{file, File}, {line, Line} | loc]`. DREAM mirrors this: when the
+    // frame's module carries a `Line` chunk, `location_at_ip` resolves the
+    // `{file, line}` active at the frame's IP and we prepend it to the
+    // existing extra proplist (`[]`, `[{error_info, Map}]`, or the
+    // DREAM-internal `[{ip, N}]`). Modules compiled without line info
+    // (`+slim`) resolve to `None`, leaving the OTP-faithful no-location slot.
     let push_frame = |m: &DreamModule,
                       ip: usize,
                       args_override: Option<&Term>,
@@ -18040,7 +18133,8 @@ fn build_stacktrace_term(
                 Some(args) => args.clone(),
                 None => Term::int(func.arity as i64),
             };
-            let info_term = extra_proplist.unwrap_or(Term::nil());
+            let base_loc = extra_proplist.unwrap_or(Term::nil());
+            let info_term = prepend_file_line(m, ip, base_loc);
             frames.push(Term::tuple(vec![
                 mod_term,
                 fun_term,
@@ -18723,15 +18817,24 @@ fn raise_exception<P: SchedulingPolicy>(
         //
         // This is the CAUGHT path: the trace lands in X[2] as a value a
         // catch handler will pattern-match. Stays OTP-faithful (`[]` loc).
-        let stacktrace_term = build_stacktrace_term(
-            module,
-            process.ip,
-            &process.call_stack,
-            exc.top_frame_args.as_deref(),
-            exc.synthetic_top_frame.as_deref(),
-            false,
-            exc.top_frame_error_info.as_deref(),
-        );
+        //
+        // `erlang:raise/3` round-trip: when the exception carries a
+        // caller-supplied stacktrace (`provided_stacktrace`), it becomes the
+        // caught trace VERBATIM (capped at backtrace_depth), NOT a freshly
+        // rebuilt one -- matching OTP `raise_3`, which stores the supplied
+        // term as `c_p->ftrace` and `build_stacktrace` returns it unchanged.
+        let stacktrace_term = match exc.provided_stacktrace.as_deref() {
+            Some(supplied) => cap_provided_stacktrace(supplied),
+            None => build_stacktrace_term(
+                module,
+                process.ip,
+                &process.call_stack,
+                exc.top_frame_args.as_deref(),
+                exc.synthetic_top_frame.as_deref(),
+                false,
+                exc.top_frame_error_info.as_deref(),
+            ),
+        };
 
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
@@ -18825,15 +18928,23 @@ fn raise_exception<P: SchedulingPolicy>(
             // against the module disasm to name the failing opcode. This is
             // the only call site that opts in -- BEAM code that reads a
             // stack trace as a value continues to see OTP-faithful `[]`.
-            let stacktrace_term = build_stacktrace_term(
-                module,
-                process.ip,
-                &process.call_stack,
-                exc.top_frame_args.as_deref(),
-                exc.synthetic_top_frame.as_deref(),
-                true,
-                exc.top_frame_error_info.as_deref(),
-            );
+            //
+            // `erlang:raise(error, R, Trace)` that escapes all catch frames
+            // propagates the caller-supplied trace VERBATIM (capped), the
+            // same round-trip as the caught path. OTP carries the supplied
+            // `ftrace` into the exit reason `{R, Trace}`.
+            let stacktrace_term = match exc.provided_stacktrace.as_deref() {
+                Some(supplied) => cap_provided_stacktrace(supplied),
+                None => build_stacktrace_term(
+                    module,
+                    process.ip,
+                    &process.call_stack,
+                    exc.top_frame_args.as_deref(),
+                    exc.synthetic_top_frame.as_deref(),
+                    true,
+                    exc.top_frame_error_info.as_deref(),
+                ),
+            };
             let mut exc = exc;
             exc.captured_stack = Some(Box::new(stacktrace_term));
             Err(InterpError::Exception(exc))
@@ -23704,6 +23815,144 @@ mod tests {
             ),
             other => panic!("expected function atom, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stacktrace fidelity: {file, line} location slots + raise/3 verbatim
+    // -----------------------------------------------------------------------
+
+    /// Extract `(file, line)` from a frame's Loc proplist
+    /// (`[{file, File}, {line, Line} | _]`). Panics if either entry is absent
+    /// or malformed -- the assertion is that line info is present and shaped
+    /// as OTP emits it.
+    fn frame_file_line(loc: &Term) -> (String, i64) {
+        let mut file: Option<String> = None;
+        let mut line: Option<i64> = None;
+        let mut cur = loc.clone();
+        while let ReprView::Cons(h, t) = cur.view() {
+            if let ReprView::Tuple(kv) = h.view()
+                && kv.len() == 2
+                && let ReprView::Atom(key) = kv[0].view()
+            {
+                match key.atom().as_str() {
+                    "file" => file = Some(charlist_to_string(kv[1].clone())),
+                    "line" => {
+                        if let ReprView::Int(n) = kv[1].view() {
+                            line = Some(n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cur = t.clone();
+        }
+        (
+            file.expect("frame Loc must carry a {file, _} entry"),
+            line.expect("frame Loc must carry a {line, _} entry"),
+        )
+    }
+
+    // catch_local_error/0: `try boom() catch C:R:S -> {C,R,S} end` where
+    // `boom() -> error(deliberate)`.  Asserts each frame's Loc slot carries
+    // `[{file, "stacktrace_fidelity.erl"}, {line, N}]` with the line numbers
+    // the OTP 29.0.1 oracle reports for the same source: boom/0 raises at
+    // line 31, catch_local_error/0 calls boom at line 26.  This pins the
+    // loader Line chunk -> IR LineMap -> StackFrame location wiring.
+    //
+    // OTP oracle (run against the same .beam under erl):
+    //   {error, deliberate,
+    //     [{stacktrace_fidelity, boom, 0,
+    //         [{file, "stacktrace_fidelity.erl"}, {line, 31}]},
+    //      {stacktrace_fidelity, catch_local_error, 0,
+    //         [{file, "stacktrace_fidelity.erl"}, {line, 26}]} | _]}
+    // (DREAM runs the compiled code directly, so it lacks OTP's erl_eval
+    // frames; the two stacktrace_fidelity frames are byte-identical.)
+    #[test]
+    fn fixture_stacktrace_carries_file_and_line() {
+        let result = run_fixture("stacktrace_fidelity", "catch_local_error", &[]).unwrap();
+        let elems = match result.view() {
+            ReprView::Tuple(e) if e.len() == 3 => e,
+            other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
+        };
+        // Reason is the atom 'deliberate'.
+        match elems[1].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "deliberate"),
+            other => panic!("expected reason 'deliberate', got {other:?}"),
+        }
+        // Collect the trace frames.
+        let mut frames: Vec<Vec<Term>> = Vec::new();
+        let mut cur = elems[2].clone();
+        while let ReprView::Cons(h, t) = cur.view() {
+            match h.view() {
+                ReprView::Tuple(f) if f.len() == 4 => frames.push(f.to_vec()),
+                other => panic!("expected {{M,F,A,Loc}} frame, got {other:?}"),
+            }
+            cur = t.clone();
+        }
+        assert!(
+            frames.len() >= 2,
+            "expected at least boom/0 + catch_local_error/0 frames, got {}",
+            frames.len()
+        );
+
+        // Top frame: boom/0 at line 31, file stacktrace_fidelity.erl.
+        let frame_fn = |f: &[Term]| match f[1].view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            other => panic!("expected function atom, got {other:?}"),
+        };
+        assert_eq!(frame_fn(&frames[0]), "boom", "top frame must be boom/0");
+        let (file0, line0) = frame_file_line(&frames[0][3]);
+        assert_eq!(file0, "stacktrace_fidelity.erl", "top frame file");
+        assert_eq!(line0, 31, "boom/0 raises at line 31 (OTP oracle)");
+
+        // Second frame: catch_local_error/0 at line 26.
+        assert_eq!(
+            frame_fn(&frames[1]),
+            "catch_local_error",
+            "second frame must be catch_local_error/0"
+        );
+        let (file1, line1) = frame_file_line(&frames[1][3]);
+        assert_eq!(file1, "stacktrace_fidelity.erl", "second frame file");
+        assert_eq!(
+            line1, 26,
+            "catch_local_error/0 calls boom at line 26 (OTP oracle)"
+        );
+    }
+
+    // raise_with_custom_trace/0: catches an exception then re-raises it via
+    // `erlang:raise(error, my_reason, CustomTrace)`, where CustomTrace names
+    // a frame (`my_mod:my_fun/2`) that is NOT on the live call stack.  The
+    // caught `{C, R, S}` must round-trip the SUPPLIED trace verbatim, not a
+    // freshly-built one from the live stack.  Compared against the value the
+    // fixture itself returns from `raise_passthrough/0` so the oracle is the
+    // .beam, not a hand-built Rust term.
+    //
+    // OTP `raise_3` (bif.c:1634) stores the supplied trace as `c_p->ftrace`
+    // unchanged when it fits in `erts_backtrace_depth`; `try ... catch C:R:S`
+    // returns it.  This pins DREAM's `provided_stacktrace` round-trip.
+    #[test]
+    fn fixture_raise_3_preserves_supplied_stacktrace_verbatim() {
+        let result = run_fixture("stacktrace_fidelity", "raise_with_custom_trace", &[]).unwrap();
+        let elems = match result.view() {
+            ReprView::Tuple(e) if e.len() == 3 => e,
+            other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
+        };
+        match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be error"),
+            other => panic!("expected class 'error', got {other:?}"),
+        }
+        match elems[1].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "my_reason"),
+            other => panic!("expected reason 'my_reason', got {other:?}"),
+        }
+        // The caught trace must equal the SUPPLIED custom trace verbatim.
+        let expected = run_fixture("stacktrace_fidelity", "raise_passthrough", &[]).unwrap();
+        assert!(
+            elems[2].cmp_equiv_eq(&expected),
+            "raise/3 must round-trip the supplied trace verbatim;\n  got: {:?}\n  expected: {:?}",
+            elems[2],
+            expected
+        );
     }
 
     // undef_capture_stack/0: `try apply(nonexistent, missing_fn, [arg])

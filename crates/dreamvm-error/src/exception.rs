@@ -154,6 +154,24 @@ pub struct Exception {
     /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
     /// matching the same trade-off as `top_frame_args`.
     pub top_frame_error_info: Option<Box<Term>>,
+
+    /// A caller-supplied stacktrace term to re-raise *verbatim*, set only by
+    /// `erlang:raise/3` (the `raw_raise` opcode and the `bif_raise_3` BIF).
+    ///
+    /// OTP's `raise_3` (`bif.c:1539`) takes a `Stacktrace` argument and stores
+    /// it as the process's `ftrace`: when the trace fits within
+    /// `erts_backtrace_depth` it is stored *unchanged* (`c_p->ftrace =
+    /// stacktrace`, line 1634); a deeper trace is truncated to the depth. The
+    /// later `try ... catch C:R:S` (or `build_stacktrace`) then returns this
+    /// exact term, so wrappers that catch an exception and re-raise it with a
+    /// doctored trace are preserved. Without this, DREAM rebuilds the trace
+    /// from the live call stack and the caller-supplied term is lost.
+    ///
+    /// `Some(Trace)` only on the `raise/3` path; `None` for every
+    /// runtime-generated exception, where the stacktrace is built from the
+    /// live call stack at raise time. Boxed to keep the common-case
+    /// `Exception` pointer-sized, matching the other materialised-term slots.
+    pub provided_stacktrace: Option<Box<Term>>,
 }
 
 impl Exception {
@@ -188,6 +206,9 @@ impl Exception {
         if let Some(info) = self.top_frame_error_info.as_deref() {
             self.top_frame_error_info = Some(Box::new(info.copy_into(&mut off)));
         }
+        if let Some(trace) = self.provided_stacktrace.as_deref() {
+            self.provided_stacktrace = Some(Box::new(trace.copy_into(&mut off)));
+        }
     }
 
     /// C4 copying-collector flip: mutable references to every collectable
@@ -203,6 +224,7 @@ impl Exception {
             .chain(self.top_frame_args.as_deref_mut())
             .chain(self.captured_stack.as_deref_mut())
             .chain(self.top_frame_error_info.as_deref_mut())
+            .chain(self.provided_stacktrace.as_deref_mut())
             .chain(
                 self.synthetic_top_frame
                     .as_deref_mut()
@@ -235,6 +257,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 
@@ -365,6 +388,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 
@@ -701,6 +725,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 
@@ -732,6 +757,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 
@@ -770,6 +796,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: Some(Box::new(error_info_map)),
+            provided_stacktrace: None,
         }
     }
 
@@ -788,6 +815,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 
@@ -808,6 +836,7 @@ impl Exception {
             synthetic_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
+            provided_stacktrace: None,
         }
     }
 

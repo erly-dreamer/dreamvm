@@ -667,14 +667,19 @@ Items the design deliberately does NOT own (kept here):
   inline-BIF arms still emit no dispatch events (BIF-table only,
   lower diagnostic value), and the pid-id extraction idiom is
   inconsistent (`u64::from(..id())` vs `as u64`).
-- **Crash-report stacktraces are shallow.** The user_drv badarg
-  crash report carried `error_info` with only
-  `[{gen_statem,terminate,7,[]},{proc_lib,init_p_do_apply,3,[]}]` --
-  no frames from the actual raising site, and `[]` where OTP carries
-  file/line annotations. Each raw-mode shell layer this session
-  needed a full dispatch trace to localise what OTP's crash report
-  states directly. Audit DREAM's stacktrace capture depth +
-  annotation pass-through on the exception path.
+- **Crash-report stacktraces are shallow.** PARTIALLY RESOLVED: the `[]`
+  location slots are fixed -- exception frames now carry
+  `{file, File}, {line, Line}` from the module's `Line` chunk (see "DREAM-wide
+  stacktrace fidelity" below; loader `Line` -> IR `line_map` ->
+  `build_stacktrace_term`). So a crash report from a line-info-compiled module
+  now names the raising site's file + line the way OTP does. RESIDUAL: the
+  *depth/shape* observation (the report carried only
+  `[{gen_statem,terminate,7,_},{proc_lib,init_p_do_apply,3,_}]` with no frames
+  from the deeper raising site) is a separate capture-point question -- those
+  two frames are what OTP itself reports for a `gen_statem` callback crash
+  (the callback's own stack was unwound before `terminate` ran), so verify
+  against an OTP differential before treating it as a DREAM gap rather than
+  the genuine OTP shape.
 - **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
   `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
   classified in ADR 0016 / the observability design** (roadmap O1-O8):
@@ -1143,11 +1148,27 @@ direction already settled.
   (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
   one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope
   param to the host API. The demonitor flush is the mailbox-manipulation item.
-- **DREAM-wide stacktrace fidelity.** DREAM rebuilds stacktraces from the live
-  stack (so `raise/3` does not preserve a caller-supplied trace verbatim) and
-  emits `[]` location slots + a DREAM-only `[{ip,N}]` (no per-IP `{file,line}`).
-  FIX: thread source-line metadata from the loader through `dreamvm-error`'s
-  `StackTrace` + carry the supplied trace on `raise/3`. Broad; user-visible.
+- **DREAM-wide stacktrace fidelity.** RESOLVED. (1) `erlang:raise/3` now
+  carries the caller-supplied stacktrace VERBATIM: the `raw_raise` opcode and
+  the `bif_raise_3` BIF stash X[2]/arg3 on `Exception::provided_stacktrace`,
+  and `raise_exception` returns it (capped at `backtrace_depth`, OTP floor of
+  1) on both the caught and uncaught paths instead of rebuilding -- matching
+  OTP `raise_3` storing the trace as `c_p->ftrace`. (2) Exception frames now
+  carry `{file, File}, {line, Line}` location slots: the loader's `Line` chunk
+  is resolved per `line` opcode by `erly-beam-disasm`, threaded through IR
+  lowering into a sparse `DreamModule::line_map` (instruction-offset -> active
+  `{file, line}`), and `build_stacktrace_term` prepends `[{file,F},{line,L}]`
+  to each frame's Loc (OTP `erts_build_mfa_item` order). The file name is the
+  module source basename (`<module>.erl` fallback for `+deterministic` builds
+  whose `CInf` `source` is stripped, matching OTP's load-time derivation). The
+  DREAM-only `[{ip,N}]` survives ONLY as the fallback when a module carries no
+  `Line` chunk. Tests: `fixture_stacktrace_carries_file_and_line` (file+line
+  pinned to the OTP-29.0.1 oracle line numbers) +
+  `fixture_raise_3_preserves_supplied_stacktrace_verbatim` (round-trips against
+  the fixture's own term). RESIDUAL: per-instruction precision is governed by
+  the `line` opcodes the OTP compiler chose to emit (one per source statement,
+  not per IR instruction) -- this is OTP-faithful, not a gap; `-include`d
+  header lines carry their own `LineFile::Named` file string verbatim.
 - **Top-level bare tail-call into a trapping BIF -> `UnsupportedInstruction`.**
   OTP rewrites heavy tail-BIF sites into a resumable `i_call_ext + deallocate_return`
   frame; DREAM's `Deallocate + CallExtOnly` with an empty stack has no frame to

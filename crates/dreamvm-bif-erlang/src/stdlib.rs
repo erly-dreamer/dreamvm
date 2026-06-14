@@ -719,14 +719,20 @@ fn stacktrace_is_valid(stacktrace: &Term) -> bool {
 /// validation). Per OTP, `erlang:raise/3` itself never returns normally -- it
 /// always either raises the given exception or raises `badarg`.
 ///
-/// Note: DREAM validates the stacktrace structure to match OTP's error
-/// behaviour, but does not yet attach a materialised stacktrace to the
-/// re-raised exception; trace materialisation lands with G2.
+/// The validated stacktrace argument is preserved *verbatim* on the
+/// re-raised exception (`Exception::provided_stacktrace`). OTP's `raise_3`
+/// stores the supplied trace as `c_p->ftrace` unchanged when it fits within
+/// `erts_backtrace_depth` (`bif.c:1634`), so a later `try ... catch C:R:S`
+/// (or `build_stacktrace`) returns exactly the term the caller passed --
+/// the behaviour wrappers rely on when catching and re-raising with a
+/// doctored trace. The interpreter caps it at `backtrace_depth` at raise
+/// time (matching OTP's truncation), so this BIF carries the full supplied
+/// term and the depth cap is applied centrally.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
 pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, Exception> {
-    let exc = match class.view() {
+    let mut exc = match class.view() {
         ReprView::Atom(idx) => match idx.atom().as_str() {
             "error" => Exception::error(reason),
             "exit" => Exception::exit(reason),
@@ -738,6 +744,7 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
     if !stacktrace_is_valid(&stacktrace) {
         return Err(Exception::badarg_no_interner());
     }
+    exc.provided_stacktrace = Some(Box::new(stacktrace));
     Err(exc)
 }
 

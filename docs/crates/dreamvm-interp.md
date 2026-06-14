@@ -65,6 +65,44 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
   materialised list. Returns `[]` before any exception has been caught, per
   OTP's documented contract.
 
+## v0.6 stacktrace fidelity -- `{file,line}` + `raise/3` verbatim
+
+Two fidelity gaps closed (Audit round 2 / Observability). What is wired vs
+residual:
+
+- **`{file, File}, {line, Line}` location slots.** Exception frames now carry
+  OTP-faithful source locations. The path: the loader parses the `.beam`
+  `Line` chunk; `erly-beam-disasm` resolves each `line` opcode to a
+  `SourceLocation`; IR lowering (`dreamvm-ir`) threads those into a sparse
+  `DreamModule::line_map` (a `LineMap`: instruction-offset -> active
+  `{file, line}`, one entry per `line` opcode, binary-searched at lookup);
+  and `build_stacktrace_term`'s `prepend_file_line` prepends
+  `[{file, F}, {line, L} | base_loc]` to each frame's Loc, in OTP
+  `erts_build_mfa_item` order (file at the head, `utils.c:3437-3444`). The
+  file name is the module source BASENAME -- OTP stores basenames in the line
+  table's fname literals; for a `+deterministic` build whose `CInf` `source`
+  is stripped, DREAM derives `<module>.erl` at lowering time, matching OTP's
+  load-time derivation. The DREAM-only `[{ip, N}]` diagnostic survives ONLY
+  as the fallback when a module has no `Line` chunk (`+slim`); a
+  line-info-compiled module never shows it. RESIDUAL: per-statement
+  precision, not per-IR-instruction -- governed by the `line` opcodes the OTP
+  compiler emits, which is OTP-faithful, not a DREAM gap.
+
+- **`erlang:raise/3` verbatim trace.** The supplied 3rd argument becomes the
+  exception's stacktrace UNCHANGED. The `raw_raise` opcode (`op_raw_raise`,
+  inline `erlang:raise/3` form) stashes X[2] on
+  `Exception::provided_stacktrace`; the `bif_raise_3` BIF stashes its
+  validated arg3 there. `raise_exception` returns that term -- capped at
+  `backtrace_depth` (OTP floor of 1, `cap_provided_stacktrace`) -- on both
+  the caught (X[2]) and uncaught (`captured_stack`) paths INSTEAD of rebuilding
+  from the live stack, matching OTP `raise_3` storing the trace as
+  `c_p->ftrace` (`bif.c:1634`). Wrappers that catch + re-raise with a doctored
+  trace are preserved. Tests:
+  `fixture_stacktrace_carries_file_and_line` (file+line pinned to the
+  OTP-29.0.1 oracle) and
+  `fixture_raise_3_preserves_supplied_stacktrace_verbatim`, both over the real
+  `stacktrace_fidelity.beam` fixture compiled with line info.
+
 ## v0.6 Chain B -- call event hook
 
 **`maybe_emit_call_trace` free function** -- inserted at the `CallExt` /
@@ -1239,12 +1277,15 @@ Companion landings:
   a separate `y_stack` with a `y_top` watermark; catch/try frames live in the
   paired `catch_stack` / `module_catch_stack`. The collector walks these as the
   root set.
-- **`FuncInfo` stack frame population.** SETTLED as a no-op. DREAM carries no
-  per-IP source/line metadata, so `func_info` does not populate a stack frame;
-  on fall-through it raises `function_clause` (the BEAM-observable behaviour).
-  Stack traces are materialised from the live call stack at raise time
-  (`build_stacktrace_term`) with `[]` location slots -- a documented DREAM
-  limitation (no `{file, line}` metadata), not an open question.
+- **`FuncInfo` stack frame population.** SETTLED as a no-op. `func_info` does
+  not populate a per-instruction stack frame; on fall-through it raises
+  `function_clause` (the BEAM-observable behaviour). Stack traces are
+  materialised from the live call stack at raise time
+  (`build_stacktrace_term`). UPDATE: location slots are no longer `[]` -- each
+  frame now carries `{file, File}, {line, Line}` resolved from the module's
+  `Line` chunk via `DreamModule::line_map` (see "v0.6 stacktrace fidelity"
+  above). The `[]` (or `[{ip, N}]`) slot remains only for modules compiled
+  without a `Line` chunk.
 - **`ProcessBifCtx` / `#[bif(wants_process = true)]` macro extension** --
   RESOLVED. `wants_process = true` shipped at v0.3 B3c / E2. Process BIFs
   are dispatched via `ProcessBifTable` alongside the main `BifTable`; the

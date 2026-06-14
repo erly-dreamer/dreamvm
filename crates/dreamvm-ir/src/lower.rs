@@ -11,8 +11,8 @@ use erly_symbols::Atom;
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, LabelOffsets, ModuleMetadata, Operand, Register,
-    term_nil,
+    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, ModuleMetadata, Operand,
+    Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +60,20 @@ pub fn lower(
     let mut instructions: Vec<Instruction> = Vec::new();
     let mut label_offsets = LabelOffsets::new();
     let mut functions: Vec<FunctionIr> = Vec::new();
+    let mut line_map = LineMap::default();
+
+    // The source-file basename for the module's own (`LineFile::Source`)
+    // entries. OTP names a frame's `{file, _}` slot with the *basename* of the
+    // compiled source, never the full path (`erts_build_mfa_item` reads the
+    // line-table fname literal, which OTP stores basename-only). For a
+    // `+deterministic` build the `CInf` `source` key is stripped, so
+    // `erly-beam-disasm` resolves a `LineFile::Source` line to an EMPTY file
+    // string; OTP derives `<module>.erl` at load time in that case. We mirror
+    // both: use the basename of the resolved source when present, else
+    // `<module>.erl`. (Header / `-include`d lines carry their own
+    // `LineFile::Named` file string from the `Line` chunk and are used
+    // verbatim.)
+    let module_source_default = format!("{}.erl", module.name.as_str());
 
     for func in &module.functions {
         // Record per-function metadata. The entry label matches the
@@ -96,6 +110,28 @@ pub fn lower(
             for (i, ir) in instructions.iter().enumerate().skip(before) {
                 if let Instruction::Label { n } = ir {
                     label_offsets.insert(Label(*n), i);
+                }
+            }
+            // Record the resolved source location for any `Line` instruction
+            // emitted from this bytecode op. `erly-beam-disasm` already
+            // resolved the `line` opcode's index against the `Line` chunk
+            // (and the `CInf` `source` key for the primary file) into
+            // `instr.location`; we index it by the lowered IP so the
+            // interpreter can attribute stack frames to a `{file, line}`.
+            // A bare `line 0` (the no-location sentinel) carries
+            // `location: None` and is skipped, leaving the prior active
+            // location in effect (matching OTP, where index 0 means "no
+            // location update").
+            if let Some(loc) = &instr.location {
+                // Resolve the file string: the basename of the disasm-resolved
+                // file (OTP stores basename-only), falling back to
+                // `<module>.erl` for a `+deterministic` build whose stripped
+                // `source` key left the file empty.
+                let file = file_basename(&loc.file, &module_source_default);
+                for (i, ir) in instructions.iter().enumerate().skip(before) {
+                    if matches!(ir, Instruction::Line { .. }) {
+                        line_map.push(i, &file, loc.line);
+                    }
                 }
             }
         }
@@ -184,8 +220,35 @@ pub fn lower(
         instructions,
         label_offsets,
         metadata,
+        line_map,
         function_index: std::sync::OnceLock::new(),
     })
+}
+
+/// Resolve a line-table file string to the value OTP would name in a
+/// stacktrace `{file, _}` slot: the basename of `resolved`, or `default` when
+/// `resolved` is empty.
+///
+/// `resolved` is what `erly-beam-disasm` produced for the line: the `CInf`
+/// `source` for a `LineFile::Source` entry (empty for a `+deterministic`
+/// build), or the `Line` chunk's own file string for a `LineFile::Named`
+/// (header / `-include`d) entry. OTP stores basenames in the line-table fname
+/// literals (`erts_build_mfa_item` emits them verbatim), so we strip any
+/// directory component. `default` is the module's `<module>.erl` fallback for
+/// the stripped-source case.
+fn file_basename(resolved: &str, default: &str) -> String {
+    if resolved.is_empty() {
+        return default.to_string();
+    }
+    // Strip the directory: take the segment after the last '/' (or '\\' on
+    // Windows-compiled sources). OTP's deterministic line table is
+    // basename-only, so a path here came from a non-deterministic build; mirror
+    // OTP by reducing it to the basename.
+    resolved
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(resolved)
+        .to_string()
 }
 
 /// Walk all label references in the lowered instruction stream and verify

@@ -2655,6 +2655,13 @@ pub struct DreamModule {
     /// with the module through every store. Default values for hand-
     /// synthesised modules (tests); real values for `.beam`-loaded ones.
     pub metadata: ModuleMetadata,
+    /// Sparse instruction-offset -> `{file, line}` index, built from the
+    /// `.beam`'s `Line` chunk during lowering. Empty when the module was
+    /// compiled without line info (`+slim`) or hand-synthesised. The
+    /// interpreter reads this at exception-raise time to populate each
+    /// stack frame's source location, producing OTP-faithful
+    /// `{M, F, A, [{file, F}, {line, L}]}` stacktraces.
+    pub line_map: LineMap,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
     /// Cross-module call dispatch (`call_ext`, `call_ext_only`, `apply`,
@@ -2708,8 +2715,19 @@ impl DreamModule {
             instructions,
             label_offsets,
             metadata: ModuleMetadata::default(),
+            line_map: LineMap::default(),
             function_index: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Resolve the `{file, line}` source location active at instruction
+    /// offset `ip`, from the module's [`LineMap`].
+    ///
+    /// `None` when the module carries no line info (compiled `+slim` or
+    /// hand-synthesised) or `ip` precedes the first `line` marker. The
+    /// stacktrace builder then falls back to the no-location slot.
+    pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
+        self.line_map.location_at_ip(ip)
     }
 
     /// Resolve a target `(name, arity)` to its entry instruction offset.
@@ -2824,6 +2842,98 @@ pub struct FunctionIr {
     pub arity: u32,
     /// The label that marks this function's entry point.
     pub entry: Label,
+}
+
+// ---------------------------------------------------------------------------
+// LineMap -- per-instruction source-location resolution
+// ---------------------------------------------------------------------------
+
+/// A resolved `{file, line}` source location for a lowered instruction.
+///
+/// The interpreter populates a stack frame's `Location` slot from this at
+/// exception-raise time, producing the OTP-faithful
+/// `{M, F, A, [{file, File}, {line, Line}]}` stacktrace shape
+/// (`erts_build_mfa_item`, `utils.c:3429`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocation {
+    /// Source file name (e.g. `"lists.erl"`). Carried as the literal string
+    /// the `.beam`'s `Line` chunk resolved against the `CInf` `source` key /
+    /// the chunk's own file table. The interpreter renders this as a charlist
+    /// in the stacktrace term, matching OTP's `{file, "mod.erl"}` (the file
+    /// term OTP stores in the line table's fname literals).
+    pub file: String,
+    /// 1-based source line number.
+    pub line: u32,
+}
+
+/// Sparse source-location index: maps a lowered instruction offset to the
+/// `{file, line}` in effect at that offset.
+///
+/// BEAM emits a `line` opcode *before* the instructions it covers; that
+/// location stays in effect until the next `line` opcode. We record one
+/// entry per `line` instruction (its lowered IP plus the resolved location),
+/// sorted ascending by IP. [`Self::location_at_ip`] binary-searches for the
+/// largest entry whose IP is `<= ip` -- the active location for any
+/// instruction between two `line` markers.
+///
+/// File names are interned into [`Self::files`] so the many frames sharing a
+/// module's source path do not each heap-allocate a copy; entries reference
+/// a file by index.
+///
+/// Empty when the module was compiled without a `Line` chunk (e.g. `+slim`),
+/// or hand-synthesised in a test. The interpreter then falls back to the
+/// DREAM-internal `[{ip, N}]` diagnostic (uncaught path) or `[]` (OTP-faithful
+/// caught path), matching the pre-line-info behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineMap {
+    /// Interned file names; entries index into this vector.
+    files: Vec<String>,
+    /// `(instruction_offset, file_index, line)` triples, sorted ascending by
+    /// the first element. One per `line` instruction with a resolved location.
+    entries: Vec<(usize, u32, u32)>,
+}
+
+impl LineMap {
+    /// Returns `true` when no line information was recorded (module compiled
+    /// without a `Line` chunk, or hand-synthesised).
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Push one resolved location for the `line` instruction at `ip`.
+    ///
+    /// Callers must push in ascending `ip` order (the lowering pass walks
+    /// instructions in code order, which guarantees this). The file name is
+    /// interned: a repeat of the same path reuses the existing index.
+    pub fn push(&mut self, ip: usize, file: &str, line: u32) {
+        let file_idx = match self.files.iter().position(|f| f == file) {
+            Some(i) => i as u32,
+            None => {
+                self.files.push(file.to_string());
+                (self.files.len() - 1) as u32
+            }
+        };
+        self.entries.push((ip, file_idx, line));
+    }
+
+    /// Resolve the `{file, line}` in effect at instruction offset `ip`.
+    ///
+    /// Returns the location of the most-recent `line` marker at or before
+    /// `ip`. `None` when no `line` marker precedes `ip` (or the map is empty),
+    /// in which case the caller falls back to the no-location behaviour.
+    pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
+        // partition_point gives the count of entries with offset <= ip; the
+        // last such entry is the active location. (entries is sorted by ip.)
+        let idx = self.entries.partition_point(|&(off, _, _)| off <= ip);
+        if idx == 0 {
+            return None;
+        }
+        let (_, file_idx, line) = self.entries[idx - 1];
+        Some(ResolvedLocation {
+            file: self.files[file_idx as usize].clone(),
+            line,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

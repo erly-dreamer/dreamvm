@@ -121,8 +121,9 @@ directly.
   metadata in code order), `instructions: Vec<Instruction>` (all
   instructions from all functions, concatenated in code order),
   `label_offsets: HashMap<Label, usize>` (built during lowering; the
-  interpreter uses this for jump dispatch), and `metadata: ModuleMetadata`
-  (reflection metadata from the module's chunks; see below). This
+  interpreter uses this for jump dispatch), `metadata: ModuleMetadata`
+  (reflection metadata from the module's chunks; see below), and
+  `line_map: LineMap` (source-location index; see below). This
   flat-module design is optimal for the interpreter's hot dispatch path:
   a single index into `instructions` advances the program counter; no
   per-function boundary crossing is needed. `DreamModule` derives `Debug`.
@@ -131,6 +132,12 @@ directly.
     a `FuncInfo` fast path with a largest-entry-label fallback. The
     stacktrace-capture path in `dreamvm-interp` calls this at exception-
     raise time.
+  - **`pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation>`**
+    -- resolves the `{file, line}` source location active at an instruction
+    offset, via the module's `line_map`. The stacktrace builder in
+    `dreamvm-interp` calls this per frame to populate the OTP-faithful
+    `[{file, F}, {line, L}]` Loc slots. `None` for a module compiled without
+    a `Line` chunk (`+slim`) or an `ip` before the first `line` marker.
   - **`pub fn resolve_function(&self, name: &AtomIndex, arity: u32) ->
     Option<usize>`** -- resolves a target `(name, arity)` to its entry
     instruction offset (the combined `functions.find` + `label_offsets`
@@ -153,6 +160,20 @@ directly.
   Vec<(AtomIndex, u32)>` (the export list), `attributes: Option<Term>` and
   `compile: Option<Term>` (the decoded Attr/CInf ETF terms, or `None` when
   the chunk is absent), and `md5: [u8; 16]` (the module's compiled MD5).
+
+- **`pub struct LineMap`** -- sparse source-location index built by `lower()`
+  from the `.beam` `Line` chunk (resolved per `line` opcode by
+  `erly-beam-disasm`). Stores one `(instruction_offset, file, line)` entry per
+  `line` opcode, sorted by offset, with file names interned. `location_at_ip`
+  binary-searches for the most-recent marker at or before an offset --
+  matching BEAM semantics, where a `line` opcode precedes the instructions it
+  covers. File names are the module source basename (`<module>.erl` fallback
+  for `+deterministic` builds whose `CInf` `source` is stripped, mirroring
+  OTP's load-time derivation). Empty for a module compiled without a `Line`
+  chunk (`+slim`) or hand-synthesised in a test. Consumed by
+  `dreamvm-interp`'s `build_stacktrace_term` to emit OTP-faithful
+  `{M, F, A, [{file, F}, {line, L}]}` frames. Companion type:
+  `pub struct ResolvedLocation { file: String, line: u32 }`.
 
 - **`pub fn lower(module: &ModuleRepr, atom_lowerer: &impl AtomLowerer, bif_resolver: &impl BifResolver) -> Result<DreamModule, IrError>`**
   -- the canonical lowering entry point. Walks `module.functions`, maps

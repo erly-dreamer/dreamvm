@@ -84,6 +84,10 @@ static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 // and round-trip identity against OTP 29.0.1.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
+// Stacktrace fidelity: {file, line} location slots on caught frames + the
+// erlang:raise/3 verbatim-trace round-trip. Compiled WITH line info (erlc
+// default) so the Line chunk threads through to the frame locations.
+static STACKTRACE_FIDELITY_BEAM: &[u8] = include_bytes!("../fixtures/stacktrace_fidelity.beam");
 // Phase 3 iter 11 reproduction: cross-module try-catch over apply/3.
 // `cross_module_try_caller` wraps `apply/3` of `cross_module_try_callee:F/0`
 // in a try-catch, asserting the catch fires for error / throw / exit / a
@@ -1044,6 +1048,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "compare" => COMPARE_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
+        "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
         "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
         "factorial" => FACTORIAL_BEAM,
