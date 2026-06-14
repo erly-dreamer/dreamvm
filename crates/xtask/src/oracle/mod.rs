@@ -43,6 +43,18 @@
 //!     carve-out (their `fun` argument is not stored in the TOML, so the generic
 //!     `apply` path cannot reconstruct the call -- they are read through
 //!     verbatim until the interp-driven HO harness lands).
+//!   - `gen-maps-oracle`      (maps_oracle.toml) -- drives each entry's
+//!     `otp_expr` (a complete Erlang expression: constructs the canonical map
+//!     input, calls `maps:F(...)`, applies the projection the consuming test
+//!     mirrors) and authors every non-HO `expected_value` / `expected_reason`
+//!     from OTP via the shared `dream_oracle_fmt:fmt/1`. This is the reusable
+//!     `oracle_tag` -> `otp_expr` harness: when a BIF's inputs cannot be
+//!     expressed in the term-notation `args` (here `Term::Map`) and the test
+//!     compares a projection rather than the raw result, the canonical input +
+//!     projection round-trip through a single OTP expression stored in the TOML.
+//!     The 6 `ho_skip` entries are the curated carve-out (their `fun` is not in
+//!     the TOML; spot-checked against OTP -- same residual as the lists
+//!     `ho_only` rows).
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
 //!
@@ -53,15 +65,17 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   maps, zlib, counters, process, mailbox, gc, persistent_term, code_server,
+//!   zlib, counters, process, mailbox, gc, persistent_term, code_server,
 //!   ets, pg, application, logger, jiffy.
 //!
-//!   `maps` is the next conversion target but is blocked on a harness change:
-//!   its inputs are NOT in the TOML (`args = []`); the consuming test
-//!   constructs each map keyed by an `oracle_tag` (e.g. `map_arg_three`), so a
-//!   TOML-only regenerator cannot reconstruct the call. Closing it needs the
-//!   tag -> input mapping driven through OTP (the same interp-driven HO harness
-//!   residual the lists `ho_only` entries and the backlog already track).
+//!   The `oracle_tag` -> `otp_expr` harness (landed in `gen-maps-oracle`) is the
+//!   reusable unlock for the runtime-shaped spot-checkers whose inputs are not
+//!   in the TOML and whose tests compare a projection of the result rather than
+//!   the raw term: `process`, `mailbox`, `gc`, and similar. Each is convertible
+//!   by giving every `oracle_tag` entry an `otp_expr` that round-trips its
+//!   canonical input + projection through OTP, then driving + authoring values
+//!   the same way (where the projection is OTP-expressible -- pid/ref identity
+//!   entries stay curated, as in the bif process-BIF carve-out).
 //!
 //!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
 //!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
@@ -71,9 +85,9 @@
 //!   divergence-documentation check rather than the main entry check. Binary
 //!   terms are compared via `dream_oracle_fmt:fmt/1` (numeric bytes) rather
 //!   than `~p` to avoid OTP's printable-string heuristic. The remaining
-//!   residual in the "Oracle regenerator project" backlog entry is the other
-//!   spot-check generators (maps + the runtime-shaped ones: zlib, counters,
-//!   process, mailbox, gc, etc.); jiffy, crypto, and lists are now resolved.
+//!   residual in the "Oracle regenerator project" backlog entry is the
+//!   runtime-shaped spot-check generators (zlib, counters, process, mailbox,
+//!   gc, etc.); jiffy, crypto, lists, and maps are now resolved.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -130,6 +144,7 @@ pub(crate) use lists::verify_lists_oracle;
 pub use logger::gen_logger_oracle;
 pub use mailbox::gen_mailbox_oracle;
 pub use maps::gen_maps_oracle;
+pub(crate) use maps::verify_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;
 pub use pg::gen_pg_oracle;
 pub use process::gen_process_oracle;

@@ -39,7 +39,12 @@
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode. The 10 ho_only entries are the curated
 //!                             carve-out -- their fun is not stored in the TOML)
-//!   dreamvm-bif-maps       -- gen-maps-oracle     (maps_oracle.toml)
+//!   dreamvm-bif-maps       -- gen-maps-oracle     (maps_oracle.toml; full
+//!                             regenerator -- drives each entry's otp_expr (the
+//!                             oracle_tag -> canonical-input/projection harness)
+//!                             per entry. The aggregate sweep runs it in
+//!                             verify-only mode. The 6 ho_skip entries are the
+//!                             curated carve-out -- their fun is not in the TOML)
 //!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml)
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
@@ -85,10 +90,10 @@
 
 use super::{
     gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
-    gen_gc_oracle, gen_jiffy_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_gc_oracle, gen_jiffy_oracle, gen_logger_oracle, gen_mailbox_oracle,
     gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
     verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle,
-    verify_interp_oracle, verify_lists_oracle,
+    verify_interp_oracle, verify_lists_oracle, verify_maps_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -137,7 +142,12 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // the aggregate sweep does not dirty the worktree. `gen-lists-oracle`
         // remains the real (writing) regenerator.
         ("gen-lists-oracle", "dreamvm-bif-lists", verify_lists_oracle),
-        ("gen-maps-oracle", "dreamvm-bif-maps", gen_maps_oracle),
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // otp_expr) and compares byte-for-byte, never writes, so the aggregate
+        // sweep does not dirty the worktree. `gen-maps-oracle` remains the real
+        // (writing) regenerator. The 6 ho_skip entries are the curated carve-out
+        // -- their fun is not stored in the TOML.
+        ("gen-maps-oracle", "dreamvm-bif-maps", verify_maps_oracle),
         (
             "gen-persistent-term-oracle",
             "dreamvm-persistent-term",

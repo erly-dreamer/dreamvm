@@ -6,14 +6,24 @@
 //! `BifTable::dispatch`, and asserts DREAM's output matches the OTP-verified
 //! expected value.
 //!
-//! # Design
+//! # Design: the `oracle_tag` -> `otp_expr` harness
 //!
 //! Maps BIFs take `Term::Map` arguments which cannot be expressed in the
-//! current term-notation oracle format (no map literal syntax yet). The
-//! oracle TOML uses `oracle_tag` strings to route each entry to a
-//! hand-constructed call in this test; the TOML carries the expected values
-//! and exception shapes verified against the pinned OTP 29.0.1 (the
-//! provenance pin is enforced below).
+//! current term-notation oracle format (no map literal syntax yet), so this
+//! test must construct each map in Rust and compare a *projection* of the
+//! result (a size, a looked-up value, a tuple element, a list length, an empty-
+//! map / cons / keylist shape). The oracle TOML uses `oracle_tag` strings to
+//! route each entry to the corresponding constructed call + projection in
+//! [`dispatch_by_tag`].
+//!
+//! Each entry's `expected_value` / `expected_reason` is NOT hand-written: it is
+//! authored by `cargo xtask gen-maps-oracle`, which drives the entry's
+//! `otp_expr` -- a complete Erlang expression that constructs the same canonical
+//! input, calls `maps:F(...)`, and applies the same projection -- through the
+//! pinned OTP 29.0.1 and captures OTP's actual output. This test's per-tag
+//! projection must mirror that `otp_expr`, so DREAM and OTP are driven over
+//! identical inputs (the provenance pin is enforced below). See
+//! `crates/xtask/src/oracle/maps.rs` for the regenerator.
 //!
 //! # Scope
 //!
@@ -46,6 +56,14 @@ struct MapsOracleEntry {
     expected_reason: Option<String>,
     #[serde(default)]
     oracle_tag: Option<String>,
+    /// The canonical OTP expression the regenerator drives to author this
+    /// entry's `expected_value` / `expected_reason` (the `oracle_tag` -> input
+    /// harness; see `crates/xtask/src/oracle/maps.rs`). The DREAM-side
+    /// projection in `dispatch_by_tag` must mirror it. Read for documentation
+    /// only; the test dispatches by `oracle_tag`, not by re-parsing this.
+    #[serde(default)]
+    #[allow(dead_code)]
+    otp_expr: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -597,14 +615,6 @@ fn parse_expected(s: &str, entry_name: &str) -> Term {
             return parse_term_notation(s).unwrap_or_else(|e| panic!("parse_expected({s:?}): {e}"));
         }
         _ => {}
-    }
-    // map_empty sentinel.
-    if s == "map_empty" {
-        return Term::from(0i64); // will be compared after map_size extraction
-    }
-    // cons sentinel -- dispatch_by_tag returns Term::from(1i64) for is_cons checks.
-    if s == "cons" {
-        return Term::from(1i64);
     }
     // General term notation.
     parse_term_notation(s).unwrap_or_else(|e| {

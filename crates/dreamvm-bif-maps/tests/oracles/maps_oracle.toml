@@ -1,17 +1,23 @@
 # Differential oracle for dreamvm-bif-maps.
 #
-# Curated input set, manually verified against the pinned OTP 29.0.1.
-# `cargo xtask gen-maps-oracle` does NOT regenerate this file -- it
-# spot-checks a representative subset against the live OTP and instructs the
-# maintainer to update this TOML by hand after an OTP bump.
+# FULLY REGENERATED from the pinned OTP 29.0.1 by `cargo xtask gen-maps-oracle`.
+# Each entry's `expected_value` / `expected_reason` is authored by OTP, not by
+# hand: the generator drives the entry's `otp_expr` (a complete Erlang
+# expression that constructs the canonical map input, calls `maps:F(...)`, and
+# applies the same projection the consuming test mirrors) through `erl -noshell`
+# and captures OTP's actual output. To refresh after an OTP bump, run
+# `cargo xtask gen-maps-oracle` and review the diff. See ADR 0008 +
+# `crates/xtask/src/oracle/maps.rs` for the `oracle_tag` -> `otp_expr` harness.
 #
 # IMPORTANT: Oracle values encode OTP behaviour. If DREAM diverges from this
-# oracle, fix DREAM, not the oracle. If OTP behaviour changed (version bump),
-# re-verify against the new OTP and update the affected entries by hand, then
-# review the diff. See ADR 0008.
+# oracle, fix DREAM, not the oracle. Do NOT hand-edit `expected_value` /
+# `expected_reason`: a regeneration overwrites hand edits with OTP's output.
 #
-# Each entry carries a `function` and `arity` field that routes the call to
-# the correct BIF body via the dispatch module's BifTable.
+# Each entry carries a `function` + `arity` field (routes the DREAM call via the
+# BifTable) and an `oracle_tag` (routes the consuming test to the constructed
+# call + projection). The 6 `ho_skip` entries are the curated carve-out: their
+# `fun` argument is not stored in the TOML, so the `otp_expr` path cannot drive
+# them; their values are spot-checked against OTP by the generator.
 
 [provenance]
 otp_version = "29.0.1"
@@ -34,8 +40,9 @@ args = []
 # We test the size of the result map as an integer (0), not the map term
 # itself, to stay within integer-notation oracle constraints.
 # The oracle test dispatches new/0, then sizes the result.
-expected_value = "map_empty"
+expected_value = "0"
 oracle_tag = "map_shape"
+otp_expr = "maps:size(maps:new())"
 
 # ---------------------------------------------------------------------------
 # maps:size/1 -- count entries
@@ -52,6 +59,7 @@ arity = 1
 args = []
 expected_value = "0"
 oracle_tag = "map_arg_empty"
+otp_expr = "maps:size(#{})"
 
 [[entries]]
 name = "size_single_entry"
@@ -60,6 +68,7 @@ arity = 1
 args = []
 expected_value = "1"
 oracle_tag = "map_arg_one"
+otp_expr = "maps:size(#{1 => 42})"
 
 [[entries]]
 name = "size_three_entries"
@@ -68,6 +77,7 @@ arity = 1
 args = []
 expected_value = "3"
 oracle_tag = "map_arg_three"
+otp_expr = "maps:size(maps:from_list([{1,10},{2,20},{3,30}]))"
 
 # ---------------------------------------------------------------------------
 # maps:is_key/2 -- membership test
@@ -84,6 +94,7 @@ arity = 2
 args = []
 expected_value = "true"
 oracle_tag = "map_is_key_present"
+otp_expr = "maps:is_key(1, #{1 => 42})"
 
 [[entries]]
 name = "is_key_absent"
@@ -92,6 +103,7 @@ arity = 2
 args = []
 expected_value = "false"
 oracle_tag = "map_is_key_absent"
+otp_expr = "maps:is_key(2, #{1 => 42})"
 
 # ---------------------------------------------------------------------------
 # maps:get/2 -- lookup by key; raises {badkey, K} if missing
@@ -108,6 +120,7 @@ arity = 2
 args = []
 expected_value = "42"
 oracle_tag = "map_get2_present"
+otp_expr = "maps:get(1, #{1 => 42})"
 
 [[entries]]
 name = "get2_absent_key_raises_badkey"
@@ -116,6 +129,7 @@ arity = 2
 args = []
 expected_exception = "error"
 oracle_tag = "map_get2_absent"
+otp_expr = "maps:get(2, #{1 => 42})"
 
 # ---------------------------------------------------------------------------
 # maps:get/3 -- lookup with default; never raises for missing key
@@ -132,6 +146,7 @@ arity = 3
 args = []
 expected_value = "42"
 oracle_tag = "map_get3_present"
+otp_expr = "maps:get(1, #{1 => 42}, 99)"
 
 [[entries]]
 name = "get3_absent_key_returns_default"
@@ -140,6 +155,7 @@ arity = 3
 args = []
 expected_value = "99"
 oracle_tag = "map_get3_absent"
+otp_expr = "maps:get(2, #{1 => 42}, 99)"
 
 # ---------------------------------------------------------------------------
 # maps:find/2 -- lookup returning {ok, V} or error atom
@@ -154,8 +170,9 @@ name = "find_present_key"
 function = "find"
 arity = 2
 args = []
-expected_value = "{ok, 42}"
+expected_value = "{ok,42}"
 oracle_tag = "map_find_present"
+otp_expr = "maps:find(1, #{1 => 42})"
 
 [[entries]]
 name = "find_absent_key"
@@ -164,6 +181,7 @@ arity = 2
 args = []
 expected_value = "error"
 oracle_tag = "map_find_absent"
+otp_expr = "maps:find(2, #{1 => 42})"
 
 # ---------------------------------------------------------------------------
 # maps:put/3 -- insert or replace
@@ -180,6 +198,7 @@ arity = 3
 args = []
 expected_value = "2"
 oracle_tag = "map_put_new_size"
+otp_expr = "maps:size(maps:put(2, 99, #{1 => 42}))"
 
 [[entries]]
 name = "put_existing_key_same_size"
@@ -188,6 +207,7 @@ arity = 3
 args = []
 expected_value = "1"
 oracle_tag = "map_put_replace_size"
+otp_expr = "maps:size(maps:put(1, 99, #{1 => 42}))"
 
 # ---------------------------------------------------------------------------
 # maps:update/3 -- replace existing key; raises {badkey, K} if missing
@@ -204,6 +224,7 @@ arity = 3
 args = []
 expected_value = "99"
 oracle_tag = "map_update_existing"
+otp_expr = "maps:get(1, maps:update(1, 99, #{1 => 42}))"
 
 [[entries]]
 name = "update_absent_key_raises_badkey"
@@ -212,6 +233,7 @@ arity = 3
 args = []
 expected_exception = "error"
 oracle_tag = "map_update_absent"
+otp_expr = "maps:update(2, 99, #{1 => 42})"
 
 # ---------------------------------------------------------------------------
 # maps:remove/2 -- remove key; idempotent if absent
@@ -228,6 +250,7 @@ arity = 2
 args = []
 expected_value = "0"
 oracle_tag = "map_remove_present_size"
+otp_expr = "maps:size(maps:remove(1, #{1 => 42}))"
 
 [[entries]]
 name = "remove_absent_key_same_size"
@@ -236,6 +259,7 @@ arity = 2
 args = []
 expected_value = "1"
 oracle_tag = "map_remove_absent_size"
+otp_expr = "maps:size(maps:remove(2, #{1 => 42}))"
 
 # ---------------------------------------------------------------------------
 # maps:take/2 -- remove and return value or error
@@ -252,6 +276,7 @@ arity = 2
 args = []
 expected_value = "42"
 oracle_tag = "map_take_present_value"
+otp_expr = "element(1, maps:take(1, #{1 => 42}))"
 
 [[entries]]
 name = "take_absent_key_returns_error_atom"
@@ -260,6 +285,7 @@ arity = 2
 args = []
 expected_value = "error"
 oracle_tag = "map_take_absent"
+otp_expr = "maps:take(2, #{1 => 42})"
 
 # ---------------------------------------------------------------------------
 # maps:keys/1 and maps:values/1 -- list extraction
@@ -276,6 +302,7 @@ arity = 1
 args = []
 expected_value = "1"
 oracle_tag = "map_keys_size"
+otp_expr = "length(maps:keys(#{1 => 42}))"
 
 [[entries]]
 name = "values_result_is_list_of_correct_length"
@@ -284,6 +311,7 @@ arity = 1
 args = []
 expected_value = "1"
 oracle_tag = "map_values_size"
+otp_expr = "length(maps:values(#{1 => 42}))"
 
 # ---------------------------------------------------------------------------
 # maps:merge/2 -- merge two maps; right wins on duplicate keys
@@ -301,6 +329,7 @@ arity = 2
 args = []
 expected_value = "1"
 oracle_tag = "map_merge_left_size"
+otp_expr = "maps:size(maps:merge(#{1 => 42}, #{}))"
 
 [[entries]]
 name = "merge_duplicate_key_right_wins"
@@ -309,6 +338,7 @@ arity = 2
 args = []
 expected_value = "42"
 oracle_tag = "map_merge_right_wins_value"
+otp_expr = "maps:get(1, maps:merge(#{1 => 10}, #{1 => 42}))"
 
 [[entries]]
 name = "merge_disjoint_keys_combined_size"
@@ -317,6 +347,7 @@ arity = 2
 args = []
 expected_value = "2"
 oracle_tag = "map_merge_disjoint_size"
+otp_expr = "maps:size(maps:merge(#{1 => 10}, #{2 => 20}))"
 
 # ---------------------------------------------------------------------------
 # maps:from_list/1 and maps:to_list/1 -- round-trip size
@@ -332,6 +363,7 @@ arity = 1
 args = []
 expected_value = "2"
 oracle_tag = "map_from_list_size"
+otp_expr = "maps:size(maps:from_list([{1,10},{2,20}]))"
 
 [[entries]]
 name = "from_list_duplicate_key_last_wins_size"
@@ -340,6 +372,7 @@ arity = 1
 args = []
 expected_value = "1"
 oracle_tag = "map_from_list_dedup_size"
+otp_expr = "maps:size(maps:from_list([{1,10},{1,99}]))"
 
 # Verifies last-write-wins by VALUE, not just by size collapse: input
 # [{1,10},{1,99}] -> #{1 => 99}, get(1, _) -> 99.
@@ -351,6 +384,7 @@ arity = 1
 args = []
 expected_value = "99"
 oracle_tag = "map_from_list_dedup_value"
+otp_expr = "maps:get(1, maps:from_list([{1,10},{1,99}]))"
 
 # ---------------------------------------------------------------------------
 # maps:from_keys/2 -- build from key list, uniform value
@@ -366,6 +400,7 @@ arity = 2
 args = []
 expected_value = "3"
 oracle_tag = "map_from_keys_size"
+otp_expr = "maps:size(maps:from_keys([1,2,3], ok))"
 
 # ---------------------------------------------------------------------------
 # maps:without/2 and maps:with/2 -- key-set filtering
@@ -382,6 +417,7 @@ arity = 2
 args = []
 expected_value = "1"
 oracle_tag = "map_without_size"
+otp_expr = "maps:size(maps:without([2,3], #{1=>10,2=>20,3=>30}))"
 
 [[entries]]
 name = "with_selects_two_keys"
@@ -390,6 +426,7 @@ arity = 2
 args = []
 expected_value = "2"
 oracle_tag = "map_with_size"
+otp_expr = "maps:size(maps:with([1,2], #{1=>10,2=>20,3=>30}))"
 
 # ---------------------------------------------------------------------------
 # Error paths: badmap exceptions
@@ -406,6 +443,7 @@ arity = 1
 args = []
 expected_exception = "error"
 oracle_tag = "map_badmap_size"
+otp_expr = "maps:size(99)"
 
 [[entries]]
 name = "get2_non_map_raises_badmap"
@@ -414,6 +452,7 @@ arity = 2
 args = []
 expected_exception = "error"
 oracle_tag = "map_badmap_get2"
+otp_expr = "maps:get(1, 99)"
 
 [[entries]]
 name = "put_non_map_raises_badmap"
@@ -422,6 +461,7 @@ arity = 3
 args = []
 expected_exception = "error"
 oracle_tag = "map_badmap_put"
+otp_expr = "maps:put(1, 99, 99)"
 
 # ---------------------------------------------------------------------------
 # Higher-order BIFs -- maps:map/2, fold/3, filter/2
@@ -513,14 +553,16 @@ arity = 1
 args = []
 expected_exception = "error"
 oracle_tag = "map_iterator_1_badmap"
+otp_expr = "maps:iterator(99)"
 
 [[entries]]
 name = "iterator_1_empty_map_is_cons"
 function = "iterator"
 arity = 1
 args = []
-expected_value = "cons"
+expected_value = "1"
 oracle_tag = "map_iterator_1_empty_is_cons"
+otp_expr = "case maps:iterator(#{}) of [_|_] -> 1; _ -> 0 end"
 
 # ---------------------------------------------------------------------------
 # maps:iterator/2 -- ordered, reversed, undefined iterator (v0.6)
@@ -541,6 +583,7 @@ arity = 2
 args = []
 expected_value = "1"
 oracle_tag = "map_iterator_2_ordered_empty_keylist"
+otp_expr = "case maps:iterator(#{}, ordered) of [[]|_] -> 1; _ -> 0 end"
 
 [[entries]]
 name = "iterator_2_ordered_head_is_ascending_keylist"
@@ -549,6 +592,7 @@ arity = 2
 args = []
 expected_value = "1"
 oracle_tag = "map_iterator_2_ordered_keylist_head"
+otp_expr = "case maps:iterator(#{1=>10,2=>20,3=>30}, ordered) of [[1,2,3]|_] -> 1; _ -> 0 end"
 
 [[entries]]
 name = "iterator_2_non_map_raises_badarg_not_badmap"
@@ -558,6 +602,7 @@ args = []
 expected_exception = "error"
 expected_reason = "badarg"
 oracle_tag = "map_iterator_2_badarg_nonmap"
+otp_expr = "maps:iterator(99, reversed)"
 
 [[entries]]
 name = "iterator_2_invalid_order_raises_badarg"
@@ -567,6 +612,7 @@ args = []
 expected_exception = "error"
 expected_reason = "badarg"
 oracle_tag = "map_iterator_2_badarg"
+otp_expr = "maps:iterator(#{}, unknown_order)"
 
 # ---------------------------------------------------------------------------
 # maps:to_list/1 -- accepts a map OR an iterator (OTP 29.0.1)
@@ -585,6 +631,7 @@ arity = 1
 args = []
 expected_value = "3"
 oracle_tag = "map_to_list_map_three_count"
+otp_expr = "length(maps:to_list(#{1=>10,2=>20,3=>30}))"
 
 [[entries]]
 name = "to_list_from_ordered_iterator_has_two_pairs"
@@ -593,6 +640,7 @@ arity = 1
 args = []
 expected_value = "2"
 oracle_tag = "map_to_list_from_ordered_iterator"
+otp_expr = "length(maps:to_list(maps:iterator(#{1=>10,2=>20}, ordered)))"
 
 [[entries]]
 name = "to_list_none_iterator_is_empty"
@@ -601,6 +649,7 @@ arity = 1
 args = []
 expected_value = "0"
 oracle_tag = "map_to_list_none_is_empty"
+otp_expr = "length(maps:to_list(none))"
 
 [[entries]]
 name = "to_list_non_map_non_iterator_raises_badmap"
@@ -608,8 +657,9 @@ function = "to_list"
 arity = 1
 args = []
 expected_exception = "error"
-expected_reason = "{badmap, 99}"
+expected_reason = "{badmap,99}"
 oracle_tag = "map_to_list_badmap"
+otp_expr = "maps:to_list(99)"
 
 # ---------------------------------------------------------------------------
 # maps:next/1 -- advance iterator (v0.6)
@@ -626,6 +676,7 @@ arity = 1
 args = []
 expected_value = "none"
 oracle_tag = "map_next_none"
+otp_expr = "maps:next(none)"
 
 [[entries]]
 name = "next_integer_path_iterator_first_key"
@@ -634,6 +685,7 @@ arity = 1
 args = []
 expected_value = "1"
 oracle_tag = "map_next_first_key"
+otp_expr = "element(1, maps:next(maps:iterator(#{1 => 10})))"
 
 [[entries]]
 name = "next_full_traversal_count"
@@ -642,6 +694,7 @@ arity = 1
 args = []
 expected_value = "2"
 oracle_tag = "map_next_traversal_count"
+otp_expr = "(fun() -> C = fun C(I, N) -> case maps:next(I) of none -> N; {_,_,I2} -> C(I2, N+1) end end, C(maps:iterator(#{1=>10,2=>20}), 0) end)()"
 
 # ---------------------------------------------------------------------------
 # maps:merge_with/3 -- HO merge with combiner (v0.6)

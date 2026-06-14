@@ -1215,15 +1215,33 @@ direction already settled.
     with different args). The only diff from the prior hand-curated file
     is cosmetic spacing inside list literals (the values are byte-equal to
     OTP's output). Byte-stable; consuming test passes.
-  - REMAINING: maps + the runtime-shaped spot-checkers (zlib, counters,
-    process, mailbox, gc, persistent_term, code_server, ets, pg,
-    application, logger). Retro-tag the existing distribution curated
-    entries with `curated = true` + `curated_reason`. The maps oracle (and
-    the lists `ho_only` rows) have inert `args=[]` inputs constructed in
-    the consuming test via `oracle_tag`; converting maps needs an
-    interp-driven harness that drives the tag -> input mapping through OTP.
-    The xtask oracle module doc (`crates/xtask/src/oracle/mod.rs`) carries
-    the live regenerator-vs-spot-check inventory.
+  - RESOLVED (maps): `gen-maps-oracle` is now a full regenerator built on
+    the new `oracle_tag` -> `otp_expr` harness. The maps oracle's inputs
+    are `Term::Map`s (not expressible in the term-notation `args`) and the
+    consuming test compares a *projection* of the result (size / looked-up
+    value / tuple element / list length / cons-or-keylist shape), so the
+    generic `apply(M,F,[Args])` path the lists/bif regenerators use cannot
+    drive it. The harness gives every `oracle_tag` entry an `otp_expr`: a
+    complete Erlang expression that constructs the canonical input, calls
+    `maps:F(...)`, and applies the same projection the DREAM-side
+    `dispatch_by_tag` mirrors -- so OTP and DREAM are driven over identical
+    inputs and the generator authors every `expected_value` /
+    `expected_reason` (via `dream_oracle_fmt:fmt/1`) from OTP's output. The
+    6 `ho_skip` entries are the curated carve-out (their `fun` is not in the
+    TOML; spot-checked against OTP -- same residual as the lists `ho_only`
+    rows). Byte-stable (two runs identical); consuming test passes;
+    verify-only in `gen-all-oracles`.
+  - REMAINING: the runtime-shaped spot-checkers (zlib, counters, process,
+    mailbox, gc, persistent_term, code_server, ets, pg, application,
+    logger). Retro-tag the existing distribution curated entries with
+    `curated = true` + `curated_reason`. The `oracle_tag` -> `otp_expr`
+    harness (landed in `gen-maps-oracle`) is the reusable unlock for the
+    ones whose tests compare a projection of a non-term-notation input:
+    give each tagged entry an `otp_expr` and drive + author the same way
+    (pid/ref identity entries stay curated, as in the bif process-BIF
+    carve-out). The xtask oracle module doc
+    (`crates/xtask/src/oracle/mod.rs`) carries the live
+    regenerator-vs-spot-check inventory.
   - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
     `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7
     `DIVERGENT_ENTRIES`), pins jiffy to tag `2.0.1`
