@@ -2,10 +2,10 @@
 //!
 //! `CoverageSnapshot` and its sub-types are the typed output of a live
 //! coverage capture (`erly-cover-blocking`). They live here, at a low tier, so
-//! that higher-layer renderers and analyzers (`erly-cover-analyze`)
-//! can consume the model without depending on the live client and its dist /
-//! RPC / anchor stack. `erly-cover-blocking` re-exports every type defined here,
-//! so its public surface is unchanged.
+//! that future higher-layer renderers and analyzers can consume the model
+//! without depending on the live client and its dist / RPC / anchor stack.
+//! `erly-cover-blocking` re-exports every type defined here, so its public
+//! surface is unchanged.
 //!
 //! This crate is layer 4 per ADR 0001 (over `erly-erl-rewrite`, layer 3,
 //! which owns the `BranchLabel` / `BranchKind` identity for branch sites).
@@ -71,13 +71,12 @@ pub struct CoverageSnapshot {
 pub struct ModuleCoverage {
     /// Module atom.
     pub module: Atom,
-    /// Source file path for the compiled module, as recorded by OTP's
-    /// `cover.erl` state (`#main_state{compiled = [{Module, File}, ...]}`).
-    /// `None` when the live wrapper did not surface a file path (e.g. the
-    /// snapshot was synthesised in tests or the producer chose not to
-    /// resolve it). Tool builders that drive report generation or
-    /// source-line attribution should populate this from
-    /// `cover:is_compiled/1` (returns `{file, File}`) when available.
+    /// Source file path for the compiled module, when a producer has one.
+    ///
+    /// The current native and form-patch live producers leave this as `None`.
+    /// Tool builders that need report generation or source-line attribution
+    /// can populate it in their own snapshot construction path when they have
+    /// a trusted source path.
     pub file: Option<String>,
     /// Per-function coverage, one entry per exported / local function.
     pub functions: Vec<FunctionCoverage>,
@@ -99,15 +98,17 @@ pub struct FunctionCoverage {
     /// - **Native `FunctionCounters` mode** (`ERTS_COV_FUNCTION_COUNTERS`,
     ///   `erts/emulator/beam/erl_bif_coverage.c:201-227`): OTP returns an
     ///   integer count per function (`make_small(MIN(p[i], MAX_SMALL))`).
-    ///   Rust derives `hit = count > 0` and preserves the raw count in
-    ///   `call_count`.
+    ///   Rust derives `hit = count > 0` and preserves the OTP-reported count
+    ///   in `call_count`; values above OTP's small-integer ceiling have
+    ///   already been clamped by the BIF.
     /// - **Form-patch path**: `None`; per-clause data is in `clauses`.
     pub hit: Option<bool>,
     /// Function-level execution count.
     ///
-    /// `Some(n)` under native `FunctionCounters` mode (count derived from
-    /// the OTP BIF's `Uint` counter). `None` under native `Function` mode
-    /// (wire format is boolean) and on the form-patch path (per-clause
+    /// `Some(n)` under native `FunctionCounters` mode, where `n` is the
+    /// OTP-reported count after the BIF clamps the underlying `Uint` counter
+    /// to `MAX_SMALL`. `None` under native `Function` mode (wire format is
+    /// boolean) and on the form-patch path (per-clause
     /// `ClauseCoverage::call_count` carries the data there instead).
     pub call_count: Option<u64>,
     /// Per-clause coverage; one entry per function clause.
@@ -126,8 +127,8 @@ pub struct ClauseCoverage {
     pub clause_index: u32,
     /// Whether this clause was hit at least once.
     pub hit: bool,
-    /// Execution count; `Some` when mode is `FunctionCounters` or
-    /// `LineCounters`.
+    /// Execution count; `Some` when the form-patch path runs in
+    /// `FunctionCounters` mode.
     pub call_count: Option<u64>,
 }
 
@@ -155,11 +156,9 @@ pub struct BranchCoverage {
     pub generated: bool,
     /// Whether the branch was taken at least once.
     pub hit: bool,
-    /// Execution count; `Some(n)` on the form-patch branch path (the
-    /// form-patch instrumentation always uses `counters:add` so the raw
-    /// count is always available). `None` only when the producer did not
-    /// populate it (e.g. a snapshot synthesised in tests or a future path
-    /// that does not track counts).
+    /// Execution count; `Some(n)` on the form-patch branch path because the
+    /// instrumentation always uses `counters:add`. `None` is reserved for
+    /// manually constructed snapshots such as tests.
     pub call_count: Option<u64>,
 }
 

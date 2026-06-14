@@ -23,7 +23,7 @@ piece stays focused" move as the `-sync` / `-salsa` adapter crates.
 
 ## Scope
 
-Pure data types -- structs and enums, public fields, no logic. The crate has
+Pure data types: structs and enums, public fields, no logic. The crate has
 no functions; it is the vocabulary the live capturer fills and the
 renderers / analyzers read.
 
@@ -35,16 +35,18 @@ unchanged by the relocation and existing consumers that name
 ### Public surface
 
 `CoverageSnapshot { modules, mode, path_used, at }`; `ModuleCoverage
-{ module, file, functions }` -- `file: Option<String>` carries the OTP source
-path when the producer resolves it via `cover:is_compiled/1`; `FunctionCoverage
-{ function, arity, hit, call_count, clauses, line_coverage, branch_coverage }`
--- `hit: Option<bool>` and `call_count: Option<u64>` are populated under native
+{ module, file, functions }`, where the current live producers leave
+`file: Option<String>` as `None`; `FunctionCoverage
+{ function, arity, hit, call_count, clauses, line_coverage, branch_coverage }`.
+`hit: Option<bool>` and `call_count: Option<u64>` are populated under native
 `Function` / `FunctionCounters` mode and `None` on the form-patch path where
-per-clause data is used instead; `ClauseCoverage`; `LineCoverage`;
+per-clause data is used instead. Native function-counter counts are the
+OTP-reported values after `erl_bif_coverage.c` clamps them to `MAX_SMALL`.
+`ClauseCoverage`; `LineCoverage`;
 `BranchCoverage { node_line, label, branch_kind, generated, hit, call_count }`;
 the `CoverageMode` and `CoverPath` enums; and a re-export of `BranchKind` /
 `BranchLabel` from `erly-erl-rewrite` (the canonical home for branch-site
-identity -- not forked here).
+identity, not forked here).
 
 `FunctionCoverage` and `BranchCoverage` both derive `Clone` (`BranchLabel`
 and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
@@ -55,7 +57,7 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
   Those are live-session construction concerns and stay in
   `erly-cover-blocking`. Only the *output* model lives here.
 - **The on-disk `.coverdata` shape** (`CoverData`, `Bump`). That is
-  `erly-cover`'s domain -- a different representation of coverage (file
+  `erly-cover`'s domain: a different representation of coverage (file
   bumps, with source paths) that renderers normalise alongside the snapshot.
 - **Serialization.** No `serde` derive at v0.1; no consumer needs to
   serialize the snapshot model yet (the renderers consume it in-process).
@@ -66,7 +68,8 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
 - The snapshot model types compile with their fields and derives intact,
   moved verbatim from `erly-cover-blocking`.
 - `erly-cover-blocking` re-exports them; its tests pass unchanged.
-- Coverage renderers depend on this crate (not the live client).
+- The model is usable without the live client stack; renderer/analyzer crates
+  are deferred consumers and do not need to exist for v0.1 readiness.
 - Layer 4 registered in `crates/xtask/src/main.rs`; `just preflight` green.
 
 ## Trust model / performance / runtime stance
@@ -79,8 +82,8 @@ concerns.
 
 Smoke tests in `src/lib.rs` verify that new fields compile and are accessible
 via `Debug` formatting. The types are exercised substantively by
-`erly-cover-blocking` (which fills them) and coverage renderers (which
-read them).
+`erly-cover-blocking` (which fills them). Renderer/analyzer crates are deferred
+consumers.
 
 ## Notes on design choices
 
