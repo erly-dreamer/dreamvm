@@ -35,8 +35,12 @@
 //!
 //! ## ECDSA curves
 //!
-//! `secp256r1` / `prime256v1` with `sha256` (via `p256` crate).
-//! `secp384r1` with `sha384` (via `p384` crate).
+//! NIST prime curves, wired via the RustCrypto `p256`/`p384`/`p521` crates:
+//! `secp256r1` / `prime256v1` (`p256`), `secp384r1` (`p384`), and `secp521r1`
+//! (`p521`). The digest is independent of the curve (OTP pairs any built digest
+//! with any curve); the canonical pairings are sha256 / sha384 / sha512.
+//! The Koblitz (`secp256k1`), brainpool, and binary (`sect*`/`c2*`) families
+//! stay an honest `notsup` -- promote per consumer.
 
 use std::sync::OnceLock;
 
@@ -333,6 +337,8 @@ fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
 ///   Key = `[E, N, D]` (or CRT form).
 /// - `ecdsa` + `sha256`: secp256r1 via `p256` crate.
 /// - `ecdsa` + `sha384`: secp384r1 via `p384` crate.
+/// - `ecdsa` + `sha512`: secp521r1 via `p521` crate.
+///   (The digest is independent of the curve; the pairings above are canonical.)
 ///
 /// Data may be `iodata()` (to be hashed internally) or `{digest, Binary}`
 /// (pre-hashed; passed directly to the RSA primitive).
@@ -366,6 +372,7 @@ pub fn bif_sign_4(
 /// - `rsa` + sha types: PKCS1v1.5 verification. Key = `[E, N]` (public).
 /// - `ecdsa` + `sha256`: secp256r1.
 /// - `ecdsa` + `sha384`: secp384r1.
+/// - `ecdsa` + `sha512`: secp521r1.
 ///
 /// Returns `true` or `false`.
 ///
@@ -1156,6 +1163,31 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
     Ok(padded)
 }
 
+/// Left-pad an ECDSA prehash to the curve's field-octet width when it is shorter,
+/// matching the SEC1 / RFC 6979 `bits2int` rule that interprets the digest as a
+/// big-endian integer (left-zero-padding preserves the value). This is what
+/// OpenSSL (and therefore OTP) does when the digest is narrower than the field.
+///
+/// Why this is needed for P-521 but not P-256/P-384: RustCrypto's
+/// `ecdsa::hazmat::bits2field` rejects a prehash shorter than *half* the field
+/// (`FieldBytesSize / 2`). P-521's field is 66 bytes, so half is 33 -- a 32-byte
+/// SHA-256 digest falls just under the floor and `verify_prehash`/`sign_prehash`
+/// would silently fail. SHA-256/384 are >= half of P-256/P-384's fields, so those
+/// arms never hit the floor. Left-padding to the full 66-byte width sidesteps the
+/// floor while preserving the integer value, so a SHA-256-over-P-521 signature
+/// (which OTP accepts -- the digest is independent of the curve) verifies.
+///
+/// A prehash that is already >= the field width is returned untouched; RustCrypto
+/// truncates the leftmost field-width bytes per SEC1 for the over-width case.
+fn pad_prehash_to_field(prehash: &[u8], field_width: usize) -> Vec<u8> {
+    if prehash.len() >= field_width {
+        return prehash.to_vec();
+    }
+    let mut padded = vec![0u8; field_width - prehash.len()];
+    padded.extend_from_slice(prehash);
+    padded
+}
+
 /// Map a curve atom DREAM does not have an ECDSA backend for to the OTP-faithful
 /// error class.
 ///
@@ -1165,13 +1197,14 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
 /// point/scalar (probed: `bogus_curve`, `ed25519`, `x25519`, and even a real
 /// curve label with mismatched point bytes all raise this badarg).
 ///
-/// DREAM wires only `secp256r1`/`prime256v1` and `secp384r1`. For every other
-/// curve atom we must pick a class:
+/// DREAM wires `secp256r1`/`prime256v1`, `secp384r1`, and `secp521r1` (the NIST
+/// prime curves); those never reach this helper. For every other curve atom we
+/// must pick a class:
 /// - A name that is **not** a recognised EC curve (true garbage like
 ///   `bogus_curve`) -> `badarg`, matching OTP's "Couldn't get key" -- the curve
 ///   argument itself is bad.
 /// - A name that **is** a real EC curve OTP supports but DREAM has no Rust
-///   backend for (`secp521r1`, `secp192r1`, the brainpool/binary families,
+///   backend for (`secp256k1`, `secp192r1`, the brainpool/binary families,
 ///   etc.) -> honest `notsup`: DREAM cannot perform the operation. This is a
 ///   loud backend gap, never a silent wrong answer (per the crypto scope doc).
 ///
@@ -1325,6 +1358,19 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             sig.to_der().as_bytes().to_vec()
         }
+        "secp521r1" => {
+            use p521::ecdsa::signature::hazmat::PrehashSigner;
+            use p521::ecdsa::{Signature, SigningKey};
+            // P-521 field elements are 521 bits -> 66 bytes when octet-encoded.
+            let priv_bytes = pad_scalar_be(&priv_bytes_raw, 66)?;
+            let prehash = pad_prehash_to_field(&prehash, 66);
+            let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let sig: Signature = sk
+                .sign_prehash(&prehash)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            sig.to_der().as_bytes().to_vec()
+        }
         other => return Err(unwired_ecdsa_curve_error(other)),
     };
     Ok(Term::binary(der))
@@ -1388,6 +1434,17 @@ fn ecdsa_verify(
         "secp384r1" => {
             use p384::ecdsa::signature::hazmat::PrehashVerifier;
             use p384::ecdsa::{Signature, VerifyingKey};
+            let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let Ok(sig) = Signature::from_der(&sig_bytes) else {
+                return Ok(false);
+            };
+            Ok(vk.verify_prehash(&prehash, &sig).is_ok())
+        }
+        "secp521r1" => {
+            use p521::ecdsa::signature::hazmat::PrehashVerifier;
+            use p521::ecdsa::{Signature, VerifyingKey};
+            let prehash = pad_prehash_to_field(&prehash, 66);
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let Ok(sig) = Signature::from_der(&sig_bytes) else {

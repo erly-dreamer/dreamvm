@@ -780,13 +780,21 @@ Items the design deliberately does NOT own (kept here):
   verifies `false` / round-trips, via the shared `digest_fixed` helper, instead
   of `notsup`; an unrecognised digest raises `badarg` "Bad digest type"
   (`pkey.c:278`); (c) the resolution order matches OTP -- digest type, then
-  `{digest,_}` length, then the key. **Residual (a real backend gap, not a class
-  bug):** a real ECDSA curve DREAM has no Rust backend for (secp521r1,
-  secp192r1, the brainpool/binary families, ...) raises an honest `error:notsup`
-  where OTP succeeds. This is the existing "ECDSA with curves beyond
-  secp256r1/secp384r1" deferred item; promoting it needs a Rust backend for the
-  additional curves (`unwired_ecdsa_curve_error` already classifies them so the
-  day a backend lands, only the wired-curve match arms change).
+  `{digest,_}` length, then the key. **secp521r1 RESOLVED** -- wired via the
+  RustCrypto `p521` 0.13 crate (same `ecdsa`/`elliptic-curve` 0.13 stack as
+  `p256`/`p384`), KAT cross-verified against OTP 29.0.1 in
+  `tests/ecdsa_secp521r1.rs` (DREAM verifies OTP-produced sha512 + sha256
+  signatures; an OTP node verifies a DREAM-produced signature). P-521's 66-byte
+  field needs a short-digest left-pad (`pad_prehash_to_field`) to clear
+  RustCrypto's `bits2field` half-field floor (SHA-256's 32B < 33B); the pad
+  preserves the SEC1 integer value. secp521r1 also added to
+  `crypto:supports(curves)`. **Residual (a real backend gap, not a class
+  bug):** the Koblitz / brainpool / binary ECDSA families (secp256k1, secp192r1,
+  brainpoolP*, sect*/c2*, ...) have no Rust backend and raise an honest
+  `error:notsup` where OTP succeeds. Promote per consumer (no internal consumer
+  drives them today; RustCrypto's `k256` would back secp256k1 if one appears).
+  `unwired_ecdsa_curve_error` already classifies them, so the day a backend
+  lands only the wired-curve match arms change.
 - **PKCS#8 der_decode residuals.**
   - **Intermediate cipher-info shape divergence (documented, niche).**
     DREAM's `pem_decode/1` returns an encrypted entry's cipher-info as

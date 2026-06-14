@@ -49,6 +49,7 @@ cmac = { workspace = true }
 rsa = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
+p521 = { workspace = true }
 # X25519 ECDH (crypto:generate_key(ecdh, x25519) + crypto:compute_key(ecdh, ...)).
 # x25519-dalek 2.x is the well-maintained dalek X25519 implementation; its raw
 # 32-byte little-endian key/secret encoding matches OTP's wire format byte-for-byte

@@ -15,7 +15,7 @@
 //! - `ciphers`     contains `aes_gcm`
 //! - `public_keys` contains `ecdh`, `rsa`, `ecdsa`, `eddsa`
 //! - `hashs`       contains `sha256`
-//! - `curves`      contains `secp256r1`
+//! - `curves`      contains `secp256r1`, `secp384r1`, `secp521r1`
 //! - `rsa_opts`    contains `rsa_pkcs1_padding`, `rsa_pkcs1_pss_padding`
 //!
 //! DREAM's `dreamvm-bif-ssl` intercepts `ssl:listen/2` natively, so the
@@ -44,7 +44,7 @@
 //! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
-//! | `curves`       | secp256r1, secp384r1, x25519, ed25519                                      |
+//! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
 //! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding                                   |
 //! | `kems`         | []                                                                         |
 //!
@@ -230,13 +230,19 @@ fn curve_atoms() -> Vec<Term> {
     // secp256r1 + secp384r1 (p256/p384 ECDH) and x25519 (x25519-dalek) are
     // crate-backed by `crypto:generate_key`/`compute_key`; `ed25519` is backed
     // by `crypto:generate_key(eddsa, ed25519)` + eddsa sign/verify.
+    // secp521r1 (p521) is ECDSA-backed by `crypto:sign/verify` -- ECDSA-only for
+    // now (ECDH generate_key/compute_key still cover only secp256r1/secp384r1),
+    // but `supports(curves)` reports any curve operable in *some* operation, and
+    // secp521r1 sign/verify is wired + OTP-cross-verified, so it belongs here.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
     static D: OnceLock<Atom> = OnceLock::new();
+    static E: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "secp256r1")),
         Term::atom(cached_atom(&B, "secp384r1")),
+        Term::atom(cached_atom(&E, "secp521r1")),
         Term::atom(cached_atom(&C, "x25519")),
         Term::atom(cached_atom(&D, "ed25519")),
     ]

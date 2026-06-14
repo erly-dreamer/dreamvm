@@ -24,8 +24,9 @@
 //!   that md5/unknown digests mapped to `notsup`, so the ordering never surfaced.
 //!
 //! Plus the boundary the scope doc demands stay honest: a real ECDSA curve DREAM
-//! has no Rust backend for (`secp521r1`) raises `notsup` -- a loud backend gap,
-//! never a silent wrong answer.
+//! has no Rust backend for (`secp256k1`) raises `notsup` -- a loud backend gap,
+//! never a silent wrong answer. (secp256r1/secp384r1/secp521r1 are now wired;
+//! the brainpool/binary/k1 families stay an honest notsup, promote per consumer.)
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{BifReturn, Exception};
@@ -315,8 +316,9 @@ fn ecdsa_md5_plus_bogus_curve_is_badarg() {
 
 #[test]
 fn ecdsa_real_unwired_curve_is_notsup() {
-    // secp521r1 is a real ECDSA curve OTP supports (round-trips true), but DREAM
-    // wires only secp256r1/secp384r1. DREAM has no Rust backend, so this is an
+    // secp256k1 is a real ECDSA curve OTP supports (round-trips true), but DREAM
+    // wires only the NIST prime curves secp256r1/secp384r1/secp521r1. DREAM has
+    // no Rust backend for the Koblitz/brainpool/binary families, so this is an
     // honest notsup -- a loud backend gap, never a silent wrong answer. (OTP
     // would succeed; the divergence is documented in the scope doc.)
     let tbl = BifTable::new();
@@ -327,7 +329,7 @@ fn ecdsa_real_unwired_curve_is_notsup() {
         "sha256",
         bin_term(b"hello".to_vec()),
         bin_term(vec![0u8; 8]),
-        list2(bin_term(pub_point), atom_term("secp521r1")),
+        list2(bin_term(pub_point), atom_term("secp256k1")),
     );
     assert_error_reason(r, "notsup", "real-but-unwired curve");
 }

@@ -152,8 +152,10 @@ implements an algorithm.
 - **`crypto:private_decrypt/4`** -- RSA PKCS1v1.5 or OAEP (SHA-1) decryption.
   Key = `[E, N, D]` or CRT form. Backend: `rsa` 0.9.
 - **`crypto:sign/4`** -- RSA PKCS1v1.5 sign (sha/sha256/sha384/sha512) and ECDSA
-  sign (secp256r1+sha256, secp384r1+sha384). Returns DER-encoded signature.
-  ECDSA keys: `[D, Curve]`. Backend: `rsa` 0.9, `p256` 0.13, `p384` 0.13.
+  sign (secp256r1+sha256, secp384r1+sha384, secp521r1+sha512; the digest is
+  independent of the curve -- those are the canonical pairings). Returns
+  DER-encoded signature. ECDSA keys: `[D, Curve]`. Backend: `rsa` 0.9, `p256`
+  0.13, `p384` 0.13, `p521` 0.13.
   `Data` is `iodata()` (hashed with the named digest before signing) or
   `{digest, Binary}` (already-hashed: signed directly via the prehash API, with
   the digest length validated against the digest type, matching OTP's
@@ -220,7 +222,8 @@ with, per `format_verify_key/1` and `extract_verify_data/2`:
 of the curve**. OTP/OpenSSL hash the message with whatever digest the
 certificate names, then run the curve operation over the digest, truncating it
 to the field bit-length per SEC1. Probed against OTP 29.0.1: every pairing in
-`{sha, sha224, sha256, sha384, sha512} x {secp256r1, secp384r1}` verifies. A
+`{sha, sha224, sha256, sha384, sha512} x {secp256r1, secp384r1, secp521r1}`
+verifies. A
 P-256 leaf signed under `ecdsa-with-SHA384` is routine in web PKI, so
 `ecdsa_verify` must accept any supported digest for any wired curve. (DREAM
 previously hard-coupled `(secp256r1, sha256)` / `(secp384r1, sha384)` and raised
@@ -228,6 +231,13 @@ previously hard-coupled `(secp256r1, sha256)` / `(secp384r1, sha384)` and raised
 the leaf. Fixed: the digest is now decoupled, hashed via the named digest and
 fed to the curve's prehash-verify API, whose SEC1 truncation matches OTP for
 over- and under-sized digests -- KAT-verified against OTP 29.0.1.)
+
+For **secp521r1** specifically (66-byte field), a digest narrower than *half*
+the field (e.g. SHA-256's 32 bytes < 33) trips RustCrypto's `bits2field` floor
+and would silently fail. DREAM left-pads the prehash to the full field width
+before sign/verify (`pad_prehash_to_field`), which preserves the SEC1 integer
+value and matches OTP's acceptance of any digest with secp521r1. SHA-256/384
+are at or above half of P-256/P-384's fields, so those arms never hit the floor.
 
 **Error semantics (probed against OTP 29.0.1, fail-closed):** a bad / wrong /
 unparseable signature verifies as `false` (never a spurious `true`); a malformed
@@ -249,7 +259,7 @@ OTP exactly. OTP validates the digest *type* first, then the key:
 3. **Key / curve.** A **bogus (non-curve) atom** raises `error:badarg`
    ("Couldn't get ECDSA {public,private} key", `pkey.c:511,703`): OTP cannot
    build an EC key, so the curve argument is bad. A **real ECDSA curve DREAM has
-   no Rust backend for** (`secp521r1`, `secp192r1`, the brainpool/binary
+   no Rust backend for** (`secp256k1`, `secp192r1`, the brainpool/binary
    families, ...) raises `error:notsup` -- a loud, honest backend gap, never a
    silent wrong answer (`unwired_ecdsa_curve_error` keys off OTP 29.0.1's
    `crypto:supports(curves)` set narrowed to the ECDSA-capable curves). OTP would
@@ -260,6 +270,15 @@ This replaced an earlier blanket `notsup` for bogus curves and for md5/unknown
 digests, which diverged from OTP's `badarg`. The only remaining ECDSA divergence
 is the `notsup` for real curves DREAM does not back (a backend gap, not a class
 bug).
+
+**Wired ECDSA curves:** the NIST prime curves `secp256r1`/`prime256v1`
+(`p256`), `secp384r1` (`p384`), and `secp521r1` (`p521`) -- all RustCrypto
+0.13, all cross-verified against OTP 29.0.1 (`tests/ecdsa_secp521r1.rs` is the
+secp521r1 KAT: DREAM verifies OTP-produced sha512 *and* sha256 signatures, and
+an OTP node verifies a DREAM-produced signature). The Koblitz (`secp256k1`),
+brainpool, and binary (`sect*`/`c2*`) families have no Rust backend and stay an
+honest `notsup` -- promote per consumer (no internal consumer drives them today;
+RustCrypto's `k256` would back secp256k1 if one appears).
 
 **In scope here:** the `crypto:verify/{5,6}` leaf for RSA and ECDSA cert
 signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic
