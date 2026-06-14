@@ -1513,6 +1513,13 @@ fn async_dist_true() {
 }
 
 #[test]
+fn async_dist_false() {
+    let reply = proplist_reply("async_dist", atom_term("false"));
+    let info = query_one(Item::AsyncDist, reply).unwrap();
+    assert_eq!(info.async_dist, Some(false));
+}
+
+#[test]
 fn async_dist_bad() {
     let reply = proplist_reply("async_dist", Term::SmallInteger(0));
     let err = query_one(Item::AsyncDist, reply).unwrap_err();
@@ -1553,6 +1560,13 @@ fn priority_messages_false() {
     let reply = proplist_reply("priority_messages", atom_term("false"));
     let info = query_one(Item::PriorityMessages, reply).unwrap();
     assert_eq!(info.priority_messages, Some(false));
+}
+
+#[test]
+fn priority_messages_true() {
+    let reply = proplist_reply("priority_messages", atom_term("true"));
+    let info = query_one(Item::PriorityMessages, reply).unwrap();
+    assert_eq!(info.priority_messages, Some(true));
 }
 
 #[test]
@@ -1619,6 +1633,40 @@ fn dictionary_key_undefined_value() {
     .unwrap();
     assert_eq!(info.dictionary_keys.len(), 1);
     assert_eq!(info.dictionary_keys[0].value, None);
+}
+
+#[test]
+fn multiple_dictionary_keys_accumulate_in_order() {
+    let first_key = atom_term("first_key");
+    let second_key = atom_term("second_key");
+    let first_value = atom_term("first_value");
+    let second_value = atom_term("second_value");
+    let first_tuple_key = Term::Tuple(vec![atom_term("dictionary"), first_key.clone()]);
+    let second_tuple_key = Term::Tuple(vec![atom_term("dictionary"), second_key.clone()]);
+    let reply = Term::List {
+        elements: vec![
+            Term::Tuple(vec![first_tuple_key, first_value.clone()]),
+            Term::Tuple(vec![second_tuple_key, second_value.clone()]),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[
+            Item::DictionaryKey(first_key.clone()),
+            Item::DictionaryKey(second_key.clone()),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(info.dictionary_keys.len(), 2);
+    assert_eq!(info.dictionary_keys[0].key, first_key);
+    assert_eq!(info.dictionary_keys[0].value, Some(first_value));
+    assert_eq!(info.dictionary_keys[1].key, second_key);
+    assert_eq!(info.dictionary_keys[1].value, Some(second_value));
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,6 +1775,19 @@ fn nil_reply_item_list_form_yields_empty_process_info() {
     );
 }
 
+#[test]
+fn non_list_process_info_reply_is_unexpected_reply() {
+    let reply = Term::Integer(42);
+    let err = parse_process_info_reply(reply.clone(), PROCESS_INFO, QueryForm::ItemList, &[])
+        .unwrap_err();
+    match err {
+        ProcessInfoError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, reply);
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Improper-list tail surfaces UnexpectedReply
 // ---------------------------------------------------------------------------
@@ -1762,6 +1823,28 @@ fn improper_pid_list_tail_surfaces_unexpected_reply() {
         matches!(err, ProcessInfoError::UnexpectedReply { .. }),
         "expected UnexpectedReply for improper pid list, got {err:?}"
     );
+}
+
+#[test]
+fn empty_processes_reply_decodes_to_empty_vec() {
+    let pids = parse_processes_reply(Term::Nil, "erlang:processes").unwrap();
+    assert!(pids.is_empty());
+}
+
+#[test]
+fn process_list_non_pid_element_surfaces_unexpected_reply() {
+    let non_pid = atom_term("not_a_pid");
+    let reply = Term::List {
+        elements: vec![non_pid.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_processes_reply(reply, "erlang:processes").unwrap_err();
+    match err {
+        ProcessInfoError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, non_pid);
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
 }
 
 // ===========================================================================

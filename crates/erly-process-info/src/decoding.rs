@@ -12,7 +12,9 @@
 //! **Unknown atom keys** (from OTP versions newer than this crate knows
 //! about) are silently ignored. This gives forward-compatibility for
 //! consumers running against a newer peer OTP than the crate was built
-//! against.
+//! against. The rule applies only to top-level proplist keys; nested tagged
+//! shapes such as `monitors` choose typed enum variants, so unknown tags are
+//! typed decode errors instead of silently discarded.
 
 use erly_etf::{
     Term, decode_string as etf_decode_string, describe_term, expect_atom as etf_expect_atom,
@@ -23,7 +25,6 @@ use erly_etf::{
 use erly_rpc::is_badrpc;
 use erly_symbols::{Atom, Pid};
 
-use crate::error::TermDescription;
 use crate::types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
@@ -565,11 +566,7 @@ fn decode_status(t: &Term, call: &'static str) -> Result<ProcessStatus, ProcessI
         "running" => Ok(ProcessStatus::Running),
         "runnable" => Ok(ProcessStatus::Runnable),
         "suspended" => Ok(ProcessStatus::Suspended),
-        other => Err(ProcessInfoError::DecodeItem {
-            call,
-            item: Item::Status,
-            got: TermDescription::Atom(other.to_owned()),
-        }),
+        _ => Err(decode_error(Item::Status, t, call)),
     }
 }
 
@@ -581,11 +578,7 @@ fn decode_priority(t: &Term, call: &'static str) -> Result<ProcessPriority, Proc
         "normal" => Ok(ProcessPriority::Normal),
         "high" => Ok(ProcessPriority::High),
         "max" => Ok(ProcessPriority::Max),
-        other => Err(ProcessInfoError::DecodeItem {
-            call,
-            item: Item::Priority,
-            got: TermDescription::Atom(other.to_owned()),
-        }),
+        _ => Err(decode_error(Item::Priority, t, call)),
     }
 }
 
@@ -824,11 +817,7 @@ fn decode_message_queue_data(
     match a.as_str() {
         "off_heap" => Ok(MessageQueueData::OffHeap),
         "on_heap" => Ok(MessageQueueData::OnHeap),
-        other => Err(ProcessInfoError::DecodeItem {
-            call,
-            item: Item::MessageQueueData,
-            got: TermDescription::Atom(other.to_owned()),
-        }),
+        _ => Err(decode_error(Item::MessageQueueData, t, call)),
     }
 }
 

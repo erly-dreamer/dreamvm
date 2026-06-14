@@ -351,7 +351,7 @@ pub struct DictionaryEntry {
 
 /// Typed output of `erlang:process_info/1,2`.
 ///
-/// Every field is `Option<T>`. A field is `Some(v)` only when the
+/// Most fields are `Option<T>`. A field is `Some(v)` only when the
 /// corresponding [`Item`] was queried and the BIF returned a value for it.
 /// A field is `None` when the item was not requested OR when the BIF returned
 /// a bare `undefined` element for that item in the proplist (per-item
@@ -366,7 +366,7 @@ pub struct DictionaryEntry {
 /// from multiple `Item::DictionaryKey(K)` items in one `info_items` call.
 ///
 /// [`Item`]: crate::Item
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcessInfo {
     /// `registered_name`: the atom the process is registered under.
     /// `None` when not registered or not queried.

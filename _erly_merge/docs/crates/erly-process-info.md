@@ -141,14 +141,15 @@ items in one call each deposit one `DictionaryEntry` into
 
 ### Typed reply shapes
 
-`ProcessInfo` is a 41-field struct, every field
-`Option<T>`. `Some(v)` when the corresponding `Item` was
-queried (or appeared in the BIF-default reply) and the BIF
-returned `v`; `None` when the item was not queried OR when the
-BIF returned a bare `undefined` for it. Exceptions: `parent`
-and `label` use `Option<Option<T>>` because the BIF wraps their
-`undefined` return inside the normal `{key, undefined}` tuple
-shape.
+`ProcessInfo` is a 41-field struct. Most fields are `Option<T>`:
+`Some(v)` when the corresponding `Item` was queried (or appeared
+in the BIF-default reply) and the BIF returned `v`; `None` when
+the item was not queried OR when the BIF returned a bare
+`undefined` for it. Exceptions: `parent` and `label` use
+`Option<Option<T>>` because the BIF wraps their `undefined`
+return inside the normal `{key, undefined}` tuple shape.
+`dictionary_keys` is a `Vec<DictionaryEntry>` because multiple
+`DictionaryKey(Term)` items in one query each append one result.
 
 Sub-shapes: `Mfa { module, function, arity }`; `MfaLocation`
 adds optional `file` + `line`; `StackFrame` distinguishes
@@ -219,7 +220,14 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
    When `requested` is empty the decoder accepts whatever
    items appear; otherwise items not in `requested` are
    diagnostic noise but not fatal.
-5. **No fabrication of a live process from a bare `[]`.** A
+5. **Unknown top-level keys are ignored, nested discriminants
+   are not.** Unknown atom keys in the top-level proplist are
+   ignored so a newer OTP peer can add process-info items
+   without breaking older decoders. Unknown tags inside typed
+   nested values, such as `monitors`, are `DecodeItem` errors
+   because they select public enum variants and should make OTP
+   drift visible.
+6. **No fabrication of a live process from a bare `[]`.** A
    top-level `[]` (`Term::Nil`) reply is only a legitimate
    empty result for the explicit `/2` list form
    (`QueryForm::ItemList`); the default `/1` form
