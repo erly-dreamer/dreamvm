@@ -1129,6 +1129,34 @@ The `Exit` arm composes four independently-specified concerns -- `link_exit`
 before delivery: a link-propagated `kill` stays `kill`, while a direct
 `exit/2 kill` becomes `killed`.
 
+### Selective receive: message + seq_trace token consumed in lockstep
+
+`op_remove_message` removes the matched message at the mailbox **save pointer**
+(index K after a selective receive skipped K non-matching messages), and must
+install that message's seq_trace token. The token lives in the parallel
+`Process::mailbox_tokens` queue (positionally aligned with the mailbox), so the
+matched message's token is at the **same index K**. The single call
+`Process::consume_current_message_token()` removes both at the save-pointer
+index and returns the token, keeping the two queues from desyncing.
+
+OTP reads the token from the message at the save pointer, never the queue head:
+`remove_message` does `msgp = erts_msgq_peek_msg(c_p)` which returns
+`*c_p->sig_qs.save` (`erl_proc_sig_queue.h:2302-2306`), then
+`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)` (`emu/msg_instrs.tab:179`).
+The earlier DREAM code consumed the message at the save pointer but popped the
+token from the FRONT (`pop_mailbox_token` == `pop_front`), which installed
+message 0's token for any K >= 1 -- a Gate-1 seq_trace desync, now closed and
+locked by `selective_receive_installs_matched_message_seq_trace_token`
+(the failing-first test: front-pop installs label 10, the matched-message token
+is label 999).
+
+`op_loop_rec` does a single mailbox lookup per iteration: it peeks the
+save-pointer message once (`get_mut(pid).and_then(peek_current().cloned())`)
+and branches on the `Option`, rather than the prior `is_some()`-then-`cloned()`
+double `get_mut(pid)` HashMap lookup on the receive hot path. Semantics are
+identical (peek-or-jump-to-`fail`); see the C12-C16 dispatch-codegen notes
+below before perturbing this loop further.
+
 ## Dependencies
 
 Foundation / IR:

@@ -703,7 +703,7 @@ mod tests {
     //
     // These tests exercise the table-level token embedding in
     // `ProcessTable::deliver_send`. The receive-side installation
-    // (`op_remove_message` calling `pop_mailbox_token` +
+    // (`op_remove_message` calling `consume_current_message_token` +
     // `apply_inbound_seq_trace_token`) is exercised at the interpreter level
     // via the seq_trace integration tests in `dreamvm-sched`.
     //
@@ -794,8 +794,8 @@ mod tests {
     #[test]
     fn receive_side_installs_token_on_process() {
         // Simulate the receive path by manually calling the two methods that
-        // `op_remove_message` calls: `mailbox.consume_current()` +
-        // `pop_mailbox_token()` + `apply_inbound_seq_trace_token()`.
+        // `op_remove_message` calls: `consume_current_message_token()` +
+        // `apply_inbound_seq_trace_token()`.
         //
         // Verifies that after consuming the message the receiver has a token
         // with the sender's label and that its serial counters are updated per
@@ -817,8 +817,7 @@ mod tests {
 
         // Simulate op_remove_message on the receiver.
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
-        recv_proc.mailbox.consume_current();
-        let inbound = recv_proc.pop_mailbox_token();
+        let inbound = recv_proc.consume_current_message_token();
         assert!(inbound.is_some(), "inbound token must be Some");
         recv_proc.apply_inbound_seq_trace_token(inbound.unwrap());
 
@@ -864,8 +863,7 @@ mod tests {
         // B receives the message: install A's token (serial_curr=1).
         {
             let b_proc = table.get_mut(&b_pid).expect("B exists");
-            b_proc.mailbox.consume_current();
-            let tok = b_proc.pop_mailbox_token().expect("B has token");
+            let tok = b_proc.consume_current_message_token().expect("B has token");
             b_proc.apply_inbound_seq_trace_token(tok);
             // B now has serial_curr=1, serial_prev=1.
             let b_tok = b_proc.flags.seq_trace_token.as_ref().unwrap();
@@ -1107,8 +1105,7 @@ mod tests {
         // IT ARRIVED (captured before `apply_inbound_seq_trace_token` mutates
         // its lastcnt), mirroring `op_remove_message`.
         let recv_proc = table.get_mut(&recvr_pid).unwrap();
-        recv_proc.mailbox.consume_current();
-        let arrived = recv_proc.pop_mailbox_token().unwrap();
+        let arrived = recv_proc.consume_current_message_token().unwrap();
         recv_proc.apply_inbound_seq_trace_token(arrived.clone());
         emit_seq_trace_receive(&mut table, &arrived, &recvr_pid, Term::int(77));
 

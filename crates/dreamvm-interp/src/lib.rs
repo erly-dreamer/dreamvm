@@ -14536,29 +14536,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             drain_signals(ctx, &caller_erl_pid)?;
         }
 
-        let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
+        // Single mailbox lookup on the receive hot path: peek the message at
+        // the save pointer ONCE and branch on the Option. The previous code
+        // peeked twice (an `is_some()` check followed by a second `get_mut` +
+        // `cloned()`), doing two `ctx.table.get_mut(pid)` HashMap lookups per
+        // `loop_rec` iteration on top of the signal-drain lookup above.
+        let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
-            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                proc.mailbox.peek_current().is_some()
-            } else {
-                false
-            }
+            ctx.table
+                .get_mut(&caller_erl_pid)
+                .and_then(|proc| proc.mailbox.peek_current().cloned())
         } else {
-            false
+            None
         };
 
-        if has_msg {
+        if let Some(msg) = peeked {
             // Put the peeked message into dst. The message stays in the
             // mailbox until remove_message (or loop_rec_end advances past it).
-            let msg = if let Some(ctx) = self.proc_ctx.as_mut() {
-                let caller_erl_pid = self.process.pid.inner().clone();
-                ctx.table
-                    .get_mut(&caller_erl_pid)
-                    .and_then(|p| p.mailbox.peek_current().cloned())
-                    .unwrap_or(dreamvm_term::Term::nil())
-            } else {
-                dreamvm_term::Term::nil()
-            };
             store_register(*dst, msg, self.process)?;
             self.process.ip += 1;
         } else if *fail == Label::NO_FAIL {
@@ -14630,17 +14624,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
             // rewrites `serial_prev` for the NEXT send. Capture-then-install.
             let arrived_token = if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                proc.mailbox.consume_current();
-                // Seq_trace token propagation: pop the token slot that was
-                // attached to the consumed message and, if non-None, install it
-                // on this process.
+                // Consume the matched message AND its token in lockstep: a
+                // selective receive that skips K messages leaves the save
+                // pointer at K, so the matched message is `mailbox[K]` and its
+                // token is `mailbox_tokens[K]`. `consume_current_message_token`
+                // removes both at the save-pointer index, then installs the
+                // token below. Reading the FRONT token (the old, buggy
+                // `pop_mailbox_token`) would install message 0's token instead
+                // of the matched message K's -- a seq_trace desync for K >= 1.
                 //
                 // OTP `emu/msg_instrs.tab:179`:
                 //   `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp);`
-                // followed by `seq_trace_clock` / `seq_trace_lastcnt` update
-                // (lines 195-198). DREAM mirrors this via
-                // `Process::apply_inbound_seq_trace_token`.
-                let inbound_token = proc.pop_mailbox_token();
+                // where `msgp = erts_msgq_peek_msg(c_p)` is the message AT THE
+                // SAVE POINTER (`erl_proc_sig_queue.h:2302-2306`,
+                // `*c_p->sig_qs.save`), not the queue head. Followed by the
+                // `seq_trace_clock` / `seq_trace_lastcnt` update (lines 195-198),
+                // mirrored via `Process::apply_inbound_seq_trace_token`.
+                let inbound_token = proc.consume_current_message_token();
                 let arrived = inbound_token.clone();
                 if let Some(token) = inbound_token {
                     proc.apply_inbound_seq_trace_token(token);
@@ -27376,6 +27376,139 @@ mod tests {
         panic!(
             "selective receive did not return `go` within 10 resume slots; \
              the scheduler is not resuming through the non-matching messages correctly"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #sr-2 -- Selective receive installs the MATCHED message's seq_trace token
+    //
+    // Gate-1 correctness regression test for the seq_trace token desync bug.
+    //
+    // OTP reference: `remove_message` peeks the matched message at the save
+    // pointer (`msgp = erts_msgq_peek_msg(c_p)` == `*c_p->sig_qs.save`,
+    // `erl_proc_sig_queue.h:2302-2306`) and installs THAT message's token
+    // (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`, `emu/msg_instrs.tab:179`).
+    // The token comes from the message at the save pointer, NEVER the queue head.
+    //
+    // The bug: `op_remove_message` consumed the matched message at the save
+    // pointer (`consume_current`, index K after skipping K non-matching
+    // messages) but popped the token from the FRONT of the parallel token queue
+    // (`pop_mailbox_token` == index 0). For a selective receive that skips
+    // K >= 1 messages this installs message 0's token onto the receiver instead
+    // of the matched message K's -- a real, BEAM-observable desync via seq_trace.
+    //
+    // Repro: pre-load the mailbox with K non-matching integers (each carrying a
+    // DISTINCT seq_trace token) followed by the atom `go` (carrying its own
+    // distinct token). Run the `selective_receive_go_module` selective receive,
+    // which skips the K integers and matches `go`. After `RemoveMessage` the
+    // receiver's installed token MUST carry `go`'s label, not message 0's.
+    //
+    // The label survives `apply_inbound_seq_trace_token` unchanged (only the
+    // serial counters are rewritten), so the label is an unambiguous witness for
+    // WHICH message's token was installed.
+    #[test]
+    fn selective_receive_installs_matched_message_seq_trace_token() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SeqTraceToken, SpawnOpts};
+        use std::sync::Arc;
+
+        // Number of non-matching messages the selective receive skips. K >= 1 is
+        // what exposes the desync (K == 0 is a front match and the old code was
+        // accidentally correct there).
+        const SKIPPED: i64 = 3;
+        // Distinct label sentinels so the assertion pins WHICH token installed.
+        const SKIPPED_LABEL_BASE: i64 = 10;
+        const GO_LABEL: i64 = 999;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = selective_receive_go_module(&atom_table);
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let go = atom_table.intern("go").unwrap();
+
+        // Pre-load: SKIPPED non-matching integers, each with a distinct token
+        // (labels 10, 11, 12), then the matching atom `go` with label 999.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            for i in 0..SKIPPED {
+                let token = SeqTraceToken {
+                    label: SKIPPED_LABEL_BASE + i,
+                    recv: true,
+                    ..Default::default()
+                };
+                proc.push_with_token(Term::from(i), Some(token));
+            }
+            let go_token = SeqTraceToken {
+                label: GO_LABEL,
+                recv: true,
+                ..Default::default()
+            };
+            proc.push_with_token(Term::atom_indexed(go), Some(go_token));
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+
+        // Run the selective receive to completion (skips the 3 integers, matches
+        // `go`). The mailbox is small, so a single slot returns `go`.
+        let returned = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx))
+                .run()
+                .expect("selective receive must return, not park/yield")
+        };
+        match returned.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "go" => {}
+            other => panic!("selective receive returned {other:?}, expected atom `go`"),
+        }
+
+        // The core assertion: the installed token must be the MATCHED message's
+        // (`go`, label 999), NOT the front message's (label 10). The buggy
+        // front-pop installs label 10 here.
+        let installed = process_table
+            .get(&caller_erl_pid)
+            .expect("process exists")
+            .flags
+            .seq_trace_token
+            .as_ref()
+            .expect("receiver must have a seq_trace token after the receive");
+        assert_eq!(
+            installed.label, GO_LABEL,
+            "op_remove_message must install the MATCHED message's token (label {GO_LABEL}), \
+             not the front message's token (label {SKIPPED_LABEL_BASE}). A mismatch means the \
+             token queue desynced from the message queue: the message was consumed at the save \
+             pointer (index {SKIPPED}) but the token was popped from the front (index 0). \
+             OTP reads the token from the message at the save pointer \
+             (emu/msg_instrs.tab:179, erl_proc_sig_queue.h:2302)."
+        );
+
+        // The remaining token queue must still be positionally aligned with the
+        // remaining mailbox: the 3 skipped integers (labels 10, 11, 12) and
+        // their tokens both survive, in order.
+        let proc = process_table.get(&caller_erl_pid).expect("process exists");
+        assert_eq!(
+            proc.mailbox.len(),
+            SKIPPED as usize,
+            "3 skipped msgs remain"
+        );
+        assert_eq!(
+            proc.mailbox_tokens.len(),
+            SKIPPED as usize,
+            "token queue must stay the same length as the mailbox after consume"
+        );
+        let remaining_labels: Vec<i64> = proc
+            .mailbox_tokens
+            .iter()
+            .map(|t| t.as_ref().expect("each skipped msg kept its token").label)
+            .collect();
+        assert_eq!(
+            remaining_labels,
+            vec![10, 11, 12],
+            "the surviving tokens must stay positionally aligned with the surviving messages"
         );
     }
 

@@ -238,20 +238,28 @@ Per ADR 0002, layer-5 crates are foundation tier.
   parallel token queue for a path no measured workload hits -- over-
   engineering per the simplicity discipline. Revisit only if a real
   workload surfaces hot deep-prefix selective receive.
-- **Latent seq_trace token desync on selective receive (correctness, not
-  perf -- separate lane).** The interpreter's `op_remove_message` calls
+- **seq_trace token desync on selective receive (RESOLVED -- Gate-1
+  correctness lane).** The interpreter's `op_remove_message` used to call
   `mailbox.consume_current()` (removes the message at `save_ptr`) then
-  `Process::pop_mailbox_token()` (pops the FRONT of the parallel
-  `mailbox_tokens` queue). These align only when `save_ptr == 0`. A
-  selective receive that skips K messages under an active seq_trace token
-  therefore installs the token of message[0] instead of message[save_ptr].
-  seq_trace-only and rarely exercised, but a real divergence from OTP
-  (`emu/msg_instrs.tab:179` reads the token of the *matched* `ErlMessage`).
-  Fix in a focused correctness lane: fold the token into the queue element
-  (`VecDeque<(Term, Option<SeqTraceToken>)>`, which also removes the
-  parallel-queue class entirely) or pop at the save-pointer index. Not a
-  perf change; do not bundle with a Gate-2 mailbox lever. Cross-ref
-  `docs/crates/dreamvm-process.md` (`mailbox_tokens` positional invariant).
+  `Process::pop_mailbox_token()` (popped the FRONT of the parallel
+  `mailbox_tokens` queue). These aligned only when `save_ptr == 0`, so a
+  selective receive that skipped K messages under an active seq_trace token
+  installed the token of message[0] instead of message[save_ptr] -- a real
+  divergence from OTP (`emu/msg_instrs.tab:179` reads the token of the
+  *matched* `ErlMessage`, which `erts_msgq_peek_msg` returns from the save
+  pointer, `erl_proc_sig_queue.h:2302`). **Fix:** replaced
+  `pop_mailbox_token` with `Process::consume_current_message_token()`, which
+  removes the message at `save_ptr` and the token slot at the SAME index in
+  one call -- the two parallel queues can no longer desync. Locked by
+  `selective_receive_installs_matched_message_seq_trace_token` in
+  `dreamvm-interp` (failing-first: front-pop installs label 10, the matched
+  token is label 999). Cross-ref `docs/crates/dreamvm-process.md`
+  (`mailbox_tokens` positional invariant). The "fold the token into the queue
+  element" alternative was weighed and declined: the save-pointer-index
+  removal keeps `roots_mut` / `iter` / `peek_all` and the GC root scan working
+  on a plain `VecDeque<Term>` (folding a token into every element would touch
+  all of those for no observable gain), and it closes the desync class just as
+  completely.
 
 ### v0.3 post-mortem follow-ups (v0.4 pickup)
 

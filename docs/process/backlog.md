@@ -148,15 +148,34 @@ Per `docs/stewardship/scope-and-completeness.md`:
     receive (`mailbox/back_match/1000` ~2.7 us), which gen_server does not
     exercise; the scope doc's standing "hold until profiling shows it
     matters" verdict is reaffirmed (profiling shows it does not).
-    (2) **Latent seq_trace token desync:** `op_remove_message` calls
-    `consume_current()` (removes at `save_ptr`) then `pop_mailbox_token()`
-    (pops the FRONT token) -- aligned only when `save_ptr == 0`. A
-    selective receive that skips K messages under an active seq_trace token
-    pops the wrong token. seq_trace-only, rarely exercised; needs a focused
-    correctness lane (fold the token into the queue element, or pop at
-    `save_ptr`), not a perf change. See
-    `docs/crates/dreamvm-mailbox.md` ("Remove-on-match cost") +
-    `docs/crates/dreamvm-process.md` (mailbox_tokens invariant).
+    (2) **seq_trace token desync on selective receive -- RESOLVED (Gate-1
+    correctness lane, 2026-06-14).** `op_remove_message` consumed the matched
+    message at `save_ptr` but popped the token from the FRONT
+    (`pop_mailbox_token`) -- aligned only when `save_ptr == 0`. A selective
+    receive that skipped K >= 1 messages under an active seq_trace token
+    installed message[0]'s token instead of the matched message[save_ptr]'s, a
+    real divergence from OTP (`emu/msg_instrs.tab:179` reads the token of the
+    message at the save pointer, `erts_msgq_peek_msg` ==
+    `*c_p->sig_qs.save`, `erl_proc_sig_queue.h:2302`). **Fixed** by replacing
+    `pop_mailbox_token` with `Process::consume_current_message_token()`, which
+    removes the message at `save_ptr` and the token slot at the SAME index in
+    one call (the parallel queues can no longer desync). Failing-first proof:
+    `selective_receive_installs_matched_message_seq_trace_token` (dreamvm-interp)
+    -- front-pop installs label 10, the matched-message token is label 999.
+    Green both flip states. See `docs/crates/dreamvm-mailbox.md` +
+    `docs/crates/dreamvm-process.md` (mailbox_tokens lockstep invariant) +
+    `docs/crates/dreamvm-interp.md` ("Selective receive: message + seq_trace
+    token consumed in lockstep").
+    **(3) `op_loop_rec` double mailbox lookup -- RESOLVED (same lane).**
+    `op_loop_rec` did two `ctx.table.get_mut(pid)` HashMap lookups per receive
+    iteration (`peek_current().is_some()` then `peek_current().cloned()`).
+    Collapsed to a single peek-and-branch (`get_mut(pid).and_then(peek_current
+    ().cloned())`, branch on the `Option`). Semantics identical
+    (peek-or-jump-to-`fail`); existing dispatch benches (fib/list_walk) show no
+    codegen regression under the flip. A dedicated loop_rec criterion microbench
+    was not added (net-new fixture/harness scope for a strict one-fewer-lookup
+    simplification); correctness preservation is locked by the existing
+    selective-receive dispatch tests.
 
 - **Per-message `Term::copy_into` immediate fast path -- DONE (2026-06-14,
   `dreamvm-term` lane).** The first half of the redirected ring/gen_server

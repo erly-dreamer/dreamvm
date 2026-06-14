@@ -46,6 +46,22 @@ redefine it.
   shared via `Arc`. See `docs/crates/dreamvm-interp.md` (`ProcessImpl::bif_table`
   / `x_regs`) and `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
+- **mailbox_tokens** (`VecDeque<Option<SeqTraceToken>>`): the per-message
+  seq_trace token, positionally parallel to `mailbox`. **Invariant:** element
+  `mailbox_tokens[i]` is the token of `mailbox[i]`; the two queues stay the same
+  length AND aligned by index. They are pushed together (`push_with_token`) and
+  removed at the SAME index together. The receive path uses
+  `Process::consume_current_message_token()`, which removes the matched message
+  at the mailbox **save pointer** and the token slot at the same index in one
+  call -- so a selective receive that skips K messages installs the token of
+  `mailbox[K]` (the matched message), not `mailbox[0]`. This matches OTP, which
+  reads the token from the message at the save pointer
+  (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)` with
+  `msgp = erts_msgq_peek_msg(c_p)` == `*c_p->sig_qs.save`,
+  `emu/msg_instrs.tab:179` + `erl_proc_sig_queue.h:2302`). The demonitor-flush
+  path (`flush_down_message`) preserves the same alignment by zipping the two
+  queues and re-pushing surviving pairs. Do NOT reintroduce a `pop_front`-based
+  token consume -- that desyncs token and message whenever `save_ptr > 0`.
 - **links** (`BTreeSet<ErlPid>`): bidirectional link set, ascending pid
   order to match C BEAM's `erts_link_tree` (AA-tree) iteration order. Local
   PIDs at v0.2; remote-pid links land with the dist work.

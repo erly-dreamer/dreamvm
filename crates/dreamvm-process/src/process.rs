@@ -1688,11 +1688,13 @@ pub struct Process {
     /// incremented (OTP: `seq_trace_update_serial`), and the updated token
     /// clone is pushed here alongside the message. Otherwise `None` is pushed.
     ///
-    /// **Receive path** (`op_remove_message`): after `mailbox.consume_current()`
-    /// the receiver calls `Process::pop_mailbox_token()` which removes the
-    /// head of this queue. If the result is `Some(token)`, the token is
-    /// installed on the receiver's `flags.seq_trace_token` and its serial
-    /// counters are updated per OTP `remove_message` semantics:
+    /// **Receive path** (`op_remove_message`): the receiver calls
+    /// [`Process::consume_current_message_token`], which removes BOTH the
+    /// matched message (at the mailbox save pointer) and its token slot (at the
+    /// SAME index) so the two queues stay in lockstep even when a selective
+    /// receive skipped K non-matching messages. If the result is `Some(token)`,
+    /// the token is installed on the receiver's `flags.seq_trace_token` and its
+    /// serial counters are updated per OTP `remove_message` semantics:
     /// `serial_prev = token.serial_curr` (i.e. lastcnt = what the sender's
     /// serial was), and `serial_curr` advances if the token's `serial_curr`
     /// exceeds the current `serial_curr`.
@@ -1700,9 +1702,12 @@ pub struct Process {
     /// # Invariant
     ///
     /// `mailbox_tokens.len() == mailbox.len()` at all times where the process
-    /// is at a stable scheduling boundary (not mid-signal-drain). Both queues
-    /// are pushed together in `send_with_token` and popped together when
-    /// `consume_current`/`flush_down_message` remove a message.
+    /// is at a stable scheduling boundary (not mid-signal-drain), AND element
+    /// `mailbox_tokens[i]` is the token of `mailbox[i]` (positional lockstep).
+    /// Both queues are pushed together in `send_with_token` and removed at the
+    /// SAME index together: `consume_current_message_token` (the receive path,
+    /// at the save pointer) and `flush_down_message` (the demonitor-flush path,
+    /// at the matched index).
     ///
     /// # Cross-node
     ///
@@ -2048,20 +2053,53 @@ impl Process {
         self.mailbox_tokens.push_back(token);
     }
 
-    /// Pop the seq_trace token for the next-to-be-consumed mailbox slot.
+    /// Consume the matched message at the save pointer together with its
+    /// seq_trace token, keeping the two parallel queues in lockstep.
     ///
-    /// Must be called immediately after `mailbox.consume_current()` (which
-    /// removes the message at the save pointer). Returns the token that was
-    /// attached to that message, if any.
+    /// This is the receive-path counterpart of [`Process::push_with_token`]:
+    /// it removes the message at the mailbox's *save pointer* (the position a
+    /// selective receive matched at) from `mailbox`, removes the token slot at
+    /// the *same index* from `mailbox_tokens`, and returns that token (if any).
     ///
-    /// If the token queue is shorter than the mailbox (e.g. because messages
-    /// were pushed via the legacy `mailbox.push` path or the queues drifted
-    /// due to a bug), returns `None` defensively.
+    /// # Why an index, not a `pop_front`
     ///
-    /// OTP analogue: reading `ERL_MESSAGE_TOKEN(msgp)` on the matched
-    /// `ErlMessage` in `remove_message` (`emu/msg_instrs.tab:179`).
-    pub fn pop_mailbox_token(&mut self) -> Option<SeqTraceToken> {
-        self.mailbox_tokens.pop_front().flatten()
+    /// A selective receive that skips K non-matching messages leaves the save
+    /// pointer at K, so the matched message is `mailbox[K]`, not the queue head.
+    /// The token queue is positionally parallel to the message queue, so the
+    /// matched message's token is `mailbox_tokens[K]`. Popping the *front*
+    /// (`K == 0` only) would install the head message's token onto the receiver
+    /// instead of the matched message's -- a desync that is observable through
+    /// `seq_trace` whenever K >= 1.
+    ///
+    /// The token slot is therefore read at the save-pointer index *before*
+    /// `consume_current` resets the save pointer to 0, so message and token are
+    /// removed from the same position.
+    ///
+    /// # OTP semantics
+    ///
+    /// OTP's `remove_message` peeks the matched message at the save pointer
+    /// (`msgp = erts_msgq_peek_msg(c_p)` -> `*c_p->sig_qs.save`,
+    /// `erl_proc_sig_queue.h:2302-2306`) and reads the token from *that*
+    /// message (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`,
+    /// `emu/msg_instrs.tab:179`). The token comes from the `ERL_MESSAGE` at the
+    /// save pointer, never from the queue head. DREAM's per-message token lives
+    /// in the parallel `mailbox_tokens` queue rather than inline on the message,
+    /// so "read the token of the matched message" becomes "read the token slot
+    /// at the save-pointer index."
+    ///
+    /// If the token queue is shorter than the save-pointer index (e.g. because
+    /// messages were pushed via the legacy `mailbox.push` path or the queues
+    /// drifted due to a bug), returns `None` defensively.
+    pub fn consume_current_message_token(&mut self) -> Option<SeqTraceToken> {
+        // Capture the save pointer BEFORE consume_current resets it to 0.
+        let save_ptr = self.mailbox.save_ptr();
+        // Remove the message at the save pointer (resets save_ptr to 0).
+        self.mailbox.consume_current();
+        // Remove the token slot at the SAME index so message and token stay in
+        // lockstep. `remove` returns `None` if the index is out of range, which
+        // collapses with the `flatten()` of an empty token slot -- both mean "no
+        // token for this message."
+        self.mailbox_tokens.remove(save_ptr).flatten()
     }
 
     /// Apply a received seq_trace token to this process's own token state.
