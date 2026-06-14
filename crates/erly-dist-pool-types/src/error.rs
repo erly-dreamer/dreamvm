@@ -14,7 +14,7 @@ use crate::types::PeerState;
 /// it needs to (re)connect a peer. The error carries the stringified
 /// underlying detail; consumers needing the typed adapter error keep their
 /// own copy in the closure's environment.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     /// The underlying adapter or network returned an error. The original
     /// typed error is stringified here; the closure environment is the
@@ -28,7 +28,7 @@ pub enum ConnectError {
 // ---------------------------------------------------------------------------
 
 /// Errors returned by pool methods.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
     /// The named peer is not registered with this pool.
     #[error("no such peer: {node}")]

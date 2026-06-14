@@ -346,7 +346,7 @@ impl fmt::Display for PeerDownReason {
 // ---------------------------------------------------------------------------
 
 /// Current lifecycle state of a peer managed by the pool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerState {
     /// Initial connection is in progress (handshake not yet complete).
     Connecting,
@@ -375,7 +375,7 @@ pub enum PeerState {
 }
 
 /// Snapshot of a single peer's state for observability.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSnapshot {
     /// The peer's node name.
     pub node: NodeName,
@@ -419,7 +419,7 @@ pub struct PeerSnapshot {
 /// - `successes`: peers whose closure returned `Ok(R)`.
 /// - `failures`: peers whose closure returned `Err(E)`.
 /// - `skipped`: peers not in `Up` state at start-of-call; closure not invoked.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FanOutResult<R, E> {
     /// Peers for which the closure returned `Ok(R)`.
     pub successes: Vec<(NodeName, R)>,
@@ -459,7 +459,7 @@ impl std::error::Error for FanOutError {
 }
 
 /// Reason a peer was skipped during `Pool::fan_out`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     /// Initial connection is in progress.
     Connecting,
@@ -499,11 +499,47 @@ pub enum SkipReason {
 /// completion (no timeout). `joined` holds peers that completed without
 /// a task panic; `abandoned` holds peers whose tokio task panicked
 /// (i.e. `JoinHandle::await` returned a `JoinError`).
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownResult {
     /// Peers whose workers completed cleanly.
     pub joined: Vec<NodeName>,
     /// Peers whose workers did not complete cleanly (timeout elapsed for
     /// blocking; task panic for tokio).
     pub abandoned: Vec<NodeName>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str) -> NodeName {
+        NodeName::parse(name).expect("valid node name")
+    }
+
+    #[test]
+    fn fan_out_result_supports_structural_equality() {
+        let n = node("a@localhost");
+        let left = FanOutResult {
+            successes: vec![(n.clone(), 1u32)],
+            failures: vec![(n.clone(), "failed")],
+            skipped: vec![(n.clone(), SkipReason::Connecting)],
+        };
+        let right = FanOutResult {
+            successes: vec![(n.clone(), 1u32)],
+            failures: vec![(n.clone(), "failed")],
+            skipped: vec![(n, SkipReason::Connecting)],
+        };
+
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn shutdown_result_supports_clone_and_structural_equality() {
+        let result = ShutdownResult {
+            joined: vec![node("joined@localhost")],
+            abandoned: vec![node("abandoned@localhost")],
+        };
+
+        assert_eq!(result.clone(), result);
+    }
 }
