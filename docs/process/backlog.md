@@ -158,50 +158,6 @@ remaining work items.
 
 ## Distribution
 
-- **In-process EPMD test harness -- DONE (harness half).** The
-  `dreamvm-test-epmd` `EpmdGuard` now binds the erly-owned in-process
-  EPMD daemon (`erly_epmd_host_tokio::EpmdHost`) on an ephemeral loopback
-  port instead of shelling out to the external OTP `epmd` binary. The
-  external-binary dependency, the `otp_command` builder, the
-  pick-and-bind race gate, and the `epmd_available()` self-skip are
-  removed; the ~27 dist/node acceptor tests that previously skipped when
-  `epmd` was absent are un-gated and now always run. Round-trip coverage
-  (`tests/in_process_roundtrip.rs`) proves the daemon answers
-  `ALIVE2_REQ` + `NAMES_REQ` + `PORT_PLEASE2_REQ` and unregisters on
-  connection close, with no OTP binary. **Production embed -- DONE
-  (CB-5).** The production `dreamvm-cli daemon` now self-hosts EPMD: in
-  standard (non-bypass) mode it binds `erly_epmd_host_tokio::EpmdHost`
-  on the configured EPMD address (default `127.0.0.1:4369`), serves it
-  for the daemon lifetime on the daemon's own runtime, and shuts it down
-  cleanly on teardown -- then registers itself against it via the
-  unchanged `EpmdClient` lifecycle. A `--epmd-mode auto|embedded|external`
-  toggle (`[dist] epmd_mode` / `DREAM_EPMD_MODE`; default `auto`) mirrors
-  OTP `erl`'s first-node-starts-epmd behaviour: `auto` embeds when no
-  external EPMD answers the address, else uses the running one. The
-  `ERL_DIST_PORT` bypass path is untouched (no EPMD), and `--epmd-mode
-  external` keeps the historical require-an-external-epmd contract.
-  `dreamvm doctor`'s `check_epmd` reports "external reachable OR DREAM
-  embeds its own on boot". Coverage:
-  `crates/dreamvm-cli/tests/embedded_epmd.rs` boots the real daemon
-  binary with NO external epmd and asserts discoverability via the real
-  EPMD wire (PORT_PLEASE2 + NAMES with `erly_epmd_tokio::EpmdClient`),
-  plus the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd
-  guards.
-- **Dist fragmentation wire-format defect -- FIXED (erly + DREAM
-  consumer).** The 64 KiB+ frag path nested a spurious `131 'D'`
-  dist-header inside the FRAG_HEADER (a silent BEAM-divergence, ADR
-  0008: a C BEAM peer logged `got a corrupted distribution header` and
-  killed the channel at exactly 65536 bytes). Fixed in erly's shared
-  codec (`erly-erldist::encode_fragmented`/`decode_reassembled` now emit
-  the OTP START frame `131 'E' seq frag | NumberOfAtomCacheRefs ...`
-  with no nested `131 'D'`, proven vs real OTP-29). DREAM consumes it
-  via the path-dep; the wire-format regression
-  (`crates/dreamvm-distribution/tests/dist_fragmentation_wire_format.rs`)
-  is now un-`#[ignore]`'d and green. Residual: run the end-to-end
-  `scripts/perf-dist-throughput.sh` large leg (`PAYLOAD_LARGE >= 65536`)
-  against a live C BEAM peer to confirm the throughput rig completes
-  (needs the live-peer rig; the wire-format correctness is already
-  proven by the regression test + erly's OTP differential).
 - **Distributed-spawn residuals.**
   - **DREAM-as-INITIATOR + true two-DREAM-daemon.** DREAM driving
     `spawn_request/4` as the initiator end to end from inside a running
@@ -273,8 +229,6 @@ remaining work items.
   undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
   The surviving erts_internal divergence (`prim_tty:wcswidth/1`
   arg-shape) is deferred under *NIF-surface sweep residuals* below.
-  `erts_internal:get_creation/0` now returns `undefined` for
-  non-distributed nodes (FIXED).
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
@@ -296,22 +250,6 @@ remaining work items.
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
   Promote when perf bar measures it.
-- **HO BIF differential oracle** for `lists` + `maps` -- DONE (stdlib
-  sweep): expanded 40 -> 98 entries (`ho_bif_oracle.rs` +
-  `ho_bif_oracle_ext.{erl,beam}`). The 58 new entries comprehensively
-  cover the fun-driven surface -- `lists` `flatmap/2`, `mapfoldl/3`,
-  `mapfoldr/3`, `partition/2`, `search/2`, `takewhile/2`,
-  `dropwhile/2`, `splitwith/2` plus `maps` `foreach/2`, `filtermap/2`,
-  `update_with/{3,4}` -- and, for every HO BIF, the stress behaviours
-  where native intercepts most easily diverge: a fun that RAISES
-  (exact OTP class+reason; one entry pins the user fun as the top
-  stack frame), a fun returning the WRONG SHAPE
-  (`{bad_filter,V}` / `{case_clause,V}` / `function_clause` /
-  `{badkey,K}`), the EMPTY case, a LARGE (>=5000) collection that
-  forces preemption/yield mid-fold (trap/resume), and ordering
-  (foldl/foldr, sort/usort stability, mapfoldl/r). All 98 pass the
-  differential vs C BEAM (OTP 29.0.1) -- no divergence surfaced.
-  Re-open only when new fun-driven stdlib BIFs land.
 - `re:` exotic-PCRE2 residue (latent). The engine is now `fancy-regex`
   (DECIDED -- see docs/crates/dreamvm-bif-erlang.md *re: engine
   decision*); lookahead / lookbehind / backreferences / named groups
@@ -381,12 +319,6 @@ OPEN gaps:
 
 - **`erts_internal:spawn_request/4`** -- deferred; promote when a real
   consumer (`peer`/`erpc`/proc_lib) fails an acceptance test.
-- **`binary:decode_hex/1` + `encode_hex/1,2`** -- CLOSED by the
-  bit-binary arc. Pure-Erlang in `stdlib/src/binary.erl` over the
-  `<<Acc/binary-unit:4, N:4>>` bit-syntax construct mechanism; that
-  mechanism is proven end-to-end by `bitstring_badarg.erl` and
-  `binary:encode_hex` is already used by the file_diff_oracle harness.
-  See `docs/design/bit-level-binary-representation.md` Status header.
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
 - **`zlib:deflateParams/3` mid-stream continuity** -- true in-stream
@@ -441,14 +373,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
-- Full `.boot` instruction set coverage -- COMPLETE. DREAM's
-  `BootInstruction` enum + the `erly-boot-script` decoder cover all
-  seven `init:eval_script/2` instructions (`init.erl:1316-1356`);
-  unknown tags raise `UnknownInstruction`, mirroring OTP's
-  `exit({'unexpected command in bootfile', What})`. The old "mnesia +
-  others currently fail" note conflated app-start interp/BIF bugs
-  (setelement/3, caller_y_top, ets:foldl frame -- all fixed, see
-  `mnesia-smoke-investigation.md`) with boot-instruction coverage.
 - Cover-compiled module support.
 
 ## Application / OTP
@@ -499,63 +423,16 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   separately under BIF surface gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
-- **`release_handler` / `relup` / `appup` / rolling upgrade.**
-  ERLY-OWNED scaffolding (`erly-release`). Architecture + ordered chunk
-  sequence decided in
-  `docs/design/release-handling-and-dist-applications.md`. P0-P2 prereqs,
-  E1 erly-prep (`erly-release`), R1 (single-node code-swap BIF parity),
-  R2 (sys-chain round-trip fidelity), and R3 (single-node
-  `release_handler:install_release` end-to-end -- a real
-  `systools:make_relup` relup upgrades a live supervised gen_server
-  v1 -> v2, differential vs C BEAM,
-  `crates/dreamvm/tests/r3_install_release_probe.rs`), and R4
-  (`RELEASES` lifecycle + `make_permanent` / fallback -- the `RELEASES`
-  file write-transition byte differential: the registry transitions
-  `[v2 unpacked, v1 permanent]` -> make_permanent `[v2 permanent, v1
-  old]` -> fallback `[v2 old, v1 permanent]`, with DREAM's `io_lib` `~tp`
-  output byte-identical to C BEAM at each step,
-  `crates/dreamvm/tests/r4_releases_lifecycle_probe.rs`) are LANDED;
-  **R5a (distributed-app boot-time placement) is LANDED** -- `dreamvm_dist_ac`
-  implements the simplified `dist_take_control` / `find_start_node` rule
-  through the real AC `.beam` (controlled-app load + start round-trips, no
-  Rust AC hook), proven both branches in
-  `crates/dreamvm/tests/r5_dist_app_placement_probe.rs`. **R5b (the
-  2-daemon differential) is also LANDED** -- the daemon boot path now
-  defers `{distributed,...}` apps past the `sync_nodes` barrier and starts
-  them on the elected primary only; a `dreamvm-cli cluster app-status` RPC
-  probe + the 2-live-daemon
-  `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` assert
-  `r5_dist_app` running on n1 / loaded on n2, byte-identical to the committed
-  C BEAM oracle (`fixtures/r5b/placement.oracle`). **R6 (distributed-app
-  failover + takeover) is also LANDED** -- `dreamvm_dist_ac` re-elects over the
-  surviving nodes on `{nodedown, Node}` (R6a) and hands the app back to a
-  returning higher-priority node on `{nodeup, Node}` (R6b); proven by the
-  multi-daemon kill/restart differential
-  `crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs` against the committed
-  C BEAM oracle `fixtures/r6/failover.oracle`. **R7 (the NodeSubstrate
-  conformance assertion) is ALSO LANDED -- the whole R-series (R1-R7) is now
-  COMPLETE; the release-handling arc is closed.**
-- **R7 -- the NodeSubstrate conformance assertion. DONE.** Added
-  `dist_ac_failover_takeover_rides_existing_seam_ops` to the C5 conformance
-  battery (`crates/dreamvm-node-substrate/tests/conformance.rs`): it drives the
-  `dist_ac` placement + failover/takeover membership exchange over the EXISTING
-  `NodeSubstrate` seam ops (the C11 nodeup/nodedown forwarding via
-  `apply_dist_events` into a `monitor_nodes` subscriber + a registered-name AC
-  reply through trait `send`), asserting the OTP-observable outcomes through the
-  real `ProcessTable`. Proves §3.3's "the seam needs no new capability for
-  release handling" claim at the seam level; the dist_ac seam-op subset (four
-  existing mechanisms, none new) is checked in as `DIST_AC_SEAM_OPS` beside the
-  test with a structural assertion guarding against a new-capability op
-  creeping in. Genuine seam-level coverage over R5b/R6 (which prove behaviour
-  vs C BEAM; R7 proves it rides the seam). Detail in
-  `docs/design/release-handling-and-dist-applications.md` (R7).
-  - *Deferred (NOT R7 scope, NOT a seam-capability gap):* the deeper
-    `global:trans`-serialised concurrent multi-app takeover races (rolling
-    upgrade across 3 nodes + net partition + heal). This is a future
-    `global`-host (C10) conformance item -- the `global:trans` cluster-wide
-    serialisation, not a new seam op. §3.3's no-new-capability claim holds
-    regardless; R6's deterministic positional handoff is correct for the
-    single-distributed-app scope and matches C BEAM.
+- **`global:trans`-serialised concurrent multi-app takeover races.** The
+  release-handling R-series (`release_handler` / `relup` / `appup` +
+  distributed-app placement / failover / takeover, R1-R7) is closed; the
+  remaining gap is the deeper rolling upgrade across 3 nodes + net
+  partition + heal that needs cluster-wide `global:trans` serialisation.
+  This is a future `global`-host (C10) conformance item, NOT a
+  NodeSubstrate seam-capability gap (§3.3's no-new-capability claim holds;
+  R6's deterministic positional handoff is correct for the
+  single-distributed-app scope and matches C BEAM). See
+  `docs/design/release-handling-and-dist-applications.md`.
 - **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
@@ -648,44 +525,19 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   typer ~10 GB). **CB-3 next step = the dispatch-loop perf lever** (no
   launcher/code-path/BIF gap remains on the boot path; `mix` launcher DONE);
   then un-ignore `dream_elixir_io_puts_matches_system`.
-  Unblocks `iex -S mix` / `mix test` / `mix release`.
-  **Dispatch lever 1 LANDED (cross-module call resolution O(n)->O(1)):**
-  every `call_ext` / `call_ext_only` / `apply` / `apply_last` resolved its
-  target MFA by an O(functions) linear scan of the target module on EVERY
-  call in -- the dominant per-call cost on large OTP stdlib modules during a
-  boot-time call storm. `DreamModule::resolve_function` (a lazily-built
-  `(name,arity)->entry_ip` `OnceLock` cache) flattens it to a single hash
-  probe; ~10x per-call resolution drop on a 200-function module (166.6 ->
-  16.6 ns, `cargo bench -p dreamvm-interp --bench dispatch -- call_resolution`),
-  win grows with module size. The unconditional per-call `target_module` /
-  `target_function` `AtomIndex` clones were also deferred off the dispatched
-  fast path. Behaviour identical (BEAM-compat; all interp + cross-module
-  oracle suites green). **Re-measured post-win (2026-06-13):** rebar3 version
-  90s -> 12s (~7.5x), Elixir `IO.puts(:ok)` COMPLETES (was OOM at 3G; now
-  11.2s). Both still ~60-80x behind C BEAM. **Next dominant lever: intra-module
-  opcode throughput.** Two profiled sub-levers attacked (2026-06-13):
-  (1) cons-spine clone O(n) -- LANDED: `term_to_vec` now walks the spine by
-  borrow (`view()`) instead of cloning it up front; ~2.4x isolated
-  (10.9 -> 4.5 ns/elem, 10k-element list); behaviour identical, suites green.
-  (2) `eval_operand` bounds check -- CLOSED (kept safe): the safe `.get()`
-  fusion measured ~0% (LLVM already elides the redundant index check) and an
-  `unsafe get_unchecked` cannot meet ADR 0009's >=20% bar, so the check stays.
-  (3) per-opcode `Term::clone` on read-only operands -- LANDED (2026-06-14):
-  a borrow reader `peek_operand -> &Term` replaced the `eval_operand` clone in
-  all type-test / comparison guards, the `select_val` / `select_tuple_arity` /
-  `is_function2` scrutinees, and the element-extract ops (`get_tuple_element` /
-  `get_hd` / `get_tl` / `get_list` -- `get_list` had been cloning the whole
-  list spine before destructuring it). Criterion: list_walk(2000) -22.2%,
-  fib(28) -11.0%, factorial(20) -3.7% (all p<0.05), behaviour identical, suites
-  green. `op_move` / `op_badmatch` / the generic gc_bif fallback kept as-is
-  (genuine moves / owned-arg dispatch).
-  **Remaining:** the 457-arm dispatch `match` + the genuine move/store/construct
-  clones (op_move, put_list, put_tuple) (fib(35): DREAM ~2.9s / C BEAM 0.15s,
-  ~20x raw compute gap). Hot workload is
-  `erl_scan`/`erl_parse` during `.app` file parsing (687KB `erl_parse.beam`);
-  largest single intra-module gap: 0.75s in `erl_scan` between two cross-module
-  dispatch events. See `docs/process/rebar3-empirical-investigation.md`
-  POST-O(1)-WIN section for the full profile + landed sub-levers.
+  Unblocks `iex -S mix` / `mix test` / `mix release`. The dispatch lever
+  is THE shared wall for the whole compat-tool tier (rebar3, Elixir/iex,
+  typer/dialyzer all hit the same cliff). Several sub-levers have already
+  landed (cross-module call resolution O(n)->O(1) cache; cons-spine
+  borrow-walk; per-opcode read-only-operand borrow reader -- detail +
+  measurements in `docs/process/rebar3-empirical-investigation.md`
+  POST-O(1)-WIN section), bringing rebar3 `version` 90s -> 12s and making
+  Elixir `IO.puts(:ok)` complete (was OOM). **Remaining:** the 457-arm
+  dispatch `match` + the genuine move/store/construct clones (op_move,
+  put_list, put_tuple); fib(35) DREAM ~2.9s / C BEAM 0.15s (~20x raw
+  compute gap). Hot workload is `erl_scan`/`erl_parse` during `.app` file
+  parsing (687KB `erl_parse.beam`); largest single intra-module gap: 0.75s
+  in `erl_scan` between two cross-module dispatch events.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity
@@ -821,17 +673,13 @@ Items the design deliberately does NOT own (kept here):
   user_drv/group stack rides the interactive-shell arc in plan.md.
   Largest daily-ops pain.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
-  `os_mon` native backend (cpu_sup/memsup/disksup over /proc + statvfs)
-  AND the `:os_mon` application no-op are LANDED and CLOSED (O-1..O-6;
-  see `docs/design/os-mon.md`). `application:ensure_all_started(os_mon)`
-  succeeds and the exact LiveDashboard `os_mon_callback/0` MFA sequence
-  returns real data -- proven end-to-end through the VM dispatch surface
-  by `crates/dreamvm/tests/os_mon_callback_probe.rs`. The only residual
-  is a full Phoenix LiveDashboard *web boot* that drives the OS-data page
-  over HTTP and asserts the rendered metrics -- an acceptance-harness item
-  (heavy + flaky, belongs with the cluster/Phoenix acceptance suite), not
-  an os_mon-backend gap. Candidate when the acceptance harness grows a
-  LiveDashboard page-render probe.
+  `os_mon` native backend + the `:os_mon` application no-op are closed
+  (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data
+  end-to-end). The residual is a full Phoenix LiveDashboard *web boot*
+  that drives the OS-data page over HTTP and asserts the rendered metrics
+  -- an acceptance-harness item (heavy + flaky, belongs with the
+  cluster/Phoenix acceptance suite), not an os_mon-backend gap. Candidate
+  when the acceptance harness grows a LiveDashboard page-render probe.
 
 ## Daemon lifecycle + systemd
 
@@ -1323,26 +1171,12 @@ direction already settled.
   over the entire committed input set (matching `gen-asn1-oracle`), with the
   `curated = true` + `curated_reason` carve-out from ADR 0008's
   Amendments for genuinely-non-reproducible entries.
-  - DONE: `gen-exception-oracle` is a full regenerator -- drives
-    `erl -noshell` try/catch over all 10 scenarios and rewrites
-    `exception_oracle.toml` from OTP's exact `~p` output (byte-stable
-    verify wired into `gen-all-oracles`). The `curated` carve-out
-    mechanism is implemented in `crates/xtask/src/oracle/exception.rs`
-    (the `Scenario.curated` field) and was the template for the rest.
-  - DONE: `gen-bif-oracle` is a full regenerator -- drives
-    `apply(erlang, 'F', [Args])` per entry and authors every
-    `expected_value` (cross-checks the exception class) from OTP. The
-    `oracle_tag` process BIFs (self/spawn/link/monitor/send/exit/...) are
-    the curated carve-out (non-deterministic pids/refs, DREAM-placeholder
-    args; read through verbatim). 92 entries; verify-only in the sweep.
-  - DONE: `gen-interp-oracle` is a full regenerator -- loads each committed
-    `.beam` fixture (`erl -noshell -pa <fixtures>`) and evaluates
-    `Fixture:Function(Args)`, authoring every `expected_value` /
-    `expected_reason` from OTP's actual output on the actual committed
-    bytecode. 210 entries across 26 fixtures; verify-only in the sweep.
-    Both bif + interp render canonical numeric notation via a shared
-    `compile_term_formatter` (`dream_oracle_fmt:fmt/1`) so binaries /
-    lists are byte-stable + UTF-8-safe (plain `~p` mangles >127 bytes).
+  - The `gen-exception-oracle` / `gen-bif-oracle` / `gen-interp-oracle`
+    full regenerators have landed (the `curated = true` carve-out
+    mechanism in `crates/xtask/src/oracle/exception.rs` is the template
+    the remaining generators follow; the shared `compile_term_formatter`
+    / `dream_oracle_fmt:fmt/1` keeps numeric / binary notation byte-stable
+    + UTF-8-safe). They are verify-only in `gen-all-oracles`.
   - REMAINING: the spot-check generators (crypto, lists, maps, zlib,
     counters, process, mailbox, gc, persistent_term, code_server, ets,
     pg, application, logger). Retro-tag the existing jiffy / distribution
@@ -1545,10 +1379,19 @@ client (msgs/sec, RTT p50/p95/p99) against a C-BEAM `erl` responder,
 with a C-BEAM `erl` rpc loop as the baseline -- the ratio is the
 Class-3 bar verdict (small leg measured ~1.15x, within 1.5x). It feeds
 the dist arm of the JIT-Tier-2 evidence + the Class-3 regression gate.
-Two findings it surfaced: the outbound-fragmentation 64 KiB defect (see
-`## Distribution`) and the bare-daemon-runs-no-rex responder bound (both
-recorded in `docs/design/remaining-perf-rigs.md` Section 1.7). The
-remaining perf-rig work that still gates CONTINGENT triggers:
+Two findings it surfaced: the outbound-fragmentation 64 KiB defect (now
+fixed in erly's shared codec + proven green by
+`crates/dreamvm-distribution/tests/dist_fragmentation_wire_format.rs`)
+and the bare-daemon-runs-no-rex responder bound (both recorded in
+`docs/design/remaining-perf-rigs.md` Section 1.7). The remaining
+perf-rig work that still gates CONTINGENT triggers:
+
+- **Dist-throughput large leg vs live C BEAM** -- run
+  `scripts/perf-dist-throughput.sh` with `PAYLOAD_LARGE >= 65536`
+  against a live C BEAM peer to confirm the throughput rig completes
+  across the fragmentation boundary end-to-end (the wire-format
+  correctness is already proven by the regression test + erly's OTP
+  differential; this is the live-peer-rig leg).
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar. Specified in
