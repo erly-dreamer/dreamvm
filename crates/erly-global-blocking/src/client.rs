@@ -89,10 +89,12 @@ impl<A: Adapter> GlobalClient<A> {
 
     /// Query `global:registered_names()`.
     ///
-    /// Returns the list of all globally-registered names in the cluster.
-    /// Names are arbitrary `Term` values per the OTP type definition
-    /// (`Name :: term()`). Order is whatever OTP's ETS table-scan returns;
-    /// sort at the call site if a stable ordering is needed.
+    /// Returns the globally-registered names visible in the connected node's
+    /// local `global` replica. Names from a disconnected partition are not
+    /// visible until OTP's `global` tables converge again. Names are arbitrary
+    /// `Term` values per the OTP type definition (`Name :: term()`). Order is
+    /// whatever OTP's ETS table-scan returns; sort at the call site if a stable
+    /// ordering is needed.
     ///
     /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
     /// lines 531-535.
