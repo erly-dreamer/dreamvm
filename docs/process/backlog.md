@@ -109,9 +109,22 @@ remaining work items.
   allocate-path trigger.** Best landed with GC reduction charging; not
   required for correctness because the young generation is a
   grow-on-demand `Vec`.
-- **Live-tagged x_reg root subset.** The GC root set still includes
-  all 1024 x_regs; OTP narrows to the `live` operand only.
-  Over-conserves binaries in dead registers.
+- **Live-tagged x_reg root subset (flip-OFF default only).** The
+  flip-OFF default GC root set still includes all 1024 x_regs; OTP
+  narrows to the `live` operand only. Over-conserves binaries in dead
+  registers. The flip path (`unsafe-arena`) is DONE -- C12's
+  `resume_live_x_extent` narrows to the resume op's live bound
+  (c4-copying-collector.md 9.11.15); porting the same model to the
+  flip-OFF default is low-priority (snapshot model is correct either way).
+- **C4 default-ON blocker: flip dispatch/term codegen regression (fib /
+  factorial no-GC fast path).** Enabling `unsafe-arena` regresses
+  fib/factorial-shaped fixnum/bignum recursion ~20-31% even with NO GC
+  (`Vm::call` path, no scheduler/rootset) -- a flip-wide LLVM
+  optimisation perturbation of `Dispatcher::run`, NOT the rootset (C12
+  proved the precise rootset moves fib 0%). This is the SOLE remaining
+  C4 default-ON gate. Needs a profiler-driven codegen study (inlining /
+  `#[cold]` on the boxed term arms / isolating the immediate fast path).
+  See c4-copying-collector.md 9.11.15.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

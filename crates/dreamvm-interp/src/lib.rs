@@ -4840,6 +4840,79 @@ pub type Process = ProcessImpl<LatencyPolicy>;
 /// X-register file size. 1024 slots matches BEAM's register count.
 pub const X_REG_COUNT: usize = 1024;
 
+/// The precise live-X-register bound implied by a *resume* opcode -- the op the
+/// process is ABOUT to run when a reduction-exhaustion yield surrenders the slot.
+///
+/// This is the exact-rootset half of the C4 copying collector (design section
+/// 9.10.1 / 9.11.15): the slot-boundary GC must scan only the X registers that
+/// are live at the collection point, matching OTP's `setup_rootset`, which
+/// roots `objv[0..p->arity)` -- and OTP sets `p->arity` at the context switch
+/// from the MFA the process is about to enter (`process_main.cpp`'s
+/// `context_switch`: `c_p->arity = mfa->arity`). DREAM's reduction-exhaustion
+/// yield is that context switch: it fires BEFORE dispatching the op at
+/// `resume_ip`, so the live X set is whatever that op reads.
+///
+/// The bound is sound ONLY because it comes from the NEXT op, never a stale
+/// recorded hint. The earlier `gc_live_hint` approach failed under the trace
+/// (9.10.1) precisely because the recorded hint was from a PAST op: the process
+/// may have laid live values into higher registers since. The resume op cannot
+/// be stale -- it has not run yet, and the BEAM calling convention guarantees
+/// the registers it does not name are dead:
+///
+/// - At a `call`-family op the args occupy `X[0..arity)`; anything the caller
+///   still needs across the call was spilled to a Y-slot by the preceding
+///   `allocate`. So `arity` is the exact live X count (OTP's `p->arity`).
+/// - `call_fun` carries the fun term in `X[arity]`, so the bound is `arity+1`.
+///   `call_fun2` names the fun register explicitly, so the bound covers both the
+///   args and that register.
+/// - `apply`/`apply_last` carry M in `X[arity]` and F in `X[arity+1]`, so the
+///   bound is `arity+2`.
+/// - `allocate`/`test_heap`/`gc_bif{1,2,3}` carry an explicit `live` operand --
+///   the compiler's at-this-program-point live annotation, which is exactly the
+///   number OTP's `garbage_collect` is handed when GC fires AT that op.
+///
+/// Returns `None` for every other op: there is no compiler-guaranteed live
+/// bound to read, so the caller falls back to the conservative full-register
+/// scan -- over-tracing dead slots but never dropping a live root (the C6
+/// soundness invariant). The narrowing cuts the per-GC root-Vec build+scan to
+/// the live handful; measured ~19% off sieve N=5000 under the flip on the
+/// GC-heavy scheduler path. (It does NOT move fib: fib allocates no cons, so its
+/// young heap stays empty and the slot-boundary GC never fires -- its regression
+/// is a flip-wide dispatch codegen cost on the no-GC path, not the rootset.
+/// See design 9.11.15.)
+#[inline]
+pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
+    let x_index_plus_one = |r: &Register| match r {
+        Register::X(i) => *i as usize + 1,
+        Register::Y(_) => 0,
+    };
+    let bound = match op {
+        Instruction::Call { arity, .. }
+        | Instruction::CallOnly { arity, .. }
+        | Instruction::CallExt { arity, .. }
+        | Instruction::CallExtOnly { arity, .. } => *arity as usize,
+        // The fun term lives in X[arity]; the args occupy X[0..arity).
+        Instruction::CallFun { arity } => *arity as usize + 1,
+        // The args occupy X[0..arity); the fun is in `fun_reg` (named explicitly,
+        // read by `op_call_fun2` via `eval_register`), which can sit anywhere, so
+        // the bound covers both. (A `Y` fun_reg contributes 0 -- the Y stack is
+        // rooted separately.)
+        Instruction::CallFun2 { arity, fun_reg } => {
+            (*arity as usize).max(x_index_plus_one(fun_reg))
+        }
+        // M in X[arity], F in X[arity+1], args in X[0..arity).
+        Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => *arity as usize + 2,
+        // Explicit `live` operand: the compiler's live-X annotation at this op.
+        Instruction::Allocate { live, .. } => *live as usize,
+        Instruction::TestHeap { live, .. }
+        | Instruction::GcBif1 { live, .. }
+        | Instruction::GcBif2 { live, .. }
+        | Instruction::GcBif3 { live, .. } => *live as usize,
+        _ => return None,
+    };
+    Some(bound.min(X_REG_COUNT))
+}
+
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Create a new process with zeroed registers and a fresh reduction budget.
     ///
@@ -27737,6 +27810,135 @@ mod tests {
             process.take_gc_live_hint(),
             Some(2),
             "test_heap must record its `live` operand"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // resume_live_x_extent: the precise exact-rootset bound from the resume op
+    //
+    // This is the OTP `p->arity`-at-context-switch model (design 9.10.1 /
+    // 9.11.15). The slot-boundary GC, under the copying-collector flip, narrows
+    // the X-register rootset to exactly the registers the NEXT op (the resume
+    // op at a reduction-exhaustion yield) reads. These tests pin the bound for
+    // each op shape; the end-to-end soundness under real GC pressure is the
+    // `cargo test -p dreamvm --features unsafe-arena` differential (54/54,
+    // poison-clean).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resume_live_x_extent_call_is_arity() {
+        // At a `call`, the live X set is exactly the args X[0..arity) -- OTP's
+        // `p->arity`. Anything the caller needs across the call is in a Y-slot.
+        assert_eq!(
+            resume_live_x_extent(&Instruction::Call {
+                arity: 2,
+                label: Label::NO_FAIL,
+            }),
+            Some(2)
+        );
+        assert_eq!(
+            resume_live_x_extent(&Instruction::CallOnly {
+                arity: 3,
+                label: Label::NO_FAIL,
+            }),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_call_fun_includes_the_fun_register() {
+        // call_fun carries the fun term in X[arity], so the live bound is
+        // arity+1 -- dropping X[arity] would reclaim the fun under the trace.
+        assert_eq!(
+            resume_live_x_extent(&Instruction::CallFun { arity: 2 }),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_call_fun2_covers_args_and_fun_reg() {
+        // The args are X[0..arity); the fun register is named explicitly and can
+        // sit above arity, so the bound must cover whichever is higher.
+        assert_eq!(
+            resume_live_x_extent(&Instruction::CallFun2 {
+                arity: 1,
+                fun_reg: Register::X(4),
+            }),
+            Some(5)
+        );
+        // A fun register below arity does not shrink the args bound (X[0..3)).
+        assert_eq!(
+            resume_live_x_extent(&Instruction::CallFun2 {
+                arity: 3,
+                fun_reg: Register::X(0),
+            }),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_apply_includes_module_and_function() {
+        // apply: args X[0..arity), M in X[arity], F in X[arity+1] -> arity+2.
+        assert_eq!(
+            resume_live_x_extent(&Instruction::Apply { arity: 2 }),
+            Some(4)
+        );
+        assert_eq!(
+            resume_live_x_extent(&Instruction::ApplyLast {
+                arity: 1,
+                dealloc: 2,
+            }),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_live_bearing_ops_use_their_live_operand() {
+        assert_eq!(
+            resume_live_x_extent(&Instruction::Allocate {
+                stack_need: 4,
+                live: 6,
+            }),
+            Some(6)
+        );
+        assert_eq!(
+            resume_live_x_extent(&Instruction::TestHeap {
+                heap_need: 8,
+                live: 5,
+            }),
+            Some(5)
+        );
+        assert_eq!(
+            resume_live_x_extent(&Instruction::GcBif1 {
+                fail: Label::NO_FAIL,
+                live: 2,
+                bif: BifTable::new().lookup("erlang", "abs", 1).unwrap(),
+                a: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            }),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_unknown_op_is_none() {
+        // An op with no compiler-guaranteed live bound falls back to the
+        // conservative full-register scan (None). `Return` is the canonical
+        // case: its live X set (X[0]) is implicit, not operand-carried.
+        assert_eq!(resume_live_x_extent(&Instruction::Return), None);
+        assert_eq!(
+            resume_live_x_extent(&Instruction::Deallocate { n: 1 }),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_live_x_extent_clamps_to_register_file() {
+        // A bound that exceeds the register file clamps so the GC never reads
+        // past the end of x_regs (mirrors `record_gc_live`).
+        assert_eq!(
+            resume_live_x_extent(&Instruction::Apply { arity: 2000 }),
+            Some(X_REG_COUNT)
         );
     }
 }

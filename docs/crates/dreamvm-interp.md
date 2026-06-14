@@ -705,6 +705,31 @@ green (zero behaviour change).
   bypasses this clone on the fib/sieve arithmetic hot path. Borrowing here would
   need a `&[&Term]` dispatch ABI for an unclear win; not the lever.
 
+### Precise GC rootset from the resume op -- `resume_live_x_extent` (landed, C12)
+
+The copying-collector flip (`unsafe-arena`) needs the slot-boundary GC to root
+only the X registers that are LIVE at the collection point -- OTP's
+`setup_rootset` over `objv[0..p->arity)` -- not the conservative full 1024-slot
+file (which the C6/C9 correctness arc rooted to avoid a UAF). The recorded
+`gc_live_hint` cannot supply that bound: it is from a PAST gc_bif/allocate op, so
+under the trace it is stale (the process may have written live values into higher
+registers since), which is exactly the use-after-free 9.10.1 hit.
+
+The fix is a free function **`resume_live_x_extent(op: &Instruction) ->
+Option<usize>`**. The scheduler calls it at a reduction-exhaustion yield with the
+RESUME op (the op at `process.ip` that has not yet run). That op is never stale,
+and the BEAM calling convention guarantees the registers it does not name are
+dead, so its live-X bound is sound: `call`-family -> `arity` (OTP's
+`p->arity`-at-context-switch); `call_fun` -> `arity+1`; `apply` -> `arity+2`;
+`allocate`/`test_heap`/`gc_bif{1,2,3}` -> their `live` operand; every other op ->
+`None` (the scheduler falls back to the conservative full scan). Verified against
+`erts/emulator/beam/jit/x86/process_main.cpp` (`context_switch: c_p->arity =
+mfa->arity`) and `erl_gc.c:setup_rootset`. Sound under the flip (54/54 +
+poison-clean); ~19% off sieve N=5000 on the GC-heavy scheduler path. Pinned by
+`resume_live_x_extent_*` unit tests. See c4-copying-collector.md 9.11.15 -- which
+also records that this does NOT close the fib regression (fib never GCs; the fib
+cost is a flip-wide dispatch codegen effect, a separate blocker).
+
 ## Test strategy
 
 - **Real fixtures:** the bytecode-execution tests run committed `.beam`

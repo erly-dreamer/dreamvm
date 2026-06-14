@@ -1195,35 +1195,61 @@ impl Scheduler {
             // `crate::gc_x_root_extent`. When the hint is None (fresh process,
             // slot of non-GC-bearing ops, post-exception unwind), the helper
             // falls back to the conservative full 1024-slot scan.
+            // Did this slot end on a reduction-exhaustion yield? Only then is
+            // `task.interp.ip` the resume op whose live-X bound is sound (the
+            // OTP context-switch invariant -- see `resume_live_x_extent`). A
+            // terminal return / park / trap leaves the register file in a state
+            // the resume-op bound does not describe, so those take the
+            // conservative full scan. Flip-OFF ignores this entirely.
+            #[cfg(feature = "unsafe-arena")]
+            let slot_yielded = matches!(result, Err(InterpError::Yielded { .. }));
+
             let x_root_extent: usize = self
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
                     let live_hint = task.interp.take_gc_live_hint();
-                    // C4 copying-collector flip (9.10 gap 1): under the trace the
-                    // live-hint narrowing is UNSOUND. DREAM fires GC at the SLOT
-                    // BOUNDARY (reduction exhaustion), not at the gc_bif/test_heap
-                    // that set the hint -- so the hint is stale: the process may
-                    // have moved live values into registers ABOVE `live` since the
-                    // last hint-bearing op. Under structural `=:=` an excluded-but-
-                    // live register was harmless (the term still compared equal to
-                    // some other root, or simply was not freed -- RAII owned it).
-                    // Under the Cheney trace, an excluded live register is a
-                    // use-after-free: its young cells are bulk-reclaimed and the
-                    // dangling word reads a reused slab (the `0b100` reserved-tag
-                    // `classify` panic the ETS-options / boot paths hit). So under
-                    // the flip we conservatively root the FULL register file -- the
-                    // hint is still drained (state stays clean) but ignored. This
-                    // over-conserves a dead-register binary vs. OTP's exact-`live`
-                    // scan (a minor `process_info(Pid, binary)` divergence), which
-                    // is the correct trade against a silent UAF; a precise
-                    // at-the-gc-op collection is the follow-on (design section 5).
+                    // C4 copying-collector flip (design 9.10.1 / 9.11.15): the
+                    // PRECISE exact-rootset model. The recorded `gc_live_hint` is
+                    // STALE under the trace (it is from a PAST gc_bif/allocate; the
+                    // process may have laid live values into higher registers since
+                    // -- a use-after-free if rooted as the live bound, the 9.10.1
+                    // failure). The sound source is the NEXT op: at a
+                    // reduction-exhaustion yield DREAM has not yet run the op at
+                    // `task.interp.ip`, and the BEAM calling convention guarantees
+                    // the registers that op does not name are dead. So under the
+                    // flip the effective hint is `resume_live_x_extent(resume_op)`
+                    // -- OTP's `p->arity`-at-context-switch -- when that op carries a
+                    // bound, and `None` (conservative full scan) otherwise. The
+                    // recorded hint is still drained (state hygiene) but never used
+                    // as the bound under the flip. This cuts the per-GC root-Vec
+                    // build+scan from the full 1024 X-slots to the live handful --
+                    // ~19% off sieve N=5000 on the GC-heavy scheduler path (9.11.15)
+                    // -- while keeping the C6/C9/C10/C11 escapes covered: a dropped
+                    // register is provably dead (54/54 + poison-clean). NB it does
+                    // NOT move fib: fib never GCs (no cons -> empty young -> this
+                    // block's collection never fires), so its regression is
+                    // elsewhere (a flip-wide dispatch codegen cost on the no-GC
+                    // path, 9.11.15).
                     #[cfg(feature = "unsafe-arena")]
-                    let live_hint = {
+                    let effective_hint: Option<u16> = {
                         let _ = live_hint;
-                        None
+                        slot_yielded
+                            .then(|| {
+                                task.interp
+                                    .dispatch_module
+                                    .as_deref()
+                                    .unwrap_or(&*task.module)
+                                    .instructions
+                                    .get(task.interp.ip)
+                                    .and_then(dreamvm_interp::resume_live_x_extent)
+                            })
+                            .flatten()
+                            .map(|e| e as u16)
                     };
-                    crate::gc_x_root_extent(live_hint, task.interp.x_regs.len())
+                    #[cfg(not(feature = "unsafe-arena"))]
+                    let effective_hint = live_hint;
+                    crate::gc_x_root_extent(effective_hint, task.interp.x_regs.len())
                 })
                 .unwrap_or(0);
 

@@ -98,17 +98,28 @@ R-series sequencing:
    N=1000 ~28x; ring flat (-2%). ADR-0009 >=20% met with enormous headroom.
 
    **The SOLE remaining default-ON blocker is a PERF regression, not a
-   correctness bug: fib (call-bound, no-cons fixnum recursion) regresses ~28%
-   under the flip.** fib's path is untouched by C11; this is a PRE-EXISTING flip
-   cost -- the C6/9.10.1 conservative full-register-file + full-y-stack rootset
-   plus the per-slot-return off-heap escape-detach, both paid on every one of
-   fib's ~29M calls though it allocates nothing. Per the arc's discipline (ship
-   the measured fix; do not force a default-ON that fails a stated perf gate),
-   the flip ships behind `unsafe-arena` (default OFF). **Next: the 9.10.1
-   follow-on -- a precise at-the-gc-op collection honouring the `live` hint (OTP's
-   exact-rootset model) that removes the conservative full-rootset cost and
-   closes the fib gap, then flip default-ON.** This is now the only thing between
-   C4 and the ~96x/~28x v0.6 GC-spine perf milestone shipping default-ON.
+   correctness bug: fib (call-bound, no-cons fixnum recursion) regresses
+   ~20-31% under the flip.** C12 (`docs/design/c4-copying-collector.md` 9.11.15)
+   BUILT the precise exact-rootset model -- the 9.10.1 follow-on prescribed as the
+   fib fix (`dreamvm_interp::resume_live_x_extent`: the slot-boundary GC reads the
+   live-X bound from the resume op, OTP's `p->arity`-at-context-switch, never the
+   stale recorded hint). It is sound (54/54 + poison-clean) and a real ~19% win on
+   the GC-heavy scheduler path (sieve N=5000 33.9 -> 27.4ms under the flip). **BUT
+   measurement REFUTES the diagnosis: the precise rootset moves fib by 0%.** fib
+   never GCs (no cons -> empty young -> GC never fires), so the rootset is gathered
+   but never used; and the criterion fib bench runs `Vm::call` -> the scheduler-
+   free `dispatch_loop`, so it has NO GC/rootset at all yet still regresses 31%.
+   **The fib regression is a flip-wide DISPATCH/TERM CODEGEN cost on the no-GC fast
+   path** (enabling `unsafe-arena` perturbs LLVM's optimisation of the
+   monomorphised `Dispatcher::run` hot loop), NOT the rootset. Per the arc's
+   discipline (ship the measured fix; do not force a default-ON that fails a stated
+   perf gate), C12 ships the precise rootset behind `unsafe-arena` (default OFF).
+   **Next (re-diagnosed blocker): a codegen study of `Dispatcher::run` under the
+   flip** -- profiler-driven (inlining hints on `clone_word`/`drop_word`, `#[cold]`
+   on the boxed arms, or isolating the immediate fast path from the flip's extra
+   term variants). A distinct chunk with its own design -- NOT another rootset
+   pass. This is the only thing between C4 and the ~96x/~28x v0.6 GC-spine perf
+   milestone shipping default-ON.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

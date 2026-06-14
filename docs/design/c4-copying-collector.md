@@ -80,12 +80,15 @@ real and reproduces decisively**: a fresh release OFF-vs-ON criterion measuremen
 (byte-identical output) shows **sieve N=5000 2.24s->23.4ms (~96x)**, N=1000
 44.8ms->1.61ms (~28x); ring flat (-2%). ADR-0009's >=20% is met with enormous
 headroom. **The ONE remaining default-ON blocker is a PERF regression, not a
-correctness bug: fib (call-bound, no-cons) regresses ~28% under the flip -- a
-PRE-EXISTING flip cost (the C6/9.10.1 conservative full-register rootset + the
-per-slot-return off-heap escape-detach), outside the C11 boxed-interior scope and
-untouched by it. Per the arc's discipline -- ship the measured fix, do not force
-a default-ON that fails a stated perf gate -- the flip STAYS default-OFF pending a
-precise at-the-gc-op collection (the 9.10.1 follow-on) that closes the fib gap.**
+correctness bug: fib (call-bound, no-cons) regresses ~20-31% under the flip.
+C12 (9.11.15) BUILT the precise exact-rootset (the 9.10.1 follow-on prescribed as
+the fib fix), proved it sound (54/54 + poison-clean) and a real ~19% GC-path win
+(sieve N=5000), but MEASUREMENT REFUTES the diagnosis: the precise rootset moves
+fib by 0%, because fib never GCs (no cons) and the criterion fib bench never
+reaches the scheduler at all. The fib regression is a flip-wide DISPATCH/TERM
+CODEGEN cost on the no-GC fast path, NOT the rootset. The flip STAYS default-OFF;
+the re-diagnosed blocker is a codegen study of `Dispatcher::run` under the flip
+(9.11.15), a distinct chunk -- not another rootset pass.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -2416,11 +2419,14 @@ that the rootset/escape work does not touch. The shipped VM is byte-identical;
   BIF args" suspect -- `ApplyFunContinuation::term_roots_mut` walks every
   variant's input snapshots / accumulator / fun term / WIP output, OTP's
   NIF-trap-state rootset entry); `pending_pdict_writes`; and `io_opts`. The
-  X-register **live-hint narrowing is disabled under the flip**: DREAM fires GC at
-  the SLOT BOUNDARY, not at the gc_bif/test_heap that set the hint, so a stale
-  hint can exclude a live register -> a trace UAF; the conservative full-register
-  scan (over-conserving a dead-register binary vs. OTP's exact-`live` scan, a
-  minor `process_info(Pid, binary)` divergence) is correct against a silent UAF.
+  X-register **live-hint narrowing was disabled here under the flip** (the
+  recorded `gc_live_hint` is stale -- it is from a PAST gc_bif/test_heap, and
+  DREAM fires GC at the SLOT BOUNDARY, so the hint can exclude a since-written
+  live register -> a trace UAF); the conservative full-register scan was the
+  correct trade against a silent UAF. **RESOLVED in C12 (9.11.15):** the precise
+  exact-rootset reads the live bound from the RESUME op (the next-to-run op at a
+  yield), which is never stale and is OTP's `p->arity`-at-context-switch; it is
+  54/54 + poison-clean and replaces the conservative scan under the flip.
   `Exception::detach_from_arena` also gained the `top_frame_error_info` term it
   was missing.
 - **Escape detach (9.10 gap 2).** The slot's terminating value detaches off-heap
@@ -3515,6 +3521,127 @@ not force a default-ON that fails a stated perf gate -- the flip ships behind
 at-the-gc-op collection (the `live`-hint-honouring rootset OTP uses) that removes
 the conservative full-rootset cost and closes the fib gap. That follow-on is now
 the SOLE blocker; every correctness blocker C2-C11 is closed.
+**[CORRECTED by C12 / 9.11.15:** the precise follow-on was BUILT and proved
+sound, but it does NOT close the fib gap -- fib never GCs, so the rootset is never
+the cost. The fib regression is a flip-wide dispatch/term CODEGEN cost on the
+no-GC path. See 9.11.15.]**
+
+##### 9.11.15 C12 -- the precise exact-rootset model BUILT (the 9.10.1 follow-on); it is OTP-faithful, sound (54/54 + poison-clean), and improves the GC-heavy scheduler path (sieve N=5000 ~19% faster under the flip). BUT it does NOT close the fib regression, because the fib regression is NOT the rootset: it is a flip-wide dispatch/term codegen cost on the NO-GC path. Flip STAYS default-OFF; the fib blocker is RE-DIAGNOSED.
+
+A focused C12 pass (2026-06-14) implemented the precise exact-rootset model that
+9.10.1 deferred and 9.11.14 named as the sole default-ON blocker, then MEASURED
+it rigorously. The model is built, sound, and a real GC-path win -- but the
+measurement OVERTURNS the fib diagnosis the whole arc rested on.
+
+**What was built (OTP's `p->arity`-at-context-switch, design 9.10.1 / section
+2.1).** A new `dreamvm_interp::resume_live_x_extent(op) -> Option<usize>` reads
+the live-X bound from the RESUME op -- the op the process is about to run when a
+reduction-exhaustion yield surrenders the slot -- never from the stale recorded
+`gc_live_hint` (the 9.10.1 staleness hole: that hint is from a PAST gc_bif/
+allocate, so the process may have laid live values into higher registers since).
+The resume op cannot be stale (it has not run yet) and the BEAM calling
+convention guarantees the registers it does not name are dead:
+- `call`/`call_only`/`call_ext`/`call_ext_only{arity}` -> `arity` (OTP's exact
+  `p->arity`: at a context switch the live X set is the callee args X[0..arity);
+  anything live across the call is in a Y-slot, spilled by the preceding
+  `allocate`). Verified against `erts/emulator/beam/jit/x86/process_main.cpp`'s
+  `context_switch` (`c_p->arity = mfa->arity`) and `erl_gc.c`'s `setup_rootset`
+  (roots `objv[0..p->arity)`).
+- `call_fun{arity}` -> `arity+1` (fun in X[arity]); `call_fun2` covers args and
+  the named fun register; `apply`/`apply_last{arity}` -> `arity+2` (M in X[arity],
+  F in X[arity+1]).
+- `allocate`/`test_heap`/`gc_bif{1,2,3}{live}` -> `live` (the compiler's
+  at-this-op live annotation, exactly what OTP's `garbage_collect` is handed when
+  GC fires AT that op).
+- every other op -> `None` -> conservative full-register scan (the C6 invariant:
+  over-trace dead slots, never drop a live root).
+The scheduler's slot-boundary GC (`run_loop/mod.rs`) applies the narrowing ONLY
+when the slot ended on `Err(Yielded)` (the context-switch invariant holds only
+there; terminal return / park / trap keep the conservative scan). The y-stack
+stays conservatively rooted (full `y_stack.len()`, the C6 fix) -- a precise
+y-extent is the riskier C6 territory (latent live slots above `y_top`) and is a
+separate follow-on. Byte-identical flip-OFF (the whole narrowing is
+`#[cfg(feature = "unsafe-arena")]`; flip-OFF keeps the snapshot-model
+`take_gc_live_hint` path).
+
+**Soundness CONFIRMED.** The differential under the flip is **54/54** AND
+poison-clean under `DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1` -- narrowing the
+X rootset to the resume op's live bound drops NO live register (the BEAM
+convention holds for DREAM's lowering; a dropped register is provably dead).
+Seven new unit tests pin the bound per op shape (`resume_live_x_extent_*`).
+
+**The GC-path win is real (release, `dream run`, scheduler path, median).**
+| workload | flip-OFF | flip-ON conservative (9.11.14) | flip-ON precise (C12) |
+|---|---|---|---|
+| sieve N=5000 | 1082ms | 33.9ms (~32x) | **27.4ms (~39x)** |
+| sieve N=2000 | 109.8ms | 9.7ms (~11x) | 9.6ms (~11x) |
+The precise rootset cuts the per-GC root-Vec build+scan (1024 X-slots -> the
+live handful) -- ~19% off sieve N=5000 under the flip. N=2000 is flat (less GC
+pressure to amortise the gather over).
+
+**The decisive negative: it does NOT close the fib regression -- because the fib
+regression is NOT the rootset.** Measured both paths:
+- Scheduler path (`dream run`, exercises GC + rootset): fib(35) flip-OFF 2891ms,
+  flip-ON conservative 3451ms (+19.4%), flip-ON precise **3461ms (+19.7%)** --
+  the precise rootset moves fib by 0%.
+- Criterion path (`Vm::call`, the fib.rs / sieve.rs benches): fib/n25 flip-OFF
+  19.9ms, flip-ON **26.6ms (+31%)**; n30 +40%.
+
+The root cause, established by elimination:
+1. **fib never GCs under the flip.** fib allocates NO cons (fixnum recursion), so
+   its young `Region` stays empty -> `young_full()` is always false ->
+   `should_gc` is false every slot. The rootset is GATHERED but the GC never
+   FIRES; narrowing the gather is ~1% of fib's slot cost, not 19%.
+2. **The criterion benches do not go through the scheduler AT ALL.** `Vm::call`
+   -> `call_function` -> `dispatch_loop(preemptible=false, proc_ctx=None)` runs
+   the interpreter with NO scheduler, NO slot boundary, NO GC, NO rootset, NO
+   escape-detach. Yet fib/n25 there STILL regresses 31% under the flip. So the
+   regression is entirely inside the interpreter dispatch + `dreamvm-term` ops,
+   reachable with zero GC machinery.
+3. **fib's hot ops are source-identical between builds.** `is_lt`/`is_ge` borrow
+   (`peek_operand -> &Term`, no clone); `+`/`-` take the `peek_int_operand` i64
+   fast path (no clone); `call`/`return` push/pop a frame (no clone). fib touches
+   no cons and no boxed, and immediate `clone_word`/`drop_word`/`small_encode`
+   are NOT `#[cfg]`-gated -- identical in both builds. The flip-ON boxed path is
+   even SIMPLER (an `Arc` increment vs a deep clone).
+The residual is therefore a **flip-wide CODEGEN effect**: enabling `unsafe-arena`
+changes which functions exist in `dreamvm-term` (cons_pool out, arena_kernel in;
+the `Arc` boxed arm), which perturbs LLVM's inlining / layout / register
+allocation of the monomorphised `Dispatcher::run` hot loop -- the documented
+"dispatch_loop LLVM ceiling." It is present with zero GC, so no rootset or
+escape-detach change can touch it. (The fib bench binaries are ~equal size, so it
+is layout/scheduling, not gross code bloat; pinning it exactly needs a profiler,
+absent in this environment.)
+
+**The 9.11.14 attribution was WRONG.** It blamed fib's regression on "the C6/
+9.10.1 conservative full-register + full-y-stack rootset ... paid on every one of
+fib's ~29M calls." That is false on two counts: the rootset is paid per SLOT
+(~1 per 4000 reductions), not per call, and -- decisively -- fib never GCs, and
+the criterion fib bench never even reaches the scheduler. C12 builds the
+prescribed fix, proves it sound, proves it helps the GC path, and proves it is
+ORTHOGONAL to the fib bar.
+
+**Decision: flip STAYS default-OFF.** The default-ON fib no-regression gate is
+NOT met, and the precise rootset (the prescribed lever) cannot meet it -- the gate
+fails for a reason no rootset model addresses. Per the arc's discipline (ship the
+measured improvement; never force a default-ON that fails a stated gate), C12
+ships the precise rootset behind `unsafe-arena` as banked progress (a sound,
+OTP-faithful ~19% GC-path win on sieve N=5000) and RE-DIAGNOSES the sole default-ON
+blocker: it is the flip's dispatch/term-path codegen regression on the no-GC fast
+path (fib/factorial-shaped fixnum/bignum recursion), NOT the rootset. Closing it
+needs a codegen-level investigation (a profiler-driven study of `Dispatcher::run`
+under the flip: inlining hints on `clone_word`/`drop_word`, `#[cold]` on the boxed
+arms, or splitting the immediate fast path so the flip's extra term variants do
+not perturb the hot loop), which is a distinct chunk with its own design -- NOT
+another rootset pass. Every correctness blocker C2-C11 is closed and stays
+closed; C12 closes the rootset half of the 9.10.1 follow-on; the remaining gap is
+codegen, freshly and precisely characterised.
+
+**Gates (C12).** `cargo test --workspace` flip-OFF GREEN + byte-identical.
+`cargo test -p dreamvm --features unsafe-arena` **54/54**, poison-clean under
+`DREAMVM_GC_LEAK_POISON=1 DREAMVM_GC_VERIFY=1`. Miri: collector + arena reuse
+suites UB-clean (the pre-existing `match_context::get_float_16` f16 failure is
+unrelated). `just gate` GREEN.
 
 ---
 

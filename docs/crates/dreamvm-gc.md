@@ -329,11 +329,17 @@ the `ResourceInner` destructor for the leftover allocation.
   the GC reduction-charging work so the oracle can validate them.
 - **Live-tagged root subset vs full x_regs.** K3-adjacent. v0.6-IN.
   C BEAM scans only the `live`-tagged prefix of the register file as GC
-  roots (`beam_common.c:1325,1386,1654`). DREAM passes the full
-  1024-slot `x_regs` plus the full `y_stack`. Engineering reason: the
-  full-register root set is conservative-correct; narrowing requires
-  threading the `live` operand through the interp dispatch loop, best
-  done with the other reduction/trigger work.
+  roots (`beam_common.c:1325,1386,1654`). DREAM's flip-OFF default still
+  passes the full 1024-slot `x_regs` plus the full `y_stack`
+  (conservative-correct under the structural-`=:=` snapshot model).
+  **Under the copying-collector flip (`unsafe-arena`) this is narrowed by
+  C12 (`dreamvm_interp::resume_live_x_extent`, c4-copying-collector.md
+  9.11.15):** the slot-boundary GC reads the live-X bound from the resume
+  op (OTP's `p->arity`-at-context-switch -- the args of a `call`, or the
+  `live` operand of `allocate`/`test_heap`/`gc_bif`), never the stale
+  recorded hint. Sound (54/54 + poison-clean) and ~19% faster on the
+  GC-heavy scheduler path (sieve N=5000). The y-stack stays conservatively
+  rooted (the C6 invariant); a precise y-extent is a separate follow-on.
 - **GC reduction-count oracle.** K3. v0.6-IN. Per ADR 0008 the
   GC-stress oracle should pin the reduction count, not just the final
   return value. Engineering reason: no reduction cost to assert against
