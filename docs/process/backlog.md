@@ -1335,18 +1335,41 @@ direction already settled.
     through verbatim, hand-verified against `erl_proc_sig_queue.c`. Byte-
     stable (two runs identical sha256); consuming test passes; verify-only
     in `gen-all-oracles`.
+  - RESOLVED (mailbox, FULL): `gen-mailbox-oracle` is now a FULL
+    regenerator on the same `oracle_tag` -> `otp_expr` harness as maps
+    and process. All 14 entries carry `otp_expr` fields; each spawns a
+    fresh worker process (`Ctrl = self(), spawn(fun() -> Self = self(),
+    ..., Ctrl ! Result end), receive R -> R after 2000 -> timeout end`)
+    to isolate mailbox state from the single `-eval` process. The
+    expected value is a single tuple string: `{ConsumedValue,Remaining}`
+    for one-consume entries and `{First,Second,Remaining}` for
+    two-consume entries; the `suspend` atom marks the after-0 no-match
+    path. There are NO curated entries: every entry has a faithfully
+    comparable OTP projection. The consuming test (`oracle.rs`) was
+    updated to `parse_expected_value()` from the tuple string instead of
+    separate fields. Byte-stable (two runs identical); consuming tests
+    pass; `verify_mailbox_oracle` wired into `gen-all-oracles`.
+  - RESOLVED (gc, PARTIAL): `gen-gc-oracle` is now a FULL regenerator
+    for `gc_stress_oracle.toml`. All 4 `gc_stress` entries carry
+    `otp_expr` IIFE fields that inline the `gc_stress:run/2` recurrence
+    and are authored from OTP 29.0.1. `gc_accounting_oracle.toml` stays
+    curated: DREAM's collector trigger (slot-boundary vs
+    allocation-pressure) and reduction granularity differ from OTP's, so
+    byte-for-byte comparison is not meaningful -- the oracle pins
+    structural invariants (monotonicity) and OTP reference data instead.
+    Byte-stable (two runs identical); consuming tests pass;
+    `verify_gc_oracle` wired into `gen-all-oracles`. The
+    oracle-regenerator arc (maps -> interp -> lists -> process -> mailbox
+    -> gc) is now COMPLETE.
   - REMAINING: the runtime-shaped spot-checkers (zlib, counters,
-    mailbox, gc, persistent_term, code_server, ets, pg, application,
-    logger). `mailbox` and `gc` are the next harness targets (same
-    `oracle_tag` -> `otp_expr` shape as maps + process). Retro-tag the
-    existing distribution curated entries with
+    persistent_term, code_server, ets, pg, application, logger). Retro-
+    tag the existing distribution curated entries with
     `curated = true` + `curated_reason`. The `oracle_tag` -> `otp_expr`
-    harness (landed in `gen-maps-oracle`) is the reusable unlock for the
-    ones whose tests compare a projection of a non-term-notation input:
-    give each tagged entry an `otp_expr` and drive + author the same way
-    (pid/ref identity entries stay curated, as in the bif process-BIF
-    carve-out). The xtask oracle module doc
-    (`crates/xtask/src/oracle/mod.rs`) carries the live
+    harness is the reusable unlock for the ones whose tests compare a
+    projection of a non-term-notation input: give each tagged entry an
+    `otp_expr` and drive + author the same way (pid/ref identity entries
+    stay curated, as in the bif process-BIF carve-out). The xtask oracle
+    module doc (`crates/xtask/src/oracle/mod.rs`) carries the live
     regenerator-vs-spot-check inventory.
   - RESOLVED (jiffy): `gen-jiffy-oracle` is now TOML-driven (reads every
     `[[entries]]` row from the committed `jiffy_oracle.toml`, skips the 7

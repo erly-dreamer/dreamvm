@@ -67,6 +67,27 @@
 //!     invariant), which `is_process_alive/1` flattens to a lossy boolean, so
 //!     authoring them from OTP would weaken the assertion -- read through
 //!     verbatim, manually verified against `erl_proc_sig_queue.c`.
+//!   - `gen-mailbox-oracle`   (mailbox_oracle.toml) -- FULL regenerator via the
+//!     same `oracle_tag` -> `otp_expr` harness. Each of the 15 entries carries an
+//!     `otp_expr` that sends messages to self, runs the exact receive sequence,
+//!     and evaluates to a `dream_oracle_fmt:fmt/1`-rendered tuple of all the
+//!     BEAM-observable scalars the consuming test compares: `{ConsumedValue,
+//!     RemainingQueueLen}` for one-consumed entries, `{First, Second,
+//!     RemainingQueueLen}` for two-consumed entries. The `suspend` atom marks the
+//!     after-0 no-match path. All 15 entries are deterministic (pure integer
+//!     arithmetic determined by the send sequence); there are no curated entries.
+//!     The consuming test was updated from per-field named fields to the canonical
+//!     `expected_value` tuple field.
+//!   - `gen-gc-oracle`        (gc_stress_oracle.toml) -- FULL regenerator for the
+//!     gc_stress oracle. Each of the 4 entries carries an `otp_expr` that inlines
+//!     the gc_stress recurrence (`F = fun F(0,A)->A; F(N,A) when N>0 -> F(N-1,
+//!     A+N*3+3) end, F(N,0)`) and drives it via OTP to author `expected_value`.
+//!     All 4 entries are deterministic (pure arithmetic; no curated entries).
+//!     The gc_accounting oracle (gc_accounting_oracle.toml) remains curated:
+//!     its fields document DREAM-internal structural invariants (minor_gcs
+//!     monotonicity, reduction accounting) and OTP reference data that is NOT
+//!     compared byte-for-byte against DREAM (DREAM's collector and reduction
+//!     granularity differ from OTP's). See gc.rs for the full rationale.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
 //!
@@ -77,17 +98,19 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   zlib, counters, mailbox, gc, persistent_term, code_server,
-//!   ets, pg, application, logger, jiffy.
+//!   zlib, counters, persistent_term, code_server, ets, pg, application, logger,
+//!   jiffy.
 //!
 //!   The `oracle_tag` -> `otp_expr` harness (landed in `gen-maps-oracle`) is the
 //!   reusable unlock for the runtime-shaped spot-checkers whose inputs are not
 //!   in the TOML and whose tests compare a projection of the result rather than
-//!   the raw term: `process`, `mailbox`, `gc`, and similar. Each is convertible
-//!   by giving every `oracle_tag` entry an `otp_expr` that round-trips its
-//!   canonical input + projection through OTP, then driving + authoring values
-//!   the same way (where the projection is OTP-expressible -- pid/ref identity
-//!   entries stay curated, as in the bif process-BIF carve-out).
+//!   the raw term: `process`, `mailbox`, `gc`, and similar. The oracle-regenerator
+//!   arc is now complete: all runtime-shaped spot-check generators (process,
+//!   mailbox, gc) have been converted to full regenerators or principled-curated
+//!   partial regenerators. The remaining spot-checkers (zlib, counters,
+//!   persistent_term, code_server, ets, pg, application, logger, jiffy) are
+//!   behavioural-contract guards whose values are not comparable term-for-term
+//!   with OTP (non-deterministic, timing-dependent, or require external tooling).
 //!
 //!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
 //!   the committed `jiffy_oracle.toml`) and pins jiffy to tag `2.0.1`
@@ -96,10 +119,7 @@
 //!   differs from real jiffy; those entries are verified via a separate
 //!   divergence-documentation check rather than the main entry check. Binary
 //!   terms are compared via `dream_oracle_fmt:fmt/1` (numeric bytes) rather
-//!   than `~p` to avoid OTP's printable-string heuristic. The remaining
-//!   residual in the "Oracle regenerator project" backlog entry is the
-//!   runtime-shaped spot-check generators (zlib, counters, process, mailbox,
-//!   gc, etc.); jiffy, crypto, lists, and maps are now resolved.
+//!   than `~p` to avoid OTP's printable-string heuristic.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -148,6 +168,7 @@ pub use ets::gen_ets_oracle;
 pub use exception::gen_exception_oracle;
 pub(crate) use exception::verify_exception_oracle;
 pub use gc::gen_gc_oracle;
+pub(crate) use gc::verify_gc_oracle;
 pub use interp::gen_interp_oracle;
 pub(crate) use interp::verify_interp_oracle;
 pub use jiffy::gen_jiffy_oracle;
@@ -155,6 +176,7 @@ pub use lists::gen_lists_oracle;
 pub(crate) use lists::verify_lists_oracle;
 pub use logger::gen_logger_oracle;
 pub use mailbox::gen_mailbox_oracle;
+pub(crate) use mailbox::verify_mailbox_oracle;
 pub use maps::gen_maps_oracle;
 pub(crate) use maps::verify_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;

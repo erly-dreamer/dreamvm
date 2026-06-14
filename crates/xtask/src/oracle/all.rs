@@ -38,8 +38,22 @@
 //!                             runs it in verify-only mode. The 2 curated status
 //!                             entries are the carve-out -- their ProcessStatus
 //!                             projection is not BEAM-observable from a one-liner)
-//!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml)
-//!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml)
+//!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml; FULL
+//!                             regenerator -- drives each of the 15 entries'
+//!                             otp_expr (same oracle_tag -> otp_expr harness as
+//!                             maps/process) and authors expected_value as a
+//!                             {consumed,remaining} or {first,second,remaining}
+//!                             tuple. All 15 entries are deterministic; no curated
+//!                             entries. The aggregate sweep runs it in verify-only
+//!                             mode so the worktree stays clean)
+//!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml; FULL
+//!                             regenerator for the gc_stress oracle -- drives each
+//!                             of the 4 entries' otp_expr (the gc_stress recurrence
+//!                             inlined) and authors expected_value from OTP. The
+//!                             gc_accounting oracle is curated -- DREAM-internal
+//!                             structural invariants, not OTP-comparable byte-for-
+//!                             byte. The aggregate sweep runs gc-oracle in verify-
+//!                             only mode)
 //!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
 //!                             regenerator -- drives apply(lists,'F',[Args]) per
 //!                             entry. The aggregate sweep runs it in verify-only
@@ -96,10 +110,10 @@
 
 use super::{
     gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
-    gen_gc_oracle, gen_jiffy_oracle, gen_logger_oracle, gen_mailbox_oracle,
-    gen_persistent_term_oracle, gen_pg_oracle, gen_zlib_oracle, verify_asn1_oracle,
-    verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle, verify_interp_oracle,
-    verify_lists_oracle, verify_maps_oracle, verify_process_oracle,
+    gen_jiffy_oracle, gen_logger_oracle, gen_persistent_term_oracle, gen_pg_oracle,
+    gen_zlib_oracle, verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle,
+    verify_exception_oracle, verify_gc_oracle, verify_interp_oracle, verify_lists_oracle,
+    verify_mailbox_oracle, verify_maps_oracle, verify_process_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -151,8 +165,21 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "dreamvm-process",
             verify_process_oracle,
         ),
-        ("gen-mailbox-oracle", "dreamvm-mailbox", gen_mailbox_oracle),
-        ("gen-gc-oracle", "dreamvm-sched", gen_gc_oracle),
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // otp_expr -- the {consumed, remaining} tuple projection) and compares
+        // byte-for-byte, never writes, so the aggregate sweep does not dirty the
+        // worktree. `gen-mailbox-oracle` remains the real (writing) regenerator.
+        // All 15 entries are otp_regen; no curated entries.
+        (
+            "gen-mailbox-oracle",
+            "dreamvm-mailbox",
+            verify_mailbox_oracle,
+        ),
+        // verify-only: regenerates gc_stress_oracle.toml in memory from OTP
+        // (driving each entry's inlined gc_stress recurrence) and compares
+        // byte-for-byte, never writes. `gen-gc-oracle` remains the real (writing)
+        // regenerator. The gc_accounting oracle is curated and not byte-compared.
+        ("gen-gc-oracle", "dreamvm-sched", verify_gc_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // apply(lists,'F',[Args])) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-lists-oracle`

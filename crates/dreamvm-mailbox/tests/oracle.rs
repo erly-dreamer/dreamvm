@@ -11,18 +11,21 @@
 //! manifests in the order messages emerge from a sequence of `receive`
 //! expressions and in the rescan-from-head behaviour after a `receive ...
 //! after` timeout. `cargo xtask gen-mailbox-oracle` drives `erl -noshell` per
-//! scenario and asserts the captured output; the entries below replay the same
-//! scenarios against DREAM's `Mailbox`. OTP authority: `msg_instrs.tab` and
-//! `erl_proc_sig_queue.h`.
+//! entry via each entry's `otp_expr` and authors `expected_value`; the entries
+//! below replay the same scenarios against DREAM's `Mailbox`. OTP authority:
+//! `msg_instrs.tab` and `erl_proc_sig_queue.h`.
 //!
-//! Each oracle entry carries a `predicate` field and optional `sequence` field:
+//! Each oracle entry carries an `expected_value` field (a tuple string authored
+//! by OTP via `dream_oracle_fmt:fmt/1`):
 //!
-//! - Simple entries: `push` + `predicate` + `expected_consumed` +
-//!   `expected_remaining_len`. Push the given integers, call `try_receive`
-//!   with the named predicate, assert the consumed value or `"Suspend"`,
-//!   and assert the remaining queue length.
-//! - Sequence entries: `sequence` names a named multi-step scenario whose
-//!   steps are hard-coded in this test (see `run_sequence`).
+//! - Simple entries (have `push` and `predicate`): `{ConsumedValue, RemainingLen}`.
+//!   Push the given integers, call `try_receive` with the named predicate
+//!   `receive_count` times, assert the last result and the queue length.
+//! - Sequence entries (`sequence` name present): `{First, Second, RemainingLen}`
+//!   for two-consumed sequences, or `{Consumed, RemainingLen}` for one-consumed
+//!   sequences. The sequence name dispatches to the hard-coded multi-step runner.
+//!
+//! The `suspend` atom in `expected_value` maps to `RecvResult::Suspend`.
 //!
 //! See ADR 0008 for the oracle curation policy.
 
@@ -44,10 +47,10 @@ struct OracleProvenance {
 
 /// A single oracle entry.
 ///
-/// Simple entries carry `push`, `predicate`, `expected_consumed`, and
-/// `expected_remaining_len`. Sequence entries carry a `sequence` name
-/// instead of `push`/`predicate`, and use `expected_*` fields appropriate
-/// to the sequence.
+/// All entries now carry `expected_value` (the canonical OTP-authored tuple
+/// string). The old per-field variants (`expected_consumed`,
+/// `expected_first_consumed`, `expected_second_consumed`, `expected_remaining_len`)
+/// are superseded by the tuple encoded in `expected_value`.
 #[derive(Debug, serde::Deserialize)]
 struct MailboxOracleEntry {
     name: String,
@@ -62,21 +65,24 @@ struct MailboxOracleEntry {
     /// entries to assert on the Nth receive.
     #[serde(default = "default_receive_count")]
     receive_count: usize,
-    /// Expected consumed value: an integer as string, or "Suspend".
-    #[serde(default)]
-    expected_consumed: Option<String>,
-    /// Expected queue length after the operation.
-    #[serde(default)]
-    expected_remaining_len: Option<usize>,
     /// Named multi-step scenario for entries that cannot be expressed as a
     /// single push + receive.
     #[serde(default)]
     sequence: Option<String>,
-    // Sequence-specific expected fields (optional).
+    /// The OTP-authored expected value as a tuple string, rendered via
+    /// `dream_oracle_fmt:fmt/1`.  Format:
+    ///   - One-consumed entries:  `"{ConsumedValue,RemainingLen}"`.
+    ///   - Two-consumed entries:  `"{First,Second,RemainingLen}"`.
+    ///
+    /// `ConsumedValue` is an integer or the atom `suspend`.
     #[serde(default)]
-    expected_first_consumed: Option<String>,
+    expected_value: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
-    expected_second_consumed: Option<String>,
+    oracle_tag: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    otp_expr: Option<String>,
 }
 
 fn default_receive_count() -> usize {
@@ -87,6 +93,78 @@ fn default_receive_count() -> usize {
 struct MailboxOracleFile {
     provenance: OracleProvenance,
     entries: Vec<MailboxOracleEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// expected_value tuple parser
+// ---------------------------------------------------------------------------
+
+/// Parse the `expected_value` tuple string from the oracle entry.
+///
+/// Returns `(consumed_values, remaining_len)` where `consumed_values` is a
+/// list of `RecvResult` values (one per consumed receive), and `remaining_len`
+/// is the expected queue length after all receives.
+///
+/// Formats:
+///   `"{A,B}"` -> consumed=[parse_consumed(A)], remaining=B
+///   `"{A,B,C}"` -> consumed=[parse_consumed(A), parse_consumed(B)], remaining=C
+fn parse_expected_value(s: &str, entry_name: &str) -> (Vec<RecvResult>, usize) {
+    let s = s.trim();
+    // Strip surrounding braces.
+    let inner = s
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or_else(|| panic!("oracle entry {entry_name:?}: expected_value must be a tuple string like {{A,B}} or {{A,B,C}}, got {s:?}"));
+
+    let parts: Vec<&str> = inner.splitn(3, ',').collect();
+    match parts.len() {
+        2 => {
+            let consumed = parse_recv_result(parts[0].trim(), entry_name);
+            let remaining: usize = parts[1].trim().parse().unwrap_or_else(|_| {
+                panic!(
+                    "oracle entry {entry_name:?}: expected_value remaining_len {:?} is not a usize",
+                    parts[1]
+                )
+            });
+            (vec![consumed], remaining)
+        }
+        3 => {
+            // Check if the third element is a number (remaining_len) or another consumed value.
+            // Three-element tuples: {First, Second, RemainingLen} or {First, Second, RemainingLen}.
+            // Since all remaining_lens are small usize, we try to parse the last as usize.
+            let first = parse_recv_result(parts[0].trim(), entry_name);
+            // The second part might be a two-consumed or one-consumed+remaining encoding.
+            // We know from our schema: 3-element = two consumed + remaining.
+            // But wait: we used splitn(3, ...) so parts[2] may contain commas
+            // if there are more -- but all our tuples are exactly 2 or 3 elements.
+            let second = parse_recv_result(parts[1].trim(), entry_name);
+            let remaining: usize = parts[2]
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("oracle entry {entry_name:?}: expected_value 3-tuple last element {:?} is not a usize", parts[2]));
+            (vec![first, second], remaining)
+        }
+        n => panic!(
+            "oracle entry {entry_name:?}: expected_value tuple has {n} elements (expected 2 or 3): {s:?}"
+        ),
+    }
+}
+
+/// Parse a single consumed-value field within the tuple.
+///
+/// `"suspend"` -> `RecvResult::Suspend`.
+/// An integer string -> `RecvResult::Consumed(int(n))`.
+fn parse_recv_result(s: &str, entry_name: &str) -> RecvResult {
+    if s == "suspend" {
+        RecvResult::Suspend
+    } else {
+        let n: i64 = s.parse().unwrap_or_else(|_| {
+            panic!(
+                "oracle entry {entry_name:?}: consumed value {s:?} is not an integer or 'suspend'"
+            )
+        });
+        RecvResult::Consumed(int(n))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -107,22 +185,6 @@ fn make_matcher(predicate: &str) -> Box<dyn Fn(&Term) -> bool> {
     }
 }
 
-/// Parse a consumed-value string into a `RecvResult`.
-///
-/// `"Suspend"` -> `RecvResult::Suspend`.
-/// An integer string -> `RecvResult::Consumed(int(n))`.
-fn parse_expected_consumed(s: &str) -> RecvResult {
-    if s == "Suspend" {
-        RecvResult::Suspend
-    } else {
-        let n: i64 = s
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("expected_consumed {:?} is not an integer or 'Suspend'", s));
-        RecvResult::Consumed(int(n))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Simple entry driver
 // ---------------------------------------------------------------------------
@@ -132,12 +194,21 @@ fn run_simple_entry(entry: &MailboxOracleEntry) {
         .predicate
         .as_deref()
         .unwrap_or_else(|| panic!("entry {:?}: simple entry must have a predicate", entry.name));
-    let expected_consumed = entry.expected_consumed.as_deref().unwrap_or_else(|| {
+    let expected_value = entry.expected_value.as_deref().unwrap_or_else(|| {
         panic!(
-            "entry {:?}: simple entry must have expected_consumed",
+            "entry {:?}: simple entry must have expected_value",
             entry.name
         )
     });
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    // Simple entries have exactly one consumed value in the tuple.
+    assert_eq!(
+        consumed_values.len(),
+        1,
+        "oracle entry {:?}: simple entry expected_value must be a 2-tuple {{consumed,remaining}}",
+        entry.name
+    );
+    let expected_last = consumed_values.into_iter().next().unwrap();
 
     let mut mb = Mailbox::new();
     for &n in &entry.push {
@@ -152,24 +223,21 @@ fn run_simple_entry(entry: &MailboxOracleEntry) {
         last_result = mb.try_receive(|t| matcher(t));
     }
 
-    let expected = parse_expected_consumed(expected_consumed);
     assert_eq!(
-        last_result, expected,
+        last_result, expected_last,
         "oracle entry {:?}: expected {:?}, got {:?}; {}",
-        entry.name, expected, last_result, entry.description
+        entry.name, expected_last, last_result, entry.description
     );
 
-    if let Some(expected_len) = entry.expected_remaining_len {
-        assert_eq!(
-            mb.len(),
-            expected_len,
-            "oracle entry {:?}: remaining_len expected {}, got {}; {}",
-            entry.name,
-            expected_len,
-            mb.len(),
-            entry.description
-        );
-    }
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +250,15 @@ fn run_simple_entry(entry: &MailboxOracleEntry) {
 /// Push 2. Scan even -> 2 (scan starts at save_ptr=2, sees only index 2).
 /// Remaining: [1, 3] (save_ptr resets to 0).
 fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{2,2}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        1,
+        "save_ptr_advance expected_value must be 2-tuple"
+    );
+    let expected = consumed_values.into_iter().next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(1));
     mb.push(int(3));
@@ -204,15 +281,12 @@ fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
     // Second receive: scan from save_ptr=2; only int(2) is new; it matches.
     let r2 = mb.try_receive(is_even);
 
-    let expected_consumed = entry.expected_consumed.as_deref().unwrap_or("2");
-    let expected = parse_expected_consumed(expected_consumed);
     assert_eq!(
         r2, expected,
         "oracle entry {:?}: expected {:?}, got {:?}; {}",
         entry.name, expected, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -245,6 +319,17 @@ fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
 /// Now receive odd from remaining [1, 3, 4] starting at head -> 1.
 /// Remaining: [3, 4].
 fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{2,1,2}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        2,
+        "save_ptr_reset expected_value must be 3-tuple"
+    );
+    let mut cv = consumed_values.into_iter();
+    let exp1 = cv.next().unwrap();
+    let exp2 = cv.next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(1));
     mb.push(int(2));
@@ -257,8 +342,6 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
     // First receive: even -> 2.
     let r1 = mb.try_receive(is_even);
 
-    let expected_first = entry.expected_first_consumed.as_deref().unwrap_or("2");
-    let exp1 = parse_expected_consumed(expected_first);
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first receive expected {:?}, got {:?}; {}",
@@ -270,15 +353,12 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
     // finds 1 -- the BEAM-observable proof the save pointer reset.
     let r2 = mb.try_receive(is_odd);
 
-    let expected_second = entry.expected_second_consumed.as_deref().unwrap_or("1");
-    let exp2 = parse_expected_consumed(expected_second);
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second receive expected {:?}, got {:?}; {}",
         entry.name, exp2, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -301,6 +381,15 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
 /// timed_out end, receive A -> .. end, receive B -> .. end` yields
 /// `timed_out 1 2`.
 fn run_timeout_reset(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{1,1}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        1,
+        "timeout_reset expected_value must be 2-tuple"
+    );
+    let expected = consumed_values.into_iter().next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(1));
     mb.push(int(2));
@@ -320,15 +409,12 @@ fn run_timeout_reset(entry: &MailboxOracleEntry) {
     // The next receive sees the pre-timeout messages from the head and
     // matches 1.
     let r = mb.try_receive(|_| true);
-    let expected_consumed = entry.expected_consumed.as_deref().unwrap_or("1");
-    let expected = parse_expected_consumed(expected_consumed);
     assert_eq!(
         r, expected,
         "oracle entry {:?}: expected {:?}, got {:?}; {}",
         entry.name, expected, r, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -350,6 +436,17 @@ fn run_timeout_reset(entry: &MailboxOracleEntry) {
 /// `erts_proc_sig_handle_incoming_signals` -- signals processed in arrival
 /// order; no reorder. Sender-to-receiver FIFO is the BEAM contract.
 fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{10,11,2}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        2,
+        "two_sender_a_order expected_value must be 3-tuple"
+    );
+    let mut cv = consumed_values.into_iter();
+    let exp1 = cv.next().unwrap();
+    let exp2 = cv.next().unwrap();
+
     let mut mb = Mailbox::new();
     // Interleaved arrival: A sends 10, B sends 20, A sends 11, B sends 21.
     mb.push(int(10));
@@ -361,7 +458,6 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     let is_a = |t: &Term| matches!(t.view(), ReprView::Int(n) if (10..20).contains(&n));
 
     let r1 = mb.try_receive(is_a);
-    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("10"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first A-receive expected {:?}, got {:?}; {}",
@@ -369,14 +465,12 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_a);
-    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("11"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second A-receive expected {:?}, got {:?}; {}",
         entry.name, exp2, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -409,6 +503,17 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
 /// (two receives of is_a) the remaining queue is [20, 21]. Selective receive
 /// for B-tagged (Int >= 20) must yield 20 then 21.
 fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{20,21,0}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        2,
+        "two_sender_b_order expected_value must be 3-tuple"
+    );
+    let mut cv = consumed_values.into_iter();
+    let exp1 = cv.next().unwrap();
+    let exp2 = cv.next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(10));
     mb.push(int(20));
@@ -424,7 +529,6 @@ fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
     let is_b = |t: &Term| matches!(t.view(), ReprView::Int(n) if n >= 20);
 
     let r1 = mb.try_receive(is_b);
-    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("20"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first B-receive expected {:?}, got {:?}; {}",
@@ -432,14 +536,12 @@ fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_b);
-    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("21"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second B-receive expected {:?}, got {:?}; {}",
         entry.name, exp2, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(0);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -474,6 +576,15 @@ fn tag_of(t: &Term) -> Option<i64> {
 /// Selective receive matching tag2 must skip 11, consume 22.
 /// Remaining: [11, 13].
 fn run_multi_guard_tag2_first(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{22,2}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        1,
+        "multi_guard_tag2_first expected_value must be 2-tuple"
+    );
+    let expected = consumed_values.into_iter().next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(tagged(1, 1)); // 11
     mb.push(tagged(2, 2)); // 22
@@ -482,14 +593,12 @@ fn run_multi_guard_tag2_first(entry: &MailboxOracleEntry) {
     let is_tag2 = |t: &Term| tag_of(t) == Some(2);
 
     let r = mb.try_receive(is_tag2);
-    let expected = parse_expected_consumed(entry.expected_consumed.as_deref().unwrap_or("22"));
     assert_eq!(
         r, expected,
         "oracle entry {:?}: expected {:?}, got {:?}; {}",
         entry.name, expected, r, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -522,6 +631,17 @@ fn run_multi_guard_tag2_first(entry: &MailboxOracleEntry) {
 /// remaining [11, 13] (save_ptr reset to 0 after consume) -> 11.
 /// Remaining: [13].
 fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{22,11,1}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        2,
+        "multi_guard_tag1_after_tag2 expected_value must be 3-tuple"
+    );
+    let mut cv = consumed_values.into_iter();
+    let exp1 = cv.next().unwrap();
+    let exp2 = cv.next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(tagged(1, 1)); // 11
     mb.push(tagged(2, 2)); // 22
@@ -531,7 +651,6 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
     let is_tag1 = |t: &Term| tag_of(t) == Some(1);
 
     let r1 = mb.try_receive(is_tag2);
-    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("22"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first receive (tag2) expected {:?}, got {:?}; {}",
@@ -541,14 +660,12 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
     // After consuming 22, save_ptr resets to 0. Remaining: [11, 13].
     // Next receive (tag1) must scan from head and return 11.
     let r2 = mb.try_receive(is_tag1);
-    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("11"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second receive (tag1) expected {:?}, got {:?}; {}",
         entry.name, exp2, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -571,6 +688,15 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
 /// Simulated: push [Int(1), Int(999), Int(2)] where 999 is the EXIT sentinel.
 /// Receive matching ordinary (non-999) -> 1; [999, 2] remain.
 fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{1,2}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        1,
+        "exit_signal_queued expected_value must be 2-tuple"
+    );
+    let expected = consumed_values.into_iter().next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(1)); // ordinary message before EXIT
     mb.push(int(999)); // EXIT signal sentinel
@@ -580,14 +706,12 @@ fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
     let is_ordinary = |t: &Term| matches!(t.view(), ReprView::Int(n) if n != 999);
 
     let r = mb.try_receive(is_ordinary);
-    let expected = parse_expected_consumed(entry.expected_consumed.as_deref().unwrap_or("1"));
     assert_eq!(
         r, expected,
         "oracle entry {:?}: expected {:?}, got {:?}; {}",
         entry.name, expected, r, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
     assert_eq!(
         mb.len(),
         expected_remaining,
@@ -620,6 +744,17 @@ fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
 /// scenario).  Then receive matching the EXIT sentinel -> 999; [2] remains.
 /// This verifies the EXIT message is dequeued when a matching receive runs.
 fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
+    let expected_value = entry.expected_value.as_deref().unwrap_or("{1,999,1}");
+    let (consumed_values, expected_remaining) = parse_expected_value(expected_value, &entry.name);
+    assert_eq!(
+        consumed_values.len(),
+        2,
+        "exit_signal_consumed expected_value must be 3-tuple"
+    );
+    let mut cv = consumed_values.into_iter();
+    let exp1 = cv.next().unwrap();
+    let exp2 = cv.next().unwrap();
+
     let mut mb = Mailbox::new();
     mb.push(int(1));
     mb.push(int(999));
@@ -629,7 +764,6 @@ fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
     let is_exit = |t: &Term| matches!(t.view(), ReprView::Int(n) if n == 999);
 
     let r1 = mb.try_receive(is_ordinary);
-    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("1"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first receive (ordinary) expected {:?}, got {:?}; {}",
@@ -637,14 +771,12 @@ fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_exit);
-    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("999"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second receive (EXIT) expected {:?}, got {:?}; {}",
         entry.name, exp2, r2, entry.description
     );
 
-    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
     assert_eq!(
         mb.len(),
         expected_remaining,

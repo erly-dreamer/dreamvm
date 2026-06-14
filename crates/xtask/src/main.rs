@@ -22,10 +22,18 @@
 //!   the committed interp oracle from OTP's actual output (ADR 0008).
 //! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
 //!   against the pinned OTP. Verifies spawn + is_pid against OTP.
-//! - `gen-mailbox-oracle` -- spot-check the committed mailbox oracle against
-//!   the pinned OTP. Verifies FIFO self-send ordering against OTP.
-//! - `gen-gc-oracle`      -- spot-check the committed GC-stress oracle against
-//!   the pinned OTP. Verifies gc_stress:run(500, 0) = 377250 against OTP.
+//! - `gen-mailbox-oracle` -- FULL regenerator: drive each of the 15 mailbox
+//!   oracle entries' `otp_expr` (self-send + receive sequences projecting
+//!   `{ConsumedValue, RemainingLen}` or `{First, Second, RemainingLen}` tuples)
+//!   through the pinned OTP and rewrite the committed mailbox oracle from OTP's
+//!   actual output. All 15 entries are deterministic; no curated entries. The
+//!   `gen-all-oracles` sweep runs it in verify-only mode (ADR 0008).
+//! - `gen-gc-oracle`      -- FULL regenerator for the gc_stress oracle: drive
+//!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
+//!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
+//!   gc_accounting oracle is curated (DREAM-internal structural invariants, not
+//!   OTP-comparable byte-for-byte). The `gen-all-oracles` sweep runs the
+//!   gc_stress regenerator in verify-only mode (ADR 0008).
 //! - `gen-lists-oracle`   -- spot-check the committed lists:* oracle against
 //!   the pinned OTP. Verifies reverse, sort, member spot-checks against OTP.
 //! - `gen-maps-oracle`    -- spot-check the committed maps:* oracle against
@@ -231,8 +239,10 @@ fn usage() {
     );
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
-    eprintln!("  gen-mailbox-oracle spot-check the mailbox oracle against pinned OTP");
-    eprintln!("  gen-gc-oracle      spot-check the GC-stress oracle against pinned OTP");
+    eprintln!("  gen-mailbox-oracle regenerate the mailbox oracle from pinned OTP (full)");
+    eprintln!(
+        "  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP (full; gc_accounting curated)"
+    );
     eprintln!("  gen-lists-oracle   spot-check the lists:* oracle against pinned OTP");
     eprintln!("  gen-maps-oracle    spot-check the maps:* oracle against pinned OTP");
     eprintln!(

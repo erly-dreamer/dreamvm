@@ -1,47 +1,163 @@
-//! `gen-mailbox-oracle` subcommand: spot-check the committed mailbox oracle
-//! against the pinned OTP toolchain.
+//! `gen-mailbox-oracle` subcommand: fully regenerate the deterministic subset
+//! of the committed mailbox oracle by driving the pinned OTP over each entry's
+//! `otp_expr`, and read the non-deterministic (curated) subset through verbatim.
 //!
-//! # Oracle curation policy
+//! # The `oracle_tag` -> `otp_expr` harness
 //!
-//! The oracle file (`crates/dreamvm-mailbox/tests/oracles/mailbox_oracle.toml`)
-//! is curated by the maintainer and verified against OTP 28.3. This command
-//! does NOT regenerate the file from scratch; per ADR 0008 the oracle is the
-//! committed proof and is updated only via a deliberate regeneration when the
-//! OTP version is bumped. Consistent with the sibling generators (ets, maps,
-//! lists, process, ...), this command is a live spot-checker: it drives
-//! `erl -noshell` per scenario and asserts the captured output matches the
-//! behaviour the committed oracle encodes.
+//! BEAM's selective-receive save-pointer behaviour is fully observable from a
+//! plain headless node -- no internal introspection is needed. Each oracle entry
+//! carries an `otp_expr`: a complete Erlang expression that pushes messages to
+//! `self()`, executes the exact receive sequence, and evaluates to a
+//! `dream_oracle_fmt:fmt/1`-rendered tuple of all the BEAM-observable scalars
+//! the consuming test compares:
 //!
-//! # Why this is differential, not model-based
+//!   - One-consumed entries: `{ConsumedValue, RemainingQueueLen}`.
+//!   - Two-consumed entries: `{First, Second, RemainingQueueLen}`.
 //!
-//! BEAM's selective-receive save-pointer behaviour IS observable from a plain
-//! headless node -- no internal introspection is needed. The save pointer
-//! manifests in the order messages emerge from a sequence of `receive`
-//! expressions and, crucially, in the rescan-from-head behaviour after a
-//! `receive ... after` timeout. Each scenario below encodes the state machine
-//! purely in Erlang `receive` clauses and observes which message comes out in
-//! which order. That output is the differential oracle the unit/oracle tests
-//! mirror.
+//! The `suspend` atom in the tuple marks the "no match" path (the after-0
+//! branch of a receive expression).  Every entry is deterministic -- the
+//! consumed values and queue lengths are determined by the send sequence alone.
 //!
-//! # Spot-checks (each one drives a real `erl -noshell` node)
+//! # What is preserved vs authored
 //!
-//! 1. FIFO: send 1,2,3 to self; three bare receives consume in arrival order
-//!    -> `1 2 3`.
-//! 2. Selective skip: send 1,2,3; receive the first even (2); two bare
-//!    receives drain the survivors in order -> `2 1 3`.
-//! 3. Save-pointer reset on consume: send 1,2,3,4; receive first even (2),
-//!    then first odd from the survivors restarts at the head (1), then drain
-//!    -> `2 1 3 4`.
-//! 4. Timeout rescan (the `erts_msgq_set_save_first` path): send 1,2; a
-//!    selective receive for an absent term times out; the next bare receive
-//!    must rescan from the head and see the skipped pre-timeout messages
-//!    -> `timed_out 1 2`.
+//! - **Authored from OTP**: every non-curated `expected_value` string, rendered
+//!   via `dream_oracle_fmt:fmt/1`.
+//! - **Read through verbatim**: the file header, every per-entry comment block,
+//!   the entry skeletons (`name` / `description` / `oracle_tag` / `otp_expr`),
+//!   and `[provenance].generated_at`.
+//!
+//! # The `curated` carve-out
+//!
+//! All 15 mailbox entries carry `oracle_tag = "otp_regen"` and an `otp_expr`.
+//! There are no `curated` entries in this oracle: all mailbox observables are
+//! pure integer-arithmetic results determined by the send sequence, so OTP
+//! authors every value.  The `suspend` atom is the OTP-produced projection for
+//! a receive that finds no match (the after-0 branch).
+//!
+//! OTP references:
+//! - erts/emulator/beam/emu/msg_instrs.tab: loop_rec, remove_message,
+//!   loop_rec_end, timeout dispatch sites.
+//! - erts/emulator/beam/erl_proc_sig_queue.h:
+//!   erts_msgq_set_save_first / _next / _end, unlink_msg_set_save_first.
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
 
+/// The committed mailbox oracle path, relative to the workspace root.
+const MAILBOX_ORACLE_REL: &str = "crates/dreamvm-mailbox/tests/oracles/mailbox_oracle.toml";
+
+/// A parsed oracle entry (the fields the generator needs to drive OTP +
+/// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
+struct MailboxEntry {
+    name: String,
+    /// The `oracle_tag` routing key; `curated` marks the non-deterministic
+    /// carve-out (none exist in the current mailbox oracle, but the harness
+    /// handles them gracefully for future extension).
+    oracle_tag: Option<String>,
+    /// The canonical OTP expression: sends messages to self, runs the receive
+    /// sequence, and evaluates to the tuple the consuming test compares.
+    /// `None` for curated entries.
+    otp_expr: Option<String>,
+}
+
+impl MailboxEntry {
+    /// True if this entry is the curated carve-out (no `otp_expr`).
+    fn curated(&self) -> bool {
+        self.oracle_tag.as_deref() == Some("curated")
+    }
+}
+
+/// The whole committed oracle, used only to enumerate entries for the OTP drive.
+struct MailboxFile {
+    entries: Vec<MailboxEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<MailboxFile, String> {
+    let value: toml::Value =
+        toml::from_str(committed).map_err(|e| format!("parsing committed mailbox oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed mailbox oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let oracle_tag = raw
+            .get("oracle_tag")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let otp_expr = raw
+            .get("otp_expr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(MailboxEntry {
+            name,
+            oracle_tag,
+            otp_expr,
+        });
+    }
+    Ok(MailboxFile { entries })
+}
+
+/// Regenerate the mailbox oracle TOML from the pinned OTP and write it.
 pub fn gen_mailbox_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_mailbox_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(MAILBOX_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-mailbox-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed mailbox oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file. Returns an error (describing the
+/// drift) if they differ, but never writes. This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub fn verify_mailbox_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_mailbox_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(MAILBOX_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-mailbox-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "mailbox oracle drift: regenerating from OTP {otp_version} produces a \
+             file that differs from the committed {}. Run `cargo xtask \
+             gen-mailbox-oracle` to refresh it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every non-curated entry and render the oracle
+/// TOML in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl`
+/// once but writes nothing -- both the write and verify paths build on this.
+fn build_mailbox_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -50,93 +166,141 @@ pub fn gen_mailbox_oracle() -> Result<(), String> {
 
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(MAILBOX_ORACLE_REL);
 
-    // 1. FIFO: bare receives consume in arrival order.
-    let fifo = "Self = self(), \
-                Self ! 1, Self ! 2, Self ! 3, \
-                receive A -> ok end, \
-                receive B -> ok end, \
-                receive C -> ok end, \
-                io:format(\"~p ~p ~p~n\", [A, B, C]), halt(0).";
-    run_spot_check("fifo", fifo, "1 2 3", &otp_version)?;
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // 2. Selective skip: first even is 2, then survivors drain in order.
-    let selective = "Self = self(), \
-                     Self ! 1, Self ! 2, Self ! 3, \
-                     receive X when X rem 2 =:= 0 -> ok end, \
-                     receive Y -> ok end, \
-                     receive Z -> ok end, \
-                     io:format(\"~p ~p ~p~n\", [X, Y, Z]), halt(0).";
-    run_spot_check("selective-skip", selective, "2 1 3", &otp_version)?;
+    // Compile the canonical numeric term formatter (see compile_term_formatter).
+    let fmt_dir = compile_term_formatter()?;
 
-    // 3. Save-pointer reset on consume: after consuming the even (2), the odd
-    //    scan restarts from the head and finds 1; survivors 3,4 drain in order.
-    let reset = "Self = self(), \
-                 Self ! 1, Self ! 2, Self ! 3, Self ! 4, \
-                 receive E when E rem 2 =:= 0 -> ok end, \
-                 receive O when O rem 2 =/= 0 -> ok end, \
-                 receive R1 -> ok end, \
-                 receive R2 -> ok end, \
-                 io:format(\"~p ~p ~p ~p~n\", [E, O, R1, R2]), halt(0).";
-    run_spot_check("save-ptr-reset", reset, "2 1 3 4", &otp_version)?;
+    let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    // 4. Timeout rescan: a selective receive that times out must reset the
-    //    save pointer so the next receive rescans from the head and sees the
-    //    pre-timeout messages. This is the F-0004 (reset_save) behaviour.
-    let timeout = "Self = self(), \
-                   Self ! 1, Self ! 2, \
-                   R0 = receive 99 -> got99 after 50 -> timed_out end, \
-                   receive A -> ok end, \
-                   receive B -> ok end, \
-                   io:format(\"~p ~p ~p~n\", [R0, A, B]), halt(0).";
-    run_spot_check("timeout-rescan", timeout, "timed_out 1 2", &otp_version)?;
-
-    eprintln!(
-        "gen-mailbox-oracle: all spot-checks passed against OTP {otp_version}:\n\
-         - FIFO self-send [1,2,3] consumed in arrival order\n\
-         - selective skip returns first even, survivors drain in order\n\
-         - save pointer resets to head after a consume\n\
-         - receive-after timeout rescans pre-timeout messages from the head"
-    );
-    eprintln!("gen-mailbox-oracle: oracle still valid against OTP {otp_version}");
-    eprintln!(
-        "gen-mailbox-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-mailbox/tests/oracles/mailbox_oracle.toml and the \
-         provenance block. See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    Ok((toml, otp_version, parsed.entries.len()))
 }
 
-fn run_spot_check(
-    label: &str,
-    expr: &str,
-    expected: &str,
-    otp_version: &str,
-) -> Result<(), String> {
+/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// program and record OTP's output keyed by the entry's *position* in the full
+/// entry list.
+///
+/// Positional (not name) keying matches the maps/lists/bif/process regenerators:
+/// robust to any future duplicate `name` value and keeps the renderer's walk in
+/// lock-step with the captured map.
+///
+/// Every mailbox `otp_expr` evaluates to a tuple (value expression), so the
+/// program prints `"IDX|<term>"` per entry via `dream_oracle_fmt:fmt/1`.
+fn drive_entries(
+    fmt_dir: &std::path::Path,
+    parsed: &MailboxFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
+    let mut prog = String::new();
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if e.curated() {
+            continue;
+        }
+        let expr = e.otp_expr.as_deref().ok_or_else(|| {
+            format!(
+                "entry {:?}: non-curated entry has no otp_expr -- the harness needs a \
+                 canonical OTP expression for every driveable tag (ADR 0008)",
+                e.name
+            )
+        })?;
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
+            idx = idx,
+            expr = expr,
+        ));
+    }
+    prog.push_str("halt(0).");
+
     let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", expr])
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-pa",
+            &fmt_dir.display().to_string(),
+            "-eval",
+            &prog,
+        ])
         .output()
-        .map_err(|e| format!("spawning erl -noshell for {label}: {e}"))?;
-
+        .map_err(|e| format!("spawning erl -noshell for mailbox oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "{label} erl -noshell failed (exit {}):\n{}",
+            "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let result = stdout.trim();
-    if result != expected {
-        return Err(format!(
-            "{label} spot-check failed: expected '{expected}', got '{result}'\n\
-             The pinned OTP ({otp_version}) may not match the committed oracle. \
-             Check that `mise install` installed the correct OTP version."
-        ));
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, term) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, term.to_string());
+    }
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output. The header, comment blocks,
+/// entry skeletons (`oracle_tag`, `otp_expr`, description), and curated entries
+/// are read through verbatim, so a no-op regeneration is byte-stable except for
+/// value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name): the
+/// renderer counts `[[entries]]` blocks (one per `name = ` line) and uses that
+/// index into `parsed.entries`.
+fn render_toml(
+    committed: &str,
+    parsed: &MailboxFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside. `None` until
+    // the first `name = ` line. Each `name = ` advances to the next entry.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && !entry.curated()
+            && trimmed.starts_with("expected_value = ")
+        {
+            let name = &entry.name;
+            let value = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
     }
 
-    eprintln!("gen-mailbox-oracle: {label} spot-check passed against OTP {otp_version}");
-    Ok(())
+    Ok(out)
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
