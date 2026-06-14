@@ -66,6 +66,19 @@ use crate::process::{Process, ProcessStatus, SeqTraceToken, SpawnOpts};
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
+/// Boot-sentinel node atom every locally-minted ref carries until the
+/// distribution send path substitutes the live node name at wire-encode time.
+///
+/// DREAM mints local refs (monitor refs, `make_ref/0` tags, the `[alias|Ref]`
+/// reply tags `gen_server:call` uses) with `nonode@nohost`, mirroring OTP,
+/// whose `erts_this_node` stays `am_Noname` until distribution starts and is
+/// substituted only in `enc_term`'s `REF_DEF` arm (`external.c`). A ref bearing
+/// this sentinel was therefore minted on THIS node and resolves locally,
+/// regardless of whether the node has since gone distributed. Must stay in
+/// lock-step with `dreamvm-bif-erlang`'s `process::nonode_atom` and
+/// `dreamvm-distribution`'s `local_identity::LOCAL_NODE_SENTINEL`.
+const LOCAL_REF_NODE_SENTINEL: &str = "nonode@nohost";
+
 // ---------------------------------------------------------------------------
 // SpawnError -- error from try_spawn / try_spawn_link
 // ---------------------------------------------------------------------------
@@ -1316,16 +1329,38 @@ impl ProcessTable {
                 let inner = r.inner().clone();
                 // Check whether this is a local alias or a remote one.
                 //
-                // A ref minted on this node has `inner.node() == local_node()`.
-                // If the ref was minted on a remote node (e.g. the caller
-                // passed an alias it received from a peer), route via
-                // DOP_ALIAS_SEND so the remote side can resolve it in its
-                // own alias_table.
+                // A locally-minted ref carries the boot sentinel
+                // `nonode@nohost` (NOT the live node name), even after the node
+                // is distributed: DREAM mints every local ref with the sentinel
+                // and the distribution send path substitutes the live node +
+                // creation only at wire-encode time -- mirroring OTP's
+                // `erts_this_node` substitution in `enc_term` (`external.c`
+                // `REF_DEF` arm). See the "Node-atom substitution contract"
+                // block comment on `nonode_atom` in `dreamvm-bif-erlang`'s
+                // `process` module.
+                //
+                // So "is this alias local?" is NOT `inner.node() ==
+                // local_node()` -- on a distributed node `local_node()` is the
+                // live EPMD name (e.g. `n@host`) while a local alias ref still
+                // says `nonode@nohost`. The discriminator is: a ref whose node
+                // is the boot sentinel was minted locally and resolves against
+                // this node's `alias_table`; only a ref bearing a DIFFERENT,
+                // concrete peer node name is a genuine remote alias that routes
+                // via DOP_ALIAS_SEND.
+                //
+                // Without this, a `gen_server:call` reply (an alias-ref send to
+                // the caller's `[alias|Ref]` tag, OTP 24+) was misrouted to the
+                // dist queue against `nonode@nohost` on every distributed node
+                // -- the reply vanished and the call timed out (the
+                // `application_controller`/`ct_run` boot blocker B-CT-AC).
                 //
                 // OTP citation: `dist.c:1675-1681` (erts_dsig_send_alias_msg
                 // emit path selects DOP_ALIAS_SEND when the target is an alias
-                // ref whose node differs from the local node).
-                if inner.node() != self.local_node() {
+                // ref whose node differs from `erts_this_node`; a local ref
+                // carries `erts_this_node` and never takes that branch).
+                let is_local_ref = inner.node() == self.local_node()
+                    || inner.node().as_str() == LOCAL_REF_NODE_SENTINEL;
+                if !is_local_ref {
                     // Remote alias: queue an outbound DOP_ALIAS_SEND.
                     // seq_trace token is not propagated for alias sends (DOP_ALIAS_SEND_TT
                     // exists but alias send is outside the SEND-path scope of this change).
@@ -3949,6 +3984,104 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "no dist send for dead local alias"
         );
+    }
+
+    /// REGRESSION (B-CT-AC): on a DISTRIBUTED node, a locally-minted alias ref
+    /// carries the boot sentinel `nonode@nohost` (NOT the live node name) -- the
+    /// distribution send path substitutes the live name only at wire-encode
+    /// time, mirroring OTP's `erts_this_node`. So `inner.node()` (sentinel) does
+    /// NOT equal `local_node()` (the live EPMD name), yet the alias is still
+    /// LOCAL: it lives in this node's `alias_table`.
+    ///
+    /// The buggy discriminator (`inner.node() != local_node()`) misrouted such
+    /// a reply to the dist queue against `nonode@nohost` -- the reply vanished
+    /// and the originating `gen_server:call` timed out. This is the exact
+    /// mechanism behind the `application_controller`/`ct_run` timeout
+    /// (`{timeout,{gen_server,call,[application_controller,...]}}`): every
+    /// `gen_server:call` reply on a distributed node was lost.
+    ///
+    /// This test pins the fix: a sentinel-node alias ref delivers locally even
+    /// when the table's `local_node()` is a concrete distributed name.
+    #[test]
+    fn deliver_send_sentinel_alias_ref_is_local_even_on_distributed_node() {
+        use crate::pid_gen::PidGenerator;
+        use dreamvm_term::Ref as DreamRef;
+
+        // A DISTRIBUTED node: the pid generator carries a concrete EPMD name,
+        // so `local_node()` returns `n@host`, NOT `nonode@nohost`.
+        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
+        let mut t = ProcessTable::with_pid_gen(
+            PidGenerator::new(dist_node.clone()),
+            Arc::new(AtomTable::default()),
+        );
+        assert_eq!(
+            t.local_node().as_str(),
+            "n@host",
+            "precondition: the table is a distributed node"
+        );
+
+        let owner = t.spawn(SpawnOpts::default());
+        let caller = t.spawn(SpawnOpts::default());
+
+        // The reply tag a `gen_server:call` waits on: a local alias ref minted
+        // with the boot sentinel (exactly how `dreamvm-bif-erlang` mints it),
+        // registered in this node's alias_table for `owner`.
+        let sentinel = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let erl_ref = ErlRef::new(sentinel, 0, &[7, 0, 0]).expect("valid ref");
+        t.alias_table.insert(erl_ref.clone(), owner.clone());
+
+        let to = Term::reference(DreamRef::new(erl_ref));
+        let msg = Term::from(77i64);
+
+        let result = t.deliver_send(&caller, &to, msg, false);
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Some(owner.clone()),
+            "a sentinel-node alias must resolve LOCALLY on a distributed node, \
+             not route to the dist queue"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "the local alias reply must NOT be queued as a remote DOP_ALIAS_SEND"
+        );
+        let owner_proc = t.get(&owner).expect("owner must still exist");
+        assert_eq!(
+            owner_proc.mailbox.len(),
+            1,
+            "the reply must land in the owner's mailbox"
+        );
+    }
+
+    /// A genuine REMOTE alias ref -- one bearing a concrete PEER node name (not
+    /// the local node, not the sentinel) -- must still route via the dist queue.
+    /// Guards the fix above from over-reaching: only the sentinel and the live
+    /// local name count as local; a real peer name is remote.
+    #[test]
+    fn deliver_send_concrete_peer_alias_ref_still_routes_remote_on_dist_node() {
+        use crate::pid_gen::PidGenerator;
+        use dreamvm_term::Ref as DreamRef;
+
+        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
+        let mut t = ProcessTable::with_pid_gen(
+            PidGenerator::new(dist_node),
+            Arc::new(AtomTable::default()),
+        );
+        let caller = t.spawn(SpawnOpts::default());
+
+        let peer_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_ref = ErlRef::new(peer_node, 1, &[42, 0, 0]).expect("valid ref");
+        let to = Term::reference(DreamRef::new(remote_ref.clone()));
+
+        let result = t.deliver_send(&caller, &to, Term::from(99i64), false);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None, "remote alias: no local delivery");
+        let pending = t.take_pending_dist_sends();
+        assert_eq!(pending.len(), 1, "a concrete peer alias must route to dist");
+        match &pending[0].target {
+            DistSendTarget::AliasRef { alias } => assert_eq!(alias, &remote_ref),
+            other => panic!("expected AliasRef, got {other:?}"),
+        }
     }
 
     /// A local pid that round-tripped over Erlang distribution comes back

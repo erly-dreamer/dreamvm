@@ -276,6 +276,28 @@ Exit signal semantics cited from OTP source:
     `erl_term.h:660`). Same shape as `normalize_timer_ref_for_lookup` in
     `dreamvm-bif-erlang`, which strips a round-tripped timer ref's creation at
     lookup time.
+  - **Alias-ref local-vs-remote classification (`deliver_send` `Ref` arm,
+    `LOCAL_REF_NODE_SENTINEL`).** A `Pid ! Msg` whose target is a `Ref`
+    (the `[alias|Ref]` reply tag `gen_server:call` uses, OTP 24+) routes
+    locally via `alias_table` or remotely via `DistSendTarget::AliasRef`.
+    The discriminator is NOT `inner.node() != local_node()`: DREAM mints
+    every local ref with the boot sentinel `nonode@nohost` (mirroring OTP's
+    `erts_this_node`, substituted to the live name only at wire-encode time
+    in `dreamvm-distribution::local_identity::resolve`). On a *distributed*
+    node `local_node()` is the live EPMD name (`n@host`) while a local alias
+    ref still says `nonode@nohost`, so a node-name compare would mis-class
+    every local alias as remote and route the reply to a non-existent
+    `nonode@nohost` peer -- losing EVERY `gen_server:call` reply on a
+    distributed node (the `application_controller`/`ct_run` B-CT-AC
+    timeout). The fix: a ref bearing the sentinel was minted here and is
+    LOCAL (`is_local_ref = inner.node() == local_node() || inner.node() ==
+    LOCAL_REF_NODE_SENTINEL`); only a ref bearing a concrete PEER node name
+    is a genuine remote alias. OTP cite: `dist.c:1675-1681`
+    (`erts_dsig_send_alias_msg` selects DOP_ALIAS_SEND only when the alias
+    node differs from `erts_this_node`; a local ref carries `erts_this_node`
+    and never takes that branch). `LOCAL_REF_NODE_SENTINEL` must stay in
+    lock-step with `dreamvm-bif-erlang::process::nonode_atom` and
+    `dreamvm-distribution::local_identity::LOCAL_NODE_SENTINEL`.
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.
