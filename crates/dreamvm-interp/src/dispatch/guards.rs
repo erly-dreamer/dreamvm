@@ -20,7 +20,7 @@
 use dreamvm_ir::{DreamModule, Label, Operand};
 use dreamvm_term::ReprView;
 
-use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label};
+use crate::{InterpError, ProcessImpl, SchedulingPolicy, peek_operand, resolve_label};
 
 /// Apply the shared guard advance/branch decision.
 ///
@@ -59,9 +59,8 @@ pub(crate) fn is_eq_exact<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    branch_on(process, module, fail, av == bv)
+    let passed = peek_operand(a, process)? == peek_operand(b, process)?;
+    branch_on(process, module, fail, passed)
 }
 
 /// is_ne_exact {fail, a, b} -- exact inequality (BEAM `=/=`); branch if equal.
@@ -72,9 +71,8 @@ pub(crate) fn is_ne_exact<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    branch_on(process, module, fail, av != bv)
+    let passed = peek_operand(a, process)? != peek_operand(b, process)?;
+    branch_on(process, module, fail, passed)
 }
 
 /// is_eq {fail, a, b} -- structural equality (BEAM `==`, numeric coercion);
@@ -86,9 +84,8 @@ pub(crate) fn is_eq<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+    let equal =
+        dreamvm_term::Term::cmp_equiv_eq(peek_operand(a, process)?, peek_operand(b, process)?);
     branch_on(process, module, fail, equal)
 }
 
@@ -101,9 +98,8 @@ pub(crate) fn is_ne<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    let equal = dreamvm_term::Term::cmp_equiv_eq(&av, &bv);
+    let equal =
+        dreamvm_term::Term::cmp_equiv_eq(peek_operand(a, process)?, peek_operand(b, process)?);
     branch_on(process, module, fail, !equal)
 }
 
@@ -115,9 +111,8 @@ pub(crate) fn is_ge<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    branch_on(process, module, fail, av >= bv)
+    let passed = peek_operand(a, process)? >= peek_operand(b, process)?;
+    branch_on(process, module, fail, passed)
 }
 
 /// is_lt {fail, a, b} -- branch to fail if a >= b.
@@ -128,9 +123,8 @@ pub(crate) fn is_lt<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let av = eval_operand(a, process)?;
-    let bv = eval_operand(b, process)?;
-    branch_on(process, module, fail, av < bv)
+    let passed = peek_operand(a, process)? < peek_operand(b, process)?;
+    branch_on(process, module, fail, passed)
 }
 
 // ---------------------------------------------------------------------------
@@ -144,11 +138,11 @@ pub(crate) fn is_integer<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
     // Term::is_integer is the single source of truth (Int | BigInt). An
     // inlined Int-only match silently failed `is_integer/1` guards for
     // bignums.
-    branch_on(process, module, fail, v.is_integer())
+    let passed = peek_operand(src, process)?.is_integer();
+    branch_on(process, module, fail, passed)
 }
 
 /// is_atom {fail, src}
@@ -158,8 +152,8 @@ pub(crate) fn is_atom<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.view(), ReprView::Atom(_)))
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Atom(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_pid {fail, src}
@@ -169,8 +163,8 @@ pub(crate) fn is_pid<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.view(), ReprView::Pid(_)))
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Pid(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_list {fail, src} -- nil or cons.
@@ -180,13 +174,11 @@ pub(crate) fn is_list<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Nil | ReprView::Cons(_, _)),
-    )
+    let passed = matches!(
+        peek_operand(src, process)?.view(),
+        ReprView::Nil | ReprView::Cons(_, _)
+    );
+    branch_on(process, module, fail, passed)
 }
 
 /// is_nil {fail, src}
@@ -196,8 +188,8 @@ pub(crate) fn is_nil<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.view(), ReprView::Nil))
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Nil);
+    branch_on(process, module, fail, passed)
 }
 
 /// is_nonempty_list {fail, src} -- cons only.
@@ -207,13 +199,8 @@ pub(crate) fn is_nonempty_list<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Cons(_, _)),
-    )
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Cons(_, _));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_map {fail, src}
@@ -223,12 +210,12 @@ pub(crate) fn is_map<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
     // Term::is_map is the single source of truth (Map | HamtMap). An
     // inlined Map-only match made every >MAP_SMALL_MAP_LIMIT map fail
     // `is_map/1` guards -- io_ansi's capability map (>32 keys) crashed
     // user_drv's prompt redraw with {badmap, Map} through exactly this.
-    branch_on(process, module, fail, v.is_map())
+    let passed = peek_operand(src, process)?.is_map();
+    branch_on(process, module, fail, passed)
 }
 
 /// is_tuple {fail, src}.
@@ -240,13 +227,8 @@ pub(crate) fn is_tuple<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Tuple(_)),
-    )
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Tuple(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_float {fail, src}. OTP opcode 46.
@@ -256,13 +238,8 @@ pub(crate) fn is_float<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Float(_)),
-    )
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Float(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_number {fail, src} -- int, bigint, or float. OTP opcode 47.
@@ -272,16 +249,11 @@ pub(crate) fn is_number<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(
-            v.view(),
-            ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_)
-        ),
-    )
+    let passed = matches!(
+        peek_operand(src, process)?.view(),
+        ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_)
+    );
+    branch_on(process, module, fail, passed)
 }
 
 /// is_reference {fail, src}. OTP opcode 50.
@@ -297,13 +269,11 @@ pub(crate) fn is_reference<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Ref(_) | ReprView::Resource(_)),
-    )
+    let passed = matches!(
+        peek_operand(src, process)?.view(),
+        ReprView::Ref(_) | ReprView::Resource(_)
+    );
+    branch_on(process, module, fail, passed)
 }
 
 /// is_port {fail, src}. OTP opcode 51.
@@ -313,8 +283,8 @@ pub(crate) fn is_port<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.view(), ReprView::Port(_)))
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Port(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_binary {fail, src}. OTP opcode 53.
@@ -324,13 +294,8 @@ pub(crate) fn is_binary<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Binary(_)),
-    )
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Binary(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// `is_bitstring {fail, src}` -- bitstring test (OTP opcode 122).
@@ -352,13 +317,11 @@ pub(crate) fn is_bitstring<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(
-        process,
-        module,
-        fail,
-        matches!(v.view(), ReprView::Binary(_) | ReprView::BitBinary(_)),
-    )
+    let passed = matches!(
+        peek_operand(src, process)?.view(),
+        ReprView::Binary(_) | ReprView::BitBinary(_)
+    );
+    branch_on(process, module, fail, passed)
 }
 
 /// is_function {fail, src} -- arity-agnostic fun test. OTP opcode 77.
@@ -368,8 +331,8 @@ pub(crate) fn is_function<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.view(), ReprView::Fun(_)))
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Fun(_));
+    branch_on(process, module, fail, passed)
 }
 
 /// is_boolean {fail, src} -- branch to fail if src is not `true`/`false`.
@@ -380,8 +343,7 @@ pub(crate) fn is_boolean<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    let is_bool = match v.view() {
+    let is_bool = match peek_operand(src, process)?.view() {
         ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             name == "true" || name == "false"
@@ -405,8 +367,7 @@ pub(crate) fn is_tagged_tuple<P: SchedulingPolicy>(
     arity: u32,
     tag: &dreamvm_term::AtomIndex,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    let passed = match v.view() {
+    let passed = match peek_operand(src, process)?.view() {
         ReprView::Tuple(elems) => {
             elems.len() == arity as usize
                 && elems
@@ -427,7 +388,6 @@ pub(crate) fn test_arity<P: SchedulingPolicy>(
     src: &Operand,
     arity: u32,
 ) -> Result<(), InterpError> {
-    let val = eval_operand(src, process)?;
-    let passed = matches!(val.view(), ReprView::Tuple(elems) if elems.len() == arity as usize);
+    let passed = matches!(peek_operand(src, process)?.view(), ReprView::Tuple(elems) if elems.len() == arity as usize);
     branch_on(process, module, fail, passed)
 }

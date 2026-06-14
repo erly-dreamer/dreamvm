@@ -648,6 +648,63 @@ two sub-levers. One landed:
   is the 457-arm dispatch `match` plus per-opcode `Term::clone`, not the
   operand read.
 
+### Per-opcode clone elimination -- borrow read-only operands (landed)
+
+The flagged next lever after `term_to_vec`: the read-only and element-extract
+opcode families called `eval_operand`, which *clones* the source `Term`, then
+only read it (a guard test / comparison) or extracted one element and dropped
+the clone. `Term::clone` on an immediate is a free word copy, but on a BOXED
+term it is an `Arc` bump (flip-ON) or a deep copy (flip-OFF), and on a CONS it
+is a full O(spine) rebuild under the default collector -- so the clone was pure
+waste wherever the value was only inspected or partially extracted.
+
+A new borrow-reader, **`peek_operand(op, process) -> Result<&Term, _>`** (the
+read-only sibling of `eval_operand`, same `RegisterOutOfBounds` failure
+semantics, zero clone), replaced the clone at every such site. The predicate /
+extracted element is computed while the borrow is live, then released before any
+`&mut process` advance/branch/store -- so behaviour is bit-identical, only the
+clone is gone. Converted sites:
+
+- **Type-test / comparison guards (`dispatch/guards.rs`):** every guard --
+  `is_eq_exact` / `is_ne_exact` / `is_eq` / `is_ne` / `is_ge` / `is_lt`,
+  `is_integer` / `is_atom` / `is_pid` / `is_list` / `is_nil` /
+  `is_nonempty_list` / `is_map` / `is_tuple` / `is_float` / `is_number` /
+  `is_reference` / `is_port` / `is_binary` / `is_bitstring` / `is_function` /
+  `is_boolean`, `is_tagged_tuple`, `test_arity`. All read-only: compute a bool,
+  branch, drop.
+- **`select_val` / `select_tuple_arity` / `is_function2` scrutinees
+  (`lib.rs`):** the scrutinee is compared against the case literals (or read for
+  its tuple arity / fun arity) and never stored.
+- **Element extractors (`dispatch/data.rs`):** `get_tuple_element`, `get_hd`,
+  `get_tl`, `get_list` borrowed the container and clone out *only* the selected
+  element(s). Previously they cloned the WHOLE container via `eval_operand`
+  (`get_list` on an N-element list = an O(N) spine rebuild) and then cloned the
+  head/tail/element out of that clone. The cold shape-mismatch (badmatch) arm
+  still clones the term to build the reason, which is correct -- that path is an
+  error raise, not the hot path.
+
+**Measured** (`cargo bench -p dreamvm-interp --bench dispatch`, before vs after
+on the same machine; new `fib` + `list_walk` benches added for the lever):
+`list_walk:sum_built(2000)` (cons-destructure + list guards per fold step)
+**-22.2%** (65.0 -> 50.5 ms); `fib(28)` (call/recursion + `is_integer` +
+`is_ge` per step) **-11.0%** (97.1 -> 86.4 ms); `factorial(20)` (is_ge /
+is_eq_exact guards) **-3.7%** (28.8 -> 27.9 us). All statistically significant
+(p < 0.05). Full interp + bytecode-execution + differential-oracle suites stay
+green (zero behaviour change).
+
+**Kept as-is (no-win or move-not-borrow):**
+
+- **`op_move`** clones because `move` genuinely *duplicates* a term into a
+  second register (`move X0, X1` leaves X0 intact) -- a real move/copy, not a
+  borrow-able read.
+- **`op_badmatch`** consumes its operand into the raised exception (a move into
+  the error value); the path is cold (error raise) regardless.
+- **The generic `gc_bif2` / `bif2` fallback** builds `[av, bv]` of OWNED terms
+  for `bif_table.dispatch(&[Term])` -- the BIF needs owned args (it may store
+  them / build results from them), and the small-integer arith fast path already
+  bypasses this clone on the fib/sieve arithmetic hot path. Borrowing here would
+  need a `&[&Term]` dispatch ABI for an unclear win; not the lever.
+
 ## Test strategy
 
 - **Real fixtures:** the bytecode-execution tests run committed `.beam`

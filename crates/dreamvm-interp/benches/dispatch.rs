@@ -67,6 +67,32 @@ impl BenchFixture {
     }
 }
 
+/// A single-module fixture loaded from raw `.beam` bytes, exposing one entry
+/// function by atom. Shared shape for the `fib` and `list_walk` dispatch-loop
+/// micro-benchmarks (no cross-module calls; the whole workload stays inside the
+/// dispatch loop).
+struct ModuleFixture {
+    module: DreamModule,
+    bif_table: BifTable,
+    entry_atom: AtomIndex,
+}
+
+impl ModuleFixture {
+    fn from_bytes(bytes: &[u8], entry: &str) -> Self {
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
+        let lowerer = AtomTableLowerer(&atom_table);
+        let module = lower(&module_repr, &lowerer, &bif_table).expect("lower must succeed");
+        let entry_atom = atom_table.intern(entry).expect("intern entry must succeed");
+        Self {
+            module,
+            bif_table,
+            entry_atom,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark: factorial(20) and factorial(5) end-to-end dispatch
 // ---------------------------------------------------------------------------
@@ -114,6 +140,81 @@ fn bench_interp(c: &mut Criterion) {
         );
     });
 
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark: fib(28) -- pure call / recursion + small-int arith + guards
+// ---------------------------------------------------------------------------
+//
+// `fib(N)` (naive double recursion) is the canonical fixnum call-stress: no
+// bignum confound, exponential call volume. It exercises the call/return path,
+// the `is_integer` + `is_ge` (`N > 1`) read-only guards, the `select_val` /
+// clause-head dispatch, and the small-integer arith fast path -- the opcodes
+// the per-opcode clone-elimination lever touches on the recursion spine. The
+// fixture is module-local (no cross-module calls), so the whole workload lives
+// in the dispatch loop.
+fn bench_fib(c: &mut Criterion) {
+    let fixture = ModuleFixture::from_bytes(dreamvm_test_fixtures::fixture_bytes("fib"), "fib");
+
+    let mut group = c.benchmark_group("fib");
+    let arg = Term::from(28_i64);
+    group.bench_function("fib28/latency_policy", |b| {
+        b.iter_batched(
+            || fixture.entry_atom.clone(),
+            |atom| {
+                let result = call_function_with_policy::<LatencyPolicy>(
+                    black_box(&fixture.module),
+                    atom,
+                    black_box(std::slice::from_ref(&arg)),
+                    &fixture.bif_table,
+                )
+                .expect("fib(28) must not fail");
+                black_box(result);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark: list_walk -- cons destructure (get_list) + list guards
+// ---------------------------------------------------------------------------
+//
+// `list_walk:sum_built(N)` builds an N-element list (put_list) then folds it to
+// an integer, recursing one cons-cell per step. This is the LIST-HEAVY dispatch
+// workload: each fold step fires `is_nonempty_list` / `is_nil` (head match),
+// `get_list` (cons destructure), `is_integer` (element guard), and small-int
+// arith -- exactly the read-only-guard + element-extract opcodes the clone
+// lever targets. Under the default collector a cons clone is an O(spine)
+// rebuild, so the get_list whole-cons clone the lever removed was the dominant
+// per-step cost. The fixture is self-contained (no external module deps).
+// `list_walk.erl` is committed next to this bench; regenerate the `.beam` with
+// the mise-pinned erlc: `erlc -o crates/dreamvm-interp/benches \
+// crates/dreamvm-interp/benches/list_walk.erl`.
+fn bench_list_walk(c: &mut Criterion) {
+    const LIST_WALK_BEAM: &[u8] = include_bytes!("list_walk.beam");
+    let fixture = ModuleFixture::from_bytes(LIST_WALK_BEAM, "sum_built");
+
+    let mut group = c.benchmark_group("list_walk");
+    let arg = Term::from(2000_i64);
+    group.bench_function("sum_built2000/latency_policy", |b| {
+        b.iter_batched(
+            || fixture.entry_atom.clone(),
+            |atom| {
+                let result = call_function_with_policy::<LatencyPolicy>(
+                    black_box(&fixture.module),
+                    atom,
+                    black_box(std::slice::from_ref(&arg)),
+                    &fixture.bif_table,
+                )
+                .expect("list_walk:sum_built(2000) must not fail");
+                black_box(result);
+            },
+            BatchSize::SmallInput,
+        );
+    });
     group.finish();
 }
 
@@ -228,5 +329,11 @@ fn bench_call_resolution(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_interp, bench_call_resolution);
+criterion_group!(
+    benches,
+    bench_interp,
+    bench_fib,
+    bench_list_walk,
+    bench_call_resolution
+);
 criterion_main!(benches);

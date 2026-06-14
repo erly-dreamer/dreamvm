@@ -15,7 +15,8 @@ use dreamvm_ir::{Operand, Register};
 use dreamvm_term::{ReprView, Term};
 
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, store_register,
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, peek_operand,
+    store_register,
 };
 
 /// put_list {head, tail, dst} -- build a cons cell.
@@ -56,8 +57,10 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
     index: u32,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let tuple_term = eval_operand(src, process)?;
-    let elem = match tuple_term.view() {
+    // Borrow the source tuple, clone out only the selected element. Cloning the
+    // whole tuple via `eval_operand` first (a boxed deep-copy / Arc bump of
+    // every element) is wasted -- the opcode keeps exactly one element.
+    let elem = match peek_operand(src, process)?.view() {
         ReprView::Tuple(elems) => {
             let idx = index as usize;
             elems
@@ -88,19 +91,21 @@ pub(crate) fn get_hd<P: SchedulingPolicy>(
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    match v.view() {
-        ReprView::Cons(pair_h, _pair_t) => {
-            let head = pair_h.clone();
-            store_register(dst, head, process)?;
-            process.ip += 1;
-        }
+    // Borrow the source cons, clone out only the head. Cloning the whole cons
+    // via `eval_operand` (a full O(n) spine rebuild under the default collector)
+    // and then taking its head is pure waste -- the opcode keeps only the head.
+    let head = match peek_operand(src, process)?.view() {
+        ReprView::Cons(pair_h, _pair_t) => pair_h.clone(),
+        // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
+            let v = eval_operand(src, process)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));
         }
-    }
+    };
+    store_register(dst, head, process)?;
+    process.ip += 1;
     Ok(())
 }
 
@@ -113,19 +118,20 @@ pub(crate) fn get_tl<P: SchedulingPolicy>(
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    match v.view() {
-        ReprView::Cons(_pair_h, pair_t) => {
-            let tail = pair_t.clone();
-            store_register(dst, tail, process)?;
-            process.ip += 1;
-        }
+    // Borrow the source cons, clone out only the tail. Cloning the whole cons
+    // first and then taking its tail is pure waste.
+    let tail = match peek_operand(src, process)?.view() {
+        ReprView::Cons(_pair_h, pair_t) => pair_t.clone(),
+        // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
+            let v = eval_operand(src, process)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));
         }
-    }
+    };
+    store_register(dst, tail, process)?;
+    process.ip += 1;
     Ok(())
 }
 
@@ -139,21 +145,22 @@ pub(crate) fn get_list<P: SchedulingPolicy>(
     hd: Register,
     tl: Register,
 ) -> Result<(), InterpError> {
-    let v = eval_operand(src, process)?;
-    match v.view() {
-        ReprView::Cons(pair_h, pair_t) => {
-            let head = pair_h.clone();
-            let tail = pair_t.clone();
-            store_register(hd, head, process)?;
-            store_register(tl, tail, process)?;
-            process.ip += 1;
-        }
+    // Borrow the source cons, clone out only head and tail. Cloning the whole
+    // cons via `eval_operand` (a full O(n) spine rebuild) before destructuring
+    // it is pure waste.
+    let (head, tail) = match peek_operand(src, process)?.view() {
+        ReprView::Cons(pair_h, pair_t) => (pair_h.clone(), pair_t.clone()),
+        // Cold mismatch path: clone the term to build the badmatch reason.
         _ => {
+            let v = eval_operand(src, process)?;
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badmatch_no_interner(v),
             ));
         }
-    }
+    };
+    store_register(hd, head, process)?;
+    store_register(tl, tail, process)?;
+    process.ip += 1;
     Ok(())
 }
 

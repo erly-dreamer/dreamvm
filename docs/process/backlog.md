@@ -641,8 +641,18 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   (2) `eval_operand` bounds check -- CLOSED (kept safe): the safe `.get()`
   fusion measured ~0% (LLVM already elides the redundant index check) and an
   `unsafe get_unchecked` cannot meet ADR 0009's >=20% bar, so the check stays.
-  **Remaining:** the 457-arm dispatch `match` + per-opcode `Term::clone`
-  (fib(35): DREAM ~2.9s / C BEAM 0.15s, ~20x raw compute gap). Hot workload is
+  (3) per-opcode `Term::clone` on read-only operands -- LANDED (2026-06-14):
+  a borrow reader `peek_operand -> &Term` replaced the `eval_operand` clone in
+  all type-test / comparison guards, the `select_val` / `select_tuple_arity` /
+  `is_function2` scrutinees, and the element-extract ops (`get_tuple_element` /
+  `get_hd` / `get_tl` / `get_list` -- `get_list` had been cloning the whole
+  list spine before destructuring it). Criterion: list_walk(2000) -22.2%,
+  fib(28) -11.0%, factorial(20) -3.7% (all p<0.05), behaviour identical, suites
+  green. `op_move` / `op_badmatch` / the generic gc_bif fallback kept as-is
+  (genuine moves / owned-arg dispatch).
+  **Remaining:** the 457-arm dispatch `match` + the genuine move/store/construct
+  clones (op_move, put_list, put_tuple) (fib(35): DREAM ~2.9s / C BEAM 0.15s,
+  ~20x raw compute gap). Hot workload is
   `erl_scan`/`erl_parse` during `.app` file parsing (687KB `erl_parse.beam`);
   largest single intra-module gap: 0.75s in `erl_scan` between two cross-module
   dispatch events. See `docs/process/rebar3-empirical-investigation.md`

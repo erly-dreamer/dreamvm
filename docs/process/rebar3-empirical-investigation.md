@@ -180,6 +180,34 @@ The next two cliffs were BIF/code gaps, not escript/launcher gaps:
     intra-module gap is dominated by the 457-arm dispatch `match` + per-opcode
     `Term::clone`, not the operand bounds check; that is the next probe.
 
+  - **Per-opcode `Term::clone` on read-only operands -- LANDED (2026-06-14).**
+    The per-opcode-clone flag from the rows above, attacked. The read-only
+    opcode families (type-test / comparison guards, `select_val` /
+    `select_tuple_arity` / `is_function2` scrutinees) and the element-extract
+    ops (`get_tuple_element`, `get_hd`, `get_tl`, `get_list`) called
+    `eval_operand`, which *clones* the source `Term`, then only inspected it or
+    extracted a single element. On a BOXED term that clone is an `Arc` bump /
+    deep copy; on a CONS it is a full O(spine) rebuild under the default
+    collector. A new borrow-reader `peek_operand(op, process) -> &Term`
+    (read-only sibling of `eval_operand`, identical `RegisterOutOfBounds`
+    semantics, zero clone) replaced the clone at every such site; the predicate
+    / extracted element is computed under the live borrow, then released before
+    any `&mut process` advance/store, so behaviour is bit-identical. The worst
+    offender was `get_list` (cons destructure): it cloned the WHOLE list (O(n)
+    spine rebuild) and then cloned the head/tail out of that clone -- now it
+    borrows the cons and clones only the head + tail. Measured (criterion
+    before/after, new `fib` + `list_walk` benches in `dispatch.rs`):
+    **list_walk:sum_built(2000) -22.2%** (65.0 -> 50.5 ms),
+    **fib(28) -11.0%** (97.1 -> 86.4 ms), **factorial(20) -3.7%**
+    (28.8 -> 27.9 us); all p < 0.05. Full interp + bytecode-execution +
+    differential-oracle suites green. Kept as-is (genuine move, not a
+    borrow-able read): `op_move` (`move` duplicates into a 2nd register),
+    `op_badmatch` (consumes operand into the error), and the generic
+    `gc_bif2`/`bif2` fallback `[av, bv]` (BIF dispatch needs owned args; the
+    small-int arith fast path already bypasses it on the fib/sieve hot path).
+    The residual intra-module gap is now the 457-arm dispatch `match` itself
+    plus the still-cloning move/store/construct ops -- the next probe.
+
 ---
 
 ## Cliff #3: compile:file/2 -- investigation and resolution (2026-06-06)

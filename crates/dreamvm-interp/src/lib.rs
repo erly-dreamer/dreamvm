@@ -13408,7 +13408,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
+        // Read-only scrutinee: borrow it, never clone. `select_val` only
+        // compares the value against each case literal and picks a branch
+        // (no store), so cloning a boxed scrutinee (a tagged tuple / atom-keyed
+        // term reached through a register) is pure waste -- same lever as the
+        // guard family.
+        let v = peek_operand(src, self.process)?;
         #[cfg(feature = "unsafe-arena")]
         if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
             let self_id = ((self.process.pid.inner().id() as u64) << 32)
@@ -13441,7 +13446,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let target = cases
             .iter()
-            .find(|(case_val, _)| *case_val == v)
+            .find(|(case_val, _)| case_val == v)
             .map(|(_, label)| *label)
             .unwrap_or(*fail);
         self.process.ip = resolve_label(&self.cur_module, target)?;
@@ -14367,8 +14372,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
-        let arity = match v.view() {
+        // Read-only scrutinee: borrow it, never clone. Only the tuple arity is
+        // read; the value is not stored.
+        let arity = match peek_operand(src, self.process)?.view() {
             ReprView::Tuple(elems) => elems.len() as u32,
             _ => {
                 // Not a tuple: branch to fail (compiler always guards with
@@ -16589,8 +16595,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
-        let req_arity = match eval_operand(arity, self.process)?.view() {
+        // Read-only guard: both operands are inspected, never stored. Borrow
+        // them rather than cloning (a boxed fun / bignum arity would clone).
+        let req_arity = match peek_operand(arity, self.process)?.view() {
             ReprView::Int(n) => n as u32,
             _ => {
                 return Err(InterpError::Exception(
@@ -16598,7 +16605,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ));
             }
         };
-        let is_fun_of_arity = match v.view() {
+        let is_fun_of_arity = match peek_operand(src, self.process)?.view() {
             ReprView::Fun(f) => f.arity == req_arity,
             _ => false,
         };
@@ -17276,6 +17283,51 @@ fn eval_operand<P: SchedulingPolicy>(
             let idx = *idx as usize;
             if idx < y_top {
                 Ok(process.y_stack[y_top - 1 - idx].clone())
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg: *reg })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// peek_operand -- borrow a source operand's Term, no clone
+// ---------------------------------------------------------------------------
+
+/// Borrow a source operand's current `Term` value WITHOUT cloning it.
+///
+/// The read-only sibling of [`eval_operand`]. For a `Literal` it borrows the
+/// term held in the operand; for a `Register` it borrows the slot in the
+/// X/Y file. Returns [`InterpError::RegisterOutOfBounds`] for an out-of-range
+/// register, exactly as `eval_operand` does -- so the failure semantics are
+/// identical, only the clone is gone.
+///
+/// This is the lever for the read-only opcode families (type-test / comparison
+/// guards, `select_val` scrutinee): they read the term, compute a predicate or
+/// pick a branch, then drop it. `eval_operand`'s clone on a BOXED term
+/// (cons-spine rebuild, tuple deep-copy, Arc bump) is pure waste on those
+/// paths. The returned borrow ties to `process`; the predicate must be computed
+/// (releasing the borrow) before any `&mut process` advance/branch call.
+#[inline]
+fn peek_operand<'a, P: SchedulingPolicy>(
+    op: &'a Operand,
+    process: &'a ProcessImpl<P>,
+) -> Result<&'a Term, InterpError> {
+    match op {
+        Operand::Literal(t) => Ok(t),
+        Operand::Register(reg @ Register::X(idx)) => {
+            let idx = *idx as usize;
+            if idx < process.x_regs.len() {
+                Ok(&process.x_regs[idx])
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg: *reg })
+            }
+        }
+        Operand::Register(reg @ Register::Y(idx)) => {
+            let y_top = process.y_top;
+            let idx = *idx as usize;
+            if idx < y_top {
+                Ok(&process.y_stack[y_top - 1 - idx])
             } else {
                 Err(InterpError::RegisterOutOfBounds { reg: *reg })
             }

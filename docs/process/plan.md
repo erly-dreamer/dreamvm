@@ -374,8 +374,16 @@ The *Now*-adjacent slice behind the two keystones; full detail in
    destructure; now walks by borrow (`view()`), ~2.4x isolated. The companion
    `eval_operand` bounds-check sub-lever was investigated and kept safe (the
    safe `.get()` fusion measured ~0%; `unsafe` cannot meet ADR 0009's >=20%
-   bar). Remaining intra-module lever: the 457-arm dispatch `match` +
-   per-opcode `Term::clone`. See `rebar3-empirical-investigation.md`.
+   bar). **Per-opcode `Term::clone` sub-lever LANDED (2026-06-14):** a borrow
+   reader `peek_operand(op, process) -> &Term` replaced the `eval_operand`
+   clone in the read-only opcode families (all type-test / comparison guards,
+   `select_val` / `select_tuple_arity` / `is_function2` scrutinees) and the
+   element-extract ops (`get_tuple_element` / `get_hd` / `get_tl` / `get_list`
+   -- the last cloned the whole list spine before destructuring it). Criterion:
+   list_walk(2000) -22.2%, fib(28) -11.0%, factorial(20) -3.7% (all p<0.05),
+   zero behaviour change. Remaining intra-module lever: the 457-arm dispatch
+   `match` itself + the genuine move/store/construct clones (op_move, put_*).
+   See `rebar3-empirical-investigation.md`.
 2. **Scheduler/spawn + mailbox/messaging levers** for ring (~95x) and
    gen_server (~19x); fix the closure-spawn-child scheduling bug
    (`unlink_ack_protocol_passes`); land cross-table mid-flight migration
