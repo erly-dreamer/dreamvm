@@ -61,6 +61,16 @@ fn frame_long(term: &Term) -> Vec<u8> {
     out
 }
 
+fn trace_frame(term: &Term) -> Vec<u8> {
+    let etf = erly_etf::encode_with_prefix(term);
+    let size = u32::try_from(etf.len()).expect("test ETF fits in u32");
+    let mut out = Vec::with_capacity(5 + etf.len());
+    out.push(0);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(&etf);
+    out
+}
+
 fn make_pid() -> Pid {
     Pid::new(
         "nonode@nohost".parse::<Atom>().expect("valid atom"),
@@ -297,6 +307,11 @@ fn write_node_pair(dir: &Path, stem: &str, node_name: &str) {
     std::fs::write(&trace_path, b"").expect("write trace");
 }
 
+fn write_node_pair_with_trace(dir: &Path, stem: &str, node_name: &str, trace: &[u8]) {
+    write_ti_with_node(dir, stem, node_name);
+    std::fs::write(dir.join(stem), trace).expect("write trace");
+}
+
 /// Write a `.ti` file with no `node` key (uses a different key so
 /// the parse succeeds but `extract_node_atom` finds nothing).
 fn write_ti_no_node_key(dir: &Path, stem: &str) {
@@ -510,6 +525,43 @@ fn session_integrity_is_accessible_after_strict_open() {
 }
 
 // ------------------------------------------------------------------
+// TtbSession::read_merged tests
+// ------------------------------------------------------------------
+
+fn trace_ts_exit(timestamp: i32) -> Vec<u8> {
+    let term = Term::Tuple(vec![
+        small_atom("trace_ts"),
+        Term::Pid(make_pid()),
+        small_atom("exit"),
+        small_atom("normal"),
+        integer(timestamp),
+    ]);
+    trace_frame(&term)
+}
+
+#[test]
+fn read_merged_orders_events_across_nodes_by_timestamp() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "z_second@host-log",
+        "second@host",
+        &trace_ts_exit(30),
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "a_first@host-log",
+        "first@host",
+        &trace_ts_exit(10),
+    );
+
+    let session = erly_ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    let nodes: Vec<&str> = merged.iter().map(|event| event.node.as_str()).collect();
+    assert_eq!(nodes, ["first@host", "second@host"]);
+}
+
+// ------------------------------------------------------------------
 // TtbSession::resolve_pid tests
 // ------------------------------------------------------------------
 
@@ -617,6 +669,35 @@ fn resolve_pid_mfa_returns_mfa_info() {
             assert_eq!(*arity, 0);
         }
         other => panic!("expected Mfa variant, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_pid_returns_last_info_across_nodes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid = make_pid_with_num(300);
+    write_ti_with_pid(
+        tmp.path(),
+        "a_first@host-log",
+        "first@host",
+        &pid,
+        &small_atom("first_name"),
+    );
+    write_ti_with_pid(
+        tmp.path(),
+        "z_second@host-log",
+        "second@host",
+        &pid,
+        &small_atom("second_name"),
+    );
+
+    let session = erly_ttb::open(tmp.path()).expect("opens");
+    let resolved = session
+        .resolve_pid(&pid)
+        .expect("resolve_pid must return Some for a pid in the table");
+    match resolved {
+        PidInfo::Registered(name) => assert_eq!(name.as_str(), "second_name"),
+        other => panic!("expected Registered variant, got {other:?}"),
     }
 }
 

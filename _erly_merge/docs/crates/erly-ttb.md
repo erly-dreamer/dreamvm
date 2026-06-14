@@ -504,7 +504,7 @@ by the declared frame size).
 
 ## Test strategy
 
-- **`tests/unit.rs`** (27 tests). Per-error-variant tests using
+- **`tests/unit.rs`** (29 tests). Per-error-variant tests using
   hand-corrupted `.ti` blobs; per-variant integrity tests for
   missing trace file, malformed framing, multi-node merge, and
   pid-info enrichment.
