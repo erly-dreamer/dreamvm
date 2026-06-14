@@ -38,7 +38,8 @@ pub use probe::probe;
 pub use types::{CprofAnalysis, CprofFunction, CprofMfa, CprofModule};
 
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
-/// `cprof:analyse/0,1` or `cprof:analyse/2` return term.
+/// `cprof:analyse/0`, `cprof:analyse/1`, or `cprof:analyse/2`
+/// return term.
 ///
 /// Same as decoding the bytes into a [`erly_etf::Term`] and calling
 /// [`parse_term`]. Pure; never panics on user input.
@@ -61,9 +62,11 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<CprofAnalysis, CprofError> {
 /// multiple consumers).
 ///
 /// Accepts two top-level shapes:
-/// - 2-tuple `{AllCallCount, ModList}` -- the `analyse/0,1` form.
-/// - 3-tuple `{Mod, ModCallCount, FuncList}` -- the `analyse/2` form,
-///   lifted to a single-module [`CprofAnalysis`].
+/// - 2-tuple `{AllCallCount, ModList}` from `analyse/0` or
+///   `analyse/1` when the argument is a limit integer.
+/// - 3-tuple `{Mod, ModCallCount, FuncList}` from `analyse/1` when the
+///   argument is a module atom, or from `analyse/2`. This is lifted to a
+///   single-module [`CprofAnalysis`].
 ///
 /// # Errors
 ///

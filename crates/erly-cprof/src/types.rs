@@ -2,21 +2,21 @@ use erly_symbols::Atom;
 
 /// A parsed cprof analysis result.
 ///
-/// Maps to the `analyse/1` return shape:
+/// Maps to the aggregate `analyse/0` / `analyse(Limit)` return shape:
 /// `{AllCallCount, [{Mod, ModCallCount, [{MFA, Count}, ...]}, ...]}`.
 ///
-/// `analyse/2` (single-module form) returns a
+/// `analyse(Mod)` and `analyse(Mod, Limit)` return a
 /// `{Mod, ModCallCount, FuncList}` tuple instead. The parser
 /// accepts both: the 3-tuple form lifts to a single-module
 /// analysis with `total_call_count == ModCallCount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CprofAnalysis {
-    /// `AllCallCount` from `analyse/1` -- sum of `ModCallCount`
+    /// `AllCallCount` from the aggregate form, the sum of `ModCallCount`
     /// across every entry in `modules`.
     ///
-    /// For the single-module 3-tuple form (`analyse/2`), this is set
-    /// to `ModCallCount` (the only module's sum).
+    /// For the single-module 3-tuple form, this is set to
+    /// `ModCallCount` (the only module's sum).
     pub(crate) total_call_count: u64,
     /// One entry per module that had any call-count data.
     ///

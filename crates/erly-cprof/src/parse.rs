@@ -1,9 +1,10 @@
 //! Term-to-struct conversion for cprof analyse output.
 //!
-//! Entry point: [`parse_term`]. The function accepts either the 2-tuple
-//! shape returned by `cprof:analyse/0,1` or the 3-tuple shape returned
-//! by `cprof:analyse/2`. The distinction is made by inspecting the
-//! top-level tuple arity.
+//! Entry point: [`parse_term`]. The function accepts either the aggregate
+//! 2-tuple shape returned by `cprof:analyse/0` and
+//! `cprof:analyse(Limit)`, or the single-module 3-tuple shape returned
+//! by `cprof:analyse(Mod)` and `cprof:analyse(Mod, Limit)`. The
+//! distinction is made by inspecting the top-level tuple arity.
 //!
 //! Integer extraction handles `SmallInteger(u8)`, `Integer(i32)`
 //! (non-negative only), and `BigInt` (positive/zero, fits in u64).
@@ -24,9 +25,10 @@ use crate::types::{CprofAnalysis, CprofFunction, CprofMfa, CprofModule};
 /// Parse a pre-decoded [`erly_etf::Term`] into a [`CprofAnalysis`].
 ///
 /// Accepts two shapes:
-/// - 2-tuple `{AllCallCount, ModList}` -- `analyse/0,1` form.
-/// - 3-tuple `{Mod, ModCallCount, FuncList}` -- `analyse/2` form,
-///   lifted to a single-module `CprofAnalysis`.
+/// - 2-tuple `{AllCallCount, ModList}` from `analyse/0` or
+///   `analyse(Limit)`.
+/// - 3-tuple `{Mod, ModCallCount, FuncList}` from `analyse(Mod)` or
+///   `analyse(Mod, Limit)`, lifted to a single-module `CprofAnalysis`.
 pub(crate) fn parse_term(term: Term) -> Result<CprofAnalysis, CprofError> {
     match term {
         Term::Tuple(elements) => match elements.len() {
@@ -34,7 +36,7 @@ pub(crate) fn parse_term(term: Term) -> Result<CprofAnalysis, CprofError> {
             3 => parse_analyse_2(elements),
             n => Err(CprofError::InvalidShape {
                 detail: format!(
-                    "expected a 2-tuple (analyse/0,1) or 3-tuple (analyse/2), got {n}-tuple"
+                    "expected aggregate 2-tuple or single-module 3-tuple, got {n}-tuple"
                 ),
             }),
         },
@@ -45,7 +47,7 @@ pub(crate) fn parse_term(term: Term) -> Result<CprofAnalysis, CprofError> {
 }
 
 // ---------------------------------------------------------------------------
-// analyse/0,1 form: {AllCallCount, [ModEntry, ...]}
+// Aggregate form: {AllCallCount, [ModEntry, ...]}
 // ---------------------------------------------------------------------------
 
 fn parse_analyse_01(mut elements: Vec<Term>) -> Result<CprofAnalysis, CprofError> {
@@ -63,7 +65,7 @@ fn parse_analyse_01(mut elements: Vec<Term>) -> Result<CprofAnalysis, CprofError
 }
 
 // ---------------------------------------------------------------------------
-// analyse/2 form: {Mod, ModCallCount, FuncList}
+// Single-module form: {Mod, ModCallCount, FuncList}
 // ---------------------------------------------------------------------------
 
 fn parse_analyse_2(mut elements: Vec<Term>) -> Result<CprofAnalysis, CprofError> {

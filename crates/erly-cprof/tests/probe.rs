@@ -28,7 +28,7 @@ fn probe_true_for_typical_analyse() {
     // 2-tuple {AllCallCount::integer(), [...]}
     assert!(
         probe(CPROF_TYPICAL),
-        "probe should return true for typical analyse/1 output"
+        "probe should return true for typical aggregate analyse output"
     );
 }
 
@@ -37,7 +37,7 @@ fn probe_true_for_single_module() {
     // 3-tuple {Mod::atom(), ModCallCount::integer(), [...]}
     assert!(
         probe(CPROF_SINGLE_MODULE),
-        "probe should return true for analyse/2 single-module output"
+        "probe should return true for single-module analyse output"
     );
 }
 

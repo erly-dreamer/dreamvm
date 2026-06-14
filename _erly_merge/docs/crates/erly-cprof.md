@@ -59,9 +59,10 @@ Two surfaces: an ETF-bytes parser and a pre-decoded
 pub fn probe(bytes: &[u8]) -> bool;
 
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
-/// `cprof:analyse/0,1` return term. Same as decoding the bytes
-/// into a [`erly_etf::Term`] and calling [`parse_term`]. Pure;
-/// never panics on user input.
+/// `cprof:analyse/0`, `cprof:analyse/1`, or `cprof:analyse/2`
+/// return term. Same as decoding the bytes into a
+/// [`erly_etf::Term`] and calling [`parse_term`]. Pure; never
+/// panics on user input.
 pub fn parse_bytes(bytes: &[u8])
     -> Result<CprofAnalysis, CprofError>;
 
@@ -76,16 +77,16 @@ pub fn parse_term(term: erly_etf::Term)
 
 /// A parsed cprof analysis result.
 ///
-/// Maps to the `analyse/1` return shape:
+/// Maps to the aggregate `analyse/0` / `analyse(Limit)` return shape:
 /// `{AllCallCount, [{Mod, ModCallCount, [{MFA, Count}, ...]}, ...]}`.
 ///
-/// `analyse/2` (single-module form) returns a
+/// `analyse(Mod)` and `analyse(Mod, Limit)` return a
 /// `{Mod, ModCallCount, FuncList}` tuple instead. The parser
 /// accepts both: the 3-tuple form lifts to a single-module
 /// analysis with `total_call_count == ModCallCount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CprofAnalysis {
-    /// `AllCallCount` from `analyse/1` -- sum of `ModCallCount`
+    /// `AllCallCount` from the aggregate form, the sum of `ModCallCount`
     /// across every entry in `modules`.
     total_call_count: u64,
     /// One entry per module that had any call-count data.
@@ -179,7 +180,9 @@ pub enum CprofError {
 
 ### Format details (precise)
 
-**`analyse/0,1` shape.** Per `cprof.erl:306-338`:
+**Aggregate 2-tuple shape.** Per `cprof.erl:306-338`, produced by
+`analyse/0` and by `analyse/1` when the argument is a non-negative
+integer limit:
 
 ```erlang
 {AllCallCount :: non_neg_integer(),
@@ -202,7 +205,9 @@ The outer 2-tuple's first element is the sum of every
 descending `FuncCallCount` and may be filtered by the
 `Limit` argument.
 
-**`analyse/2` shape.** Per `cprof.erl:368-383`:
+**Single-module 3-tuple shape.** Per `cprof.erl:327-340` and
+`cprof.erl:368-383`, produced by `analyse/1` when the argument is a
+module atom and by `analyse/2`:
 
 ```erlang
 {Mod :: atom(),

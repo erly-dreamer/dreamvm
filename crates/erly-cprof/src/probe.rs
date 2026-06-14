@@ -1,5 +1,5 @@
-/// Returns `true` if `bytes` look like ETF-encoded `cprof:analyse/0,1` or
-/// `cprof:analyse/2` output.
+/// Returns `true` if `bytes` look like ETF-encoded `cprof:analyse/0`,
+/// `cprof:analyse/1`, or `cprof:analyse/2` output.
 ///
 /// # Structural check (per ADR 0018)
 ///
@@ -17,7 +17,7 @@
 /// - `ATOM_UTF8_EXT`       = 118 (`'v'`) -- 2-byte len prefix
 /// - `SMALL_ATOM_UTF8_EXT` = 119 (`'w'`) -- 1-byte len prefix
 ///
-/// ## Two-tuple form -- `analyse/0,1`
+/// ## Two-tuple aggregate form
 ///
 /// ```text
 /// bytes[0] = 0x83                        -- ETF version
@@ -26,7 +26,7 @@
 /// bytes[3] = one of {97, 98, 110}        -- integer tag (AllCallCount)
 /// ```
 ///
-/// ## Three-tuple form -- `analyse/2`
+/// ## Three-tuple single-module form
 ///
 /// ```text
 /// bytes[0] = 0x83                        -- ETF version
