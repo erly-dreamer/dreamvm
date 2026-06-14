@@ -19,7 +19,7 @@
 //! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
 //! - `status`: current lifecycle state.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -358,22 +358,25 @@ pub enum ProcessStatus {
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
     /// process wakes when a message matching the MFA arrives.
     Hibernated,
-    /// Explicitly suspended via `erlang:suspend_process/1`.
+    /// Explicitly suspended via `erlang:suspend_process/1,2`.
     ///
     /// A `Suspended` process is removed from the run queue and stays off it
-    /// until `erlang:resume_process/1` is called by the suspending process.
-    /// Unlike `Waiting` (which is woken by messages), a `Suspended` process
-    /// does NOT respond to incoming messages or signals by transitioning to
-    /// `Runnable`. Messages still accumulate in the mailbox; they are seen on
-    /// resume.
+    /// until every process suspending it has resumed it (see
+    /// [`Process::suspenders`]). Unlike `Waiting` (which is woken by messages),
+    /// a `Suspended` process does NOT respond to incoming messages or signals
+    /// by transitioning to `Runnable`. Messages still accumulate in the
+    /// mailbox; they are seen on resume.
     ///
-    /// OTP: `ERTS_PSFLG_SUSPENDED` in `erl_process.h`. The OTP implementation
-    /// supports nested suspend counts (`erts_suspend` / `erts_resume`); DREAM
-    /// stores a boolean-equivalent single level (sufficient for the debugger
-    /// use case). Multi-level nesting is a v0.6-deferred extension.
+    /// The per-suspender nested suspend counts live in
+    /// [`Process::suspenders`]; this status is the run-state projection of
+    /// "total suspend count > 0". OTP keeps these as a separate
+    /// `ERTS_PSFLG_SUSPENDED` flag layered over the run state plus a suspend
+    /// monitor per suspender; DREAM folds the schedulable run states into this
+    /// single status while the count map carries the per-suspender accounting.
     ///
-    /// OTP source: `erts/emulator/beam/bif.c:suspend_process_1`,
-    /// `erts/emulator/beam/erl_process.c:erts_suspend`.
+    /// OTP source: `erts/emulator/beam/erl_process.c`
+    /// `erts_internal_suspend_process_2` / `resume_process_1`;
+    /// `ERTS_PSFLG_SUSPENDED` in `erl_process.h`.
     Suspended,
     /// Exit has been initiated; cleanup (link/monitor notification) in progress.
     Exiting(ExitStatusReason),
@@ -1331,6 +1334,40 @@ pub struct Process {
     /// Current lifecycle status.
     pub status: ProcessStatus,
 
+    /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
+    ///
+    /// Maps each suspending process's pid to the number of times it has
+    /// suspended *this* process without a matching `resume_process/1`. A
+    /// suspender's count is always `>= 1` while present (the entry is removed
+    /// when it drops to zero). This process is scheduler-suspended -- status
+    /// [`ProcessStatus::Suspended`], held off the run queue -- iff this map is
+    /// non-empty.
+    ///
+    /// This mirrors OTP's suspend monitors: a `suspend_process` call inserts /
+    /// increments a per-caller suspend monitor with a count
+    /// (`ERTS_MSUSPEND_STATE_COUNTER_MASK`); `resume_process` decrements the
+    /// *caller's* count and `badarg`s if the caller is not currently
+    /// suspending the target; the target only becomes schedulable again when
+    /// every suspender's count has reached zero (all monitors removed).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c`
+    /// `erts_internal_suspend_process_2` / `resume_process_1` -- the
+    /// `ErtsMonitorSuspend` per-origin monitor tree keyed by target pid.
+    pub suspenders: HashMap<ErlPid, u32>,
+
+    /// The set of processes this process is currently suspending.
+    ///
+    /// The origin-side mirror of [`Self::suspenders`]: if `A` suspends `B`,
+    /// then `B.suspenders` contains `A` and `A.suspending` contains `B`. Kept
+    /// so that when a suspender exits, its outstanding suspends can be released
+    /// without an O(N) walk of the whole process table, and so the symmetric
+    /// state stays consistent on abnormal termination.
+    ///
+    /// OTP keeps the suspend monitor's origin half on the suspender's monitor
+    /// tree (`ERTS_P_MONITORS`) and the target half on the suspendee's
+    /// (`ERTS_P_LT_MONITORS`); this set is DREAM's origin-half equivalent.
+    pub suspending: HashSet<ErlPid>,
+
     /// Entry intent set by `bif_spawn_3`.
     ///
     /// `Some(intent)` after `bif_spawn_3` records the MFA to execute.
@@ -1776,6 +1813,8 @@ impl Process {
                 ..Default::default()
             },
             status: ProcessStatus::Created,
+            suspenders: HashMap::new(),
+            suspending: HashSet::new(),
             spawn_intent: None,
             signal_queue: SignalQueue::new(),
             receive_timer: None,
@@ -1801,6 +1840,63 @@ impl Process {
     /// The canonical `erly_symbols::Pid` for this process.
     pub fn canonical_pid(&self) -> &ErlPid {
         self.pid.inner()
+    }
+
+    /// Total suspend count across all suspenders.
+    ///
+    /// Zero iff no process is currently suspending this one. The process is
+    /// scheduler-suspended iff this is `> 0`.
+    pub fn suspend_count(&self) -> u32 {
+        self.suspenders.values().sum()
+    }
+
+    /// Whether any process is currently suspending this one.
+    pub fn is_suspended(&self) -> bool {
+        !self.suspenders.is_empty()
+    }
+
+    /// Whether `suspender` is currently suspending this process (count `>= 1`).
+    pub fn is_suspended_by(&self, suspender: &ErlPid) -> bool {
+        self.suspenders.contains_key(suspender)
+    }
+
+    /// Record one more suspend from `suspender`, returning the new total.
+    ///
+    /// Increments `suspender`'s nested count (inserting at `1` on first
+    /// suspend). Transitioning the process into [`ProcessStatus::Suspended`]
+    /// when the total crosses `0 -> 1` is the caller's responsibility (the BIF
+    /// layer owns the scheduler-state transition + run-queue interaction).
+    ///
+    /// OTP: increments the caller's `ErtsMonitorSuspend` counter
+    /// (`erts_atomic_inc_read_relb(&msp->state)`).
+    pub fn add_suspender(&mut self, suspender: ErlPid) -> u32 {
+        let entry = self.suspenders.entry(suspender).or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.suspend_count()
+    }
+
+    /// Remove one suspend from `suspender`, returning `Some(new_total)`.
+    ///
+    /// Decrements `suspender`'s nested count, removing the entry when it hits
+    /// zero. Returns `None` if `suspender` is not currently suspending this
+    /// process (the caller maps that to `badarg`, matching OTP's
+    /// "no previous suspend" `resume_process` error). The caller owns the
+    /// transition back to schedulable when the returned total is `0`.
+    ///
+    /// OTP: decrements the caller's `ErtsMonitorSuspend` counter
+    /// (`erts_atomic_dec_read_relb(&msp->state)`); deletes the monitor at
+    /// zero.
+    pub fn remove_suspender(&mut self, suspender: &ErlPid) -> Option<u32> {
+        match self.suspenders.get_mut(suspender) {
+            None => None,
+            Some(count) => {
+                *count -= 1;
+                if *count == 0 {
+                    self.suspenders.remove(suspender);
+                }
+                Some(self.suspend_count())
+            }
+        }
     }
 
     /// Enqueue a typed signal for preemptive delivery.

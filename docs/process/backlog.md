@@ -1316,13 +1316,6 @@ direction already settled.
   (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
   one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope
   param to the host API. The demonitor flush is the mailbox-manipulation item.
-- **Per-suspender suspend-count semantics.** DREAM models suspension as a single
-  `Suspended` bit; OTP keeps a per-suspender nested count
-  (`erl_process.c:9064-9210`). Consequences: one `resume_process/1` wakes a
-  target suspended N times; any process can resume one it never suspended;
-  async `erts_internal:suspend_process/2` returns `not_supported`. Paired change:
-  data model in `dreamvm-process` + BIF wiring in `dreamvm-bif-erlang`
-  (suspend_process/1 :5662, resume_process/1 :5712, erts_internal:suspend_process/2 :6625).
 - **DREAM-wide stacktrace fidelity.** DREAM rebuilds stacktraces from the live
   stack (so `raise/3` does not preserve a caller-supplied trace verbatim) and
   emits `[]` location slots + a DREAM-only `[{ip,N}]` (no per-IP `{file,line}`).

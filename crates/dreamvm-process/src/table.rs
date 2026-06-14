@@ -1690,6 +1690,123 @@ impl ProcessTable {
         self.processes.contains_key(pid)
     }
 
+    // -----------------------------------------------------------------------
+    // Per-suspender suspend / resume (erlang:suspend_process/1,2,
+    // resume_process/1)
+    // -----------------------------------------------------------------------
+
+    /// Record a suspend of `target` by `suspender`, maintaining the per-caller
+    /// nested count and the symmetric origin/target bookkeeping.
+    ///
+    /// Increments `suspender`'s count on `target`. The first suspend (total
+    /// `0 -> 1`) transitions `target` to [`ProcessStatus::Suspended`], holding
+    /// it off the run queue; later increments only bump the count. Returns the
+    /// target's new total suspend count.
+    ///
+    /// Callers must already have verified `target` is alive and `suspender !=
+    /// target` (both `badarg` at the BIF layer). The status transition only
+    /// fires from a schedulable run state (`Created`/`Runnable`/`Running`) so a
+    /// process parked in `Waiting`/`TrapWaiting`/etc. is not yanked out of its
+    /// wait state -- matching the debugger-only contract of these BIFs (OTP's
+    /// `ERTS_PSFLG_SUSPENDED` is a separate flag layered over the run state;
+    /// DREAM's single `status` field approximates that by suspending only the
+    /// schedulable states, which is the only case the debugger exercises).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c`
+    /// `erts_internal_suspend_process_2` (origin monitor insert/increment +
+    /// `suspend_process`).
+    pub fn suspend_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> u32 {
+        let total = {
+            let Some(proc) = self.processes.get_mut(target) else {
+                return 0;
+            };
+            let total = proc.add_suspender(suspender.clone());
+            if total == 1
+                && matches!(
+                    proc.status,
+                    ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                )
+            {
+                proc.status = ProcessStatus::Suspended;
+            }
+            total
+        };
+        // Origin half: remember that `suspender` is suspending `target`.
+        if let Some(origin) = self.processes.get_mut(suspender) {
+            origin.suspending.insert(target.clone());
+        }
+        total
+    }
+
+    /// Record a resume of `target` by `suspender`, returning `Some(new_total)`
+    /// or `None` if `suspender` was not currently suspending `target`.
+    ///
+    /// `None` is the BIF layer's `badarg` signal ("no previous suspend" --
+    /// OTP's `resume_process_1` errors when the caller has no suspend monitor
+    /// on the target). Decrements `suspender`'s count; when the target's total
+    /// reaches `0` the process is transitioned back to [`ProcessStatus::Runnable`]
+    /// and pushed onto [`Self::pending_wakeups`] so the scheduler re-enqueues
+    /// it. While other suspenders remain, the target stays suspended.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c` `resume_process_1`
+    /// (origin monitor decrement; delete + resume at zero).
+    pub fn resume_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> Option<u32> {
+        let total = {
+            let proc = self.processes.get_mut(target)?;
+            let total = proc.remove_suspender(suspender)?;
+            if total == 0 && proc.status == ProcessStatus::Suspended {
+                proc.status = ProcessStatus::Runnable;
+            }
+            total
+        };
+        // Origin half: this suspender no longer suspends the target once its
+        // own count hits zero. Re-check the target's per-suspender map because
+        // the suspender may still hold other nested suspends on it.
+        let still_suspending = self
+            .processes
+            .get(target)
+            .map(|p| p.is_suspended_by(suspender))
+            .unwrap_or(false);
+        if !still_suspending && let Some(origin) = self.processes.get_mut(suspender) {
+            origin.suspending.remove(target);
+        }
+        // The target became schedulable; ask the scheduler to re-enqueue it.
+        if total == 0 {
+            self.pending_wakeups.push(target.clone());
+        }
+        Some(total)
+    }
+
+    /// Release every suspend held by `suspender` (called when it exits).
+    ///
+    /// For each `target` the dying `suspender` was suspending, drops the
+    /// suspender's entry on the target; targets whose total thereby reaches `0`
+    /// are resumed (status -> `Runnable`, pushed onto `pending_wakeups`). This
+    /// mirrors OTP collapsing the dying process's origin suspend monitors and
+    /// demonitoring the targets so an orphaned suspend cannot wedge a process
+    /// off the run queue forever.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c`
+    /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
+    pub fn release_suspends_by(&mut self, suspender: &ErlPid) {
+        let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
+            Some(proc) => proc.suspending.drain().collect(),
+            None => return,
+        };
+        for target in targets {
+            if let Some(tproc) = self.processes.get_mut(&target) {
+                // Drop the whole nested count this suspender held.
+                if tproc.suspenders.remove(suspender).is_some()
+                    && tproc.suspenders.is_empty()
+                    && tproc.status == ProcessStatus::Suspended
+                {
+                    tproc.status = ProcessStatus::Runnable;
+                    self.pending_wakeups.push(target.clone());
+                }
+            }
+        }
+    }
+
     /// Whether `pid` refers to a process that is observably alive.
     ///
     /// Returns `true` only for processes in a pre-exit lifecycle state
@@ -2252,7 +2369,15 @@ impl ProcessTable {
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
         // Collect links and monitors before mutating other processes.
-        let (links, monitors_in, name_monitors_in, monitors_out, exit_pid_term, is_normal) = {
+        let (
+            links,
+            monitors_in,
+            name_monitors_in,
+            monitors_out,
+            suspended_by,
+            exit_pid_term,
+            is_normal,
+        ) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
                 None => return, // already gone
@@ -2288,6 +2413,10 @@ impl ProcessTable {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            // Suspend monitors, target half: the pids currently suspending the
+            // dying process. Captured so we can scrub each suspender's origin
+            // `suspending` set after the dying process's record is gone.
+            let suspended_by: Vec<ErlPid> = proc.suspenders.keys().cloned().collect();
             let exit_pid_term = proc.pid.clone();
             let is_normal = reason.is_normal();
             (
@@ -2295,6 +2424,7 @@ impl ProcessTable {
                 monitors_in,
                 name_monitors_in,
                 monitors_out,
+                suspended_by,
                 exit_pid_term,
                 is_normal,
             )
@@ -2311,6 +2441,26 @@ impl ProcessTable {
         for (ref_id, target_pid) in &monitors_out {
             if let Some(target_proc) = self.processes.get_mut(target_pid) {
                 target_proc.monitors_in.remove(ref_id);
+            }
+        }
+
+        // Symmetric cleanup of suspend monitors (erlang:suspend_process/1,2):
+        //
+        //  - Origin half: the dying process may have been suspending other
+        //    processes. Release every outstanding suspend it held so no target
+        //    is wedged off the run queue by a dead suspender (resumes targets
+        //    whose total thereby reaches zero). Mirrors OTP collapsing the
+        //    exiting process's origin `ERTS_MON_TYPE_SUSPEND` monitors.
+        //
+        //  - Target half: the dying process may itself have been suspended by
+        //    others. Its `suspenders` map dies with it, but each suspender's
+        //    `suspending` set still names this now-dead pid; drop those stale
+        //    origin entries so a later resume_process/exit does not iterate a
+        //    dangling target. OTP demonitors the target half on exit.
+        self.release_suspends_by(pid);
+        for suspender_pid in &suspended_by {
+            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
+                suspender_proc.suspending.remove(pid);
             }
         }
 

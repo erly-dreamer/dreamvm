@@ -45,7 +45,24 @@ redefine it.
 - **name_monitors_in** (`HashMap<ErlRef, AtomIndex>`, ADR 0015 C10 / C5 GAP 2): the registered-name override for the DOWN `Object` of a name-target monitor. A subset of `monitors_in`'s keys -- only the refs whose monitor was placed on a *registered name* -- mapping the ref to the registered name atom. On exit, the exit-walk consults this map: a ref present here delivers `{'DOWN', Ref, process, {Name, node()}, Reason}` (the OTP name-target object, as a direct mailbox message so the pid-target `Signal::Down` shape is untouched); an absent ref is a plain pid-target monitor. Empty for the common pid-target case. Populated by `ProcessTable::monitor_by_name` (resolves the name + records the override; returns `false` for an unregistered name so the caller fires the synchronous noproc DOWN via `ProcessTable::deliver_immediate_named_down`). These two methods are the host-driven name-monitor surface the global host (ADR 0015 C10) drives over the `NodeSubstrate` seam.
 - **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`,
   `trace_flags: u32`, `tracer: Option<ErlPid>` (Chain B trace substrate).
-- **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | ApplyFunWaiting | Hibernated | Suspended | Exiting(reason) | Exited`. `ApplyFunWaiting` parks a process that is waiting to apply a fun (e.g. across an async-BIF boundary). `Suspended` is the `erlang:suspend_process/1` park: removed from the run queue, unresponsive to messages/signals, woken only by `resume_process/1`; OTP tracks nested per-suspender counts while DREAM stores a single level (the nesting/ownership gap is a cross-crate item -- the BIF surface lives in `dreamvm-bif-erlang`). `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
+- **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | ApplyFunWaiting | Hibernated | Suspended | Exiting(reason) | Exited`. `ApplyFunWaiting` parks a process that is waiting to apply a fun (e.g. across an async-BIF boundary). `Suspended` is the `erlang:suspend_process/1,2` park: removed from the run queue, unresponsive to messages/signals, schedulable again only when every suspender has resumed it (`resume_process/1`). It is the run-state projection of "total suspend count > 0"; the per-suspender accounting lives in the `suspenders` field (below). `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
+- **suspenders** (`HashMap<ErlPid, u32>`) / **suspending** (`HashSet<ErlPid>`):
+  the per-suspender nested suspend-count model behind
+  `erlang:suspend_process/1,2` and `resume_process/1`. `suspenders` maps each
+  process suspending *this* one to its nested count (`>= 1` while present,
+  removed at zero); the process is `Suspended` (held off the run queue) iff the
+  map is non-empty. `suspending` is the origin-side mirror -- the set of
+  processes this one is currently suspending -- kept so a suspender's exit can
+  release its outstanding suspends without an O(N) table walk. The table-level
+  `suspend_target` / `resume_target` / `release_suspends_by` methods maintain
+  both halves and the `Suspended <-> Runnable` transition (resume pushes the
+  target onto `pending_wakeups` when its total hits zero). This mirrors OTP's
+  suspend monitors: a per-origin `ErtsMonitorSuspend` with a count
+  (`ERTS_MSUSPEND_STATE_COUNTER_MASK`); the target is suspended while any
+  suspender's count is `> 0`, and `resume_process` `badarg`s when the caller is
+  not currently suspending the target. OTP source:
+  `erts/emulator/beam/erl_process.c` `erts_internal_suspend_process_2` /
+  `resume_process_1`. The BIF surface lives in `dreamvm-bif-erlang`.
 - **pending_trap** (`Option<TrapFuture>`): the per-process async-BIF completion
   slot for the trap-state-on-process refactor (#4 chunk 2). When a blocking I/O
   BIF traps, the future is installed here rather than in the global

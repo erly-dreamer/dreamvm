@@ -6329,19 +6329,25 @@ fn bif_erts_internal_spawn_request_4(
 /// queue. The process will not be dispatched again until `resume_process/1`
 /// is called.
 ///
-/// OTP semantics (OTP 29, `bif.c`):
-/// - The caller and the target may be different processes.
-/// - A process may be suspended by multiple callers (OTP tracks a suspend
-///   count); DREAM implements a single-level boolean equivalent (the first
-///   `suspend_process` suspends; the first `resume_process` resumes).
+/// OTP semantics (OTP 29):
+/// - The caller and the target must be different processes.
+/// - A process may be suspended by multiple callers, and each caller may
+///   suspend a given target multiple times: OTP keeps a *per-suspender nested
+///   count* (`ErtsMonitorSuspend`). DREAM models this with a per-target
+///   `{suspender -> count}` map; the target is held off the run queue while
+///   the total across all suspenders is `> 0`, and each suspender's count must
+///   be matched by an equal number of `resume_process/1` calls from that same
+///   suspender (see [`bif_resume_process_1`]).
 /// - Suspending a dead PID raises `error:badarg`.
-/// - Suspending the calling process itself raises `error:badarg` (OTP raises
-///   `badarg` because the calling process would be suspended and could never
-///   resume itself without another actor calling `resume_process`; the
-///   debugger always calls from a separate process).
+/// - Suspending the calling process itself raises `error:badarg`.
 ///
-/// OTP source: `erts/emulator/beam/bif.c:suspend_process_1`,
-///             `erts/emulator/beam/erl_process.c:erts_suspend`.
+/// In OTP this BIF is an Erlang wrapper over
+/// `erts_internal:suspend_process(Pid, [])`; DREAM wires it natively (same
+/// behaviour, one fewer trampoline) and shares the per-suspender accounting in
+/// [`ProcessTable::suspend_target`].
+///
+/// OTP source: `erts/emulator/beam/erl_process.c:erts_internal_suspend_process_2`,
+///             `erts/preloaded/src/erlang.erl:suspend_process/1`.
 #[bif(
     module = "erlang",
     name = "suspend_process",
@@ -6359,7 +6365,7 @@ fn bif_suspend_process_1(
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Suspending self raises badarg (caller would block forever).
-    // OTP: `suspend_process_1` in `bif.c` returns `badarg` for self-suspend.
+    // OTP: `erts_internal_suspend_process_2` returns `badarg` for self-suspend.
     if &target_erl == caller.inner() {
         return Err(Exception::badarg_no_interner());
     }
@@ -6367,26 +6373,30 @@ fn bif_suspend_process_1(
     if !table.is_alive(&target_erl) {
         return Err(Exception::badarg_no_interner());
     }
-    if let Some(proc) = table.get_mut(&target_erl) {
-        proc.status = ProcessStatus::Suspended;
-    }
+    // Increment the caller's nested suspend count on the target; the table
+    // transitions the target to `Suspended` on the 0 -> 1 edge.
+    table.suspend_target(caller.inner(), &target_erl);
     Ok(cached_atom!("true"))
 }
 
 /// `erlang:resume_process(Pid) -> true`
 ///
-/// Resumes a process previously suspended by `suspend_process/1`. Sets the
-/// target's status to `Runnable` and enqueues it via the scheduler's standard
-/// signal wakeup mechanism (`pending_wakeups`).
+/// Decrements the *caller's* nested suspend count on `Pid` (the suspend the
+/// caller previously took via `suspend_process/1,2`). The target only becomes
+/// schedulable again once every suspender's count has reached zero; this call
+/// re-enqueues the target (status -> `Runnable`, pushed onto
+/// `pending_wakeups`) only when its total suspend count hits zero.
 ///
-/// OTP semantics (OTP 29, `bif.c`):
-/// - Returns `true` if the target is live (was or was not suspended).
-/// - Returns `badarg` if the target is a dead PID.
-/// - If the process was not suspended (`resume` called without a prior
-///   `suspend`), the call is a no-op but still returns `true` per OTP.
+/// OTP semantics (OTP 29):
+/// - `badarg` if the caller is not currently suspending the target ("no
+///   previous suspend or dead suspendee"). This is the key contrast with the
+///   old single-bit model: a process can only resume a target it itself
+///   suspended, and only down to its own count.
+/// - `badarg` if `Pid` is the caller itself, or not an internal pid.
+/// - A dead `Pid` is a `badarg` (the caller cannot be suspending a dead pid,
+///   so the no-monitor branch fires).
 ///
-/// OTP source: `erts/emulator/beam/bif.c:resume_process_1`,
-///             `erts/emulator/beam/erl_process.c:erts_resume`.
+/// OTP source: `erts/emulator/beam/erl_process.c:resume_process_1`.
 #[bif(
     module = "erlang",
     name = "resume_process",
@@ -6395,7 +6405,7 @@ fn bif_suspend_process_1(
     wants_process = true
 )]
 fn bif_resume_process_1(
-    _caller: &Pid,
+    caller: &Pid,
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
@@ -6403,26 +6413,18 @@ fn bif_resume_process_1(
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    if !table.is_alive(&target_erl) {
+    // OTP: `BIF_P->common.id == BIF_ARG_1` -> badarg (resume self).
+    if &target_erl == caller.inner() {
         return Err(Exception::badarg_no_interner());
     }
-    // Only transition to Runnable if the process was Suspended.
-    // If the process was in some other state (e.g. Waiting, Running), leave
-    // the state unchanged -- `resume_process` on a non-suspended process is
-    // a no-op per OTP semantics.
-    let is_suspended = table
-        .get(&target_erl)
-        .map(|p| p.status == ProcessStatus::Suspended)
-        .unwrap_or(false);
-    if is_suspended {
-        if let Some(proc) = table.get_mut(&target_erl) {
-            proc.status = ProcessStatus::Runnable;
-        }
-        // Push into pending_wakeups so the scheduler re-enqueues the process
-        // at the next slot boundary (same path as deliver_external wakeups).
-        table.pending_wakeups.push(target_erl);
+    // Decrement the caller's own count on the target. `None` means the caller
+    // is not currently suspending the target -- OTP's "no previous suspend or
+    // dead suspendee" badarg. This also covers a dead target (no entry) and a
+    // never-suspended live target.
+    match table.resume_target(caller.inner(), &target_erl) {
+        Some(_total) => Ok(cached_atom!("true")),
+        None => Err(Exception::badarg_no_interner()),
     }
-    Ok(cached_atom!("true"))
 }
 
 // ---------------------------------------------------------------------------
@@ -7228,23 +7230,26 @@ fn bif_erts_internal_process_display_2(
 //
 // `erts_internal:suspend_process(Pid, OptList) -> boolean() | badarg | badopt`.
 //
-// Called by `erlang:suspend_process/1,2`. More capable than `erlang:suspend_process/1`
-// (which is wired separately): supports the `unless_suspending` option (skip
-// if already suspended) and recognises `asynchronous` (honest-error stub;
-// DREAM is single-scheduler so async suspend has no benefit).
+// The native implementation backing `erlang:suspend_process/1,2`. Honours the
+// per-suspender nested count model (see [`ProcessTable::suspend_target`]) plus
+// the `unless_suspending` and `asynchronous` options.
 //
-// OTP semantics (OTP 29, `erl_process.c:9013`):
-//   - `[]` (empty opts): suspend unconditionally; return `true`.
-//   - `[unless_suspending]`: suspend only if not already suspended; return
-//     `true` if we suspended, `false` if already suspended.
-//   - `[asynchronous]` / `[{asynchronous, Tag}]`: send an async suspend
-//     signal; OTP returns a reference to be awaited. DREAM returns
-//     `not_supported` (escalated to `badarg` by the Erlang wrapper).
+// OTP semantics (OTP 29, `erl_process.c:erts_internal_suspend_process_2`):
+//   - `[]` (empty opts): increment the caller's count on the target and
+//     suspend; return `true`.
+//   - `[unless_suspending]`: if the *caller* is already suspending the target,
+//     do not increment -- return `false`; otherwise suspend and return `true`.
+//   - `[asynchronous]` / `[{asynchronous, Tag}]`: OTP need not have completed
+//     the suspend before returning. DREAM is synchronous within a scheduler
+//     slot, so it applies the suspend immediately and returns `true`/`false`
+//     just like the sync path (the `erlang:suspend_process` Erlang wrapper
+//     accepts a boolean directly; the optional reply Ref is for cross-thread
+//     OTP and is unnecessary here). NOT `not_supported`.
 //   - Unknown option: return `badopt` atom (caller converts to `badarg`).
 //   - Dead pid: return `badarg` atom.
 //   - Pid == self: return `badarg` atom.
 //
-// OTP source: `erts/emulator/beam/erl_process.c:9013`
+// OTP source: `erts/emulator/beam/erl_process.c`
 //             (`erts_internal_suspend_process_2`).
 
 /// Reduction cost for `erts_internal:suspend_process/2`.
@@ -7324,30 +7329,32 @@ fn bif_erts_internal_suspend_process_2(
         }
     };
 
-    // Asynchronous suspend is not supported in DREAM's single-scheduler model.
-    // Return `not_supported`; `erlang:suspend_process/2` treats non-boolean
-    // returns as errors and escalates with `error_with_info`.
-    if opts.asynchronous {
-        return Ok(cached_atom!("not_supported"));
-    }
+    // `asynchronous` is honoured: DREAM is synchronous within a scheduler slot,
+    // so the suspend takes effect immediately. The option only relaxes OTP's
+    // "must have taken effect before return" guarantee, which a synchronous
+    // apply satisfies trivially; no `not_supported` escalation.
+    let _ = opts.asynchronous;
 
     if !table.is_alive(&target_erl) {
         return Ok(cached_atom!("badarg"));
     }
 
-    let already_suspended = table
-        .get(&target_erl)
-        .map(|p| p.status == ProcessStatus::Suspended)
-        .unwrap_or(false);
-
-    if opts.unless_suspending && already_suspended {
-        // `unless_suspending`: skip if already suspended; return false.
+    // `unless_suspending` checks whether *this caller* is already suspending
+    // the target (OTP looks up the caller's own suspend monitor), NOT whether
+    // the target is suspended by anyone.
+    if opts.unless_suspending
+        && table
+            .get(&target_erl)
+            .map(|p| p.is_suspended_by(caller.inner()))
+            .unwrap_or(false)
+    {
+        // Already suspending: do not increment; return false.
         return Ok(cached_atom!("false"));
     }
 
-    if let Some(proc) = table.get_mut(&target_erl) {
-        proc.status = ProcessStatus::Suspended;
-    }
+    // Increment the caller's nested count on the target; the table transitions
+    // the target to `Suspended` on the 0 -> 1 total edge.
+    table.suspend_target(caller.inner(), &target_erl);
     Ok(cached_atom!("true"))
 }
 
@@ -13303,17 +13310,23 @@ mod tests {
         );
     }
 
-    /// `erts_internal:suspend_process(Pid, [unless_suspending])` on an already
-    /// suspended process is a no-op and returns `false`.
+    /// `erts_internal:suspend_process(Pid, [unless_suspending])` when the
+    /// *caller* is already suspending the target is a no-op and returns
+    /// `false` (the count is NOT incremented).
+    ///
+    /// `unless_suspending` keys off the caller's own suspend monitor, so the
+    /// caller must have an outstanding suspend on the target -- recorded by
+    /// `suspend_target`, not by a raw status poke -- for the no-op to fire.
     #[test]
     fn erts_internal_suspend_process_2_unless_suspending_on_suspended_returns_false() {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl);
-        // Pre-suspend the target.
-        pt.get_mut(&target_erl).unwrap().status = ProcessStatus::Suspended;
-        let target_term = Term::pid(Pid::new(target_erl));
+        let caller = Pid::new(caller_erl.clone());
+        // The caller suspends the target once (real per-suspender accounting).
+        pt.suspend_target(&caller_erl, &target_erl);
+        assert_eq!(pt.get(&target_erl).unwrap().suspend_count(), 1);
+        let target_term = Term::pid(Pid::new(target_erl.clone()));
         let opt_unless = cached_atom!("unless_suspending");
         let opts = Term::cons(opt_unless, Term::nil());
 
@@ -13322,7 +13335,12 @@ mod tests {
         assert_eq!(
             result,
             cached_atom!("false"),
-            "already suspended must return false"
+            "caller already suspending must return false"
+        );
+        assert_eq!(
+            pt.get(&target_erl).unwrap().suspend_count(),
+            1,
+            "unless_suspending must not increment the count"
         );
     }
 

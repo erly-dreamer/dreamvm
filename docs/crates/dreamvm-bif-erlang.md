@@ -766,6 +766,45 @@ the surface without grepping the registry.
   io_request-shape coverage in `io_format.rs`'s `pid_device_routing_tests`.
   Source: `src/io_format.rs`, `src/process.rs`.
 
+### Audit round 2: per-suspender suspend-count semantics
+
+`erlang:suspend_process/1`, `erlang:resume_process/1`, and
+`erts_internal:suspend_process/2` now implement OTP's per-suspender
+*nested* suspend-count model (was: a single `Suspended` bit). The count
+state lives in `dreamvm-process` (`Process::suspenders` /
+`ProcessTable::suspend_target` / `resume_target`); the BIFs are the
+surface.
+
+- **`erlang:suspend_process/1`** (native; OTP wires it as an Erlang
+  wrapper over `erts_internal:suspend_process(Pid, [])`): increments the
+  *caller's* nested count on the target and holds it off the run queue.
+  `badarg` on self-suspend, dead pid, or non-pid.
+- **`erlang:resume_process/1`**: decrements the *caller's* count on the
+  target. `badarg` if the caller is not currently suspending the target
+  (OTP's "no previous suspend or dead suspendee"), on self, or non-pid.
+  The target becomes schedulable again (status -> `Runnable`, pushed onto
+  `pending_wakeups`) only when its total across all suspenders reaches
+  zero. A process can resume a target only down to its own count -- it
+  cannot resume a target it never suspended.
+- **`erts_internal:suspend_process/2`** options: `[]` suspends
+  (increment, return `true`); `[unless_suspending]` returns `false`
+  without incrementing when the *caller* is already suspending the
+  target; `[asynchronous]` / `[{asynchronous, Tag}]` is now SUPPORTED
+  (was: `not_supported`) -- DREAM is synchronous within a scheduler slot,
+  so the suspend takes effect immediately and a boolean is returned,
+  satisfying OTP's relaxed "need not have taken effect before return"
+  guarantee. Unknown option -> `badopt`; dead pid / self -> `badarg`.
+
+Consequences fixed (matching C BEAM): (a) N suspends by one caller need N
+matching resumes from that caller before the target runs; (b) a process
+can no longer resume a target it never suspended; (c) async suspend works.
+On a suspender's exit, its outstanding suspends are released so a dead
+suspender cannot wedge a target off the run queue. OTP source:
+`erts/emulator/beam/erl_process.c` `erts_internal_suspend_process_2` /
+`resume_process_1`. Tests:
+`crates/dreamvm-bif-erlang/tests/process_bifs.rs` (drives the registered
+BIFs via `ProcessBifTable` against a real `ProcessTable`).
+
 ## re: engine decision (DECIDED -- fancy-regex)
 
 **Decision: back `re:` with the pure-Rust `fancy-regex` crate.**
@@ -1545,7 +1584,7 @@ list with per-entry engineering reasons. Notable deferred groups:
   `await_port_send_result/3`): port machinery is in `dreamvm-port`; a routing
   seam from the BIF layer to the port layer is needed.
 - **Process-table BIFs** (`garbage_collect/1`, `check_process_code/1,3`,
-  `request_system_task/3,4`, `process_flag/3`, `suspend_process/2`,
+  `request_system_task/3,4`, `process_flag/3`,
   `process_display/2`, `group_leader/2,3`, `flush_monitor_messages/3`):
   all require process-table access, which means they belong in the interp
   layer like `erlang:erlang:garbage_collect/0`.

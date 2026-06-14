@@ -789,3 +789,407 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
         "only the unrelated message must remain after Multi=true flush"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erlang:suspend_process/1, resume_process/1, erts_internal:suspend_process/2
+//
+// Per-suspender nested suspend-count model (OTP parity, Audit round 2).
+//
+// OTP keeps a per-suspender suspend monitor with a count
+// (`ErtsMonitorSuspend`): repeated suspends by the same caller increment that
+// caller's count; `resume_process` decrements the *caller's* count and
+// `badarg`s if the caller is not currently suspending the target; the target
+// is scheduler-suspended while ANY suspender's count is > 0. These tests drive
+// the real BIFs via `ProcessBifTable` against a real `ProcessTable`, asserting
+// on the observable status / suspend-count, not on a mock.
+//
+// OTP source: `erts/emulator/beam/erl_process.c`
+//   `erts_internal_suspend_process_2` / `resume_process_1`.
+// ---------------------------------------------------------------------------
+
+use dreamvm_process::ProcessStatus;
+
+/// Build a proper Erlang list term from the given elements.
+fn list_term(elems: &[Term]) -> Term {
+    let mut acc = Term::nil();
+    for e in elems.iter().rev() {
+        acc = Term::cons(e.clone(), acc);
+    }
+    acc
+}
+
+/// Suspend `target` once via the registered `erlang:suspend_process/1` BIF,
+/// asserting it returned `true`.
+fn suspend_once(bif_table: &ProcessBifTable, caller: &Pid, target: &Pid, pt: &mut ProcessTable) {
+    let res = dispatch(
+        bif_table,
+        "erlang",
+        "suspend_process",
+        1,
+        caller,
+        &[Term::pid(target.clone())],
+        pt,
+    )
+    .expect("suspend_process/1 must not raise");
+    assert!(is_true(&res), "suspend_process/1 returns true, got {res:?}");
+}
+
+fn is_true(t: &Term) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
+}
+
+#[test]
+fn suspend_twice_then_one_resume_keeps_target_suspended() {
+    // (a) P1 suspends target x2; one resume by P1 leaves it suspended; the
+    // second resume makes it schedulable. Mirrors OTP's nested count.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    suspend_once(&bif_table, &p1, &target, &mut pt);
+    suspend_once(&bif_table, &p1, &target, &mut pt);
+
+    assert_eq!(
+        pt.get(target.inner()).unwrap().suspend_count(),
+        2,
+        "two suspends by the same caller accumulate a count of 2"
+    );
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended,
+        "target is scheduler-suspended while count > 0"
+    );
+
+    // First resume: count 2 -> 1, still suspended.
+    let r1 = dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p1,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("resume_process/1 by the suspender must not raise");
+    assert!(is_true(&r1));
+    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 1);
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended,
+        "one resume of a doubly-suspended target leaves it suspended"
+    );
+
+    // Second resume: count 1 -> 0, now schedulable.
+    let r2 = dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p1,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("second resume must not raise");
+    assert!(is_true(&r2));
+    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 0);
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Runnable,
+        "the matching number of resumes makes the target schedulable again"
+    );
+    assert!(
+        pt.pending_wakeups.contains(target.inner()),
+        "resuming to zero re-enqueues the target for scheduling"
+    );
+}
+
+#[test]
+fn two_suspenders_resume_independently() {
+    // (b) P1 and P2 each suspend the target; the target is schedulable only
+    // when BOTH suspenders have resumed (each down to its own count).
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let p2 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    suspend_once(&bif_table, &p1, &target, &mut pt);
+    suspend_once(&bif_table, &p2, &target, &mut pt);
+    assert_eq!(
+        pt.get(target.inner()).unwrap().suspend_count(),
+        2,
+        "two distinct suspenders contribute one each"
+    );
+
+    // P1 resumes: target still held by P2.
+    dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p1,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("P1 resume must not raise");
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended,
+        "target stays suspended while P2 still suspends it"
+    );
+
+    // P2 resumes: now schedulable.
+    dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p2,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("P2 resume must not raise");
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Runnable,
+        "target schedulable only once BOTH suspenders reach zero"
+    );
+}
+
+#[test]
+fn resume_by_non_suspender_is_badarg() {
+    // (c) A process that never suspended the target cannot resume it: badarg.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let p2 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    suspend_once(&bif_table, &p1, &target, &mut pt);
+
+    let err = dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p2,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect_err("resume by a non-suspender must raise badarg");
+    assert!(
+        format!("{err:?}").contains("badarg"),
+        "expected badarg, got {err:?}"
+    );
+    // The non-suspender's failed resume must NOT have touched P1's count.
+    assert_eq!(
+        pt.get(target.inner()).unwrap().suspend_count(),
+        1,
+        "a badarg resume leaves the legitimate suspender's count intact"
+    );
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended
+    );
+}
+
+#[test]
+fn resume_never_suspended_target_is_badarg() {
+    // A live target nobody is suspending -> resume is badarg (no prior suspend).
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    let err = dispatch(
+        &bif_table,
+        "erlang",
+        "resume_process",
+        1,
+        &p1,
+        &[Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect_err("resume without a prior suspend must raise badarg");
+    assert!(format!("{err:?}").contains("badarg"), "got {err:?}");
+}
+
+#[test]
+fn unless_suspending_noops_a_repeat_for_same_caller() {
+    // (d) erts_internal:suspend_process/2 with [unless_suspending] returns
+    // false (no increment) when the caller already suspends the target.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    let opts = list_term(&[atom_term("unless_suspending")]);
+
+    // First call: caller is not yet suspending -> true, count 1.
+    let r1 = dispatch(
+        &bif_table,
+        "erts_internal",
+        "suspend_process",
+        2,
+        &p1,
+        &[Term::pid(target.clone()), opts.clone()],
+        &mut pt,
+    )
+    .expect("erts_internal:suspend_process/2 must not raise");
+    assert!(is_true(&r1), "first unless_suspending call suspends");
+    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 1);
+
+    // Second call: caller already suspending -> false, count UNCHANGED.
+    let r2 = dispatch(
+        &bif_table,
+        "erts_internal",
+        "suspend_process",
+        2,
+        &p1,
+        &[Term::pid(target.clone()), opts],
+        &mut pt,
+    )
+    .expect("second call must not raise");
+    assert!(
+        matches!(r2.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "unless_suspending no-ops a repeat with false, got {r2:?}"
+    );
+    assert_eq!(
+        pt.get(target.inner()).unwrap().suspend_count(),
+        1,
+        "unless_suspending must NOT increment the count on a repeat"
+    );
+}
+
+#[test]
+fn async_suspend_process_2_is_supported() {
+    // (e) [asynchronous] must actually suspend and return a boolean -- NOT
+    // `not_supported`. DREAM applies the suspend synchronously within the slot.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    let opts = list_term(&[atom_term("asynchronous")]);
+    let res = dispatch(
+        &bif_table,
+        "erts_internal",
+        "suspend_process",
+        2,
+        &p1,
+        &[Term::pid(target.clone()), opts],
+        &mut pt,
+    )
+    .expect("async suspend must not raise");
+    assert!(
+        is_true(&res),
+        "async suspend returns true (not not_supported), got {res:?}"
+    );
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended,
+        "async suspend actually suspends the target"
+    );
+}
+
+#[test]
+fn async_suspend_with_reply_tag_is_supported() {
+    // {asynchronous, Tag} is also honoured (tag ignored in the sync model).
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    let tagged = Term::tuple(vec![atom_term("asynchronous"), atom_term("my_tag")]);
+    let opts = list_term(&[tagged]);
+    let res = dispatch(
+        &bif_table,
+        "erts_internal",
+        "suspend_process",
+        2,
+        &p1,
+        &[Term::pid(target.clone()), opts],
+        &mut pt,
+    )
+    .expect("async suspend with tag must not raise");
+    assert!(is_true(&res), "got {res:?}");
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended
+    );
+}
+
+#[test]
+fn suspend_self_is_badarg() {
+    // (f) Suspending self raises badarg (the caller could never resume itself).
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let err = dispatch(
+        &bif_table,
+        "erlang",
+        "suspend_process",
+        1,
+        &caller,
+        &[Term::pid(caller.clone())],
+        &mut pt,
+    )
+    .expect_err("suspend self must raise badarg");
+    assert!(format!("{err:?}").contains("badarg"), "got {err:?}");
+}
+
+#[test]
+fn suspend_dead_pid_is_badarg() {
+    // (f) Suspending a dead pid raises badarg.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dead = dead_pid();
+
+    let err = dispatch(
+        &bif_table,
+        "erlang",
+        "suspend_process",
+        1,
+        &caller,
+        &[Term::pid(dead)],
+        &mut pt,
+    )
+    .expect_err("suspend dead pid must raise badarg");
+    assert!(format!("{err:?}").contains("badarg"), "got {err:?}");
+}
+
+#[test]
+fn suspender_exit_releases_its_suspends() {
+    // When a suspender exits, its outstanding suspends are released so the
+    // target is not wedged off the run queue forever. Mirrors OTP collapsing
+    // the dying process's origin suspend monitors.
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p1 = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    suspend_once(&bif_table, &p1, &target, &mut pt);
+    suspend_once(&bif_table, &p1, &target, &mut pt); // nested x2
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Suspended
+    );
+
+    // P1 dies: it was the only suspender, so the target must be released
+    // regardless of its nested count.
+    pt.exit_process(p1.inner(), dreamvm_process::ExitReason::Kill);
+
+    assert_eq!(
+        pt.get(target.inner()).unwrap().suspend_count(),
+        0,
+        "a dead suspender's nested count is fully released"
+    );
+    assert_eq!(
+        pt.get(target.inner()).unwrap().status,
+        ProcessStatus::Runnable,
+        "the target becomes schedulable once its only suspender exits"
+    );
+}
