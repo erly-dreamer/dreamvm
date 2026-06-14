@@ -2046,6 +2046,54 @@ fn bif_spawn_monitor_1(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:spawn_monitor/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn_monitor/3` -- spawn `Module:Function(Args)` and monitor it
+/// atomically. Returns `{Pid, MonitorRef}`.
+///
+/// OTP body (`erts/preloaded/src/erlang.erl`):
+///
+/// ```erlang
+/// spawn_monitor(M, F, A) when erlang:is_atom(M),
+///                             erlang:is_atom(F),
+///                             erlang:is_list(A) ->
+///     erlang:spawn_opt(M, F, A, [monitor]);
+/// spawn_monitor(M, F, A) ->
+///     badarg_with_info([M, F, A]).
+/// ```
+///
+/// Implemented as a thin shim over `bif_spawn_opt_4_inner` with a synthetic
+/// `[monitor]` options list, so the MFA-spawn + atomic-monitor wiring is
+/// shared with `spawn_opt/4` (and the monitor is established at PCB creation,
+/// closing the spawn-monitor race: an immediate child exit still delivers a
+/// DOWN carrying the returned ref). Non-atom `M`/`F` or non-list `A` raise
+/// `error:badarg` via `bif_spawn_opt_4_inner`'s validation, matching OTP's
+/// `badarg_with_info` fallthrough.
+const SPAWN_MONITOR_3_COST: u32 = 5;
+
+#[bif(
+    module = "erlang",
+    name = "spawn_monitor",
+    arity = 3,
+    cost = SPAWN_MONITOR_3_COST,
+    wants_process = true
+)]
+fn bif_spawn_monitor_3(
+    caller: &Pid,
+    module: Term,
+    function: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let monitor_atom = Term::atom(
+        erly_symbols::Atom::from_utf8(b"monitor").expect("monitor is a valid ASCII atom"),
+    );
+    let opts = Term::cons(monitor_atom, Term::nil());
+    bif_spawn_opt_4_inner(caller, module, function, args, opts, table)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:is_process_alive/1
 // ---------------------------------------------------------------------------
 
@@ -7866,6 +7914,15 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: SPAWN_MONITOR_1_COST,
         func: bif_spawn_monitor_1_shim,
+    },
+    // erlang:spawn_monitor/3 (MFA form): spawn_opt(M, F, A, [monitor]).
+    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_monitor/3`.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_monitor",
+        arity: 3,
+        cost: SPAWN_MONITOR_3_COST,
+        func: bif_spawn_monitor_3_shim,
     },
     ProcessBifEntry {
         module: "erlang",

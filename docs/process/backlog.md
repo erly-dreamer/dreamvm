@@ -387,22 +387,35 @@ remaining work items.
   undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
   The surviving erts_internal divergence (`prim_tty:wcswidth/1`
   arg-shape) is deferred under *NIF-surface sweep residuals* below.
-- **`erlang:spawn_monitor/3` (M,F,A form) missing -- only `/1` (Fun)
-  registered (`dreamvm-bif-erlang`, found 2026-06-14 section-11 soak).**
-  OTP exports both `spawn_monitor/1` and `spawn_monitor/3`
-  (`erts/preloaded/src/erlang.erl`; verified
-  `erlang:function_exported(erlang,spawn_monitor,3) == true` on OTP 29.0.1,
-  and a `spawn_monitor(erlang,is_atom,[x])` delivers a DOWN). DREAM's
-  `PROCESS_BIF_REGISTRY` (process.rs ~7865) has `spawn_monitor` at arity 1
-  only; `spawn/3`, `spawn_link/3`, `spawn_opt/{2,4}` are all present, so
-  this is a one-arity hole, not a missing family. Repro:
-  `dream run X.beam 'm:f/0'` where the body calls
-  `spawn_monitor(mod, fun, [arg])` -> `undef` (synthetic top frame
-  `erlang:spawn_monitor/3`). Fix: add a `bif_spawn_monitor_3` that mirrors
-  `bif_spawn_link` (atomic spawn + monitor of an M,F,A) and register
-  arity 3. Runtime-tier crate; sibling-owned. NOTE: the soak fixtures were
-  reworked to the Fun form to route around this, so the soak workloads
-  themselves are unaffected.
+- **RESOLVED `erlang:spawn_monitor/3` (M,F,A form) -- now registered
+  (`dreamvm-bif-erlang`, fixed 2026-06-14).** OTP exports both
+  `spawn_monitor/1` and `spawn_monitor/3` (`erts/preloaded/src/erlang.erl`:
+  `spawn_monitor(M,F,A) when is_atom(M), is_atom(F), is_list(A) ->
+  erlang:spawn_opt(M,F,A,[monitor])`). `bif_spawn_monitor_3` was added,
+  mirroring `bif_spawn_monitor_1`'s shim-over-spawn_opt pattern: it builds a
+  `[monitor]` opts list and delegates to `bif_spawn_opt_4_inner`, so the
+  MFA-spawn + atomic-monitor wiring is shared and the monitor is established
+  at PCB creation (no race window). Returns `{Pid, MonitorRef}`; non-atom
+  M/F or non-list A raise `error:badarg`. Registered at arity 3 in
+  `PROCESS_BIF_REGISTRY`. Failing-first proof: 5 tests in
+  `crates/dreamvm-bif-erlang/tests/process_bifs.rs` (registration, `{Pid,Ref}`
+  shape + symmetric monitors_in/out, atomic-monitor DOWN-on-exit carries the
+  returned ref, badarg on non-atom M and non-list A) all fail
+  "not found in ProcessBifTable" without the registration entry, pass with it.
+- **Spawn-family arity sweep vs OTP 29.0.1 (`erlang.erl` + `bif.tab`,
+  done alongside spawn_monitor/3).** Confirmed every OTP spawn/process true
+  BIF + relied-upon wrapper arity is registered: `spawn/3`, `spawn/1`,
+  `spawn_link/3`, `spawn_link/1`, `spawn_opt/4`, `spawn_opt/2`,
+  `spawn_monitor/1`, `spawn_monitor/3` (NEW), `erts_internal:spawn_request/4`,
+  `erts_internal:dist_spawn_request/4`, `erts_internal:spawn_system_process/3`,
+  `monitor/2`, `monitor/3`. The remaining OTP arities (`spawn/2`, `spawn/4`,
+  `spawn_link/2,4`, `spawn_monitor/2,4`, `spawn_opt/3,5`) are the Node-form /
+  distributed-spawn wrappers in `erlang.erl` that lower to the local true
+  BIFs already present + the dist-spawn path; no local-spawn hole remains.
+  FILED below: `erlang:spawn_request_abandon/1` (deferred -- DREAM's
+  spawn_request delivers its reply synchronously before the BIF returns, so
+  there is never an in-flight request to abandon; promote per-consumer if a
+  genuine async-spawn-cancel pattern lands).
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
@@ -516,6 +529,13 @@ OPEN gaps:
 
 - **`erts_internal:spawn_request/4`** -- deferred; promote when a real
   consumer (`peer`/`erpc`/proc_lib) fails an acceptance test.
+- **`erlang:spawn_request_abandon/1`** -- deferred (filed alongside the
+  2026-06-14 spawn-family sweep). DREAM's `spawn_request/4` delivers its
+  success reply to the caller's mailbox synchronously before the BIF
+  returns, so there is never a still-pending request to abandon: a faithful
+  `spawn_request_abandon/1` would always return `false`. Promote when a
+  genuine async-spawn-cancel consumer pattern lands (would require making
+  the local spawn_request reply itself async first).
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
 - **`zlib:deflateParams/3` mid-stream continuity** -- true in-stream

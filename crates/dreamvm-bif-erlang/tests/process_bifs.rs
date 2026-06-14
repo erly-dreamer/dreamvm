@@ -1306,3 +1306,183 @@ fn process_display_non_pid_returns_badarg() {
 
     assert_atom(&result, "badarg");
 }
+
+// ---------------------------------------------------------------------------
+// erlang:spawn_monitor/3  (BIF surface gap-fill)
+//
+// OTP `erts/preloaded/src/erlang.erl`:
+//   spawn_monitor(M, F, A) when is_atom(M), is_atom(F), is_list(A) ->
+//       erlang:spawn_opt(M, F, A, [monitor]);
+//   spawn_monitor(M, F, A) -> badarg_with_info([M, F, A]).
+//
+// Returns {Pid, MonitorRef}; the monitor is established atomically at spawn
+// (no race window), so an immediate child exit still delivers a DOWN carrying
+// the returned ref.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spawn_monitor_3_is_registered_in_the_bif_table() {
+    // Failing-first guard: before the gap-fill, the registry has no
+    // erlang:spawn_monitor/3 entry and this lookup is None.
+    let table = ProcessBifTable::new();
+    assert!(
+        table.lookup("erlang", "spawn_monitor", 3).is_some(),
+        "erlang:spawn_monitor/3 must be registered in the ProcessBifTable"
+    );
+}
+
+#[test]
+fn spawn_monitor_3_returns_pid_ref_tuple_and_records_monitor() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let result = dispatch(
+        &table,
+        "erlang",
+        "spawn_monitor",
+        3,
+        &caller,
+        &[atom_term("lists"), atom_term("seq"), list_term(&[])],
+        &mut pt,
+    )
+    .expect("spawn_monitor/3 must not raise on valid M, F, A");
+
+    // Shape: {Pid, Ref}.
+    let (child_pid, mref) = match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => {
+            let pid = match parts[0].view() {
+                ReprView::Pid(p) => p.inner().clone(),
+                other => panic!("element 1 must be a pid, got {other:?}"),
+            };
+            let r = match parts[1].view() {
+                ReprView::Ref(r) => r.inner().clone(),
+                other => panic!("element 2 must be a reference, got {other:?}"),
+            };
+            (pid, r)
+        }
+        other => panic!("spawn_monitor/3 must return a 2-tuple {{Pid, Ref}}, got {other:?}"),
+    };
+
+    // The caller (observer) records the returned ref in monitors_out, and the
+    // child (target) records the symmetric monitors_in entry -- the monitor is
+    // wired at spawn, not lazily.
+    let caller_proc = pt.get(caller.inner()).expect("caller in table");
+    assert!(
+        caller_proc.monitors_out.contains_key(&mref),
+        "caller must hold the returned ref in monitors_out (atomic monitor)"
+    );
+    let child_proc = pt.get(&child_pid).expect("child in table");
+    assert!(
+        child_proc.monitors_in.contains_key(&mref),
+        "child must hold the symmetric monitors_in entry"
+    );
+}
+
+#[test]
+fn spawn_monitor_3_child_exit_delivers_down_with_returned_ref() {
+    use dreamvm_process::{ExitReason, Signal};
+
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let result = dispatch(
+        &table,
+        "erlang",
+        "spawn_monitor",
+        3,
+        &caller,
+        &[atom_term("erlang"), atom_term("apply"), list_term(&[])],
+        &mut pt,
+    )
+    .expect("spawn_monitor/3 must not raise");
+
+    let (child_pid, mref) = match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => {
+            let pid = match parts[0].view() {
+                ReprView::Pid(p) => p.inner().clone(),
+                _ => panic!("expected pid"),
+            };
+            let r = match parts[1].view() {
+                ReprView::Ref(r) => r.inner().clone(),
+                _ => panic!("expected ref"),
+            };
+            (pid, r)
+        }
+        _ => panic!("expected {{Pid, Ref}}"),
+    };
+
+    // The atomic-monitor property: the child exits and the caller observes a
+    // DOWN carrying the *exact* ref that spawn_monitor/3 returned. Because the
+    // monitor was established at spawn, even an immediate exit cannot race
+    // ahead of the monitor registration.
+    pt.exit_process(&child_pid, ExitReason::Normal);
+
+    let caller_proc = pt.get_mut(caller.inner()).expect("caller in table");
+    let down = caller_proc
+        .next_signal()
+        .expect("caller must have a queued DOWN signal after child exit");
+    match down {
+        Signal::Down { ref_id, pid, .. } => {
+            assert_eq!(
+                ref_id, mref,
+                "DOWN must carry the ref returned by spawn_monitor/3"
+            );
+            assert_eq!(pid.inner(), &child_pid, "DOWN must name the child pid");
+        }
+        other => panic!("expected Signal::Down, got {other:?}"),
+    }
+}
+
+#[test]
+fn spawn_monitor_3_non_atom_module_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // M is an integer, not an atom -> error:badarg (OTP badarg_with_info).
+    let err = dispatch(
+        &table,
+        "erlang",
+        "spawn_monitor",
+        3,
+        &caller,
+        &[Term::int(42), atom_term("seq"), list_term(&[])],
+        &mut pt,
+    )
+    .expect_err("spawn_monitor/3 with non-atom M must raise");
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "must be an error-class exception"
+    );
+}
+
+#[test]
+fn spawn_monitor_3_non_list_args_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // A is an atom, not a list -> error:badarg.
+    let err = dispatch(
+        &table,
+        "erlang",
+        "spawn_monitor",
+        3,
+        &caller,
+        &[
+            atom_term("lists"),
+            atom_term("seq"),
+            atom_term("not_a_list"),
+        ],
+        &mut pt,
+    )
+    .expect_err("spawn_monitor/3 with non-list A must raise");
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "must be an error-class exception"
+    );
+}

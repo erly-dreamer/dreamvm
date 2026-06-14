@@ -269,6 +269,15 @@ in `ProcessBifTable` bridge the interp dispatch path.
 **Added (13):**
 - `erlang:spawn_link/3` -- atomic spawn + bidirectional link via
   `ProcessTable::spawn_link`. OTP `bif.c` `spawn_link_3`.
+- `erlang:spawn_monitor/3` (M,F,A form) -- atomic spawn + monitor; returns
+  `{Pid, MonitorRef}`. `bif_spawn_monitor_3` builds a `[monitor]` opts list
+  and delegates to `bif_spawn_opt_4_inner` (the same shim-over-spawn_opt
+  pattern `spawn_monitor/1` uses over `spawn_opt/2`), so the MFA-spawn +
+  atomic-monitor wiring is shared and the monitor is established at PCB
+  creation -- an immediate child exit still delivers a DOWN carrying the
+  returned ref. Non-atom M/F or non-list A raise `error:badarg`. OTP
+  `erts/preloaded/src/erlang.erl`:
+  `spawn_monitor(M,F,A) -> erlang:spawn_opt(M,F,A,[monitor])`.
 - `erlang:link/1` -- establishes bidirectional link; pushes `Signal::Link`
   into target's signal queue. Dead target pushes `Signal::Exit { reason:
   noproc }` into caller's queue. OTP `bif.c:424` `link_1`.
