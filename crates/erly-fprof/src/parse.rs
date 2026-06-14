@@ -520,24 +520,32 @@ fn parse_mfa_or_args(term: &Term) -> Option<FprofMfaArgs> {
             arity,
         }));
     }
-    // List form (proper list).
-    if let Term::List { elements, tail } = &els[2]
-        && matches!(tail.as_ref(), Term::Nil)
-    {
+    // List form (proper list). ETF may represent long proper lists as chained
+    // LIST_EXT terms in the tail, so flatten proper tails instead of accepting
+    // only a single List with Nil tail.
+    if let Some(elements) = proper_list_elements(&els[2]) {
         return Some(FprofMfaArgs::Args {
             module,
             function,
-            args: elements.clone(),
-        });
-    }
-    if matches!(&els[2], Term::Nil) {
-        return Some(FprofMfaArgs::Args {
-            module,
-            function,
-            args: Vec::new(),
+            args: elements,
         });
     }
     None
+}
+
+fn proper_list_elements(term: &Term) -> Option<Vec<Term>> {
+    let mut out = Vec::new();
+    let mut current = term;
+    loop {
+        match current {
+            Term::Nil => return Some(out),
+            Term::List { elements, tail } => {
+                out.extend(elements.iter().cloned());
+                current = tail.as_ref();
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// `{Class, Value}` -> `(ExceptionClass, Term)`.
@@ -733,6 +741,33 @@ mod tests {
                 assert_eq!(callee.function.as_str(), "f");
                 assert_eq!(callee.arity, 1);
                 assert!(caller.is_none());
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_call_with_chained_arg_list() {
+        let args = Term::List {
+            elements: vec![atom("a"), atom("b")],
+            tail: Box::new(Term::List {
+                elements: vec![atom("c")],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("call"),
+            Term::Tuple(vec![atom("m"), atom("f"), args]),
+            Term::Tuple(vec![atom("cp"), atom("undefined")]),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Call { callee, .. } => {
+                assert_eq!(callee.module.as_str(), "m");
+                assert_eq!(callee.function.as_str(), "f");
+                assert_eq!(callee.arity, 3);
             }
             other => panic!("expected Call, got {other:?}"),
         }

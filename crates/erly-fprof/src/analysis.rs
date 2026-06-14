@@ -544,7 +544,7 @@ impl AnalysisState {
                 //
                 // fprof.erl:2676-2696 -- catch-all `[_ | _]`:
                 // Multi-level stack, CP not found at top or second level.
-                // fprof shovels CP into the current level first (to "introduce
+                // fprof shoves CP onto the current level first (to "introduce
                 // CP so it at least gets charged for something"), then pushes
                 // Func as a new stack top.
                 if s.len() == 1 {
@@ -624,8 +624,7 @@ impl AnalysisState {
     fn call_push(&mut self, pid: &Pid, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
         // Clock OWN for the current stack top before pushing.
         if !stack.is_empty() {
-            let snap = stack.clone();
-            self.clock_own(ts, &snap);
+            self.clock_own(ts, stack);
         }
         // Push new level.
         stack.insert(0, vec![(entry.clone(), ts.clone())]);
