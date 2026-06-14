@@ -12,7 +12,7 @@ pub use erly_node_substrate::{GenCallEnvelope, GenCallTag};
 
 /// The atom used in the alias path reply: `'alias'`.
 pub(crate) fn alias_atom() -> Atom {
-    Atom::from_utf8(b"alias").expect("'alias' is valid UTF-8")
+    Atom::known("alias")
 }
 
 /// Try to decode a term as a `'$gen_call'` message.

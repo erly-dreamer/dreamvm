@@ -526,8 +526,7 @@ impl NodeCore {
     ///    disconnect -- the peer is gone, no DOWN is owed (matches OTP's
     ///    target-side `erts_proc_sig_send_demonitor`, `dist.c:318`).
     fn on_peer_disconnect(&mut self, peer: &NodeName) {
-        let noconnection =
-            Term::Atom(Atom::from_utf8(b"noconnection").expect("noconnection is valid UTF-8"));
+        let noconnection = Term::Atom(Atom::known("noconnection"));
 
         // -----------------------------------------------------------------------
         // Link EXIT (nodedown)
@@ -1005,7 +1004,7 @@ impl NodeCore {
                         ref_.clone(),
                         MonitorTarget::Name(name),
                         None,
-                        Term::Atom(Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8")),
+                        Term::Atom(Atom::known("noproc")),
                     );
                 }
             }
@@ -1195,7 +1194,7 @@ impl NodeCore {
             }
             let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
             let kill_reason = if is_kill {
-                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+                Term::Atom(Atom::known("killed"))
             } else {
                 reason
             };
@@ -1278,7 +1277,7 @@ impl NodeCore {
         // Translate `kill` -> `killed` before propagating
         // (erl_proc_sig_queue.c:4767-4768).
         let kill_reason = if is_kill {
-            Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            Term::Atom(Atom::known("killed"))
         } else {
             reason
         };
@@ -1337,7 +1336,7 @@ impl NodeCore {
     /// pid is a no-op.
     pub(crate) fn terminate_local(&mut self, pid: &Pid) {
         self.named_processes.unregister_pid(pid);
-        let normal = Term::Atom(Atom::from_utf8(b"normal").expect("normal is valid UTF-8"));
+        let normal = Term::Atom(Atom::known("normal"));
         self.propagate_links_on_death(pid, normal.clone());
         self.fire_monitor_down_for_pid(pid, normal);
         // Drop all outbound monitors this pid created.
@@ -1372,7 +1371,7 @@ impl NodeCore {
 
         if self.is_local_pid(&to) && !self.mailbox_manager.contains(&to) {
             // Dead local pid. Reply EXIT(noproc) to the linking peer pid.
-            let noproc = Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8");
+            let noproc = Atom::known("noproc");
             let exit_msg = DistMessage::Exit {
                 from: to,
                 to: from,
