@@ -30,6 +30,19 @@ in `erly-io-host-core`. This crate is glue only.
 // Type alias (hides the mailbox type parameter)
 pub type IoHost<S> = erly_io_host_core::IoHost<erly_node_blocking::Mailbox, S>;
 
+// Methods available through the alias
+impl<S: IoSink> IoHost<S> {
+    pub fn with_substrate(node: &mut Node, sink: S) -> Result<Self, IoHostError<NodeError>>;
+    pub fn shutdown(self, node: &mut Node) -> Result<(), IoHostError<NodeError>>;
+    pub fn pid(&self) -> &Pid;
+    pub fn mailbox(&mut self) -> &mut Mailbox;
+    pub fn handle_event(
+        &mut self,
+        node: &mut Node,
+        event: SubstrateEvent,
+    ) -> Result<(), IoHostError<NodeError>>;
+}
+
 // Re-exports from erly-io-host-core
 pub use erly_io_host_core::{IoHostError, IoRequest, IoSink};
 
