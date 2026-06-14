@@ -1234,9 +1234,6 @@ direction already settled.
   guard-fails `self/0`/`node/0`. Thread a caller pid into it if a real
   consumer needs them there (OTP runs `match_spec_run` in the calling
   process).
-- **`xtask gen-ets-oracle` spot-checks are hardcoded 1-13.** An
-  is_record spot-check (entry 14) would extend coverage; xtask was
-  outside the is_record chunk's crate constraint.
 - **Hoist a `Term`-level tuple-record predicate.** The is_record
   guard arm added a layer-legal but heavy `dreamvm-ets` ->
   `dreamvm-bif-erlang` dep edge (pulls loader/flate2/chrono into
