@@ -488,6 +488,33 @@ impl ApplyFunContinuation {
             ),
         }
     }
+
+    /// C11 (the inets_probe copying-collector UAF): deep-copy every `Term` this
+    /// continuation holds into the heap-independent off-heap (`Box`-RAII) form.
+    ///
+    /// A parked higher-order-BIF continuation outlives the slot that built it and
+    /// survives MANY slot-boundary GCs while the user closure runs. Its snapshots
+    /// (`input`/`out`/`pending_elem`/`acc`/...) are word-copies that SHARE the
+    /// originating process's young arena cons cells. Rooting the continuation is
+    /// not sufficient: the trace relocates the rooted slots, but the live VM keeps
+    /// two copies of the continuation (the interp-side consumer copy and the
+    /// scheduler-side mirror) that share cells, and a snapshot element can survive
+    /// a collection still addressing a reclaimed young slab (the measured
+    /// `inets_probe` `lists:filtermap` dangle). Detaching every held `Term`
+    /// off-heap once, at park time, makes the continuation heap-INDEPENDENT -- no
+    /// subsequent collection of any process heap can relocate or reclaim it. This
+    /// is the same SE-10 / C6 / C9 boundary-detach discipline the closure-result,
+    /// spawn-arg, timer, trap-result, and signal boundaries already apply (design
+    /// section 3 cross-boundary ownership). Idempotent: an already-off-heap term's
+    /// `copy_into(off_heap)` is a no-op-shaped deep copy. Off the cons hot path
+    /// (one detach per parked HO-BIF call, not per cons).
+    #[cfg(feature = "unsafe-arena")]
+    pub fn detach_off_heap(&mut self) {
+        let mut off = dreamvm_term::Arena::off_heap();
+        for slot in self.term_roots_mut() {
+            *slot = slot.copy_into(&mut off);
+        }
+    }
 }
 
 /// The return value from a BIF dispatch call.

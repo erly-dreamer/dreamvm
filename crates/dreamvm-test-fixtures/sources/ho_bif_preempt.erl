@@ -31,7 +31,8 @@
     iterator_fun_receive_park/0,
     interleave_sort/0,
     sort_comparator_raises/0,
-    filtermap_callback_raises/0
+    filtermap_callback_raises/0,
+    filtermap_cons_gc_survives/1
 ]).
 
 %% A `receive after 0` inside each fun forces a park+resume cycle per call.
@@ -157,3 +158,43 @@ filtermap_callback_raises() ->
     catch
         Class:Reason -> {Class, Reason}
     end.
+
+%% C11 (the inets_probe copying-collector UAF) regression. The exact dangling
+%% shape: filtermap over CONS-bearing elements (`{Key, Value}` tuples whose
+%% values are lists), where the user closure ALLOCATES heavily (forcing a
+%% slot-boundary minor GC mid-iteration), then the result spine is CONSUMED by
+%% pattern-matching every key+value (the `GetList` / `select_val` the inets httpd
+%% header parser runs). Pre-fix, the parked filtermap continuation's `input`
+%% snapshot shared the caller's young arena cells and was NOT rooted at the
+%% pre-install slot-boundary GC, so an element dangled into a reclaimed slab --
+%% silent corruption under the C4 flip. `Pairs` arrives as a RUNTIME ARG so erlc
+%% cannot constant-fold the filtermap to a literal (the constant-folding lesson:
+%% a literal-list filtermap is pre-evaluated and never exercises the dispatch
+%% path). Returns the reconstructed key/value sum so a corrupt element surfaces
+%% as a wrong value (or a crash under DREAMVM_GC_LEAK_POISON).
+filtermap_cons_gc_survives(Pairs) ->
+    %% Pre-fill the young generation to near H_DEFAULT_SIZE (233 slots) and keep
+    %% it LIVE so the filtermap's park-slot allocation tips young over the GC
+    %% limit -- driving a collection in the narrow window after the BIF returns
+    %% its continuation but before the scheduler installs it in the rootset (the
+    %% inets_probe pre-install GC window). The retained list is returned-through
+    %% so it is not optimised away.
+    Ballast = lists:seq(1, 220),
+    Customised = lists:filtermap(
+        fun({K, V}) ->
+            %% Allocate a large throwaway list per call so each closure call
+            %% blows past the young limit and forces a minor GC mid-iteration.
+            _Garbage = lists:seq(1, 1000),
+            {true, {K, [99 | V]}}
+        end,
+        Pairs
+    ),
+    %% Consume the result spine: walk every {Key, Value} and fold the tail. This
+    %% is the GetList + element read that read poison pre-fix. Fold the ballast
+    %% length in so the compiler keeps it live across the filtermap.
+    consume(Customised, length(Ballast) - 220).
+
+consume([], Acc) ->
+    Acc;
+consume([{K, V} | Tail], Acc) ->
+    consume(Tail, Acc + K + lists:sum(V)).

@@ -520,16 +520,39 @@ pub fn verify_no_dangling_young<'a>(
     }
 }
 
-/// C8 diagnostic (DREAMVM_GC_VERIFY-gated): after a minor scan, every cell in
+/// C8/C11 diagnostic (DREAMVM_GC_VERIFY-gated): after a minor scan, every cell in
 /// `to_space` (old) must have had its interior young pointers rewritten. Scan the
 /// whole region; if any cell's head/tail still addresses `young_from`, the cell
 /// was reachable at runtime from a root the rootset MISSED (the trace never
 /// visited it). This is the missing-root finder the root-walk verifier cannot be.
+///
+/// **C11 -- the boxed-interior axis.** The original cons-only scan checked each
+/// old cell's head/tail *cons* word but stopped at a *boxed* word: a tuple / map
+/// / fun payload held by an old cell whose INTERIOR cons points into the freed
+/// young slab was INVISIBLE to it (and so its stale pre-relocation alias was never
+/// flagged). The C10 `inets_probe` residual is exactly this shape: a
+/// `lists:filtermap` result whose customised-header tails live in a boxed payload
+/// the cons-only verifier never descended into. C11 extends the verifier to walk
+/// every old cell's boxed-payload interiors recursively (via the C1.5
+/// [`visit_boxed_interior_slots`] primitive), so a boxed-interior young pointer
+/// fires the same assertion. A scan-local visited-set keeps shared / cyclic boxes
+/// O(distinct payloads) and terminating.
 pub fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Region) {
     if std::env::var_os("DREAMVM_GC_VERIFY").is_none() {
         return;
     }
+    verify_region_has_no_young_pointers_inner(to_space, young_from);
+}
+
+/// The env-gate-free core of [`verify_region_has_no_young_pointers`]. Split out so
+/// the C11 boxed-interior verifier can be unit-tested directly (the public wrapper
+/// is `DREAMVM_GC_VERIFY`-gated; a unit test must not depend on a global env var,
+/// which would race parallel tests sharing the live `gc_minor_arena` verify path).
+fn verify_region_has_no_young_pointers_inner(to_space: &Region, young_from: &Region) {
     let n = to_space.len();
+    // Boxed payloads reached this scan (keyed on the box's pointer bits), so a
+    // shared / cyclic box is descended exactly once.
+    let mut seen_boxes: HashSet<usize> = HashSet::new();
     for i in 0..n {
         let cell = match to_space.cell_at(i) {
             Some(c) => c,
@@ -538,15 +561,92 @@ pub fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Regio
         // SAFETY: a live to-space cell within the bump extent.
         let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
         for (which, w) in [("head", h), ("tail", t)] {
-            if w & 0b111 == 0b001 {
+            check_word_no_young(
+                w,
+                young_from,
+                &mut seen_boxes,
+                &format!("to-space cell #{i} {which}"),
+            );
+        }
+    }
+}
+
+/// C11 helper: assert `word` (and, if it is a boxed payload, the transitive
+/// closure of its INTERIOR cons / boxed slots) holds no pointer into the freed
+/// `young_from` region. A cons word is checked directly; a boxed word is
+/// descended into via [`visit_boxed_interior_slots`] (deduped through
+/// `seen_boxes` for shared / cyclic payloads). `whence` names the holder for the
+/// panic message so the verifier pinpoints the exact stale-alias holder (the C10
+/// boxed-interior candidate).
+fn check_word_no_young(
+    word: u64,
+    young_from: &Region,
+    seen_boxes: &mut HashSet<usize>,
+    whence: &str,
+) {
+    // Iterative work-stack so a deep boxed nesting cannot overflow the verifier's
+    // own call stack (mirrors the collector's `pending_boxes` discipline).
+    const POISON: u64 = 0xC8C8_C8C8_C8C8_C8C3;
+    let mut work: Vec<(u64, String)> = vec![(word, whence.to_string())];
+    let mut seen_cons: HashSet<usize> = HashSet::new();
+    while let Some((w, holder)) = work.pop() {
+        match w & 0b111 {
+            // Cons: the slot the trace was supposed to rewrite. If it still
+            // addresses the freed young region, this is the stale alias. Under
+            // LEAK_POISON the freed regions are leaked (not deallocated), so the
+            // pointed-to cell is safe to read and reads POISON -- which catches a
+            // dangling pointer into ANY freed generation, not just the latest
+            // `young_from`. We descend into live (relocated) cells to find a stale
+            // interior tail (the C10 spine-through-old-survivors shape).
+            0b001 => {
                 let addr = (w & !0b111) as usize;
                 assert!(
                     !young_from.owns_addr(addr),
-                    "to-space cell #{i} {which} word {w:#x} still points into the freed \
-                     young region -- the cell was reachable from a MISSED root (the trace \
-                     never visited it to rewrite its interior). This is the inets_probe UAF."
+                    "{holder}: cons word {w:#x} still points into the freed young region \
+                     -- a stale PRE-RELOCATION alias the trace never rewrote (the C10 \
+                     inets_probe UAF). Reached via the C11 boxed-interior verifier."
                 );
+                if !seen_cons.insert(addr) {
+                    continue;
+                }
+                let p = match classify_word(w) {
+                    ConsWord::Cons(p) => p,
+                    _ => continue,
+                };
+                // SAFETY: under LEAK_POISON every freed cons region is leaked, so
+                // reading any cons cell's words is in-bounds (it reads POISON if the
+                // cell was freed). We only READ.
+                let (ch, ct) = unsafe { (p.head_word(), p.tail_word()) };
+                for cw in [ch, ct] {
+                    assert!(
+                        cw != POISON,
+                        "{holder}: cons cell {addr:#x} reads POISON ({cw:#x}) -- it lives in \
+                         a freed/leaked region; the slot pointing here is a stale \
+                         PRE-RELOCATION alias the trace never rewrote (the C10 inets_probe \
+                         UAF). Found by the C11 boxed-interior verifier."
+                    );
+                    work.push((cw, format!("{holder} -> cons interior")));
+                }
             }
+            // Boxed: descend into the payload's interior slots. The box's address
+            // never moves, so it is not itself a young pointer; its INTERIOR may
+            // be (the C10 candidate-(a) hole).
+            0b000 => {
+                let box_addr = (w & !0b111) as usize;
+                if box_addr == 0 || !seen_boxes.insert(box_addr) {
+                    continue;
+                }
+                // SAFETY: a live boxed word held by an old-region survivor cell;
+                // during the stop-the-world post-GC verify the collector holds the
+                // only handle to this payload. We only READ each interior slot.
+                unsafe {
+                    visit_boxed_interior_slots(w, &mut |slot| {
+                        work.push((slot_word(slot), format!("{holder} -> boxed interior")));
+                    });
+                }
+            }
+            // Immediate / nil-special: inert.
+            _ => {}
         }
     }
 }
@@ -690,6 +790,122 @@ mod tests {
 
         std::mem::forget(root);
         old.bulk_reclaim();
+    }
+
+    // -- C11: the boxed-interior region verifier ---------------------------------
+    //
+    // C10 localised the residual `inets_probe` dangle to a stale pre-relocation
+    // alias the cons-only `verify_region_has_no_young_pointers` could not see,
+    // because it never descended into BOXED payload interiors. C11 extended the
+    // verifier to walk every old-region survivor's boxed-payload interiors
+    // (Tuple/Map/Fun) via the C1.5 `visit_boxed_interior_slots` primitive, so a
+    // boxed-interior cons pointing into a freed/leaked region fires the same
+    // assertion. These two tests pin BOTH halves of that guard: it FIRES on a
+    // boxed-interior dangle (the candidate-(a) tool C10 prescribed), and it stays
+    // SILENT when every interior is correctly relocated.
+
+    /// The C11 boxed-interior verifier FIRES when an old-region cell holds a
+    /// boxed tuple whose INTERIOR cons addresses the young from-space. The
+    /// cons-only verifier was blind to this exact shape (the inets_probe
+    /// `lists:filtermap`-customised-header dangle, where the dangling tail lived
+    /// inside a boxed `{Key, Value}` payload); the boxed-interior walk is the
+    /// tripwire that catches it. Uses the env-gate-free core so the test depends
+    /// on no global env var (which would race the live `gc_minor_arena` verify).
+    #[test]
+    fn boxed_interior_verifier_fires_on_a_dangling_tuple_interior() {
+        // A LIVE young region holding a list [1,2,3]; this stands in for the young
+        // from-space the verifier checks against. The dangling interior points
+        // into it (the `owns_addr` firing path -- no leak/poison needed, so the
+        // deref of a live cell is safe).
+        let mut young = Region::new();
+        let dangling = build_from_list(&[1, 2, 3], &mut young);
+
+        // An OLD-region survivor cell whose HEAD is a boxed tuple `{0, <young>}`.
+        // The cons-only verifier sees the head is a boxed word and STOPS; the C11
+        // walk descends into the tuple and finds the interior cons into young.
+        let mut old = Region::new();
+        let tuple = Term::tuple(vec![
+            Term::int(0),
+            // SAFETY: `dangling` is a live young cons word; wrap it as a Term slot
+            // so it lands in the tuple's interior. Forgotten below; the box's
+            // storage is dropped via reclaim_test_boxes.
+            unsafe { from_word(dangling) },
+        ]);
+        let tuple_word = into_word(tuple);
+        let _survivor = old.bump(tuple_word, into_word(Term::nil()));
+
+        // The cons-only check would be SILENT (the old cell's head is boxed, not a
+        // young cons); the boxed-interior walk must PANIC on the interior young
+        // pointer.
+        let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_region_has_no_young_pointers_inner(&old, &young);
+        }))
+        .is_err();
+        assert!(
+            fired,
+            "the C11 boxed-interior verifier must FIRE on a tuple interior pointing \
+             into the young from-space (the candidate-(a) inets_probe tool)"
+        );
+
+        // Cleanup (leak-free under Miri, matching the kernel tests' posture). The
+        // tuple box's interior still aliases `young`; null its interior slots (so
+        // the box's Drop touches no region cell) and drop the box, then reclaim
+        // BOTH regions wholesale. After nulling, the old survivor cell holds only
+        // an immediate head, so `old.bulk_reclaim` frees its slab cleanly.
+        let survivor = old.cell_at(0).expect("survivor cell");
+        // SAFETY: live old cell; read its head boxed word to reclaim the box.
+        let head = unsafe { survivor.head_word() };
+        unsafe {
+            visit_boxed_interior_slots(head, &mut |slot| {
+                rewrite_slot(slot, slot_word(&Term::nil()));
+            });
+            // Null the survivor cell's head too, so reclaim does not see the
+            // already-dropped box word.
+            survivor.set_head_word(into_word(Term::nil()));
+            drop(from_word(head));
+        }
+        old.bulk_reclaim();
+        young.bulk_reclaim();
+    }
+
+    /// The C11 boxed-interior verifier stays SILENT when an old-region cell's
+    /// boxed tuple interior is correctly relocated into the live old region (no
+    /// false positive on a healthy graph).
+    #[test]
+    fn boxed_interior_verifier_silent_when_interior_is_relocated() {
+        // Build {0, [1,2,3]} with the list in young, then collect it into old.
+        // After the collection the tuple interior points into the live old region.
+        let mut from = Region::new();
+        let mut old = Region::new();
+        let list = from_list_term(&[1, 2, 3], &mut from);
+        let mut tuple = Term::tuple(vec![Term::int(0), list]);
+        cheney_collect([&mut tuple], &mut old);
+
+        // Put the (relocated) tuple into an old survivor cell and verify: the
+        // interior list now lives in `old`, so the boxed-interior walk finds NO
+        // pointer into `from` (the freed young).
+        let survivor_idx = old.len();
+        let survivor_tuple = into_word(tuple);
+        let _survivor = old.bump(survivor_tuple, into_word(Term::nil()));
+
+        // Must NOT panic: every interior cons addresses the live old region.
+        verify_region_has_no_young_pointers_inner(&old, &from);
+
+        // Cleanup (leak-free under Miri). The survivor cell's head is the boxed
+        // tuple; null its interior + the survivor head, drop the box, then reclaim
+        // both regions wholesale.
+        let survivor = old.cell_at(survivor_idx).expect("survivor cell");
+        // SAFETY: live old cell; read its head boxed word to reclaim the box.
+        let head = unsafe { survivor.head_word() };
+        unsafe {
+            visit_boxed_interior_slots(head, &mut |slot| {
+                rewrite_slot(slot, slot_word(&Term::nil()));
+            });
+            survivor.set_head_word(into_word(Term::nil()));
+            drop(from_word(head));
+        }
+        old.bulk_reclaim();
+        from.bulk_reclaim();
     }
 
     // The S2 kernel is tested in isolation against hand-built cons graphs the

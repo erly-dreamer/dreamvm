@@ -62,17 +62,30 @@ oracle reaches every live young cell at pid 50's sole GC) and NOT cross-process 
 it is a STALE PRE-RELOCATION pointer surviving the collection in a holder the
 complete rootset does not reach: a Rust-side capture, or an UNREWRITTEN boxed
 interior the cons-only region verifier cannot see. The C11 entry adds a
-boxed-interior region verifier + a node-wide Rust-capture poison scan.** The
-**perf lever is real and
-reproduces decisively**: a fresh release OFF-vs-ON measurement (byte-identical
-output verified by `cmp`) shows sieve N=2000 240ms->10ms (~24x) and sieve N=10000
-**23901ms->88ms (~270x)** -- the structural-`=:=` GC-spine O(N^2) blowup the
-collector removes. ADR-0009's >=20% is met with huge headroom. **`inets_probe`
-(a single-process stale-pre-relocation-alias UAF -- C10 localised it to a
-`lists:filtermap` header-customisation closure, an unrewritten boxed interior or
-a Rust-side capture; the C11 entry) is the SOLE remaining gate before C4
-default-ON; per the arc's discipline -- a copying-collector UAF is silent
-corruption -- the flip STAYS default-OFF until it is closed.**
+boxed-interior region verifier + a node-wide Rust-capture poison scan.** **C11
+(section 9.11.14) BUILT the prescribed boxed-interior region verifier (it FIRES
+on a boxed-interior young pointer; the candidate-(a) tool) -- and it RULED OUT
+candidate (a): the verifier stays silent on `inets_probe`, so no old-region
+boxed interior dangles. A per-op producer trace then localised the residual to
+candidate (b): the `lists:filtermap` continuation's `input` snapshot shares pid
+50's young arena cons cells and was NOT in the GC rootset at the PRE-INSTALL
+slot-boundary collection (it lived in the un-rooted `ApplyFunRequested` error
+value the BIF returns; the slot's GC runs BEFORE the scheduler installs the
+continuation). FIXED by detaching the continuation off-heap at the run_one
+escape-detach point, ahead of that GC -- the SE-10/C6/C9 boundary discipline,
+exactly where `Ok(v)` returns and exceptions already detach.** **`inets_probe`
+is GREEN under the flip + POISON-CLEAN (`DREAMVM_GC_LEAK_POISON` +
+`DREAMVM_GC_VERIFY`): the full differential is now 54/54.** The **perf lever is
+real and reproduces decisively**: a fresh release OFF-vs-ON criterion measurement
+(byte-identical output) shows **sieve N=5000 2.24s->23.4ms (~96x)**, N=1000
+44.8ms->1.61ms (~28x); ring flat (-2%). ADR-0009's >=20% is met with enormous
+headroom. **The ONE remaining default-ON blocker is a PERF regression, not a
+correctness bug: fib (call-bound, no-cons) regresses ~28% under the flip -- a
+PRE-EXISTING flip cost (the C6/9.10.1 conservative full-register rootset + the
+per-slot-return off-heap escape-detach), outside the C11 boxed-interior scope and
+untouched by it. Per the arc's discipline -- ship the measured fix, do not force
+a default-ON that fails a stated perf gate -- the flip STAYS default-OFF pending a
+precise at-the-gc-op collection (the 9.10.1 follow-on) that closes the fib gap.**
 
 **C2 (attempts 4-5, 2026-06-13): the full flip is BUILT + the perf lever
 MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
@@ -3401,6 +3414,107 @@ baseline; differential under the flip 53/54 (only `inets_probe`, unchanged -- no
 regression); `just gate` green. **C11 entry:** add the boxed-interior region
 verifier (candidate a) and the node-wide Rust-capture poison scan (candidate b);
 the per-op trace tooling above reproduces the exact op chain in one gated run.
+
+##### 9.11.14 C11 -- the residual is candidate (b): the `lists:filtermap` continuation snapshot dangles at the PRE-INSTALL slot-boundary GC (un-rooted in the `ApplyFunRequested` error value). FIXED by an off-heap detach at the run_one escape-detach point. `inets_probe` GREEN + poison-clean; differential 54/54. Flip STAYS default-OFF on a PRE-EXISTING ~28% fib perf regression (not a C11 correctness bug).
+
+A focused C11 pass (2026-06-14) BUILT the C10-prescribed boxed-interior region
+verifier, used it to RULE OUT candidate (a), localised the residual to candidate
+(b) with a per-op producer trace, and FIXED it with the established off-heap
+boundary detach. `inets_probe` is GREEN under the flip and POISON-CLEAN; the full
+differential is **54/54**.
+
+**The boxed-interior region verifier (the C10-prescribed tool; built + banked).**
+`verify_region_has_no_young_pointers` was cons-only: it scanned each old-region
+survivor cell's head/tail *cons* word but STOPPED at a *boxed* word, so a tuple /
+map / fun payload whose INTERIOR cons pointed into a freed young slab was
+invisible. C11 extended it to walk every old cell's boxed-payload interiors
+recursively (via the C1.5 `visit_boxed_interior_slots`), with a scan-local
+visited-set for shared / cyclic boxes and a poison-deref check that catches a
+dangle into ANY freed generation (not just the current `young_from`). Two
+permanent unit tests pin it: `boxed_interior_verifier_fires_on_a_dangling_tuple_interior`
+(it FIRES where the cons-only version was blind -- the candidate-(a) tool) and
+`boxed_interior_verifier_silent_when_interior_is_relocated` (no false positive on
+a healthy graph). Both Miri UB-clean + leak-free.
+
+**Candidate (a) RULED OUT.** Run on `inets_probe` under the flip
+(`DREAMVM_GC_VERIFY=1`), the boxed-interior verifier stays SILENT through every
+collection -- no old-region survivor's boxed interior dangles. The root-walk
+verifier (`verify_no_dangling_young`) is silent too. So the residual is NOT
+reachable from any old-region cell or any rooted slot at GC time: it is candidate
+(b), a Rust-side capture outside the rootset.
+
+**Candidate (b) localised (the exact, measured chain).** A per-op producer trace
+(banked C9 diagnostics + a `GetList`/sentinel/resume poison scan) pinned it:
+- The `op_select_val` consumer in `http_request:headers/3` reads a POISONED X(3);
+  X(0) (the customised header list) ALREADY dangles when it enters `headers/2`.
+- The dangling list is the `lists:filtermap` RESULT (the producer `Return` C10
+  named): `closure_result POISONED at entry`, with `first_foreign_cons` reporting
+  `owner == self (pid 50), freed = true` -- single-process, freed by pid 50's own
+  GC (confirms C9/C10).
+- The poison enters via the filtermap continuation's `input` snapshot: `C11 RESUME:
+  input[1] POISONED` -- a continuation element dangling AFTER a GC, despite the
+  continuation being a rooted field.
+- The DETACH probe was decisive: at the FIRST park the continuation's `input[1]`
+  is ALREADY poisoned (`before_poison=true` BEFORE any closure ran). The dangle
+  happened in the PARK slot, not during the closure.
+
+**The root cause.** `run_one` fires the slot-boundary minor GC and THEN matches
+the dispatch result. A higher-order BIF parks by RETURNING
+`InterpError::ApplyFunRequested { cont }` -- and the continuation (with its `input`
+snapshot, built by word-copy sharing the caller's young arena cells) lives INSIDE
+that error value, which is NOT yet on `pending_apply_fun` and so NOT in the
+rootset when the slot-boundary GC runs. That GC reclaims the snapshot's young
+cells out from under the about-to-be-installed continuation -- a use-after-free
+that, under the flip, corrupts the customised header list (the `op_select_val`
+poison crash). The `Ok(v)` and exception arms of run_one's pre-GC escape-detach
+already off-heap their escaping terms; the `ApplyFunRequested` arm did not.
+
+**The fix (the SE-10/C6/C9 boundary discipline, one detach point).** Extend
+run_one's pre-GC escape-detach (the `let result = match result { ... }` ahead of
+the GC block) with an `Err(InterpError::ApplyFunRequested { mut cont, .. })` arm
+that calls `cont.detach_off_heap()` -- a new `ApplyFunContinuation` method that
+deep-copies every held `Term` (via the existing `term_roots_mut` enumeration)
+into the heap-independent off-heap (`Box`-RAII) form. The continuation is then
+heap-independent before the slot's GC, so no collection of any process heap can
+relocate or reclaim it. Idempotent, off the cons hot path (one detach per parked
+HO-BIF call). Byte-identical flip-OFF (`#[cfg(feature = "unsafe-arena")]`-gated;
+`copy_into == clone` off). The closure-result detach (C9) handled the result; this
+handles the INPUT snapshot the C9 fix missed -- the same hole one boundary wider.
+
+**Gates.** `cargo test --workspace --features unsafe-arena` **54/54**
+(`inets_probe` GREEN, no regression on the other 53; +1 new regression
+`filtermap_cons_gc_survives_no_dangling_under_flip` exercising filtermap-over-cons
+under the flip). `inets_probe` POISON-CLEAN under `DREAMVM_GC_LEAK_POISON` +
+`DREAMVM_GC_VERIFY` (the silent-corruption proof). Flip-OFF `cargo test
+--workspace` GREEN + byte-identical. `just gate` GREEN. Miri: the collector suite
+(22 tests incl the new boxed-interior verifier tests) + the arena reuse guards are
+UB-clean and leak-free (the one Miri failure, `match_context::get_float_16`, is a
+pre-existing f16-softfloat assertion unrelated to the collector/arena).
+
+**Perf (release criterion, flip-OFF baseline vs flip-ON, byte-identical output).**
+- **sieve N=5000: 2.24s -> 23.4ms (~96x faster).** N=1000: 44.8ms -> 1.61ms
+  (~28x). N=100: 378us -> 75us (~5x). The structural-`=:=` O(spine) GC liveness
+  the Cheney collector removes; the win grows with N. ADR-0009 >=20% met with
+  enormous headroom.
+- **ring: flat** (n100_k1000 -2.9%, n1000_k100 -2.1% -- within noise / slightly
+  improved; message-passing-bound, as section 10 predicted).
+- **fib: REGRESSED ~28%** (n25 22.3ms -> 28.7ms, n30 +30%, n35 +28% -- stable,
+  not noise). fib is call-bound fixnum recursion with NO cons and NO HO-BIF, so
+  its path is UNTOUCHED by C11's diff -- this is a PRE-EXISTING flip cost: the
+  C6/9.10.1 conservative full-register-file + full-y-stack rootset, plus the
+  per-slot-return `copy_into(off_heap)` escape-detach, both paid on every one of
+  fib's ~29M calls even though it allocates nothing.
+
+**Outcome -- flip STAYS default-OFF, on a PERF regression, not a correctness bug.**
+The C11 correctness blocker (`inets_probe`) is RESOLVED: 54/54, poison-clean,
+Miri-clean, sieve ~96x, ring flat. The sole remaining default-ON gate is the fib
+no-regression bar, which the flip fails by ~28% for a PRE-EXISTING architectural
+reason outside C11's scope. Per the arc's discipline -- ship the measured fix; do
+not force a default-ON that fails a stated perf gate -- the flip ships behind
+`unsafe-arena` (default OFF) and default-ON awaits the 9.10.1 follow-on: a precise
+at-the-gc-op collection (the `live`-hint-honouring rootset OTP uses) that removes
+the conservative full-rootset cost and closes the fib gap. That follow-on is now
+the SOLE blocker; every correctness blocker C2-C11 is closed.
 
 ---
 

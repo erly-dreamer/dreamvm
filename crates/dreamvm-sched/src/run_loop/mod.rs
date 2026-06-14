@@ -1157,6 +1157,29 @@ impl Scheduler {
                 exc.detach_from_arena();
                 Err(InterpError::Exception(exc))
             }
+            // C11 (the inets_probe UAF): a higher-order BIF parked with a
+            // continuation snapshot (`lists:filtermap`'s `input`/`out`, etc.).
+            // That continuation lives in this `result` error value -- NOT yet on
+            // `pending_apply_fun` and so NOT in the rootset -- when the
+            // slot-boundary GC below fires. Its snapshot terms share this
+            // process's young arena cells (the BIF built them by word-copy), so
+            // the GC would reclaim them out from under the un-installed
+            // continuation (measured: a filtermap `input` element poisoned at
+            // park, BEFORE any closure ran). Detach it off-heap here, ahead of
+            // the GC, exactly as the normal-return and exception arms do for
+            // their escaping terms (the SE-10 / C6 / C9 boundary discipline).
+            Err(InterpError::ApplyFunRequested {
+                closure_entry_ip,
+                resume_ip,
+                mut cont,
+            }) => {
+                cont.detach_off_heap();
+                Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip,
+                    resume_ip,
+                    cont,
+                })
+            }
             other => other,
         };
 
@@ -2264,6 +2287,12 @@ impl Scheduler {
                         .unwrap_or(true),
                     "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
                 );
+                // C11 (the inets_probe copying-collector UAF): the continuation's
+                // held terms were already detached off-heap at the top of
+                // `run_one` (the `ApplyFunRequested` arm of the pre-GC escape
+                // detach), so both mirror copies installed below clone
+                // heap-independent Box-RAII cells -- no collection can relocate or
+                // reclaim them out from under the parked HO BIF.
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     // The closure hasn't run yet -- it will run on the next slot.
                     proc.status = ProcessStatus::Runnable;

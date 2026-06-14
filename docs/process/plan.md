@@ -62,257 +62,53 @@ collector leads; the Chain-A gate is recorded as landed below for the
 R-series sequencing:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
-   The cons-cell slab pool (allocation half) is in. The *collection*
-   half: **S0 (rootset), S1 (copy-into seam), S2 (the isolated Cheney
-   kernel), S3a (the scheduler arena seam), and S3a' (the slot-stable-arena
-   prerequisite) are LANDED.** S2 is the reachability-tracing copying
-   kernel behind `unsafe-arena` (default OFF) -- `Region` / `evacuate` /
-   the two-cursor `cheney_collect` scan / `bulk_reclaim` in
-   `dreamvm-gc::collector`, over the raw-cons primitives (`ConsPtr`, the
-   `TAG_MOVED` forwarding mark, the region-private `Slab`) in
-   `dreamvm-term::arena_kernel`. ISOLATED (NOT wired to the live GC) +
-   Miri-gated (copy-once / improper / 50k deep / multi-slab / dead-cells /
-   cyclic, all GREEN). S3a installs/clears the per-process `Region`'s
-   `current_arena` pointer on context-IN/OUT.
+   The cons-cell slab pool (allocation half) is in. The *collection* half --
+   the reachability-tracing Cheney kernel (`Region`/`evacuate`/`cheney_collect`/
+   `bulk_reclaim` in `dreamvm-gc::collector` over the raw-cons primitives in
+   `dreamvm-term::arena_kernel`), the scheduler arena seam, the slot-stable
+   boxed `Region`, the boxed-interior scan-and-rewrite (C1.5) + HamtMap off-heap
+   decision (C1.6), the atomic cons flip + heap-model rewrite + boxed
+   reclamation + `Arc<Boxed>` refcount (C2/C3), and the full cross-boundary
+   off-heap detach discipline -- is **BUILT behind `unsafe-arena` (default OFF,
+   byte-identical default build)**. The full build history is durable in the
+   design doc (sections 9.0-9.11.14); only the current state lives here.
 
-   **S3a' (the slot-stable-arena prerequisite) is now LANDED -- the
-   section-8.1 blocker is CLEARED.** The young `Region` is now
-   `Box<Region>` on `ProcessHeap` (section 8.1 option B): the boxed arena's
-   heap allocation is move-stable, so a mid-slot `ProcessTable` rehash (or a
-   migration-via-inbox `Process` move) memcpies the `Box`'s pointer and
-   leaves the `Region` put. `young_region_ptr` returns the heap address
-   (`&raw mut *self.young_region`); `dreamvm_gc::region_is_empty_via_ptr`
-   is the typed deref side (`dreamvm-term` cannot name `Region`). A
-   rehash-survival test (`dreamvm-process::boxed_young_region_survives_table_rehash`,
-   behind a `dreamvm-process/unsafe-arena` passthrough) forces the exact
-   `HashMap` rehash the blocker named and asserts the pointer is unchanged +
-   still derefs -- Miri-green; reverting to an inline `Region` fails it (the
-   address moves), so the `Box` is load-bearing. SAFE + INERT with the flip
-   OFF; ADR-0014-preserving (the PCB stays by value, one field gains a heap
-   box); the default build is byte-identical.
+   **All CORRECTNESS blockers C2-C11 are CLOSED. The differential under the
+   flip is now 54/54** -- `inets_probe`, the last failing binary, is GREEN and
+   POISON-CLEAN (`DREAMVM_GC_LEAK_POISON` + `DREAMVM_GC_VERIFY`). C11
+   (`docs/design/c4-copying-collector.md` section 9.11.14) built the
+   C10-prescribed boxed-interior region verifier (it walks every old-region
+   survivor's boxed-payload interiors; banked as a permanent GC-correctness
+   guard with two unit tests), used it to RULE OUT the unrewritten-boxed-interior
+   theory, and localised the residual with a per-op producer trace to the
+   `lists:filtermap` continuation's `input` snapshot: it shares the caller's
+   young arena cons cells and was NOT in the GC rootset at the PRE-INSTALL
+   slot-boundary collection (it lived in the un-rooted `ApplyFunRequested` error
+   value the BIF returns; the slot's GC runs BEFORE the scheduler installs the
+   continuation). FIXED by detaching the continuation off-heap at run_one's
+   pre-GC escape-detach point (a new `ApplyFunContinuation::detach_off_heap`,
+   the SE-10/C6/C9 boundary discipline, exactly where `Ok(v)` returns and
+   exceptions already detach). A real-fixture regression
+   (`ho_bif_preempt::filtermap_cons_gc_survives`) covers the filtermap-over-cons
+   shape under the flip. Miri: the collector suite (incl the new verifier tests)
+   + the arena reuse guards are UB-clean + leak-free.
 
-   **S3b C1 (the `Region` layer move) and S3b C1.5 (the boxed-interior
-   trace) are LANDED; S3b C2 (the atomic flip) is the next build.** C1 moved
-   `Region` (+
-   `region_is_empty_via_ptr`, + the new `region_bump`) down into
-   `dreamvm-term::arena_kernel` (layer 4), leaving the Cheney scan
-   (`evacuate`/`cheney_collect`) in `dreamvm-gc::collector` importing the
-   relocated type. SAFE + INERT (both behind `unsafe-arena`, default OFF;
-   `cons_alloc` does not yet consult the arena), `check-layers` green (no
-   upward `dreamvm-term -> dreamvm-gc` edge -- SE-1 resolved), the default
-   build byte-identical. **C2 was BLOCKED on a fifth coupled component the
-   four-component model omitted: boxed-interior cons scanning.** A boxed
-   payload (`Tuple`/`SortedMap`/`Fun`/`HamtMap`) can hold cons Terms whose
-   cells are arena-resident (the ubiquitous `{ok, [1,2,3]}` /
-   map-with-list-value shape, reachable only *through* the box); the
-   implemented `evacuate_word` skips boxed words (`ConsWord::Other => word`),
-   so under the flip those interior cons would be bulk-reclaimed while the
-   still-RAII box dangles -- a use-after-free.
+   **The perf lever is decisive** (release criterion, flip-OFF baseline vs
+   flip-ON, byte-identical output): **sieve N=5000 2.24s -> 23.4ms (~96x)**,
+   N=1000 ~28x; ring flat (-2%). ADR-0009 >=20% met with enormous headroom.
 
-   **C1.5 LANDED it (`docs/design/c4-copying-collector.md` section 9.9), as
-   its own SAFE + INERT precursor, NOT inside the atomic C2.** The
-   boxed-interior scan-and-rewrite pass adds an
-   `arena_kernel::visit_boxed_interior_slots` mutable-interior primitive
-   (hands the collector each interior `Term` slot as `&mut`; recovers
-   `&mut Boxed` via the existing `boxed_mut`; visits `Tuple` elements,
-   `SortedMap` keys+values via the new `pub(crate) entries_mut`, and `Fun`
-   env), extends `evacuate_word`'s `TAG_BOXED` arm to recurse into the box
-   (the box is NOT moved -- it stays RAII-owned; only its interior cons
-   relocate; the word is returned unchanged), and adds a scan-local
-   visited-set so a shared box is walked once (SE-9; the analogue of OTP's
-   `IS_MOVED_BOXED` short-circuit for a box DREAM does not move). The boxed
-   walk is iterative (an explicit work-stack), not recursive -- a
-   pathologically deep `{{{...}}}` nesting must not overflow the Rust stack
-   (the section-9.9.1 contingency, made the default; a 10k-deep test proves
-   it). Termination rides the existing cons forwarding mark (every interior
-   cons is forwarded-once). Miri-green (no UAF / double-evacuate / aliasing /
-   provenance violation) on the boxed trace, SE-9 shared-box, nested
-   recursion, deep nesting, and the HamtMap no-op; `cargo test --workspace`
-   green with the feature OFF, the default build byte-identical.
-
-   **The HamtMap showstopper is DECIDED = option (a):** HamtMap keys/values
-   take the non-arena `Box`-RAII cons form (off-heap), mirroring the
-   ETS/persistent_term treatment (section 3.3), so HamtMap interiors are never
-   arena-resident and never need the unsound in-place rewrite of a
-   structurally-shared `imbl` node. The linchpin: cons relocation is
-   *value-preserving* (`Term: Hash`/`Ord` are value-based, not address-based
-   -- verified in `term.rs`), so an off-heap key hashes/orders identically and
-   the differential bar is structurally satisfiable. C1.5 landed the
-   **kernel side** of this decision: `visit_boxed_interior_slots`'s HamtMap
-   arm is a NO-OP (it never calls `visit`, so it never rewrites a shared
-   node) plus a debug-assert tripwire (section 9.9.6). **The off-heap
-   *promotion* (teaching the HamtMap construction sites -- `map_from_*` /
-   `maps:put` -- to route keys/values through the off-heap copy) is deferred
-   to C1.6**: it is a construction-path change, not a kernel-gated step, and
-   the off-heap copy primitive it calls is itself part of the C2 flip's
-   `copy_into` rewrite (pre-flip there is no arena, so no separable off-heap
-   form exists to build in isolation -- the exact "wider repr change than the
-   kernel side" the C1.5 brief named as the trigger to split it out). The
-   perf economics make the deferral free: the headline levers
-   (sieve/ring/fib, ADR-0009 >=20%) are list/cons-heavy, not map-heavy -- no
-   hot path builds maps. `SortedMap` (the small, non-shared `Vec`-backed map)
-   keeps in-place rewrite -- only the *shared* HamtMap is off-heaped, the
-   minimal principled cut.
-
-   **C2 (attempt 5) + C1.6 are BUILT + the perf lever MEASURED, behind
-   `unsafe-arena` (default OFF, byte-identical default build, all default gates
-   green); the rootset audit + most of the escape long-tail are CLOSED, ~7
-   integration binaries remain on a deeper boxed-payload-lifetime UAF.** Attempt
-   5 closed 12 of the ~20 failing integration binaries via sound, OTP-faithful
-   fixes: (1) **rootset completion** -- the in-flight `interp.exception`
-   (`fvalue`/`ftrace`), the parked higher-order-BIF continuations
-   (`ApplyFunContinuation::term_roots_mut` on both the interp and
-   process-table mirror), `pending_pdict_writes`, and `io_opts` join the
-   `Rootset`; the X-register live-hint narrowing is ignored under the flip (it
-   is unsound at the SLOT-boundary GC vs OTP's at-the-gc-op collection -- a stale
-   hint excludes live regs -> UAF); (2) **escape detach** -- the slot's
-   terminating return value + uncaught exception are detached off-heap BEFORE the
-   slot-boundary GC (they are word-copied out of `x_regs[0]` and would dangle
-   when the GC relocates the rooted register but not the separate copy); the
-   `io_reply_waiters` reply and the typed **signal-queue** reason/request-id
-   terms (`Signal::detach_terms` at `push_signal`) detach off-heap at the
-   cross-process boundary; (3) **the dominant fix -- module-literal off-heap
-   scope** (`OffHeapScope` wrapping `lower()`): a module's literal cons chains
-   are owned by the long-lived `DreamModule` (no process GC traces it), but
-   lowering can run INSIDE a process slot (an autoload's `code:load_binary` runs
-   in code_server), so a naive `Term::cons` literal landed in that process's
-   collectable `Region` and was reclaimed out from under the module -- the
-   OTP "literals live in a non-moving literal area" rule, now enforced. **ADR-0009
-   criterion still DECISIVELY MET** (sieve ~25x, unchanged -- the fixes touch
-   escape boundaries / the rootset, not the hot path); **Miri UB-clean**;
-   flip-OFF default suite + `just gate` GREEN (byte-identical default). The
-   remaining ~7 (compile_forms, inets x2, phase4_elixir_boot, tprof, dream_erl
-   REPL x2) shared a DEEPER class -- a cons cell's boxed head points at freed
-   boxed memory under heavy workloads -- now root-caused AND **RESOLVED BY
-   DESIGN (`docs/design/c4-copying-collector.md` section 9.11): refcount the
-   boxed payloads (`Arc<Boxed>`, option a).** The hybrid model's
-   `reclaim_dead`/`into_owned`/no-op-Drop all rest on "a cons cell's boxed head
-   is uniquely owned by that cell," which word-copy cons `Clone` + the Cheney
-   cell copy + bulk reclaim violate; refcounting removes the "freed while
-   referenced" premise (free at strong-count zero, any drop order). It is OTP's
-   `sweep_off_heap` refc-the-off-heap-objects model
-   (`erl_gc.c:2965`/`erts_refc_*`) applied uniformly to DREAM's boxed set, NOT
-   moving boxed (option b, rejected -- variable-size, huge blast radius, risks
-   the cons hot path). The ~25x is PRESERVED: the change is the boxed arms of
-   alloc/clone/drop only, never the immediate-int cons hot path (boxed clone even
-   gets cheaper -- `Arc` bump vs deep copy). Miri-validated by a focused
-   prototype: the `Arc`-shared-sibling + interior-rewrite + free-at-zero shape is
-   UB-clean, while the negative control (today's `Box`-no-refcount) is the
-   measured dangling-pointer UAF.
-
-   **C3 (the `Arc<Boxed>` refcount swap) is now BUILT + MEASURED behind
-   `unsafe-arena` (default OFF, byte-identical default build); it closes 6 of the
-   residual 7, but the flip STAYS default-OFF on ONE distinct, pre-existing
-   minor-GC relocation bug (`docs/design/c4-copying-collector.md` section
-   9.11.7).** The swap is the boxed arms of `boxed_alloc`/`clone_word`/`drop_word`/
-   `boxed_take` only (`Arc::into_raw` / `increment_strong_count` share /
-   `decrement` free-at-zero / `into_inner`-or-`clone_boxed` take); the
-   immediate-int + cons hot-path arms are byte-identical, and `deep_copy_word`
-   (the cross-boundary `copy_into`) STAYS a deep copy so no `Arc` crosses a
-   process boundary (SE-10). The resource-close hook needed a two-layer gate
-   (SE-12 as built): under the flip a `Term::clone` shares the OUTER `Arc<Boxed>`
-   without cloning the inner `ResourceRef`, so the hook gates on
-   `term.boxed_strong_count() == 1` (outer, the new safe facade) AND
-   `resource_ref.strong_count() == 1` (inner) -- `1`/inner-only under flip-OFF,
-   preserving pre-flip behaviour. **The four C3 Miri obligations + the existing
-   collector/arena suites are UB-clean.**
-
-   **C5 (the `compile_forms_probe::compile_file` divergence) is ROOT-CAUSED +
-   FIXED (`docs/design/c4-copying-collector.md` section 9.11.8).** The 9.11.7
-   diagnosis ("a minor-GC intergenerational/box-interior relocation bug") was
-   directionally right (a minor GC triggers it) but mislocated the cause: the
-   copying minor collector is value-preserving (instrument-proven -- a GC-limit
-   bisection pinned it to the 2nd minor GC, and post-GC dangle scans + per-root
-   structural-hash checksums found zero corrupted reachable terms). The real bug
-   was a **missing cross-boundary off-heap copy in `persistent_term:put`**:
-   `erl_features` stores its keyword/feature tables in `persistent_term`, and
-   DREAM's store kept the caller's arena-resident cons cells without
-   `copy_into(Arena::off_heap())` (unlike ETS / message-send, which off-heap at
-   the boundary, section 3.3). A process GC then relocated the cells out from
-   under the store -> dangling read -> "unknown feature". Fix: `put`/`put_new`
-   off-heap key+value on store; `get`/`all_pairs` copy into the reader's arena on
-   the way out (the exact ETS idiom). `compile_forms_probe` now PASSES under the
-   flip; flip-OFF is byte-identical (persistent_term oracle + full flip-OFF
-   workspace green); `just gate` green.
-
-   **C6 (9.11.9) closed the SIGSEGV class: 52 -> 53/54, ZERO crashes.** The two
-   inets SIGSEGVs were TWO distinct escape/root UAFs, root-caused by a
-   `DREAM_GC_LEAK`-bisection + dangle/reclaim-range instrumentation and FIXED:
-   (1) **spawn-args escape** -- `SpawnIntent::Mfa` held the spawner's arena cons
-   cells, but the spawner's slot-boundary GC runs BEFORE the spawn-intent drain,
-   so the child read freed cells; fixed by detaching the args off-heap at intent
-   construction (`SpawnIntent::mfa`, OTP `erl_create_process` `copy_struct`),
-   routed through all 6 BIF sites + the dist-spawn path; (2) **y-stack rooting
-   gap** -- `y_gc_extent` rooted only `[..max(y_top, catch_depth)]`, but a `Return`
-   restoring `caller_y_top` (or a catch unwind) brings LIVE latent slots above
-   `y_top` back into scope in a deep call chain (proc_lib/gen_server/supervisor);
-   fixed by rooting the ENTIRE y_stack under the flip (the X-register full-file
-   analogue, 9.10.1). Plus a defensive trap-resume off-heap detach. ALL byte-
-   identical flip-OFF (`copy_into`==`clone`). `inets_with_active_check` now PASSES;
-   the differential is **53/54 with ZERO SIGSEGV** (`tcp_active_once_probe` is a
-   pre-existing flaky socket-delivery race, fails ~1/3 on the clean base too). Miri
-   collector suite 19/0 UB-clean post-fix.
-
-   **The flip STAYS default-OFF on ONE remaining MEASURED reason. C9 (9.11.12)
-   REFUTED C8's cross-process theory: `inets_probe` is a SINGLE-PROCESS rootset/
-   relocation UAF -- the dangling cell is in a region the crashing process freed
-   by its OWN GC, not another process's.** C9 built an owner-attributing freed-
-   range registry (`record_owner_ranges` at context-in, `set_freeing_owner` around
-   the GC, `Term::first_foreign_cons`) on top of C8's poison tooling; it
-   deterministically attributed the dangling cons to the crashing pid's OWN
-   freeing GC (`freed by id<<32|serial == self`), and the per-field + old-region
-   missed-root scans find NOTHING in any rooted field immediately post-GC -- so it
-   is neither cross-process nor a simple missed root, but a value that survives a
-   slot-boundary GC dangling in pure recursive list code (`httpd_request` /
-   `http_request:headers/3`, the HTTP header parsers). C9 LANDED a real
-   contributing fix: **the parked HO-BIF (`lists:filtermap`/foldl/sort/...)
-   closure-result is now detached off-heap in `handle_sentinel_with_pending_apply_
-   fun`** (an accumulator surviving across reductions must be heap-independent --
-   the SE-10 / signal-detach / io_reply pattern; OTP's copy-on-cross-boundary).
-   This closed the server-side filtermap leak. **C10 (`docs/design/c4-copying-
-   collector.md` section 9.11.13) then EXACTLY localised the residual with a
-   cheap per-op producer trace and CORRECTED the diagnosis: the consumer is
-   `op_select_val` on X(3) in `http_request:headers/3`; the producer is a
-   `GetList`/`Return` chain inside a `lists:filtermap(fun(H) ->
-   httpd_custom:customize_headers(...) end, Headers)` closure customising HTTP
-   request headers (`httpd_request` -> `httpd_custom`, the
-   `APPLY_FUN_RETURN_SENTINEL` frame proves the HO-BIF). It is NOT a missing root
-   (a complete-rootset reachability oracle -- x_regs/y_stack/pdict/mailbox/
-   caught_stacktrace/exception/both pending_apply_fun/pending_pdict_writes/io_opts
-   -- reaches EVERY live young cell at pid 50's SOLE GC; the collection frees zero
-   live cells and bulk-reclaims the young slab after promoting survivors) and NOT
-   cross-process. It is a STALE PRE-RELOCATION pointer: an alias to a cell that
-   WAS relocated, held by something the complete rootset does not reach -- a
-   Rust-side capture across the slot boundary, or an UNREWRITTEN boxed interior
-   the cons-only `verify_region_has_no_young_pointers` region scan cannot see.**
-   Differential under the flip remains **53/54** (`inets_probe`; no regression on
-   the other 53). Per the arc's discipline (measured + blocked precisely beats a
-   forced unsound default -- a copying-collector UAF is silent corruption), **C4
-   stays default-OFF.** Next chunk **C11** adds (a) a BOXED-interior region
-   verifier (walk every old-region survivor's boxed interiors for a young-from-
-   space pointer -- the exact tool that would have fired here) and (b) a
-   node-wide Rust-capture poison scan (socket-delivery registry / inet_async_inbox
-   / spawned-task closures / io-server reply cells). The C10 per-op trace tooling
-   reproduces the exact op chain in one `DREAMVM_GC_LEAK_POISON` run. C9 banked
-   sound, byte-identical-flip-
-   OFF, env-gated (`DREAMVM_GC_LEAK_POISON`) diagnostics kept on main: the owner-
-   attributing freed-range registry + `first_foreign_cons` + `scan_old_for_foreign`
-   missed-root scan + per-`op_select_val` crashing-function attribution. C8 had
-   banked: `Slab::drop` poison-on-reclaim, the two GC verifiers, the two Miri
-   kernel-soundness guards (still UB-clean). C7 earlier landed two sound, byte-identical-flip-OFF
-   fixes kept on main: (a) a **dead-`cfg` fix** -- `dreamvm-bif-erlang` /
-   `dreamvm-interp` never declared `unsafe-arena`, so their flip-gated escapes
-   (incl. `route_send`'s cross-sched detach) compiled DEAD even under the flip; now
-   wired + forwarded from `dreamvm-sched`; (b) a **timer-wheel escape** --
-   `start_timer`/`send_after` stored `Dest`/`Msg` in the non-root `TimerWheel`
-   without off-heap detach (a real latent reclaim UAF; fixed via
-   `detach_timer_terms`, OTP `setup_bif_timer` `copy_struct`; unit-tested). Under
-   the flip the differential is unchanged at "only `inets_probe` fails" (no
-   regression from activating the BIF/interp flip code). **The perf lever IS real**
-   (9.11.8a): sieve N=2000 240->10ms (~24x), N=10000 **23901->88ms (~270x)**.
-   ADR-0009's >=20% met with huge headroom. Full record in
-   `docs/design/c4-copying-collector.md` sections 9.10.1 + 9.11 + 9.11.7 + 9.11.8 +
-   9.11.8a + 9.11.9 + 9.11.10 + 9.11.11 + 9.11.12 + 9.11.13.
+   **The SOLE remaining default-ON blocker is a PERF regression, not a
+   correctness bug: fib (call-bound, no-cons fixnum recursion) regresses ~28%
+   under the flip.** fib's path is untouched by C11; this is a PRE-EXISTING flip
+   cost -- the C6/9.10.1 conservative full-register-file + full-y-stack rootset
+   plus the per-slot-return off-heap escape-detach, both paid on every one of
+   fib's ~29M calls though it allocates nothing. Per the arc's discipline (ship
+   the measured fix; do not force a default-ON that fails a stated perf gate),
+   the flip ships behind `unsafe-arena` (default OFF). **Next: the 9.10.1
+   follow-on -- a precise at-the-gc-op collection honouring the `live` hint (OTP's
+   exact-rootset model) that removes the conservative full-rootset cost and
+   closes the fib gap, then flip default-ON.** This is now the only thing between
+   C4 and the ~96x/~28x v0.6 GC-spine perf milestone shipping default-ON.
 2. **Chain-A `file_server_2` boot via the kernel supervisor -- LANDED.**
    `file_server_2` boots through OTP's own `kernel_sup` and the
    supervision tree is OTP-shaped: the release-handler P0 gate

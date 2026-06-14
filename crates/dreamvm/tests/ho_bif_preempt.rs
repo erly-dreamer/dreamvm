@@ -235,3 +235,73 @@ fn filtermap_callback_raise_propagates_error_splat() {
     assert_eq!(atom(&e[0]), "error");
     assert_eq!(atom(&e[1]), "splat");
 }
+
+/// C11 (the inets_probe copying-collector UAF) regression. The exact failing
+/// shape from OTP inets httpd header customisation: `lists:filtermap/2` over
+/// CONS-bearing elements (`{Key, [Value...]}` tuples) where the user closure
+/// allocates per call (forcing a slot-boundary minor GC mid-iteration), then the
+/// result spine is fully consumed (`GetList` + element read).
+///
+/// Pre-fix, the parked filtermap continuation's `input` snapshot shared the
+/// caller's young arena cons cells and was NOT in the GC rootset at the
+/// PRE-INSTALL slot-boundary collection (it lived in the un-rooted
+/// `ApplyFunRequested` error value). A collection there reclaimed a snapshot
+/// element out from under the continuation -- a use-after-free that, under the
+/// C4 flip, corrupted the customised header list (the `op_select_val` poison
+/// crash in `http_request:headers/3`). The fix detaches the continuation
+/// off-heap before that GC. This test drives the same shape with a deterministic
+/// answer so a regressed element surfaces as a wrong sum (or a hard crash under
+/// `DREAMVM_GC_LEAK_POISON`).
+///
+/// `Pairs` is built at runtime and passed as an arg so erlc cannot constant-fold
+/// the filtermap to a literal (a folded filtermap never exercises the dispatch
+/// trap+resume path -- the constant-folding fixture lesson).
+#[test]
+fn filtermap_cons_gc_survives_no_dangling_under_flip() {
+    use dreamvm_term::Term;
+
+    let vm = build_vm();
+
+    // Pairs = [{1, [10, 20]}, {2, [30]}, {3, [40, 50]}].
+    // consume folds Acc + Key + sum(Value) over the customised result, whose
+    // values gain a leading 99 per element (the closure prepends 99):
+    //   keys: 1 + 2 + 3 = 6
+    //   values (with prepended 99 each): (99+10+20) + (99+30) + (99+40+50)
+    //         = 129 + 129 + 189 = 447
+    //   total = 6 + 447 = 453
+    let pair = |k: i64, vals: &[i64]| {
+        let value_list = vals
+            .iter()
+            .rev()
+            .fold(Term::nil(), |acc, &v| Term::cons(Term::int(v), acc));
+        Term::tuple(vec![Term::int(k), value_list])
+    };
+    // Many elements, each with a small cons value, so a slot-boundary GC fires
+    // on essentially every park -- including the FIRST (pre-install) park, the
+    // window the C11 UAF lived in. Expected sum:
+    //   keys: sum(1..N)
+    //   values: each element i carries [i*10] -> with the closure's prepended 99
+    //           the consumed value sum is sum_i (99 + i*10).
+    const N: i64 = 40;
+    let pairs = (1..=N)
+        .rev()
+        .map(|k| pair(k, &[k * 10]))
+        .fold(Term::nil(), |acc, p| Term::cons(p, acc));
+    let key_sum: i64 = (1..=N).sum();
+    let value_sum: i64 = (1..=N).map(|i| 99 + i * 10).sum();
+    let expected = key_sum + value_sum;
+
+    let result = vm
+        .run_scheduled("ho_bif_preempt", "filtermap_cons_gc_survives", &[pairs])
+        .expect(
+            "filtermap_cons_gc_survives/1 must not crash -- a crash here is the C11 \
+             inets_probe filtermap-continuation use-after-free under the copying collector",
+        );
+
+    assert_eq!(
+        result.as_int(),
+        Some(expected),
+        "filtermap-over-cons result must be byte-correct (a wrong value is silent \
+         corruption of the customised list spine -- the C11 UAF)"
+    );
+}
