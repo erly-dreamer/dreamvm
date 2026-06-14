@@ -262,9 +262,10 @@ fn metadata_to_file_info(
     #[cfg(unix)]
     let (mode, links, major_device, minor_device, inode, uid, gid) = {
         use std::os::unix::fs::MetadataExt;
+        let links = links_from_nlink(meta.nlink())?;
         (
             meta.mode(),
-            meta.nlink() as u32,
+            links,
             // major_device = st_dev (the device the file resides on).
             // minor_device is left 0: it is only meaningful for character/block
             // device files (file.hrl: "Only valid for character devices on
@@ -327,6 +328,11 @@ fn classify_file_type(meta: &std::fs::Metadata) -> FileType {
         }
     }
     FileType::Other
+}
+
+#[cfg(unix)]
+fn links_from_nlink(nlink: u64) -> Result<u32, PosixError> {
+    u32::try_from(nlink).map_err(|_| PosixError::Eoverflow)
 }
 
 /// Convert a `SystemTime` to POSIX seconds (i64).
@@ -541,6 +547,16 @@ mod tests {
             posix_to_file_time(1_700_000_000, FileTimeFormat::Local),
             FileTime::Calendar { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_from_nlink_rejects_u32_overflow() {
+        assert_eq!(links_from_nlink(u64::from(u32::MAX)).unwrap(), u32::MAX);
+        assert_eq!(
+            links_from_nlink(u64::from(u32::MAX) + 1).unwrap_err(),
+            PosixError::Eoverflow
+        );
     }
 
     #[test]

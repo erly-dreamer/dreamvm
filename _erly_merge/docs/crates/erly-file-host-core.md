@@ -422,11 +422,15 @@ v0.1 ships:
   `erly_file::parse_*_reply`, assert value round-trips; this pins the wire
   shape against the codec as interim differential. The `read_file_info`
   `{time, T}` coverage asserts the default/`universal` slots are
-  `{{Y,M,D},{H,Mi,S}}` calendar tuples and `posix` slots are integers, and
-  pins a known POSIX instant against its exact UTC tuple (timezone-independent,
-  proving the conversion rather than just the shape). An unknown `{time, _}`
-  atom round-trips to `FileError::BadArg`, and the stat-first ordering is
-  pinned (missing path -> `enoent`, not `badarg`).
+  `{{Y,M,D},{H,Mi,S}}` calendar tuples and `posix` slots round-trip
+  through the codec as `FileTime::Posix`, and pins a known POSIX instant
+  against its exact UTC tuple (timezone-independent, proving the conversion
+  rather than just the shape). `read_link_info` uses the same `{time, T}`
+  path through `lstat`, and symlink tests pin the stat/lstat split:
+  `read_file_info` follows the target, while `read_link_info` reports the
+  link itself. An unknown `{time, _}` atom round-trips to
+  `FileError::BadArg`, and the stat-first ordering is pinned
+  (missing path -> `enoent`, not `badarg`).
 - **Posix mapping coverage**: `std::io::Error` kinds -> `PosixError` ->
   atom round-trip (`PosixError::from_atom_str(to_atom_str(p)) == p`);
   asserted against the documented OTP posix set.

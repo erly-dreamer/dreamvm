@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 use erly_etf::Term;
 use erly_file::{
-    FileError, PosixError, parse_list_dir_reply, parse_read_file_info_reply, parse_read_file_reply,
+    FileError, FileTime, FileType, PosixError, parse_list_dir_reply, parse_read_file_info_reply,
+    parse_read_file_reply,
 };
 use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
@@ -322,6 +323,18 @@ fn read_file_info_posix_yields_integer_times() {
             fields[i]
         );
     }
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    for (time, slot) in [
+        (&info.atime, "atime"),
+        (&info.mtime, "mtime"),
+        (&info.ctime, "ctime"),
+    ] {
+        assert!(
+            matches!(time, FileTime::Posix { .. }),
+            "{slot}: expected FileTime::Posix after codec decode, got {time:?}"
+        );
+    }
 }
 
 #[test]
@@ -448,7 +461,65 @@ fn read_link_info_on_symlink_returns_symlink_type() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.file_type, erly_file::FileType::Symlink);
+    assert_eq!(info.file_type, FileType::Symlink);
+}
+
+#[test]
+fn read_link_info_posix_yields_integer_times() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("real.txt");
+    std::fs::write(&target, b"real").unwrap();
+    let link = dir.path().join("sym.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_link_info"),
+        path_binary("sym.txt"),
+        time_opts(b"posix"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let fields = file_info_fields(&reply);
+    for (i, slot) in [(4, "atime"), (5, "mtime"), (6, "ctime")] {
+        assert!(
+            matches!(
+                &fields[i],
+                Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+            ),
+            "{slot}: expected an integer for read_link_info {{time, posix}}, got {:?}",
+            fields[i]
+        );
+    }
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(info.file_type, FileType::Symlink);
+    assert!(
+        matches!(info.mtime, FileTime::Posix { .. }),
+        "read_link_info {{time, posix}} should round-trip as FileTime::Posix"
+    );
+}
+
+#[test]
+fn read_file_info_on_symlink_follows_target() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("real.txt");
+    std::fs::write(&target, b"real").unwrap();
+    let link = dir.path().join("sym.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("sym.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(info.file_type, FileType::Regular);
 }
 
 // ---------------------------------------------------------------------------
