@@ -1006,10 +1006,19 @@ Items the design deliberately does NOT own (kept here):
     OTP's `{CipherName, #'PBES2-params'{...}}` record. The common
     `pem_entry_decode(Entry, Password)` path is OTP-correct; only code
     that manually destructures the PBES2-params record observes it.
-  - AES-128-CBC path lacks a dedicated test; `pem_entry_decode/2` on an
-    already-decoded tuple `badarg`s where OTP returns it unchanged
-    (minor edge); legacy PBES1/DES-EDE3/AES-192 honest-`notsup` until a
-    consumer needs them.
+  - RESOLVED: AES-128-CBC PBES2 path now has a dedicated differential test
+    (`pem_entry_decode_encrypted_rsa_aes128_matches_otp` -- committed fixture
+    generated against OTP 29.0.1, modulus byte-for-byte vs OTP).
+  - RESOLVED (premise corrected): the "already-decoded tuple returned
+    unchanged" claim was wrong. Probed against OTP 29.0.1: OTP's
+    `pem_entry_decode/{1,2}` has no catch-all clause
+    (`public_key.erl:460-520`); an already-decoded record, a non-tuple, a
+    non-atom tag, a non-binary Der, or a garbage third field ALL raise
+    `error:function_clause`, never a passthrough. DREAM now matches
+    (`function_clause`, not `badarg`) -- failing-test-first proved the
+    divergence; `pem_entry_decode_2_no_matching_clause_is_function_clause`.
+  - Still honest-`notsup` (deferred per consumer): legacy
+    PBES1/DES-EDE3/AES-192.
 - **PKCS#12 parsing** (#75) -- `.p12` / `.pfx` cert bundle loading.
   v0.6-CONTINGENT (trigger: operator with PKCS#12 provisioning).
 

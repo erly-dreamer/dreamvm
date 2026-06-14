@@ -1277,19 +1277,31 @@ pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
     cost = 200
 )]
 pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, Exception> {
+    // OTP's `pem_entry_decode/2` is a set of guarded clauses with NO catch-all
+    // (`lib/public_key/src/public_key.erl:497-520`); any input that matches no
+    // clause head raises `error:function_clause`, not `badarg`. There is no
+    // already-decoded passthrough -- probed against OTP 29.0.1: passing an
+    // already-decoded record (e.g. an 11-tuple `#'RSAPrivateKey'{}`), a
+    // non-tuple, a tuple with a non-atom tag, or a tuple whose Der is not a
+    // binary all raise `function_clause`. We mirror OTP: the clause-head shape
+    // guards below raise `function_clause`; only malformed *contents* (bad DER,
+    // wrong password) surface as the body errors OTP produces.
     let fields = match pem_entry.view() {
+        // OTP clause heads all require a 3-tuple PemEntry.
         ReprView::Tuple(f) if f.len() == 3 => f.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
 
     let tag_str = match fields[0].view() {
+        // OTP guard: `is_atom(Asn1Type)`.
         ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
 
     let der = match fields[1].view() {
+        // OTP guard: `is_binary(Der)` / `is_binary(CryptDer)`.
         ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
 
     // Check third field: not_encrypted vs {CipherStr, EncPKIDer} (PBES2 encrypted).
@@ -1319,7 +1331,9 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
     }
 
     if !is_not_enc {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        // Third field is neither `not_encrypted` nor a recognised cipher-info
+        // tuple: no OTP clause head matches -> `function_clause`.
+        return Err(Exception::function_clause_no_interner());
     }
 
     match tag_str.as_str() {
@@ -1960,6 +1974,155 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
         );
     }
 
+    // The PEM below is a 2048-bit RSA key encrypted with AES-128-CBC /
+    // PBKDF2-HMAC-SHA256, 2048 iterations, password = "secretpassword".
+    // Generated against the mise-pinned OTP 29.0.1 toolchain's openssl 3.x:
+    //   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem
+    //   openssl pkcs8 -topk8 -passout pass:secretpassword -v2 aes-128-cbc \
+    //           -in rsa.pem -out enc128.p8
+    // OTP probe (OTP 29.0.1):
+    //   [Entry] = public_key:pem_decode(PemBin),
+    //   element(3, Entry) -> {"AES-128-CBC", #'PBES2-params'{...}}
+    //   #'RSAPrivateKey'{version=V, modulus=N, publicExponent=E} =
+    //       public_key:pem_entry_decode(Entry, "secretpassword"),
+    //   V -> 'two-prime', E -> 65537,
+    //   N (hex) -> AES128_PKCS8_MODULUS_HEX below.
+    fn encrypted_rsa_aes128_pem() -> &'static str {
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\
+MIIFNTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQv0y3WUcWRmq5O7n+\n\
+UGCcMAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEAQIEEJnlNgw38gUaT1b2\n\
+rkLqg4sEggTQ+mgW5DG3jZeWrZ1ygFa7bqH3PBnGOlIFhY6Q282B4kuLrtjYNvcU\n\
+uTtDfbTPlegt6dG/3dy/YM83CpBlIM382tGyWRB4+9Tn1smS7BPgStKfrJyAAJrV\n\
+xxTWVAAoa6er5Lkx3KX3pmWgVoUIkklCV4WVZxiRG5+MJSlqWVdwNECoHtrUw67e\n\
+rel3vEj15c1xqE1c10LVo05vm41v+to9lmAjLBwVICC70ba3x1dhD6eeLg3yQWnI\n\
++aT0v4B+4MRXyYhP8OnoBgjAVadevIoa//hHGLdeUDFdmz1gro26wSGkPus1Z/gF\n\
+CxL4riM57rVtbuYrgAEXkyZzdCAUABF5AMOZ/cgeQCxZvLIEEd7rSevvKoUXcjHd\n\
+yX2oHDlBtm2b4TMj0VAazsl3HSI8PZ3hXnaPbwCrgrUxbtIP/yEOD6ZMQbFNFCK4\n\
+v/cxtM4+y6JS2o4NOiqFByp3Lkd4Nk3jQ3126cR8UNGwRAiJ7vbSQ+BJgU9iuvF5\n\
+1+QY6dxJE3Okybwv29r+/l9mGXfT6iEwO29uvm2RN7Q2fr/mrEfpnvZhPiuP6smC\n\
+6r3RXIz54+0ZMvIpCx0CM6qTbGCPfsly7oa0IZoTyxvlMQ9A22Us62twsaJ4oYV+\n\
+O1C30/CA4O/1aRC2G2KyvWQn8aBeWG/dlJQD33nkncUowYJkQPdX6P7tSXZcAy8m\n\
+ueu2Cov9kgOXLDffg/VOtZwB4NmVv53F5wd8NrPj+B5UnkdMv6iGyOaFaiEyQNOr\n\
+/k3gBLK7KOv3Imnm+gqslGdlq4hsQrwJPC70w4DnEY7nrAE87V7XIjC8mmUw9Ucp\n\
+NrfuOlznwoAeTuyUUh9BFb2a6o91FfQPcnVoF9UvrC4tozwYlI9ARjpU1dhoaqW+\n\
+zoQor7k3vY6kAnV4F92MVNPyeFvMmGZGW+uO4btz32uESzuo0pEvbEjrIg5QGVOQ\n\
+JwJovTO6kpT9G/u32UZ2lZ6kiVBNednhz4/MD9IaGZblzsNGT4KCPpUHOASb3ypH\n\
+PjA6kWGZqILIcc1gqxjXqHim34BMnP1QmGQyO/1IbXQdDi9Ay8Y/Kq4Db9FPGe3Z\n\
+xNST1VwaS3C89dstl6evUvMaiF4Lrc+g3dxP3qMfxNtrK3yAxoFBLZ4z5hUxP/e6\n\
+Sor+NG+exeE8OvTyxq5I4LWP1Abl7xV9qa4s2rsv4OiaULKQ9z79RMVTrho5re09\n\
+a9ekChyWAt+v76WPQr83JfLlfNnPTnkwe/SbtvBcxIr+ns/ZMFnSLTMbEg1BqVcx\n\
+eiCJqZbs/UItNW5h+h06fLtIaIILZkyv8OxTWkBWeT5fGQgic3z/6x8qLrlYTVQD\n\
+qEoglHppYMmyfmj8sGtFbZYifqLfO/FGYJ28ZNWAOuq8Vk+KrtLMnBB7I4OQFgCt\n\
+6NndmNXG64P5u+yOYXEspb1TaFqs70V7vT9Uchcbpr69byApHNuKayV4dOaysniO\n\
+3ZSz41SHwG1zceBiU4X5ZPm3ejmuyjUyoYQB1rvyuzRm6W5k3iBvpWShqUZpFmSL\n\
+YWmmhv/4Frmhw9qWxJrJkjEdspUJU+9tnJ+rY3okLWrBWRGduCngJaXjhIQbtU1k\n\
+ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
+-----END ENCRYPTED PRIVATE KEY-----\n"
+    }
+
+    /// The RSA modulus (big-endian hex) OTP 29.0.1 decodes from
+    /// `encrypted_rsa_aes128_pem()` with password "secretpassword". The
+    /// differential anchor: DREAM's AES-128-CBC PBES2 decrypt must recover the
+    /// SAME key bytes OTP recovers.
+    const AES128_PKCS8_MODULUS_HEX: &str = "F16793FA03F5FDCAB8B558525E9301603243B929F59A2ABF1D5FD6037AFF62A44DDC023A8B31D7CEBA7A6C7BA0CAFABCD4BC17CDABB8590EFC43AA08379E0DEB7CCF85E948FB97FF7E2A0E5278CCA8ADCAFDB04910CB2F69977C7050861384C20E868021EE9D38A5017D9172CDFDEA3507F29964DDCE4BFE7392753BE85B3A8EE49C1C3210981DA83DF5FED26E704FFB121F22CD7CC34CE5FE339574D00FF4D63CA324542B5758DB24BDC5E5D8778903FFF43571600127B1C91779F25D9255D18E6CBBDFEFB96FEC0124A92DD9BA0D2F624F8945D2F4F763A557EB44615D92FC356937368BBBFE4B01C72885357B4C6444EAA864CF306C84E97770EC4AC9AB8F";
+
+    /// Decode the big-endian byte string of a DREAM integer term (Int or
+    /// BigInt) to an uppercase hex string for comparison against OTP.
+    fn int_term_to_hex(t: &Term) -> String {
+        let bytes = match t.view() {
+            ReprView::BigInt(n) => n.to_bytes_be().1,
+            ReprView::Int(n) => {
+                let n = n as u128;
+                let mut b = n.to_be_bytes().to_vec();
+                while b.first() == Some(&0) {
+                    b.remove(0);
+                }
+                b
+            }
+            other => panic!("expected integer term, got {other:?}"),
+        };
+        bytes.iter().map(|b| format!("{b:02X}")).collect()
+    }
+
+    /// Differential: pem_entry_decode/2 on an AES-128-CBC encrypted PKCS#8 entry
+    /// must decrypt to the SAME RSAPrivateKey OTP produces.
+    ///
+    /// This exercises the AES-128-CBC arm of `enc_oid_to_cipher` (16-byte key)
+    /// through the PBES2 PBKDF2-HMAC-SHA256 derive + AES-128-CBC decrypt +
+    /// PKCS#7 unpad path. The committed fixture and the expected modulus were
+    /// generated against OTP 29.0.1 (see `encrypted_rsa_aes128_pem` comment).
+    ///
+    /// OTP probe (OTP 29.0.1):
+    ///   #'RSAPrivateKey'{version='two-prime', modulus=N, publicExponent=65537}
+    ///     = public_key:pem_entry_decode(Entry, "secretpassword").
+    #[test]
+    fn pem_entry_decode_encrypted_rsa_aes128_matches_otp() {
+        let pem = encrypted_rsa_aes128_pem();
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
+        let ReprView::Cons(cell_h, cell_t) = entries.view() else {
+            panic!("pem_decode of AES-128 fixture returned empty list")
+        };
+        let (entry, _) = (cell_h, cell_t);
+
+        // Confirm pem_decode classified the cipher as AES-128-CBC (the gap-b path).
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("expected 3-tuple entry")
+        };
+        let ReprView::Tuple(ci) = ef[2].view() else {
+            panic!("expected cipher-info tuple as third field")
+        };
+        let ReprView::Binary(cipher_name) = ci[0].view() else {
+            panic!("expected cipher name binary")
+        };
+        assert_eq!(
+            cipher_name, b"AES-128-CBC",
+            "fixture cipher must be AES-128-CBC"
+        );
+
+        let password = Term::binary(b"secretpassword".to_vec());
+        let result = bif_pem_entry_decode_2_inner(entry.clone(), password).unwrap();
+        let ReprView::Tuple(f) = result.view() else {
+            panic!("expected RSAPrivateKey tuple, got {result:?}")
+        };
+        assert_eq!(f.len(), 11, "RSAPrivateKey must be an 11-tuple");
+        assert!(
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            "tag must be 'RSAPrivateKey'"
+        );
+        assert!(
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "two-prime"),
+            "version must be 'two-prime'"
+        );
+        // Differential anchor: modulus N must match OTP byte-for-byte.
+        assert_eq!(
+            int_term_to_hex(&f[2]),
+            AES128_PKCS8_MODULUS_HEX,
+            "AES-128-CBC decrypt must recover the exact modulus OTP recovers"
+        );
+        // Public exponent E = 65537.
+        assert!(
+            matches!(f[3].view(), ReprView::Int(65537)),
+            "publicExponent must be 65537, got {:?}",
+            f[3]
+        );
+    }
+
+    /// Wrong password on the AES-128 fixture must error (PKCS#7 unpad fail),
+    /// never panic or silently return garbage.
+    #[test]
+    fn pem_entry_decode_encrypted_rsa_aes128_wrong_password_errors() {
+        let pem = encrypted_rsa_aes128_pem();
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
+        let ReprView::Cons(cell_h, _) = entries.view() else {
+            panic!("empty list")
+        };
+        let bad_pw = Term::binary(b"wrongpassword".to_vec());
+        assert!(
+            bif_pem_entry_decode_2_inner(cell_h.clone(), bad_pw).is_err(),
+            "wrong password on AES-128 fixture must error"
+        );
+    }
+
     /// FAILING TEST: pem_entry_decode/2 of an encrypted PrivateKeyInfo entry
     /// with correct password must yield the inner RSAPrivateKey record.
     ///
@@ -2033,5 +2196,91 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
             result.is_err(),
             "pem_entry_decode/1 on encrypted entry must error"
         );
+    }
+
+    /// Assert an `Exception` is `error:<reason_atom>`.
+    fn assert_error_reason(ex: &Exception, reason: &str) {
+        match ex.value.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                reason,
+                "expected error:{reason}, got error:{}",
+                a.atom().as_str()
+            ),
+            other => panic!("expected atom reason error:{reason}, got {other:?}"),
+        }
+    }
+
+    /// pem_entry_decode/2 on an entry shape that matches no OTP clause raises
+    /// `error:function_clause` (NOT `badarg`).
+    ///
+    /// OTP `lib/public_key/src/public_key.erl:497-520`: `pem_entry_decode/2`
+    /// has clause heads only for `{Asn1Type, Der, not_encrypted}` and the
+    /// three encrypted cipher-info shapes; there is no catch-all clause, so any
+    /// other input falls off the end and raises `function_clause`. There is
+    /// NO already-decoded passthrough -- probed against OTP 29.0.1:
+    ///   public_key:pem_entry_decode({'RSAPrivateKey',0,1,2,3,4,5,6,7,8,9}, "")
+    ///     => error:function_clause
+    ///   public_key:pem_entry_decode(an_atom, "") => error:function_clause
+    ///   public_key:pem_entry_decode({123,<<1>>,not_encrypted}, "")  (tag not atom)
+    ///     => error:function_clause
+    #[test]
+    fn pem_entry_decode_2_no_matching_clause_is_function_clause() {
+        // (1) Already-decoded RSAPrivateKey record (an 11-tuple, not 3-tuple).
+        let decoded_record = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"RSAPrivateKey").unwrap()),
+            Term::int(0),
+            Term::int(1),
+            Term::int(2),
+            Term::int(3),
+            Term::int(4),
+            Term::int(5),
+            Term::int(6),
+            Term::int(7),
+            Term::int(8),
+            Term::int(9),
+        ]);
+        let ex = bif_pem_entry_decode_2_inner(decoded_record, Term::nil())
+            .expect_err("already-decoded record matches no clause");
+        assert_error_reason(&ex, "function_clause");
+
+        // (2) Non-tuple input.
+        let ex = bif_pem_entry_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"an_atom").unwrap()),
+            Term::nil(),
+        )
+        .expect_err("non-tuple matches no clause");
+        assert_error_reason(&ex, "function_clause");
+
+        // (3) 3-tuple but tag is not an atom.
+        let bad_tag = Term::tuple(vec![
+            Term::int(123),
+            Term::binary(vec![1, 2, 3]),
+            Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
+        ]);
+        let ex = bif_pem_entry_decode_2_inner(bad_tag, Term::nil())
+            .expect_err("non-atom tag matches no clause");
+        assert_error_reason(&ex, "function_clause");
+
+        // (4) 3-tuple, not_encrypted, but Der is not a binary.
+        let bad_der = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"RSAPrivateKey").unwrap()),
+            Term::atom(Atom::from_utf8(b"not_a_binary").unwrap()),
+            Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
+        ]);
+        let ex = bif_pem_entry_decode_2_inner(bad_der, Term::nil())
+            .expect_err("non-binary Der matches no clause");
+        assert_error_reason(&ex, "function_clause");
+
+        // (5) 3-tuple, valid tag + binary, but third field is a garbage atom
+        // (neither not_encrypted nor a {Cipher, _} cipher-info tuple).
+        let bad_third = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"RSAPrivateKey").unwrap()),
+            Term::binary(vec![1, 2, 3]),
+            Term::atom(Atom::from_utf8(b"garbage").unwrap()),
+        ]);
+        let ex = bif_pem_entry_decode_2_inner(bad_third, Term::nil())
+            .expect_err("garbage third field matches no clause");
+        assert_error_reason(&ex, "function_clause");
     }
 }

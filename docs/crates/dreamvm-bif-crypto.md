@@ -512,9 +512,12 @@ with the crate (ADR 0005).
   vs destructive distinction is only observable under aliasing, which pure BEAM code
   cannot produce for NIF resources. Documented as a known deviation.
 - **OpenSSL backend.** `ring` + RustCrypto covers the v0.6 target.
-- **`public_key:pem_entry_decode/2` for encrypted PEM.** DES/AES-encrypted private key PEM
-  entries (e.g. `{Cipher, Salt}` third element). Engineering reason: no v0.6 consumer
-  provisions encrypted keys via PEM; TLS cert provisioning uses unencrypted PEM.
+- **`public_key:pem_entry_decode/2` for legacy-cipher encrypted PEM.** The
+  PBES2 AES-128-CBC and AES-256-CBC paths are now implemented and
+  differential-tested against OTP 29.0.1. Still deferred (honest `notsup`):
+  AES-192-CBC, PBES1, and DES-EDE3-CBC. Engineering reason: no v0.6 consumer
+  provisions keys under the legacy ciphers; modern openssl/PKCS#8 defaults to
+  AES-256-CBC, AES-128-CBC is the other common choice, and both are covered.
 - **`public_key:der_decode/2` for PKCS#7/OCSP/CRL types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their inner record shapes.)
@@ -579,10 +582,24 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   OTP reference: `pubkey_pem:decode/1`.
 
 - **`public_key:pem_entry_decode/1,2`** (#pk-1/#pk-2): decode a single
-  PEM entry tuple `{Tag, DerBin, not_encrypted}` to an OTP record shape.
-  Password arg is accepted for the not_encrypted path and ignored; encrypted
-  entries raise `error:badarg` (no consumer for encrypted PEM in v0.6).
-  OTP reference: `public_key:pem_entry_decode/1,2`.
+  PEM entry tuple to an OTP record shape. Handles `not_encrypted` entries
+  (der_decode of the inner DER) and PBES2-encrypted PKCS#8 entries
+  (`{Tag, CryptDer, {CipherName, _}}` -> PBKDF2 derive + AES-CBC decrypt +
+  PKCS#7 unpad -> inner key record). Supported PBES2 ciphers: **AES-128-CBC**
+  and **AES-256-CBC** (both differential-tested against OTP 29.0.1; AES-192-CBC
+  and legacy PBES1/DES-EDE3 raise honest `notsup` until a consumer drives them).
+  **Error-class parity (OTP 29.0.1):** OTP's `pem_entry_decode/{1,2}` is a set
+  of guarded pure-BEAM clauses with no catch-all
+  (`lib/public_key/src/public_key.erl:460-520`); an entry shape that matches no
+  clause head -- a non-3-tuple, a non-atom tag, a non-binary Der, an
+  already-decoded record (e.g. an 11-tuple `#'RSAPrivateKey'{}`), or a garbage
+  third field -- raises `error:function_clause`. DREAM's native BIF mirrors
+  this: the clause-head shape guards raise `function_clause` (NOT `badarg`).
+  There is **no already-decoded passthrough** -- probed against OTP 29.0.1,
+  `pem_entry_decode(AlreadyDecodedRecord, "")` raises `function_clause`, it does
+  not return the record unchanged.
+  OTP reference: `public_key:pem_entry_decode/1,2`,
+  `lib/public_key/src/pubkey_pbe.erl` (PBES2 decode).
 
 - **`public_key:der_decode/2`** (#pk-2): decode DER bytes for a named
   ASN.1 type atom. Supported types:
@@ -636,9 +653,12 @@ Shapes match OTP's ASN.1-generated records:
   Critical, DerBytes}`. This is sufficient for cert-pinning and SAN inspection
   but not for full extension decoding. Promote when a consumer requires typed
   extension records.
-- **Encrypted PEM entries.** Not implemented. `pem_entry_decode/2` raises
-  `error:badarg` for encrypted entries. Engineering reason: no v0.6 consumer
-  provisions encrypted private keys via PEM.
+- **Encrypted PEM entries.** PBES2-encrypted PKCS#8 entries are implemented for
+  AES-128-CBC and AES-256-CBC (PBKDF2-HMAC). `pem_entry_decode/2` with the
+  correct password decrypts to the inner RSA/EC key record, byte-for-byte
+  matching OTP 29.0.1; a wrong password fails the PKCS#7 unpad and errors (no
+  silent garbage). AES-192-CBC and legacy PBES1/DES-EDE3 raise honest `notsup`
+  until a consumer drives them.
 - **PKCS#7 / OCSP / CRL / cert-chain validation.** Not in v0.6 scope.
   Engineering reason: no acceptance test consumer; cert verification for TLS
   runs in rustls, not OTP's `public_key:pkix_path_validation`.
@@ -661,6 +681,13 @@ Shapes match OTP's ASN.1-generated records:
 - `der_decode_ec_private_key_sec1_has_otp_shape`
 - `pem_entry_decode_private_key_info_rsa_round_trips`
 - `der_decode_private_key_info_malformed_is_badarg`
+- `pem_entry_decode_2_no_matching_clause_is_function_clause`
+  (5 OTP-probed shapes: already-decoded record, non-tuple, non-atom tag,
+  non-binary Der, garbage third field -- all `error:function_clause`)
+- `pem_entry_decode_encrypted_rsa_aes256_yields_rsa_private_key`
+- `pem_entry_decode_encrypted_rsa_aes128_matches_otp`
+  (differential: modulus byte-for-byte vs OTP 29.0.1)
+- `pem_entry_decode_encrypted_rsa_aes128_wrong_password_errors`
 
 Test fixtures generated in-process via `rcgen` (PKCS#8 ECDSA key, self-signed cert)
 and `rsa::RsaPrivateKey::new` (RSA-2048 key pair). No committed .beam fixtures
