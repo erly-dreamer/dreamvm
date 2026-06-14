@@ -1603,8 +1603,6 @@ dependencies = [
  "erly-genserver-core",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-otp-harness",
  "erly-symbols",
 ]
 

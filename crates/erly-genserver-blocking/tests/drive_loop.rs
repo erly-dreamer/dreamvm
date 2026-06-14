@@ -403,6 +403,94 @@ fn sys_get_state_replies_single_ok_wrap() {
 }
 
 // ---------------------------------------------------------------------------
+// MailboxEvent -> SubstrateEvent bridge through run_drive_loop
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static CAST_MSGS: std::cell::RefCell<Vec<Term>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct CastCapturingServer;
+
+impl GenServer for CastCapturingServer {
+    type State = ();
+
+    fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    fn handle_call(
+        state: Self::State,
+        envelope: erly_node_blocking::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, msg: Term) -> CastReply<Self::State> {
+        CAST_MSGS.with(|v| v.borrow_mut().push(msg));
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
+            InfoReply::Stop {
+                reason: Term::Atom(Atom::known("normal")),
+                state,
+            }
+        } else {
+            InfoReply::Continue { state }
+        }
+    }
+}
+
+#[test]
+fn gen_cast_mailbox_event_reaches_handle_cast() {
+    CAST_MSGS.with(|v| v.borrow_mut().clear());
+
+    let mut node =
+        Node::start_no_epmd(make_config("cast@127.0.0.1", "cast_cookie")).expect("start");
+
+    let name = Atom::known("cast_server");
+    let options = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+    let (_pid, mut mailbox) = node
+        .spawn_local_named(name.clone(), options)
+        .expect("spawn local");
+
+    let payload = Term::Tuple(vec![
+        Term::Atom(Atom::known("payload")),
+        Term::Atom(Atom::known("one")),
+    ]);
+    let envelope = Term::Tuple(vec![Term::Atom(Atom::known("$gen_cast")), payload.clone()]);
+
+    node.send(SendTarget::LocalName(name.clone()), envelope)
+        .expect("send cast");
+    node.send(
+        SendTarget::LocalName(name.clone()),
+        Term::Atom(Atom::known("stop")),
+    )
+    .expect("send stop");
+
+    run_drive_loop::<CastCapturingServer>(&mut node, &mut mailbox, ());
+
+    let msgs = CAST_MSGS.with(|v| v.borrow().clone());
+    assert_eq!(
+        msgs,
+        vec![payload],
+        "run_drive_loop must convert a concrete '$gen_cast' mailbox event \
+         into a substrate Cast event before dispatch"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // F-0001: failed init does not leak the mailbox slot
 // ---------------------------------------------------------------------------
 

@@ -144,6 +144,10 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   thread, a dedicated worker, a thread pool). This preserves the project's
   "the runtime is the consumer's" discipline (`erly-node-blocking` owns no
   executor; gen_server inherits).
+- **Trap-exit policy ownership**: `spawn_genserver` is core-owned and uses
+  `G::trap_exit()` when creating the local mailbox. The blocking bridge does
+  not add a second runtime-specific override; consumers choose by overriding
+  the callback default or by spawning a custom mailbox directly.
 
 #### Deferred (with engineering reason)
 
@@ -159,11 +163,6 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   dispatch is mechanical but requires deciding the exit-reason shape
   (`{erlang_error, Reason}` vs `killed` vs other); deferred until a consumer
   needs structured callback panics for supervisor restart classification.
-- **`trap_exit` opt-in from `spawn_genserver`**: `spawn_genserver` hard-codes
-  `trap_exit = false`. Consumers that want to trap exits must subscribe a custom
-  mailbox via `node.spawn_local_named` directly and wire the drive loop
-  manually. Trigger: a consumer building a supervisor-style genserver that needs
-  to observe linked-child exits.
 - **`continue` callback**: OTP added `{noreply, State, {continue, Term}}` and a
   `handle_continue/2` callback for fire-and-forget post-init work in OTP 21.
   Trigger: a consumer porting an Elixir / Erlang gen_server that uses
@@ -273,7 +272,7 @@ oracle posture` for the full rationale. Live differential testing against real
 OTP gen_server peers is provided by composition into higher-level integration
 tests.
 
-`tests/drive_loop.rs` -- 8 integration tests against a real
+`tests/drive_loop.rs` -- 9 integration tests against a real
 `erly-node-blocking` `Node` over an in-process dist handshake (no mock adapter;
 genuine Node + mailbox + dist connection):
 
@@ -288,6 +287,9 @@ genuine Node + mailbox + dist connection):
   `GenServerError::InitFailed` and calls `NodeSubstrate::terminate_local`,
   freeing the mailbox slot (subscribed-pid count returns to baseline; name
   unregistered).
+- `gen_cast_mailbox_event_reaches_handle_cast` -- a real mailbox event carrying
+  `{'$gen_cast', Msg}` reaches `handle_cast` through the concrete
+  `SubstrateEvent::from(MailboxEvent)` bridge used by `run_drive_loop`.
 - `handle_node_event_peer_connected_dispatches_nodeup_to_handle_info` --
   `NodeEvent::PeerConnected` is routed through `handle_node_event` to
   `SubstrateEvent::NodeUp` and surfaces as `{nodeup, NodeAtom}` in
@@ -311,9 +313,9 @@ Callback-level unit tests and the cross-substrate seam payoff tests live in
 | `erly-node-blocking` | 7 | Concrete `Node` + `Mailbox` for `run_drive_loop` and `handle_node_event` |
 | `erly-node-substrate` | 6 | `SubstrateEvent` for the `From<MailboxEvent>` conversion in `run_drive_loop` |
 
-Dev: `erly-node-substrate-conformance` -- `StubSubstrate` (foreign-scheduler
-substrate, used in `erly-genserver-core`'s cross-substrate tests). `erly-otp-harness`
-(features = `["mock"]`) -- `MockAdapter` for live-wire drive-loop tests.
+Dev: `erly-erldist`, `erly-erldist-blocking`, and `erly-epmd-blocking` provide
+the in-process distribution handshake used by the live-wire drive-loop tests;
+`erly-etf` and `erly-symbols` provide test term and identity fixtures.
 
 ---
 
