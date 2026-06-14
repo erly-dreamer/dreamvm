@@ -19,7 +19,14 @@
 //   gen_server_msg -- {'$gen_call', {Pid, Ref}, Payload} approximation.
 //   cons_list_N    -- a proper list of N small ints (iolist-ish payloads).
 //   nested         -- a tuple of two short lists (a structured record).
-//   binary         -- a 64-byte binary (a typical small packet body).
+//   binary64       -- a 64-byte binary (at OTP's on-heap limit -- copied inline).
+//   binary65       -- a 65-byte binary (just over the limit -- OTP shares it).
+//   binary4k/64k/1m -- large binaries (Phoenix/PubSub JSON frames, payloads):
+//                     OTP refc-shares these on send, never byte-copies.
+//   flatmap_N      -- a small (sorted-Vec) map of N pairs (gen_server state,
+//                     LiveView assigns, Phoenix socket structs).
+//   hamtmap_N      -- a large (HAMT) map of N pairs (> 32 entries).
+//   nested_map     -- a map whose values are maps (nested assigns).
 
 #![allow(missing_docs)]
 
@@ -57,8 +64,27 @@ fn nested() -> Term {
     Term::tuple(vec![cons_list(8), cons_list(8)])
 }
 
-fn small_binary() -> Term {
-    Term::binary(vec![0xABu8; 64])
+fn binary(n: usize) -> Term {
+    Term::binary(vec![0xABu8; n])
+}
+
+// A flat (sorted-Vec) map of `n` small-int -> small-int pairs (n <= 32).
+fn flatmap(n: usize) -> Term {
+    let pairs: Vec<(Term, Term)> = (0..n)
+        .map(|i| (Term::int(i as i64), Term::int((i * 10) as i64)))
+        .collect();
+    Term::map_from_pairs(pairs)
+}
+
+// A large (HAMT) map of `n` pairs (n > 32).
+fn hamtmap(n: usize) -> Term {
+    flatmap(n)
+}
+
+// A map whose values are themselves small maps (nested LiveView assigns).
+fn nested_map() -> Term {
+    let pairs: Vec<(Term, Term)> = (0..8).map(|i| (Term::int(i as i64), flatmap(4))).collect();
+    Term::map_from_pairs(pairs)
 }
 
 fn bench_copy(c: &mut Criterion) {
@@ -69,7 +95,17 @@ fn bench_copy(c: &mut Criterion) {
         ("small_tuple", small_tuple()),
         ("gen_server_msg", gen_server_msg()),
         ("nested", nested()),
-        ("binary64", small_binary()),
+        // Binaries straddling OTP's 64-byte on-heap limit + large payloads.
+        ("binary64", binary(64)),
+        ("binary65", binary(65)),
+        ("binary4k", binary(4 * 1024)),
+        ("binary64k", binary(64 * 1024)),
+        ("binary1m", binary(1024 * 1024)),
+        // Map shapes: small flatmap, large HAMT, nested.
+        ("flatmap8", flatmap(8)),
+        ("flatmap32", flatmap(32)),
+        ("hamtmap64", hamtmap(64)),
+        ("nested_map", nested_map()),
     ];
 
     for (name, term) in scalars {

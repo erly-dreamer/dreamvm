@@ -801,11 +801,46 @@ pub(crate) fn deep_copy_word(w: u64) -> u64 {
         TAG_BOXED => {
             // SAFETY: `w` is a live boxed word borrowed (not consumed) here.
             let payload = unsafe { boxed_ref(w) };
+            // Large-binary share (OTP's refc-binary copy, `copy.c:836`
+            // `erts_refc_inc(&(from_br->val)->intern.refc, 2)`). A binary larger
+            // than the on-heap limit is OTP's BinRef -- off-heap, refcounted
+            // shared storage; `copy_struct` bumps that refcount and copies only
+            // the small heap wrapper, NEVER the bytes. DREAM's `Arc<Boxed>` IS
+            // that off-heap shared store: the `Vec<u8>` is a separate, heap-
+            // independent allocation owned by the `Arc`, carrying NO interior
+            // `Term` into either process's collectable Region. Sharing it across
+            // the boundary via an `Arc` refcount bump is sound under the same
+            // argument that already lets `HamtMap` / `BitBinary` / `Resource`
+            // share their off-heap interiors in `deep_copy_boxed`: the bytes
+            // outlive both processes' Cheney scans, freed only at strong-count
+            // zero. This turns a 1 MB message "copy" from O(1 MB) into O(1),
+            // matching C BEAM. Small binaries (<= the limit) are OTP's on-heap
+            // bitstrings and ARE copied inline -- they fall through to the
+            // fresh-box path below, preserving the existing behaviour.
+            if let Boxed::Binary(bytes) = payload
+                && bytes.len() > ONHEAP_BINARY_LIMIT
+            {
+                // SAFETY: `w` is a live boxed word; `boxed_clone_word` bumps
+                // the source `Arc<Boxed>` strong count and returns the SAME
+                // word -- a new owned reference to the shared payload, byte-
+                // identical to `w`. The binary is immutable and interior-
+                // `Term`-free, so a shared reference is observationally
+                // identical to a fresh deep copy.
+                return unsafe { boxed_clone_word(w) };
+            }
             boxed_alloc(deep_copy_boxed(payload))
         }
         _ => w, // immediate: a true word copy
     }
 }
+
+/// OTP's `ERL_ONHEAP_BINARY_LIMIT` (`erts/emulator/beam/erl_bits.h:167`): a
+/// binary of at most this many bytes lives on the process heap and is copied
+/// inline by `copy_struct`; a larger binary is an off-heap, refcounted BinRef
+/// that `copy_struct` shares (refcount bump), never byte-copies. DREAM mirrors
+/// the boundary so a large binary message is O(1) to copy, matching C BEAM.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) const ONHEAP_BINARY_LIMIT: usize = 64;
 
 /// Deep-copy a boxed payload for [`deep_copy_word`]: interior-`Term`-bearing
 /// variants (`Tuple`/`Map`/`Fun`) deep-copy their interiors so interior cons
@@ -1144,5 +1179,62 @@ mod tests {
         let (head, tail) = unsafe { cons_take(w) };
         assert_eq!(head.as_int(), Some(1));
         assert!(tail.is_nil());
+    }
+
+    /// `deep_copy_word` shares a LARGE binary's `Arc<Boxed>` across the copy
+    /// boundary (OTP's refc-binary bump, `copy.c:836`) instead of byte-copying
+    /// it, while a SMALL (on-heap) binary is still copied into a fresh box.
+    /// Both cases produce a byte-equal result; the difference is only whether
+    /// the bytes are shared. This is the binary leg of the Gate-2 messaging
+    /// lever -- a 1 MB message "copy" is O(1), not O(1 MB).
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn deep_copy_shares_large_binary_copies_small() {
+        // Small (<= ONHEAP_BINARY_LIMIT): copied inline into a fresh box.
+        let small = Term::binary(vec![0xABu8; ONHEAP_BINARY_LIMIT]);
+        let small_src_w = small.raw_word();
+        let small_copy = Term::from_raw_word(deep_copy_word(small_src_w));
+        assert_eq!(small_copy, small, "small binary copy is byte-equal");
+        assert_ne!(
+            small_copy.raw_word(),
+            small_src_w,
+            "small binary is a fresh, independent box (not shared)"
+        );
+        assert_eq!(
+            boxed_strong_count(small_src_w),
+            1,
+            "small binary source is not shared by the copy"
+        );
+
+        // Large (> ONHEAP_BINARY_LIMIT): shared via an Arc refcount bump.
+        let large = Term::binary(vec![0xCDu8; ONHEAP_BINARY_LIMIT + 1]);
+        let large_src_w = large.raw_word();
+        assert_eq!(boxed_strong_count(large_src_w), 1, "fresh box starts at 1");
+        let large_copy = Term::from_raw_word(deep_copy_word(large_src_w));
+        assert_eq!(large_copy, large, "large binary copy is byte-equal");
+        assert_eq!(
+            large_copy.raw_word(),
+            large_src_w,
+            "large binary copy shares the SAME Arc word (refc bump, no byte copy)"
+        );
+        assert_eq!(
+            boxed_strong_count(large_src_w),
+            2,
+            "the shared copy bumped the strong count to 2"
+        );
+
+        // Dropping one reference leaves the other intact (refcount correctness:
+        // no double-free, no premature free). The copy outlives the source.
+        drop(large);
+        assert_eq!(
+            boxed_strong_count(large_copy.raw_word()),
+            1,
+            "after the source drops, the copy holds the last reference"
+        );
+        assert_eq!(
+            large_copy.as_binary(),
+            Some(&[0xCDu8; ONHEAP_BINARY_LIMIT + 1][..]),
+            "the shared bytes survive the source's drop"
+        );
     }
 }

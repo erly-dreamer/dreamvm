@@ -156,6 +156,40 @@ identity remains in erly.
   was measured and REVERTED -- it won on tiny shapes but regressed real lists
   ~2-4x (per-frame cost dominates the tight loop), a clear no-win.
 
+  **`copy_into` large-binary share (Gate-2 messaging lever).** A whole-byte
+  binary is `Boxed::Binary(Vec<u8>)`. Under the flip the boxed payload is an
+  `Arc<Boxed>`, and `deep_copy_word` used to make a fresh box with the bytes
+  `clone`d for EVERY binary -- so a 1 MB binary message was O(1 MB) to "copy".
+  C BEAM does NOT byte-copy a large binary on send: a binary over the on-heap
+  limit (`ERL_ONHEAP_BINARY_LIMIT` = 64, `erts/emulator/beam/erl_bits.h:167`)
+  is an off-heap, refcounted `BinRef`, and `copy_struct` shares it via a refcount
+  bump (`copy.c:836`, `erts_refc_inc(&(from_br->val)->intern.refc, 2)`) -- only
+  the small heap wrapper is per-process. DREAM now mirrors this: `deep_copy_word`
+  shares a binary larger than `tagged::ONHEAP_BINARY_LIMIT` (64) across the copy
+  boundary via an `Arc<Boxed>` refcount bump (`boxed_clone_word`) instead of
+  byte-copying it; binaries at or below 64 bytes are still copied inline (OTP's
+  on-heap bitstrings). This is sound under the same argument that already lets
+  `HamtMap` / `BitBinary` / `Resource` share their off-heap interiors in
+  `deep_copy_boxed`: a `Boxed::Binary` carries NO interior `Term` into either
+  process's collectable Region, and the `Arc`-owned `Vec<u8>` is a heap-
+  independent allocation that outlives both processes' GCs, freed only at
+  strong-count zero. Binaries are immutable -- `ReprViewMut::Binary` is
+  constructed in `view_mut` but never matched by any consumer, and a writable
+  binary in OTP is pinned/copied before mutation (`erts_pin_writable_binary`),
+  so a shared reference is observationally identical to a deep copy. The
+  criterion `term_copy` bench (`--features unsafe-arena`) measures the share:
+  binary65 ~31 ns -> ~10 ns, binary4k ~67 ns -> ~11 ns, binary64k ~617 ns ->
+  ~11 ns, binary1m **~15.1 us -> ~10.7 ns (~1400x)** -- the large-binary copy is
+  now O(1), flat regardless of size. binary64 stays ~27-29 ns (on-heap, still
+  copied inline). Refcount correctness is proved by the flip-ON-gated
+  `deep_copy_shares_large_binary_copies_small` test (strong count 1 -> 2 on
+  share, last reference survives the source's drop) and Miri-clean on the share
+  + drop path. Cross-crate proof: `dreamvm-process` / `dreamvm-sched` (the live
+  message send/receive path) green flip-ON and flip-OFF. Maps were measured and
+  left unchanged: a large `HamtMap` already shares its off-heap interiors
+  (`imbl::HashMap` structural share, ~30 ns flat), and a small `Map` (sorted Vec)
+  is an OTP on-heap map that is correctly copied per-pair -- no waste to remove.
+
   **Atom / pid / port are boxed, NOT immediate (a documented deviation from
   ADR 0013 section 1's immediate-atom / immediate-pid/port design).** The
   reason is load-bearing: DREAM atom identity is string-based (`AtomIndex`

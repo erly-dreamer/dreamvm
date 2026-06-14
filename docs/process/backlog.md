@@ -202,6 +202,36 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `region_bump`). See `docs/crates/dreamvm-term.md` (the `copy_into` immediate
   fast path block).
 
+- **Per-message `Term::copy_into` large-binary share -- DONE (2026-06-14,
+  `dreamvm-term` lane).** The second high-value shape of the messaging copy
+  lever (Phoenix/PubSub payloads -- JSON frames, topic strings -- are binaries).
+  `deep_copy_word` was byte-copying EVERY binary (`Boxed::Binary(Vec<u8>)` ->
+  fresh box with `bytes.clone()`), so a 1 MB binary message was O(1 MB) to
+  "copy". C BEAM does NOT byte-copy a large binary on send: a binary over
+  `ERL_ONHEAP_BINARY_LIMIT` (64, `erts/emulator/beam/erl_bits.h:167`) is an
+  off-heap refcounted `BinRef` that `copy_struct` shares via a refcount bump
+  (`copy.c:836`). DREAM now mirrors this: `deep_copy_word` shares a binary larger
+  than `tagged::ONHEAP_BINARY_LIMIT` (64) across the copy boundary via an
+  `Arc<Boxed>` refcount bump (`boxed_clone_word`); binaries at or below 64 bytes
+  are still copied inline (OTP's on-heap bitstrings). Sound under the same
+  argument that already lets `HamtMap`/`BitBinary`/`Resource` share their
+  off-heap interiors: a `Boxed::Binary` carries no interior `Term` into a
+  collectable Region, the `Arc`-owned `Vec<u8>` is heap-independent and freed
+  only at strong-count zero, and binaries are immutable (`ReprViewMut::Binary`
+  has no consumer; OTP pins/copies writable binaries before mutation). Bench
+  (`--features unsafe-arena`): binary65 ~31 ns -> ~10 ns, binary4k ~67 ns ->
+  ~11 ns, binary64k ~617 ns -> ~11 ns, **binary1m ~15.1 us -> ~10.7 ns
+  (~1400x)** -- O(1) regardless of size; binary64 unchanged (~27-29 ns,
+  on-heap). Refcount correctness proven by the flip-ON-gated
+  `deep_copy_shares_large_binary_copies_small` test (strong count 1 -> 2 on
+  share; last reference survives the source drop) + Miri-clean on the share +
+  drop path. Green flip-ON + flip-OFF on `dreamvm-term` / `dreamvm-gc` /
+  `dreamvm-process` / `dreamvm-sched`. **Maps measured, left unchanged (no
+  waste):** a large `HamtMap` already shares its off-heap `imbl::HashMap`
+  interiors (~30 ns flat); a small `Map` (sorted Vec) is an OTP on-heap map
+  correctly copied per-pair. See `docs/crates/dreamvm-term.md` (the `copy_into`
+  large-binary share block).
+
 ## GC + reduction model (K3 cluster)
 
 The reduction-charging fidelity arc (target, gaps, ordered chunks,
