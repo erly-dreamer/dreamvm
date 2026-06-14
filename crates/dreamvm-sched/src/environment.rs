@@ -176,8 +176,16 @@ impl Default for SharedHaltCell {
 ///
 /// Accessors: `env.bifs.bif_table`, `env.bifs.process_bif_table`, etc.
 pub struct BifDispatch {
-    /// BIF dispatch table (shared; all processes on this scheduler use it).
-    pub bif_table: BifTable,
+    /// BIF dispatch table.
+    ///
+    /// Shared by every process via `Arc`: the table is immutable after build
+    /// and identical for all processes (OTP's BIF surface is global code, not
+    /// per-process state). Holding it behind an `Arc` lets each process's
+    /// `ProcessImpl::bif_table` bump a refcount instead of deep-cloning the
+    /// whole `(String, String, u32)`-keyed dispatch map -- a deep clone costs
+    /// ~126 kB of heap PER PROCESS on its first slot (the dominant per-process
+    /// RSS component measured by `scripts/perf-spawn-rss.sh`).
+    pub bif_table: Arc<BifTable>,
 
     /// Process-aware BIF dispatch table.
     ///
@@ -535,7 +543,7 @@ impl Environment {
         );
 
         let bifs = Arc::new(BifDispatch {
-            bif_table,
+            bif_table: Arc::new(bif_table),
             process_bif_table,
             lists_ho_bif_table: ListsHoBifTable::new(),
             maps_ho_bif_table: MapsHoBifTable::new(),

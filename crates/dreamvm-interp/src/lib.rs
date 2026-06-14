@@ -6590,6 +6590,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         process
             .module
             .get_or_insert_with(|| Arc::clone(&cur_module));
+        // Fallback for the single-call / test entry points (`run_function`,
+        // `call_function`) that do NOT pre-seed `process.bif_table`: deep-clone
+        // the table into a fresh `Arc` so recursive BIF re-entry has a table.
+        //
+        // The SCHEDULER hot path (`Scheduler::run_one`) pre-seeds
+        // `process.bif_table` with a clone of its single shared
+        // `Arc<BifTable>` (a refcount bump) BEFORE dispatch, so this deep clone
+        // never runs per spawned process. The deep clone cost ~126 kB of heap
+        // per process and was the dominant per-process RSS component before the
+        // pre-seed landed (see `scripts/perf-spawn-rss.sh`,
+        // docs/crates/dreamvm-interp.md).
         process
             .bif_table
             .get_or_insert_with(|| Arc::new(bif_table.clone()));

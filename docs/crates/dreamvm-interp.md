@@ -318,6 +318,24 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
   - `x_regs: Vec<Term>` -- X-register file; fixed 1024-slot allocation matching
     BEAM's register count. `Vec<Term>` rather than `[Term; 1024]` because `Term`
     is not `Copy`. Out-of-bounds writes return `InterpError::RegisterOutOfBounds`.
+    **Footprint:** eagerly allocated at `ProcessImpl::new` (1024 * 8 B = ~8 kB
+    per process). After the 2026-06-14 BIF-table-clone fix (below) this is the
+    *dominant remaining* per-process heap allocation; the OTP-faithful reduction
+    is a scheduler-shared X-register array (one per scheduler thread,
+    save/restore live X-regs at context switch -- OTP's
+    `ErtsSchedulerData.x_reg_array` / `arg_reg`), or as a lighter first step a
+    lazy/small-initial grow-on-demand `Vec`. See
+    `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
+  - `bif_table: Option<Arc<BifTable>>` -- shared handle to the global BIF
+    dispatch table, used by `BifProcess::apply_fun` for recursive dispatch from
+    BIF code. **Shared, not per-process:** the scheduler holds ONE
+    `Arc<BifTable>` and pre-seeds this field with an `Arc::clone` (refcount
+    bump) before dispatch. Before 2026-06-14, `Dispatcher::new` instead did
+    `Arc::new(bif_table.clone())`, deep-cloning the whole
+    `(String, String, u32)`-keyed dispatch map (~126 kB of heap) PER PROCESS on
+    its first slot -- the dominant per-process RSS component (~174 kB/proc ->
+    ~11.5 kB/proc once fixed). The lazy deep-clone fallback survives ONLY on the
+    single-call / test entry points that do not pre-seed.
   - `y_stack: Vec<Term>` -- Y-register stack backing buffer. `y_stack.len() >= y_top`
     always; slots in `y_stack[y_top..]` are *latent* (preserved across inner-catch
     shrink, used by outer-catch restoration). Only `y_stack[..y_top]` is logically

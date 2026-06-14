@@ -1629,20 +1629,32 @@ says it does. "We might need this someday" is not a trigger.
 - **JIT `BifReturn::Trap` shim correctness** -- correctness; same.
   **IN.**
 - **X-register file scale** (narrow `Term` -- ADR 0013 decided the rep:
-  low-bit tagged `u64`). TRIGGERED by the per-proc memory floor in the
-  perf bar (`scripts/perf-spawn-rss.sh`). The register file is only a
-  slice (~32 kB) of the per-proc footprint, so it must land together
-  with the `dreamvm-process` per-proc-floor item below to move the
-  number. Authoritative measurement:
-  `docs/process/substrate-progress-post-n3.md`.
+  low-bit tagged `u64`). **De-escalated 2026-06-14: soft-triggered, no
+  longer the dominant per-proc cost.** The per-proc RSS gap was measured
+  and the dominant ~126 kB component was a per-process `BifTable` deep
+  clone (now shared via `Arc`; per-proc RSS ~174 kB -> ~11.5 kB,
+  ~70x -> ~5x C BEAM). The remaining reducible per-proc piece is the
+  eager 1024-slot X-register `Vec` (~8 kB). The OTP-faithful lever is a
+  scheduler-shared X-register array (one per scheduler thread,
+  save/restore the live X-regs at the park/resume context switch -- OTP's
+  `ErtsSchedulerData.x_reg_array` / `arg_reg`); a lazy/small-initial
+  grow-on-demand `Vec` is a lighter first step. Narrow-`Term` (NaN-boxing)
+  is a separate, larger rep change. Authoritative measurement:
+  `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **`dreamvm-process` per-process memory floor (IN, not CONTINGENT).**
-  The dominant component of DREAM's per-proc memory gap vs C BEAM's
-  2.4 kB idle floor lives beyond the register file -- PCB struct sizing,
-  initial heap floor, and/or scheduler-queue node allocation in
-  `dreamvm-process`. Investigate PCB field sizing, `INITIAL_HEAP_SIZE`,
-  and whether idle procs over-allocate. Pairs with the multi-scheduler +
-  X-reg-scale substrate work. Authoritative measurement:
-  `docs/process/substrate-progress-post-n3.md`.
+  **ADVANCED 2026-06-14.** Root-caused + the dominant component fixed: the
+  per-proc RSS was ~174 kB (~70x C BEAM's ~2.5 kB), of which **~126 kB was
+  a per-process deep clone of the global `BifTable`** in `Dispatcher::new`
+  (`Arc::new(bif_table.clone())` -- deep-copying a `(String, String, u32)`-
+  keyed dispatch map per process on its first slot). FIXED by sharing one
+  `Arc<BifTable>` from the scheduler (refcount bump, not deep clone);
+  per-proc RSS dropped to **~11.5 kB** (~5x C BEAM). The PCB struct is
+  small (`size_of::<Process>()` ~1392 B); `INITIAL_HEAP_SIZE` is already
+  OTP-sized (233 words); the young/old cons regions start empty (0 slabs
+  for idle procs). The residual ~11.5 kB is dominated by the eager
+  1024-slot X-register `Vec` (~8 kB) -- see the X-register entry above for
+  the next lever. Authoritative measurement:
+  `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:

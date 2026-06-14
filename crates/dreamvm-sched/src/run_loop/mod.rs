@@ -726,6 +726,17 @@ impl Scheduler {
             if task.interp.dispatch_module.is_none() {
                 task.interp.dispatch_module = Some(Arc::clone(&task.module));
             }
+            // Pre-seed the process's BIF-table handle with a clone of the
+            // scheduler's single shared `Arc<BifTable>` (an O(1) refcount bump).
+            // Without this, `Dispatcher::new` would deep-clone the whole
+            // `(String, String, u32)`-keyed dispatch map into a per-process
+            // `Arc` on the first slot -- ~126 kB of heap PER PROCESS, the
+            // dominant per-process RSS component (see scripts/perf-spawn-rss.sh).
+            // OTP's BIF surface is global code, not per-process state; sharing
+            // one Arc is the faithful analog.
+            if task.interp.bif_table.is_none() {
+                task.interp.bif_table = Some(Arc::clone(&self.env.bifs.bif_table));
+            }
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,

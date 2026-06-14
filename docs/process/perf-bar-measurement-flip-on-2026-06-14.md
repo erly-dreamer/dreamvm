@@ -101,21 +101,63 @@ Raw D-cmp / C-cmp (REPS=9, ms): sieve 7.72 / 0.59; fib 2700.63 /
 VmHWM peak-RSS at N idle processes (`receive after infinity`),
 baseline-subtracted to isolate the per-process marginal.
 
-| N        | DREAM VmHWM kB | erl VmHWM kB | DREAM kB/proc | erl kB/proc |
-|----------|----------------|--------------|---------------|-------------|
-| 0 (base) | 15164          | 77196        | --            | --          |
-| 1000     | 190240         | 79208        | 175.1         | 2.0         |
-| 10000    | 1757056        | 102252       | **174.2**     | 2.5         |
+VmHWM peak-RSS at N idle processes, baseline-subtracted. Two columns
+of DREAM numbers: **before** the per-process BIF-table-clone fix
+(2026-06-14 AM) and **after** (the fix landed this session).
 
-- **Per-proc marginal at N=10k: ~174.2 kB (DREAM) vs ~2.5 kB (C BEAM),
-  ~70x.** Essentially **flat vs the flip-OFF baseline (~168.9 kB)** --
-  the ~3% wiggle is host noise. This is expected: the C4 flip is a
-  GC-reclamation / heap-model lever, NOT a per-process register-file
-  footprint lever. Per-proc RSS is gated by the **X-register-file-scale
-  CONTINGENT** item (NaN-boxing / tagged-pointer rep, the ~32 kB floor
-  vs the measured ~174 kB), which the flip does not address.
-- The rig's X-reg-scale trigger fires (174.2 kB >> 32 kB floor estimate
-  and >> C BEAM's 2.5 kB), unchanged from the flip-OFF measurement.
+| N        | DREAM kB/proc (before) | DREAM kB/proc (after) | erl kB/proc |
+|----------|------------------------|-----------------------|-------------|
+| 1000     | 175.1                  | **12.1**              | 2.0-3.0     |
+| 10000    | **174.2**              | **11.5**              | 2.4-2.5     |
+
+Raw VmHWM (after fix): N=0 base 15224 kB; N=1000 27288 kB; N=10000
+129896 kB. erl: base ~77 MB; N=10000 ~101 MB.
+
+- **Per-proc marginal at N=10k: ~174.2 kB -> ~11.5 kB (DREAM), a 15x
+  reduction. The DREAM/C-BEAM ratio collapsed from ~70x to ~5x.** The
+  rig's X-reg-scale trigger verdict flipped from "TRIGGER CONFIRMED" to
+  "TRIGGER WEAKENED" (11.5 kB is now BELOW the 32 kB floor estimate).
+
+- **Root cause (measured, not guessed).** A `size_of` + `mallinfo2`
+  per-process probe attributed the ~174 kB:
+  - **~126 kB: a deep clone of the entire `BifTable` per process** on
+    its first slot. `Dispatcher::new` did
+    `Arc::new(bif_table.clone())`, deep-copying the
+    `(String, String, u32)`-keyed dispatch HashMap (every BIF MFA\'s
+    owned `String` keys + the `entries`/`process_resolver`/`int_fast_ops`
+    Vecs) into a per-process `Arc<BifTable>`. Confirmed by a direct
+    clone-cost test: one `BifTable::clone()` = ~126 kB of heap.
+  - **~8 kB: the eager 1024-slot X-register `Vec<Term>`** allocated in
+    `ProcessImpl::new` (`X_REG_COUNT * size_of::<Term>()` = 1024 * 8 B).
+    Confirmed by shrinking `X_REG_COUNT` to 64 (RSS dropped ~6.4 kB/proc).
+  - **~40 kB: PCB struct (`size_of::<Process>()` = 1392 B) + small Vecs
+    + empty heap regions + glibc page rounding.** The young/old cons
+    `Region`s start empty (0 slabs until first cons -- a slab probe
+    showed ONE slab total for 2000 idle procs, i.e. the arena is NOT a
+    per-process cost for idle workers); the `ProcessHeap` is OTP-sized
+    at 233 words.
+
+- **The fix.** OTP\'s BIF surface is global code, not per-process state.
+  The scheduler now holds a single shared `Arc<BifTable>`
+  (`Environment.bifs.bif_table: Arc<BifTable>`) and pre-seeds each
+  process\'s `bif_table` handle with a refcount bump (`Arc::clone`)
+  before dispatch, eliminating the per-process deep clone. The
+  single-call / test entry points (`run_function`/`call_function`) that
+  do not pre-seed keep the lazy deep-clone fallback (correctness
+  unchanged). Behaviour is byte-identical -- a footprint-only change;
+  pure-BEAM semantics unchanged (ADR 0008).
+
+- **Residual + next lever.** ~11.5 kB/proc remains. The dominant
+  reducible piece is now the **eager 1024-slot X-register `Vec`
+  (~8 kB/proc)**. The OTP-faithful fix is the scheduler-shared
+  X-register model (one X-array per scheduler thread, save/restore only
+  the live X-regs at context switch -- OTP\'s
+  `ErtsSchedulerData.x_reg_array` / `arg_reg`). That is a deeper change
+  (touches the dispatch X-reg access + the park/resume context switch)
+  and was NOT attempted in this chunk to keep the footprint reduction
+  safe and isolated. A lazy/small-initial X-reg Vec (grow on demand) is
+  a sound first reduction that would shave most of the 8 kB without the
+  context-switch rewrite.
 
 ## Gate-2 verdict
 
@@ -146,12 +188,15 @@ The flip closed the GC-spine outlier; the remaining bar misses are
    lever.
 2. **Spawn / scheduler path** -- ring (~99-109x). Process spawn cost,
    tied to the per-process footprint below.
-3. **Per-process register-file footprint** -- ~174 kB/proc (~70x C
-   BEAM), flat. The **X-register-file-scale CONTINGENT** item
-   (NaN-boxing / tagged-pointer rep) is now hard-triggered by this
-   measurement (it was already soft-triggered pre-flip; the flip did
-   not move it). This gates ring/spawn perf AND the 10k-process memory
-   floor.
+3. **Per-process register-file footprint** -- **REDUCED ~174 kB ->
+   ~11.5 kB/proc (~70x -> ~5x C BEAM)** this session by eliminating the
+   per-process `BifTable` deep clone (~126 kB; see the RSS section
+   above). The residual ~11.5 kB is dominated by the eager 1024-slot
+   X-register `Vec` (~8 kB); the X-register-file-scale CONTINGENT item
+   (scheduler-shared X-regs, NaN-boxing / tagged-pointer rep) is now
+   only soft-triggered (~11.5 kB is below the 32 kB floor estimate). It
+   still has secondary leverage on the 10k-process memory floor but is
+   no longer the dominant per-proc RSS cost.
 
 The bottom line for Gate 2: the C4 flip was the **GC-spine** half of
 the perf story and it shipped + delivered (sieve ~100x better). The

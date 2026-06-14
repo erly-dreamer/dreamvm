@@ -36,6 +36,15 @@ redefine it.
 - **pid** (`dreamvm_term::Pid`): canonical identity wrapping `erly_symbols::Pid`.
 - **parent** (`Option<erly_symbols::Pid>`): spawner's pid; `None` for the root.
 - **heap** (`dreamvm_gc::ProcessHeap`): generational copying GC heap.
+  OTP-sized at `INITIAL_HEAP_SIZE` = 233 words (~1.8 kB); the young/old cons
+  `Region`s start empty (0 slabs until the first cons), so an idle process pays
+  ~0 for the arena. **Per-process footprint (measured 2026-06-14):** `Process`
+  itself is `size_of` ~1392 B; the dominant per-process heap cost was NOT here
+  but in the interpreter's eager 1024-slot X-register `Vec` (~8 kB) and -- before
+  it was fixed -- a per-process deep clone of the global `BifTable` (~126 kB).
+  Per-process RSS dropped ~174 kB -> ~11.5 kB once the BIF-table clone was
+  shared via `Arc`. See `docs/crates/dreamvm-interp.md` (`ProcessImpl::bif_table`
+  / `x_regs`) and `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
 - **links** (`BTreeSet<ErlPid>`): bidirectional link set, ascending pid
   order to match C BEAM's `erts_link_tree` (AA-tree) iteration order. Local

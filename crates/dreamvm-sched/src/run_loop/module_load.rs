@@ -45,7 +45,7 @@ impl Scheduler {
 
         let erl_atom = module.atom().clone();
         let atom_table = Arc::clone(&self.env.atom_table);
-        let bif_table = &*self.env.bifs.bif_table;
+        let bif_table: &dreamvm_bif_erlang::BifTable = &self.env.bifs.bif_table;
         let lower = |repr: &dreamvm_loader::ModuleRepr| {
             dreamvm_ir::lower(repr, &SchedAtomLowerer(&atom_table), bif_table)
         };
