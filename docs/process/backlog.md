@@ -1419,12 +1419,6 @@ direction already settled.
   187/188/190/191 (stubbed as always-branch; no widespread OTP stdlib
   use yet), and `put_record/6` (opcode 189, Large). The Concrete items
   section above has the actionable entry for opcode 189.
-- **`persistent_term:info/0` memory estimate is ~10x-100x low.**
-  Fresh-eyes v3 F8: DREAM returns `count * size_of::<Term>() * 2`
-  rather than walking stored terms. Observable if an operator reads
-  `persistent_term:info()` and compares with OTP. Not blocking; fix
-  when a v0.6 perf-instrumentation chunk touches it. Walk with a
-  `Term::flat_size`-style estimator and sum.
 - **The "stub returns wrong value silently" class of bug** is the
   recurring trap. Each is "accept and return plausible value" rather
   than "fail honestly." **Discipline:** when adding or auditing a
