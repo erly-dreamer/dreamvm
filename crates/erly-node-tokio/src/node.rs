@@ -928,10 +928,9 @@ fn make_accept_predicate(
     pending_outbounds: Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
 ) -> Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync> {
     Box::new(move |peer: &NodeName| {
-        let pending = match pending_outbounds.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let pending = pending_outbounds
+            .lock()
+            .expect("pending outbound registry mutex poisoned");
         if pending.get(peer).copied().unwrap_or(0) > 0 {
             if my_name > *peer {
                 AcceptDecision::Refuse

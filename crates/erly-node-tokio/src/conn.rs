@@ -52,8 +52,6 @@ pub(crate) async fn run_peer_task<A>(
 {
     loop {
         tokio::select! {
-            biased;
-
             // Drain outbound messages from NodeCore.
             cmd = cmd_rx.recv() => {
                 match cmd {
