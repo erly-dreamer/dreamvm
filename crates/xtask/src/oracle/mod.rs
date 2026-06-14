@@ -90,6 +90,27 @@
 //!     granularity differ from OTP's). See gc.rs for the full rationale.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
+//!   - `gen-persistent-term-oracle` (persistent_term_oracle.toml) -- PARTIAL
+//!     regenerator via the `otp_expr` harness. Entries with `otp_expr` are
+//!     driven through `erl -noshell` and `expected_value` is authored from OTP.
+//!     Curated carve-outs: `get0_*` / `info0_*` (depend on the running OTP
+//!     node's global persistent_term store -- not isolatable per-entry),
+//!     `erase0` (DREAM extension, not in OTP's public API), exception entries
+//!     (`put_new_existing_different_value_raises_badarg`,
+//!     `get1_absent_key_raises_badarg` -- the harness is value-only). The
+//!     aggregate sweep runs `verify_persistent_term_oracle` in verify-only mode.
+//!   - `gen-ets-oracle`       (ets_oracle.toml) -- PARTIAL regenerator via the
+//!     `otp_expr` harness. Entries with `otp_expr` (value entries whose
+//!     `otp_verification` expression projects a single deterministic scalar) are
+//!     driven through `erl -noshell` and `expected_value` is authored from OTP.
+//!     Curated carve-outs: `expected_tag` entries (structural/non-scalar --
+//!     `new_set_returns_table_id`, `new_bag_allows_multiple_per_key`,
+//!     `give_away_transfer_message_shape`), `select_self_returns_caller_pid`
+//!     (non-deterministic caller pid), multi-projection entries whose
+//!     `expected_value` documents multiple OTP assertions in a single field
+//!     (`select_body_list_*` entries with `" / "` separator), and all
+//!     `expected_exception` entries (the harness is value-only). The aggregate
+//!     sweep runs `verify_ets_oracle` in verify-only mode.
 //!   - `gen-zlib-oracle`      (zlib_oracle.toml) -- FULL regenerator. Drives
 //!     `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
 //!     -noshell` and re-authors each entry's `compressed_hex` from OTP's
@@ -109,7 +130,7 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   counters, persistent_term, code_server, ets, pg, application, logger.
+//!   counters, code_server, pg, application, logger.
 //!
 //!   Genuine entanglement reasons (not "we haven't gotten to it"):
 //!   - `counters` / `time_bifs`: no TOML oracle file; the behavioural proof
@@ -118,14 +139,9 @@
 //!     a TOML schema AND rewriting the consuming tests -- the value is low since
 //!     all deterministic cases are already exact-value spot-checked. Remain
 //!     spot-check by design.
-//!   - `persistent_term`: the TOML entries are stateful (put -> get -> erase
-//!     sequences with test-managed ordering); the consuming test builds that
-//!     state chain itself. Adding `otp_expr` per-entry would require modelling
-//!     inter-entry state in a headless OTP program (not achievable per-entry in
-//!     isolation). Remain spot-check by design.
-//!   - `code_server`, `ets`, `pg`, `application`, `logger`: require live OTP
-//!     application state (gen_server / ETS tables / pg scopes / kernel) that is
-//!     not reconstructable from a per-entry headless expression. Remain
+//!   - `code_server`, `pg`, `application`, `logger`: require live OTP
+//!     application state (gen_server / pg scopes / kernel) that is not
+//!     reconstructable from a per-entry headless expression. Remain
 //!     spot-check by design.
 //!
 //!   `gen-jiffy-oracle` is now TOML-driven (reads every `[[entries]]` row from
@@ -181,6 +197,7 @@ pub use crypto::gen_crypto_oracle;
 pub(crate) use crypto::verify_crypto_oracle;
 pub use distribution::gen_distribution_oracle;
 pub use ets::gen_ets_oracle;
+pub(crate) use ets::verify_ets_oracle;
 pub use exception::gen_exception_oracle;
 pub(crate) use exception::verify_exception_oracle;
 pub use gc::gen_gc_oracle;
@@ -196,6 +213,7 @@ pub(crate) use mailbox::verify_mailbox_oracle;
 pub use maps::gen_maps_oracle;
 pub(crate) use maps::verify_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;
+pub(crate) use persistent_term::verify_persistent_term_oracle;
 pub use pg::gen_pg_oracle;
 pub use process::gen_process_oracle;
 pub(crate) use process::verify_process_oracle;

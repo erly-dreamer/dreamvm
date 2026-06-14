@@ -73,9 +73,20 @@
 //!                             per entry. The aggregate sweep runs it in
 //!                             verify-only mode. The 6 ho_skip entries are the
 //!                             curated carve-out -- their fun is not in the TOML)
-//!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml)
+//!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml;
+//!                             PARTIAL regenerator -- drives each entry's otp_expr (isolated
+//!                             put/get/erase calls using unique tuple keys) and authors
+//!                             expected_value from OTP. Curated: get0/info0 (global OTP node
+//!                             state), erase0 (DREAM extension), exception entries (harness
+//!                             is value-only). The aggregate sweep runs it in verify-only mode)
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml)
-//!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
+//!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml; PARTIAL regenerator --
+//!                             drives each entry's otp_expr (self-contained table construct
+//!                             + BIF call + scalar projection) and authors expected_value from
+//!                             OTP. Curated: expected_tag entries, select_self (non-deterministic
+//!                             pid), multi-projection entries with " / " separator, and
+//!                             expected_exception entries (harness is value-only). The aggregate
+//!                             sweep runs it in verify-only mode)
 //!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml; full
 //!                             regenerator -- drives crypto:hash/2, hash_xof/3,
 //!                             mac/4 per entry and hex-encodes OTP's output. The
@@ -117,11 +128,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_ets_oracle,
-    gen_jiffy_oracle, gen_logger_oracle, gen_persistent_term_oracle, gen_pg_oracle,
-    verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle, verify_exception_oracle,
-    verify_gc_oracle, verify_interp_oracle, verify_lists_oracle, verify_mailbox_oracle,
-    verify_maps_oracle, verify_process_oracle, verify_zlib_oracle,
+    gen_application_oracle, gen_code_server_oracle, gen_counters_oracle, gen_jiffy_oracle,
+    gen_logger_oracle, gen_pg_oracle, verify_asn1_oracle, verify_bif_oracle, verify_crypto_oracle,
+    verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
+    verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle, verify_persistent_term_oracle,
+    verify_process_oracle, verify_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -206,17 +217,31 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // (writing) regenerator. The 6 ho_skip entries are the curated carve-out
         // -- their fun is not stored in the TOML.
         ("gen-maps-oracle", "dreamvm-bif-maps", verify_maps_oracle),
+        // verify-only: regenerates persistent_term_oracle.toml in memory from
+        // OTP (driving each entry's otp_expr -- isolated put/get/erase calls
+        // using unique tuple keys) and compares byte-for-byte, never writes, so
+        // the aggregate sweep does not dirty the worktree. `gen-persistent-term-
+        // oracle` remains the real (writing) regenerator. Curated entries (get0/
+        // info0 global-state-dependent, erase0 DREAM extension, exception entries)
+        // are read through verbatim.
         (
             "gen-persistent-term-oracle",
             "dreamvm-persistent-term",
-            gen_persistent_term_oracle,
+            verify_persistent_term_oracle,
         ),
         (
             "gen-code-server-oracle",
             "dreamvm-code-server",
             gen_code_server_oracle,
         ),
-        ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
+        // verify-only: regenerates ets_oracle.toml in memory from OTP (driving
+        // each entry's otp_expr -- self-contained table-construct + BIF call +
+        // scalar projection) and compares byte-for-byte, never writes, so the
+        // aggregate sweep does not dirty the worktree. `gen-ets-oracle` remains
+        // the real (writing) regenerator. Curated entries (expected_tag entries,
+        // select_self non-deterministic pid, multi-projection entries with " / "
+        // separator, and expected_exception entries) are read through verbatim.
+        ("gen-ets-oracle", "dreamvm-ets", verify_ets_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // crypto:hash/mac/hash_xof call) and compares byte-for-byte, never
         // writes, so the aggregate sweep does not dirty the worktree.

@@ -1,46 +1,150 @@
-//! `gen-ets-oracle` subcommand: spot-check the committed ETS oracle against
-//! the pinned OTP toolchain.
+//! `gen-ets-oracle` subcommand: regenerate the deterministic subset of the
+//! committed ETS BIF oracle by driving the pinned OTP over each entry's
+//! `otp_expr`, and read the non-deterministic subset through verbatim.
 //!
-//! # Oracle curation policy
+//! # The `otp_expr` harness
 //!
-//! The oracle file (`crates/dreamvm-ets/tests/oracles/ets_oracle.toml`) is
-//! curated by the maintainer and verified manually against OTP 29.0.1. This
-//! command does NOT regenerate the file from scratch; per ADR 0008, the oracle
-//! is the committed proof and should only be updated via a deliberate
-//! regeneration when the OTP version is bumped.
+//! Most ETS oracle entries are fully isolated: a single Erlang expression
+//! creates a fresh ETS table (unique to the entry), calls the BIF under test,
+//! and projects a deterministic scalar.  These entries carry an `otp_expr`
+//! field; the generator drives each through `erl -noshell` and authors
+//! `expected_value` from OTP's actual output via `dream_oracle_fmt:fmt/1`.
 //!
-//! # Spot-checks
+//! # The curated carve-outs
 //!
-//! Runs representative ETS operations against `erl -noshell -eval`. These are
-//! curated samples -- one per significant semantic area -- not a 1:1 mapping
-//! to every oracle entry. When new oracle entries are added (new guard BIFs,
-//! new table operations, new match-spec forms), review this list and add a
-//! spot-check for the new area if it is not already covered.
+//! Six groups of entries are NOT driveable and are read through verbatim:
 //!
-//! Current coverage (spot-check number -> oracle area):
+//! - **`expected_tag` entries** (`new_set_returns_table_id`,
+//!   `new_bag_allows_multiple_per_key`, `give_away_transfer_message_shape`):
+//!   structural / non-scalar outcomes that the harness cannot represent as a
+//!   single `dream_oracle_fmt:fmt/1`-rendered string.
 //!
-//! - 1:  new/member (fresh table)
-//! - 2:  insert/lookup roundtrip
-//! - 3:  ordered_set first/1 returns smallest key
-//! - 4:  bag multi-entry per key
-//! - 5:  select/2 guard filter
-//! - 6:  select/3 batched fold + select/1 continuation
-//! - 7:  select_delete/2 count + deletion (body=true rule)
-//! - 8:  match_delete/2 on duplicate_bag
-//! - 9:  Tracker `{rep}` constant-tuple constructor in guard
-//! - 10: guard `==` (arithmetic) vs `=:=` (exact): `1 == 1.0` / `1 =:= 1.0`
-//! - 11: cross-type term order in guards (number < atom < tuple)
-//! - 12: bare tuple in expr position rejected; `{{...}}` ctor accepted
-//! - 13: `is_integer` / `is_number` guards match a stored bignum (`1 bsl 65`)
-//! - 14: `is_record/3` guard -- exact arity + tag test; 2-arity form is badarg
-//! - 15: `dmc_list` -- list construction in body/guard: `'$N'` substituted,
-//!   improper-list tail substituted, call forms evaluated
+//! - **Non-deterministic** (`select_self_returns_caller_pid`): the `self/0`
+//!   special form returns the calling process pid, which changes every run.
+//!
+//! - **Multi-projection entries** (five `select_body_list_*` entries whose
+//!   `expected_value` contains a `" / "` separator encoding multiple OTP
+//!   assertions in a single field): the harness is single-scalar; multi-
+//!   projection is a curated documentation format.
+//!
+//! - **Exception entries** (all `expected_exception` entries): the `otp_expr`
+//!   harness is value-only; entries that raise must be curated.
+//!
+//! # What is preserved vs authored
+//!
+//! - **Authored from OTP**: every non-curated `expected_value` string, rendered
+//!   via `dream_oracle_fmt:fmt/1`.
+//! - **Read through verbatim**: the file header, every per-entry comment block,
+//!   the entry skeletons (`name` / `bif` / `description` / `otp_verification` /
+//!   `otp_expr`), `[provenance].generated_at`, and every curated entry in full.
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
 
+/// The committed ETS oracle path, relative to the workspace root.
+const ETS_ORACLE_REL: &str = "crates/dreamvm-ets/tests/oracles/ets_oracle.toml";
+
+/// A parsed oracle entry (the fields the generator needs to drive OTP +
+/// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
+struct EtsEntry {
+    name: String,
+    /// The canonical OTP expression: creates a fresh ETS table, calls the BIF
+    /// under test, and projects a deterministic scalar. `None` for curated
+    /// entries (no `otp_expr` field in the TOML).
+    otp_expr: Option<String>,
+}
+
+impl EtsEntry {
+    /// True if this entry has no `otp_expr` (curated; read through verbatim).
+    fn curated(&self) -> bool {
+        self.otp_expr.is_none()
+    }
+}
+
+/// The whole committed oracle, used only to enumerate entries for the OTP drive.
+struct EtsFile {
+    entries: Vec<EtsEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<EtsFile, String> {
+    let value: toml::Value =
+        toml::from_str(committed).map_err(|e| format!("parsing committed ETS oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed ETS oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let otp_expr = raw
+            .get("otp_expr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(EtsEntry { name, otp_expr });
+    }
+    Ok(EtsFile { entries })
+}
+
+/// Regenerate the deterministic subset of the ETS oracle TOML from the pinned
+/// OTP and write it.  Curated entries are read through.
 pub fn gen_ets_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_ets_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ETS_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-ets-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed ETS oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file.  Returns an error (describing the
+/// drift) if they differ, but never writes.  This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub(crate) fn verify_ets_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_ets_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ETS_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-ets-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "ETS oracle drift: regenerating from OTP {otp_version} produces a file that \
+             differs from the committed {}. Run `cargo xtask gen-ets-oracle` to refresh \
+             it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every non-curated entry and render the oracle TOML
+/// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
+/// but writes nothing -- both the write and verify paths build on this.
+fn build_ets_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -49,215 +153,132 @@ pub fn gen_ets_oracle() -> Result<(), String> {
 
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(ETS_ORACLE_REL);
 
-    // Spot-check 1: member/2 returns false on a fresh table.
-    let spot1 = "T = ets:new(t,[set,public]), false = ets:member(T, 1), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(1, spot1, "ok", &otp_version)?;
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // Spot-check 2: insert + lookup roundtrip.
-    let spot2 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {42, hello}), \
-                  [{42,hello}] = ets:lookup(T, 42), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(2, spot2, "ok", &otp_version)?;
+    // Compile the canonical numeric term formatter (see compile_term_formatter).
+    let fmt_dir = compile_term_formatter()?;
 
-    // Spot-check 3: ordered_set first/1 returns smallest key.
-    let spot3 = "T = ets:new(t,[ordered_set,public]), \
-                  ets:insert(T, {3,c}), ets:insert(T, {1,a}), ets:insert(T, {2,b}), \
-                  1 = ets:first(T), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(3, spot3, "ok", &otp_version)?;
+    let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    // Spot-check 4: bag allows multiple entries per key.
-    let spot4 = "T = ets:new(t,[bag,public]), \
-                  ets:insert(T, {1,a}), ets:insert(T, {1,b}), \
-                  2 = length(ets:lookup(T, 1)), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(4, spot4, "ok", &otp_version)?;
-
-    // Spot-check 5: select with guard filter.
-    let spot5 = "T = ets:new(t,[set,public]), \
-                  lists:foreach(fun(I) -> ets:insert(T, {I, I*10}) end, lists:seq(1,5)), \
-                  MS = [{{'$1','_'},[{'>','$1',3}],['$_']}], \
-                  2 = length(ets:select(T, MS)), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(5, spot5, "ok", &otp_version)?;
-
-    // Spot-check 6: select/3 batched fold + select/1 continuation
-    // (Phoenix.Tracker.State.foldl over ets:select/3, state.ex:679-685).
-    let spot6 = "T = ets:new(f,[ordered_set,public]), \
-                  [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)], \
-                  {[{1,10},{2,20}], C1} = ets:select(T, [{'_',[],['$_']}], 2), \
-                  {[{3,30},{4,40}], C2} = ets:select(C1), \
-                  {[{5,50}], '$end_of_table'} = ets:select(C2), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(6, spot6, "ok", &otp_version)?;
-
-    // Spot-check 7: select_delete/2 count + actual deletion (Tracker leave,
-    // state.ex:571). Body must be `true` for the row to be deleted.
-    let spot7 = "T = ets:new(values,[ordered_set,public]), \
-                  ets:insert(T, {{tx, px, kx}, m1, c1}), \
-                  ets:insert(T, {{ty, py, ky}, m2, c2}), \
-                  1 = ets:select_delete(T, [{{{tx, px, kx}, '_', '_'}, [], [true]}]), \
-                  1 = length(ets:tab2list(T)), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(7, spot7, "ok", &otp_version)?;
-
-    // Spot-check 8: match_delete/2 on a duplicate_bag (Tracker pids,
-    // state.ex:358,516).
-    let spot8 = "T = ets:new(pids,[duplicate_bag,public]), \
-                  ets:insert(T, {pidA, t1, k1}), \
-                  ets:insert(T, {pidA, t2, k2}), \
-                  ets:insert(T, {pidB, t3, k3}), \
-                  true = ets:match_delete(T, {pidA, '_', '_'}), \
-                  [{pidB, t3, k3}] = ets:tab2list(T), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(8, spot8, "ok", &otp_version)?;
-
-    // Spot-check 9: the {rep} constant-tuple constructor in a not_in/2 guard
-    // (Tracker online_list/1, state.ex:138). rep is a {name, vsn} replica ref.
-    let spot9 = "T = ets:new(values,[ordered_set,public]), \
-                  RepA = {nodea, 111}, RepB = {nodeb, 222}, \
-                  ets:insert(T, {{topic1, p1, k1}, m1, {RepA, 0}}), \
-                  ets:insert(T, {{topic2, p2, k2}, m2, {RepB, 0}}), \
-                  MS = [{ {'_','_',{'$1','_'}}, [{'not', {'=:=', '$1', {RepA}}}], ['$_'] }], \
-                  [{{topic2,p2,k2},m2,{{nodeb,222},0}}] = ets:select(T, MS), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(9, spot9, "ok", &otp_version)?;
-
-    // Spot-check 10: guard `==` is ARITHMETIC (1 == 1.0 -> match) while `=:=`
-    // is EXACT (1 =:= 1.0 -> no match). Catches the latent bug where DREAM
-    // collapsed the two operators. OTP: erl_db_util.h CMP_EQ vs eq.
-    let spot10 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {1, a}), \
-                  [matched] = ets:select(T, [{{'$1','_'}, [{'==', '$1', 1.0}], [matched]}]), \
-                  [] = ets:select(T, [{{'$1','_'}, [{'=:=', '$1', 1.0}], [matched]}]), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(10, spot10, "ok", &otp_version)?;
-
-    // Spot-check 11: cross-type term order in a guard. BEAM order is
-    // number < atom < ... < tuple, so `1 < a` and `a < {x}` are both true.
-    // Verifies the guard `<` uses BEAM total term order (Term's Ord), not a
-    // same-type-only comparison. OTP: utils.c compare_terms.
-    let spot11 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {1, a}), \
-                  [matched] = ets:select(T, [{{'$1','$2'}, [{'<', '$1', '$2'}], [matched]}]), \
-                  [matched] = ets:select(T, [{{'_','$2'}, [{'<', '$2', {{x}}}], [matched]}]), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(11, spot11, "ok", &otp_version)?;
-
-    // Spot-check 12: a bare tuple in EXPR position is rejected with badarg
-    // (\"tuples are written {{ ... }}\"); the OTP-canonical `{{...}}` ctor is
-    // accepted. OTP: erl_db_util.c dmc_expr. Catches the old lenient
-    // element-wise path (\"passes while reality is broken\").
-    let spot12 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {1, 2}), \
-                  {'EXIT', {badarg, _}} = (catch ets:select(T, [{{'$1','$2'}, [], [{'$1','$2'}]}])), \
-                  [{2,1}] = ets:select(T, [{{'$1','$2'}, [], [{{'$2','$1'}}]}]), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(12, spot12, "ok", &otp_version)?;
-
-    // Spot-check 13: is_integer/is_number guards match a stored bignum. DREAM's
-    // eager-demote invariant stores `1 bsl 65` as Repr::BigInt; the guards must
-    // accept BigInt or the row is silently dropped. OTP 29.0.1: is_integer(1 bsl
-    // 65) and is_number(1 bsl 65) are both true. OTP: erl_db_util.c
-    // matchIsInteger / matchIsNumber -> is_integer / is_number.
-    let spot13 = "T = ets:new(t,[set,public]), \
-                  Big = 1 bsl 65, \
-                  ets:insert(T, {Big, big}), \
-                  ets:insert(T, {notint, nope}), \
-                  [{Big2, big}] = ets:select(T, [{{'$1','_'}, [{is_integer, '$1'}], ['$_']}]), \
-                  true = (Big2 =:= Big), \
-                  [{Big3, big}] = ets:select(T, [{{'$1','_'}, [{is_number, '$1'}], ['$_']}]), \
-                  true = (Big3 =:= Big), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(13, spot13, "ok", &otp_version)?;
-
-    // Spot-check 14: is_record/3 guard -- exact arity + first-element tag.
-    // guard_tab[] carries ONLY the arity-3 entry (erl_db_util.c line 671,
-    // am_is_record); the 2-arity form raises badarg. Verified against OTP
-    // 29.0.1: see oracle entry `select_is_record_guard_matches_tag_and_size`
-    // and `select_is_record_2arity_guard_raises_badarg`.
-    let spot14 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {foo,1,2}), \
-                  ets:insert(T, {bar,1}), \
-                  ets:insert(T, {baz}), \
-                  [{foo,1,2}] = ets:select(T, [{'$1',[{is_record,'$1',foo,3}],['$1']}]), \
-                  [] = ets:select(T, [{'$1',[{is_record,'$1',foo,2}],['$1']}]), \
-                  [{baz}] = ets:select(T, [{'$1',[{is_record,'$1',baz,1}],['$1']}]), \
-                  {'EXIT',{badarg,_}} = \
-                      (catch ets:select(T, [{'$1',[{is_record,'$1',foo}],['$1']}])), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(14, spot14, "ok", &otp_version)?;
-
-    // Spot-check 15: dmc_list -- list construction in body and guard position.
-    // OTP routes a LIST in a match-spec body through dmc_list
-    // (erl_db_util.c:4269): '$N' elements are substituted, call forms are
-    // evaluated, and improper-list tails are substituted. Verified against OTP
-    // 29.0.1: see oracle entries `select_body_list_substitutes_bound_vars`,
-    // `select_body_improper_list_substitutes_both_ends`, and
-    // `select_guard_list_construction_compares_values`.
-    let spot15 = "T = ets:new(t,[set,public]), \
-                  ets:insert(T, {a,1,2}), \
-                  [[1,2]] = ets:select(T, [{{'$1','$2','$3'},[],[['$2','$3']]}]), \
-                  [[1|2]] = ets:select(T, [{{'$1','$2','$3'},[],[['$2'|'$3']]}]), \
-                  [a] = ets:select(T, [{{'$1','$2','$3'},[{'==',['$2'],[1]}],['$1']}]), \
-                  io:format(\"ok~n\"), halt(0).";
-    run_spot_check(15, spot15, "ok", &otp_version)?;
-
-    eprintln!(
-        "gen-ets-oracle: all spot-checks passed against OTP {otp_version}:\n\
-         - member/2 returns false on fresh table\n\
-         - insert/lookup roundtrip\n\
-         - ordered_set first/1 returns smallest key\n\
-         - bag allows multiple entries per key\n\
-         - select/2 with guard filter\n\
-         - select/3 batched fold + select/1 continuation\n\
-         - select_delete/2 count + deletion (body=true rule)\n\
-         - match_delete/2 on duplicate_bag\n\
-         - {{rep}} constant-tuple constructor in not_in/2 guard\n\
-         - guard == (arithmetic) vs =:= (exact): 1 == 1.0 / 1 =:= 1.0\n\
-         - cross-type term order in guards (number < atom < tuple)\n\
-         - bare tuple in expr position rejected; {{...}} ctor accepted\n\
-         - is_integer/is_number guards match a stored bignum (1 bsl 65)\n\
-         - is_record/3 guard: exact arity + tag; 2-arity form is badarg\n\
-         - dmc_list: list ctor in body/guard; '$N' substituted; improper list"
-    );
-    eprintln!("gen-ets-oracle: oracle still valid against OTP {otp_version}");
-    eprintln!(
-        "gen-ets-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-ets/tests/oracles/ets_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    Ok((toml, otp_version, parsed.entries.len()))
 }
 
-fn run_spot_check(n: u32, expr: &str, expected: &str, otp_version: &str) -> Result<(), String> {
+/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// program and record OTP's output keyed by the entry's *position* in the full
+/// entry list.  Positional (not name) keying is robust to any future duplicate
+/// `name` value and keeps the renderer's walk in lock-step with the captured map.
+fn drive_entries(
+    fmt_dir: &std::path::Path,
+    parsed: &EtsFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
+    let mut prog = String::new();
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if e.curated() {
+            continue;
+        }
+        let expr = e.otp_expr.as_deref().ok_or_else(|| {
+            format!(
+                "entry {:?}: non-curated entry has no otp_expr (the harness requires a \
+                 canonical OTP expression for every driveable entry; ADR 0008)",
+                e.name
+            )
+        })?;
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
+            idx = idx,
+            expr = expr,
+        ));
+    }
+    prog.push_str("halt(0).");
+
     let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", expr])
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-pa",
+            &fmt_dir.display().to_string(),
+            "-eval",
+            &prog,
+        ])
         .output()
-        .map_err(|e| format!("spawning erl -noshell for spot-check {n}: {e}"))?;
-
+        .map_err(|e| format!("spawning erl -noshell for ETS oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "spot-check {n} erl -noshell failed (exit {}):\n{}",
+            "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let result = stdout.trim();
-    if result != expected {
-        return Err(format!(
-            "spot-check {n} failed: expected '{expected}', got '{result}'\n\
-             The pinned OTP ({otp_version}) may not match the committed oracle. \
-             Check that `mise install` installed the correct OTP version."
-        ));
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, term) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, term.to_string());
+    }
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output.  The header, comment blocks,
+/// entry skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name).
+fn render_toml(
+    committed: &str,
+    parsed: &EtsFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line.  Each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && !entry.curated()
+            && trimmed.starts_with("expected_value = ")
+        {
+            let name = &entry.name;
+            let value = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
     }
 
-    eprintln!("gen-ets-oracle: spot-check {n} passed against OTP {otp_version}");
-    Ok(())
+    Ok(out)
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

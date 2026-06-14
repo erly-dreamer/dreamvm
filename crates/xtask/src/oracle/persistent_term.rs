@@ -1,34 +1,153 @@
-//! `gen-persistent-term-oracle` subcommand: spot-check the committed
-//! `persistent_term:` BIF oracle against the pinned OTP toolchain.
+//! `gen-persistent-term-oracle` subcommand: regenerate the deterministic
+//! subset of the committed `persistent_term:` BIF oracle by driving the pinned
+//! OTP over each entry's `otp_expr`, and read the non-deterministic subset
+//! through verbatim.
 //!
-//! # Oracle curation policy
+//! # The `otp_expr` harness
 //!
-//! The oracle file
-//! (`crates/dreamvm-persistent-term/tests/oracles/persistent_term_oracle.toml`)
-//! is curated by the maintainer and verified manually against OTP. This command
-//! does NOT regenerate the file from scratch; per ADR 0008, the oracle is the
-//! committed proof and should only be updated via a deliberate regeneration
-//! when the OTP version is bumped.
+//! Most `persistent_term` BIFs are fully isolated: a single Erlang expression
+//! can construct fresh key-value state (using a unique tuple key to avoid
+//! collision with OTP's own persistent_term entries), call the BIF under test,
+//! erase the key afterwards, and project a deterministic scalar.  These entries
+//! carry an `otp_expr` field; the generator drives each through `erl -noshell`
+//! and authors `expected_value` from OTP's actual output via
+//! `dream_oracle_fmt:fmt/1`.
 //!
-//! # Spot-check
+//! # The curated carve-outs
 //!
-//! Runs representative calls against `erl -noshell -eval` to verify the
-//! pinned OTP is actually available and producing the expected results.
+//! Four groups of entries are NOT driveable and are read through verbatim:
 //!
-//! Chosen cases:
-//! - `persistent_term:put/2` returns `ok`.
-//! - `persistent_term:get/1` retrieves the stored value.
-//! - `persistent_term:get/1` raises `badarg` on a missing key.
-//! - `persistent_term:erase/1` removes a key and returns `true`.
-//! - `persistent_term:info/0` returns a map with a `count` key.
-//! - `persistent_term:put_new/2` returns `ok` on insert and `badarg` on a
-//!   colliding key with a different value (OTP 28.4+).
+//! - **Global-state-dependent** (`get0_*`, `info0_*`): `persistent_term:get/0`
+//!   and `persistent_term:info/0` operate on the entire persistent-term table of
+//!   the running OTP node, which may contain entries from OTP itself.  A per-
+//!   entry isolated expression cannot guarantee an empty or one-entry count.
+//!   The consuming Rust test builds isolated `PersistentTermTable` instances and
+//!   verifies the contract directly; the oracle entries document the expected
+//!   projections.
+//!
+//! - **Exception entries** (`put_new_existing_different_value_raises_badarg`,
+//!   `get1_absent_key_raises_badarg`): the `otp_expr` harness is value-only;
+//!   entries that raise must be curated with `expected_exception`.
+//!
+//! - **DREAM extension** (`erase0`): `persistent_term:erase/0` is not in OTP's
+//!   public API; driving it through the pinned OTP would fail.
+//!
+//! # What is preserved vs authored
+//!
+//! - **Authored from OTP**: every non-curated `expected_value` string, rendered
+//!   via `dream_oracle_fmt:fmt/1`.
+//! - **Read through verbatim**: the file header, every per-entry comment block,
+//!   the entry skeletons (`name` / `function` / `arity` / `args` / `oracle_tag`
+//!   / `otp_expr`), `[provenance].generated_at`, and every curated entry in full.
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
 
+/// The committed persistent_term oracle path, relative to the workspace root.
+const PT_ORACLE_REL: &str =
+    "crates/dreamvm-persistent-term/tests/oracles/persistent_term_oracle.toml";
+
+/// A parsed oracle entry (the fields the generator needs to drive OTP +
+/// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
+struct PtEntry {
+    name: String,
+    /// The canonical OTP expression: constructs isolated persistent_term state,
+    /// calls the BIF under test, erases afterwards, and projects the comparable
+    /// scalar. `None` for curated entries (no `otp_expr` field in the TOML).
+    otp_expr: Option<String>,
+}
+
+impl PtEntry {
+    /// True if this entry has no `otp_expr` (curated; read through verbatim).
+    fn curated(&self) -> bool {
+        self.otp_expr.is_none()
+    }
+}
+
+/// The whole committed oracle, used only to enumerate entries for the OTP drive.
+struct PtFile {
+    entries: Vec<PtEntry>,
+}
+
+/// Parse the committed oracle's `[[entries]]` into the fields the generator
+/// needs. A malformed entry is a hard error (the committed file is the
+/// generator's own input).
+fn parse_entries(committed: &str) -> Result<PtFile, String> {
+    let value: toml::Value = toml::from_str(committed)
+        .map_err(|e| format!("parsing committed persistent_term oracle: {e}"))?;
+    let raw_entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("committed persistent_term oracle has no [[entries]] array")?;
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let name = raw
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or("entry missing string field \"name\"")?;
+        let otp_expr = raw
+            .get("otp_expr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(PtEntry { name, otp_expr });
+    }
+    Ok(PtFile { entries })
+}
+
+/// Regenerate the deterministic subset of the persistent_term oracle TOML from
+/// the pinned OTP and write it.  Curated entries are read through.
 pub fn gen_persistent_term_oracle() -> Result<(), String> {
+    let (toml, otp_version, n) = build_pt_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(PT_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    eprintln!(
+        "gen-persistent-term-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed persistent_term oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP and compares it
+/// byte-for-byte against the committed file.  Returns an error (describing the
+/// drift) if they differ, but never writes.  This is the mode `gen-all-oracles`
+/// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
+pub(crate) fn verify_persistent_term_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _n) = build_pt_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(PT_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-persistent-term-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "persistent_term oracle drift: regenerating from OTP {otp_version} produces a \
+             file that differs from the committed {}. Run `cargo xtask \
+             gen-persistent-term-oracle` to refresh it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP over every non-curated entry and render the oracle TOML
+/// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
+/// but writes nothing -- both the write and verify paths build on this.
+fn build_pt_oracle_toml() -> Result<(String, String, usize), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -37,129 +156,132 @@ pub fn gen_persistent_term_oracle() -> Result<(), String> {
 
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let oracle_path = workspace_root.join(PT_ORACLE_REL);
 
-    // Spot-check 1: put/2 returns ok.
-    //
-    // OTP source: erl_bif_persistent.c `persistent_term_put_2` -- returns `am_ok`.
-    // OTP spec: erts/preloaded/src/persistent_term.erl line 251.
-    let spot1_expr = "ok = persistent_term:put(spot_check_key, 42), \
-                      io:format(\"~p~n\", [ok]), halt(0).";
-    run_spot_check(
-        "spot-check 1 (put/2 returns ok)",
-        spot1_expr,
-        "ok",
-        &otp_version,
-    )?;
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let parsed = parse_entries(&committed)?;
 
-    // Spot-check 2: get/1 retrieves the stored value.
-    //
-    // OTP source: erl_bif_persistent.c `persistent_term_get_2`.
-    // OTP spec: erts/preloaded/src/persistent_term.erl line 195.
-    let spot2_expr = "persistent_term:put(spot_check_key, 42), \
-                      V = persistent_term:get(spot_check_key), \
-                      io:format(\"~p~n\", [V]), halt(0).";
-    run_spot_check(
-        "spot-check 2 (get/1 returns stored value)",
-        spot2_expr,
-        "42",
-        &otp_version,
-    )?;
+    // Compile the canonical numeric term formatter (see compile_term_formatter).
+    let fmt_dir = compile_term_formatter()?;
 
-    // Spot-check 3: erase/1 returns true on a present key.
-    //
-    // OTP source: erl_bif_persistent.c `persistent_term_erase_1`.
-    // OTP spec: erts/preloaded/src/persistent_term.erl line 163.
-    let spot3_expr = "persistent_term:put(erase_check_key, 1), \
-                      R = persistent_term:erase(erase_check_key), \
-                      io:format(\"~p~n\", [R]), halt(0).";
-    run_spot_check(
-        "spot-check 3 (erase/1 returns true)",
-        spot3_expr,
-        "true",
-        &otp_version,
-    )?;
+    let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    // Spot-check 4: info/0 returns a map with a count key >= 0.
-    //
-    // OTP source: erl_bif_persistent.c `erts_persistent_term_info`.
-    // OTP spec: erts/preloaded/src/persistent_term.erl line 229.
-    //
-    // We verify that info/0 returns a map and that the count key is present
-    // and non-negative. We don't assert a specific count because other
-    // tests in the same OTP node may have put terms.
-    let spot4_expr = "M = persistent_term:info(), \
-                      Count = maps:get(count, M), \
-                      true = is_integer(Count) andalso Count >= 0, \
-                      io:format(\"ok~n\"), halt(0).";
-    run_spot_check(
-        "spot-check 4 (info/0 returns map with count key)",
-        spot4_expr,
-        "ok",
-        &otp_version,
-    )?;
-
-    // Spot-check 5: put_new/2 returns ok on insert and raises badarg on a
-    // colliding key with a different value (OTP 28.4+).
-    //
-    // OTP source: erl_bif_persistent.c `persistent_term_put_new_2` dispatches
-    // `put_common(..., am_true)` (lines 319-322); the EQ branch returns
-    // `am_ok`, the different-value branch raises BADARG (lines 726-734).
-    // OTP spec: erts/preloaded/src/persistent_term.erl line 265
-    // (`put_new(Key, Value) -> ok`, fails with `badarg` on an existing key).
-    let spot5_expr = "ok = persistent_term:put_new(put_new_check_key, 1), \
-                      ok = persistent_term:put_new(put_new_check_key, 1), \
-                      try persistent_term:put_new(put_new_check_key, 2) \
-                      catch error:badarg -> io:format(\"ok~n\"), halt(0) end, \
-                      io:format(\"no_badarg~n\"), halt(1).";
-    run_spot_check(
-        "spot-check 5 (put_new/2 ok on insert, badarg on different-value collision)",
-        spot5_expr,
-        "ok",
-        &otp_version,
-    )?;
-
-    eprintln!(
-        "gen-persistent-term-oracle: all spot-checks passed against OTP {otp_version}:\n\
-         - persistent_term:put(K, V) = ok\n\
-         - persistent_term:get(K) = V  (stored value)\n\
-         - persistent_term:erase(K) = true  (present key)\n\
-         - persistent_term:info() has count >= 0\n\
-         - persistent_term:put_new(K, V) = ok, then badarg on a different value"
-    );
-    eprintln!("gen-persistent-term-oracle: oracle still valid against OTP {otp_version}");
-    eprintln!(
-        "gen-persistent-term-oracle: to regenerate the oracle after an OTP bump, update \
-         crates/dreamvm-persistent-term/tests/oracles/persistent_term_oracle.toml manually \
-         and update the provenance block. See ADR 0008."
-    );
-    Ok(())
+    let toml = render_toml(&committed, &parsed, &captured)?;
+    Ok((toml, otp_version, parsed.entries.len()))
 }
 
-fn run_spot_check(
-    label: &str,
-    erlang_expr: &str,
-    expected_stdout: &str,
-    otp_version: &str,
-) -> Result<(), String> {
-    let out = Command::new("mise")
-        .args(["exec", "--", "erl", "-noshell", "-eval", erlang_expr])
-        .output()
-        .map_err(|e| format!("spawning erl -noshell for {label}: {e}"))?;
+/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// program and record OTP's output keyed by the entry's *position* in the full
+/// entry list.  Positional (not name) keying is robust to any future duplicate
+/// `name` value and keeps the renderer's walk in lock-step with the captured map.
+fn drive_entries(
+    fmt_dir: &std::path::Path,
+    parsed: &PtFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
+    let mut prog = String::new();
+    for (idx, e) in parsed.entries.iter().enumerate() {
+        if e.curated() {
+            continue;
+        }
+        let expr = e.otp_expr.as_deref().ok_or_else(|| {
+            format!(
+                "entry {:?}: non-curated entry has no otp_expr (the harness requires a \
+                 canonical OTP expression for every driveable entry; ADR 0008)",
+                e.name
+            )
+        })?;
+        prog.push_str(&format!(
+            "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
+            idx = idx,
+            expr = expr,
+        ));
+    }
+    prog.push_str("halt(0).");
 
+    let out = Command::new("mise")
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-pa",
+            &fmt_dir.display().to_string(),
+            "-eval",
+            &prog,
+        ])
+        .output()
+        .map_err(|e| format!("spawning erl -noshell for persistent_term oracle generation: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "{label} erl -noshell failed (exit {}):\n{}",
+            "erl -noshell failed (exit {}):\n{}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if actual != expected_stdout {
-        return Err(format!(
-            "{label} failed: expected '{expected_stdout}', got '{actual}'\n\
-             The pinned OTP ({otp_version}) may not match the committed oracle."
-        ));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut captured: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (idx_str, term) = line
+            .split_once('|')
+            .ok_or_else(|| format!("unparseable transcript line: {line:?}"))?;
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
+        captured.insert(idx, term.to_string());
     }
-    Ok(())
+    Ok(captured)
+}
+
+/// Re-emit the committed file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output.  The header, comment blocks,
+/// entry skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name).
+fn render_toml(
+    committed: &str,
+    parsed: &PtFile,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line.  Each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = parsed.entries.get(idx)
+            && !entry.curated()
+            && trimmed.starts_with("expected_value = ")
+        {
+            let name = &entry.name;
+            let value = captured
+                .get(&idx)
+                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
