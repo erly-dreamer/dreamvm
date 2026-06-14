@@ -3,7 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-pg`, `erly-symbols`, `erly-etf`,
-`erly-rpc`, `erly-erldist`, `erly-erldist-blocking`)
+`erly-rpc`, `erly-rpc-blocking`, `erly-erldist`,
+`erly-erldist-blocking`)
 Peer-OTP: 26.0+ (inherits from `erly-pg`)
 
 ## What this crate is
@@ -114,8 +115,9 @@ What this crate adds on top of the codec:
 - The three blocking methods that drive each BIF round trip
   through an `Adapter`.
 - The five blocking-only `PgClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
-  lifted from the codec for top-level visibility.
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus the
+  three codec variants (`BadRpc`, `UnexpectedReply`, `DecodeMember`)
+  lifted for top-level visibility.
 - `From<PgError> for PgClientError` so codec errors flatten
   naturally into the blocking error during `?` propagation.
 
@@ -193,7 +195,7 @@ thousands of pg queries per second).
   and asserts the expected shape. Per ADR 0016 (adapter-crate oracle
   carve-out), no separate oracle file; the codec sibling's
   pure-function tests pin the wire shape.
-- **Inline error tests** (`src/error.rs`, 8 tests): per-variant
+- **Inline error tests** (`src/error.rs`, 9 tests): per-variant
   `Display` and `From` impl coverage for `PgClientError`,
   including `from_pg_error_lifts_bad_rpc`,
   `from_pg_error_flattens_unexpected_reply`,

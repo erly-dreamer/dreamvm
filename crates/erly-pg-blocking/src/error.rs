@@ -1,10 +1,9 @@
 //! Error type for the blocking `pg` wrapper.
 //!
-//! Wraps `erly_pg::PgError` (the sans-io codec error) and adds the four
-//! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
-//! `NodeDown`. Per ADR 0017's API-stability commitment the variant set
-//! mirrors the pre-split shape; `From<PgError>` flattens decoder errors
-//! into the matching variants so call sites can `?`-propagate naturally.
+//! Wraps `erly_pg::PgError` (the sans-io codec error) and adds the blocking
+//! live-drive-loop and caller-identity failure modes. `From<PgError>` flattens
+//! decoder errors into the matching variants so call sites can `?`-propagate
+//! naturally.
 
 use std::error::Error as StdError;
 
@@ -240,5 +239,18 @@ mod tests {
         let err = PgClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+
+    #[test]
+    fn zero_creation_from_blocking_error_displays_source_message() {
+        let err = <PgClientError as erly_rpc_blocking::BlockingError>::from_zero_creation(
+            erly_rpc::ZeroCreation,
+        );
+        assert!(matches!(err, PgClientError::ZeroCreation(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("handshake identity has zero creation"),
+            "{msg}"
+        );
     }
 }

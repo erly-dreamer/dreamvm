@@ -57,3 +57,4 @@ pub use erly_pg::{
 // Re-export upstream dist / connection types consumers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_symbols::Pid;
