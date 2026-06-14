@@ -622,19 +622,8 @@ fn render_map_in_other_does_not_silently_round_trip() {
 // Renderer regression: BigInt overflow guard
 // ---------------------------------------------------------------------------
 
-#[test]
-fn render_bignum_larger_than_u128_does_not_silently_truncate() {
-    // 17 little-endian base-256 digits is one past `u128`'s width.
-    // The historical printer shifted `(b as u128) << (8 * i)` for
-    // `i = 16`, which panics in debug and silently truncates in
-    // release. The renderer must surface this loud instead.
-    let big_digits = vec![0xFFu8; 17];
-    let big = erly_etf::BigInt {
-        sign: erly_etf::Sign::Positive,
-        digits: big_digits,
-    };
-    let key = Atom::from_utf8(b"big").unwrap();
-    let app = erly_app_resource::App {
+fn app_with_other_bigint(big: erly_etf::BigInt) -> erly_app_resource::App {
+    erly_app_resource::App {
         name: Atom::from_utf8(b"foo").unwrap(),
         description: None,
         id: None,
@@ -650,13 +639,65 @@ fn render_bignum_larger_than_u128_does_not_silently_truncate() {
         max_p: None,
         max_t: None,
         runtime_dependencies: vec![],
-        other: vec![(key, Term::BigInt(big))],
+        other: vec![(Atom::from_utf8(b"big").unwrap(), Term::BigInt(big))],
+    }
+}
+
+#[test]
+fn render_bignum_larger_than_u128_does_not_silently_truncate() {
+    // 17 little-endian base-256 digits is one past `u128`'s width.
+    // The historical printer shifted `(b as u128) << (8 * i)` for
+    // `i = 16`, which panics in debug and silently truncates in
+    // release. The renderer must surface this loud instead.
+    let big_digits = vec![0xFFu8; 17];
+    let big = erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: big_digits,
     };
+    let app = app_with_other_bigint(big);
     let rendered = render(&app);
     assert!(
         from_source_bytes(rendered.as_bytes()).is_err(),
         "render of oversized bignum must not round-trip; got:\n{rendered}"
     );
+}
+
+#[test]
+fn render_source_unrepresentable_bignum_does_not_silently_change_variant() {
+    let mut noncanonical_digits = u64::from(i32::MAX as u32 + 1).to_le_bytes().to_vec();
+    noncanonical_digits.push(0);
+
+    let cases = vec![
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0],
+        },
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: 300u32.to_le_bytes().to_vec(),
+        },
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: 300u32.to_le_bytes().to_vec(),
+        },
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: (i32::MAX as u32 + 1).to_le_bytes().to_vec(),
+        },
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: noncanonical_digits,
+        },
+    ];
+
+    for big in cases {
+        let app = app_with_other_bigint(big);
+        let rendered = render(&app);
+        assert!(
+            from_source_bytes(rendered.as_bytes()).is_err(),
+            "render of source-unrepresentable bignum must not round-trip through a changed integer variant; got:\n{rendered}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

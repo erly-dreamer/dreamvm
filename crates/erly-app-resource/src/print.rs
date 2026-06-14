@@ -344,14 +344,23 @@ fn push_term(out: &mut String, term: &Term) {
             if big.digits.len() > 16 {
                 out.push_str("@@bignum_overflow@@");
             } else {
-                if big.sign == Sign::Negative {
-                    out.push('-');
-                }
                 let mut val: u128 = 0;
                 for (i, &b) in big.digits.iter().enumerate() {
                     val |= (b as u128) << (8 * i);
                 }
-                out.push_str(&val.to_string());
+                let reparses_as_small_or_integer = match big.sign {
+                    Sign::Positive => val <= i32::MAX as u128,
+                    Sign::Negative => val <= (i32::MAX as u128) + 1,
+                };
+                let has_noncanonical_digits = big.digits.last().copied() == Some(0);
+                if reparses_as_small_or_integer || has_noncanonical_digits {
+                    out.push_str("@@bignum_narrow@@");
+                } else {
+                    if big.sign == Sign::Negative {
+                        out.push('-');
+                    }
+                    out.push_str(&val.to_string());
+                }
             }
         }
         Term::Float(f) => push_float(out, f.value()),

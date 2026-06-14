@@ -431,9 +431,14 @@ Three load-bearing decisions:
   total over a valid `App`. A consumer constructing an `App`
   via the typed-field constructor cannot produce one that
   fails to render (atom quoting via `erly_symbols::push_atom_name`
-  handles every atom shape). If round-trip parsing of the
-  rendered output fails, that is a parser bug, not a renderer
-  bug.
+  handles every atom shape). For ETF-only terms carried through
+  `other` that Erlang source cannot represent faithfully (maps,
+  pids, and BigInt values that source syntax reparses as
+  `SmallInteger` or `Integer`, plus non-canonical BigInt digit
+  vectors), the renderer emits an invalid placeholder so
+  reparsing fails loud instead of materialising a different
+  `Term`. For source-representable values, a reparse failure is
+  a parser bug.
 - **`api_funs` rides through `App.other` until OTP provenance
   surfaces.** No OTP-29 source defines `api_funs` as a canonical
   property (absent from `lib/kernel/doc/references/app.md`,
