@@ -1742,6 +1742,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-crashdump",
+ "erly-crashdump-encode",
  "erly-etf",
  "erly-symbols",
  "inventory",
@@ -2183,6 +2184,15 @@ name = "erly-crashdump"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-crashdump-encode"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "erly-crashdump",
  "erly-symbols",
 ]
 

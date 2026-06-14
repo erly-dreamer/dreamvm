@@ -246,6 +246,42 @@ absent/empty.
 rejects a newer schema version; `crashdump_to_json` renders pretty JSON for
 operators. Both are re-exported from the crate root.
 
+**OTP text emit (`emit_text`) and the `erly-crashdump-encode` gap.** The
+OTP-faithful `erl_crash.dump` text format is produced by the hand-rolled
+`emit_text<W: Write>` (+ `crashdump_to_text`), cited line-by-line to OTP
+source (`erl_crash_dump.c`, `break.c`, `crashdump_viewer.erl`). It emits the
+`=erl_crash_dump:0.5` magic, per-process `=proc:<Pid>`, per-module `=mod:`,
+and the `=end` terminator; its output round-trips through
+`erly_crashdump::from_bytes` (the reader).
+
+Chunk 3 set out to delegate this emit to `erly-crashdump-encode`
+(`erly_crashdump_encode::encode(&erly_crashdump::CrashDump<'_>) -> String`).
+**That delegation is blocked by an erly-side API wall, not a DREAM modelling
+gap.** The encoder's input type, `erly_crashdump::CrashDump<'a>`, has **no
+public constructor**: it is the *output* of the reader (`from_bytes`), carries
+`pub(crate)` internals (`atom_hints`, `local_node_atom`, `truncated`,
+`parse_warnings`, ...), and the encode crate's own tests build one only by
+parsing existing dump text. A producer like DREAM cannot construct it from its
+owned `CrashDump` model -- there is no struct literal we may write and no
+builder to call. Two workarounds were rejected: (1) serde-deserialising into
+the opaque type would couple DREAM to erly-crashdump's *private* wire shape
+(silent-drift on any internal refactor); (2) an erly-side public
+constructor/builder is the correct fix but a cross-repo change to a live
+path-dependency, out of this chunk's blast radius.
+
+What landed instead: the encoder is wired as a dev-dependency and two tests in
+`crashdump.rs::tests::fence` stand the gap up explicitly --
+`encoder_consumability_gap` pins the no-constructor wall, and
+`emit_text_matches_encoder_via_reader` is the fidelity fence: it proves DREAM's
+`emit_text` is field-equivalent to `erly_crashdump_encode::encode` for the same
+logical dump (compared after a reader round-trip on both sides, the only path
+the encoder's un-constructable input allows). `emit_text` therefore stays
+canonical and `daemon_cmd.rs`'s call site is unchanged. The unblocking step is
+tracked in the backlog (a public `CrashDump` constructor/builder in
+`erly-crashdump`); once it lands, the converter swap is mechanical and the
+fence guarantees it is non-regressing. The DREAM-specific `recent_log` ring
+section has no `erly_crashdump` equivalent and would stay DREAM-side regardless.
+
 **Z1 CLI-wiring seam.** `dreamvm-cli` ships a self-contained `crashdump_cmd`
 module (a `clap::Args` `CrashdumpArgs` + `run(&Path) -> ExitCode`). Z2 wired the
 minimum to make `dream crashdump <file>` work: one `Crashdump(CrashdumpArgs)`

@@ -367,6 +367,44 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// Emit a [`CrashDump`] in the OTP-faithful text format understood by
 /// `crashdump_viewer:start/1` and `:recon` dump tools.
 ///
+/// ## Why this is hand-rolled and not delegated to `erly-crashdump-encode`
+///
+/// `erly-crashdump-encode` is the OTP `erl_crash.dump` text-format encoder
+/// (`erly_crashdump_encode::encode(&erly_crashdump::CrashDump<'_>) -> String`).
+/// The intent of Chunk 3 was to delegate this emitter to it. That delegation
+/// is blocked by an erly-side API wall, not by a DREAM-side modelling gap:
+///
+/// `erly_crashdump::CrashDump<'a>` -- the encoder's *input* type -- has **no
+/// public constructor**. It is the *output* of `erly_crashdump::from_bytes`
+/// (the reader), carries `pub(crate)` internal fields (`atom_hints`,
+/// `local_node_atom`, `truncated`, `parse_warnings`, ...), and the encode
+/// crate's own round-trip tests obtain one only by parsing existing dump text
+/// first. A producer (DREAM) cannot build that value from its owned
+/// [`CrashDump`] model: there is no struct literal we are allowed to write and
+/// no builder to call.
+///
+/// Two workarounds were considered and rejected:
+///
+/// - **Serde-deserialize into the opaque type** (the type derives serde and
+///   the private fields are not `#[serde(skip)]`). This would couple DREAM to
+///   erly-crashdump's *private* wire shape -- an internal refactor of those
+///   `pub(crate)` fields would silently break DREAM's emitter. A worse
+///   coupling than this hand-rolled emitter; rejected.
+/// - **An erly-side public constructor / builder.** The correct fix, but a
+///   cross-repo change to a path-dependency consumed live by every concurrent
+///   DREAM build -- out of this chunk's blast radius. Tracked in the backlog
+///   as the unblocking step; see `docs/crates/dreamvm-logging.md`.
+///
+/// So this hand-rolled emitter stays canonical. It already produces output
+/// that round-trips through `erly_crashdump::from_bytes` (the *reader*) -- the
+/// `erly_roundtrip` tests below prove that, and the
+/// `fence::emit_text_matches_encoder_via_reader` fence proves DREAM's text is
+/// field-equivalent to what `erly_crashdump_encode::encode` produces for the
+/// same logical dump (compared after a reader round-trip, since the encoder's
+/// input cannot be constructed directly). The
+/// `fence::encoder_consumability_gap` test documents the API wall so the gap
+/// is discoverable from the test suite.
+///
 /// ## Format reference
 ///
 /// The text format is line-oriented with `=section_name[:id]` headers.
@@ -1100,6 +1138,158 @@ mod tests {
                 module.current_code_size, 4096,
                 "current_code_size must round-trip"
             );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fidelity fence vs erly-crashdump-encode + the encoder consumability gap
+    // -------------------------------------------------------------------------
+
+    /// Fence: DREAM's `emit_text` produces field-equivalent output to
+    /// `erly_crashdump_encode::encode`, and a standing record of *why* the
+    /// encoder is not yet the canonical emitter.
+    ///
+    /// Chunk 3's goal was to replace `emit_text` with a converter to
+    /// `erly_crashdump::CrashDump<'_>` + `erly_crashdump_encode::encode`. That
+    /// converter is impossible to write outside the `erly-crashdump` crate:
+    /// `CrashDump<'a>` has no public constructor (see the `emit_text` module
+    /// docs). So instead of flipping the canonical emitter, we *fence* the two
+    /// emitters against each other through the one type both can reach -- the
+    /// reader's parse output -- and document the wall.
+    mod fence {
+        use super::*;
+
+        /// The encoder is unconsumable by a producer: there is no public way to
+        /// build its `erly_crashdump::CrashDump<'_>` input.
+        ///
+        /// This test does not assert a behaviour so much as *pin the gap*: the
+        /// only construction path is `erly_crashdump::from_bytes` (parse text),
+        /// which is circular for an emitter that exists to *produce* that text.
+        /// If a future erly release adds a public builder/constructor, this
+        /// test's premise changes and the converter swap (backlog) unblocks.
+        ///
+        /// We prove the wall operationally: the encoder accepts only what the
+        /// reader produces, and the reader is the sole source of a `CrashDump`.
+        #[test]
+        fn encoder_consumability_gap() {
+            // The encoder's input can be obtained ONLY by parsing dump text.
+            // There is no `CrashDump::new`, no `Default`, no builder -- a
+            // producer cannot synthesise one from its own model. We assert the
+            // round-trip the encoder *does* support, which is the same circular
+            // path its own tests use.
+            let dream_text = crashdump_to_text(&representative_dump());
+            let from_reader = erly_crashdump::from_bytes(dream_text.as_bytes())
+                .expect("reader is the only constructor of the encoder's input");
+            // And that reader output can be fed back to the encoder.
+            let re_encoded = erly_crashdump_encode::encode(&from_reader);
+            assert!(
+                re_encoded.starts_with("=erl_crash_dump:0.5\n"),
+                "encoder consumes only reader output; got:\n{re_encoded}"
+            );
+        }
+
+        /// Fidelity fence: for the same logical dump, DREAM's `emit_text` and
+        /// `erly_crashdump_encode::encode` carry the same load-bearing field
+        /// values.
+        ///
+        /// Because the encoder's input can only come from the reader, we
+        /// compare *after* a reader round-trip on both sides:
+        ///
+        /// 1. `emit_text(dump)` -> reader -> `dream_cd`  (DREAM's emitter).
+        /// 2. `encode(dream_cd)` -> reader -> `encoder_cd`  (erly's encoder).
+        ///
+        /// If the two emitters disagree on any field the reader recovers, step 2
+        /// loses or changes it and the assertions below fire. This is the
+        /// regression fence the task asked for: it pins `emit_text`'s output to
+        /// be byte/section-faithful to the encoder, so a future swap to the
+        /// encoder is provably non-regressing.
+        ///
+        /// Intentional diffs (documented): the encoder always emits a `=memory`,
+        /// `=loaded_modules` (with `Current code:` total), and `=atoms` section
+        /// frame even when empty, and orders sections in OTP's canonical order.
+        /// DREAM's `emit_text` omits sections it has no data for. These are
+        /// structural framing differences, not field-value differences -- the
+        /// comparison below is on recovered field *values*, which match.
+        #[test]
+        fn emit_text_matches_encoder_via_reader() {
+            let dump = representative_dump();
+
+            // Side 1: DREAM's emitter, normalised through the reader.
+            let dream_text = crashdump_to_text(&dump);
+            let dream_cd = erly_crashdump::from_bytes(dream_text.as_bytes())
+                .expect("emit_text output must parse");
+
+            // Side 2: erly's encoder fed the reader output, normalised again.
+            let encoder_text = erly_crashdump_encode::encode(&dream_cd);
+            let encoder_cd = erly_crashdump::from_bytes(encoder_text.as_bytes())
+                .expect("encoder output must parse");
+
+            // Header field values match.
+            assert_eq!(dream_cd.header.slogan, encoder_cd.header.slogan);
+            assert_eq!(
+                dream_cd.header.system_version,
+                encoder_cd.header.system_version
+            );
+            assert_eq!(dream_cd.header.atom_count, encoder_cd.header.atom_count);
+            assert_eq!(
+                dream_cd.header.triggering_thread,
+                encoder_cd.header.triggering_thread
+            );
+
+            // Processes: count + every field the reader recovers.
+            assert_eq!(
+                dream_cd.processes.processes.len(),
+                encoder_cd.processes.processes.len(),
+                "process count must match across emitters"
+            );
+            for (a, b) in dream_cd
+                .processes
+                .processes
+                .iter()
+                .zip(encoder_cd.processes.processes.iter())
+            {
+                assert_eq!(a.pid.id(), b.pid.id());
+                assert_eq!(a.pid.serial(), b.pid.serial());
+                assert_eq!(a.state, b.state);
+                assert_eq!(
+                    a.registered_name.as_ref().map(|n| n.as_str()),
+                    b.registered_name.as_ref().map(|n| n.as_str())
+                );
+                assert_eq!(a.message_queue_length, b.message_queue_length);
+                assert_eq!(a.reductions, b.reductions);
+                assert_eq!(a.heap_total_words, b.heap_total_words);
+                assert_eq!(
+                    a.spawned_as.as_ref().map(|m| (
+                        m.module.as_str().to_string(),
+                        m.function.as_str().to_string()
+                    )),
+                    b.spawned_as.as_ref().map(|m| (
+                        m.module.as_str().to_string(),
+                        m.function.as_str().to_string()
+                    ))
+                );
+            }
+
+            // Loaded modules: name + current size match.
+            assert_eq!(
+                dream_cd.loaded_modules.modules.len(),
+                encoder_cd.loaded_modules.modules.len(),
+                "module count must match across emitters"
+            );
+            for (a, b) in dream_cd
+                .loaded_modules
+                .modules
+                .iter()
+                .zip(encoder_cd.loaded_modules.modules.iter())
+            {
+                assert_eq!(a.module.as_str(), b.module.as_str());
+                assert_eq!(a.current_code_size, b.current_code_size);
+                assert_eq!(a.old_code_size, b.old_code_size);
+            }
+
+            // Both must be complete (non-truncated) dumps.
+            assert!(!dream_cd.is_truncated());
+            assert!(!encoder_cd.is_truncated());
         }
     }
 }

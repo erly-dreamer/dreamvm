@@ -28,6 +28,11 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 toml = { workspace = true }
 # Round-trip test: verify emit_text output is accepted by the erly-crashdump reader.
 erly-crashdump = { workspace = true }
+# Fidelity fence: the encoder's text output is compared against DREAM's
+# emit_text via a reader-mediated round-trip. The encoder cannot yet be the
+# canonical emitter -- see the `encoder_consumability_gap` test and
+# crashdump.rs's module docs for the precise erly-side API wall.
+erly-crashdump-encode = { workspace = true }
 
 [lints]
 workspace = true

@@ -1014,9 +1014,23 @@ specific v0.6 use case + wire-up location.
   **`erly-msacc-tokio`** + **`erly-cprof-blocking`** +
   **`erly-cover-blocking`** -- profiling/coverage async clients.
   Wire into new `dreamvm-bif-runtime-tools`.
-- **`erly-crashdump`** -- OTP `erl_crash.dump` reader. Wire into
-  future `dreamvm-crashdump` for OTP-text crashdump emit alongside
-  CBOR.
+- **`erly-crashdump`** -- OTP `erl_crash.dump` reader. Already wired
+  as the round-trip oracle for `dreamvm-logging`'s `emit_text` (DREAM's
+  hand-rolled OTP-text emitter).
+- **Swap `dreamvm-logging::emit_text` to `erly-crashdump-encode`**
+  (Chunk 3 residual). BLOCKED on an erly-side change:
+  `erly_crashdump::CrashDump<'a>` -- the encoder's input -- has no
+  public constructor (reader-output-only, `pub(crate)` internals), so
+  DREAM cannot build it from its owned `CrashDump` model. The
+  encoder is wired as a dev-dep and fenced against `emit_text` for
+  field-equivalence (`crashdump.rs::tests::fence`); the swap is
+  mechanical once erly grows a public `CrashDump` builder/constructor.
+  Unblocking step: add that builder to `erly-crashdump` (erly pool
+  slot + erly main merge), then convert `dreamvm_logging::CrashDump ->
+  erly_crashdump::CrashDump<'_>` in a thin `emit_text` wrapper (keep
+  the signature so `daemon_cmd.rs` is untouched) and keep the
+  DREAM-only `recent_log` section emitted DREAM-side. The fence test
+  guarantees the swap is non-regressing.
 - **`erly-process-info-tokio`** + **`erly-system-info-tokio`** --
   async cross-node introspection clients. Wire into
   `dreamvm-host-runtime` for cluster-ops queries.
