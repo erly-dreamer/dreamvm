@@ -9,8 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use bytes::BytesMut;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
@@ -278,14 +277,9 @@ impl DistConnection {
         // Read with the given timeout, so we can service ticks even when the
         // peer is quiet (and, with a short timeout, keep a concurrent driver
         // responsive).
-        let mut buf = BytesMut::with_capacity(4096);
+        self.state.read_buf.clear();
 
-        let n = match time::timeout(read_timeout, async {
-            use tokio::io::AsyncReadExt;
-            stream.read_buf(&mut buf).await
-        })
-        .await
-        {
+        let n = match time::timeout(read_timeout, stream.read_buf(&mut self.state.read_buf)).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(DistTokioError::Read(e)),
             Err(_elapsed) => {
@@ -303,7 +297,8 @@ impl DistConnection {
         }
 
         // Feed bytes into the codec.
-        let raw_events = self.state.feed_bytes(&buf[..n]);
+        let bytes = self.state.read_buf.split_to(n);
+        let raw_events = self.state.feed_bytes(&bytes);
 
         let mut out = Vec::with_capacity(raw_events.len());
         for event in raw_events {

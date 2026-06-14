@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -65,6 +66,7 @@ pub(crate) struct AsyncDistState {
     pub(crate) local_creation: u32,
     /// Write buffer; bytes not yet flushed to the socket.
     pub(crate) write_buf: Vec<u8>,
+    pub(crate) read_buf: BytesMut,
 }
 
 impl AsyncDistState {
@@ -112,6 +114,7 @@ impl AsyncDistState {
             local_node_name,
             local_creation,
             write_buf: Vec::new(),
+            read_buf: BytesMut::with_capacity(4096),
         }
     }
 

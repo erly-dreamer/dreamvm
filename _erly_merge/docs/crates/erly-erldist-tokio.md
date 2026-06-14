@@ -3,7 +3,7 @@
 Status: ready (v0.1)
 Release: v0.1
 Layer: 5
-Peer-OTP: tracks `erly-erldist`'s pinned range
+Peer-OTP: 26.0+ (the default supported peer range)
 
 ## What this crate is
 
@@ -29,6 +29,7 @@ pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
     DFlag, DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity,
     HandshakeRole, LocalAsyncAdapter, MonitorTarget, NodeDownReason, PeerInfo,
+    TrafficObserver,
 };
 
 // Re-exports from erly-epmd-tokio.
@@ -288,7 +289,11 @@ pub enum DistTokioError {
   and `health_check_failed_tick_send_records_send_net_tick_failed`
   in `tests/unit.rs`.
 - [x] Listener accept test: `listener_accept_no_epmd` and
-  `bind_adopts_epmd_assigned_creation` in `tests/realotp.rs`.
+  `bind_adopts_epmd_assigned_creation` in `tests/realotp.rs`;
+  acceptor error propagation tests
+  `acceptor_rejects_dynamic_name_without_assigner` and
+  `acceptor_eof_after_send_name_returns_closed_during_handshake`
+  in `tests/unit.rs`.
 
 ## Trust model
 

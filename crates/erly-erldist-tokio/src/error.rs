@@ -89,7 +89,10 @@ pub enum DistTokioError {
     },
 
     /// The peer uses an older dist protocol version than v0.1 supports.
-    #[error("peer supports dist version {peer_supports:?}; v0.1 requires v6 (OTP 23+)")]
+    ///
+    /// This is the version-frame gate only. Peers that support version 6
+    /// but lack required capability flags fail as [`Self::MissingMandatoryFlags`].
+    #[error("peer supports dist version {peer_supports:?}; v0.1 requires dist version 6")]
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,

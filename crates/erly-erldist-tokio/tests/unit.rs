@@ -66,6 +66,21 @@ fn build_send_name(flags: u64, creation: u32, name: &str) -> Vec<u8> {
     frame2(&body)
 }
 
+async fn read_frame2(stream: &mut TcpStream) -> Vec<u8> {
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .expect("read frame len");
+    let frame_len = u16::from_be_bytes(len_buf) as usize;
+    let mut frame_body = vec![0u8; frame_len];
+    stream
+        .read_exact(&mut frame_body)
+        .await
+        .expect("read frame body");
+    frame_body
+}
+
 const COOKIE: &str = "testcookie";
 const HARNESS_CHALLENGE: u32 = 12345;
 const HARNESS_CREATION: u32 = 7;
@@ -240,6 +255,102 @@ async fn acceptor_accumulates_all_missing_mandatory_flags() {
         missing.bits() & DFlag::V4Nc.bits() != 0,
         "V4Nc must be in the missing set; got missing={:#x}",
         missing.bits()
+    );
+}
+
+#[tokio::test]
+async fn acceptor_rejects_dynamic_name_without_assigner() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(&local, COOKIE, bind_addr, opts)
+        .await
+        .expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let initiator = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let connect_opts = ConnectOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept_with_timeout(Duration::from_secs(5)),
+        connect_at(listen_addr, &initiator, &peer, COOKIE, &connect_opts),
+    );
+
+    assert!(
+        matches!(accepted, Err(DistTokioError::PeerStatusNotAllowed)),
+        "dynamic acceptor without assigner should reject as not_allowed; got {accepted:?}"
+    );
+    assert!(
+        matches!(initiated, Err(DistTokioError::PeerStatusNotAllowed)),
+        "dynamic initiator should receive not_allowed; got {initiated:?}"
+    );
+}
+
+#[tokio::test]
+async fn acceptor_eof_after_send_name_returns_closed_during_handshake() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(&local, COOKIE, bind_addr, opts)
+        .await
+        .expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let client = async move {
+        let mut stream = TcpStream::connect(listen_addr).await.expect("connect");
+        stream
+            .write_all(&build_send_name(
+                DFlags::default().bits(),
+                1,
+                "initiator@127.0.0.1",
+            ))
+            .await
+            .expect("write send_name");
+
+        let status = read_frame2(&mut stream).await;
+        assert_eq!(status, b"sok");
+        let challenge = read_frame2(&mut stream).await;
+        assert_eq!(challenge.first(), Some(&b'N'));
+        drop(stream);
+    };
+
+    let (accepted, ()) = tokio::join!(listener.accept_with_timeout(Duration::from_secs(5)), client);
+
+    assert!(
+        matches!(
+            accepted,
+            Err(DistTokioError::ClosedDuringHandshake {
+                reason: erly_erldist::CloseReason::Eof,
+            })
+        ),
+        "acceptor EOF after send_name should surface as ClosedDuringHandshake/Eof; got {accepted:?}"
     );
 }
 
