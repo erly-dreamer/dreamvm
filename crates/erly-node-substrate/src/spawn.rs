@@ -26,15 +26,13 @@ pub struct SpawnMfa {
     pub arity: u32,
 }
 
-/// Spawn options extracted from a `SPAWN_REQUEST` message.
-#[derive(Debug, Clone)]
+/// Spawn options extracted from a `SPAWN_REQUEST` message's opts list.
+#[derive(Debug, Clone, Default)]
 pub struct SpawnOpts {
     /// Whether to link the spawned process to the requester.
     pub link: bool,
     /// Whether to monitor the spawned process from the requester.
     pub monitor: bool,
-    /// The group leader pid, if specified.
-    pub group_leader: Option<Pid>,
     /// Any option terms not recognised by the substrate.
     pub other: Vec<Term>,
 }
@@ -48,6 +46,9 @@ pub struct SpawnRequest {
     /// the key a host passes to
     /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request)).
     pub ref_: erly_symbols::Ref,
+    /// The group leader pid from the dedicated `SPAWN_REQUEST` control-tuple
+    /// field. OTP does not carry group leader in the opts list.
+    pub group_leader: Pid,
     /// The requested MFA.
     pub mfa: SpawnMfa,
     /// The spawn argument list as a single payload term, matching OTP's wire

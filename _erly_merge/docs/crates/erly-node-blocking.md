@@ -917,13 +917,13 @@ pub struct SpawnMfa {
 pub struct SpawnOpts {
     pub link: bool,
     pub monitor: bool,
-    pub group_leader: Option<Pid>,
     pub other: Vec<Term>,                          // unknown opts pass-through
 }
 
 pub struct SpawnRequest {
     pub from: Pid,
     pub ref_: Ref,                                 // reply key for reply_spawn_request
+    pub group_leader: Pid,                         // dedicated SPAWN_REQUEST field
     pub mfa: SpawnMfa,
     pub args: Term,                                // single payload term (OTP wire shape)
     pub opts: SpawnOpts,
@@ -2920,9 +2920,9 @@ call times out).
 
 ## Group leader handling
 
-`SpawnRequest.opts.group_leader: Option<Pid>` is passed through
-to the consumer (on the `NodeEvent::SpawnRequest`) verbatim. The
-peer set it on the wire (per
+`SpawnRequest.group_leader: Pid` is passed through to the
+consumer (on the `NodeEvent::SpawnRequest`) verbatim. The peer
+set it on the wire as a dedicated control-tuple field (per
 `dist.c:2884-3009`'s `gl` field validation, accepting both
 local-to-peer and external pids); the value identifies "the
 process that should receive IO from this spawn target."

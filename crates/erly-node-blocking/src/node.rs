@@ -2866,13 +2866,17 @@ impl NodeCore {
         // Decode SpawnOpts from the options list.
         let mut link = false;
         let mut monitor = false;
-        let mut gl: Option<Pid> = None;
         let mut other_opts: Vec<Term> = Vec::new();
         for opt in options {
             match opt {
                 erly_erldist::SpawnOption::Link => link = true,
                 erly_erldist::SpawnOption::Monitor => monitor = true,
-                erly_erldist::SpawnOption::GroupLeader(p) => gl = Some(p),
+                erly_erldist::SpawnOption::GroupLeader(p) => {
+                    other_opts.push(Term::Tuple(vec![
+                        Term::Atom(Atom::known("group_leader")),
+                        Term::Pid(p),
+                    ]));
+                }
                 erly_erldist::SpawnOption::Priority(a) => {
                     other_opts.push(Term::Atom(a));
                 }
@@ -2885,19 +2889,16 @@ impl NodeCore {
                 _ => {}
             }
         }
-        if gl.is_none() {
-            gl = Some(group_leader);
-        }
 
         let opts = SpawnOpts {
             link,
             monitor,
-            group_leader: gl,
             other: other_opts,
         };
         let request = SpawnRequest {
             from: from.clone(),
             ref_: request_id.clone(),
+            group_leader,
             mfa: SpawnMfa {
                 module,
                 function,

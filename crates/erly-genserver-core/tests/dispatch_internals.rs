@@ -323,6 +323,7 @@ fn classify_spawn_request_returns_ignore() {
     let request = SpawnRequest {
         from: Pid::new(Atom::known("caller@host"), 1, 0, 1),
         ref_: Ref::new(Atom::known("req@host"), 1, &[1, 0, 0]).expect("valid ref"),
+        group_leader: Pid::new(Atom::known("caller@host"), 2, 0, 1),
         mfa: SpawnMfa {
             module: Atom::known("mod"),
             function: Atom::known("fun"),
@@ -332,7 +333,6 @@ fn classify_spawn_request_returns_ignore() {
         opts: SpawnOpts {
             link: false,
             monitor: false,
-            group_leader: None,
             other: vec![],
         },
         trace_token: None,

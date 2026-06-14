@@ -532,8 +532,9 @@ fn spawn_request(peer_node: &str) -> SubstrateEvent {
     let ref_ = Ref::new(Atom::known(peer_node), 1, &[3, 0, 0]).expect("valid ref");
     SubstrateEvent::SpawnRequest {
         request: SpawnRequest {
-            from,
+            from: from.clone(),
             ref_,
+            group_leader: from,
             mfa: SpawnMfa {
                 module: Atom::known("erlang"),
                 function: Atom::known("apply"),
@@ -543,7 +544,6 @@ fn spawn_request(peer_node: &str) -> SubstrateEvent {
             opts: SpawnOpts {
                 link: false,
                 monitor: true,
-                group_leader: None,
                 other: Vec::new(),
             },
             trace_token: None,

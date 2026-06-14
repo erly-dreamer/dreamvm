@@ -2128,7 +2128,7 @@ fn inbound_spawn_request_event_reply_carries_flags() {
         .send(DistMessage::SpawnRequest {
             request_id: req_ref.clone(),
             from: spawner_pid.clone(),
-            group_leader,
+            group_leader: group_leader.clone(),
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
@@ -2145,16 +2145,22 @@ fn inbound_spawn_request_event_reply_carries_flags() {
         |e| matches!(e, NodeEvent::SpawnRequest { .. }),
         500,
     );
-    let surfaced_ref = events
+    let (surfaced_ref, surfaced_group_leader) = events
         .iter()
         .find_map(|e| match e {
-            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            NodeEvent::SpawnRequest { request } => {
+                Some((request.ref_.clone(), request.group_leader.clone()))
+            }
             _ => None,
         })
         .expect("expected SpawnRequest event");
     assert_eq!(
         surfaced_ref, req_ref,
         "surfaced request ref must match the sent request_id"
+    );
+    assert_eq!(
+        surfaced_group_leader, group_leader,
+        "surfaced request must preserve the SPAWN_REQUEST group_leader field"
     );
 
     // Consumer path: reply Accepted with a real subscribed local pid. The node
@@ -2250,7 +2256,7 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
         .send(DistMessage::SpawnRequest {
             request_id: req_ref.clone(),
             from: spawner_pid.clone(),
-            group_leader,
+            group_leader: group_leader.clone(),
             module: Atom::known("erpc"),
             function: Atom::known("execute_call"),
             arity: 0,
@@ -2266,13 +2272,19 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
         |e| matches!(e, NodeEvent::SpawnRequest { .. }),
         500,
     );
-    let surfaced_ref = events
+    let (surfaced_ref, surfaced_group_leader) = events
         .iter()
         .find_map(|e| match e {
-            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            NodeEvent::SpawnRequest { request } => {
+                Some((request.ref_.clone(), request.group_leader.clone()))
+            }
             _ => None,
         })
         .expect("expected SpawnRequest event");
+    assert_eq!(
+        surfaced_group_leader, group_leader,
+        "surfaced request must preserve the SPAWN_REQUEST group_leader field"
+    );
 
     // Accept with a real local pid. Deliberately NOT subscribed: an
     // erpc-hosted process never subscribes a mailbox (it is a logical process

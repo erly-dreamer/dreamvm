@@ -84,6 +84,7 @@ fn erpc_spawn_request() -> SpawnRequest {
     SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
+        group_leader: test_pid(),
         mfa: SpawnMfa {
             module: Atom::known("erpc"),
             function: Atom::known("execute_call"),
@@ -93,7 +94,6 @@ fn erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: true,
-            group_leader: None,
             other: vec![],
         },
         trace_token: None,
@@ -104,6 +104,7 @@ fn non_erpc_spawn_request() -> SpawnRequest {
     SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
+        group_leader: test_pid(),
         mfa: SpawnMfa {
             module: Atom::known("some_module"),
             function: Atom::known("some_func"),
@@ -113,7 +114,6 @@ fn non_erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: false,
-            group_leader: None,
             other: vec![],
         },
         trace_token: None,

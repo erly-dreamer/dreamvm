@@ -727,10 +727,11 @@ impl NodeCore {
             return;
         };
 
-        let (opts, link, monitor) = decode_spawn_opts(group_leader, options);
+        let (opts, link, monitor) = decode_spawn_opts(options);
         let request = SpawnRequest {
             from: from.clone(),
             ref_: request_id.clone(),
+            group_leader,
             mfa: SpawnMfa {
                 module,
                 function,
@@ -1731,32 +1732,30 @@ fn u64_to_term(n: u64) -> Term {
 /// per OTP wire semantics (mirrors `erly-node-blocking`'s inline decoding at
 /// node.rs:2318-2333). `MaxHeapSize` uses `u64_to_term` so values above
 /// `i32::MAX` are encoded as `BigInt` rather than silently truncated.
-fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> (SpawnOpts, bool, bool) {
+fn decode_spawn_opts(options: Vec<SpawnOption>) -> (SpawnOpts, bool, bool) {
     let mut link = false;
     let mut monitor = false;
-    let mut gl: Option<Pid> = None;
     let mut other: Vec<Term> = Vec::new();
 
     for opt in options {
         match opt {
             SpawnOption::Link => link = true,
             SpawnOption::Monitor => monitor = true,
-            SpawnOption::GroupLeader(p) => gl = Some(p),
+            SpawnOption::GroupLeader(p) => other.push(Term::Tuple(vec![
+                Term::Atom(Atom::known("group_leader")),
+                Term::Pid(p),
+            ])),
             SpawnOption::Priority(atom) => other.push(Term::Atom(atom)),
             SpawnOption::MaxHeapSize(n) => other.push(u64_to_term(n)),
             SpawnOption::Other(t) => other.push(t),
             _ => {}
         }
     }
-    if gl.is_none() {
-        gl = Some(group_leader);
-    }
 
     (
         SpawnOpts {
             link,
             monitor,
-            group_leader: gl,
             other,
         },
         link,
@@ -2475,10 +2474,8 @@ mod tests {
     fn decode_spawn_opts_max_heap_size_u64_max_does_not_truncate() {
         // Regression: SpawnOption::MaxHeapSize(u64::MAX) must fold to a BigInt
         // term in SpawnOpts::other, not to a small negative integer.
-        let gl_atom = Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        let gl = Pid::new(gl_atom, 0, 0, 1);
         let opts = vec![SpawnOption::MaxHeapSize(u64::MAX)];
-        let (spawn_opts, _link, _monitor) = decode_spawn_opts(gl, opts);
+        let (spawn_opts, _link, _monitor) = decode_spawn_opts(opts);
         assert_eq!(
             spawn_opts.other.len(),
             1,

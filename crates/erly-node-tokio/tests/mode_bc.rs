@@ -191,6 +191,10 @@ async fn mode_b_surfaces_spawn_request_without_handler() {
     match event {
         NodeEvent::SpawnRequest { request } => {
             assert_eq!(request.ref_, request_id);
+            assert_eq!(
+                request.group_leader,
+                test_pid("erly-mode-b-spawn-client@127.0.0.1", 1)
+            );
             assert!(request.opts.link);
             assert!(request.opts.monitor);
         }

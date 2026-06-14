@@ -441,6 +441,7 @@ mod tests {
         SpawnRequest {
             from: test_pid(),
             ref_: test_ref(),
+            group_leader: test_pid(),
             mfa: SpawnMfa {
                 module: Atom::known("erpc"),
                 function: Atom::known("execute_call"),
@@ -450,7 +451,6 @@ mod tests {
             opts: SpawnOpts {
                 link: false,
                 monitor: true,
-                group_leader: None,
                 other: vec![],
             },
             trace_token: None,
