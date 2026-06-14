@@ -921,6 +921,57 @@ including the cross-module + gen_server oracles), and the `dreamvm` crate suite
   compiles to a jump table on the discriminant (O(1), order-independent), so arm
   order is not a lever.
 
+### Superinstruction encoding lever -- attempted, reverted (codegen-bound no-win, C17)
+
+ADR 0018's highest-priority interpreter dispatch lever: fuse a frequent
+consecutive opcode PAIR into one dispatch, paying the switch-dispatch cost once.
+The pair was chosen by COUNTING, not guessing -- a throwaway thread-local
+adjacent-opcode-pair profiler over the real `fib(28)` and
+`list_walk:sum_built(2000)` `.beam` fixtures (driven through
+`call_function_with_policy`, so the dynamic profile is execution-weighted, not
+static). Findings:
+
+- `move` is **~18.2%** of all fib dispatches; `move -> move` is **~9.1%** of
+  fib's adjacent pairs -- the OTP compiler emits back-to-back arg-shuffle moves
+  before every recursive `call` (fib's `move X0,Y0; move X1,X0`).
+- Markers are even more frequent (`Label` ~18.2% + `Line` ~4.5% of fib
+  dispatches) but are metadata no-ops whose fusion would touch reduction
+  accounting (`Label`/`Line` each currently cost 1 reduction -- itself a minor
+  reduction-model divergence the oracle does not check), out of scope for a
+  pure-encoding lane.
+
+The fusion was implemented as an **in-dispatch lookahead** inside `op_move` (NOT
+a new IR `Instruction` variant -- that would require an out-of-scope
+`dreamvm-ir` edit; the lookahead keeps the change confined to interp and adds no
+hot match arm): after a `move`, peek `module.instructions.get(ip)` and, if it is
+also a `move`, execute it in the same dispatch turn, charging its reduction so
+`fcalls` stays bit-identical to the per-instruction path. It worked *by
+construction* -- the profiler confirmed fib's total dispatches fell **11.31M ->
+10.28M (~9.1%)** and every `move->move` pair collapsed -- and behaviour was
+preserved everywhere: interp (300 + 2 oracle), `dreamvm-sched`, and `dreamvm`
+(64, incl. the real-OTP-boot + cross-module + `compile_forms_probe` oracles) all
+green under BOTH flip states (the real `.beam` C-BEAM oracles are the ADR-0008
+behaviour-preservation proof).
+
+**But it REGRESSED the headline `fib28` wall-clock under `--features
+unsafe-arena`: +8% (p=0.00) reproduced as +19.5% (p=0.00) on a second run**,
+while `list_walk` improved ~7% and `factorial20` was noise. An `if let`
+pair-only variant (instead of the `while let` run) regressed fib *harder*. A
+**9.1% dispatch-count reduction produced a wall-clock LOSS on the call-bound
+path.** This is the identical irreducible inlined-hot-loop codegen sensitivity
+documented for C12/C13 and the boxed-`Result` attempt above: `op_move` is
+inlined into `run`'s ~70 KB hot loop, and the added lookahead branch perturbs
+LLVM's layout of the call-bound path by more than the saved dispatches buy back.
+
+Per the lane's measure-driven discipline (no-win => revert), the working tree
+was restored byte-identical to baseline. **Lesson: dispatch-count is not a proxy
+for wall-clock in this codegen-fragile loop.** The encoding axis (any fusion
+that adds to the inlined match/arm bodies) is closed for the interpreter. The
+only remaining live ADR-0018 dispatch lever is switch->threaded dispatch
+(`become`/`musttail`, nightly-gated), which restructures the loop itself rather
+than adding to the inlined match -- the one path that can escape this layout
+ceiling.
+
 ### Precise GC rootset from the resume op -- `resume_live_x_extent` (landed, C12)
 
 The copying-collector flip (`unsafe-arena`) needs the slot-boundary GC to root

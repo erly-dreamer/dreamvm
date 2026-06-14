@@ -1902,8 +1902,46 @@ says it does. "We might need this someday" is not a trigger.
   loader/erlc change reintroduces redundant moves (the regression test
   goes non-zero). Full write-up: `docs/crates/dreamvm-ir.md`
   ("Move-elimination assessment"). The remaining live ADR-0018 dispatch
-  levers are the encoding axis (superinstructions, in `dreamvm-interp`)
-  and switch->threaded dispatch (`become`/`musttail`, nightly-gated).
+  lever is switch->threaded dispatch (`become`/`musttail`, nightly-gated);
+  the encoding axis (superinstructions) was attempted and reverted -- see
+  the next entry.
+- **Superinstruction dispatch-encoding lever (ADR 0018, encoding axis) --
+  ATTEMPTED, REVERTED, CODEGEN-BOUND NO-WIN (2026-06-14).** ADR 0018's
+  highest-priority interpreter dispatch lever. Pair-frequency analysis (a
+  throwaway thread-local adjacent-opcode-pair profiler over the real
+  fib(28) and list_walk(2000) `.beam` fixtures driven through
+  `call_function_with_policy`) found the dominant fusable pair on the
+  compute-bound path is **`move; move`** (~9.1% of fib's adjacent pairs;
+  `move` singles ~18.2% of all fib dispatches -- the OTP compiler emits
+  back-to-back arg-shuffle moves before every recursive `call`, e.g. fib's
+  `move X0,Y0; move X1,X0`). Markers (`Label` ~18.2% + `Line` ~4.5%) are
+  even more frequent but are metadata no-ops whose fusion would touch
+  reduction accounting, out of a pure-encoding lane. Implemented the fusion
+  as an **in-dispatch lookahead** inside `op_move` (no new IR enum variant,
+  so no out-of-scope `dreamvm-ir` edit): after a `move`, peek the next
+  instruction and, if it is also a `move`, execute it in the same dispatch
+  turn (charging its reduction so `fcalls` stays bit-identical). It worked
+  *by construction* -- the profiler confirmed fib's total dispatches fell
+  11.31M -> 10.28M (~9.1%) and every `move->move` pair collapsed -- and all
+  behaviour suites stayed green (interp 300 + oracle 2; sched; dreamvm 64;
+  both flip states; real `.beam` C-BEAM oracles = the ADR-0008
+  behaviour-preservation proof). **But wall-clock REGRESSED the headline
+  fib bench under `--features unsafe-arena`: fib28 +8% to +19.5%
+  (p<0.05, reproduced)**, while list_walk improved ~7%. An `if let`
+  pair-only variant regressed fib even harder. This is the same
+  irreducible inlined-hot-loop codegen sensitivity documented for C12/C13
+  and the boxed-`Result` attempt: `op_move` is inlined into `run`'s ~70 KB
+  hot loop, and the added lookahead branch perturbs LLVM's layout of the
+  call-bound path by more than the saved dispatches buy back. A 9.1%
+  dispatch-count REDUCTION produced a wall-clock LOSS. Per the lane's
+  measure-driven discipline (no-win => revert), the working tree was
+  restored byte-identical to baseline. **Lesson:** dispatch-count is not a
+  proxy for wall-clock in this codegen-fragile loop; the encoding axis is
+  closed for the interpreter. The remaining live ADR-0018 lever is
+  switch->threaded dispatch (`become`/`musttail`), which restructures the
+  loop itself rather than adding to the inlined match -- the only path that
+  can escape this layout ceiling. Full write-up:
+  `docs/crates/dreamvm-interp.md` ("Superinstruction encoding lever").
 - **JIT reduction accounting (Tier 1)** -- correctness item
   (currently 0 reductions = JIT can spin infinitely). **IN, not
   CONTINGENT** despite living in JIT scope.
