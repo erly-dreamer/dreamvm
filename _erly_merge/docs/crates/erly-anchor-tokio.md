@@ -123,8 +123,9 @@ pub enum AnchorTokioClientError {
 `erly-anchor` so consumers need only one dep for the tokio client and
 its companion vocabulary.
 
-`TermDescription` is the canonical type from `erly-etf`
-(`pub use erly_etf::TermDescription;` in this crate's `error.rs`).
+`TermDescription` is the canonical type from `erly-etf`, re-exported
+at the crate root through `erly-anchor` so consumers can name public
+error fields without adding `erly-etf` directly.
 
 ## Oracle carve-out
 
@@ -185,7 +186,7 @@ carve-out applies honestly: this crate threads codec bytes through the
 - **Lifecycle tests** (`tests/lifecycle.rs`, 17 tests):
   drive-loop sequential calls, drop-no-envelope, error-variant paths,
   orphan semantics, via `MockAsyncAdapter`.
-- **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`, 12
+- **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`, 14
   `#[tokio::test]`): per-BIF happy paths via `MockAsyncAdapter`.
 - **Real-OTP integration tests** (`tests/realotp.rs`, 3
   `#[tokio::test(flavor = "multi_thread")]`): disconnect fires cleanup,

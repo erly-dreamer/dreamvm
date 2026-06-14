@@ -31,6 +31,4 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

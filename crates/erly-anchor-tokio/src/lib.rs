@@ -1,6 +1,6 @@
 //! Async tokio client over the peer-side cleanup-on-disconnect primitive.
 //!
-//! The async counterpart of `erly-anchor`. Wire encoding is shared via
+//! The async counterpart of `erly-anchor`. Reply decoding is shared via
 //! `erly_anchor::_decoding`; only the drive loop and error type differ
 //! (`AsyncClient` instead of `BlockingClient`/drive).
 //!
@@ -67,7 +67,7 @@ pub use error::AnchorTokioClientError;
 // Re-export OrphanState so consumers see the full vocabulary from one crate.
 pub use erly_anchor::{
     ActionCountOverflow, ActionFailure, CleanupAction, CompanionError, MIN_COMPANION_VERSION,
-    OrphanState, min_cleanup_timeout,
+    OrphanState, TermDescription, min_cleanup_timeout,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

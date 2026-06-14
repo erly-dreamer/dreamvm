@@ -378,6 +378,9 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// Panics if called before `install`.
     pub async fn cleanup_now(mut self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
         let action_count = self.action_count;
+        let anchor_pid = self.require_anchor_pid("cleanup_now");
+        let args = args_cleanup_anchor(&anchor_pid, action_count)
+            .map_err(AnchorTokioClientError::ActionCountOverflow)?;
         let minimum = min_cleanup_timeout(action_count);
         if timeout < minimum {
             return Err(AnchorTokioClientError::CleanupTimeoutTooShort {
@@ -386,9 +389,6 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
                 minimum,
             });
         }
-        let anchor_pid = self.require_anchor_pid("cleanup_now");
-        let args = args_cleanup_anchor(&anchor_pid, action_count)
-            .map_err(AnchorTokioClientError::ActionCountOverflow)?;
         let start = tokio::time::Instant::now();
         let reply = self
             .inner
