@@ -27,7 +27,7 @@ use erly_system_info::{
 
 use crate::{
     ReplyParser,
-    error::{ClusterError, ReplyParseError},
+    error::{ClusterError, ReplyParseError, TermDescription},
     parsers::{expect_list, parse_node_name},
 };
 
@@ -113,17 +113,15 @@ pub fn statistics(
 ///
 /// Returns the previous value of the flag, wrapped in a typed
 /// [`SystemFlagPrevious`] so callers can restore the original setting if
-/// needed. Encode errors (e.g. an out-of-range `SchedulerWallTime` value)
-/// surface as [`ClusterError::InvalidArgument`].
+/// needed. Out-of-range values for flags capped at `i32::MAX`
+/// surface as [`ClusterError::SystemFlagValueOverflow`].
 ///
 /// Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl::system_flag/2`.
 pub fn system_flag(
     rpc: &mut Rpc,
     flag: SystemFlag,
 ) -> Result<(PendingId, DistMessage, ReplyParser<SystemFlagPrevious>), ClusterError> {
-    let env = encode_system_flag_call(&flag).map_err(|_| ClusterError::InvalidArgument {
-        reason: "invalid system_flag argument",
-    })?;
+    let env = encode_system_flag_call(&flag).map_err(cluster_error_from_system_info_encode)?;
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let flag_clone = flag.clone();
@@ -144,9 +142,7 @@ pub fn nodes_filtered(
     rpc: &mut Rpc,
     filter: NodeFilter,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
-    let env = encode_nodes_filtered_call(&filter).map_err(|_| ClusterError::InvalidArgument {
-        reason: "invalid nodes_filtered argument",
-    })?;
+    let env = encode_nodes_filtered_call(&filter).map_err(cluster_error_from_system_info_encode)?;
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {
@@ -172,12 +168,12 @@ pub fn schedulers_online(
             SystemInfoValue::UnsignedInteger(n) => {
                 u32::try_from(n).map_err(|_| ReplyParseError::UnexpectedShape {
                     context: label,
-                    got: crate::error::TermDescription::Other,
+                    got: TermDescription::Integer,
                 })
             }
             _ => Err(ReplyParseError::UnexpectedShape {
                 context: label,
-                got: crate::error::TermDescription::Other,
+                got: describe_system_info_value(&v),
             }),
         }
     });
@@ -268,6 +264,50 @@ fn parse_nodes(t: Term) -> Result<Vec<NodeName>, ReplyParseError> {
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
+
+fn cluster_error_from_system_info_encode(err: SystemInfoError) -> ClusterError {
+    match err {
+        SystemInfoError::FlagValueOverflow { flag, value } => {
+            ClusterError::SystemFlagValueOverflow { flag, value }
+        }
+        SystemInfoError::NestedMultiFilter => ClusterError::NestedNodeFilter,
+        SystemInfoError::BadRpc { .. }
+        | SystemInfoError::UnexpectedReply { .. }
+        | SystemInfoError::DecodeKey { .. } => ClusterError::InvalidArgument {
+            reason: "unexpected system-info encode error",
+        },
+    }
+}
+
+fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
+    match value {
+        SystemInfoValue::String(s) => TermDescription::List { length: s.len() },
+        SystemInfoValue::Integer(_) | SystemInfoValue::UnsignedInteger(_) => {
+            TermDescription::Integer
+        }
+        SystemInfoValue::Boolean(_) => TermDescription::Atom("boolean".to_owned()),
+        SystemInfoValue::EmuFlavor(_)
+        | SystemInfoValue::BuildKind(_)
+        | SystemInfoValue::DynamicTrace(_)
+        | SystemInfoValue::MultiScheduling(_)
+        | SystemInfoValue::TimeOffset(_)
+        | SystemInfoValue::TimeWarpMode(_)
+        | SystemInfoValue::TolerantTimeofday(_)
+        | SystemInfoValue::UpdateCpuInfo(_) => TermDescription::Atom("typed atom".to_owned()),
+        SystemInfoValue::LogicalProcessors(Some(_))
+        | SystemInfoValue::CpuQuota(Some(_))
+        | SystemInfoValue::DelayedNodeTableGc(Some(_))
+        | SystemInfoValue::HaltFlushTimeout(Some(_)) => TermDescription::Integer,
+        SystemInfoValue::LogicalProcessors(None)
+        | SystemInfoValue::CpuQuota(None)
+        | SystemInfoValue::DelayedNodeTableGc(None)
+        | SystemInfoValue::HaltFlushTimeout(None) => TermDescription::Atom("sentinel".to_owned()),
+        SystemInfoValue::HeapSizes(values) => TermDescription::List {
+            length: values.len(),
+        },
+        SystemInfoValue::SystemLogger(_) | SystemInfoValue::OpaqueTerm(_) => TermDescription::Other,
+    }
+}
 
 /// Map `erly-system-info`'s sans-io codec error onto cluster's
 /// `ReplyParseError`. Mirrors the shape used by `cluster::app` and

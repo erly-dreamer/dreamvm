@@ -436,13 +436,20 @@ pub fn application_master_child(
 fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
     match t {
         Term::Atom(a) if a.as_str() == "error" => Ok(None),
-        Term::Tuple(elements) if elements.len() == 2 => match &elements[0] {
-            Term::Pid(pid) => Ok(Some(pid.clone())),
-            other => Err(ReplyParseError::UnexpectedShape {
-                context: "application_master get_child root",
-                got: crate::error::describe_term(other),
-            }),
-        },
+        Term::Tuple(elements) if elements.len() == 2 => {
+            let root = match &elements[0] {
+                Term::Pid(pid) => pid.clone(),
+                other => {
+                    return Err(ReplyParseError::UnexpectedShape {
+                        context: "application_master get_child root",
+                        got: crate::error::describe_term(other),
+                    });
+                }
+            };
+            let _callback_module =
+                expect_atom(&elements[1], "application_master get_child module")?;
+            Ok(Some(root))
+        }
         other => Err(ReplyParseError::UnexpectedShape {
             context: "application_master get_child reply",
             got: crate::error::describe_term(&other),

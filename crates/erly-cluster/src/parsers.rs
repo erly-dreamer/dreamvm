@@ -200,9 +200,10 @@ pub(crate) fn parse_node_name(
     ctx: &'static str,
 ) -> Result<erly_symbols::NodeName, ReplyParseError> {
     let atom = expect_atom(t, ctx)?;
-    erly_symbols::NodeName::parse(atom.as_str()).map_err(|_| ReplyParseError::UnexpectedShape {
+    erly_symbols::NodeName::parse(atom.as_str()).map_err(|source| ReplyParseError::BadNodeName {
         context: ctx,
-        got: TermDescription::Atom(atom.as_str().to_owned()),
+        name: atom.as_str().to_owned(),
+        source,
     })
 }
 

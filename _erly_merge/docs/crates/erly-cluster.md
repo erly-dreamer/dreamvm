@@ -390,14 +390,15 @@ pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>)
 
 `system_flag` wraps `erlang:system_flag/2`. Delegates to `erly-system-info`
 for both encoding and decoding. Returns the previous value of the flag
-wrapped in `SystemFlagPrevious`. Encode errors (out-of-range values)
-surface as `ClusterError::InvalidArgument`.
+wrapped in `SystemFlagPrevious`. Out-of-range values surface as
+`ClusterError::SystemFlagValueOverflow`.
 
 `nodes_filtered` wraps `erlang:nodes(Filter)`. `NodeFilter` is
 `erly_system_info::NodeFilter` (re-exported from `erly-system-info` per
 ADR 0017), covering the four OTP filter atoms: `connected` (all connected
 nodes, including hidden), `visible` (published nodes only), `hidden`
-(hidden nodes only), `this` (the local node itself). Returns a
+(hidden nodes only), `this` (the local node itself). Malformed nested
+`Multi` values surface as `ClusterError::NestedNodeFilter`. Returns a
 `Vec<NodeName>`.
 
 `nodes_connected` is a convenience wrapper around `nodes_filtered` with
@@ -619,6 +620,12 @@ pub enum ClusterError {
     /// Returned by companion-backed verbs when an upfront
     /// `code:which/1` probe finds the module missing.
     CompanionRequired { module: erly_symbols::Atom },
+    /// `system_flag/2` value exceeds the OTP-supported range for
+    /// the selected flag.
+    SystemFlagValueOverflow { flag: &'static str, value: u32 },
+    /// `NodeFilter::Multi` contained another `Multi`, which OTP's
+    /// `nodes/1,2` argument shape does not accept.
+    NestedNodeFilter,
 }
 
 pub enum SessionError<E> {
@@ -633,8 +640,11 @@ pub enum SessionError<E> {
 
 pub enum ReplyParseError {
     UnexpectedShape { context: &'static str, got: TermDescription },
-    BadAtomConstruction { source: erly_symbols::AtomError },
-    EncodingMismatch { context: &'static str },
+    BadNodeName {
+        context: &'static str,
+        name: String,
+        source: erly_symbols::NodeNameError,
+    },
     /// The `net_kernel` codec rejected the reply (typed inner
     /// preserved; source chain intact for downcast).
     NetKernel(erly_net_kernel::NetKernelError),
@@ -650,8 +660,10 @@ pub enum ReplyParseError {
 ```
 
 `ReplyParseError::TermDescription` is a small printable
-summary (mirrors `erly-erl-ast`'s `TermDescription`) so error
-messages do not embed entire decoded terms.
+summary following the shared erly diagnostic convention, with
+cluster-local variants where this crate benefits from more
+domain-specific detail. Error messages do not embed entire
+decoded terms.
 
 ## Out of scope
 

@@ -403,7 +403,14 @@ fn apply_ets_info_key(
             });
         }
         EtsInfoKey::Keypos => {
-            info.keypos = Some(expect_nonneg_integer(value, "ets:info keypos")?);
+            let keypos = expect_nonneg_integer(value, "ets:info keypos")?;
+            if keypos == 0 {
+                return Err(ReplyParseError::UnexpectedShape {
+                    context: "ets:info keypos",
+                    got: TermDescription::Integer,
+                });
+            }
+            info.keypos = Some(keypos);
         }
         EtsInfoKey::Heir => match value {
             Term::Atom(a) if a.as_str() == "none" => {
@@ -657,9 +664,13 @@ fn usize_to_term(n: usize) -> Term {
         // For very large values (> i32::MAX), encode as BigInt. In practice
         // callers are expected to supply reasonable max counts.
         use erly_etf::{BigInt, Sign};
+        let mut digits: Vec<u8> = (n as u64).to_le_bytes().to_vec();
+        while digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+        }
         Term::BigInt(BigInt {
             sign: Sign::Positive,
-            digits: (n as u64).to_le_bytes().into_iter().collect(),
+            digits,
         })
     }
 }

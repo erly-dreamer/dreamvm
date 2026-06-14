@@ -12,6 +12,7 @@ use erly_erldist::NodeDownReason;
 use erly_global::GlobalError;
 use erly_net_kernel::NetKernelError;
 use erly_rpc::SpawnNotNegotiated;
+use erly_symbols::NodeNameError;
 
 /// A lightweight printable summary of an unexpected ETF term.
 ///
@@ -19,8 +20,9 @@ use erly_rpc::SpawnNotNegotiated;
 /// `TermDescription` rather than the full decoded term, which may be
 /// arbitrarily large.
 ///
-/// Mirrors the convention used in `erly-erl-ast`, defined locally
-/// to avoid a cross-layer dependency.
+/// Mirrors the diagnostic convention used across erly. This local version is
+/// richer than `erly-etf`'s shared shape where cluster benefits from more
+/// domain-specific variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermDescription {
     /// An atom, with its string value.
@@ -154,6 +156,16 @@ pub enum ClusterError {
         /// The atom name of the absent companion module.
         module: erly_symbols::Atom,
     },
+    /// A `system_flag/2` value exceeded the range accepted by OTP for that
+    /// flag.
+    SystemFlagValueOverflow {
+        /// The flag atom name.
+        flag: &'static str,
+        /// The rejected value.
+        value: u32,
+    },
+    /// A `nodes/1` filter list contained another list.
+    NestedNodeFilter,
 }
 
 impl fmt::Display for ClusterError {
@@ -172,6 +184,15 @@ impl fmt::Display for ClusterError {
                     module.as_str()
                 )
             }
+            Self::SystemFlagValueOverflow { flag, value } => {
+                write!(
+                    f,
+                    "system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded"
+                )
+            }
+            Self::NestedNodeFilter => {
+                write!(f, "NodeFilter::Multi may not contain nested Multi variants")
+            }
         }
     }
 }
@@ -180,7 +201,10 @@ impl std::error::Error for ClusterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Encode(e) => Some(e),
-            Self::InvalidArgument { .. } | Self::CompanionRequired { .. } => None,
+            Self::InvalidArgument { .. }
+            | Self::CompanionRequired { .. }
+            | Self::SystemFlagValueOverflow { .. }
+            | Self::NestedNodeFilter => None,
         }
     }
 }
@@ -205,19 +229,15 @@ pub enum ReplyParseError {
         /// A lightweight description of the term that was actually seen.
         got: TermDescription,
     },
-    /// An atom in the reply could not be constructed from its bytes.
-    ///
-    /// Surfaced when the reply contains an atom whose byte representation
-    /// violates `erly-symbols`' invariants (length > 255, invalid UTF-8).
-    BadAtomConstruction {
-        /// The underlying atom construction error.
-        source: erly_symbols::AtomError,
-    },
-    /// A byte sequence that should decode as UTF-8 or Latin-1 text did
-    /// not decode cleanly.
-    EncodingMismatch {
+    /// An atom in the reply was syntactically valid but not a valid
+    /// `name@host` node name.
+    BadNodeName {
         /// Human-readable description of the field that failed to decode.
         context: &'static str,
+        /// The raw atom text that failed `NodeName::parse`.
+        name: String,
+        /// The underlying node-name validation error.
+        source: NodeNameError,
     },
     /// The `net_kernel` codec rejected the reply.
     ///
@@ -250,11 +270,12 @@ impl fmt::Display for ReplyParseError {
             Self::UnexpectedShape { context, got } => {
                 write!(f, "unexpected reply shape in {context}: got {got}")
             }
-            Self::BadAtomConstruction { source } => {
-                write!(f, "bad atom in reply: {source}")
-            }
-            Self::EncodingMismatch { context } => {
-                write!(f, "encoding mismatch in {context}: expected valid UTF-8")
+            Self::BadNodeName {
+                context,
+                name,
+                source,
+            } => {
+                write!(f, "bad node name in {context}: {name:?}: {source}")
             }
             Self::NetKernel(e) => write!(f, "net_kernel codec error: {e}"),
             Self::Global(e) => write!(f, "global codec error: {e}"),
@@ -268,12 +289,10 @@ impl fmt::Display for ReplyParseError {
 impl std::error::Error for ReplyParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::BadAtomConstruction { source } => Some(source),
+            Self::BadNodeName { source, .. } => Some(source),
             Self::NetKernel(e) => Some(e),
             Self::Global(e) => Some(e),
-            Self::UnexpectedShape { .. }
-            | Self::EncodingMismatch { .. }
-            | Self::RemoteError { .. } => None,
+            Self::UnexpectedShape { .. } | Self::RemoteError { .. } => None,
         }
     }
 }
@@ -298,7 +317,6 @@ impl From<GlobalError> for ReplyParseError {
 mod tests {
     use super::*;
     use erly_rpc::SpawnNotNegotiated;
-    use erly_symbols::AtomError;
 
     #[test]
     fn cluster_error_clone_and_eq() {
@@ -317,14 +335,17 @@ mod tests {
 
     #[test]
     fn reply_parse_error_clone_and_eq() {
-        let a = ReplyParseError::EncodingMismatch {
-            context: "cluster:some_field",
+        let a = ReplyParseError::BadNodeName {
+            context: "cluster:nodes",
+            name: "missing-at".to_owned(),
+            source: NodeNameError::BadAtCount,
         };
         let b = a.clone();
         assert_eq!(a, b);
 
-        let c = ReplyParseError::BadAtomConstruction {
-            source: AtomError::TooLong,
+        let c = ReplyParseError::UnexpectedShape {
+            context: "cluster:shape",
+            got: TermDescription::Nil,
         };
         let d = c.clone();
         assert_eq!(c, d);

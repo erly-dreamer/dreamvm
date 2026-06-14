@@ -139,24 +139,16 @@ fn reply_parse_error_unexpected_shape_displays() {
 }
 
 #[test]
-fn reply_parse_error_encoding_mismatch_displays() {
-    let err = ReplyParseError::EncodingMismatch {
-        context: "test field",
+fn reply_parse_error_bad_node_name_displays() {
+    let err = ReplyParseError::BadNodeName {
+        context: "nodes reply item",
+        name: "not_a_node".to_owned(),
+        source: erly_symbols::NodeNameError::BadAtCount,
     };
     let s = format!("{err}");
-    assert!(s.contains("test field"), "display: {s}");
-}
-
-#[test]
-fn reply_parse_error_bad_atom_construction_displays() {
-    // An overlong atom string (> 255 bytes) triggers AtomError.
-    let long_name: String = "a".repeat(256);
-    let err_result = Atom::from_utf8(long_name.as_bytes());
-    assert!(err_result.is_err(), "255+ byte atom should be rejected");
-    let atom_err = err_result.unwrap_err();
-    let err = ReplyParseError::BadAtomConstruction { source: atom_err };
-    let s = format!("{err}");
-    assert!(s.contains("bad atom"), "display: {s}");
+    assert!(s.contains("nodes reply item"), "display: {s}");
+    assert!(s.contains("not_a_node"), "display: {s}");
+    assert!(s.contains("exactly one"), "display: {s}");
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +862,26 @@ fn application_master_child_parses_root_pid() {
 }
 
 #[test]
+fn application_master_child_rejects_malformed_callback_module() {
+    let mut rpc = test_rpc();
+    let master = test_pid();
+    let (_, _, parser) =
+        erly_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
+    let root = test_pid();
+    let reply = tuple2(Term::Pid(root), int(7));
+    let err = parser
+        .parse(reply)
+        .expect_err("callback module element must be an atom");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "application_master get_child module",
+            ..
+        }
+    ));
+}
+
+#[test]
 fn application_master_child_parses_error() {
     let mut rpc = test_rpc();
     let master = test_pid();
@@ -1002,6 +1014,23 @@ fn ets_info_bad_type_atom_returns_error() {
         ReplyParseError::UnexpectedShape {
             context: "ets:info type",
             ..
+        }
+    ));
+}
+
+#[test]
+fn ets_info_rejects_zero_keypos() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Keypos]);
+    let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(Term::Atom(Atom::known("keypos")), int(0))]);
+    let err = parser.parse(reply).expect_err("keypos must be positive");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "ets:info keypos",
+            got: TermDescription::Integer,
         }
     ));
 }
@@ -1440,6 +1469,23 @@ fn system_flag_scheduler_wall_time_parses_previous_boolean() {
     assert_eq!(result, SystemFlagPrevious::Boolean(false));
 }
 
+#[test]
+fn system_flag_preserves_overflow_encode_error() {
+    let mut rpc = test_rpc();
+    let err = erly_cluster::system::system_flag(
+        &mut rpc,
+        SystemFlag::SchedulersOnline((i32::MAX as u32) + 1),
+    )
+    .expect_err("schedulers_online above i32::MAX is not encodable");
+    assert!(matches!(
+        err,
+        ClusterError::SystemFlagValueOverflow {
+            flag: "schedulers_online",
+            value,
+        } if value == (i32::MAX as u32) + 1
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // system::schedulers_online
 // ---------------------------------------------------------------------------
@@ -1465,10 +1511,29 @@ fn schedulers_online_overflow_u64_returns_error() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::schedulers_online(&mut rpc).expect("schedulers");
     let err = parser.parse(big).expect_err("u64 > u32::MAX must error");
-    assert!(
-        matches!(err, ReplyParseError::UnexpectedShape { .. }),
-        "expected UnexpectedShape, got {err:?}"
-    );
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            got: TermDescription::Integer,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn schedulers_online_wrong_value_shape_reports_typed_shape() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::system::schedulers_online(&mut rpc).expect("schedulers");
+    let err = parser
+        .parse(Term::Atom(Atom::known("unknown")))
+        .expect_err("non-integer schedulers_online should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            got: TermDescription::Atom(_),
+            ..
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,7 +1614,7 @@ fn nodes_rejects_invalid_node_name() {
     let err = parser.parse(reply).expect_err("bad node name should fail");
     assert!(matches!(
         err,
-        ReplyParseError::UnexpectedShape {
+        ReplyParseError::BadNodeName {
             context: "nodes reply item",
             ..
         }
@@ -1569,6 +1634,17 @@ fn nodes_filtered_visible_parses_node_list() {
     let result = parser.parse(reply).expect("parse nodes_filtered");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].as_str(), "peer@127.0.0.1");
+}
+
+#[test]
+fn nodes_filtered_preserves_nested_filter_encode_error() {
+    let mut rpc = test_rpc();
+    let err = erly_cluster::system::nodes_filtered(
+        &mut rpc,
+        NodeFilter::Multi(vec![NodeFilter::Multi(vec![NodeFilter::Visible])]),
+    )
+    .expect_err("nested node filters are not encodable");
+    assert!(matches!(err, ClusterError::NestedNodeFilter));
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,6 +1808,33 @@ fn ets_first_keys_parser_malformed_shape() {
         ),
         "got: {err:?}"
     );
+}
+
+#[test]
+fn ets_first_keys_encodes_large_max_as_canonical_bigint() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("large"));
+    let (_, msg, _) = erly_cluster::ets::first_keys(&mut rpc, table, (i32::MAX as usize) + 1)
+        .expect("first_keys");
+    let erly_erldist::DistMessage::RegSend { message, .. } = msg else {
+        panic!("first_keys must emit RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = &message else {
+        panic!("envelope must be a tuple, got {message:?}");
+    };
+    let Term::Tuple(call_body) = &envelope[2] else {
+        panic!("call body must be a tuple, got {:?}", envelope[2]);
+    };
+    let Term::List { elements, tail } = &call_body[3] else {
+        panic!("args must be a proper list, got {:?}", call_body[3]);
+    };
+    assert!(matches!(**tail, Term::Nil));
+    assert_eq!(elements.len(), 2);
+    let Term::BigInt(max) = &elements[1] else {
+        panic!("large max must encode as BigInt, got {:?}", elements[1]);
+    };
+    assert_eq!(max.sign, erly_etf::Sign::Positive);
+    assert_eq!(max.digits, vec![0x00, 0x00, 0x00, 0x80]);
 }
 
 // ---------------------------------------------------------------------------
