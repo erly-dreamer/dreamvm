@@ -1,0 +1,3 @@
+{failover_oracle,[{placement,[{n1,running},{n2,loaded}]},
+                  {failover,[{n1,down},{n2,running}]},
+                  {takeover,[{n1,running},{n2,loaded}]}]}.

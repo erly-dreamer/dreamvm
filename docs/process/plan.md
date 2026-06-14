@@ -198,8 +198,30 @@ R-series sequencing:
    (`fixtures/r5b/placement.oracle`, from `r5b_make_oracle.escript` on pinned
    OTP 29.0.1). Non-distributed boot proven unchanged (the 11-test
    `cfg(acceptance)` cluster.rs Phoenix suite + the AC-boot/start_apps probes
-   all green). **R6 (distributed-app failover + takeover) is next.** R2
-   proved the
+   all green). **R6 (distributed-app failover + takeover) is LANDED -- both
+   R6a failover and R6b takeover green against C BEAM at every step.** R6a
+   completes `dreamvm_dist_ac`'s `{nodedown, Node}` path: each standby marks
+   the app `{failover, Node}` and re-runs `find_start_node` over the SURVIVING
+   nodes, so only the elected new primary sends the AC the failover request
+   (`do_start`); the load-bearing prerequisite was switching the standby's
+   start reply from R5b's `not_started` to OTP's `{started, Node}` so the app
+   is recorded in the AC's `running` list (filtered out of
+   `which_applications/0`, so still reports loaded -- R5b oracle unchanged)
+   where the failover handler can find it. R6b adds takeover: on
+   `{nodeup, Node}`, a node holding the app `local` hands it back when `Node`
+   is higher-priority (earlier in `[Nodes]`) by telling the AC `stop_it` and
+   marking `{distributed, Node}`; the returning node reboots and re-places as
+   primary. Proven by the multi-daemon kill/restart differential
+   `crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs` (placement ->
+   `kill -9` n1 -> failover to n2 -> restart n1 -> takeover back) against the
+   committed C BEAM oracle `fixtures/r6/failover.oracle`
+   (`r6_make_oracle.escript`, real `peer` nodes, `erlang:halt` + `peer:start`
+   + `application:takeover/2`); deterministic 3/3 locally. EPMD ownership
+   pinned to the survivor (n2) so a `kill -9` of the primary never drops the
+   name registry. No substrate bug surfaced. **R7 (the NodeSubstrate
+   conformance assertion: a relup `sync_nodes` round-trip + `dist_ac` takeover
+   over the seam ops, plus the deeper `global:trans`-serialised multi-app
+   takeover races) is next.** R2 proved the
    relup suspend -> change_code -> resume cycle on DREAM over real
    gen_server / gen_statem / supervisor `.beam`: `sys:get_status/1` returns
    the exact 5-element shape `release_handler_1` matches, the

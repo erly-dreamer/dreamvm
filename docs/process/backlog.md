@@ -576,19 +576,21 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   probe + the 2-live-daemon
   `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` assert
   `r5_dist_app` running on n1 / loaded on n2, byte-identical to the committed
-  C BEAM oracle (`fixtures/r5b/placement.oracle`). **Remaining: R6, R7.**
-- **R6 -- distributed-app failover + takeover.** Kill the primary node;
-  verify failover to the next node in the configured list; bring the primary
-  back; verify `release_handler`/`dist_ac` takeover. Gate: differential on
-  which node runs the app at each step. Builds on R5's placement: needs the
-  cross-node `sync_dacs` agreement + the takeover protocol on `{nodeup, Node}`
-  (DREAM's `dreamvm_dist_ac` currently defers takeover). Rides the
-  already-landed global / net_kernel / erpc seams.
-- **Distributed applications** (failover / takeover, R6). Architecture +
-  sequence in `docs/design/release-handling-and-dist-applications.md`
-  (R6); rides the already-landed global / net_kernel / erpc seams. R5a's
-  boot-time placement + `{distributed, Node}` standby-id tracking is the
-  foundation; R6 adds the cross-node `sync_dacs` agreement + takeover.
+  C BEAM oracle (`fixtures/r5b/placement.oracle`). **R6 (distributed-app
+  failover + takeover) is also LANDED** -- `dreamvm_dist_ac` re-elects over the
+  surviving nodes on `{nodedown, Node}` (R6a) and hands the app back to a
+  returning higher-priority node on `{nodeup, Node}` (R6b); proven by the
+  multi-daemon kill/restart differential
+  `crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs` against the committed
+  C BEAM oracle `fixtures/r6/failover.oracle`. **Remaining: R7.**
+- **R7 -- the NodeSubstrate conformance assertion.** A test in the conformance
+  battery (or `dreamvm-node-substrate`) driving a real relup `sync_nodes`
+  round-trip + a `dist_ac` takeover over the existing seam ops (send/`from`,
+  monitor, nodeup/nodedown, global-trans, erpc), proving §3.3's "no new
+  capability" claim. Also the home for the deeper `global:trans`-serialised
+  multi-app takeover races that R6's deterministic positional handoff does not
+  yet cover. Folds into the C-series conformance shape (C5). Sequence in
+  `docs/design/release-handling-and-dist-applications.md` (R7).
 - **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
