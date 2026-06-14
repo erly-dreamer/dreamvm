@@ -5263,9 +5263,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// caller then returns `BifReturn::ApplyFunCall { cont }` and the
     /// dispatcher issues `InterpError::ApplyFunRequested`.
     ///
-    /// Only handles regular closures (fun_label != `u32::MAX`). Returns
-    /// `Ok(None)` for external funs (native BIF or external user-module
-    /// reference) so the BIF body can fall back to `apply_fun`.
+    /// Handles regular closures (fun_label != `u32::MAX`) AND external
+    /// `fun M:F/A` references whose target is user bytecode: both are set up
+    /// for trap+resume so the fun runs as a preemptible process step.
+    ///
+    /// Returns `Ok(None)` (sync `apply_fun` fallback) only when the fun cannot
+    /// be trapped: the external-fun MFA is a native BIF (non-blocking; runs
+    /// inline), the target module is not loadable, or the export is missing
+    /// (the sync path raises the OTP-faithful badfun / undef).
     ///
     /// After `Ok(Some(()))` returns:
     /// - `self.ip` is at the closure's entry label offset.
@@ -5299,9 +5304,104 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ));
         }
 
-        // External fun: fall back to synchronous apply_fun.
+        // External fun (`fun M:F/A`, no captured label/env).
+        //
+        // Native-BIF MFAs and any MFA we cannot resolve to user bytecode fall
+        // back to the synchronous `apply_fun` path (`Ok(None)`): native BIFs
+        // run inline and are non-blocking, and the sync path already raises
+        // the OTP-faithful `undef` for a missing export. But an external fun
+        // that targets a *user-module* export is ordinary bytecode -- it must
+        // run as a real, preemptible process step, not a synchronous recursive
+        // `dispatch_loop` call that monopolises the scheduler slot. So we set
+        // up its entry the same way a regular closure does and trap+resume.
+        //
+        // BEAM-faithful precedence mirrors `apply_fun_inner`: native BIF wins
+        // (so `fun lists:member/2` through a HO path dispatches the C-BIF, not
+        // an autoloaded `nif_error(undef)` stub).
         if closure.fun_label == u32::MAX {
-            return Ok(None);
+            // Native BIF MFA: keep the synchronous (non-blocking) dispatch.
+            if let Some(bt) = self.bif_table.as_ref() {
+                let mod_name = closure.module.atom().as_str().to_owned();
+                let fun_name = closure.function.atom().as_str().to_owned();
+                if bt.lookup(&mod_name, &fun_name, closure.arity).is_some() {
+                    return Ok(None);
+                }
+            }
+
+            // Resolve the target user module (home / table / autoload). On any
+            // failure, fall back to the synchronous path so its established
+            // error semantics (badfun / undef) apply unchanged.
+            let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
+            let mut ctx = ctx;
+            let target_module = if let Some(home) = self.module.as_ref()
+                && home.name == closure.module
+            {
+                Arc::clone(home)
+            } else {
+                let from_table = self
+                    .module_table
+                    .as_ref()
+                    .and_then(|mt| mt.get(&closure.module))
+                    .map(Arc::clone);
+                match from_table {
+                    Some(m) => m,
+                    None => {
+                        let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
+                            (Some(c), Some(bt)) => {
+                                let mut server_guard =
+                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                                let path_guard =
+                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
+                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                                    (Some(server), Some(path)) => inline_load_module(
+                                        server,
+                                        path,
+                                        c.atom_table,
+                                        bt.as_ref(),
+                                        closure.module.atom(),
+                                    ),
+                                    _ => Ok(None),
+                                }
+                            }
+                            _ => Ok(None),
+                        };
+                        match loaded {
+                            Ok(Some(dm)) => {
+                                splice_autoloaded_module(
+                                    &mut self.module_table,
+                                    ctx,
+                                    Arc::clone(&dm),
+                                );
+                                dm
+                            }
+                            // Module not loadable -- let the sync path raise.
+                            Ok(None) | Err(()) => return Ok(None),
+                        }
+                    }
+                }
+            };
+
+            // Resolve the export by name + arity (external funs carry no
+            // label). A missing export -> sync path (raises OTP `undef`).
+            let Some(entry_ip) =
+                find_function_entry_ip(&target_module, &closure.function, closure.arity)
+            else {
+                return Ok(None);
+            };
+
+            // Lay out args (external funs carry no captured environment).
+            for (i, arg) in args.iter().enumerate() {
+                self.x_regs[i] = arg.clone();
+            }
+            self.call_stack.push(ReturnFrame {
+                return_ip: APPLY_FUN_RETURN_SENTINEL,
+                return_module: Some(Arc::clone(&target_module)),
+                caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+                return_trace: None,
+            });
+            self.ip = entry_ip;
+            self.dispatch_module = Some(Arc::clone(&target_module));
+            return Ok(Some(()));
         }
 
         // Regular closure: resolve module.

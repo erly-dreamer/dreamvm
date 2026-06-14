@@ -184,6 +184,31 @@ fn iterator_fun_comparator_park_resumes() {
     );
 }
 
+#[test]
+fn update_with3_updater_park_resumes() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "update_with3_receive_park"));
+    assert_eq!((int(&e[0]), int(&e[1])), (101, 2));
+}
+
+#[test]
+fn update_with4_updater_park_resumes() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "update_with4_receive_park"));
+    assert_eq!((int(&e[0]), int(&e[1])), (101, 2));
+}
+
+/// The external-fun (`fun ?MODULE:bump/1`) updater path: a park inside an
+/// external `fun M:F/A` must trap+resume, not run inline. Pre-fix the
+/// synchronous fallback drove the external fun via a recursive `dispatch_loop`
+/// call, so the park tripped `apply_fun_interp_fault`.
+#[test]
+fn update_with3_external_fun_updater_park_resumes() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "update_with3_extfun_receive_park"));
+    assert_eq!((int(&e[0]), int(&e[1])), (101, 2));
+}
+
 // ---------------------------------------------------------------------------
 // 2. Interleaving -- the long sort yields, so the sibling makes progress.
 // ---------------------------------------------------------------------------
@@ -206,6 +231,28 @@ fn long_sort_interleaves_with_sibling() {
          returned (got {}); a value of 0 means the sort monopolised the slot \
          (pre-#54 behaviour)",
         int(&e[2])
+    );
+}
+
+/// A long-running external-fun updater (`fun ?MODULE:spin/1`, many parks) must
+/// yield so the sibling interleaves at least one `tick` before update_with
+/// returns. Pre-fix the external fun ran inline (synchronous recursive
+/// dispatch) and monopolised the slot -- zero markers arrived.
+#[test]
+fn update_with_external_fun_interleaves_with_sibling() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "interleave_update_with"));
+    assert_eq!(
+        int(&e[0]),
+        200,
+        "spin must run to completion (0 + 200 bumps)"
+    );
+    assert!(
+        int(&e[1]) > 0,
+        "sibling must interleave at least one marker before update_with returns \
+         (got {}); 0 means the external fun monopolised the slot (synchronous \
+         fallback, pre-fix behaviour)",
+        int(&e[1])
     );
 }
 

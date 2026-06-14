@@ -29,7 +29,13 @@
     merge_with_receive_park/0,
     intersect_with_receive_park/0,
     iterator_fun_receive_park/0,
+    update_with3_receive_park/0,
+    update_with4_receive_park/0,
+    update_with3_extfun_receive_park/0,
     interleave_sort/0,
+    interleave_update_with/0,
+    bump/1,
+    spin/1,
     sort_comparator_raises/0,
     filtermap_callback_raises/0,
     filtermap_cons_gc_survives/1
@@ -100,6 +106,56 @@ iterator_fun_receive_park() ->
     ),
     Keys.
 
+%% maps:update_with/{3,4} -- single-key HO BIFs. The updater fun runs as a
+%% reduction-counted, preemptible dispatch step (trap+resume) the same way the
+%% other HO maps BIFs do. A `receive after 0` inside the fun forces a park+
+%% resume cycle; the BIF must complete with the OTP-correct value (the updated
+%% map). Pre-fix the synchronous fallback ran the fun inline and a park tripped
+%% apply_fun_interp_fault.
+update_with3_receive_park() ->
+    M = maps:update_with(
+        a,
+        fun(V) -> receive after 0 -> ok end, V + 100 end,
+        #{a => 1, b => 2}
+    ),
+    {maps:get(a, M), maps:get(b, M)}.
+
+update_with4_receive_park() ->
+    M = maps:update_with(
+        a,
+        fun(V) -> receive after 0 -> ok end, V + 100 end,
+        999,
+        #{a => 1, b => 2}
+    ),
+    {maps:get(a, M), maps:get(b, M)}.
+
+%% Same, but the updater is an EXTERNAL fun (`fun M:F/A`) targeting a user-module
+%% export rather than an anonymous closure. The external-fun path used to fall to
+%% the synchronous apply_fun fallback (a recursive dispatch_loop call) which is
+%% NOT preemptible; the park inside `bump/1` tripped apply_fun_interp_fault. With
+%% the external-fun trap wiring it parks and resumes like the closure path.
+update_with3_extfun_receive_park() ->
+    M = maps:update_with(a, fun ?MODULE:bump/1, #{a => 1, b => 2}),
+    {maps:get(a, M), maps:get(b, M)}.
+
+%% Target of the external-fun update_with. Parks once (forcing a trap+resume
+%% through the scheduler) then returns V + 100, matching the closure cases.
+bump(V) ->
+    receive after 0 -> ok end,
+    V + 100.
+
+%% Long-running updater: spins through many parks so the BIF yields repeatedly
+%% and a sibling can interleave. Returns the loop count so the result is
+%% deterministic. Used by interleave_update_with/0 as an external fun.
+spin(V) ->
+    spin(V, 200).
+
+spin(V, 0) ->
+    V;
+spin(V, N) ->
+    receive after 0 -> ok end,
+    spin(V + 1, N - 1).
+
 %% Interleaving: a long lists:sort/2 must yield so the sibling's markers reach
 %% the parent mailbox before the sort returns. The sibling sends `tick` markers
 %% in a tight loop; the parent counts how many arrived by the time the sort
@@ -117,6 +173,22 @@ interleave_sort() ->
     end,
     Markers = drain_markers(0),
     {hd(Sorted), lists:last(Sorted), Markers}.
+
+%% Interleaving for update_with: the updater fun spins through many parks
+%% (`receive after 0`) so the BIF yields repeatedly; a sibling sending `tick`
+%% markers must interleave at least one before the BIF returns. Pre-fix the
+%% synchronous external-fun fallback ran the fun inline and the sibling never
+%% got a slot. Uses `fun ?MODULE:spin/1` so the EXTERNAL-fun path is exercised.
+interleave_update_with() ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    M = maps:update_with(k, fun ?MODULE:spin/1, #{k => 0}),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    Markers = drain_markers(0),
+    {maps:get(k, M), Markers}.
 
 sib_loop(Parent) ->
     receive

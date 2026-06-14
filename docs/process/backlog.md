@@ -315,8 +315,6 @@ remaining work items.
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
   Promote when perf bar measures it.
-- `maps:update_with/{3,4}` external-fun trap path (currently
-  synchronous fallback breaks preemption).
 - **HO BIF differential oracle** for `lists` + `maps` -- DONE (stdlib
   sweep): expanded 40 -> 98 entries (`ho_bif_oracle.rs` +
   `ho_bif_oracle_ext.{erl,beam}`). The 58 new entries comprehensively

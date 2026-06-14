@@ -115,6 +115,19 @@ alongside the `maps:*` entries.
 head guards) before any map work, so an invalid callback is rejected even in
 empty/disjoint/missing-key cases.
 
+`update_with/{3,4}` apply the user fun via the trap+resume substrate
+(`BifProcess::setup_closure_entry` -> `BifReturn::ApplyFunCall` ->
+`resume_maps_update_with_{3,4}`), so the fun runs as a reduction-counted,
+preemptible process step rather than a synchronous inline call. This holds for
+BOTH anonymous closures AND external `fun M:F/A` references whose target is
+user bytecode: `setup_closure_entry` resolves the external fun's module/export
+and traps it the same way. A native-BIF external fun (e.g. `fun lists:member/2`)
+still dispatches synchronously -- native BIFs are non-blocking. A stub process
+(unit tests, no real interpreter) falls back to the synchronous `apply_fun`
+path. The absent-key paths (`/3` badkey, `/4` Init-insert) make no fun call and
+return synchronously. A long external-fun updater no longer monopolises the
+scheduler slot (see `crates/dreamvm/tests/ho_bif_preempt.rs`).
+
 `iterator/2` is dual-registered: the atom-Order forms
 (`undefined`/`ordered`/`reversed`) are a pure BIF in `BIF_REGISTRY`, and the
 fun-comparator form lives here in `HO_BIF_REGISTRY` (`maps_iterator_2_fun_ho`,
