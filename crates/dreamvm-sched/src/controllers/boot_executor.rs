@@ -443,6 +443,12 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
     //
     // Surfaced by docs/process/fresh-eyes-v4-findings.md F11.
     const RETRY_SLEEP_BUDGET_MS: u64 = 30_000;
+    // Poll interval the deadline-sleep is capped to while a socket delivery is
+    // registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
+    // promptly rather than stranded behind a far-off `receive...after` timer.
+    // Matches the `park_for_io(10)` idle-poll idiom used by the main scheduler
+    // loop in `Scheduler::run`/`run_entry`.
+    const SOCKET_POLL_INTERVAL_MS: u64 = 10;
     let mut retry_sleep_ms_total: u64 = 0;
     // Spawn-rate watchdog: sample the live process count every 64 slots and
     // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
@@ -551,7 +557,22 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                             return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                         }
                         let remaining = RETRY_SLEEP_BUDGET_MS - retry_sleep_ms_total;
-                        let wait_ms = (deadline - now).min(60_000).min(remaining);
+                        let mut wait_ms = (deadline - now).min(60_000).min(remaining);
+                        // Socket-delivery liveness: a `{tcp,..}`/`{ssl,..}` payload
+                        // can land in `socket_delivery_registry` between this drain
+                        // and the timer deadline. `run_one` re-drains the registry
+                        // and wakes the owner at the top of the next iteration, but
+                        // only once we loop back -- so when a registration is in
+                        // flight, cap the nap to a short poll interval instead of
+                        // sleeping all the way to a far-off `receive...after`
+                        // deadline (which would strand the payload until that timer
+                        // fired, or forever). No registrations: keep the full
+                        // deadline sleep so the common idle case does not busy-poll.
+                        // 10 ms matches the crate's `park_for_io(10)` idle-poll
+                        // idiom in `Scheduler::run`/`run_entry`.
+                        if scheduler.socket_delivery_registry().registration_count() > 0 {
+                            wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                         retry_sleep_ms_total += wait_ms;
                     }
@@ -679,5 +700,187 @@ fn small_int(t: &Term) -> Option<i64> {
     match t.view() {
         ReprView::Int(n) => Some(n),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+    use dreamvm_process::SpawnOpts;
+    use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
+    use dreamvm_term::Pid as TermPid;
+
+    use crate::EntryPoint;
+
+    /// Locate the `mise`-pinned OTP `erlc`. Returns `None` when not installed --
+    /// the calling test skips cleanly (same idiom as `tests/boot_executor.rs`).
+    fn erlc_path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+        erlc.is_file().then_some(erlc)
+    }
+
+    fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
+        let erl = dir.join(format!("{name}.erl"));
+        std::fs::write(&erl, src).expect("write .erl source");
+        let status = Command::new(erlc)
+            .arg("-o")
+            .arg(dir)
+            .arg(&erl)
+            .status()
+            .expect("spawn erlc");
+        assert!(status.success(), "erlc failed for {name}");
+    }
+
+    fn unique_tmpdir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "dreamvm-boot-exec-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).expect("mkdir tmp");
+        p
+    }
+
+    fn load_beam(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
+        struct L<'a>(&'a AtomTable);
+        impl AtomLowerer for L<'_> {
+            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+                self.0.intern(atom.as_str()).expect("atom table cap")
+            }
+        }
+        let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read .beam");
+        let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+        lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower .beam")
+    }
+
+    /// Regression test for the boot-executor async-delivery race (Audit round
+    /// 2): when no process is `TrapWaiting` but a socket delivery is in flight,
+    /// the `Drained` deadline-sleep must NOT sleep all the way to a far-off
+    /// `receive ... after` deadline -- the in-flight `{tcp, ...}` payload would
+    /// be stranded until that timer fired. The fix caps the nap to
+    /// `SOCKET_POLL_INTERVAL_MS` whenever `registration_count() > 0`, so the
+    /// next `run_one` re-drains the socket registry promptly.
+    ///
+    /// The test drives the real `drive_until_exit` production path with a real
+    /// `.beam` target parked in `receive {tcp, _, D} -> {ok, D} after 60000`.
+    /// The socket data is pushed from a background thread *after* the target has
+    /// had time to park (so the buggy deadline-sleep block is actually
+    /// exercised, not short-circuited by data already buffered on first slot).
+    /// Without the fix the target waits ~30s (the retry-sleep budget) and
+    /// surfaces `Wedged`; with the fix it returns the payload in well under a
+    /// second.
+    #[test]
+    fn socket_delivery_not_stranded_behind_far_receive_after_deadline() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("socket-race");
+
+        // The target parks in a long `receive ... after`. A `{tcp, _, D}`
+        // delivery must wake it; the 60s `after` is the far-off deadline the
+        // buggy sleep would otherwise wait on.
+        compile(
+            &erlc,
+            &dir,
+            "boot_socket_race",
+            "-module(boot_socket_race).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 receive\n\
+                     {tcp, _S, D} -> {ok, D}\n\
+                 after 60000 -> timeout\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_socket_race");
+        sched.register_module(Arc::new(module.clone()));
+
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+        let target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Arm an active:once socket owned by the target. The channel is fed
+        // from a background thread after a short delay so the target parks in
+        // `receive ... after 60000` first -- exercising the deadline-sleep
+        // block rather than finding the message already buffered on slot 0.
+        let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"race_sock").expect("atom"));
+        let (tx, rx) = channel();
+        let reg = sched.socket_delivery_registry();
+        let owner = TermPid::new(target.clone());
+        let id = reg.register(owner.clone(), socket_term, SocketKind::Tcp);
+        reg.arm(id, ActiveMode::Once, owner, Some(rx));
+
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(SocketMessage::Data(b"woke_up".to_vec()));
+        });
+
+        let start = Instant::now();
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET);
+        let elapsed = start.elapsed();
+        feeder.join().expect("feeder thread");
+
+        match outcome {
+            DriveOutcome::Returned(value) => match value.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
+                    assert!(
+                        matches!(elems[1].view(), ReprView::Binary(b) if b == b"woke_up"),
+                        "payload binary must round-trip through the socket delivery, got {:?}",
+                        elems[1]
+                    );
+                }
+                other => panic!("expected {{ok, <<\"woke_up\">>}}, got {other:?}"),
+            },
+            DriveOutcome::Wedged(snapshot) => panic!(
+                "socket delivery stranded behind the far `receive ... after` deadline \
+                 (the race regressed): drive wedged with snapshot:\n{snapshot}"
+            ),
+            DriveOutcome::Abnormal(_)
+            | DriveOutcome::Crashed(_)
+            | DriveOutcome::BudgetExceeded
+            | DriveOutcome::SpawnLoop { .. }
+            | DriveOutcome::HaltRequested(_) => {
+                panic!("socket delivery must wake the parked target to a normal return")
+            }
+        }
+
+        // The whole drive must complete promptly -- the 10 ms poll cap means
+        // delivery latency is bounded by one poll interval plus the 50 ms feeder
+        // delay, never the 60s `after`. A generous 5s ceiling still fails loud
+        // if the buggy full-deadline sleep regresses.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "socket payload was stranded behind the far `receive ... after` deadline: \
+             drive took {elapsed:?} (expected well under 5s)"
+        );
+
+        reg.deregister(id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

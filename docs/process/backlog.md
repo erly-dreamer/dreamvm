@@ -1202,18 +1202,6 @@ direction already settled.
 
 ### Critical (corrupts running processes / production paths)
 
-- **`sched::boot_executor::drive_until_exit` async-delivery race.**
-  (`crates/dreamvm-sched/src/controllers/boot_executor.rs` ~521-531, the
-  `RunResult::Drained` -> `next_timer_deadline` sleep.) When no process is
-  `TrapWaiting` but a socket delivery is in flight, the loop sleeps all the
-  way to the nearest `receive ... after` deadline without re-draining the
-  socket-delivery registry -- so a `{tcp,...}`/`{ssl,...}` payload pushed by
-  a reader task during the sleep is not delivered until a far-off timer
-  fires. Affects the **production boot path** and leaves the six `tcp_*`
-  probes latently flaky (one was stabilized in-test this session). FIX: cap
-  the sleep to a small poll interval when
-  `scheduler.socket_delivery_registry().registration_count() > 0`.
-
 ### BEAM-compat divergences (v0.6-IN)
 
 - **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.**

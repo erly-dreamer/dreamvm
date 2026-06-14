@@ -1220,6 +1220,24 @@ reduction-accounting cluster (see the K3 deferral below).
   the recorded numeric id by scanning `iter_pids` (no by-id index at v0.4).
   Covered by `dreamvm-sched/tests/async_io_delivery.rs`.
 
+  - **Boot-executor socket-poll cap.** `controllers/boot_executor::drive_until_exit`
+    has its own drive loop (it predates and parallels `Scheduler::run`/`run_entry`).
+    On `RunResult::Drained` with no `TrapWaiting` process but a pending
+    `receive ... after` timer, it sleeps to the nearest timer deadline so the
+    next `run_one` can `expire_timers`. That sleep stranded an in-flight socket
+    payload: a `{tcp|ssl, ...}` delivery registered between the drain and a
+    far-off `after` deadline was not redelivered until the timer fired (the
+    Audit-round-2 boot-executor async-delivery race; the production boot path).
+    The fix caps the nap to `SOCKET_POLL_INTERVAL_MS` (10 ms, matching the
+    `park_for_io(10)` idle-poll idiom) **only when**
+    `socket_delivery_registry().registration_count() > 0`, so the registry is
+    re-drained promptly; with no registrations the full deadline sleep is
+    preserved (the common idle case never busy-polls). Regression test:
+    `boot_executor::tests::socket_delivery_not_stranded_behind_far_receive_after_deadline`
+    (real `.beam` target parked in `receive ... after 60000`; a background-thread
+    socket feed must wake it in well under 5 s, not at the 30 s retry-sleep
+    budget).
+
 - **Blocking-I/O BIF trap/resume (K1).** `run_one` gains an
   `InterpError::Trapped { resume_ip }` arm: a process that called a blocking
   I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`) is parked in the **distinct
