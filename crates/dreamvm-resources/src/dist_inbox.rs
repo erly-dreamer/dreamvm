@@ -262,6 +262,18 @@ pub enum DistEvent {
     NodeUp {
         /// The node name that came up.
         node: String,
+        /// The per-peer distribution connection id, when known.
+        ///
+        /// OTP's `monitor_nodes` MAP subscribers receive a `connection_id`
+        /// key in the nodeup Info map (`#{connection_id => CId, ...}`); the
+        /// emulator sources it from `dep->connection_id`
+        /// (`dist.c::send_nodes_mon_msgs`). DREAM threads the node
+        /// coordinator's per-peer `connection_id` through here so the
+        /// scheduler drain can populate that key. `None` maps to OTP's
+        /// `am_undefined` (the emulator uses `~0` -> `undefined` when no
+        /// connection id is available), which keeps the test producers and
+        /// host-runtime synthetic events honest.
+        connection_id: Option<u64>,
     },
     /// A `DOP_GROUP_LEADER` control message: set a local process's group leader.
     ///

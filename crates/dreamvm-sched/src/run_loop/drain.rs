@@ -1802,8 +1802,16 @@ impl Scheduler {
                 //
                 // OTP citation: `net_kernel.erl::mark_nodeup_send` fans
                 // `{nodeup, Node, Info}` to each monitor_nodes/2 subscriber.
-                DistEvent::NodeUp { node } => {
-                    apply_nodeup_to_subscribers(&node, &mut self.table, &self.env.atom_table);
+                DistEvent::NodeUp {
+                    node,
+                    connection_id,
+                } => {
+                    apply_nodeup_to_subscribers(
+                        &node,
+                        connection_id,
+                        &mut self.table,
+                        &self.env.atom_table,
+                    );
                     // ADR 0015 C11: also forward the event into the net_kernel
                     // host's mailbox (additive; a no-op when no host is
                     // registered).

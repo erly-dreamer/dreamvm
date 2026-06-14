@@ -1787,8 +1787,11 @@ pub fn apply_events_to_table(
 
             // NodeUp -- deliver {nodeup, Node} to monitor_nodes subscribers.
             // Mirrors Scheduler::apply_dist_events NodeUp arm (chunk 3b).
-            DistEvent::NodeUp { node } => {
-                deliver_nodeup(node.as_str(), table, atom_table);
+            DistEvent::NodeUp {
+                node,
+                connection_id,
+            } => {
+                deliver_nodeup(node.as_str(), connection_id, table, atom_table);
             }
 
             // NodeDown -- synthesize EXIT/DOWN signals and {nodedown, Node}.
@@ -1935,33 +1938,58 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
 // NodeUp / NodeDown delivery helpers (used by apply_events_to_table chunk 3b)
 // ---------------------------------------------------------------------------
 
-/// Deliver `{nodeup, Node}` / `{nodeup, Node, [{node_type, visible}]}` to
-/// every process with `monitor_nodes_count > 0`.
+/// Deliver `{nodeup, Node}` / `{nodeup, Node, Info}` to every process with
+/// `monitor_nodes_count > 0`, honouring the three subscriber shapes (bare,
+/// legacy LIST-info, and MAP-info).
 ///
 /// Called from [`apply_events_to_table`] for `DistEvent::NodeUp` events.
-/// Mirrors the scheduler's `apply_nodeup_to_subscribers`; placed here so
-/// `apply_events_to_table` callers (tests, DistClient/DistServer legacy path)
-/// get the same delivery as the scheduler-drain path.
+/// Mirrors the scheduler's `apply_nodeup_to_subscribers` (kept in sync so the
+/// single-peer `DistClient` path delivers the same shapes as the sched-drain
+/// path) -- including the MAP-info shape `{nodeup, Node, #{connection_id =>
+/// CId, node_type => visible}}` that OTP 29's `global_name_server` requires
+/// (`global.erl:1433`).
 ///
-/// OTP citation: `lib/kernel/src/net_kernel.erl::mark_nodeup_send`.
-fn deliver_nodeup(node: &str, table: &mut ProcessTable, atom_table: &Arc<AtomTable>) {
-    let (Ok(nodeup_idx), Ok(node_type_idx), Ok(visible_idx), Ok(node_atom_idx)) = (
+/// OTP citation: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
+/// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`.
+fn deliver_nodeup(
+    node: &str,
+    connection_id: Option<u64>,
+    table: &mut ProcessTable,
+    atom_table: &Arc<AtomTable>,
+) {
+    let (
+        Ok(nodeup_idx),
+        Ok(node_type_idx),
+        Ok(visible_idx),
+        Ok(connection_id_idx),
+        Ok(undefined_idx),
+        Ok(node_atom_idx),
+    ) = (
         atom_table.intern("nodeup"),
         atom_table.intern("node_type"),
         atom_table.intern("visible"),
+        atom_table.intern("connection_id"),
+        atom_table.intern("undefined"),
         atom_table.intern(node),
-    ) else {
+    )
+    else {
         return;
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32)> = table
+    let conn_id_term = match connection_id {
+        Some(id) => Term::from(id as i64),
+        None => Term::atom_indexed(undefined_idx.clone()),
+    };
+
+    let subscribers: Vec<(ErlPid, u32, u32, u32)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
                 let total = p.flags.monitor_nodes_count;
                 let with_info = p.flags.monitor_nodes_with_info_count;
+                let with_map = p.flags.monitor_nodes_with_map_info_count;
                 if total > 0 {
-                    Some((pid, total, with_info))
+                    Some((pid, total, with_info, with_map))
                 } else {
                     None
                 }
@@ -1969,9 +1997,28 @@ fn deliver_nodeup(node: &str, table: &mut ProcessTable, atom_table: &Arc<AtomTab
         })
         .collect();
 
-    for (pid, total, with_info) in subscribers {
+    for (pid, total, with_info, with_map) in subscribers {
         let bare_count = total.saturating_sub(with_info);
-        for _ in 0..with_info {
+        let list_info_count = with_info.saturating_sub(with_map);
+        for _ in 0..with_map {
+            let info_map = Term::map_from_pairs(vec![
+                (
+                    Term::atom_indexed(connection_id_idx.clone()),
+                    conn_id_term.clone(),
+                ),
+                (
+                    Term::atom_indexed(node_type_idx.clone()),
+                    Term::atom_indexed(visible_idx.clone()),
+                ),
+            ]);
+            let msg = Term::tuple(vec![
+                Term::atom_indexed(nodeup_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
+                info_map,
+            ]);
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..list_info_count {
             let info_list = Term::cons(
                 Term::tuple(vec![
                     Term::atom_indexed(node_type_idx.clone()),
@@ -2088,11 +2135,24 @@ fn deliver_nodedown_subscribers(
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
-    let (Ok(nodedown_idx), Ok(node_atom_idx), Ok(nodedown_reason_idx)) = (
+    let (
+        Ok(nodedown_idx),
+        Ok(node_atom_idx),
+        Ok(nodedown_reason_idx),
+        Ok(node_type_idx),
+        Ok(visible_idx),
+        Ok(connection_id_idx),
+        Ok(undefined_idx),
+    ) = (
         atom_table.intern("nodedown"),
         atom_table.intern(node),
         atom_table.intern("nodedown_reason"),
-    ) else {
+        atom_table.intern("node_type"),
+        atom_table.intern("visible"),
+        atom_table.intern("connection_id"),
+        atom_table.intern("undefined"),
+    )
+    else {
         return;
     };
     let reason_name = match cause {
@@ -2106,15 +2166,16 @@ fn deliver_nodedown_subscribers(
         return;
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32, u32)> = table
+    let subscribers: Vec<(ErlPid, u32, u32, u32, u32)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
                 let total = p.flags.monitor_nodes_count;
                 let with_info = p.flags.monitor_nodes_with_info_count;
                 let with_reason = p.flags.monitor_nodes_with_reason_count;
+                let with_map = p.flags.monitor_nodes_with_map_info_count;
                 if total > 0 {
-                    Some((pid, total, with_info, with_reason))
+                    Some((pid, total, with_info, with_reason, with_map))
                 } else {
                     None
                 }
@@ -2122,32 +2183,67 @@ fn deliver_nodedown_subscribers(
         })
         .collect();
 
-    for (pid, total, with_info, with_reason) in subscribers {
-        let bare_count = total.saturating_sub(with_info);
-        let info_no_reason_count = with_info.saturating_sub(with_reason);
-
-        for _ in 0..with_reason {
-            let info_list = Term::cons(
+    let build_list_info = |reason: bool| -> Term {
+        if reason {
+            Term::cons(
                 Term::tuple(vec![
                     Term::atom_indexed(nodedown_reason_idx.clone()),
                     Term::atom_indexed(reason_atom_idx.clone()),
                 ]),
                 Term::nil(),
-            );
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodedown_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-                info_list,
-            ]);
-            table.deliver_external(&pid, msg);
+            )
+        } else {
+            Term::nil()
         }
-        for _ in 0..info_no_reason_count {
+    };
+    let build_map_info = |reason: bool| -> Term {
+        let mut pairs = vec![
+            (
+                Term::atom_indexed(connection_id_idx.clone()),
+                Term::atom_indexed(undefined_idx.clone()),
+            ),
+            (
+                Term::atom_indexed(node_type_idx.clone()),
+                Term::atom_indexed(visible_idx.clone()),
+            ),
+        ];
+        if reason {
+            pairs.push((
+                Term::atom_indexed(nodedown_reason_idx.clone()),
+                Term::atom_indexed(reason_atom_idx.clone()),
+            ));
+        }
+        Term::map_from_pairs(pairs)
+    };
+
+    for (pid, total, with_info, with_reason, with_map) in subscribers {
+        let bare_count = total.saturating_sub(with_info);
+        let list_count = with_info.saturating_sub(with_map);
+        let list_with_reason = with_reason.min(list_count);
+        let list_no_reason = list_count.saturating_sub(list_with_reason);
+        let map_with_reason = with_reason.saturating_sub(list_with_reason).min(with_map);
+        let map_no_reason = with_map.saturating_sub(map_with_reason);
+
+        let mut emit = |info: Term, pid: &ErlPid| {
             let msg = Term::tuple(vec![
                 Term::atom_indexed(nodedown_idx.clone()),
                 Term::atom_indexed(node_atom_idx.clone()),
-                Term::nil(),
+                info,
             ]);
-            table.deliver_external(&pid, msg);
+            table.deliver_external(pid, msg);
+        };
+
+        for _ in 0..map_with_reason {
+            emit(build_map_info(true), &pid);
+        }
+        for _ in 0..map_no_reason {
+            emit(build_map_info(false), &pid);
+        }
+        for _ in 0..list_with_reason {
+            emit(build_list_info(true), &pid);
+        }
+        for _ in 0..list_no_reason {
+            emit(build_list_info(false), &pid);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![

@@ -3801,57 +3801,81 @@ fn bif_process_flag(
     } else if let ReprView::Tuple(elems) = flag.view() {
         // Tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
         //
-        // `net_kernel:monitor_nodes/2` calls
+        // `net_kernel:monitor_nodes/2` normalises BOTH the list option form
+        // and the map option form into a single `MapOpts` map, then calls
         //   `process_flag({monitor_nodes, MapOpts}, Flag)`
-        // and asserts `true = is_integer(Result)`.  In C BEAM this is a
-        // kernel primitive that returns the previous subscription count as an
-        // integer.
+        // asserting `true = is_integer(Result)`. The previous subscription
+        // count is returned as an integer.
         //
-        // Iter 46 returned a hardcoded `0` without actually incrementing the
-        // counter; that satisfied the `is_integer` guard but lied to OTP's
-        // `global` / `global_group` (both call `net_kernel:monitor_nodes(
-        // true, #{connection_id => true})` in their gen_server init) that
-        // they were subscribed. The substrate this session built --
-        // `DreamNode::drain_pending_nodeups` -- delivers `{nodeup, Node}` to
-        // every process with `monitor_nodes_count > 0`; the tuple-form path
-        // was bypassing the counter so global's cross-node name registry
-        // sync silently never fired.
+        // The MapOpts payload selects WHICH shape of nodeup/nodedown Info
+        // OTP sends. Two axes matter:
         //
-        // Fix: treat the tuple form as the bare-atom form for subscription
-        // counting. The MapOpts payload (`#{connection_id => true,
-        // nodedown_reason => true, node_type => visible | hidden}`) selects
-        // *which* shape of nodeup/nodedown message OTP sends. DREAM's drain
-        // emits the plain 2-tuple form today; the per-option payload shapes
-        // (3-tuple with InfoList, node_type filter) are deferred until
-        // global_group or a real consumer needs them.
+        //   * LIST vs MAP shape. `monitor_nodes/2` injects a `list => true`
+        //     key when the caller passed the legacy LIST option form; the
+        //     emulator then emits the legacy proplist Info
+        //     `[{node_type, visible}, ...]`. When the caller passed the MAP
+        //     form there is NO `list` key, the emulator sets
+        //     `ERTS_NODES_MON_OPT_INFO_MAP`, and emits a flat-map Info
+        //     `#{connection_id => CId, node_type => visible}`.
         //
-        // OTP source: `erts/emulator/beam/bif.c::process_flag_2`
-        // `am_monitor_nodes` arm; `lib/kernel/src/net_kernel.erl::
-        // monitor_nodes/2`.
-        if elems.len() == 2 {
+        //   * `nodedown_reason => true` adds `{nodedown_reason, Reason}` (or
+        //     the `nodedown_reason => Reason` map key) to the nodedown Info.
+        //
+        // This distinction is load-bearing for `global` / `global_group`:
+        // OTP 29's `global_name_server` subscribes with the MAP form
+        // (`net_kernel:monitor_nodes(true, #{connection_id => true})`) and
+        // its nodeup `handle_info` clauses match `{nodeup, Node,
+        // #{connection_id := CId}}` (`global.erl:1433`). A legacy proplist
+        // Info matches NONE of those clauses -> global logs the message as
+        // unexpected and its cross-node name registry never converges. The
+        // earlier code emitted only the proplist for every info-style
+        // subscriber, so this comment's predecessor ("a minimal
+        // [{node_type, visible}] info list is enough for global") was wrong
+        // for OTP 29.
+        //
+        // OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
+        // (the `MapOpts` normalisation + the `list => true` marker);
+        // `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
+        // (`ERTS_NODES_MON_OPT_INFO_MAP` / `ERTS_NODES_MON_OPT_CONN_ID` /
+        // `ERTS_NODES_MON_OPT_DOWN_REASON`); `lib/kernel/src/global.erl:1433`.
+        if elems.len() == 2 && is_atom_named(&elems[0], "monitor_nodes") {
+            let opts = &elems[1];
+            // The MAP form has no `list` key; the LIST form is marked with
+            // `list => true`. Absence of the marker => map-shaped Info.
+            let wants_map_info = !monitor_nodes_opt_present(opts, "list");
+            let wants_reason = monitor_nodes_opt_present(opts, "nodedown_reason");
             let prev_count = proc.flags.monitor_nodes_count;
-            // The tuple form (`{monitor_nodes, MapOpts}`) is OTP's
-            // option-bearing subscription surface. Track the
-            // info-style count separately so the nodeup/nodedown
-            // drain knows to emit a 3-tuple `{nodeup, Node, InfoList}`
-            // for these subscribers rather than the bare 2-tuple.
-            // The MapOpts payload itself (connection_id /
-            // nodedown_reason / node_type filter) is not yet plumbed
-            // into the info list -- DREAM emits a minimal
-            // `[{node_type, visible}]` info list, which is enough for
-            // `global` / `global_group`'s pattern-matched
-            // `handle_info({nodeup, _Node, _Info}, ...)` clauses.
             let result = match value.view() {
                 ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
                     proc.flags.monitor_nodes_with_info_count =
                         proc.flags.monitor_nodes_with_info_count.saturating_add(1);
+                    if wants_map_info {
+                        proc.flags.monitor_nodes_with_map_info_count = proc
+                            .flags
+                            .monitor_nodes_with_map_info_count
+                            .saturating_add(1);
+                    }
+                    if wants_reason {
+                        proc.flags.monitor_nodes_with_reason_count =
+                            proc.flags.monitor_nodes_with_reason_count.saturating_add(1);
+                    }
                     Ok(Term::from(prev_count as i64))
                 }
                 ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
                     proc.flags.monitor_nodes_with_info_count =
                         proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
+                    if wants_map_info {
+                        proc.flags.monitor_nodes_with_map_info_count = proc
+                            .flags
+                            .monitor_nodes_with_map_info_count
+                            .saturating_sub(1);
+                    }
+                    if wants_reason {
+                        proc.flags.monitor_nodes_with_reason_count =
+                            proc.flags.monitor_nodes_with_reason_count.saturating_sub(1);
+                    }
                     Ok(Term::from(prev_count as i64))
                 }
                 _ => Err(Exception::badarg_no_interner()),
@@ -3881,6 +3905,27 @@ fn bif_process_flag(
         }
     } else {
         Err(Exception::badarg_no_interner())
+    }
+}
+
+/// Returns `true` if the `monitor_nodes` MapOpts map associates the atom-named
+/// key `name` with a truthy value (any value other than the atom `false`).
+///
+/// `net_kernel:monitor_nodes/2` normalises both option forms into a map; the
+/// LIST form is marked with `list => true` and the option keys
+/// (`connection_id`, `node_type`, `nodedown_reason`) carry `true` / a value.
+/// A missing key, or a key explicitly mapped to `false`, counts as absent --
+/// matching the emulator's `ERTS_NODES_MON_OPT_*` bit logic.
+///
+/// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`.
+fn monitor_nodes_opt_present(opts: &Term, name: &str) -> bool {
+    let truthy = |v: &Term| !is_atom_named(v, "false");
+    match opts.view() {
+        ReprView::Map(map) => map.iter().any(|(k, v)| is_atom_named(k, name) && truthy(v)),
+        ReprView::HamtMap(hamt) => hamt
+            .iter()
+            .any(|(k, v)| is_atom_named(k, name) && truthy(v)),
+        _ => false,
     }
 }
 
@@ -14618,6 +14663,64 @@ mod tests {
         assert!(
             foldl_at < loop_at,
             "newer frame must precede older:\n{dump}"
+        );
+    }
+
+    /// `process_flag({monitor_nodes, MapOpts}, true)` must record the Info
+    /// SHAPE the subscriber asked for. `net_kernel:monitor_nodes/2` normalises
+    /// both option forms into a `MapOpts` map and injects a `list => true`
+    /// marker for the LEGACY list form; the MAP form has no `list` key.
+    ///
+    /// The MAP form (`#{connection_id => true}`, which OTP 29's
+    /// `global_name_server` uses) must bump `monitor_nodes_with_map_info_count`
+    /// so the drain emits the map-shaped nodeup Info global requires; the LIST
+    /// form must NOT, so legacy subscribers keep the proplist shape.
+    ///
+    /// OTP: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`.
+    #[test]
+    fn monitor_nodes_tuple_form_tracks_map_vs_list_shape() {
+        let mut table = make_table();
+
+        let monitor_nodes = table.atom_table().intern("monitor_nodes").unwrap();
+        let connection_id = table.atom_table().intern("connection_id").unwrap();
+        let list_key = table.atom_table().intern("list").unwrap();
+        let true_idx = table.atom_table().intern("true").unwrap();
+        let true_atom = Term::atom_indexed(true_idx);
+
+        // --- MAP subscriber: {monitor_nodes, #{connection_id => true}}. ---
+        let map_pid = Pid::new(table.spawn(SpawnOpts::default()));
+        let map_opts = Term::map_from_pairs(vec![(
+            Term::atom_indexed(connection_id.clone()),
+            true_atom.clone(),
+        )]);
+        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), map_opts]);
+        let res = bif_process_flag_inner(&map_pid, flag, true_atom.clone(), &mut table);
+        assert!(res.is_ok(), "map-form monitor_nodes must succeed");
+        let flags = &table.get(map_pid.inner()).unwrap().flags;
+        assert_eq!(flags.monitor_nodes_count, 1);
+        assert_eq!(flags.monitor_nodes_with_info_count, 1);
+        assert_eq!(
+            flags.monitor_nodes_with_map_info_count, 1,
+            "map-form subscriber must request MAP-shaped Info"
+        );
+
+        // --- LIST subscriber: {monitor_nodes, #{list => true,
+        //     connection_id => true}} (how net_kernel normalises the legacy
+        //     list option `[connection_id]`). ---
+        let list_pid = Pid::new(table.spawn(SpawnOpts::default()));
+        let list_opts = Term::map_from_pairs(vec![
+            (Term::atom_indexed(list_key.clone()), true_atom.clone()),
+            (Term::atom_indexed(connection_id.clone()), true_atom.clone()),
+        ]);
+        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), list_opts]);
+        let res = bif_process_flag_inner(&list_pid, flag, true_atom.clone(), &mut table);
+        assert!(res.is_ok(), "list-form monitor_nodes must succeed");
+        let flags = &table.get(list_pid.inner()).unwrap().flags;
+        assert_eq!(flags.monitor_nodes_count, 1);
+        assert_eq!(flags.monitor_nodes_with_info_count, 1);
+        assert_eq!(
+            flags.monitor_nodes_with_map_info_count, 0,
+            "list-form subscriber must NOT request MAP-shaped Info"
         );
     }
 }

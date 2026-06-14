@@ -218,6 +218,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // --- Leg 2: NodeUp forwards into net_kernel -> {nodeup, peer} to subscriber.
     sched.apply_dist_events(vec![DistEvent::NodeUp {
         node: PEER.to_string(),
+        connection_id: None,
     }]);
     let mut drive_host = {
         // Borrow the host across the poll loop to service the forwarded sentinel.

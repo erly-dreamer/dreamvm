@@ -772,6 +772,20 @@ the surface without grepping the registry.
   (`erts/emulator/beam/dist.c`), i.e. an integer refcount, NOT a
   boolean. The real counter lives on `ProcessFlags.monitor_nodes_count`.
   Source: `src/process.rs`.
+- `erlang:process_flag({monitor_nodes, MapOpts}, Bool)` -- the
+  option-bearing subscription surface `net_kernel:monitor_nodes/2`
+  calls. `monitor_nodes/2` normalises BOTH the legacy list option form
+  and the map option form into a single `MapOpts` map, marking the LIST
+  form with a `list => true` key (`net_kernel.erl::monitor_nodes/2`).
+  The bif distinguishes the two: absence of `list` => MAP-shaped Info
+  (bumps `ProcessFlags.monitor_nodes_with_map_info_count`),
+  `nodedown_reason => true` => the reason association on nodedown
+  (bumps `monitor_nodes_with_reason_count`). The shape flags drive the
+  scheduler's nodeup/nodedown drain: MAP subscribers get
+  `{nodeup, Node, #{connection_id => CId, node_type => visible}}`
+  (required by OTP 29's `global_name_server`, `global.erl:1433`),
+  LIST subscribers keep the proplist. Source: `src/process.rs`
+  (`monitor_nodes_opt_present`).
 
 ### iter 50
 

@@ -700,15 +700,24 @@ byte-identical values.
   single-node `register_name`/`whereis_name` round-trips (see
   `dreamvm-sched/tests/global_smoke.rs`). Remaining blockers for full
   single-node smoke: Chain A AC proper boot needed for auto-start
-  through kernel supervisor. **Multi-node convergence is BROKEN by the
-  nodeup Info-shape mismatch** -- DREAM emits the legacy proplist
-  `{nodeup, Node, [{node_type, visible}]}` but OTP 29's
-  `global_name_server` requires the map Info `#{connection_id := CId}`,
-  so global rejects every nodeup as "unexpected" and the cross-node
-  registry never syncs. Full root cause, deterministic repro, OTP
-  differential, and fix location filed under §7 *Cluster ops smoke ->
-  Sweep results*. Also needs `erlang:system_info(creation)` system_info
-  key (backlogged separately under BIF surface gap-fill).
+  through kernel supervisor. **Multi-node convergence nodeup Info-shape
+  mismatch RESOLVED** -- the nodeup/nodedown drain now emits the
+  map-shaped Info `{nodeup, Node, #{connection_id => CId, node_type =>
+  visible}}` to MAP-option `monitor_nodes` subscribers (which OTP 29's
+  `global_name_server` uses) while keeping the legacy proplist for
+  LIST-option subscribers. `monitor_nodes/2` option parsing distinguishes
+  the two forms via OTP's `list => true` marker; the per-peer
+  `connection_id` is threaded from the node coordinator through
+  `DistEvent::NodeUp`. global's `handle_info({nodeup, Node,
+  #{connection_id := CId}}, ...)` clause now matches, unblocking the
+  cross-node registry sync. Shape proven by failing-first unit tests in
+  `dreamvm-sched` (`apply_node_up_map_subscriber_gets_map_info`) and
+  `dreamvm-bif-erlang` (`monitor_nodes_tuple_form_tracks_map_vs_list_shape`).
+  End-to-end 2-node `register_name`/`whereis_name` convergence not yet
+  exercised in-test (still gated on Chain A AC auto-start of the global
+  supervisor tree); the shape fix removes the protocol-level blocker.
+  Also needs `erlang:system_info(creation)` system_info key (backlogged
+  separately under BIF surface gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -2078,8 +2087,30 @@ WORKING (validated live against real daemons):
   on a remote node via RPC, distributed-app placement / failover /
   takeover. GREEN (R5b/R6).
 
-GAP FILED -- **OTP `global` multi-node registry never converges
-(nodeup Info-shape mismatch).** OTP's `global_name_server` (kernel
+GAP RESOLVED (was: **OTP `global` multi-node registry never converges
+(nodeup Info-shape mismatch)**). FIX LANDED -- the nodeup/nodedown
+drain now distinguishes MAP-option subscribers from legacy LIST-option
+subscribers and emits the map-shaped Info `{nodeup, Node,
+#{connection_id => CId, node_type => visible}}` (symmetric for
+nodedown) that OTP 29's `global_name_server` requires, so global's
+`handle_info({nodeup, Node, #{connection_id := CId}}, ...)` clause now
+matches. Implementation: `monitor_nodes/2` option parsing in
+`dreamvm-bif-erlang/src/process.rs` reads OTP's `list => true` marker
+to set a new `monitor_nodes_with_map_info_count` process flag; the
+per-peer `connection_id` is threaded from the node coordinator
+(`dreamvm-node`) through `DistEvent::NodeUp` into both delivery paths
+(`dreamvm-sched/src/run_loop/helpers.rs::apply_nodeup_to_subscribers`
++ the `dreamvm-distribution/src/router.rs::deliver_nodeup` legacy
+single-peer path). Failing-first shape proofs:
+`apply_node_up_map_subscriber_gets_map_info` (sched) and
+`monitor_nodes_tuple_form_tracks_map_vs_list_shape` (bif-erlang). The
+stale `process.rs` comment claiming the proplist "is enough for global"
+is corrected. End-to-end 2-node `register_name`/`whereis_name`
+convergence is still gated on Chain A AC auto-starting the global
+supervisor tree (separate item), but the protocol-level blocker is
+gone. Original diagnosis retained below for history.
+
+OTP's `global_name_server` (kernel
 11.0.1, `global.erl:800`) subscribes with
 `net_kernel:monitor_nodes(true, #{connection_id => true})` and its
 `handle_info` nodeup clauses (`global.erl:1427,1433`) require EITHER

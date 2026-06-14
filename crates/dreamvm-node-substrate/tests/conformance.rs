@@ -951,6 +951,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     let peer = "n2@127.0.0.1";
     subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
         node: peer.to_string(),
+        connection_id: None,
     }]);
     // Fold the delivered mailbox message into the dist_ac sink (the harness's
     // stand-in for the interpreter's mailbox drain -- the dist_ac `receive`).

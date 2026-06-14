@@ -2530,7 +2530,17 @@ impl DreamNode {
         // entry. Replaces the old `drain_pending_nodeups(&mut ProcessTable)`
         // call in the daemon loop (task #5 chunk 3b).
         while let Some(node_name) = self.pending_nodeups.pop_front() {
-            inbox.push(DistEvent::NodeUp { node: node_name });
+            // Thread the per-peer distribution `connection_id` so the
+            // scheduler's nodeup drain can populate the `connection_id` key
+            // in the Info map delivered to `monitor_nodes` MAP subscribers
+            // (OTP 29's `global_name_server` requires `#{connection_id :=
+            // CId}`). `None` if the peer already left the pool between
+            // queue-time and drain-time -> the drain emits `undefined`.
+            let connection_id = self.pool.get(&node_name).map(|p| p.connection_id);
+            inbox.push(DistEvent::NodeUp {
+                node: node_name,
+                connection_id,
+            });
         }
 
         // Drain peer-restart cleanup payloads: when a peer reconnected with a
@@ -3240,6 +3250,7 @@ mod tests {
         let (tx, rx) = DistInbox::new();
         tx.push(DistEvent::NodeUp {
             node: "dream2@localhost".to_string(),
+            connection_id: None,
         });
 
         let events = rx.drain();

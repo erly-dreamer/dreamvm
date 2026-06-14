@@ -572,6 +572,21 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   subscribers and routing SEND/signal events to the process table.
   NodeUp/NodeDown delivery now flows through this inbox; the former
   `drain_pending_nodeups` path on `DreamNode` is deleted.
+  **`monitor_nodes` Info shapes** (`apply_nodeup_to_subscribers` /
+  `apply_nodedown_subscriber_messages`): three subscriber shapes are
+  honoured to match OTP's emitter (`dist.c::send_nodes_mon_msgs`).
+  Bare subscribers (`monitor_nodes(true)`) get `{nodeup, Node}`;
+  legacy LIST-option subscribers get the proplist `{nodeup, Node,
+  [{node_type, visible}]}`; MAP-option subscribers
+  (`monitor_nodes(true, #{connection_id => true})`, which OTP 29's
+  `global_name_server` uses) get the flat-map `{nodeup, Node,
+  #{connection_id => CId, node_type => visible}}`. The map shape is
+  load-bearing: `global.erl:1433` matches `#{connection_id := CId}`
+  and rejects the proplist, so without it the cross-node `global`
+  registry never converges. The `connection_id` is threaded from the
+  node coordinator's per-peer id via `DistEvent::NodeUp { connection_id
+  }`; nodedown emits `connection_id => undefined` (the connection is
+  already gone, matching the emulator's `~0 -> am_undefined`).
   The `DistEvent::SpawnRequest` arm applies the request via the shared
   `ProcessTable::apply_dist_spawn_request` (the same transport-neutral entry the
   distribution single-peer `apply_events_to_table` path uses) and parks a

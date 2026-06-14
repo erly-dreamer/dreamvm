@@ -529,6 +529,34 @@ pub struct ProcessFlags {
     /// (the `nodedown_reason` option arm of `make_monitor_node_msg/2`).
     pub monitor_nodes_with_reason_count: u32,
 
+    /// Subset of `monitor_nodes_with_info_count` that subscribed via the
+    /// MAP option form (`net_kernel:monitor_nodes(true, #{connection_id =>
+    /// true, ...})`) rather than the legacy LIST form
+    /// (`monitor_nodes(true, [connection_id, ...])`).
+    ///
+    /// OTP normalises both forms into a single `MapOpts` map before calling
+    /// `process_flag({monitor_nodes, MapOpts}, Flag)`; the LIST form is
+    /// distinguished by a `list => true` key the emulator injects
+    /// (`net_kernel.erl::monitor_nodes/2`). The emulator then sets
+    /// `ERTS_NODES_MON_OPT_INFO_MAP` for map subscribers and emits a
+    /// **flat-map** Info term `#{connection_id => CId, node_type =>
+    /// visible}` instead of the legacy proplist `[{node_type, visible}]`
+    /// (`dist.c::send_nodes_mon_msgs`).
+    ///
+    /// This distinction is load-bearing: OTP 29's `global_name_server`
+    /// subscribes with the MAP form and its nodeup `handle_info` clauses
+    /// match `{nodeup, Node, #{connection_id := CId}}`
+    /// (`global.erl:1433`). A proplist Info matches NONE of those clauses,
+    /// so global logs the message as unexpected and its cross-node name
+    /// registry never converges. Tracking the map-form subset lets the
+    /// drain emit the map shape these subscribers require.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
+    /// (the `MapOpts` normalisation + the `list => true` marker);
+    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
+    /// (`ERTS_NODES_MON_OPT_INFO_MAP`); `lib/kernel/src/global.erl:1433`.
+    pub monitor_nodes_with_map_info_count: u32,
+
     /// `process_flag(error_handler, Module)` -- the module to call when an
     /// undefined function is invoked on this process.
     ///
@@ -928,6 +956,7 @@ impl Default for ProcessFlags {
             monitor_nodes_count: 0,
             monitor_nodes_with_info_count: 0,
             monitor_nodes_with_reason_count: 0,
+            monitor_nodes_with_map_info_count: 0,
             trace_flags: 0,
             tracer: None,
             error_handler: None,

@@ -4138,6 +4138,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             node: "peer@host".to_string(),
+            connection_id: None,
         }]);
 
         // The subscriber must have received {nodeup, <<"peer@host">>} in its
@@ -4165,6 +4166,136 @@ mod tests {
                 );
             }
             other => panic!("expected {{nodeup, Node}} 2-tuple; got {other:?}"),
+        }
+    }
+
+    /// A `monitor_nodes` MAP-option subscriber
+    /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`, which is
+    /// what OTP 29's `global_name_server` uses) must receive a MAP-shaped
+    /// nodeup Info `{nodeup, Node, #{connection_id => CId, node_type =>
+    /// visible}}`, while a legacy LIST-option subscriber must still receive
+    /// the proplist `{nodeup, Node, [{node_type, visible}]}`.
+    ///
+    /// This is the global-convergence shape proof. Before the fix, BOTH
+    /// info-style subscribers received the proplist; `global.erl:1433` matches
+    /// `{nodeup, Node, #{connection_id := CId}}` and rejects the proplist, so
+    /// the cross-node name registry never synced. The connection_id value is
+    /// threaded from `DistEvent::NodeUp { connection_id }`.
+    ///
+    /// OTP: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
+    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`;
+    /// `lib/kernel/src/global.erl:1433`.
+    #[test]
+    fn apply_node_up_map_subscriber_gets_map_info() {
+        use dreamvm_process::SpawnOpts;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // MAP-option subscriber: with_info=1, with_map=1 (the global shape).
+        let map_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let flags = &mut sched.process_table_mut().get_mut(&map_sub).unwrap().flags;
+            flags.monitor_nodes_count = 1;
+            flags.monitor_nodes_with_info_count = 1;
+            flags.monitor_nodes_with_map_info_count = 1;
+        }
+
+        // Legacy LIST-option subscriber: with_info=1, with_map=0.
+        let list_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let flags = &mut sched.process_table_mut().get_mut(&list_sub).unwrap().flags;
+            flags.monitor_nodes_count = 1;
+            flags.monitor_nodes_with_info_count = 1;
+        }
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::NodeUp {
+            node: "peer@host".to_string(),
+            connection_id: Some(42),
+        }]);
+
+        let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
+        let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
+        let conn_id_idx = sched.env.atom_table().intern("connection_id").unwrap();
+        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
+        let visible_idx = sched.env.atom_table().intern("visible").unwrap();
+
+        // --- MAP subscriber: {nodeup, peer@host, #{connection_id => 42,
+        //     node_type => visible}}.
+        let map_proc = sched.process_table().get(&map_sub).unwrap();
+        assert_eq!(map_proc.mailbox.len(), 1, "map subscriber gets one nodeup");
+        match map_proc.mailbox.peek_all()[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
+                    "tag must be nodeup"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
+                    "node must be peer@host"
+                );
+                let map = match elems[2].view() {
+                    ReprView::Map(sm) => sm.iter().cloned().collect::<Vec<_>>(),
+                    ReprView::HamtMap(hm) => {
+                        hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    }
+                    other => panic!("map subscriber Info must be a MAP; got {other:?}"),
+                };
+                let conn = map
+                    .iter()
+                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == conn_id_idx))
+                    .map(|(_, v)| v.clone())
+                    .expect("Info map must carry the connection_id key");
+                assert!(
+                    matches!(conn.view(), ReprView::Int(42)),
+                    "connection_id value must be 42; got {conn:?}"
+                );
+                let node_type = map
+                    .iter()
+                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
+                    .map(|(_, v)| v.clone())
+                    .expect("Info map must carry the node_type key");
+                assert!(
+                    matches!(node_type.view(), ReprView::Atom(idx) if *idx == visible_idx),
+                    "node_type must be visible"
+                );
+            }
+            other => panic!("map subscriber must get a 3-tuple nodeup; got {other:?}"),
+        }
+
+        // --- LIST subscriber: {nodeup, peer@host, [{node_type, visible}]}.
+        let list_proc = sched.process_table().get(&list_sub).unwrap();
+        assert_eq!(
+            list_proc.mailbox.len(),
+            1,
+            "list subscriber gets one nodeup"
+        );
+        match list_proc.mailbox.peek_all()[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => match elems[2].view() {
+                ReprView::Cons(head, tail) => {
+                    assert!(
+                        matches!(tail.view(), ReprView::Nil),
+                        "legacy Info list has exactly one element"
+                    );
+                    match head.view() {
+                        ReprView::Tuple(pair) if pair.len() == 2 => {
+                            assert!(
+                                matches!(pair[0].view(), ReprView::Atom(idx) if *idx == node_type_idx),
+                                "list Info element key must be node_type"
+                            );
+                            assert!(
+                                matches!(pair[1].view(), ReprView::Atom(idx) if *idx == visible_idx),
+                                "list Info element value must be visible"
+                            );
+                        }
+                        other => panic!("list Info element must be a 2-tuple; got {other:?}"),
+                    }
+                }
+                other => panic!("list subscriber Info must be a proper LIST; got {other:?}"),
+            },
+            other => panic!("list subscriber must get a 3-tuple nodeup; got {other:?}"),
         }
     }
 
