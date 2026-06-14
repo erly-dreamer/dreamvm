@@ -62,9 +62,11 @@
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
 //!   shapes (badarg vs function_clause), plus the join/3 arg-validation reasons
 //!   (function_clause / {nolocal, _}) that expose two H1-routed divergences.
-//! - `gen-application-oracle` -- spot-check the committed dreamvm-application
-//!   env oracle against the pinned OTP. Verifies get_env/2-3, set_env, and the
-//!   get_key-vs-get_env distinction.
+//! - `gen-application-oracle` -- PARTIAL regenerator for the committed
+//!   application oracle (in dreamvm/tests/oracles): authors the deterministic
+//!   app-not-loaded / set_env round-trip subset from the pinned OTP; curates the
+//!   state-dependent rest (which_applications, version strings, ENOENT errors).
+//!   The gen-all-oracles sweep runs it in verify-only mode (ADR 0008).
 //! - `gen-logger-oracle`  -- spot-check the committed dreamvm-logging level
 //!   oracle against the pinned OTP via logger:compare_levels/2 + the allow set.
 //! - `gen-distribution-oracle` -- run the committed ETF round-trip suite, the
@@ -263,7 +265,9 @@ fn usage() {
     eprintln!(
         "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
     );
-    eprintln!("  gen-application-oracle  spot-check the application-env oracle against pinned OTP");
+    eprintln!(
+        "  gen-application-oracle  regenerate the application oracle's deterministic subset (verify in gen-all)"
+    );
     eprintln!(
         "  gen-logger-oracle  spot-check the :logger level-dispatch oracle against pinned OTP"
     );

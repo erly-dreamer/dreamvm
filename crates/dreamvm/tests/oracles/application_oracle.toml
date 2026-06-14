@@ -1,0 +1,181 @@
+# Differential oracle for the OTP application-controller surface (application:*).
+#
+# PARTIAL regenerator (ADR 0008 amendment): the deterministic,
+# environment-independent subset (the `otp_expr` entries) is authored from the
+# pinned OTP by `cargo xtask gen-application-oracle`; the rest are
+# `curated = true` with a concrete `curated_reason` (genuinely non-driveable
+# through a headless `application:` expression because they depend on which
+# applications a node has loaded/started, on a version string that drifts, or
+# on a platform-specific filesystem error -- see each entry + the module doc in
+# crates/xtask/src/oracle/application.rs).
+#
+# Why a PARTIAL (and not a full) regenerator: `application:` is stateful. Most
+# observable answers (which_applications/0, loaded_applications/0, started-state
+# queries, version strings) depend on the node's live application state, which
+# differs between a fresh OTP node and a DREAM boot and drifts over time. Those
+# entries CANNOT be authored from a per-entry headless OTP expression without
+# fabricating determinism -- they stay curated.
+#
+# What IS deterministic and projectable: the "app-not-loaded / not-started"
+# paths and self-contained set_env round-trips. Given a running application
+# controller (which owns `ac_tab`), the *result values* of these calls are
+# fully determined by the call arguments, not by node state. Both OTP and DREAM
+# (via the real `application_controller.beam` gen_server -- ADR 0012) answer
+# identically. The consuming test boots the real OTP AC and drives the same
+# BEAM-observable calls against DREAM's interpreter (no mocks).
+#
+# Values verified against OTP 29.0.1 per ADR 0008.
+#
+# OTP citations:
+# - application.erl::get_env/2,3 (lines 918-933): pure BEAM stubs delegating to
+#   application_controller:get_env/2,3.
+# - application_controller.erl::get_env/2 (line 355):
+#   ets:lookup_element(ac_tab, {env,App,Key}, 2, make_ref()) -- absent key's
+#   make_ref() sentinel maps to the atom `undefined`.
+# - application_controller.erl::get_env/3 (lines 360-361):
+#   ets:lookup_element(ac_tab, {env,App,Key}, 2, Default) -- absent key returns
+#   the caller's Default verbatim.
+# - application.erl::get_key/2, get_all_key/1: absent app -> undefined.
+# - application.erl::get_all_env/1: absent app -> [].
+# - application.erl::set_env/3 -> application_controller:set_env/3: writes
+#   {{env,App,Key},Val} into ac_tab; a subsequent get_env reads it back.
+# - application.erl::stop/1 -> application_controller:stop_application/1:
+#   {error, {not_started, App}} for an application that is not running.
+# - application.erl::get_application/1: undefined for a process not belonging to
+#   any application.
+# - application.erl::which_applications/0, loaded_applications/0: snapshot of the
+#   node's running / loaded set (state-dependent -- curated).
+
+[provenance]
+otp_version = "29.0.1"
+generated_by = "partial-regenerator"
+note = "application: app-not-loaded / set_env round-trip subset authored from OTP 29.0.1; state-dependent entries curated"
+
+# ---------------------------------------------------------------------------
+# Driveable subset (otp_expr; authored from OTP)
+#
+# Each projects a deterministic, environment-independent scalar: the result is
+# fixed by the call arguments alone (the absent-app paths, and self-contained
+# set_env round-trips whose value the expression supplies). The consuming test
+# boots the real OTP AC and runs the BEAM-observable equivalent against DREAM.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "get_env2_absent_key_is_undefined"
+description = "application:get_env/2 on an absent app/key returns the atom undefined (make_ref() sentinel path)"
+oracle_tag = "get_env2_absent"
+otp_expr = "application:get_env(no_such_app_qqq, no_such_key)"
+expected_value = "undefined"
+
+[[entries]]
+name = "get_env3_absent_key_echoes_default"
+description = "application:get_env/3 on an absent app/key returns the caller's Default verbatim"
+oracle_tag = "get_env3_absent"
+otp_expr = "application:get_env(no_such_app_qqq, no_such_key, my_default_42)"
+expected_value = "my_default_42"
+
+[[entries]]
+name = "set_env_then_get_env2_round_trips"
+description = "application:set_env/3 then application:get_env/2 reads the value back as {ok, Val} (self-contained round-trip; value supplied by the expression)"
+oracle_tag = "set_env_round_trip"
+otp_expr = "ok = application:set_env(oracle_probe_app, k_present, val_present), application:get_env(oracle_probe_app, k_present)"
+expected_value = "{ok,val_present}"
+
+[[entries]]
+name = "get_env3_present_key_ignores_default"
+description = "application:get_env/3 on a present key returns the stored value, ignoring the Default"
+oracle_tag = "get_env3_present"
+otp_expr = "ok = application:set_env(oracle_probe_app, k_present, val_present), application:get_env(oracle_probe_app, k_present, ignored_default)"
+expected_value = "val_present"
+
+[[entries]]
+name = "get_all_env_after_set_lists_pair"
+description = "application:get_all_env/1 after a single set_env returns the [{Key,Val}] proplist"
+oracle_tag = "get_all_env_after_set"
+otp_expr = "ok = application:set_env(oracle_probe_app, k_present, val_present), application:get_all_env(oracle_probe_app)"
+expected_value = "[{k_present,val_present}]"
+
+[[entries]]
+name = "get_key_absent_app_is_undefined"
+description = "application:get_key/2 on an unloaded app returns undefined"
+oracle_tag = "get_key_absent"
+otp_expr = "application:get_key(no_such_app_qqq, vsn)"
+expected_value = "undefined"
+
+[[entries]]
+name = "get_all_key_absent_app_is_undefined"
+description = "application:get_all_key/1 on an unloaded app returns undefined"
+oracle_tag = "get_all_key_absent"
+otp_expr = "application:get_all_key(no_such_app_qqq)"
+expected_value = "undefined"
+
+[[entries]]
+name = "get_all_env_absent_app_is_empty"
+description = "application:get_all_env/1 on an unloaded app returns the empty list"
+oracle_tag = "get_all_env_absent"
+otp_expr = "application:get_all_env(no_such_app_qqq)"
+expected_value = "[]"
+
+[[entries]]
+name = "stop_unstarted_app_is_not_started_error"
+description = "application:stop/1 on an app that is not running returns {error, {not_started, App}}"
+oracle_tag = "stop_unstarted"
+otp_expr = "application:stop(no_such_app_qqq)"
+expected_value = "{error,{not_started,no_such_app_qqq}}"
+
+[[entries]]
+name = "get_application_unowned_process_is_undefined"
+description = "application:get_application/1 on a process not belonging to any application returns undefined"
+oracle_tag = "get_application_unowned"
+otp_expr = "application:get_application(self())"
+expected_value = "undefined"
+
+# ---------------------------------------------------------------------------
+# Curated entries (state-dependent / drift; read through verbatim)
+#
+# These cannot be authored from a per-entry headless OTP expression without
+# fabricating determinism: they depend on which applications the node has
+# loaded/started, on a version string that bumps with OTP, or on a
+# platform-specific filesystem error string. Verified manually against the
+# cited OTP source.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "which_applications_is_state_dependent_list"
+description = "application:which_applications/0 returns [{App,Desc,Vsn}] for the RUNNING set"
+oracle_tag = "which_applications"
+curated = true
+curated_reason = "application.erl::which_applications/0 snapshots the node's running application set; that set differs between a fresh OTP node and a DREAM boot and changes over time, so no headless expression yields a reproducible value. Shape only: a list of {atom, string, string} 3-tuples."
+expected_value = "list_of_app_desc_vsn_tuples"
+
+[[entries]]
+name = "loaded_applications_is_state_dependent_list"
+description = "application:loaded_applications/0 returns [{App,Desc,Vsn}] for the LOADED set"
+oracle_tag = "loaded_applications"
+curated = true
+curated_reason = "application.erl::loaded_applications/0 snapshots the node's loaded application set; same state-dependence + drift as which_applications/0. Shape only: a list of {atom, string, string} 3-tuples."
+expected_value = "list_of_app_desc_vsn_tuples"
+
+[[entries]]
+name = "get_key_kernel_vsn_is_version_string"
+description = "application:get_key(kernel, vsn) returns {ok, VsnString} for the loaded kernel app"
+oracle_tag = "get_key_kernel_vsn"
+curated = true
+curated_reason = "application.erl::get_key/2 on kernel returns {ok, Vsn} where Vsn is kernel's version string; that string bumps with every OTP release, so authoring the literal would rot on the next OTP pin. Shape only: {ok, NonEmptyString}."
+expected_value = "{ok,version_string}"
+
+[[entries]]
+name = "start_missing_app_is_filesystem_error"
+description = "application:start/1 on an app with no .app file fails with a load error embedding a filesystem message"
+oracle_tag = "start_missing"
+curated = true
+curated_reason = "application.erl::start/1 -> ensure_loaded fails with {error, {\"no such file or directory\", \"App.app\"}}; the inner string is the platform's strerror text for ENOENT and is not portable. Shape only: {error, {LoadFailureString, AppDotApp}}."
+expected_value = "{error,{enoent_string,app_dot_app}}"
+
+[[entries]]
+name = "ensure_all_started_missing_app_is_filesystem_error"
+description = "application:ensure_all_started/1 on a missing app fails with a load error embedding a filesystem message"
+oracle_tag = "ensure_all_started_missing"
+curated = true
+curated_reason = "application.erl::ensure_all_started/1 surfaces the same ENOENT load failure as start/1, wrapped as {error, {App, {LoadFailureString, AppDotApp}}}; the inner strerror text is platform-specific. Shape only."
+expected_value = "{error,{app,{enoent_string,app_dot_app}}}"

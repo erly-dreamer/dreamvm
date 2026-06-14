@@ -1609,8 +1609,41 @@ direction already settled.
     `remove_old` legs). Byte-stable (two runs identical);
     `verify_code_server_oracle` wired into `gen-all-oracles` in verify-only
     mode (19/19 entries dispatch; 3 OTP-authored + 16 curated).
-  - REMAINING (genuinely-entangled spot-check by design): pg, application,
-    logger. Specific entanglement reasons documented in
+  - RESOLVED (application, PARTIAL regenerator): `gen-application-oracle` was
+    an inline spot-check that asserted shapes against a phantom oracle path
+    (`crates/dreamvm-application/tests/oracles/application_env_oracle.toml` --
+    the `dreamvm-application` crate was retired by ADR 0012, so no TOML and no
+    consuming test existed). Now a PARTIAL regenerator on the same
+    `oracle_tag` -> `otp_expr` harness as code_server, with a real committed
+    oracle at `crates/dreamvm/tests/oracles/application_oracle.toml` (the
+    `dreamvm` crate owns the OTP-AC boot integration tests). `application:` is
+    stateful, so most of the surface stays curated. 10 driveable entries
+    project a deterministic, ENVIRONMENT-INDEPENDENT scalar: the app-not-loaded
+    / not-started paths (`get_env/2` absent -> `undefined`, `get_env/3` absent
+    -> the echoed Default, `get_key/2` + `get_all_key/1` absent -> `undefined`,
+    `get_all_env/1` absent -> `[]`, `stop/1` not-started ->
+    `{error,{not_started,App}}`, `get_application/1` unowned -> `undefined`)
+    plus self-contained `set_env` round-trips whose value the expression
+    supplies (`set_env`+`get_env/2` -> `{ok,Val}`, `get_env/3` present -> the
+    stored value, `get_all_env/1` after set -> `[{Key,Val}]`). Given a running
+    AC (which owns `ac_tab`), each result is fixed by the call args alone, so
+    OTP and DREAM answer identically. The generator drives each `otp_expr`
+    through `erl -noshell` (wrapped in `begin..end` so the multi-statement
+    set_env entries evaluate to their last expression) and authors
+    `expected_value` from OTP; the consuming test
+    (`application_oracle_conformance.rs`) boots the real OTP
+    `application_controller.beam` gen_server on a DREAM scheduler and drives the
+    BEAM-observable equivalent of every driveable entry (no mocks). 5 curated
+    carve-outs read through verbatim, each with a concrete `curated_reason`:
+    `which_applications/0` + `loaded_applications/0` (snapshot the node's
+    running/loaded set -- differs OTP vs DREAM, drifts), `get_key(kernel,vsn)`
+    (version string bumps with each OTP release), and `start/1` +
+    `ensure_all_started/1` on a missing app (embed the platform's
+    `strerror(ENOENT)` text -- not portable). Byte-stable (two runs identical);
+    `verify_application_oracle` wired into `gen-all-oracles` in verify-only mode
+    (10 OTP-authored + 5 curated = 15 entries).
+  - REMAINING (genuinely-entangled spot-check by design): pg, logger.
+    Specific entanglement reasons documented in
     `crates/xtask/src/oracle/mod.rs` (spot-check generators section). The
     xtask oracle module doc carries the live regenerator-vs-spot-check
     inventory. The `oracle_tag` -> `otp_expr` harness is available for

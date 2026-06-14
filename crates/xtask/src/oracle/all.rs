@@ -116,7 +116,11 @@
 //!                             -- regenerate-in-memory + compare, no write --
 //!                             so it never dirties the worktree)
 //!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
-//!   dreamvm-application    -- gen-application-oracle (application_env_oracle.toml)
+//!   dreamvm                -- gen-application-oracle (application_oracle.toml;
+//!                             PARTIAL regenerator: app-not-loaded / set_env
+//!                             round-trip subset authored from OTP, state-
+//!                             dependent entries curated. gen-all-oracles runs
+//!                             it in verify-only mode)
 //!                             ADR 0012: crate removed from main; oracle preserved for
 //!                             potential rust-ac branch revival, run against live OTP.
 //!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
@@ -150,7 +154,7 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_logger_oracle, gen_pg_oracle, verify_asn1_oracle,
+    gen_logger_oracle, gen_pg_oracle, verify_application_oracle, verify_asn1_oracle,
     verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
     verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
     verify_jiffy_oracle, verify_lists_oracle, verify_mailbox_oracle, verify_maps_oracle,
@@ -294,10 +298,21 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // remains the real regenerator.
         ("gen-asn1-oracle", "dreamvm-bif-asn1", verify_asn1_oracle),
         ("gen-pg-oracle", "dreamvm-bif-pg", gen_pg_oracle),
+        // verify-only: PARTIAL regenerator. The deterministic, environment-
+        // independent subset (app-not-loaded / not-started paths + self-contained
+        // set_env round-trips) is regenerated in memory by driving each entry's
+        // otp_expr through `erl -noshell` and compared byte-for-byte, never
+        // written, so the aggregate sweep does not dirty the worktree.
+        // `gen-application-oracle` remains the real (writing) regenerator.
+        // State-dependent entries (which_applications/0, loaded_applications/0,
+        // get_key(kernel,vsn) version string, the start/ensure_all_started ENOENT
+        // filesystem errors) are curated -- read through verbatim. The crate is
+        // dreamvm (the dreamvm-application crate was retired by ADR 0012; the OTP
+        // AC is canonical and its boot integration tests live in dreamvm).
         (
             "gen-application-oracle",
-            "dreamvm-application",
-            gen_application_oracle,
+            "dreamvm",
+            verify_application_oracle,
         ),
         ("gen-logger-oracle", "dreamvm-logging", gen_logger_oracle),
         // verify-only: regenerates in memory from OTP and compares byte-for-byte,

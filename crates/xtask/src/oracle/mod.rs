@@ -162,6 +162,30 @@
 //!     `remove_old` legs). Each curated entry carries a concrete `curated_reason`
 //!     citing its OTP source. The aggregate sweep runs
 //!     `verify_code_server_oracle` in verify-only mode.
+//!   - `gen-application-oracle` (application_oracle.toml) -- PARTIAL regenerator
+//!     via the `otp_expr` harness. Ten `application:` calls project a
+//!     deterministic, environment-INDEPENDENT scalar: the app-not-loaded /
+//!     not-started paths (`get_env/2` absent -> `undefined`, `get_env/3` absent
+//!     -> the echoed Default, `get_key/2` / `get_all_key/1` absent ->
+//!     `undefined`, `get_all_env/1` absent -> `[]`, `stop/1` not-started ->
+//!     `{error,{not_started,App}}`, `get_application/1` unowned -> `undefined`)
+//!     plus self-contained `set_env` round-trips whose value the expression
+//!     supplies (`set_env`+`get_env/2` -> `{ok,Val}`, `get_env/3` present ->
+//!     the stored value, `get_all_env/1` after set -> `[{Key,Val}]`). Given a
+//!     running AC (which owns `ac_tab`), each result is fixed by the call
+//!     arguments alone; OTP and DREAM (real `application_controller.beam` --
+//!     ADR 0012) answer identically. The generator drives each through
+//!     `erl -noshell` (wrapped in `begin..end` so the multi-statement set_env
+//!     entries evaluate to their last expression) and authors `expected_value`
+//!     from OTP; the consuming test boots the real OTP AC and runs the BEAM-
+//!     observable equivalent through DREAM. Curated carve-out (5 entries, read
+//!     through verbatim): `which_applications/0` / `loaded_applications/0`
+//!     (snapshot the node's running/loaded set -- differs OTP vs DREAM, drifts),
+//!     `get_key(kernel,vsn)` (version string bumps with OTP), and the
+//!     `start/1` / `ensure_all_started/1` missing-app errors (embed the
+//!     platform's `strerror(ENOENT)` text -- not portable). The crate is
+//!     `dreamvm` (the `dreamvm-application` crate was retired by ADR 0012). The
+//!     aggregate sweep runs `verify_application_oracle` in verify-only mode.
 //!   - `gen-zlib-oracle`      (zlib_oracle.toml) -- FULL regenerator. Drives
 //!     `zlib:compress/gzip/zip(<<input>>)` per compression entry via `erl
 //!     -noshell` and re-authors each entry's `compressed_hex` from OTP's
@@ -181,12 +205,12 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   pg, application, logger.
+//!   pg, logger.
 //!
 //!   Genuine entanglement reasons (not "we haven't gotten to it"):
-//!   - `pg`, `application`, `logger`: require live OTP application state
-//!     (gen_server / pg scopes / kernel) that is not reconstructable from a
-//!     per-entry headless expression. Remain spot-check by design.
+//!   - `pg`, `logger`: require live OTP application state (gen_server / pg
+//!     scopes / kernel) that is not reconstructable from a per-entry headless
+//!     expression. Remain spot-check by design.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
 //!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
@@ -222,6 +246,7 @@ mod zlib;
 
 pub use all::gen_all_oracles;
 pub use application::gen_application_oracle;
+pub(crate) use application::verify_application_oracle;
 pub use asn1::gen_asn1_oracle;
 pub(crate) use asn1::verify_asn1_oracle;
 pub use bif::gen_bif_oracle;
