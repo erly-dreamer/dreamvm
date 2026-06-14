@@ -72,18 +72,43 @@ fn known_signatures_resolve() {
 
 #[test]
 fn unknown_or_unspecced_signatures_resolve_to_none() {
+    let ctx = TypeCtx::new();
     // A function name that does not exist.
     assert!(signature(&mfa("lists", "definitely_not_a_function", 1)).is_none());
+    assert!(build_signature(&ctx, &mfa("lists", "definitely_not_a_function", 1)).is_none());
     // A real function at a wrong arity.
     assert!(signature(&mfa("lists", "reverse", 7)).is_none());
+    assert!(build_signature(&ctx, &mfa("lists", "reverse", 7)).is_none());
     // A module not in the corpus.
     assert!(signature(&mfa("qlc", "q", 1)).is_none());
+    assert!(build_signature(&ctx, &mfa("qlc", "q", 1)).is_none());
     // Correct module but arity off by one.
     assert!(signature(&mfa("string", "length", 2)).is_none());
+    assert!(build_signature(&ctx, &mfa("string", "length", 2)).is_none());
     assert!(signature(&mfa("queue", "new", 1)).is_none());
+    assert!(build_signature(&ctx, &mfa("queue", "new", 1)).is_none());
     // erlang: a BIF that has no -spec in erlang.beam resolves to None.
     // (nif_error/2 and a handful of internal shims carry no -spec)
     assert!(signature(&mfa("erlang", "completely_invented_bif", 99)).is_none());
+    assert!(build_signature(&ctx, &mfa("erlang", "completely_invented_bif", 99)).is_none());
+}
+
+#[test]
+fn register_stdlib_types_is_idempotent() {
+    let ctx = TypeCtx::new();
+    let array_ref = tr("array", "array", 0);
+
+    register_stdlib_types(&ctx);
+    let first = ctx
+        .resolve_user_type_body(&array_ref, 0)
+        .expect("array:array/0 body registered");
+
+    register_stdlib_types(&ctx);
+    let second = ctx
+        .resolve_user_type_body(&array_ref, 0)
+        .expect("array:array/0 body still registered");
+
+    assert_eq!(first, second);
 }
 
 // ---- Concrete return shapes (monomorphic specs) -----------------------
@@ -532,6 +557,15 @@ fn erlang_abs_1_has_correct_arity() {
     for (i, clause) in sig.clauses.iter().enumerate() {
         assert_eq!(clause.args.len(), 1, "abs/1 clause {i} must be unary");
     }
+
+    assert!(
+        same(&ctx, sig.clauses[0].ret, ctx.float()),
+        "abs/1 float clause must return float()"
+    );
+    assert!(
+        same(&ctx, sig.clauses[1].ret, ctx.non_neg_integer()),
+        "abs/1 integer clause must return non_neg_integer()"
+    );
 }
 
 // ---- Helpers -----------------------------------------------------------
