@@ -7,6 +7,8 @@ use crate::error::{ParseError, ProbeError};
 use crate::latin1_escape::decode_latin1_escapes;
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
+const REBAR3_EMPTY_INPUT_DETAIL: &str = "empty input (possibly not a rebar3 project)";
+
 // Depth cap: correctness bound, not a security limit (trust model: user's own
 // toolchain).  Real-world dep trees top out well below this; at 128 levels the
 // recursion is almost certainly a fabricated or corrupt input.
@@ -34,10 +36,12 @@ pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError> {
         })?;
 
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(ProbeError::NonZeroExit {
             tool: ToolKind::Rebar3,
             code: output.status.code(),
+            stdout,
             stderr,
         });
     }
@@ -51,7 +55,7 @@ pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError> {
     // NotARebar3Project, which carries the root path for diagnosis. All other
     // parse errors propagate as ProbeError::Parse.
     parse_rebar3_tree(&raw).map_err(|e| {
-        if e.detail.starts_with("empty input") {
+        if is_empty_rebar3_input(&e) {
             ProbeError::NotARebar3Project {
                 root: root.to_path_buf(),
             }
@@ -85,7 +89,7 @@ pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
         return Err(ParseError {
             tool: ToolKind::Rebar3,
             line: 0,
-            detail: "empty input (possibly not a rebar3 project)".into(),
+            detail: REBAR3_EMPTY_INPUT_DETAIL.into(),
         });
     }
 
@@ -106,52 +110,9 @@ fn build_rebar3_tree(lines: &[&str], start: usize) -> Result<DepNode, ParseError
         });
     }
 
-    let root_line = lines[start];
-    let root_depth = rebar3_line_depth(root_line);
-    let (name, version, source) = parse_rebar3_node_line(root_line, start + 1)?;
-
-    let mut children = Vec::new();
-    let mut i = start + 1;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let depth = rebar3_line_depth(line);
-
-        if depth <= root_depth {
-            // Back to same or shallower level: stop.
-            break;
-        }
-        if depth == root_depth + 1 {
-            // Direct child of root.
-            let child = build_rebar3_subtree(lines, i, depth)?;
-            // Count how many lines this child's subtree consumed.
-            let consumed = count_rebar3_subtree(lines, i + 1, depth);
-            children.push(child);
-            i += 1 + consumed;
-        } else {
-            // Depth gap: a line deeper than root_depth+1 with no parent at
-            // root_depth+1 to attach it to. Valid rebar3 output never produces
-            // this shape; surface a typed error so format drift is detectable.
-            return Err(ParseError {
-                tool: ToolKind::Rebar3,
-                line: i + 1,
-                detail: format!(
-                    "depth gap: expected depth {}, got {depth} at line {}: {:?}",
-                    root_depth + 1,
-                    i + 1,
-                    lines[i]
-                ),
-            });
-        }
-    }
-
-    Ok(DepNode {
-        name,
-        version,
-        source,
-        is_override: false,
-        children,
-    })
+    let root_depth = rebar3_line_depth(lines[start]);
+    let (root, _) = build_rebar3_subtree(lines, start, root_depth)?;
+    Ok(root)
 }
 
 /// Build a subtree rooted at `lines[start]` with `root_depth`.
@@ -159,7 +120,7 @@ fn build_rebar3_subtree(
     lines: &[&str],
     start: usize,
     root_depth: usize,
-) -> Result<DepNode, ParseError> {
+) -> Result<(DepNode, usize), ParseError> {
     if root_depth >= PARSER_DEPTH_CAP {
         return Err(ParseError {
             tool: ToolKind::Rebar3,
@@ -184,10 +145,9 @@ fn build_rebar3_subtree(
             break;
         }
         if depth == root_depth + 1 {
-            let child = build_rebar3_subtree(lines, i, depth)?;
-            let consumed = count_rebar3_subtree(lines, i + 1, depth);
+            let (child, next) = build_rebar3_subtree(lines, i, depth)?;
             children.push(child);
-            i += 1 + consumed;
+            i = next;
         } else {
             // Depth gap: valid rebar3 output never produces this shape.
             return Err(ParseError {
@@ -203,28 +163,16 @@ fn build_rebar3_subtree(
         }
     }
 
-    Ok(DepNode {
-        name,
-        version,
-        source,
-        is_override: false,
-        children,
-    })
-}
-
-/// Count lines that belong to the subtree rooted at `root_depth`.
-fn count_rebar3_subtree(lines: &[&str], start: usize, root_depth: usize) -> usize {
-    let mut count = 0;
-    let mut i = start;
-    while i < lines.len() {
-        let depth = rebar3_line_depth(lines[i]);
-        if depth <= root_depth {
-            break;
-        }
-        count += 1;
-        i += 1;
-    }
-    count
+    Ok((
+        DepNode {
+            name,
+            version,
+            source,
+            is_override: false,
+            children,
+        },
+        i,
+    ))
 }
 
 /// Strip the leading indent from a rebar3 tree line, returning the branch
@@ -321,8 +269,11 @@ fn parse_rebar3_node_line(
     } else if let Some(rest) = content.strip_prefix("├─ ") {
         rest
     } else if content.starts_with("└") || content.starts_with("├") {
-        // Fallback: strip until first space after the branch chars
-        content.trim_start_matches(|c: char| !c.is_alphabetic() && c != '_')
+        return Err(ParseError {
+            tool: ToolKind::Rebar3,
+            line: line_num,
+            detail: format!("expected rebar3 branch prefix in: {line:?}"),
+        });
     } else {
         // Root line has no prefix.
         content
@@ -375,6 +326,10 @@ fn parse_rebar3_source_tag(tag: &str) -> SourceTag {
         },
         other => SourceTag::Unknown(other.to_string()),
     }
+}
+
+fn is_empty_rebar3_input(e: &ParseError) -> bool {
+    e.tool == ToolKind::Rebar3 && e.line == 0 && e.detail == REBAR3_EMPTY_INPUT_DETAIL
 }
 
 // ---------------------------------------------------------------------------

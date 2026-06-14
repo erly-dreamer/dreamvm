@@ -144,6 +144,19 @@ fn mix_relative_path_dep_still_classified_as_path() {
 }
 
 #[test]
+fn mix_file_uri_source_tag_is_path_not_git() {
+    // Mix.SCM.Path.format/1 returns opts[:path] verbatim, and Mix git output
+    // uses only the git-capable URI schemes handled by redact_uri/1.
+    let input = "my_app\n|-- local (file:///tmp/local_dep)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    match &dep.source {
+        SourceTag::Path(p) => assert_eq!(p.to_str(), Some("file:///tmp/local_dep")),
+        other => panic!("expected Path, got {other:?}"),
+    }
+}
+
+#[test]
 fn rebar3_hg_repo_classified_as_hg_not_git() {
     let input = "└─ my_app─0.1.0 (project app)\n   └─ hg_dep─1.0.0 (hg repo)\n";
     let tree = parse_rebar3_tree(input).expect("should parse");
@@ -241,6 +254,16 @@ fn rebar3_parse_malformed_line_errors() {
     let input = "└─ probe_demo─0.1.0 project app\n";
     let err = parse_rebar3_tree(input).expect_err("should error on missing parens");
     assert!(format!("{err}").contains("rebar3"));
+}
+
+#[test]
+fn rebar3_malformed_branch_prefix_errors_without_stripping_content() {
+    let input = "└3probe_demo─0.1.0 (project app)\n";
+    let err = parse_rebar3_tree(input).expect_err("malformed branch prefix should error");
+    assert!(
+        err.to_string().contains("branch prefix"),
+        "expected branch-prefix error, got {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +400,7 @@ fn probe_error_non_zero_exit_display_with_code() {
     let e = ProbeError::NonZeroExit {
         tool: ToolKind::Mix,
         code: Some(1),
+        stdout: "partial tree".into(),
         stderr: "compilation failed".into(),
     };
     let msg = format!("{e}");
@@ -390,6 +414,7 @@ fn probe_error_non_zero_exit_display_with_signal() {
     let e = ProbeError::NonZeroExit {
         tool: ToolKind::Gleam,
         code: None,
+        stdout: String::new(),
         stderr: String::new(),
     };
     let msg = format!("{e}");

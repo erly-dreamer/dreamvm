@@ -189,12 +189,17 @@ pub enum ProbeError {
     /// underlying OS error.
     Spawn { tool: ToolKind, source: io::Error },
     /// Build tool exited non-zero. The variant carries the raw
-    /// exit code and stderr verbatim and performs no
+    /// exit code, stdout, and stderr verbatim and performs no
     /// classification of its own. Mix and gleam emit exit 1 both
     /// for "not a project here" and for genuine resolution
     /// failures; callers needing to distinguish must match on the
     /// stderr content themselves.
-    NonZeroExit { tool: ToolKind, code: Option<i32>, stderr: String },
+    NonZeroExit {
+        tool: ToolKind,
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
     /// rebar3 returned exit 0 but stdout was empty (its way of
     /// saying "this is not a rebar3 project"). Distinct from
     /// "no deps in this project" because the project app line
@@ -349,7 +354,7 @@ correctness bounds, not security limits.
 
 ## Test strategy
 
-- **`tests/unit.rs`** (45 tests). Per-parser happy-path and
+- **`tests/unit.rs`** (47 tests). Per-parser happy-path and
   per-error-variant tests using small constructed inputs.
 - **`tests/parse.rs`** (4 tests, ADR 0008 oracle). Loads committed
   oracle output from `tests/fixtures/oracle/`, feeds it through the

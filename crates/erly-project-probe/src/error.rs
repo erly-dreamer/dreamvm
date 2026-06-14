@@ -15,12 +15,13 @@ pub enum ProbeError {
     #[error("could not spawn `{tool}`: {source}")]
     Spawn { tool: ToolKind, source: io::Error },
 
-    /// Build tool exited non-zero. The tool's stderr is included for
-    /// diagnosis.
+    /// Build tool exited non-zero. The tool's stdout and stderr are included
+    /// for diagnosis.
     #[error("`{tool}` exited {}: {stderr}", code.map(|c| c.to_string()).unwrap_or_else(|| "with signal".into()))]
     NonZeroExit {
         tool: ToolKind,
         code: Option<i32>,
+        stdout: String,
         stderr: String,
     },
 

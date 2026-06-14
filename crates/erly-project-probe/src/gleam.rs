@@ -31,10 +31,12 @@ pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
         })?;
 
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(ProbeError::NonZeroExit {
             tool: ToolKind::Gleam,
             code: output.status.code(),
+            stdout,
             stderr,
         });
     }
@@ -58,10 +60,12 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
         })?;
 
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(ProbeError::NonZeroExit {
             tool: ToolKind::Gleam,
             code: output.status.code(),
+            stdout,
             stderr,
         });
     }
@@ -241,30 +245,7 @@ fn build_gleam_children(
 /// `    ` (4 spaces). The branch prefix (`├── ` or `└── `) follows.
 /// Depth 1 = direct dep of root.
 fn gleam_line_depth(line: &str) -> usize {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut depth = 0;
-
-    loop {
-        if i >= bytes.len() {
-            break;
-        }
-        let slice = &bytes[i..];
-        // `│   ` = U+2502 (3 bytes: E2 94 82) + 3 spaces = 6 bytes
-        if slice.len() >= 6 && slice.starts_with(&[0xE2, 0x94, 0x82, b' ', b' ', b' ']) {
-            i += 6;
-            depth += 1;
-            continue;
-        }
-        // `    ` (4 spaces)
-        if slice.len() >= 4 && slice.starts_with(b"    ") {
-            i += 4;
-            depth += 1;
-            continue;
-        }
-        break;
-    }
-
+    let (depth, _) = scan_gleam_indent(line);
     depth + 1 // +1 because depth 0 is root (no indent)
 }
 
@@ -316,8 +297,16 @@ fn parse_gleam_dep_line(
 
 /// Strip gleam continuation indent from the start of a line.
 fn strip_gleam_indent(line: &str) -> &str {
+    let (_, offset) = scan_gleam_indent(line);
+    &line[offset..]
+}
+
+/// Return `(depth_units, byte_offset)` for the leading Gleam continuation
+/// indent.
+fn scan_gleam_indent(line: &str) -> (usize, usize) {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut depth = 0;
 
     loop {
         if i >= bytes.len() {
@@ -327,17 +316,19 @@ fn strip_gleam_indent(line: &str) -> &str {
         // U+2502 (3 bytes) + 3 spaces = 6 bytes
         if slice.len() >= 6 && slice.starts_with(&[0xE2, 0x94, 0x82, b' ', b' ', b' ']) {
             i += 6;
+            depth += 1;
             continue;
         }
         // 4 spaces
         if slice.len() >= 4 && slice.starts_with(b"    ") {
             i += 4;
+            depth += 1;
             continue;
         }
         break;
     }
 
-    &line[i..]
+    (depth, i)
 }
 
 /// Split a string on the first run of 2 or more consecutive spaces.

@@ -34,10 +34,12 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
         })?;
 
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(ProbeError::NonZeroExit {
             tool: ToolKind::Mix,
             code: output.status.code(),
+            stdout,
             stderr,
         });
     }
@@ -346,14 +348,14 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     // ~/github/elixir-lang/elixir/lib/mix/lib/mix/scm/git.ex:15-21). The URI
     // is already redacted by redact_uri/1 for `user:password@host` shapes.
     if let Some((url, rev)) = tag.rsplit_once(" - ")
-        && has_uri_scheme(url)
+        && has_git_uri_scheme(url)
     {
         return SourceTag::Git {
             url: Some(url.to_string()),
             ref_: Some(rev.to_string()),
         };
     }
-    if has_uri_scheme(tag) {
+    if has_git_uri_scheme(tag) {
         return SourceTag::Git {
             url: Some(tag.to_string()),
             ref_: None,
@@ -370,10 +372,14 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     SourceTag::Unknown(tag.to_string())
 }
 
-/// Recognise the URI shapes Mix's `redact_uri/1` can produce: explicit
-/// schemes (`https://`, `http://`, `git://`, `ssh://`) and SCP-style git
-/// (`git@host:path`). Used to disambiguate Git source tags from path tags
-/// that happen to contain `/` or `.`.
-fn has_uri_scheme(s: &str) -> bool {
-    s.contains("://") || s.starts_with("git@")
+/// Recognise the URI shapes Mix's `redact_uri/1` can produce for git deps:
+/// explicit git-capable schemes (`https://`, `http://`, `git://`, `ssh://`)
+/// and SCP-style git (`git@host:path`). Used to disambiguate Git source tags
+/// from path tags that happen to contain `/` or `.`.
+fn has_git_uri_scheme(s: &str) -> bool {
+    s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("git://")
+        || s.starts_with("ssh://")
+        || s.starts_with("git@")
 }
