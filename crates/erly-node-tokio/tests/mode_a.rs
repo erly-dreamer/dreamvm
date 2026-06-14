@@ -54,6 +54,18 @@ async fn node_creation_zero_rejected() {
     );
 }
 
+#[tokio::test]
+async fn node_empty_cookie_rejected() {
+    let mut cfg = test_config("erly-test@127.0.0.1");
+    cfg.cookie.clear();
+    let result = Node::new(cfg);
+    assert!(result.is_err(), "empty cookie must fail");
+    assert!(
+        matches!(result.unwrap_err(), NodeError::InvalidConfig { .. }),
+        "expected InvalidConfig"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Pid and ref allocation
 // ---------------------------------------------------------------------------

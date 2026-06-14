@@ -31,6 +31,8 @@ loop.
   background task.
 - `Node::start_no_epmd(NodeConfig)`: hidden test helper for Mode B,
   binds a listener and accepts inbound peers without EPMD.
+- `NodeConfig::default()` supplies structural defaults only; callers must set
+  `cookie` explicitly before constructing a node.
 - `Node::connect_to(peer)` -- EPMD lookup + async dist handshake +
   spawned per-peer drive task. Returns a `NodePeerHandle`.
 - `Node::connect_to_addr(peer, addr)` -- direct address variant
@@ -359,7 +361,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   covered by `mode_b_routes_altact_sig_send_message_to_local_pid`
   and `mode_b_routes_altact_sig_send_exit_to_local_pid`.
 - `NodeError` variants reachable from the public API exercised:
-  `InvalidConfig` (creation=0), `AlreadySubscribed`,
+  `InvalidConfig` (creation=0 and empty cookie), `AlreadySubscribed`,
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
   all covered in `mode_a.rs`; `InvalidReplyPeerNode` is covered

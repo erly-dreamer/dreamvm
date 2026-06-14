@@ -27,6 +27,7 @@ use erly_io_host_tokio::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 fn test_node() -> Node {
     Node::new(NodeConfig {
         name: NodeName::parse("iohost_tokio_test@127.0.0.1").expect("valid node name"),
+        cookie: "test-cookie".to_owned(),
         creation: 1,
         ..NodeConfig::default()
     })

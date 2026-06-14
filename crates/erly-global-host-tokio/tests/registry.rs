@@ -36,6 +36,7 @@ fn atom_name(s: &str) -> Term {
 fn test_node() -> Node {
     Node::new(NodeConfig {
         name: NodeName::parse("globalhost_tokio_test@127.0.0.1").expect("valid name"),
+        cookie: "test-cookie".to_owned(),
         creation: 1,
         ..NodeConfig::default()
     })

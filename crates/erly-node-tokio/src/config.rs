@@ -31,11 +31,17 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     /// Validate the configuration. Returns `Err` if any field violates an
-    /// invariant. In particular, `creation == 0` is rejected (ADR 0012).
+    /// invariant. In particular, `creation == 0` is rejected (ADR 0012), and
+    /// the distribution cookie must be supplied explicitly.
     pub fn validate(&self) -> Result<(), NodeError> {
         if self.creation == 0 {
             return Err(NodeError::InvalidConfig {
                 reason: "creation must not be zero (ADR 0012)".to_string(),
+            });
+        }
+        if self.cookie.is_empty() {
+            return Err(NodeError::InvalidConfig {
+                reason: "cookie must be explicitly configured".to_string(),
             });
         }
         Ok(())
@@ -46,7 +52,7 @@ impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             name: NodeName::parse("erly@127.0.0.1").expect("valid default node name"),
-            cookie: "secret".to_owned(),
+            cookie: String::new(),
             mode: NodeMode::Hidden,
             bind: "127.0.0.1:0".parse().expect("valid default bind address"),
             creation: 1,
