@@ -253,7 +253,7 @@ hot work). "Don't be embarrassing" budget; no benchmark gate at v0.1.
   assert the lattice types by subtyping (e.g.
   `gen_server:reqids_size/1` returns `non_neg_integer()`,
   `reply/2` returns the singleton atom `ok`).
-- **Per-form unit tests** (`src/lower.rs`, 34 tests): each
+- **Per-form unit tests** (`src/lower.rs`, 36 tests): each
   `TypeExpr` variant lowers to the expected lattice shape (unions,
   ranges, maps required/optional, records lowering to `tuple()`,
   funs, bounded funs with constraints, user/remote types, type

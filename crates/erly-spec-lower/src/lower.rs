@@ -882,6 +882,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_union_lowers_to_none() {
+        let ctx = TypeCtx::new();
+        let u = TypeExpr::Union {
+            variants: vec![],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &u, &empty_scope());
+        assert!(same(&ctx, got, ctx.none()));
+    }
+
+    #[test]
     fn range_lowers_to_int_range() {
         let ctx = TypeCtx::new();
         let r = TypeExpr::Range {
@@ -1050,6 +1061,22 @@ mod tests {
     }
 
     // ---- Maps -------------------------------------------------------
+
+    #[test]
+    fn empty_map_lowers_to_closed_empty_map() {
+        let ctx = TypeCtx::new();
+        let m = TypeExpr::Map {
+            entries: vec![],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &m, &empty_scope());
+        let expected = ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![],
+            rest: None,
+        });
+        assert!(same(&ctx, got, expected));
+    }
 
     #[test]
     fn map_required_and_optional_entries() {
