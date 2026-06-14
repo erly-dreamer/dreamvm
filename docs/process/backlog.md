@@ -1974,6 +1974,25 @@ perf-rig work that still gates CONTINGENT triggers:
   correctness is already proven by the regression test + erly's OTP
   differential; this is the live-peer-rig leg).
 
+- **Dist small-msg throughput -- straddle reframed, lever measured +
+  rejected (2026-06-14).** The small leg is NOT a stable ~1.6x miss: a
+  re-measurement put C/D at 1.18x-1.77x, median ~1.45-1.47x,
+  host-noise-dominated (sibling load) -- on the bar boundary, not below
+  it. The intuitive "per-message encode/copy" lever was implemented on
+  the erly branch `perf-dist-small-msg-zerocopy`
+  (`Connection::send_into` eliminating the fresh-Vec-then-copy into
+  `write_buf`, plus a reused inbound read buffer replacing the per-poll
+  4 KiB `BytesMut`; wire bytes byte-identical, erly tests green) and an
+  **interleaved A/B (6 passes each) showed NO movement (C/D 1.47x both)**.
+  The 8-byte RTT is dominated by the async round-trip machinery (oneshot
+  channel-hop + `select!` driver loop + read/write syscall count, p50
+  ~16 us), not encode allocations. `dreamvm-distribution` has no leverage
+  (its `DistTransport` is a pass-through into the erly dist-client stack).
+  The actionable lever is therefore ERLY-OWNED (async RTT path) -- routed
+  below; the zero-copy cleanup is preserved on its branch but not merged
+  (it does not move this bar). See
+  `docs/process/perf-bar-current-2026-06-14.md` Section 4.
+
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar. Specified in
   `docs/design/remaining-perf-rigs.md` Section 2 (setup, workload,
@@ -1991,6 +2010,16 @@ Primitives DREAM consumes via thin wrapper. When v0.6 surfaces the
 gap, route to erly's backlog.
 
 - `:erpc` / `rpc:call/4` -> `erly-rpc-tokio`.
+- **Dist small-msg RTT lever** -> `erly-rpc-tokio` / `erly-erldist-tokio`.
+  The Class-3 small-msg bar straddle (median ~1.46x) is bound by the async
+  round-trip machinery, NOT encode allocations (measured -- see the
+  perf-rig section above). The lever is the dist-client RTT path:
+  the per-call oneshot channel-hop + `select!` driver-loop scheduling +
+  read/write syscall count per round-trip. The zero-copy encode cleanup
+  (`send_into` + reused read buffer) is on the erly branch
+  `perf-dist-small-msg-zerocopy` (sound, wire-identical, tests green) but
+  does not move the bar; merge it on its own efficiency merits via the
+  erly gate/pool, not as the small-msg fix.
 - `.boot` `$ROOT` resolution -> `erly-boot-script`.
 - `:fprof` -> `erly-fprof`, `erly-fprof-tokio`.
 - `:eprof` -> `erly-eprof`, `erly-eprof-tokio`.

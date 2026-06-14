@@ -179,10 +179,37 @@ DREAM-driver RTT percentiles (us, against the C-BEAM responder):
 small p50 16-20 / p95 26-27 / p99 34; erpc p50 14-15 / p95 25-26 /
 p99 30-33. C-BEAM small p50 12 us.
 
-- **small msg throughput: ~1.57-1.61x, a MARGINAL FAIL** -- DREAM's
-  dist client is consistently ~1.6x the C-BEAM baseline against the
-  identical responder. Just over the 1.5x bar; the closest miss of any
-  workload. RTT p50 16-20 us vs C-BEAM 12 us (~1.3-1.7x latency).
+- **small msg throughput: STRADDLES the 1.5x bar (host-noise-dominated),
+  NOT a clean ~1.6x FAIL.** A focused re-measurement on this shared box
+  (10 passes, two binaries) put the small-msg C/D across the full range
+  **1.18x - 1.77x, median ~1.45-1.47x** -- the ratio bounces across the
+  bar boundary run to run with a ~+-0.25 swing driven by host contention
+  (sibling `cargo test -p dreamvm` load), not by a stable DREAM deficit.
+  DREAM 48.7k-64.1k msg/s; C-BEAM 60.3k-83.4k. RTT p50 16-20 us vs C-BEAM
+  12 us (~1.3-1.7x latency). The prior "consistently ~1.6x" reading was a
+  3-pass artifact of a busier box; the honest characterisation is "on the
+  bar, noise-limited."
+- **The "per-message encode/copy overhead" lever was investigated and
+  MEASURED -- it is NOT the small-msg bottleneck.** The dist-client hot
+  path the rig exercises lives entirely in the *erly* crates
+  (`erly-rpc-tokio::AsyncClient` -> `erly-erldist-tokio::DistConnection`
+  send/poll -> `erly-erldist` ETF encode/frame); `dreamvm-distribution`'s
+  `DistTransport` is a pure pass-through with no leverage here. The real
+  per-message waste -- `Connection::send` returning a fresh `Vec` the
+  adapter copies again into `write_buf` (alloc + 2 copies/msg), plus a
+  fresh 4 KiB `BytesMut` per reply poll -- was removed on the erly branch
+  `perf-dist-small-msg-zerocopy` (`send_into` + a reused inbound read
+  buffer; wire bytes byte-identical, erly tests green). An **interleaved
+  A/B** (6 passes each, same responder, drift-cancelling) showed
+  **base vs modified DREAM throughput statistically identical (C/D mean
+  1.47x both)**: the 8-byte RTT is dominated by the async round-trip
+  machinery (oneshot hop + `select!` driver + read/write syscalls,
+  p50 ~16 us), and the encode allocations are a few hundred ns -- below
+  the measurement floor. The cleanup is sound (it helps bandwidth /
+  high-fanout paths) but it is NOT the lever that flips the small-message
+  bar. **Closing this bar needs the async RTT machinery itself
+  (channel-hop + driver-loop + syscall count), a deeper change than a
+  one-shot safe optimization.**
 - **large (256 KiB, past the ~64 KiB dist fragmentation threshold):
   STRADDLES the bar** -- 1.26x on the second pass, 2.39x on the first;
   the C-BEAM baseline itself swung 24904 -> 17948 msg/s, so this leg is
@@ -215,8 +242,12 @@ Across ALL measured workloads (5 compute + 2 dist + cold start = 8):
 - **PASS (3):** factorial (~0.32x), cold-start daemon-no-app (~80 ms <
   100 ms, NEWLY passing -- was straddling), and the per-proc RSS gap is
   now within ~1.7x (the X-reg footprint CONTINGENT is de-triggered).
-- **MARGINAL FAIL (1):** dist small-msg throughput (~1.6x) -- the
-  closest miss; a focused dist-client lever could plausibly close it.
+- **STRADDLE / noise-limited (1):** dist small-msg throughput (C/D
+  1.18x-1.77x, median ~1.45-1.47x) -- on the bar, host-noise-dominated,
+  not a stable miss. The obvious "per-message encode/copy" lever was
+  measured (erly `send_into` + reused read buffer) and **does not move
+  it** (interleaved A/B: 1.47x both); the residual is the async RTT
+  machinery, not encode allocations.
 - **STRADDLE / host-noisy (1):** dist large-msg (1.26-2.39x) -- but
   fragmentation correctness confirmed.
 - **FAIL, dispatch/mailbox-bound (3):** fib (~45-47x, the named
@@ -244,7 +275,7 @@ NOT the JIT (which buys only ~2x-4x and cannot close fib's ~46x alone).
 | sieve      | dispatch         | same dispatch-encoding/IR-count attack (GC spine already reclaimed by C4) |
 | gen_server | mailbox+dispatch | mailbox round-trip path + the dispatch lever above              |
 | ring       | spawn/scheduler  | scheduler/spawn path (X-reg right-size already paid ~2x here; the spawn-time + run-queue path is the remainder) |
-| dist small | dist client      | the dist-client encode/decode/RTT path (~1.6x, the closest miss -- a focused, high-ROI target) |
+| dist small | async RTT path   | NOT the encode/copy allocations (measured: erly `send_into` + reused read buffer = 1.47x both, no move). The residual is the async round-trip: oneshot channel-hop + `select!` driver loop + read/write syscall count. Straddles the bar (1.18x-1.77x, median ~1.46x), host-noise-limited. |
 
 ### What was NOT measured (honest gaps)
 
@@ -259,8 +290,19 @@ NOT the JIT (which buys only ~2x-4x and cannot close fib's ~46x alone).
 
 ## Backlog item filed
 
-None new from this lane. The dist small-msg ~1.6x marginal miss and the
-formation-timing log-grep artifact are noted above for the dist/perf
-lane; both are existing-category items (Class-3 dist throughput + the
-dist-client lever), not new defects. This is a measurement + docs lane;
-no crate source was touched (per the lane's discipline).
+The dist small-msg straddle is reframed (see Section 4): not a stable
+~1.6x miss but a host-noise-limited bar-boundary case, and the obvious
+per-message encode/copy lever was measured and rejected. The remaining
+lever -- the async RTT machinery -- is captured in the backlog under
+Class-3 dist throughput with the measurement notes (interleaved A/B,
+1.47x both). The erly zero-copy cleanup is preserved on the erly branch
+`perf-dist-small-msg-zerocopy` (not merged: it does not move this bar and
+belongs to the erly gate/pool, not this dreamvm lane).
+
+### Follow-up measurement note (dist-client lane)
+
+The dreamvm-distribution crate has NO leverage on the small-msg RTT: the
+hot path is entirely the erly dist-client stack (`erly-rpc-tokio` ->
+`erly-erldist-tokio` -> `erly-erldist`). Any real small-msg lever is an
+erly change (async driver / channel-hop / syscall-batching), routed
+through the erly agent-pool, not a dreamvm slot.

@@ -804,6 +804,32 @@ boundary:
   (1k messages/s baseline; not a gate for v0.3).
 - **Benchmarks**: measure handshake latency and per-message roundtrip at B-chunk.
 
+### Small-message throughput: where the hot path actually lives (2026-06-14)
+
+The Class-3 small-msg rig (`scripts/perf-dist-throughput.sh`) measures the
+DREAM dist *client* against a C-BEAM responder. The hot path it exercises is
+**entirely in the erly crates** -- `erly-rpc-tokio::AsyncClient` ->
+`erly-erldist-tokio::DistConnection` send/poll -> `erly-erldist` ETF
+encode/frame. `dreamvm-distribution`'s `DistTransport` is a thin
+transport-selecting pass-through (`send`/`poll` delegate one line into the
+erly connection), so **this crate has no leverage on small-msg RTT**; any real
+lever is an erly change routed through the erly agent-pool.
+
+The result is a **bar straddle, not a stable miss**: C/D ranges 1.18x-1.77x,
+median ~1.45-1.47x, host-noise-dominated on a shared box (the prior
+"consistently ~1.6x" was a 3-pass artifact). The obvious per-message
+encode/copy lever (erly `Connection::send` allocating a fresh `Vec` the
+adapter copies again into `write_buf`, plus a fresh 4 KiB `BytesMut` per reply
+poll) was implemented on the erly branch `perf-dist-small-msg-zerocopy`
+(`send_into` + a reused inbound read buffer, wire bytes byte-identical) and
+**measured via an interleaved A/B: base vs modified DREAM throughput is
+statistically identical (C/D mean 1.47x both)**. The 8-byte RTT is dominated
+by the async round-trip machinery (oneshot channel-hop + `select!` driver loop
++ read/write syscalls, p50 ~16 us), not the few-hundred-ns of encode
+allocations. Closing this bar needs the async RTT path itself (an erly-side
+deeper change), not a per-message allocation tweak. See
+`docs/process/perf-bar-current-2026-06-14.md` Section 4.
+
 ## Test strategy
 
 - **Differential oracle**: two complementary halves, no static wire-byte TOML.
