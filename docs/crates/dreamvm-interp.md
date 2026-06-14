@@ -115,6 +115,49 @@ residual:
   `fixture_raise_3_preserves_supplied_stacktrace_verbatim`, both over the real
   `stacktrace_fidelity.beam` fixture compiled with line info.
 
+## v0.6 -- `bs_get_tail` fail-restore invariant (P0 HTTP/2)
+
+`bs_get_tail` (`dispatch::binary::get_tail`) must NOT mutate the match-context
+register. OTP's `bs_get_tail` (`erts/emulator/beam/emu/bs_instrs.tab`,
+`bs_get_tail.execute`) builds the tail sub-bitstring from `sb->start..sb->end`
+and writes ONLY `$Dst`; it never advances `sb->start` and never writes the
+context register back. A failable sub-byte function-clause pattern
+(`f(<<2#001:3, _/bitstring>>) -> ...; f(B) -> byte_size(B)`) lowers to
+`bs_get_position` (save start) -> `bs_match` -> `bs_set_position` (restore start
+on the fail label) -> `bs_get_tail`, and the fall-through clause then reads
+`byte_size(Ctx)` on the SAME context register. OTP computes that as
+`NBYTES(sb->end - sb->start)`, so the position must be left exactly where
+`bs_set_position` restored it.
+
+Two pitfalls combined into the original P0 (DREAM returned `{fallthrough,0}`
+where OTP returns `{fallthrough,1}`, breaking every failable sub-byte clause --
+notably hpax/HPACK HTTP/2 header decoding, which decoded zero headers):
+
+1. The handler wrote the advanced context back to the source register (the
+   flip-OFF mechanism).
+2. Under the `unsafe-arena` flip (ADR 0009, default-ON), a boxed `Term` clone
+   is an `Arc<Boxed>` strong-count bump that SHARES the payload
+   (`dreamvm-term::tagged::clone_word`); there is no copy-on-write in
+   `boxed_mut`. So advancing the context behind a `&mut` of an `eval_operand`
+   clone mutated the *register's* context IN PLACE, corrupting it even without
+   the write-back (the flip-ON mechanism).
+
+Fix: `get_tail` takes an INDEPENDENT owned context via `Term::into_repr_owned`
+(flip-ON: `boxed_take` deep-clones the still-shared payload; flip-OFF: moves
+the sole-owned deep copy out), advances THAT, and writes only `$Dst`. The
+source register is never borrowed mutably and never written. Verified
+byte-for-byte against OTP 29.0.1 (fixture `bs_match_fail_restore`, dedicated
+test `tests/bs_match_fail_restore.rs` + oracle entries) in BOTH flip states.
+
+General invariant this exposes: any bs_* handler that obtains a context from
+`eval_operand` and mutates it via `as_match_context_mut` is, under the flip,
+mutating the register's shared context in place. For the commit-on-success
+handlers (`get_binary2`, `get_integer2`, `skip_bits2`, the utf getters) that is
+benign -- they WANT the advance committed and re-store the same value -- and
+for `bs_match`'s fail path the compiler-emitted `bs_set_position` masks the
+clone's in-place advance. Only `bs_get_tail`, where OTP advances nothing,
+needed the independent-copy discipline.
+
 ## v0.6 Chain B -- call event hook
 
 **`maybe_emit_call_trace` free function** -- inserted at the `CallExt` /

@@ -350,20 +350,54 @@ fn run_command(
 }
 
 /// `bs_get_tail` -- standalone tail extraction (not folded into bs_match).
+///
+/// OTP's `bs_get_tail` builds the tail sub-bitstring from `sb->start..sb->end`
+/// and writes ONLY `$Dst`; it never mutates `sb->start` and never writes the
+/// context register back (`erts/emulator/beam/emu/bs_instrs.tab`, the
+/// `bs_get_tail.execute` body). DREAM must mirror that: the context's position
+/// is left exactly where it was, so a later read of the same context register
+/// -- e.g. `byte_size(Ctx)`, which OTP computes as `NBYTES(sb->end -
+/// sb->start)` -- observes the unconsumed length.
+///
+/// This is the P0 HTTP/2 fix. A failable sub-byte function-clause pattern
+/// lowers to `bs_get_position` (save start) -> `bs_match` -> `bs_set_position`
+/// (restore start on the fail label) -> `bs_get_tail`. The fall-through clause
+/// then reads `byte_size(Ctx)` on the SAME context register, so `bs_get_tail`
+/// must leave that register's position untouched. Two pitfalls combine here:
+///
+/// 1. Writing the advanced context back to `src` (the obvious bug).
+/// 2. The `unsafe-arena` flip (ADR 0009, default-ON) makes a boxed `Term`
+///    clone an `Arc<Boxed>` strong-count bump that SHARES the payload
+///    (`tagged.rs::clone_word`). So advancing the context behind a mut borrow
+///    of an `eval_operand` clone mutates the *register's* context IN PLACE,
+///    corrupting it even without a write-back. (Flip-OFF clones deep-copy the
+///    box, so the aliasing does not occur there -- but the fix must be correct
+///    in both states.)
+///
+/// We therefore take an INDEPENDENT owned context via `into_repr_owned`
+/// (flip-ON: deep-clones the still-shared payload in `boxed_take`; flip-OFF:
+/// moves the sole-owned deep copy out), advance THAT, and write only `$Dst`.
+/// The source register is never read mutably and never written, so its
+/// position is preserved exactly as OTP leaves `sb->start`.
 pub(crate) fn get_tail<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    let src_reg = ctx_register(src)?;
-    let mut value = eval_operand(src, process)?;
-    let term = {
-        let ctx = value
-            .as_match_context_mut()
-            .ok_or(InterpError::UnsupportedInstruction {
+    let value = eval_operand(src, process)?;
+    // Own an independent context so advancing it cannot touch the register's
+    // (possibly Arc-shared) copy under the unsafe-arena flip.
+    let mut owned = match value.into_repr_owned() {
+        ReprOwned::MatchContext(c) => c,
+        _ => {
+            return Err(InterpError::UnsupportedInstruction {
                 opcode: 165, // bs_get_tail
                 name: "bs_get_tail: source register did not hold a match context",
-            })?;
+            });
+        }
+    };
+    let term = {
+        let ctx = &mut owned;
         match ctx.get_tail() {
             Ok(t) => t,
             Err(BitExtractError::NotEnoughBits) => unreachable!("get_tail consumes all remaining"),
@@ -373,8 +407,8 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
             }
         }
     };
-    // Write the advanced context back, then the tail.
-    store_register(src_reg, value, process)?;
+    // Write ONLY the tail; the context register keeps its original position
+    // (OTP's bs_get_tail does not write `$Src`).
     store_register(dst, term, process)?;
     process.ip += 1;
     Ok(())

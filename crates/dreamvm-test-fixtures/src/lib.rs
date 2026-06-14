@@ -366,6 +366,18 @@ static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.beam");
 
 // ---------------------------------------------------------------------------
+// P0 HTTP/2 bit-syntax fix: a FAILED sub-byte `bs_match` must leave the source
+// binary intact for the next clause. The OTP compiler saves the start position
+// (bs_get_position) before the match and restores it (bs_set_position) on the
+// fail label, then bs_get_tail rebinds the original binary. Before the fix
+// DREAM leaked the advanced offset into the fall-through clause
+// (`{fallthrough,0}` where OTP sees `{fallthrough,1}`), breaking every failable
+// sub-byte clause -- notably hpax/HPACK HTTP/2 header decoding. Oracle values
+// pinned against OTP 29.0.1 in interp_oracle.toml.
+// ---------------------------------------------------------------------------
+static BS_MATCH_FAIL_RESTORE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_fail_restore.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 bit-binary chunk 4: type-test and size BIFs on sub-byte BitBinary.
 // Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
 // values produced by the chunk-2 match path, plus byte-aligned controls.
@@ -1158,6 +1170,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match" => BIN_MATCH_BEAM,
         // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
+        // P0 HTTP/2: failed sub-byte bs_match must restore the source binary.
+        "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
         // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
         "bitstring_predicates" => BITSTRING_PREDICATES_BEAM,
         // v0.6 bit-binary chunk 5: Repr::Binary-consumer audit + decode_hex path.
@@ -1430,6 +1444,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match_bits",
         "bitstring_badarg",
         "bitstring_predicates",
+        "bs_match_fail_restore",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
         "c12_sup_gen_server_driver",

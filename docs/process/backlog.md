@@ -54,38 +54,42 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Interp correctness (P0)
 
-- **Failed sub-byte literal `bs_match` corrupts the binary offset seen
-  by the next function clause (`dreamvm-interp`, P0).** When a function
-  clause whose head is a sub-byte literal bit-segment FAILS to match,
-  DREAM leaks an advanced binary match-offset into the next clause, so
-  the fall-through clause sees a corrupted (apparently empty) binary.
-  Minimal erlc-compiled differential (real `.beam`, no Elixir), vs OTP
-  29.0.1:
+- **RESOLVED -- Failed sub-byte literal `bs_match` corrupted the binary
+  offset seen by the next function clause (`dreamvm-interp`, P0).** Root
+  cause was `bs_get_tail` (`dispatch::binary::get_tail`) mutating the
+  match-context register. OTP's `bs_get_tail`
+  (`erts/emulator/beam/emu/bs_instrs.tab`, `bs_get_tail.execute`) builds
+  the tail from `sb->start..sb->end` and writes ONLY `$Dst` -- it never
+  advances `sb->start` nor writes the context register back. A failable
+  sub-byte clause lowers to `bs_get_position` (save) -> `bs_match` ->
+  `bs_set_position` (restore on fail) -> `bs_get_tail`, and the
+  fall-through clause reads `byte_size(Ctx)` on the SAME register (OTP
+  computes `NBYTES(sb->end - sb->start)`). DREAM (a) wrote the advanced
+  context back, and (b) under the `unsafe-arena` flip aliased the
+  register's `Arc<Boxed>` context and advanced it in place
+  (`tagged::clone_word` shares; no COW in `boxed_mut`), so the
+  fall-through saw zero remaining bits (`{fallthrough,0}` vs OTP's
+  `{fallthrough,1}`). Fix: `get_tail` takes an INDEPENDENT owned context
+  via `Term::into_repr_owned`, advances that, and writes only `$Dst` --
+  the source register is never borrowed mutably nor written. Correct in
+  BOTH flip states. Differential proof: fixture `bs_match_fail_restore`
+  (`crates/dreamvm-test-fixtures/sources/bs_match_fail_restore.erl`),
+  dedicated test `crates/dreamvm-interp/tests/bs_match_fail_restore.rs`
+  + 14 oracle entries in `interp_oracle.toml`, byte-for-byte vs OTP
+  29.0.1 across the minimal repro, an HPACK-shaped leading-bit dispatch,
+  nested matches, a partial-then-fail match, and successful matches.
+  Failing-first confirmed (`{fallthrough,0}` before, `{fallthrough,1}`
+  after). The original repro:
   ```erlang
   f(<<2#001:3, _/bitstring>>) -> matched;
   f(B) when is_binary(B)      -> {fallthrough, byte_size(B)}.
-  %% f(<<130>>):  OTP -> {fallthrough,1}   DREAM -> {fallthrough,0}
+  %% f(<<130>>):  OTP -> {fallthrough,1}   DREAM (pre-fix) -> {fallthrough,0}
   ```
-  `<<130>>` = `0b100...`, so the `2#001:3` clause must NOT match and the
-  binary must arrive intact at the `is_binary` clause -- OTP reports
-  `byte_size = 1`, DREAM reports `0`. Helpers around it are all correct
-  in isolation (a single sub-byte segment matches fine: `<<F:1,I:7>>`,
-  `<<1:1,Idx:7>>` both work); the defect is the failed-match path not
-  restoring the match context before the next clause is tried.
-  **Impact: this is the HTTP/2 blocker.** hpax's `decode_headers` is
-  built entirely on such clauses (`<<0b1::1, rest>>`,
-  `<<0b001::3, rest>>`, `<<0b01::2, ...>>`, `<<0b0000::4, ...>>`); on
-  DREAM the `<<0b001::3>>` (dynamic-table-size) clause fails on a normal
-  indexed field and corrupts the binary, so `decode_headers` sees `<<>>`
-  and decodes ZERO headers. Bandit then gets an empty `:path` pseudo-
-  header and resets the HTTP/2 stream (PROTOCOL_ERROR). C BEAM serves
-  HTTP/2 200 for the identical request. Reproduced both via the live
-  acceptance app (`crates/dreamvm-acceptance/tests/http2.rs`, Leg 2) and
-  via direct precompiled-`.beam` differential on hpax
-  (`HPAX.decode(<<130>>, table)` -> OTP `[{<<":method">>,<<"GET">>}]`,
-  DREAM `[]`). Fix unblocks HTTP/2 end-to-end (ALPN/`h2` negotiation
-  already works -- proven by `http2.rs` Leg 1). Sibling-owned crate
-  (interp); filed here from the acceptance lane.
+  This was the HTTP/2 blocker: hpax's `decode_headers` is built entirely
+  on such failable sub-byte clauses, so the fix unblocks HPACK header
+  decoding end-to-end (the `http2.rs` acceptance Leg 2 path; ALPN/`h2`
+  already worked per Leg 1). See the interp scope doc section
+  "v0.6 -- `bs_get_tail` fail-restore invariant (P0 HTTP/2)".
 
 ## Substrate / scheduler readiness
 

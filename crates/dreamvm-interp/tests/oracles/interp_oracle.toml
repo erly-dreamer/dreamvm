@@ -1396,6 +1396,128 @@ args = ["<<1,2,3>>"]
 expected_value = "{<<2,3>>,true}"
 
 # ---------------------------------------------------------------------------
+# bs_match_fail_restore fixture: P0 HTTP/2 -- a FAILED sub-byte `bs_match` must
+# leave the source binary intact for the next function clause.
+#
+# A failable sub-byte function-clause pattern lowers to `bs_get_position` (save
+# the start position) -> `bs_match` -> `bs_set_position` (restore on the fail
+# label) -> `bs_get_tail`. OTP's `bs_get_tail` builds the tail from
+# `sb->start..sb->end` and writes ONLY `$Dst` -- it never advances `sb->start`
+# nor writes the context register back -- so the fall-through clause's
+# `byte_size(Ctx)` (which OTP computes as `NBYTES(sb->end - sb->start)`) sees
+# the ORIGINAL length. DREAM previously (a) wrote the advanced context back, and
+# (b) under the unsafe-arena flip aliased the register's `Arc<Boxed>` context
+# and advanced it IN PLACE, so the fall-through saw zero remaining bits
+# (`{fallthrough,0}` instead of `{fallthrough,1}`). That broke every failable
+# sub-byte clause -- notably hpax/HPACK HTTP/2 header decoding.
+#
+# Verified against OTP 29.0.1 (erl -noshell, bs_match_fail_restore.beam on the
+# pinned OTP). 130 = 2#10000010; sub-byte literal args are pre-assembled into
+# whole bytes for the term-notation parser.
+#
+# OTP source: erts/emulator/beam/emu/bs_instrs.tab (bs_get_tail.execute,
+# bs_get_position, bs_set_position) + erts/emulator/beam/erl_bits.c
+# (erts_bs_get_position / erts_bs_set_position).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bs_fail_restore_fallthrough_one_byte"
+fixture = "bs_match_fail_restore"
+function = "f"
+args = ["<<130>>"]
+expected_value = "{fallthrough,1}"
+
+[[entries]]
+name = "bs_fail_restore_match_succeeds"
+fixture = "bs_match_fail_restore"
+function = "f"
+args = ["<<32>>"]
+expected_value = "matched"
+
+[[entries]]
+name = "bs_fail_restore_hpack_indexed"
+fixture = "bs_match_fail_restore"
+function = "hpack_shape"
+args = ["<<130>>"]
+expected_value = "{indexed,2}"
+
+[[entries]]
+name = "bs_fail_restore_hpack_literal_inc"
+fixture = "bs_match_fail_restore"
+function = "hpack_shape"
+args = ["<<65>>"]
+expected_value = "{literal_inc,1}"
+
+[[entries]]
+name = "bs_fail_restore_hpack_table_size"
+fixture = "bs_match_fail_restore"
+function = "hpack_shape"
+args = ["<<34>>"]
+expected_value = "{table_size,2}"
+
+[[entries]]
+name = "bs_fail_restore_hpack_literal_never"
+fixture = "bs_match_fail_restore"
+function = "hpack_shape"
+args = ["<<19>>"]
+expected_value = "{literal_never,3}"
+
+[[entries]]
+name = "bs_fail_restore_hpack_fallthrough"
+fixture = "bs_match_fail_restore"
+function = "hpack_shape"
+args = ["<<15>>"]
+expected_value = "{fallthrough,1}"
+
+[[entries]]
+name = "bs_fail_restore_nested_inner_fail"
+fixture = "bs_match_fail_restore"
+function = "nested"
+args = ["<<63>>"]
+expected_value = "{tag,1,rest,5}"
+
+[[entries]]
+name = "bs_fail_restore_partial_then_fail"
+fixture = "bs_match_fail_restore"
+function = "partial_then_fail"
+args = ["<<1,2>>"]
+expected_value = "{fallthrough,2}"
+
+[[entries]]
+name = "bs_fail_restore_partial_then_match"
+fixture = "bs_match_fail_restore"
+function = "partial_then_fail"
+args = ["<<1,224>>"]
+expected_value = "first"
+
+[[entries]]
+name = "bs_fail_restore_success_unaffected"
+fixture = "bs_match_fail_restore"
+function = "success"
+args = ["<<32>>"]
+expected_value = "{ok,5}"
+
+[[entries]]
+name = "bs_fail_restore_success_other"
+fixture = "bs_match_fail_restore"
+function = "success"
+args = ["<<255>>"]
+expected_value = "{other,1}"
+
+[[entries]]
+name = "bs_fail_restore_two_clause_exact"
+fixture = "bs_match_fail_restore"
+function = "two_clause_size"
+args = ["<<32,0>>"]
+expected_value = "exact16"
+
+[[entries]]
+name = "bs_fail_restore_two_clause_rest"
+fixture = "bs_match_fail_restore"
+function = "two_clause_size"
+args = ["<<255,255,255>>"]
+expected_value = "{rest,3}"
+
+# ---------------------------------------------------------------------------
 # bin_construct_bits fixture: bit-binary chunk 3 -- the CONSTRUCT side returns
 # sub-byte BitBinary results (the mirror of chunk 2).
 #
