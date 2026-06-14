@@ -92,8 +92,9 @@ one variant for async-specific failure. Eight variants:
   `whereis_name`). Lifted from `GlobalError::UnexpectedReply`.
 - `RpcTimeout { call }` -- round-trip exceeded the per-call timeout
   (default 5s).
-- `NodeDown { call }` -- dist channel closed before reply arrived, or
-  adapter send error drained wakers (see *Notes on design choices*).
+- `NodeDown { call, reason: ClosedReason }` -- dist channel closed before
+  reply arrived, or adapter send error drained wakers; carries the close
+  reason captured by the async drive loop (see *Notes on design choices*).
 - `ZeroCreation(erly_rpc::ZeroCreation)` -- the supplied
   `HandshakeIdentity` carried `creation == 0`, which is invalid per
   ADR 0012.
