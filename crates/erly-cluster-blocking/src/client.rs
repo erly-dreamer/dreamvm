@@ -30,7 +30,10 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{ClusterClientError, map_session_error};
 
-/// Default per-call timeout: 5s (matches `Session`'s common pattern).
+/// Default per-RPC timeout: 5s (matches `Session`'s common pattern).
+///
+/// Multi-RPC methods such as [`ClusterClient::system_info`] apply this
+/// deadline to each underlying round trip, not to the aggregate method.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connection-owning live client for BEAM-cluster introspection.
@@ -81,7 +84,12 @@ where
     /// constructors (per ADR 0025, on `erly-node-blocking`) build the adapter and
     /// `Rpc` themselves, then call this.
     ///
-    /// The default per-call timeout is [`DEFAULT_TIMEOUT`] (5s).
+    /// The `peer_info` value is part of that caller-supplied authenticated
+    /// triple. Generic [`Adapter`] implementations do not expose peer identity,
+    /// so this constructor cannot validate it. The concrete [`connect`](Self::connect)
+    /// path derives `peer_info` from the established [`DistConnection`].
+    ///
+    /// The default per-RPC timeout is [`DEFAULT_TIMEOUT`] (5s).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             adapter,
@@ -91,7 +99,10 @@ where
         }
     }
 
-    /// The validated identity of the remote peer.
+    /// The remote peer identity.
+    ///
+    /// Validated by [`connect`](Self::connect) for the concrete
+    /// [`DistConnection`] path; caller-supplied for [`with_adapter`](Self::with_adapter).
     pub fn peer(&self) -> &PeerInfo {
         &self.peer_info
     }
@@ -102,9 +113,11 @@ where
         drop(self);
     }
 
-    /// Override the default per-call timeout.
+    /// Override the default per-RPC timeout.
     ///
-    /// Applies to every subsequent call on this client. Initial default: 5s.
+    /// Applies to every subsequent RPC round trip on this client. Multi-RPC
+    /// methods such as [`system_info`](Self::system_info) may therefore wait
+    /// up to this timeout once per requested key. Initial default: 5s.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
@@ -359,7 +372,9 @@ where
     /// Call `erlang:system_info/1` for each key in `keys`, assembling a
     /// `SystemInfo`.
     ///
-    /// Issues N sequential round trips (one per key).
+    /// Issues N sequential round trips (one per key). The client timeout is a
+    /// per-RPC deadline, so the aggregate method can wait up to
+    /// `keys.len() * timeout` in the worst case.
     pub fn system_info(
         &mut self,
         keys: &[system::SystemInfoKey],

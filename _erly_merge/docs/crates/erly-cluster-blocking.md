@@ -81,7 +81,10 @@ load-bearing"):
 `ClusterClient` is a thin owning wrapper over `Session`. Each method
 constructs a local `Session` over its `&mut self` borrows of `adapter`
 + `rpc`, delegates, and returns the result. No new RPC verbs are
-introduced -- the sans-io `Session` remains canonical.
+introduced -- the sans-io `Session` remains canonical. The client timeout
+is a per-RPC round-trip deadline. Methods that intentionally compose
+several OTP calls, such as `system_info(&[...])`, can wait up to one
+deadline per underlying call.
 
 ### Public surface
 
@@ -90,7 +93,7 @@ pub struct ClusterClient<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
-    timeout: Duration,  // default per-call timeout
+    timeout: Duration,  // default per-RPC timeout
 }
 
 impl ClusterClient<DistConnection> {
@@ -107,8 +110,9 @@ impl<A: Adapter> ClusterClient<A> {
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 
-    /// Override the default per-call timeout. Initial default: 5s
-    /// (matches `Session`'s common pattern).
+    /// Override the default per-RPC timeout. Initial default: 5s
+    /// (matches `Session`'s common pattern). Multi-RPC methods such as
+    /// `system_info(&[...])` apply it once per underlying round trip.
     pub fn set_timeout(&mut self, timeout: Duration);
 
     /// Zero-side-effect liveness probe (`erlang:node/0`). Useful as
@@ -148,6 +152,12 @@ impl<A: Adapter> ClusterClient<A> {
     // ... etc ...
 }
 ```
+
+`connect` derives `peer_info` from the authenticated `DistConnection`
+handshake. `with_adapter` is the generic injection point for a
+caller-supplied authenticated `(adapter, rpc, peer_info)` triple; the
+`Adapter` trait does not expose peer identity, so generic construction
+cannot validate `peer_info` independently.
 
 ### Error type
 
