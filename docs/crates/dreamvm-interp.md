@@ -333,7 +333,20 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     bounds-checked accessors (`eval_operand` / `peek_operand` reads return the
     shared nil sentinel past the bank, `store_register` calls `ensure_x`) plus
     the contiguous args/env splat sites (`set_args`, the closure / apply-fun
-    layouts). The grow branch is *cold* -- typical BEAM arities are single-digit
+    layouts). **The `ensure_x` contract now covers every *dynamic* `x_regs`
+    write/read site, not just the splat paths.** The right-size lane initially
+    left a handful of raw-index sites that bypassed the grow: `op_make_fun3`'s
+    destination write and `dispatch_call_fun_term`'s captured-env binding both
+    did a raw `x_regs[idx] = ...` that panicked with an index-out-of-bounds once
+    the bank was right-sized and bytecode named a register past the initial 16
+    (in-VM `erlc` form compilation -- `compile_forms_probe` -- is the witness).
+    Those writes now route through `store_register` / `ensure_x`; the dynamic
+    fun/MFA reads at `X[arity]` / `X[arity+1]` in `call_fun` / `apply` go through
+    the `read_x` helper (nil for a slot past the grown bank, mirroring the
+    eager-1024 read). The remaining raw indexings are provably-low fixed indices
+    (`X[0..3]` for results / catch-unwind / MFA) or slots the calling convention
+    already wrote, so they cannot exceed the bank. The grow branch is *cold* --
+    typical BEAM arities are single-digit
     and cross-call live values spill to the Y stack, so the working X set fits
     the initial 16; criterion under `--features unsafe-arena` shows no
     significant change on fib28 or list_walk (the hot writes hit low,

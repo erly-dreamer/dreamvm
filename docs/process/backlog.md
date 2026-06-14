@@ -1847,6 +1847,23 @@ says it does. "We might need this someday" is not a trigger.
   and narrow-`Term` (NaN-boxing) stay available if the per-process
   residual ever re-dominates. Authoritative measurement:
   `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
+  **Raw-index follow-up (DONE 2026-06-14, Gate-1 correctness):** the
+  right-size lane routed the *known* write paths through `ensure_x` but
+  left a few raw `x_regs[idx]` sites that bypassed the grow -- a latent
+  index-out-of-bounds panic on bytecode naming a register past the
+  initial 16 (the eager-1024 alloc had hidden it). An exhaustive
+  `x_regs[` audit across `dreamvm-interp` (lib.rs + dispatch/*) found
+  exactly two unsafe WRITE sites -- `op_make_fun3`'s destination write
+  (the one `compile_forms_probe` caught) and `dispatch_call_fun_term`'s
+  captured-env binding `x_regs[arity + i]` -- now both routed through
+  `store_register` / `ensure_x`. The dynamic fun/MFA READS at
+  `X[arity]` / `X[arity+1]` in `call_fun` / `apply` now go through a
+  `read_x` helper (nil for a slot past the grown bank, matching the
+  eager-1024 read). All other raw indexings are provably-low fixed
+  indices (`X[0..3]`) or slots the calling convention already wrote.
+  Guarded by `make_fun3_to_high_x_register_grows_bank_no_panic` (drives
+  the real opcode to X[900]); `compile_forms_probe` green both flip
+  states.
 - **`dreamvm-process` per-process memory floor (IN, not CONTINGENT).**
   **ADVANCED 2026-06-14.** Root-caused + the dominant component fixed: the
   per-proc RSS was ~174 kB (~70x C BEAM's ~2.5 kB), of which **~126 kB was

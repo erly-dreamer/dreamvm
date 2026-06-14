@@ -15511,18 +15511,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             creator: Some(self.process.pid.clone()),
         };
         let fun_term = Term::fun(closure);
-        match dst {
-            Register::X(idx) => {
-                self.process.x_regs[*idx as usize] = fun_term;
-            }
-            Register::Y(idx) => {
-                let y_top = self.process.y_top;
-                let pos = *idx as usize;
-                if pos < y_top {
-                    self.process.y_stack[y_top - 1 - pos] = fun_term;
-                }
-            }
-        }
+        // Route the destination write through `store_register` so a high X
+        // index grows the on-demand bank (X_REG_INITIAL..X_REG_COUNT) instead
+        // of indexing a raw slot. A raw `x_regs[idx]` write here panicked once
+        // the bank was right-sized (1c0a24d5): make_fun on bytecode that uses
+        // a register at or beyond the initial bank (e.g. in-VM form compilation)
+        // hit an index-out-of-bounds. `store_register` also handles the Y case
+        // and surfaces a typed RegisterOutOfBounds for idx >= X_REG_COUNT.
+        store_register(*dst, fun_term, self.process)?;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -15546,7 +15542,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let arity_usize = *arity as usize;
-        let fun_term = self.process.x_regs[arity_usize].clone();
+        // Read the fun slot via `read_x`: a never-written valid index (>= the
+        // grown bank, < X_REG_COUNT) yields nil rather than panicking on a raw
+        // index -- the eager-1024 read contract, preserved after the right-size.
+        let fun_term = read_x(self.process, arity_usize);
         self.dispatch_call_fun_term(fun_term, *arity, "CallFun")
     }
 
@@ -15586,7 +15585,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
             return Err(InterpError::Exception(exc));
         }
-        // Bind captured env into X[arity..arity+num_free].
+        // Bind captured env into X[arity..arity+num_free]. Grow the bank to
+        // cover the top env slot before writing: args occupy X[0..arity) and
+        // the fun was read from X[arity], but the env slots can run past the
+        // initial bank, so a raw `x_regs[arity + i]` write would panic on a
+        // closure with enough free vars (the same right-size regression class
+        // as make_fun). `ensure_x` is the no-op fast path when the slot is
+        // already allocated.
+        let env_top = arity_usize + closure.env.len();
+        if env_top > 0 {
+            self.process.ensure_x(env_top - 1);
+        }
         for (i, env_t) in closure.env.iter().enumerate() {
             self.process.x_regs[arity_usize + i] = env_t.clone();
         }
@@ -15887,8 +15896,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Apply`] (extracted iter 42 Stage 2).
     fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
-        let mod_term = self.process.x_regs[arity_usize].clone();
-        let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
+        // M/F live at X[arity]/X[arity+1] (placed by the caller); read via
+        // `read_x` so a slot past the grown bank yields nil (the eager-1024
+        // contract) instead of panicking on a raw index after the right-size.
+        let mod_term = read_x(self.process, arity_usize);
+        let fun_term_arg = read_x(self.process, arity_usize + 1);
         // Both M and F must be atoms.
         let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
             (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
@@ -16191,8 +16203,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
-        let mod_term = self.process.x_regs[arity_usize].clone();
-        let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
+        // M/F at X[arity]/X[arity+1] read via `read_x`: nil for a slot past the
+        // grown bank, matching the eager-1024 read contract post right-size.
+        let mod_term = read_x(self.process, arity_usize);
+        let fun_term_arg = read_x(self.process, arity_usize + 1);
         let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
             (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
             _ => {
@@ -18016,6 +18030,22 @@ fn store_register<P: SchedulingPolicy>(
             Ok(())
         }
     }
+}
+
+/// Read X register `idx`, returning nil for a valid-but-never-written slot.
+///
+/// The read-side companion of [`ProcessImpl::ensure_x`]: it mirrors the
+/// [`eval_operand`]/[`peek_operand`] X-register contract for the *raw* read
+/// sites that index `x_regs` by a dynamic register number (the fun/MFA slot at
+/// `X[arity]`/`X[arity+1]` in `call_fun`/`apply`). Under the eager-1024
+/// allocation those slots existed and read as nil; after the on-demand
+/// right-size a raw `x_regs[idx]` would panic when `idx` is past the grown
+/// bank. An index at or beyond [`X_REG_COUNT`] is genuinely out of bounds and
+/// also reads as nil here -- the callers that need a hard bounds error route
+/// through [`store_register`]/[`eval_operand`] instead.
+#[inline]
+fn read_x<P: SchedulingPolicy>(process: &ProcessImpl<P>, idx: usize) -> Term {
+    process.x_regs.get(idx).cloned().unwrap_or_else(Term::nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -20646,6 +20676,56 @@ mod tests {
         let neighbour =
             eval_register(Register::X(899), &process).expect("gap slot must read, not error");
         assert_eq!(neighbour, Term::nil(), "gap slot X[899] must be nil");
+    }
+
+    /// Regression: `make_fun3` writing its closure to a high X register must
+    /// grow the on-demand bank, not panic on a raw index.
+    ///
+    /// The X-register right-size (1c0a24d5) routed the *known* write paths
+    /// through `ensure_x` but left `op_make_fun3`'s destination write as a raw
+    /// `x_regs[idx]` store. Bytecode that targets a register at or beyond the
+    /// initial bank (e.g. in-VM `erlc` form compilation, which compile_forms
+    /// exercises) hit `index out of bounds: len is 17 but index is 17`. This
+    /// drives the real `MakeFun3` opcode through the dispatcher to a high
+    /// destination (X[900], well past `X_REG_INITIAL`) and asserts the bank
+    /// grew and the closure read back -- no panic, the eager-1024 behaviour.
+    #[test]
+    fn make_fun3_to_high_x_register_grows_bank_no_panic() {
+        let atom_table = make_atom_table();
+        let test_atom = atom_table.intern("test").unwrap();
+        let bif_table = BifTable::new();
+        // make_fun3 -> X[900], 0 free vars; then Return (returns X[0]).
+        let module = minimal_module(vec![
+            Instruction::MakeFun3 {
+                module: test_atom.clone(),
+                function: test_atom.clone(),
+                arity: 0,
+                fun_label: 0,
+                num_free: 0,
+                dst: Register::X(900),
+                env: Vec::new(),
+                index: 0,
+                old_uniq: 0,
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        assert_eq!(process.x_regs.len(), X_REG_INITIAL);
+        process.x_regs[0] = Term::from(7i64); // survives as the return value
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None)
+            .expect("make_fun3 to a high register must not panic");
+
+        assert!(
+            process.x_regs.len() >= 901,
+            "make_fun3 -> X[900] must grow the bank to cover the index"
+        );
+        assert!(
+            matches!(process.x_regs[900].view(), ReprView::Fun(_)),
+            "X[900] must hold the closure make_fun3 created"
+        );
+        assert_eq!(result, Term::from(7i64), "X[0] is the return value");
     }
 
     /// An index AT or beyond the logical register count is genuinely out of
