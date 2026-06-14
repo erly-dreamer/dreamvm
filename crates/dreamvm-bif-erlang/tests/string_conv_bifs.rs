@@ -253,6 +253,93 @@ fn integer_to_list_cost_is_1() {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:integer_to_list/2 (base form)
+//
+// Differential against OTP 29.0.1 `erlang:integer_to_list/2`:
+//   integer_to_list(130, 16)  -> "82"
+//   integer_to_list(255, 16)  -> "FF"   (uppercase digits)
+//   integer_to_list(-255, 16) -> "-FF"
+//   integer_to_list(0, 16)    -> "0"
+//   integer_to_list(5, 2)     -> "101"
+//   integer_to_list(35, 36)   -> "Z"    (max base)
+//   integer_to_list(255, 1)   -> badarg (base < 2)
+//   integer_to_list(255, 37)  -> badarg (base > 36)
+//   integer_to_list(foo, 16)  -> badarg (non-integer)
+//   integer_to_list(255, foo) -> badarg (non-integer base)
+//
+// This is the BIF that OTP's io_lib_format:unprefixed_integer/6 calls for
+// `~b`/`~B` with an explicit base (e.g. `io_lib:format("~2.16.0b", [130])`);
+// its absence made the base-conversion controls raise `bad argument`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_to_list_2_base16() {
+    let result = call("integer_to_list", 2, &[int(130), int(16)]).unwrap();
+    assert_eq!(result, charlist("82"));
+}
+
+#[test]
+fn integer_to_list_2_base16_uppercase_digits() {
+    let result = call("integer_to_list", 2, &[int(255), int(16)]).unwrap();
+    assert_eq!(result, charlist("FF"));
+}
+
+#[test]
+fn integer_to_list_2_negative() {
+    let result = call("integer_to_list", 2, &[int(-255), int(16)]).unwrap();
+    assert_eq!(result, charlist("-FF"));
+}
+
+#[test]
+fn integer_to_list_2_zero() {
+    let result = call("integer_to_list", 2, &[int(0), int(16)]).unwrap();
+    assert_eq!(result, charlist("0"));
+}
+
+#[test]
+fn integer_to_list_2_base2() {
+    // OTP: integer_to_list(5, 2) -> "101"
+    let result = call("integer_to_list", 2, &[int(5), int(2)]).unwrap();
+    assert_eq!(result, charlist("101"));
+}
+
+#[test]
+fn integer_to_list_2_base36_max_digit() {
+    // OTP: integer_to_list(35, 36) -> "Z"
+    let result = call("integer_to_list", 2, &[int(35), int(36)]).unwrap();
+    assert_eq!(result, charlist("Z"));
+}
+
+#[test]
+fn integer_to_list_2_base_too_small_is_badarg() {
+    let err = call("integer_to_list", 2, &[int(255), int(1)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn integer_to_list_2_base_too_large_is_badarg() {
+    let err = call("integer_to_list", 2, &[int(255), int(37)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn integer_to_list_2_non_integer_value_is_badarg() {
+    let err = call("integer_to_list", 2, &[atom_term("foo"), int(16)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn integer_to_list_2_non_integer_base_is_badarg() {
+    let err = call("integer_to_list", 2, &[int(255), atom_term("foo")]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn integer_to_list_2_cost_is_1() {
+    assert_eq!(find_bif("integer_to_list", 2).cost, 1);
+}
+
+// ---------------------------------------------------------------------------
 // erlang:iolist_to_binary/1
 // ---------------------------------------------------------------------------
 

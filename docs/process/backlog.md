@@ -404,15 +404,21 @@ remaining work items.
 
 ## Stdlib BIFs
 
-- **`io_lib:format/2` with `~F.P.PadModC` based-integer control raises
-  `bad argument` (`dreamvm-bif-erlang` / io_lib, found 2026-06-14).**
-  `io_lib:format("~2.16.0b", [130])` -> OTP 29.0.1 returns `"82"`;
-  DREAM raises `bad argument` in `io_lib:format/2`. The field-width +
-  precision + pad-char form of the `b`/`B` (based-integer) control is
-  unsupported. Differential repro (escript / `dream escript`):
-  `io_lib:format("~2.16.0b", [130])`. Common in hex-dump / encoding
-  helpers; surfaced while building an HPACK differential. Plain
-  `~.16b` works; only the padded field-width form fails.
+- **RESOLVED (2026-06-14): `io_lib:format/2` with based-integer `~b`/`~B`
+  controls raised `bad argument` (`dreamvm-bif-erlang`).** Root cause was
+  NOT the formatter (erly-io-lib's `~b`/`~B` field/precision/pad/base
+  handling was already correct, and DREAM has no native `io_lib` BIF -- it
+  runs real OTP `io_lib.beam`). The real cause: `io_lib_format:unprefixed_integer/6`
+  calls `erlang:integer_to_list(Int, Base)` (a real OTP BIF,
+  `bif.tab:739`), and DREAM only implemented arity 1. The missing
+  `erlang:integer_to_list/2` made every based-integer control raise
+  `badarg`. Fix: added `erlang:integer_to_list/2` (2..=36, uppercase
+  digits, leading `-`, "0" for zero, bigint support) mirroring
+  `integer_to_binary/2` but emitting a charlist. Differential failing-first
+  test in `tests/string_conv_bifs.rs` (11 cases vs OTP 29.0.1, incl.
+  `integer_to_list(130, 16) -> "82"`). Note: the original triage
+  ("field-width + pad form unsupported") was a misdiagnosis -- `~2.16.0b`
+  worked once the underlying BIF existed.
 - **`dream elixir <script>` / on-the-fly Elixir `.exs` compile is broken
   (`dreamvm-cli` / interp / code-server, found 2026-06-14).** ANY `.exs`
   run via `dream elixir` (even `IO.puts("hi")`) fails with
@@ -2037,8 +2043,25 @@ faithful):
   failing-first proven. DT-3a is closed at the `re:run` level: dialyzer's
   `pp_spec` -> `re:run(<iolist>, ...)` now returns `{match,...}` instead
   of `badarg`, so the wrapped signature is produced and the
-  default-indentation warning text matches. The PATTERN path is unchanged
-  (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
+  default-indentation warning text matches.
+- **GAP-8b (follow-on to GAP-8): `re:run`/`re:compile`/`re:replace`/`re:split`
+  reject an `iodata()` / non-UTF-8 PATTERN. -- RESOLVED (2026-06-14).**
+  Crate `dreamvm-bif-erlang`, `src/re.rs`. OTP's pattern is
+  `iodata() | unicode:charlist()` (`re.erl:283`) and the C BIF flattens a
+  non-MP pattern with the same `erts_iolist_to_buf` path as the subject.
+  DREAM's pattern path went through `term_to_string`, which rejected
+  non-UTF-8 binaries and real iolists (deep nesting, embedded binaries,
+  improper tails). Fix: new `term_to_pattern_string` flattens via
+  `stdlib::collect_iolist` then latin1-or-UTF-8-decodes (same byte->text
+  mapping as `Subject::decode`), wired into all four functions' raw-pattern
+  paths; the now-dead `term_to_string` was removed. A latent UTF-8 bug in
+  `translate_pcre_quirks` (byte-at-a-time `b as char` split multi-byte
+  chars) was fixed in the same pass -- it copies full UTF-8 chars now, which
+  the high-byte-pattern test exposed. Differential failing-first tests vs
+  OTP 29.0.1: iolist pattern `["a",<<"b">>] -> {match,[{0,2}]}`,
+  improper-tail pattern, high-byte binary pattern `<<200>>` against a latin1
+  subject `-> {match,[{0,1}]}`, and `re:compile(<<200>>) -> {ok,_}`. The
+  ANSI_REGEXP class-quirk test still passes (class logic unchanged).
 - **GAP-9 (blocks DT-4): `--build_plt --apps erts` aborts (Rust UB).**
   Crate `dreamvm-interp` / `dreamvm-bif-erlang` (NOT the arena kernel --
   see RE-ATTRIBUTION below). Non-unwinding abort `slice::from_raw_parts_mut

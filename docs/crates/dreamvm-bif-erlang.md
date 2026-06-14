@@ -614,6 +614,18 @@ flattens the args list, converts each arg through
 lines of in-tree directive parsing + ~w / ~p / ~s / ~b / ~c / ~f / ~e / ~g /
 width / precision / `~t` modifier / `~i` / `~~` / `~n` rendering are gone.
 
+Note that `io_lib:format` is the *erly* port only when invoked via the `io:`
+BIFs. `io_lib:format/2` called *directly* runs real OTP `io_lib.beam`
+bytecode (DREAM has no native `io_lib` BIF), so the based-integer controls
+`~b`/`~B`/`~x`/`~X` route through `io_lib_format:unprefixed_integer/6` ->
+`erlang:integer_to_list(Int, Base)`. That arity-2 BIF
+(`bif.tab` `erlang:integer_to_list/2`) is implemented in `stdlib.rs`
+(`bif_integer_to_list_2`: base 2..=36, uppercase digits, leading `-`, "0"
+for zero, bigint support, `badarg` outside range / non-integer), mirroring
+`integer_to_binary/2` but emitting a charlist. Its earlier absence made
+`io_lib:format("~2.16.0b", [130])` raise `bad argument` (GAP fixed
+2026-06-14; the formatter itself was always correct).
+
 ### `~p` printable-list heuristic + `printable_range` (latin1 default)
 
 `~p`/`~P` decide string-vs-list rendering with the host `printable_range`
@@ -797,9 +809,24 @@ the surface without grepping the registry.
     byte-accurate). This closes the DT-3a default-indentation
     divergence: dialyzer's `pp_spec` -> `re:run(<deep iolist from
     erl_pp:form>, ...)` previously `badarg`'d and fell into the
-    unwrapped-signature fallback. The PATTERN path is unchanged (still
-    `term_to_string`); a non-UTF-8 / iodata *pattern* is a separate,
-    out-of-scope gap.
+    unwrapped-signature fallback.
+  - **Pattern is full `iodata()`** (GAP-8b, RESOLVED). OTP's pattern is
+    `iodata() | unicode:charlist()` (`re.erl:283`); the C BIF flattens a
+    non-MP pattern with the same `erts_iolist_to_buf` path as the subject.
+    DREAM's `term_to_pattern_string` flattens the pattern via
+    `stdlib::collect_iolist`, then decodes latin1-or-UTF-8 (the same
+    byte->text mapping `Subject::decode` applies), so pattern and subject
+    sit on the same codepoint basis. Wired into all four raw-pattern paths
+    (`re:run` Path B, `re:compile`, `re:replace`, `re:split`); the prior
+    `term_to_string` (UTF-8-only, no iolist) was removed. Examples (OTP
+    29.0.1): iolist pattern `re:run("abc", ["a", <<"b">>]) ->
+    {match,[{0,2}]}`; improper-tail pattern `["ab"|<<"c">>] ->
+    {match,[{0,3}]}`; high-byte binary pattern `re:run(<<200,"abc">>,
+    <<200>>) -> {match,[{0,1}]}` (byte 200 is a latin1 codepoint, matched
+    against the latin1-decoded subject byte); `re:compile(<<200>>) ->
+    {ok,_}`. `translate_pcre_quirks` was also made UTF-8-safe in the same
+    pass (it walked bytes and `b as char`-split multi-byte chars; it now
+    copies full chars) -- the high-byte pattern exposed this latent bug.
 - `re:inspect/2` -- introspect compiled regex's named captures.
 - **Engine**: `fancy-regex` (see *re: engine decision* below). OTP's
   PCRE2 lookahead / lookbehind / backreferences / conditionals are

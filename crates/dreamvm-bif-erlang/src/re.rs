@@ -119,37 +119,6 @@ where
     Some(f(&cr.regex))
 }
 
-/// Extract a UTF-8 string from a Term that is either a binary or a charlist.
-fn term_to_string(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Binary(bytes) => std::str::from_utf8(bytes).ok().map(|s| s.to_owned()),
-        ReprView::Nil => Some(String::new()),
-        ReprView::Cons(_, _) => {
-            let mut s = String::new();
-            let mut cur = term.clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        let cp = match head.view() {
-                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                                char::from_u32(n as u32)?
-                            }
-                            _ => return None,
-                        };
-                        s.push(cp);
-                        cur = tail;
-                    }
-                    _ => return None,
-                }
-            }
-            Some(s)
-        }
-        _ => None,
-    }
-}
-
 /// Flatten an `re:run`/`re:replace`/`re:split` SUBJECT term to its raw bytes.
 ///
 /// OTP accepts `Subject :: iodata() | unicode:charlist()` (`re.erl:293,803`).
@@ -172,6 +141,36 @@ fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     crate::stdlib::collect_iolist(term, &mut buf).ok()?;
     Some(buf)
+}
+
+/// Flatten an `re:run`/`re:compile`/`re:replace`/`re:split` PATTERN term to a
+/// `String` for the `fancy-regex` engine.
+///
+/// OTP accepts `Pattern :: iodata() | unicode:charlist()` (`re.erl:283`); a
+/// non-MP pattern is flattened by the C BIF with the same `erts_iolist_to_buf`
+/// path as the subject (`erts/emulator/beam/erl_bif_re.c`). This mirrors that:
+/// flatten the iodata to raw bytes via the crate-canonical `collect_iolist`
+/// walker (so every shape `erlang:iolist_to_binary/1` accepts is accepted --
+/// deep nesting, embedded binaries, improper tails, bytes 0..=255), then decode
+/// those bytes for the engine.
+///
+/// Decoding matches OTP's latin1-default: valid UTF-8 is taken as UTF-8 (what
+/// the `unicode` option requires anyway, and what `fancy-regex` -- Unicode by
+/// default -- expects); otherwise each byte is a latin1 codepoint
+/// (`char::from(byte)`), so a high-byte pattern like `<<200>>` becomes the
+/// single codepoint U+00C8 and matches the latin1-decoded subject byte. This
+/// is the same byte-to-text mapping `Subject::decode` applies, keeping pattern
+/// and subject on the same codepoint basis.
+///
+/// Returns `None` only when the term is not valid iodata (e.g. a bare atom, a
+/// tuple, or an integer outside 0..=255) -- matching `term_to_bytes`/OTP's
+/// `badarg` on a malformed pattern.
+fn term_to_pattern_string(term: &Term) -> Option<String> {
+    let bytes = term_to_bytes(term)?;
+    Some(match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    })
 }
 
 /// A subject decoded into a `&str` for `fancy-regex`, plus the information
@@ -522,18 +521,29 @@ fn translate_pcre_quirks(pat: &str) -> String {
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len() + 8);
     let mut i = 0;
+    // Copy the full UTF-8 char starting at byte offset `i` (which is on a char
+    // boundary) and return its byte width. Every PCRE metacharacter this
+    // function inspects (`\`, `[`, `]`, `^`) is ASCII (< 0x80), so non-ASCII
+    // bytes are always interior to a multi-byte char and must be copied whole.
+    // A byte-at-a-time `b as char` would split a latin1-decoded high-byte
+    // pattern (e.g. `<<200>>` -> U+00C8 -> bytes C3 88) into two garbage chars.
+    let copy_char = |i: usize, out: &mut String| -> usize {
+        let ch = pat[i..].chars().next().expect("i is on a char boundary");
+        out.push(ch);
+        ch.len_utf8()
+    };
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
-            // Pass escape sequences through verbatim.
-            out.push(b as char);
-            out.push(bytes[i + 1] as char);
-            i += 2;
+            // Pass an escape sequence through verbatim: the backslash plus the
+            // full next char (which may be multi-byte).
+            out.push('\\');
+            i += 1;
+            i += copy_char(i, &mut out);
             continue;
         }
         if b != b'[' {
-            out.push(b as char);
-            i += 1;
+            i += copy_char(i, &mut out);
             continue;
         }
         // Entering a character class.
@@ -553,9 +563,9 @@ fn translate_pcre_quirks(pat: &str) -> String {
         while i < bytes.len() {
             let c = bytes[i];
             if c == b'\\' && i + 1 < bytes.len() {
-                out.push(c as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+                out.push('\\');
+                i += 1;
+                i += copy_char(i, &mut out);
                 continue;
             }
             if c == b']' {
@@ -569,8 +579,7 @@ fn translate_pcre_quirks(pat: &str) -> String {
                 i += 1;
                 continue;
             }
-            out.push(c as char);
-            i += 1;
+            i += copy_char(i, &mut out);
         }
     }
     out
@@ -587,7 +596,9 @@ fn build_regex_translated(pattern_str: &str) -> Result<Regex, fancy_regex::Error
 }
 
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    let pattern_str = match term_to_string(pattern) {
+    // OTP accepts an `iodata()` pattern (re.erl:283), not just a UTF-8
+    // string/charlist: flatten + latin1-decode like the subject path.
+    let pattern_str = match term_to_pattern_string(pattern) {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
@@ -798,10 +809,11 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         return Ok(result);
     }
 
-    // Path B: `re` is a raw pattern (binary or charlist). Compile on the fly
-    // (OTP supports this shape). A bad pattern degrades to `nomatch` per
-    // OTP's `re:run` contract.
-    let pattern_str = match term_to_string(re) {
+    // Path B: `re` is a raw pattern. OTP accepts `iodata()` here (re.erl:283),
+    // so flatten + latin1-decode like the subject path -- not just a UTF-8
+    // string/charlist. Compile on the fly (OTP supports this shape). A bad
+    // pattern degrades to `nomatch` per OTP's `re:run` contract.
+    let pattern_str = match term_to_pattern_string(re) {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
@@ -1298,8 +1310,9 @@ fn replace_inner(
     let result_bytes: Vec<u8> = if let Some(bytes) = with_regex(re, do_replace) {
         bytes
     } else {
-        // Path B: raw pattern.
-        let pattern_str = match term_to_string(re) {
+        // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
+        // flatten + latin1-decode like the subject path.
+        let pattern_str = match term_to_pattern_string(re) {
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
@@ -1504,7 +1517,9 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     let parts: Vec<Vec<u8>> = if let Some(p) = with_regex(re, do_split) {
         p
     } else {
-        let pattern_str = match term_to_string(re) {
+        // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
+        // flatten + latin1-decode like the subject path.
+        let pattern_str = match term_to_pattern_string(re) {
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
@@ -1945,6 +1960,65 @@ mod tests {
             Term::binary(vec![201]),
         ]);
         assert_match_span(&bif_re_run_2_inner(subject2, bin("b")).unwrap(), &[(1, 1)]);
+    }
+
+    /// GAP-8 follow-on: the PATTERN accepts `iodata()` like the SUBJECT does.
+    /// OTP's `re:run`/`re:compile` pattern is `iodata() | unicode:charlist()`
+    /// (`lib/stdlib/src/re.erl:283`); the C BIF flattens a non-MP pattern with
+    /// `erts_iolist_to_buf` exactly like the subject. Before this fix DREAM's
+    /// pattern path went through `term_to_string`, which rejected non-UTF-8
+    /// binaries and real iolists (deep nesting, embedded binaries, improper
+    /// tails). Ground truth probed against OTP 29.0.1:
+    ///   re:run("abc", ["a", <<"b">>])  -> {match,[{0,2}]}   (iolist pattern "ab")
+    ///   re:run("abc", ["ab"|<<"c">>])  -> {match,[{0,3}]}   (improper-tail "abc")
+    ///   re:run(<<200,"abc">>, <<200>>) -> {match,[{0,1}]}   (high-byte binary pat)
+    #[test]
+    fn run_accepts_iodata_pattern_matches_otp() {
+        // Iolist pattern [<<"a">>, $b] flattens to "ab".
+        let iolist_pat = list(vec![bin("a"), Term::int(b'b' as i64)]);
+        assert_match_span(
+            &bif_re_run_2_inner(bin("abc"), iolist_pat).unwrap(),
+            &[(0, 2)],
+        );
+        // Improper-tail-binary pattern [$a, $b | <<"c">>] flattens to "abc".
+        let improper_pat = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(Term::int(b'b' as i64), bin("c")),
+        );
+        assert_match_span(
+            &bif_re_run_2_inner(bin("abc"), improper_pat).unwrap(),
+            &[(0, 3)],
+        );
+    }
+
+    /// High-byte (non-UTF-8) binary PATTERN is treated as a latin1 byte and
+    /// matches the corresponding byte in a latin1 subject. OTP 29.0.1:
+    ///   re:run(<<200,"abc">>, <<200>>) -> {match,[{0,1}]}
+    /// Before the fix `term_to_string(<<200>>)` returned None (invalid UTF-8)
+    /// and the run raised `badarg`. The flatten+latin1-decode pattern path
+    /// matches OTP's byte semantics.
+    #[test]
+    fn run_high_byte_binary_pattern_matches_otp() {
+        let subject = Term::binary(vec![200, b'a', b'b', b'c']);
+        let pattern = Term::binary(vec![200]);
+        assert_match_span(&bif_re_run_2_inner(subject, pattern).unwrap(), &[(0, 1)]);
+    }
+
+    /// `re:compile/1` accepts a high-byte (non-UTF-8) binary pattern. OTP
+    /// 29.0.1: `element(1, re:compile(<<200>>))` -> `ok`. Before the fix the
+    /// pattern was rejected by `term_to_string` and compile raised `badarg`.
+    #[test]
+    fn compile_high_byte_binary_pattern_returns_ok_mp() {
+        let r = bif_re_compile_1_inner(Term::binary(vec![200])).unwrap();
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == ok_tag())
+                );
+                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
+            }
+            _ => panic!("expected {{ok, MP}}, got {:?}", r),
+        }
     }
 
     /// DT-3a end-to-end regression: dialyzer's `pp_spec/1` calls

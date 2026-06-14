@@ -2896,6 +2896,70 @@ pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
     Ok(list)
 }
 
+/// `erlang:integer_to_list/2` -- convert an integer to its charlist
+/// representation in the given base (2..=36). Digits >9 use uppercase A..Z;
+/// negative integers carry a leading `-`; zero renders as "0". Mirrors OTP's
+/// `Sint_to_buf` / `erts_big_to_string` radix path.
+///
+/// This is the BIF OTP's `io_lib_format:unprefixed_integer/6` calls for the
+/// `~b`/`~B` controls with an explicit base (e.g. `io_lib:format("~2.16.0b",
+/// [130])`). Without it, those controls raised `badarg` because `io_lib.beam`
+/// ran against a missing `erlang:integer_to_list/2`.
+///
+/// OTP source: `erts/emulator/beam/bif.tab` (`bif erlang:integer_to_list/2`) /
+/// `bif.c` (`integer_to_list_2` -> `integer_to_string`); base outside 2..=36 or
+/// a non-integer argument raises `badarg`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 2, cost = 1)]
+pub fn bif_integer_to_list_2(integer: Term, base: Term) -> Result<Term, Exception> {
+    let b = match base.view() {
+        ReprView::Int(n) if (2..=36).contains(&n) => n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = match integer.view() {
+        ReprView::Int(n) => {
+            if b == 10 {
+                n.to_string()
+            } else {
+                let (sign, abs) = if n < 0 {
+                    ("-", n.unsigned_abs())
+                } else {
+                    ("", n as u64)
+                };
+                let mut body = String::new();
+                let mut v = abs;
+                if v == 0 {
+                    body.push('0');
+                } else {
+                    while v > 0 {
+                        let d = (v % b as u64) as u32;
+                        let ch = if d < 10 {
+                            (b'0' + d as u8) as char
+                        } else {
+                            (b'A' + (d - 10) as u8) as char
+                        };
+                        body.insert(0, ch);
+                        v /= b as u64;
+                    }
+                }
+                format!("{sign}{body}")
+            }
+        }
+        ReprView::BigInt(n) => {
+            if b == 10 {
+                n.to_string()
+            } else {
+                n.to_str_radix(b).to_uppercase()
+            }
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut list = Term::nil();
+    for ch in s.chars().rev() {
+        list = Term::cons(Term::int(ch as i64), list);
+    }
+    Ok(list)
+}
+
 // ---------------------------------------------------------------------------
 // erlang:integer_to_binary/{1,2}
 // ---------------------------------------------------------------------------
