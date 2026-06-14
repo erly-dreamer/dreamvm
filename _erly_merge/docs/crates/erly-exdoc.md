@@ -324,8 +324,8 @@ recovers from syntax errors; the scanner trusts that recovery.
   (a generated module or large feature module).
 - **Budget.** Dominated by `erly-source`'s tree-sitter
   parse, which is ~1ms for a ~1000-line Elixir file. The
-  exdoc walk itself is linear in the number of top-level
-  forms and adds negligible overhead.
+  exdoc walk itself is linear in the total named AST nodes
+  visited and adds negligible overhead.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 

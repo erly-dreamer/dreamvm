@@ -3,8 +3,8 @@ defmodule ComprehensiveExdoc do
   A comprehensive module for testing all ExDoc attribute shapes.
 
   This module exercises all four recognised attribute names, all three
-  AttributeBody variants, heredoc indentation stripping, charlist bodies,
-  sigil fall-through, keyword-list bodies, and nested module scanning.
+  AttributeBody variants, heredoc indentation stripping, sigil fall-through,
+  keyword-list bodies, and nested module scanning.
   """
 
   @typedoc "A string alias."
