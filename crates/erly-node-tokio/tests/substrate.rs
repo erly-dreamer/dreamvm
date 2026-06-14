@@ -211,6 +211,34 @@ async fn reply_gen_call_via_trait_accepts_envelope() {
 }
 
 #[tokio::test]
+async fn reply_gen_call_rejects_invalid_peer_node_atom() {
+    let node = Node::new(make_config("substrate-bad-gencall@127.0.0.1", 1)).unwrap();
+
+    let from_pid = Pid::new(Atom::known("nonode"), 7, 0, 1);
+    let mref = Ref::new(Atom::known("peer@127.0.0.1"), 1, &[1, 0, 0]).unwrap();
+    let envelope = GenCallEnvelope {
+        from_pid: from_pid.clone(),
+        tag: GenCallTag::Mref(mref),
+        request: Term::Atom(Atom::known("status")),
+    };
+
+    let err = node
+        .reply_gen_call(&envelope, Term::Atom(Atom::known("ok")))
+        .await
+        .expect_err("invalid peer node atom must be rejected");
+    assert!(
+        matches!(
+            err,
+            erly_node_tokio::NodeError::InvalidReplyPeerNode {
+                ref pid,
+                ref node_atom,
+            } if pid == &from_pid && node_atom == "nonode"
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn reply_spawn_request_for_unknown_ref_is_noop_ok() {
     let node = Node::new(make_config("substrate-spawnreply@127.0.0.1", 1)).unwrap();
 

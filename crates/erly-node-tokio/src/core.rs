@@ -925,10 +925,12 @@ impl NodeCore {
         reply: Term,
     ) -> Result<(), NodeError> {
         use erly_erldist::DistMessage;
-        let from_node = match NodeName::parse(envelope.from_pid.node().as_str()).ok() {
-            Some(n) => n,
-            None => return Ok(()),
-        };
+        let from_node = NodeName::parse(envelope.from_pid.node().as_str()).map_err(|_| {
+            NodeError::InvalidReplyPeerNode {
+                pid: envelope.from_pid.clone(),
+                node_atom: envelope.from_pid.node().as_str().to_owned(),
+            }
+        })?;
 
         match &envelope.tag {
             crate::gen_call::GenCallTag::Mref(mref) => {

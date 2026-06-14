@@ -362,10 +362,10 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `InvalidConfig` (creation=0), `AlreadySubscribed`,
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
-  all covered in `mode_a.rs`. Variants tied to live I/O
-  (`BindFailed`, `ConnectFailed`) surface naturally through
-  the realotp paths and are not individually constructed in
-  unit tests.
+  all covered in `mode_a.rs`; `InvalidReplyPeerNode` is covered
+  in `substrate.rs`. Variants tied to live I/O (`BindFailed`,
+  `ConnectFailed`) surface naturally through the realotp paths
+  and are not individually constructed in unit tests.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map` --
   confirmed at line 2410.
 - All five `just gate` gates green: `cargo fmt --check --all`,
