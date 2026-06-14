@@ -378,10 +378,40 @@ mod tests {
     use super::*;
     use erly_dist_pool_blocking::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
     use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
+    use std::error::Error;
     use std::sync::{Arc, Mutex};
 
     fn node(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name in test")
+    }
+
+    #[derive(Debug)]
+    struct OuterError(std::io::Error);
+
+    impl std::fmt::Display for OuterError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "outer adapter error")
+        }
+    }
+
+    impl Error for OuterError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn arc_wrapped_error_preserves_source_chain() {
+        let inner = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "inner reset");
+        let wrapped = ArcWrappedError(Arc::new(OuterError(inner)));
+        let fleet_error = FleetError::Adapter(Box::new(wrapped));
+
+        let wrapper_source = fleet_error.source().expect("wrapper source");
+        assert_eq!(wrapper_source.to_string(), "outer adapter error");
+        let adapter_source = wrapper_source.source().expect("adapter source");
+        assert_eq!(adapter_source.to_string(), "outer adapter error");
+        let inner_source = adapter_source.source().expect("inner source");
+        assert_eq!(inner_source.to_string(), "inner reset");
     }
 
     /// With the ADR 0030 thread-per-peer pool, the Rpc lives on the worker thread.

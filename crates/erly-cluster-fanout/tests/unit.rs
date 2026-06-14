@@ -12,7 +12,7 @@
 //! - `PartitionView` consensus-set and disagreement computation against
 //!   hand-constructed `views_by_node` maps.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use erly_cluster::{ClusterError, ReplyParseError, TermDescription};
@@ -21,6 +21,7 @@ use erly_cluster_fanout::{
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName};
+use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -46,6 +47,10 @@ fn make_fleet_result<T>(
             .map(|n| (node(n), SkipReason::Removed))
             .collect(),
     }
+}
+
+fn numbered_node(prefix: &str, idx: usize) -> NodeName {
+    node(&format!("{prefix}_{idx}@127.0.0.1"))
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +116,37 @@ fn fleet_result_mixed_buckets() {
     // Total peer count = 1 + 1 + 1 = 3
     assert!(!r.is_complete());
     assert_eq!(r.success_count() + r.failure_count() + r.skipped.len(), 3);
+}
+
+proptest! {
+    #[test]
+    fn fleet_result_is_complete_matches_bucket_invariant(
+        success_count in 0usize..6,
+        failure_count in 0usize..6,
+        skipped_count in 0usize..6,
+    ) {
+        let successes = (0..success_count)
+            .map(|idx| (numbered_node("prop_success", idx), idx))
+            .collect();
+        let failures = (0..failure_count)
+            .map(|idx| (numbered_node("prop_failure", idx), FleetError::Timeout))
+            .collect();
+        let skipped = (0..skipped_count)
+            .map(|idx| (numbered_node("prop_skipped", idx), SkipReason::Removed))
+            .collect();
+        let result = FleetResult {
+            successes,
+            failures,
+            skipped,
+        };
+
+        prop_assert_eq!(
+            result.is_complete(),
+            success_count > 0 && failure_count == 0 && skipped_count == 0
+        );
+        prop_assert_eq!(result.success_count(), success_count);
+        prop_assert_eq!(result.failure_count(), failure_count);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +565,69 @@ fn partition_view_empty() {
     // `compute` (constructed-input path) carries no unreachable / skipped.
     assert!(pv.unreachable.is_empty());
     assert!(pv.skipped.is_empty());
+}
+
+proptest! {
+    #[test]
+    fn partition_view_preserves_normalised_membership_invariants(
+        row_count in 1usize..=5,
+        masks in prop::collection::vec(prop::collection::vec(any::<bool>(), 5), 1..=5),
+    ) {
+        let node_count = row_count.min(masks.len());
+        let nodes: Vec<NodeName> = (0..node_count)
+            .map(|idx| numbered_node("prop_view", idx))
+            .collect();
+
+        let mut raw_views = HashMap::new();
+        for observer_idx in 0..node_count {
+            let observer = nodes[observer_idx].clone();
+            let view = masks[observer_idx]
+                .iter()
+                .take(node_count)
+                .enumerate()
+                .filter_map(|(target_idx, include)| {
+                    if *include && target_idx != observer_idx {
+                        Some(nodes[target_idx].clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            raw_views.insert(observer, view);
+        }
+
+        let view = PartitionView::compute(raw_views.clone());
+        let normalised: HashMap<NodeName, BTreeSet<NodeName>> = raw_views
+            .iter()
+            .map(|(observer, peers)| {
+                let mut set: BTreeSet<NodeName> = peers.iter().cloned().collect();
+                set.insert(observer.clone());
+                (observer.clone(), set)
+            })
+            .collect();
+
+        for node in &view.consensus_set {
+            prop_assert!(
+                normalised.values().all(|peers| peers.contains(node)),
+                "consensus node {node} must appear in every normalised view"
+            );
+        }
+
+        for (missing, observer) in &view.disagreement {
+            prop_assert_ne!(
+                missing,
+                observer,
+                "self-pairs must not appear in disagreement"
+            );
+            let observer_view = normalised
+                .get(observer)
+                .expect("disagreement observer must be present");
+            prop_assert!(
+                !observer_view.contains(missing),
+                "disagreement pair must name a node missing from the observer view"
+            );
+        }
+    }
 }
 
 #[test]

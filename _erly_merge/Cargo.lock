@@ -786,6 +786,7 @@ dependencies = [
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
+ "proptest",
 ]
 
 [[package]]

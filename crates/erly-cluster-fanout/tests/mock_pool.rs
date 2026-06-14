@@ -17,11 +17,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_cluster::SessionError;
-use erly_cluster_fanout::{FleetError, FleetSession};
+use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
+use erly_cluster_fanout::{FleetError, FleetSession, NodeDownReason};
 use erly_dist_pool_blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
+use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::{Atom, NodeName};
 
@@ -35,6 +36,21 @@ fn node(s: &str) -> NodeName {
 
 fn healthy_adapter() -> MockAdapter {
     MockAdapter::new(vec![]).0
+}
+
+fn scripted_adapter(replies: Vec<Term>) -> MockAdapter {
+    MockAdapter::new(replies).0
+}
+
+fn term_list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom in test"))
 }
 
 fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapter> {
@@ -341,6 +357,95 @@ fn fan_out_bad_rpc_maps_to_bad_rpc() {
     );
 }
 
+/// Verify that `BadReply` SessionError maps to FleetError::BadReply.
+#[test]
+fn fan_out_bad_reply_maps_to_bad_reply() {
+    let n1 = node("fanout_badreply@127.0.0.1");
+
+    let mut pool = make_pool(vec![Ok(healthy_adapter())]);
+    pool.add_peer(n1.clone());
+    drain_until_all_up(&mut pool, std::slice::from_ref(&n1), Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+
+    let result = fleet.fan_out::<_, u32>(|_s| {
+        Err(SessionError::BadReply {
+            reason: ReplyParseError::UnexpectedShape {
+                context: "mock bad reply",
+                got: TermDescription::Nil,
+            },
+        })
+    });
+
+    assert_eq!(result.success_count(), 0);
+    assert_eq!(result.failure_count(), 1);
+    let (_, err) = &result.failures[0];
+    assert!(
+        matches!(err, FleetError::BadReply { .. }),
+        "BadReply should map to FleetError::BadReply, got: {err:?}"
+    );
+}
+
+/// Verify that `Cluster` SessionError maps to FleetError::Cluster.
+#[test]
+fn fan_out_cluster_error_maps_to_cluster() {
+    let n1 = node("fanout_cluster@127.0.0.1");
+
+    let mut pool = make_pool(vec![Ok(healthy_adapter())]);
+    pool.add_peer(n1.clone());
+    drain_until_all_up(&mut pool, std::slice::from_ref(&n1), Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+
+    let result = fleet.fan_out::<_, u32>(|_s| {
+        Err(SessionError::Cluster(ClusterError::InvalidArgument {
+            reason: "bad mock argument",
+        }))
+    });
+
+    assert_eq!(result.success_count(), 0);
+    assert_eq!(result.failure_count(), 1);
+    let (_, err) = &result.failures[0];
+    assert!(
+        matches!(err, FleetError::Cluster(_)),
+        "Cluster should map to FleetError::Cluster, got: {err:?}"
+    );
+}
+
+/// Verify that `SessionError::NodeDown` preserves the concrete nodedown reason.
+#[test]
+fn fan_out_node_down_preserves_reason() {
+    let n1 = node("fanout_reason@127.0.0.1");
+
+    let mut pool = make_pool(vec![Ok(healthy_adapter())]);
+    pool.add_peer(n1.clone());
+    drain_until_all_up(&mut pool, std::slice::from_ref(&n1), Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+
+    let result = fleet.fan_out::<_, u32>(|_s| {
+        Err(SessionError::NodeDown {
+            reason: Some(NodeDownReason::NetTickTimeout),
+        })
+    });
+
+    assert_eq!(result.success_count(), 0);
+    assert_eq!(result.failure_count(), 1);
+    let (_, err) = &result.failures[0];
+    match err {
+        FleetError::NodeDown {
+            reason: Some(NodeDownReason::NetTickTimeout),
+        } => {
+            let display = err.to_string();
+            assert!(
+                display.contains("NetTickTimeout"),
+                "display should include the reason-carrying variant: {display}"
+            );
+        }
+        other => panic!("expected NodeDown(NetTickTimeout), got: {other:?}"),
+    }
+}
+
 /// All peers fail (adapter error on every one): survey completes, no panics.
 #[test]
 fn fan_out_all_fail_survey_completes() {
@@ -540,5 +645,73 @@ fn partition_view_no_peers_all_skipped() {
     assert!(
         matches!(result, Err(FleetError::NoPeers)),
         "expected NoPeers when all peers are skipped, got: {result:?}"
+    );
+}
+
+/// `whereis_anywhere` returns `Ok(None)` when peers answer but none has
+/// the registered name.
+#[test]
+fn whereis_anywhere_returns_none_when_all_peers_return_undefined() {
+    let n1 = node("whereis_none_a@127.0.0.1");
+    let n2 = node("whereis_none_b@127.0.0.1");
+
+    let mut pool = make_pool(vec![
+        Ok(scripted_adapter(vec![atom_term("undefined")])),
+        Ok(scripted_adapter(vec![atom_term("undefined")])),
+    ]);
+    pool.add_peer(n1.clone());
+    pool.add_peer(n2.clone());
+    drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let name = Atom::from_utf8(b"missing_server").expect("valid atom");
+
+    let result = fleet.whereis_anywhere(name, Duration::from_millis(200));
+
+    assert!(
+        matches!(result, Ok(None)),
+        "expected Ok(None) when every peer reports undefined, got: {result:?}"
+    );
+}
+
+/// `cluster_topology` delegates to the `nodes(connected)` fleet view.
+#[test]
+fn cluster_topology_returns_nodes_connected_views() {
+    let n1 = node("topology_a@127.0.0.1");
+    let n2 = node("topology_b@127.0.0.1");
+    let n3 = node("topology_c@127.0.0.1");
+
+    let mut pool = make_pool(vec![
+        Ok(scripted_adapter(vec![term_list(vec![atom_term(
+            "topology_c@127.0.0.1",
+        )])])),
+        Ok(scripted_adapter(vec![term_list(vec![atom_term(
+            "topology_c@127.0.0.1",
+        )])])),
+    ]);
+    pool.add_peer(n1.clone());
+    pool.add_peer(n2.clone());
+    drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+
+    let result = fleet.cluster_topology(Duration::from_millis(200));
+
+    assert_eq!(result.success_count(), 2);
+    assert_eq!(result.failure_count(), 0);
+    assert!(result.skipped.is_empty());
+    let by_node = result
+        .successes
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        by_node.get(&n1),
+        Some(&vec![n3.clone()]),
+        "first scripted peer should report connected nodes"
+    );
+    assert_eq!(
+        by_node.get(&n2),
+        Some(&vec![n3]),
+        "second scripted peer should report connected nodes"
     );
 }

@@ -553,8 +553,9 @@ peers) is out of scope.
 - **Unit tests** (`tests/unit.rs`): `FleetResult` bookkeeping
   invariants; `FleetError` variant construction;
   `HealthFingerprint` shape; `PartitionView` consensus-set and
-  disagreement computation against constructed
-  `views_by_node` maps.
+  disagreement computation against constructed `views_by_node`
+  maps. Property tests cover the bucket-completeness invariant
+  and self-normalised `PartitionView` membership invariants.
 - **Mock-pool tests** (`tests/mock_pool.rs`): build a pool
   with scripted `erly_otp_harness::mock::MockAdapter`s; drive
   `fan_out` and verify per-target outcome routing across
