@@ -401,8 +401,6 @@ file/unicode/re/zlib/lower-priority). Most surfaced gaps were fixed in
 the v0.6 stdlib batches (git log has the per-function detail). REMAINING
 OPEN gaps:
 
-- **`ets:is_compiled_ms/1`** -- returns true for a compiled match spec;
-  tied to the magic-ref repr (see the ETS compiled-MS magic-ref item).
 - **`erts_internal:spawn_request/4`** -- deferred; promote when a real
   consumer (`peer`/`erpc`/proc_lib) fails an acceptance test.
 - **`binary:decode_hex/1` + `encode_hex/1,2`** -- CLOSED by the
@@ -1261,7 +1259,12 @@ direction already settled.
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
-  `ets:is_compiled_ms/1` checks it. Observable via `is_reference/1`. Same
+  `ets:is_compiled_ms/1` checks it. `ets:is_compiled_ms/1` itself now SHIPS
+  against the current tuple repr (recognizes the `{'$dream_ms', Spec}` wrapper
+  whose embedded spec compiles; raw lists / non-MS terms are false) -- what
+  remains in N5 is making the wrapper an UNFORGEABLE magic ref so it answers
+  `is_reference/1`-true and cannot be hand-constructed. Observable via
+  `is_reference/1`. Same
   representation class as `re:compile`, `binary:compile_pattern`, and zlib
   stream handles (all `Repr::Resource` where OTP uses `reference()`) -- ONE
   cross-cutting work item. ADR 0013 folds it into the narrow-Term redesign:

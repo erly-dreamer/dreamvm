@@ -25,7 +25,8 @@
 //! `slot/2`,
 //! `match/1`, `match/2`, `match/3`, `match_object/1`, `match_object/2`,
 //! `match_object/3`,
-//! `match_delete/2`, `match_spec_compile/1`, `match_spec_run/2`,
+//! `match_delete/2`, `match_spec_compile/1`, `is_compiled_ms/1`,
+//! `match_spec_run/2`,
 //! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
 //! `update_element/3`, `update_counter/3`, `whereis/1`,
 //! `rename/2`, `take/2`, `safe_fixtable/2`, `setopts/2`,
@@ -918,6 +919,19 @@ fn shim_match_spec_compile_1(
         .map_err(|e| e.into_exception())
 }
 
+fn shim_is_compiled_ms_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    let is_ms = ets
+        .read()
+        .expect("ets registry lock poisoned")
+        .is_compiled_ms(&args[0]);
+    Ok(atom_term(if is_ms { "true" } else { "false" }))
+}
+
 fn shim_match_spec_run_2(
     _caller: &ErlPid,
     args: &[Term],
@@ -1388,6 +1402,7 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 /// `match_object/1,3` continuation variants and `select_replace/2`, plus
 /// `select_count/2`, `select_reverse/1,2,3`, `slot/2`, `rename/2`,
 /// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
+/// `is_compiled_ms/1`,
 /// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`,
 /// and the OTP-25 combined iterate+lookup family `first_lookup/1`,
 /// `last_lookup/1`, `next_lookup/2`, `prev_lookup/2` plus
@@ -1759,6 +1774,13 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
     },
     EtsBifEntry {
         module: "ets",
+        function: "is_compiled_ms",
+        arity: 1,
+        cost: 5,
+        func: shim_is_compiled_ms_1,
+    },
+    EtsBifEntry {
+        module: "ets",
         function: "match_spec_run",
         arity: 2,
         cost: 20,
@@ -2066,8 +2088,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_53_entries() {
-        // 53 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_55_entries() {
+        // 55 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
         // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
@@ -2077,12 +2099,12 @@ mod tests {
         // match/2, match/3, match/1, select_replace/2, lookup_element/3,
         // lookup_element/4, give_away/3, update_element/3, update_counter/3,
         // whereis/1, select_count/2, rename/2, take/2, safe_fixtable/2,
-        // setopts/2, match_spec_compile/1, match_spec_run/2,
+        // setopts/2, match_spec_compile/1, is_compiled_ms/1, match_spec_run/2,
         // repair_continuation/2, tab2file/2, tab2file/3, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            54,
-            "ETS_BIF_REGISTRY must contain exactly 54 entries"
+            55,
+            "ETS_BIF_REGISTRY must contain exactly 55 entries"
         );
     }
 
@@ -2306,6 +2328,150 @@ mod tests {
         assert!(
             format!("{err:?}").contains("badarg"),
             "non-atom whereis arg must raise badarg (got {err:?})",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:is_compiled_ms/1 -- recognise a compiled match-spec
+    // -----------------------------------------------------------------------
+    //
+    // OTP `erl_db.c::ets_is_compiled_ms_1`: returns `true` iff the term is an
+    // internal magic ref backed by a compiled match-prog binary, `false`
+    // otherwise. The observable contract:
+    //   is_compiled_ms(ets:match_spec_compile(MS)) =:= true
+    //   is_compiled_ms(RawMatchSpecList)            =:= false
+    //   is_compiled_ms(AnyOtherTerm)                =:= false
+    // These tests drive the *registered* BIFs through the real EtsBifTable so
+    // they exercise dispatch end-to-end (not an inner helper).
+
+    /// Build the canonical raw match-spec list `[{'$1', [], ['$1']}]`.
+    fn raw_match_spec() -> Term {
+        let dollar1 = atom_arg("$1");
+        let head = dollar1.clone();
+        let guards = Term::nil();
+        let body = Term::cons(dollar1, Term::nil());
+        let clause = Term::tuple(vec![head, guards, body]);
+        Term::cons(clause, Term::nil())
+    }
+
+    /// Resolve + dispatch `ets:<function>/<arity>` through the real BifTable.
+    fn dispatch_ets(
+        table: &EtsBifTable,
+        ets: &RwLock<EtsRegistry>,
+        function: &str,
+        args: &[Term],
+    ) -> Term {
+        let idx = table
+            .lookup(function, args.len() as u32)
+            .unwrap_or_else(|| panic!("ets:{function}/{} must be registered", args.len()));
+        table
+            .dispatch(idx, &caller_pid(), args, ets)
+            .unwrap_or_else(|e| panic!("ets:{function} dispatch raised: {e:?}"))
+    }
+
+    fn is_true(t: &Term) -> bool {
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
+    }
+
+    fn is_false(t: &Term) -> bool {
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
+    }
+
+    #[test]
+    fn is_compiled_ms_true_for_compiled_spec() {
+        // is_compiled_ms(ets:match_spec_compile([{'$1',[],['$1']}])) =:= true
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[raw_match_spec()]);
+        let res = dispatch_ets(&table, &ets, "is_compiled_ms", &[compiled]);
+        assert!(
+            is_true(&res),
+            "is_compiled_ms(match_spec_compile(MS)) must be `true`, got {res:?}",
+        );
+    }
+
+    #[test]
+    fn is_compiled_ms_false_for_raw_spec_list() {
+        // A raw (uncompiled) match-spec list must return `false` -- only the
+        // compiled form is `true`. OTP-observable contract.
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let res = dispatch_ets(&table, &ets, "is_compiled_ms", &[raw_match_spec()]);
+        assert!(
+            is_false(&res),
+            "is_compiled_ms(RawMatchSpecList) must be `false`, got {res:?}",
+        );
+    }
+
+    #[test]
+    fn is_compiled_ms_false_for_non_ms_terms() {
+        // Integers, arbitrary tuples and binaries are never compiled MSs.
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        for arg in [
+            Term::int(42),
+            Term::tuple(vec![atom_arg("a"), atom_arg("b")]),
+            Term::binary(Vec::new()),
+        ] {
+            let res = dispatch_ets(&table, &ets, "is_compiled_ms", std::slice::from_ref(&arg));
+            assert!(
+                is_false(&res),
+                "is_compiled_ms({arg:?}) must be `false`, got {res:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn is_compiled_ms_false_for_forged_wrapper_with_bad_spec() {
+        // A hand-built `{'$dream_ms', <non-compilable>}` is not a genuine
+        // compiled MS: it never came out of match_spec_compile/1, so the
+        // embedded spec does not compile. Mirrors OTP's "the magic ref always
+        // holds a valid program" guarantee against a forgeable wrapper.
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let forged = Term::tuple(vec![atom_arg("$dream_ms"), Term::int(7)]);
+        let res = dispatch_ets(&table, &ets, "is_compiled_ms", &[forged]);
+        assert!(
+            is_false(&res),
+            "is_compiled_ms(forged wrapper) must be `false`, got {res:?}",
+        );
+    }
+
+    #[test]
+    fn compiled_ms_still_runs_after_is_compiled_ms_check() {
+        // Guard against any repr drift: a compiled MS recognised by
+        // is_compiled_ms/1 must still execute through match_spec_run/2.
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[raw_match_spec()]);
+        assert!(
+            is_true(&dispatch_ets(
+                &table,
+                &ets,
+                "is_compiled_ms",
+                std::slice::from_ref(&compiled),
+            )),
+            "sanity: compiled MS must be recognised",
+        );
+        // match_spec_run([1,2], CompiledMS) -> [1,2] (body is ['$1']).
+        let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        let out = dispatch_ets(&table, &ets, "match_spec_run", &[list, compiled]);
+        let mut items = Vec::new();
+        let mut cur = out;
+        loop {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => {
+                    items.push(head.clone());
+                    cur = tail.clone();
+                }
+                other => panic!("match_spec_run must return a proper list, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            items,
+            vec![Term::int(1), Term::int(2)],
+            "compiled MS must still run after the is_compiled_ms check",
         );
     }
 

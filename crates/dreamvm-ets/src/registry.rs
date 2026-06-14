@@ -1969,6 +1969,38 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:is_compiled_ms/1 -- test whether a term is a compiled match-spec
+    // -----------------------------------------------------------------------
+
+    /// Test whether `term` is the result of a previous `match_spec_compile/1`
+    /// call.  Returns `true` for a genuine compiled match-spec and `false` for
+    /// anything else -- in particular, a *raw* (uncompiled) match-spec list
+    /// returns `false`.  Never raises: every term is either a compiled MS or
+    /// it is not.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_is_compiled_ms_1` returns
+    /// `true` iff the argument is an internal magic ref whose magic binary is a
+    /// compiled match-prog (`erts_db_get_match_prog_binary`).  A user cannot
+    /// forge a magic ref, so in C BEAM the embedded program is always valid by
+    /// construction.
+    ///
+    /// DREAM's compiled MS is the structurally-inspectable wrapper
+    /// `{'$dream_ms', OriginalSpec}` rather than an opaque magic ref (see the
+    /// repr note on [`EtsRegistry::match_spec_compile`]).  To mirror OTP's
+    /// "always a genuine program" guarantee against a term a user *could*
+    /// hand-construct, the recognizer requires both the wrapper shape and that
+    /// the embedded spec actually compiles -- a forged `{'$dream_ms', <junk>}`
+    /// returns `false`, matching the contract that only the genuine compiled
+    /// form is `true`.  A magic-ref-backed repr that makes the wrapper
+    /// unforgeable is tracked as the N5 residual; see `docs/crates/dreamvm-ets.md`.
+    pub fn is_compiled_ms(&self, term: &Term) -> bool {
+        match decode_compiled_ms(term) {
+            Some(source) => compile_match_spec(source).is_ok(),
+            None => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // ets:match_spec_run/2 -- run a compiled match-spec against a list
     // -----------------------------------------------------------------------
 

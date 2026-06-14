@@ -190,6 +190,20 @@ is deferred.
     `{'$dream_ms', SourceSpec}`. Validates by compiling; the source is stored
     for re-compilation by `match_spec_run/2`. Term-round-trip safe (no embedded
     native pointers). OTP: `ets.erl::match_spec_compile/1`.
+  - `ets:is_compiled_ms/1` -- `true` iff the term is a genuine compiled
+    match-spec (the `{'$dream_ms', SourceSpec}` wrapper whose embedded source
+    still compiles), `false` for everything else -- in particular a *raw*
+    (uncompiled) match-spec list is `false`. OTP's
+    `erl_db.c::ets_is_compiled_ms_1` tests for an internal magic ref backed by
+    a compiled match-prog binary (`erts_db_get_match_prog_binary`); a user
+    cannot forge a magic ref, so the embedded program is always valid by
+    construction. DREAM's compiled MS is a structurally-inspectable tuple a
+    user *could* hand-build, so the recognizer additionally requires the
+    embedded spec to compile -- a forged `{'$dream_ms', <junk>}` returns
+    `false`, mirroring OTP's "always a genuine program" guarantee. Making the
+    wrapper unforgeable (an opaque/magic-ref `Term` variant) is the N5
+    magic-ref-repr residual and is deliberately out of this BIF's scope.
+    OTP: `ets.erl::is_compiled_ms/1` + `erl_db.c::ets_is_compiled_ms_1`.
   - `ets:match_spec_run/2` -- apply a compiled match-spec to each element of a
     list; returns the results of matching elements. Decodes the compiled form
     and recompiles for each call. OTP: `ets.erl::match_spec_run/2` +
