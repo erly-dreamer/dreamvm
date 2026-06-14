@@ -160,15 +160,35 @@ call through apply.
   unchanged). The pdict ops never raise (any term is a valid key/value), so
   the helper returns `Option<Term>` rather than `Option<Result<...>>`.
 
-**Known gap:** the native HO-BIF `apply_fun` path -- an external
-`fun erlang:erase/1` / `fun erlang:system_info/1` dispatched by a *native*
-higher-order BIF (`lists:foreach`, `lists:map`, `maps:map`) -- bypasses these
-interp-level intercepts: `lists:foreach/2` is a native HO BIF whose
-`apply_fun` call is wrapped by the scheduler-side `BifProcess` impl, so the
-external fun never reaches the `ProcessImpl::apply_fun_inner` intercept point.
-Tracked in `backlog.md` ("interp-level intercepts unreachable via dynamic
-apply"); the ignored test `pdict_via_higher_order_bif_apply_fun` in
-`dreamvm-sched/tests/erlang_runtime_bifs.rs` reproduces it.
+The **native HO-BIF `apply_fun` path** -- an external `fun M:F/A` handed to a
+*native* higher-order BIF (`lists:filtermap/2`, `lists:sort/2`, ...; the HO
+BIFs in `HO_BIF_REGISTRY` DREAM serves without OTP's `lists.beam`) -- reaches
+`ProcessImpl::apply_fun_inner` via the synchronous `BifProcess::apply_fun`.
+That method's external-fun arm now applies the same precedence as the other
+sites: **pdict** intercept (served directly against `self.pdict_*` -- `self`
+*is* the live process here, so no `ProcessBifCtx` is needed), then the
+**runtime-state** intercept (`dispatch_runtime_bif`), then the
+**`ProcessBifTable`** (threading the `ProcessBifCtx` so a dynamically-applied
+`spawn` / `monitor` / `is_process_alive` / aggregated ssl/inet/pg process BIF
+dispatches identically to a direct call -- ADR 0008), then the native
+`BifTable`, then user-module dispatch. `apply_fun_inner` is synchronous and
+returns `Result<Term, Exception>`; process BIFs do not trap (see the
+`op_call_ext` ProcessBif arm), so `Trap` / `ApplyFunCall` are `unreachable!`
+here. Covered by `interp_intercepts_via_higher_order_bif_apply_fun` in
+`dreamvm-sched/tests/erlang_runtime_bifs.rs`.
+
+The `call_fun` opcode path (`dispatch_call_fun_term`) already carried this
+full ordering; the gap was only the synchronous `apply_fun_inner` path that
+native HO BIFs drive.
+
+**Loader-path atom lowering:** `AtomTableLowerer` (the `code:*` / `apply_fun`
+inline-load IR-lowering wrapper) overrides `try_lower_atom` to surface a
+cap-exceeded / over-long atom in malformed user bytecode as a typed
+`dreamvm_ir::IrError::AtomLowering` rather than panicking the VM
+(resilience.md: degrade on malformed user input at a format boundary). Mirrors
+the `dreamvm::TableLowerer` / `SchedAtomLowerer` overrides; the `lower()` call
+sites already handle the `Result`. Covered by
+`atom_table_lowerer_try_lower_atom_caps_to_typed_error`.
 
 ## What this crate is
 

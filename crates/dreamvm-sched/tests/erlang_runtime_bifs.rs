@@ -2800,67 +2800,86 @@ fn pdict_return_shapes_match_otp_via_apply() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// KNOWN GAP (ignored): pdict via a native higher-order BIF. An external
-/// `fun erlang:erase/1` / `get/1` dispatched through `lists:foreach` /
-/// `lists:map` does NOT reach the live process dictionary -- it routes into
-/// the BifTable misroute stub and raises, where C BEAM serves the dictionary.
-/// This is a sixth dynamic-dispatch path, distinct from the five
-/// `dispatch_runtime_bif_for_apply` siblings this chunk wired. It is NOT a
-/// simple pre-check in `ProcessImpl::apply_fun_inner`: `lists:foreach/2` is a
-/// native HO BIF whose `apply_fun` call is wrapped by the scheduler-side
-/// `BifProcess` impl, so the external fun never reaches the interp-level
-/// intercept point. Closing it needs its own investigation of the HO-BIF
-/// apply_fun dispatch path; the runtime-state intercepts have the same gap.
-/// Rides the backlog entry "Interp-level intercepts unreachable via dynamic
-/// apply" (extended to cover pdict). OTP 29.0.1 expected: `[1, undefined]`.
+/// Interp-level intercepts via a native higher-order BIF (`apply_fun_inner`).
+///
+/// When an external `fun M:F/A` is handed DIRECTLY to a registered HO BIF
+/// (`lists:filtermap/2` -- one of the HO BIFs DREAM serves natively rather than
+/// via OTP's `lists.beam`), the HO BIF body invokes it through the synchronous
+/// `BifProcess::apply_fun` path, which lands in `ProcessImpl::apply_fun_inner`.
+/// That path must apply the same MFA precedence the direct `CallExt` / `apply/3`
+/// paths do (ADR 0008): pdict / runtime-state intercepts, then the
+/// ProcessBifTable, before the native-BifTable and module-dispatch arms.
+///
+/// Two external funs, neither of which lives in the native `BifTable`:
+///   * `fun erlang:get/1` -- a process-dictionary MFA (registered in the
+///     BifTable only as a `dream_pdict_misroute` stub). Before the fix it hit
+///     the native-BIF arm and raised. Now it reaches the live process dict.
+///   * `fun erlang:is_process_alive/1` -- a process-aware BIF living in the
+///     aggregated ProcessBifTable (it needs `&mut ProcessTable`). Before the
+///     fix the apply path never threaded the `ProcessBifCtx`, so it fell to
+///     module dispatch -> doomed autoload -> `undef`. Now it dispatches with
+///     the ctx threaded, identical to a direct call.
+///
+/// OTP 29.0.1 oracle:
+///   `put(a,true), put(b,false), lists:filtermap(fun erlang:get/1, [a,b])`
+///     -> `[a]`  (a kept, b filtered)
+///   `lists:filtermap(fun erlang:is_process_alive/1, [self()])`
+///     -> `[Self]` (length 1: self is alive)
 #[test]
-#[ignore = "HO-BIF apply_fun pdict gap -- backlog: interp-level intercepts unreachable via dynamic apply"]
-fn pdict_via_higher_order_bif_apply_fun() {
+fn interp_intercepts_via_higher_order_bif_apply_fun() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
-    let dir = unique_tmpdir("pdict-hofun");
+    let dir = unique_tmpdir("apply-fun-intercepts");
     compile(
         &erlc,
         &dir,
-        "pd_hofun",
-        "-module(pd_hofun).\n\
-         -export([run/1]).\n\
-         run(M) ->\n\
-             M:put(a, 1),\n\
-             M:put(b, 2),\n\
-             Ferase = fun M:erase/1,\n\
-             lists:foreach(Ferase, [b]),\n\
-             Fget = fun M:get/1,\n\
-             lists:map(Fget, [a, b]).\n",
+        "af_intercepts",
+        "-module(af_intercepts).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:put(a, true),\n\
+             erlang:put(b, false),\n\
+             Pd = lists:filtermap(fun erlang:get/1, [a, b]),\n\
+             Alive = lists:filtermap(fun erlang:is_process_alive/1, [self()]),\n\
+             {Pd, length(Alive)}.\n",
     );
-    // OTP 29.0.1: a=1 (live), b=undefined (erased through the HO-BIF fun).
-    // The `M:put/2` calls go through the (already-wired) apply opcode; the
-    // `fun M:erase/1` / `fun M:get/1` dispatched by lists:foreach / lists:map
-    // exercise the apply_fun_inner external-fun path.
-    let value = drive_caller_with_args(&dir, "pd_hofun", vec![erlang_atom()]);
-    let mut got: Vec<i64> = Vec::new();
-    let mut undefined_seen = false;
-    let mut cur = &value;
-    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
-        match pair_h.view() {
-            ReprView::Int(n) => got.push(n),
-            ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
-                got.push(-1);
-                undefined_seen = true;
-            }
-            other => panic!("list element must be int or 'undefined', got {other:?}"),
-        }
-        cur = pair_t;
+    let value = drive_caller(&dir, "af_intercepts");
+    // {[a], 1}
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected a 2-tuple result, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "result must be a 2-tuple, got {value:?}");
+
+    // Element 0: the pdict filtermap -> [a] (key b filtered because get(b) was
+    // false). Proves the pdict intercept fired through apply_fun_inner instead
+    // of raising dream_pdict_misroute.
+    let ReprView::Cons(pd_head, pd_tail) = elems[0].view() else {
+        panic!(
+            "pdict filtermap result must be the non-empty list [a], got {:?}",
+            elems[0]
+        );
+    };
+    match pd_head.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "a", "kept key must be 'a'"),
+        other => panic!("kept element must be atom 'a', got {other:?}"),
     }
-    assert_eq!(
-        got,
-        vec![1, -1],
-        "HO-BIF pdict: lists:map(fun erlang:get/1, [a,b]) after erasing b \
-         must be [1, undefined]"
+    assert!(
+        matches!(pd_tail.view(), ReprView::Nil),
+        "only key 'a' must survive the pdict filtermap (b was false), got tail {:?}",
+        pd_tail
     );
-    assert!(undefined_seen, "erased key b must read as 'undefined'");
+
+    // Element 1: is_process_alive filtermap kept self() -> length 1. Proves the
+    // process-aware BIF dispatched (ProcessBifCtx threaded) through
+    // apply_fun_inner; before the fix this raised undef.
+    match elems[1].view() {
+        ReprView::Int(1) => {}
+        other => panic!(
+            "is_process_alive(self()) via apply_fun must return true (length 1), got {other:?}"
+        ),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -4742,6 +4742,22 @@ impl dreamvm_ir::AtomLowerer for AtomTableLowerer<'_> {
             .intern(atom.as_str())
             .expect("atom table cap exceeded in code:* IR lowering")
     }
+
+    /// The fallible entry the IR-lowering pass uses on the `code:*` /
+    /// `apply_fun` inline-load path. A malformed `.beam` (atom table over the
+    /// cap, name past OTP's 255-codepoint limit) is user data on a format
+    /// boundary, so surface the table's interning failure as a typed
+    /// [`dreamvm_ir::IrError::AtomLowering`] instead of panicking the VM (see
+    /// `docs/stewardship/resilience.md`). The `code:load_binary` / interp
+    /// loader call sites already handle `lower()`'s `Result`.
+    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
 }
 
 /// Synchronously load `module` from `path` into `server`, returning the loaded
@@ -5503,7 +5519,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         fun_term: &Term,
         args: &[Term],
-        ctx: Option<&mut ProcessBifCtx<'_>>,
+        mut ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
         let closure = match fun_term.view() {
             ReprView::Fun(f) => f.clone(),
@@ -5557,6 +5573,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
+            // Interp-level intercepts win over BIF / module dispatch, matching
+            // the `op_call_ext` (and `apply/3`) MFA precedence so a process BIF
+            // applied dynamically as `fun M:F/A` dispatches identically to a
+            // direct call (ADR 0008). These were unreachable on this path
+            // before: an external `fun erlang:erase/1` / `fun erlang:get/1`
+            // dispatched through a native HO BIF (`lists:foreach`, `lists:map`)
+            // fell into the native-BIF arm below and raised
+            // `error:dream_pdict_misroute` (pdict stub) or ran erlang.beam's
+            // `nif_error(undefined)` stub, where C BEAM serves the dictionary /
+            // runtime info.
+            //
+            // 1. Process-dictionary MFAs (`erlang:{get,put,erase,get_keys}`).
+            //    Served against `self.pdict_*` -- `self` IS the live process
+            //    here, so no ProcessBifCtx is needed. Checked first because the
+            //    pdict BIFs ARE registered in the static BifTable as misroute
+            //    stubs (for is_builtin/3 + IR bookkeeping); without this the
+            //    native-BIF arm resolves the stub and raises.
+            if mod_name == "erlang"
+                && let Some(value) = match (fun_name.as_str(), closure.arity) {
+                    ("get", 0) => Some(self.pdict_to_list()),
+                    ("get", 1) => Some(self.pdict_get(&args[0])),
+                    ("put", 2) => Some(self.pdict_put(args[0].clone(), args[1].clone())),
+                    ("erase", 0) => Some(self.pdict_erase_all()),
+                    ("erase", 1) => Some(self.pdict_erase(&args[0])),
+                    ("get_keys", 0) => Some(self.pdict_keys()),
+                    ("get_keys", 1) => Some(self.pdict_keys_for_value(&args[0])),
+                    _ => None,
+                }
+            {
+                return Ok(value);
+            }
+            // 2. Runtime-state intercepts (`erlang:system_info/1`, `memory/0`,
+            //    the `erts_internal:*` boot primitives, ...). The same
+            //    `dispatch_runtime_bif` the `CallExt` path runs before BIF
+            //    dispatch. Needs the `ProcessBifCtx` + the caller pid; the
+            //    `bif_table` doubles as the BifResolver the code-loading arms
+            //    want.
+            if let Some(c) = ctx.as_deref_mut()
+                && let Some(rt_result) = dispatch_runtime_bif(
+                    &mod_name,
+                    &fun_name,
+                    closure.arity,
+                    args,
+                    c,
+                    bif_table.as_ref(),
+                    self.pid.inner(),
+                )
+            {
+                return rt_result;
+            }
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
                 return bif_table.dispatch(bif_ref, args).map(|br| match br {
                     BifReturn::Term(t) => t,
@@ -5588,6 +5654,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 });
             }
+            // Process-aware BIF (`fun M:F/A` that resolves to a body needing
+            // `&mut ProcessTable`: e.g. a dynamically-applied `spawn`,
+            // `monitor`, `link`, or an aggregated ssl/inet/pg process BIF).
+            // BEAM-faithful precedence mirrors the direct `CallExt` path: a
+            // native BIF wins (handled above), then the ProcessBifTable, then
+            // user-module dispatch. Without this arm a dynamically-applied
+            // process BIF fell through to module dispatch and ran the target
+            // module's `nif_error(undef)` stub (or doomed an autoload).
+            //
+            // Threading the `ProcessBifCtx` here makes the apply path dispatch
+            // a process BIF identically to a direct call (ADR 0008): same
+            // `process_bif_table.dispatch(idx, caller, args, table)` call shape
+            // the `op_call_ext` ProcessBif arm uses. `apply_fun_inner` is
+            // synchronous and returns `Result<Term, Exception>`, so a Trap /
+            // ApplyFunCall cannot route out -- but process BIFs do not trap
+            // (see the `op_call_ext` arm), so only `Term` / `Err` are reachable.
+            if let Some(c) = ctx.as_deref_mut()
+                && let Some(idx) = c
+                    .process_bif_table
+                    .lookup(&mod_name, &fun_name, closure.arity)
+            {
+                return match c.process_bif_table.dispatch(idx, &self.pid, args, c.table) {
+                    Ok(BifReturn::Term(t)) => {
+                        c.signal_wakeups.extend(c.table.take_pending_wakeups());
+                        Ok(t)
+                    }
+                    Ok(BifReturn::Trap(_)) => unreachable!(
+                        "process BIF returned Trap inside apply_fun_inner -- \
+                         process BIFs do not trap (see the op_call_ext ProcessBif arm)"
+                    ),
+                    Ok(BifReturn::ApplyFunCall { .. }) => unreachable!(
+                        "process BIF returned ApplyFunCall inside apply_fun_inner -- \
+                         process BIFs do not emit ApplyFunCall (see the op_call_ext arm)"
+                    ),
+                    Err(exc) => Err(exc),
+                };
+            }
             // Not a native BIF: dispatch into the user module's exported
             // function via the module table. We still need to resolve the
             // target module (closure.module) and find the export by name
@@ -5602,7 +5705,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // `Elixir.Keyword:put_new_lazy/3`). The regular dispatch path
             // signals autoload through `signal_autoload`; the apply_fun path
             // calls a helper synchronously and so must drive autoload inline.
-            let mut ctx = ctx;
             let target_module = if let Some(home) = self.module.as_ref()
                 && home.name == closure.module
             {
@@ -28158,6 +28260,37 @@ mod tests {
         assert_eq!(
             resume_live_x_extent(&Instruction::Apply { arity: 2000 }),
             Some(X_REG_COUNT)
+        );
+    }
+
+    /// `AtomTableLowerer::try_lower_atom` -- the fallible entry the `code:*` /
+    /// `apply_fun` inline-load IR-lowering path uses -- surfaces a cap-exceeded
+    /// atom table as a typed `IrError::AtomLowering` rather than panicking.
+    ///
+    /// resilience.md: a malformed `.beam` is user data on a format boundary, so
+    /// a typed load error beats a crashing VM. Mirrors the `TableLowerer` /
+    /// `SchedAtomLowerer` overrides in the loader-path wrappers.
+    #[test]
+    fn atom_table_lowerer_try_lower_atom_caps_to_typed_error() {
+        use dreamvm_ir::IrError;
+
+        // A cap of 1 holds exactly one atom; a second distinct atom overflows.
+        let table = AtomTable::new(1);
+        let lowerer = AtomTableLowerer(&table);
+
+        let first = erly_symbols::Atom::from_utf8(b"first").expect("valid atom");
+        assert!(
+            lowerer.try_lower_atom(&first).is_ok(),
+            "first atom must intern within the cap"
+        );
+
+        let second = erly_symbols::Atom::from_utf8(b"second").expect("valid atom");
+        let err = lowerer
+            .try_lower_atom(&second)
+            .expect_err("a distinct atom past the cap must error, not panic");
+        assert!(
+            matches!(err, IrError::AtomLowering { .. }),
+            "overflow must surface as IrError::AtomLowering, got {err:?}"
         );
     }
 }

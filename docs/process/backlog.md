@@ -1040,10 +1040,12 @@ direction already settled.
   The normal `halt` flush-drain landed (the three dynamic-apply sites);
   the gap is a `fun erlang:halt/0` dispatched by a *native* HO BIF (e.g.
   `lists:foreach(fun erlang:halt/0, [x])`) reaching `apply_fun_inner`'s
-  static-BIF arm, which has no `ProcessBifCtx` and takes the immediate
-  `process::exit` body. Unusual; wire when `apply_fun_inner`'s
-  external-fun arm gains `ProcessBifCtx` access (same fix as the
-  runtime-intercept HO-BIF gap below).
+  static-BIF arm, which takes the immediate `process::exit` body instead
+  of arming the flush-drain. `apply_fun_inner` now threads the
+  `ProcessBifCtx` (see the resolved dynamic-apply gap below), so the
+  unblocker is in place; what remains is adding a `halt` flush-drain
+  pre-check to the external-fun arm (mirror `try_arm_halt_via_apply`).
+  Unusual path; low priority.
 - **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
   thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
   should be gated on shell mode.
@@ -1051,16 +1053,19 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply intercept gaps (the runtime + pdict families are
-  reachable; these remain).** (a) `apply_fun_inner`'s external-fun arm
-  has no `ProcessBifCtx`, so a `fun erlang:system_info/1` (or
-  `fun erlang:erase/1`) dispatched by a *native* HO BIF
-  (`lists:foreach`/`map`, `maps:map`) routes into the `.beam` nif_error
-  stub -- the ignored test `pdict_via_higher_order_bif_apply_fun`
-  reproduces it (OTP: `[1, undefined]`). (b) The non-runtime intercept
-  families (code / init / file / port / persistent_term CallExt
-  intercepts) are still unreachable via dynamic apply -- e.g.
-  `apply(persistent_term, get, [K])` from erl_eval. Sweep the same way.
+- **Dynamic-apply intercept gaps (the non-runtime families remain).**
+  RESOLVED part: `apply_fun_inner`'s external-fun arm now applies the
+  same MFA precedence as the other sites -- pdict + runtime-state
+  intercepts, then the `ProcessBifTable` (threading the `ProcessBifCtx`)
+  -- so a `fun erlang:get/1` / `fun erlang:system_info/1` /
+  `fun erlang:is_process_alive/1` handed to a native HO BIF
+  (`lists:filtermap/2`, ...) dispatches identically to a direct call.
+  Covered by `interp_intercepts_via_higher_order_bif_apply_fun`.
+  REMAINING: the non-runtime intercept families (code / init / file /
+  port / persistent_term CallExt intercepts) are still unreachable via
+  dynamic apply -- e.g. `apply(persistent_term, get, [K])` from
+  erl_eval. Sweep the same way (add the intercept arms to the
+  apply/2,3 + Apply-opcode + call_fun + apply_fun_inner sites).
 - **Match-spec `IsFunctionArity` requires a literal N at compile time.**
   OTP compiles guard-BIF args as general expressions, so
   `{is_function, '$1', '$2'}` is plausibly legal but a DREAM compile
@@ -1171,20 +1176,6 @@ direction already settled.
 
 ### Resilience / infra
 
-- **`try_lower_atom` override for the interp loader wrapper
-  (narrow residual).** The fallible loader-path atom-lowering seam shipped:
-  `AtomLowerer::try_lower_atom` is fallible, `dreamvm_ir::lower()` threads it
-  to `IrError::AtomLowering`, and the `dreamvm` + `dreamvm-sched` loader
-  wrappers override it to degrade gracefully on a cap-exceeded / over-long
-  atom. `dreamvm-cli`'s `IrAtomLowerer` (the `inspect ir` diagnostic, the only
-  cli-local lowering surface -- escript/erlc load through the scheduler's
-  on-demand loader, which already uses the fixed `SchedAtomLowerer`) now has
-  the override too: a pathological `.beam` surfaces `IrError::AtomLowering`
-  (rendered as a clean load error by `cmd_inspect_ir`) instead of panicking.
-  REMAINING: `dreamvm-interp`'s `AtomTableLowerer` (the `code:*` load path)
-  still inherits the default delegation, so it panics via `lower_atom`'s
-  `expect` on that same pathological input. It needs the same ~6-line
-  `try_lower_atom` override (mirror `dreamvm::TableLowerer`).
 - **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
   `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
   overload-protection supervision in the scheduler/boot substrate.
