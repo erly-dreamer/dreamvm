@@ -32,6 +32,10 @@ fn probe_reply() -> Term {
     atom_term("peer@host")
 }
 
+fn badrpc_nodedown_reply() -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")])
+}
+
 fn build_live(replies: Vec<Term>) -> ClusterTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::new(replies);
     ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
@@ -223,6 +227,21 @@ async fn node_down_carries_net_tick_timeout_reason() {
             })
         ),
         "expected NodeDown {{ reason: Some(NetTickTimeout) }}, got {result:?}"
+    );
+}
+
+/// `drive_inner`'s `is_badrpc` short-circuit fires before the verb parser
+/// when a direct cluster verb receives a `{badrpc, Reason}` envelope.
+#[tokio::test]
+async fn drive_inner_badrpc_reply_surfaces_as_cluster_bad_rpc() {
+    let live = build_live(vec![badrpc_nodedown_reply()]);
+    let err = live.probe().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadRpc(_))
+        ),
+        "expected Cluster(BadRpc(_)) from drive_inner is_badrpc check; got {err:?}"
     );
 }
 
@@ -831,21 +850,14 @@ async fn application_master_child_round_trip_returns_some_pid() {
 /// `drive_codec`'s `is_badrpc` short-circuit fires before the parse closure
 /// when the reply is a `{badrpc, Reason}` envelope.
 ///
-/// This exercises a code path in `drive_codec` (client.rs lines 324-329)
-/// that is distinct from `drive_inner`'s `BadRpc` path (which converts a
-/// `SessionError::BadRpc` surfaced by the RPC layer).  Here, the raw reply
-/// term passes `rpc.poll()` as `Status::Ready` but is then recognised as a
-/// badrpc envelope by the `is_badrpc` check inside `drive_codec`.
+/// This exercises the `drive_codec` copy of the badrpc guard. The direct
+/// cluster verbs use the same guard in `drive_inner`, covered separately by
+/// `drive_inner_badrpc_reply_surfaces_as_cluster_bad_rpc`.
 ///
 /// We use `net_kernel_state` as the representative `drive_codec`-routed verb.
 #[tokio::test]
 async fn drive_codec_badrpc_reply_surfaces_as_cluster_bad_rpc() {
-    // {badrpc, nodedown}
-    let badrpc_reply = Term::Tuple(vec![
-        Term::Atom(Atom::from_utf8(b"badrpc").expect("atom")),
-        Term::Atom(Atom::from_utf8(b"nodedown").expect("atom")),
-    ]);
-    let live = build_live(vec![badrpc_reply]);
+    let live = build_live(vec![badrpc_nodedown_reply()]);
     let err = live.net_kernel_state().await.unwrap_err();
     assert!(
         matches!(

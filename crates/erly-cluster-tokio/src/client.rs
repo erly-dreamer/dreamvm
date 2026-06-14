@@ -874,10 +874,11 @@ where
 ///
 /// Called immediately before `rpc.on_event` so the reason can be captured
 /// before `on_disconnect` purges the pending entry (which is what turns the
-/// next `rpc.poll` into [`Status::Unknown`]). Mirrors the blocking sibling's
-/// `observe_close_reason` (`erly-cluster/src/lib.rs`): a poll typically yields
-/// at most one `Closed` per batch; if several were ever observed, the last
-/// one wins.
+/// next `rpc.poll` into [`Status::Unknown`]).
+///
+/// Mirrors the sans-io helper in `erly-cluster`: a poll typically yields at
+/// most one `Closed` per batch; if several were ever observed, the last one
+/// wins.
 fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
     events.iter().rev().find_map(|e| match e {
         DistEvent::Closed { reason } => Some(reason.clone()),

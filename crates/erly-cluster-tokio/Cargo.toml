@@ -29,5 +29,4 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
-erly-companion-beams = { path = "../erly-companion-beams" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

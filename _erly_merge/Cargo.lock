@@ -821,7 +821,6 @@ name = "erly-cluster-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-cluster",
- "erly-companion-beams",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
