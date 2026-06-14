@@ -141,6 +141,9 @@ erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 erly-boot-script = { path = "../erly/crates/erly-boot-script" }
 erly-config = { path = "../erly/crates/erly-config" }
 erly-app-resource = { path = "../erly/crates/erly-app-resource" }
+# RELEASES registry reader/writer (chunk E1): the $ROOT/releases/RELEASES
+# file release_handler maintains. Consumed by the R3 release-handler probe.
+erly-release = { path = "../erly/crates/erly-release" }
 # Erlang-term (file:consult-style) parser: used by dreamvm-config to parse
 # .hosts.erlang (net_adm:host_file/0 file format, #co-2).
 erly-erl-term = { path = "../erly/crates/erly-erl-term" }
@@ -189,12 +192,20 @@ erly-erldist = { path = "../erly/crates/erly-erldist" }
 # OTP erl_crash.dump text reader: used by dreamvm-logging tests to verify that
 # emit_text produces output that erly-crashdump accepts without errors.
 erly-crashdump = { path = "../erly/crates/erly-crashdump" }
+# OTP erl_crash.dump text-format ENCODER (the producer side). dreamvm-logging
+# emits crash dumps via this instead of its hand-rolled emit_text.
+erly-crashdump-encode = { path = "../erly/crates/erly-crashdump-encode" }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 # v0.5 C5: TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a
 # tokio-rustls socket with mTLS + check_ip peer authentication.
 erly-erldist-tls-tokio = { path = "../erly/crates/erly-erldist-tls-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
+# The erly-OWNED EPMD daemon (sans-io core + tokio listener). DREAM embeds this
+# to self-host EPMD instead of depending on an external `epmd` binary, and the
+# dreamvm-test-epmd harness runs it in-process.
+erly-epmd-host-core = { path = "../erly/crates/erly-epmd-host-core" }
+erly-epmd-host-tokio = { path = "../erly/crates/erly-epmd-host-tokio" }
 erly-rpc = { path = "../erly/crates/erly-rpc" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
@@ -204,6 +215,9 @@ erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-c
 # ETS snapshot reader: parses OTP's disk_log halt-log .ets format (sans-io +
 # std::fs). Consumed by dreamvm-ets file2tab/1 for OTP-faithful round-trips.
 erly-ets-snapshot = { path = "../erly/crates/erly-ets-snapshot" }
+# OTP-faithful disk_log halt-log + ETS snapshot WRITERS. dreamvm-ets tab2file
+# emits the OTP .ets format via these (the inverse of the file2tab reader).
+erly-disk-log = { path = "../erly/crates/erly-disk-log" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 # v0.4 C3: pg client-side BIFs (dreamvm-bif-pg).
 erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }
