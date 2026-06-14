@@ -678,6 +678,13 @@ fn probe_returns_true_for_source_with_defmodule() {
 }
 
 #[test]
+fn probe_returns_true_for_nested_defmodule() {
+    assert!(probe(
+        "defmodule Outer do\n  defmodule Inner do\n  end\nend"
+    ));
+}
+
+#[test]
 fn probe_returns_false_for_empty_source() {
     assert!(!probe(""));
 }

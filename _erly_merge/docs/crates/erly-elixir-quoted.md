@@ -22,9 +22,7 @@ It deliberately does NOT:
   want deep-typed expressions walk the tree from `erly-source`
   directly or wait on a future `erly-elixir-expr` sibling crate.
 - Re-decode module-attribute calls (`@doc`, `@moduledoc`,
-  `@spec`, `@typedoc`). That domain belongs to `erly-exdoc`;
-  this crate cites attribute presence by span but does not
-  parse contents.
+  `@spec`, `@typedoc`). That domain belongs to `erly-exdoc`.
 - Resolve `use` / `import` / `alias` references to their
   target modules. The calls are surfaced verbatim; resolution
   is a separate analysis pass.
@@ -33,8 +31,8 @@ It deliberately does NOT:
   source contains the expanded shape literally. Post-expansion
   AST is `erly-elixir-dbgi`'s domain.
 - Correlate functions with their `@doc` / `@spec` siblings.
-  Consumer does this via line-number proximity using the
-  attribute scanner's output and this crate's `start_line`.
+  Consumers that need this combine an attribute scanner's output
+  with this crate's `start_line`.
 - Process escape sequences inside string / charlist / sigil
   literals. Spans point at source bytes; consumers extract
   what they need.
