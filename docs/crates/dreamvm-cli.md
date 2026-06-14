@@ -312,6 +312,19 @@ surface is still future work.
   `sync_nodes` *validation* lives partly in the config layer; the CLI is the
   caller that enforces the boot-time wait.)
 
+  **`error_logger_format_depth` boot wiring (v0.6).** When `sys.config`
+  carries kernel `error_logger_format_depth`, the daemon pushes the value into
+  the `dreamvm-logging` backend at boot (`extract_format_depth_config` reads it
+  from the resolved sys.config sources with the same precedence as
+  `extract_sync_nodes_config`; `dreamvm_logging::set_format_depth` seeds the
+  backend singleton). The `error_logger:get_format_depth/0` BIF then reports
+  the configured depth -- it applies OTP's `max(10, Depth)` clamp, so an
+  integer below 10 reports 10. An absent or non-integer value leaves the OTP
+  default `unlimited` (OTP does not `throw` here, unlike the `sync_nodes_*`
+  badopt path -- a bogus value degrades to the default rather than failing
+  boot). The ingestion half lives in `dreamvm-config::extract_kernel_format_depth`.
+  OTP source: `lib/kernel/src/error_logger.erl::get_format_depth/0`.
+
   **Release-layout auto-discovery (v0.6).** A `mix release` / `rebar3 release`
   tree (`releases/start_erl.data` + `releases/<vsn>/{sys.config,vm.args}` with
   a sibling `lib/`) is discovered automatically when `--sys-config` /

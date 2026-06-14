@@ -249,6 +249,61 @@ pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesC
     })
 }
 
+/// Extract the `kernel` application `error_logger_format_depth` env value from
+/// a parsed `sys.config`.
+///
+/// OTP's `error_logger:get_format_depth/0` reads
+/// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
+/// returns `max(10, Depth)` when the value is an integer, or the atom
+/// `unlimited` otherwise. This function performs only the *ingestion* half:
+/// it returns `Some(raw_integer)` when the env key is present and is an
+/// integer, and `None` when the key is absent or non-integer (the OTP default
+/// `unlimited` case). The `max(10, _)` clamp is applied later by the
+/// `get_format_depth/0` BIF, matching OTP's split between the env value and the
+/// display-time clamp.
+///
+/// Unlike `error_logger_format_depth`'s sibling `sync_nodes_*` keys, OTP does
+/// not `throw` a `badopt` on a non-integer value here: `get_format_depth/0`
+/// simply falls through to `unlimited`. So this extractor never errors -- a
+/// malformed value degrades to the default rather than failing boot.
+///
+/// ## OTP reference
+///
+/// `lib/kernel/src/error_logger.erl::get_format_depth/0`.
+pub fn extract_kernel_format_depth(config: &SysConfig) -> Option<i64> {
+    use erly_etf::Term as T;
+
+    let merged = config.merged_env();
+    let kernel_env = merged
+        .iter()
+        .find(|(app, _)| app.as_str() == "kernel")
+        .map(|(_, env)| env)?;
+
+    let val = kernel_env
+        .iter()
+        .find(|(key, _)| key.as_str() == "error_logger_format_depth")
+        .map(|(_, val)| val)?;
+
+    match val {
+        T::SmallInteger(n) => Some(i64::from(*n)),
+        T::Integer(n) => Some(i64::from(*n)),
+        // A BigInt depth is absurdly large; treat as "very deep" by saturating
+        // at i64::MAX. The BIF's max(10, _) clamp keeps it well-formed.
+        T::BigInt(bi) => {
+            use erly_etf::Sign;
+            if bi.sign == Sign::Negative {
+                // A negative depth is non-sensical; OTP's max(10, _) would clamp
+                // it to 10, so a negative integer is still a valid integer here.
+                Some(i64::MIN)
+            } else {
+                Some(i64::MAX)
+            }
+        }
+        // Non-integer (including the atom `unlimited`) -> OTP default.
+        _ => None,
+    }
+}
+
 /// Extract a list of node names from a `sync_nodes_*` ETF term.
 ///
 /// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
@@ -590,6 +645,55 @@ mod tests {
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert!(sync.optional.is_empty());
         assert!(sync.mandatory.is_empty());
+    }
+
+    // -- extract_kernel_format_depth (L3) -------------------------------------
+    //
+    // OTP `error_logger:get_format_depth/0` reads
+    // `application:get_env(kernel, error_logger_format_depth, unlimited)` and
+    // returns `max(10, Depth)` for an integer, `unlimited` otherwise. The
+    // extractor performs only the ingestion half (`Some(raw)` / `None`); the
+    // `max(10, _)` clamp lives in the BIF.
+
+    #[test]
+    fn extract_format_depth_integer_from_kernel_section() {
+        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, 30}]}].").unwrap();
+        // Raw value is returned; the BIF applies max(10, _).
+        assert_eq!(extract_kernel_format_depth(&cfg), Some(30));
+    }
+
+    #[test]
+    fn extract_format_depth_small_integer_below_clamp_is_raw() {
+        // A value below 10 is still returned raw; the BIF clamps to 10.
+        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, 3}]}].").unwrap();
+        assert_eq!(extract_kernel_format_depth(&cfg), Some(3));
+    }
+
+    #[test]
+    fn extract_format_depth_none_when_unset() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 5000}]}].").unwrap();
+        assert_eq!(extract_kernel_format_depth(&cfg), None);
+    }
+
+    #[test]
+    fn extract_format_depth_none_when_no_kernel_section() {
+        let cfg = parse_sys_config(b"[{myapp, [{port, 8080}]}].").unwrap();
+        assert_eq!(extract_kernel_format_depth(&cfg), None);
+    }
+
+    #[test]
+    fn extract_format_depth_none_for_unlimited_atom() {
+        // OTP's explicit default value -- a non-integer falls through to None.
+        let cfg =
+            parse_sys_config(b"[{kernel, [{error_logger_format_depth, unlimited}]}].").unwrap();
+        assert_eq!(extract_kernel_format_depth(&cfg), None);
+    }
+
+    #[test]
+    fn extract_format_depth_none_for_non_integer_value() {
+        // OTP does not throw here; a bogus value just degrades to `unlimited`.
+        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, [a,b]}]}].").unwrap();
+        assert_eq!(extract_kernel_format_depth(&cfg), None);
     }
 
     #[test]

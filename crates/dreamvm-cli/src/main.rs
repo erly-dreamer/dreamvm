@@ -1500,6 +1500,26 @@ impl<'a> dreamvm_ir::AtomLowerer for IrAtomLowerer<'a> {
             .intern(atom.as_str())
             .expect("atom pre-interned by cmd_inspect_ir cannot exceed the cap")
     }
+
+    // The IR-lowering pass (`dreamvm_ir::lower`) uses *only* this method.
+    // `cmd_inspect_ir` pre-interns the module's declared atoms, but a malformed
+    // `.beam` is a format boundary: an atom whose name exceeds OTP's
+    // 255-codepoint limit, or an atom table that overflows the cap, must degrade
+    // to a typed `IrError::AtomLowering` (which `cmd_inspect_ir` renders as a
+    // clean load error) rather than panic deep inside the default `lower_atom`.
+    // Mirrors `SchedAtomLowerer` (dreamvm-sched) and `TableLowerer` (dreamvm).
+    // See `docs/stewardship/resilience.md`.
+    fn try_lower_atom(
+        &self,
+        atom: &erly_symbols::Atom,
+    ) -> Result<dreamvm_term::AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
 }
 
 fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
@@ -2210,6 +2230,39 @@ mod unit_tests {
             ok_a, ok_b,
             "atom `ok` minted in two parse_term_arg calls must have the same index \
              when both calls share the same AtomTable"
+        );
+    }
+
+    // -- IrAtomLowerer malformed-input handling (L6) --
+
+    /// `IrAtomLowerer::try_lower_atom` returns a typed `IrError::AtomLowering`
+    /// (not a panic) when the backing atom table is at its cap. The IR-lowering
+    /// pass calls only `try_lower_atom`, so `cmd_inspect_ir` degrades a
+    /// pathological `.beam` to a clean load error instead of crashing.
+    ///
+    /// resilience.md: the loader / user-bytecode path is a format boundary --
+    /// a typed error beats a panic.
+    #[test]
+    fn ir_atom_lowerer_try_lower_atom_caps_to_typed_error() {
+        use dreamvm_ir::{AtomLowerer, IrError};
+
+        // A cap of 1 holds exactly one atom; the second distinct atom overflows.
+        let table = AtomTable::new(1);
+        let lowerer = IrAtomLowerer(&table);
+
+        let first = erly_symbols::Atom::from_utf8(b"first").expect("valid atom");
+        assert!(
+            lowerer.try_lower_atom(&first).is_ok(),
+            "first atom must intern within the cap"
+        );
+
+        let second = erly_symbols::Atom::from_utf8(b"second").expect("valid atom");
+        let err = lowerer
+            .try_lower_atom(&second)
+            .expect_err("a distinct atom past the cap must error, not panic");
+        assert!(
+            matches!(err, IrError::AtomLowering { .. }),
+            "overflow must surface as IrError::AtomLowering, got {err:?}"
         );
     }
 }

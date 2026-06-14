@@ -1298,17 +1298,20 @@ direction already settled.
 
 ### Resilience / infra
 
-- **`try_lower_atom` override for the interp + cli loader wrappers
+- **`try_lower_atom` override for the interp loader wrapper
   (narrow residual).** The fallible loader-path atom-lowering seam shipped:
   `AtomLowerer::try_lower_atom` is fallible, `dreamvm_ir::lower()` threads it
   to `IrError::AtomLowering`, and the `dreamvm` + `dreamvm-sched` loader
   wrappers override it to degrade gracefully on a cap-exceeded / over-long
-  atom. `dreamvm-interp`'s `AtomTableLowerer` (the `code:*` load path) and
-  `dreamvm-cli`'s `IrAtomLowerer` (escript/erlc load) still inherit the
-  default delegation, so they panic via `lower_atom`'s `expect` on that same
-  pathological input. Each needs the same ~6-line `try_lower_atom` override
-  (mirror `dreamvm::TableLowerer`). Left out of the seam commit only to avoid
-  colliding with the in-flight interp/cli lanes; mechanical follow-on.
+  atom. `dreamvm-cli`'s `IrAtomLowerer` (the `inspect ir` diagnostic, the only
+  cli-local lowering surface -- escript/erlc load through the scheduler's
+  on-demand loader, which already uses the fixed `SchedAtomLowerer`) now has
+  the override too: a pathological `.beam` surfaces `IrError::AtomLowering`
+  (rendered as a clean load error by `cmd_inspect_ir`) instead of panicking.
+  REMAINING: `dreamvm-interp`'s `AtomTableLowerer` (the `code:*` load path)
+  still inherits the default delegation, so it panics via `lower_atom`'s
+  `expect` on that same pathological input. It needs the same ~6-line
+  `try_lower_atom` override (mirror `dreamvm::TableLowerer`).
 - **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
   `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
   overload-protection supervision in the scheduler/boot substrate.
