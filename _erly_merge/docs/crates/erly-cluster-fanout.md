@@ -29,7 +29,7 @@ change, a deployment tool gathering per-node version
 fingerprints, a health-aggregation daemon, an explorer
 debugging a misbehaving cluster, or a Rust-side
 OTP-application equivalent fanning a query across siblings all
-want the same shape: one logical operation, every healthy
+want the same shape: one logical operation, every `PeerState::Up`
 peer, per-target failure isolation, structured outcomes. This
 is the crate that fills the multi-node gap `erly-cluster`'s
 scope doc explicitly defers. The `erly-cluster.md` *Out of
@@ -269,7 +269,8 @@ thin wrapper around `fan_out` plus the corresponding
 `erly_cluster::Session::<verb>` call. Reply types come from
 `erly_cluster` directly -- this crate does not redefine
 `ApplicationEntry`, `SystemInfoValue`, `MemorySnapshot`,
-`RegisteredEntry`, or `EtsTableId`.
+`StatisticsKey`, `StatisticsValue`, `RegisteredEntry`, or
+`EtsTableId`.
 
 `nodes_connected_view` calls `erlang:nodes(connected)` on each
 peer via `erly_cluster::Session::nodes_connected`. Unlike
@@ -285,13 +286,15 @@ Three patterns that recur across cluster tools and earn
 named entries on the public surface:
 
 - **`whereis_anywhere`** -- searches every connected peer for
-  a locally-registered name, returns the first match.
+  a locally-registered name, returns the first match in the
+  pool's lexicographic `NodeName` dispatch order.
   Equivalent to "where is `my_named_process` actually living"
   across a cluster where the name is locally registered (the
   `global` module's territory is a different crate).
-- **`cluster_topology`** -- snapshots every node's `nodes()`
-  view. Useful as a building block for partition diagnostics;
-  consumers usually go straight to `partition_view` instead.
+- **`cluster_topology`** -- snapshots every node's
+  `nodes(connected)` view. Useful as a building block for
+  partition diagnostics; consumers usually go straight to
+  `partition_view` instead.
 - **`health_fingerprints`** -- gathers `process_count + memory.total
   + run_queue` from every node in one pass. A building block
   for general cluster-health awareness: small enough to log
@@ -313,11 +316,11 @@ named entries on the public surface:
   available *today* via `FleetSession::fan_out` plus a custom
   per-peer closure that calls the cluster verbs the consumer
   wants; the named verb is for the curated common case.
-- **`partition_view`** -- compares every node's `nodes()`
-  view to detect splits. Returns a `PartitionView` describing
-  the consensus set (intersection of all views) and the
-  disagreement pairs `(node, observer)` where `observer` does
-  not see `node`. The consensus is computed over the peers that
+- **`partition_view`** -- compares every node's
+  `nodes(connected)` view to detect splits. Returns a
+  `PartitionView` describing the consensus set (intersection of
+  all views) and the disagreement pairs `(node, observer)` where
+  `observer` does not see `node`. The consensus is computed over the peers that
   *answered*; peers that were `Up` but failed to answer the
   `nodes(connected)` query are surfaced in
   `PartitionView::unreachable`, and peers not in `Up` state are
@@ -342,7 +345,7 @@ named entries on the public surface:
   `nodedown` messages into a subscriber process running
   *inside* the BEAM. We run outside the BEAM, so we cannot
   hold that subscription synchronously; the v0.1 surface is
-  snapshot-based instead, polling every peer's `nodes()` on
+  snapshot-based instead, polling every peer's `nodes(connected)` on
   demand. Services or tools that want event-driven detection
   subscribe to `erly-dist-pool-blocking`'s `PoolEvent` stream and
   synthesise membership transitions from the
@@ -362,7 +365,7 @@ named entries on the public surface:
   **Comparison to libcluster / Nervous.** Cluster-membership
   systems tend to use one of three approaches: ETS-table-
   backed gossip (libcluster's strategy modules), consensus-
-  set computation against `nodes()` (Nervous, observer's
+  set computation against `nodes(connected)` (Nervous, observer's
   "Nodes" tab), or external coordination (etcd / Consul). The
   fan-out crate sits in the second bucket and matches the
   observer-tab posture: trust the fleet's own view, surface
@@ -501,14 +504,16 @@ crate does.
     `Some((node2, pid))`.
   - `partition_view` against the live three-node fleet returns
     a well-formed `PartitionView` (happy-path structural check).
-    The split-brain disagreement scenario is exercised by
+    `partition_view_detects_isolated_peers` starts isolated OTP
+    peers and verifies the resulting empty consensus plus
+    disagreement shape. The low-level split-brain disagreement
+    scenarios are also exercised by
     `tests/unit.rs::partition_view_split_brain` and
     `partition_view_asymmetric_split`, which construct
-    `views_by_node` directly -- a real network partition
-    mid-test is out of v0.1 scope (engineering reason:
-    simulating an OTP-side traffic block requires either
-    iptables or a custom `net_kernel` shim and is not
-    load-bearing for the public surface).
+    `views_by_node` directly. A mid-test traffic block is out of
+    v0.1 scope (engineering reason: simulating OTP-side traffic
+    filtering requires either iptables or a custom `net_kernel`
+    shim and is not load-bearing for the public surface).
   - `health_fingerprints` returns a shape per node with all
     three fields populated.
 - Mock-pool unit tests at
@@ -639,7 +644,7 @@ typical case (one tool, one event loop) needs neither.
 7. **Realotp coverage of an actually-healthy multi-peer
    cluster.** The current `partition_view_detects_isolated_peers`
    realotp test exercises three isolated OTP peers behind one
-   client: each peer's `erlang:nodes()` lists only the client,
+   client: each peer's `erlang:nodes(connected)` lists only the client,
    so consensus collapses to `{client}` and disagreement
    documents the isolated shape symmetrically. Exercising the
    actually-healthy path (peers seeing each other,

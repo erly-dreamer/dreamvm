@@ -30,10 +30,8 @@ pub struct FleetResult<T> {
 }
 
 impl<T> FleetResult<T> {
-    /// Returns `true` when at least one peer was contacted AND every contacted
-    /// peer returned a value. Vacuously-empty results (zero peers) are not
-    /// complete -- "every registered peer was contacted" is false when zero
-    /// peers were in scope.
+    /// Returns `true` when at least one peer succeeded and no peers failed or
+    /// were skipped. Vacuously-empty results (zero peers) are not complete.
     pub fn is_complete(&self) -> bool {
         !self.successes.is_empty() && self.failures.is_empty() && self.skipped.is_empty()
     }

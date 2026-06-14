@@ -2,7 +2,7 @@
 //!
 //! Composes [`erly_dist_pool_blocking::Pool`] (multi-connection management) with
 //! [`erly_cluster::Session`] (per-node typed introspection verbs) to
-//! produce fleet-level queries: fan a typed verb across every healthy peer
+//! produce fleet-level queries: fan a typed verb across every peer in `Up` state
 //! with per-target failure isolation.
 //!
 //! The load-bearing property: a misbehaving peer does not poison the survey.

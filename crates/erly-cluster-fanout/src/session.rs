@@ -57,8 +57,7 @@ const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 /// The worker creates a fresh `Rpc` on each (re)connect and resets it on
 /// reconnect automatically.
 ///
-/// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably and
-/// mutates its per-peer state across calls; concurrent access would race. A
+/// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably. A
 /// consumer wanting concurrent surveys wraps the pool itself with
 /// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
 pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
@@ -251,7 +250,7 @@ where
     // -----------------------------------------------------------------------
 
     /// Search every peer for a locally-registered name; return the first peer
-    /// that has it.
+    /// that has it in the pool's lexicographic [`NodeName`] dispatch order.
     pub fn whereis_anywhere(
         &mut self,
         name: Atom,
@@ -337,7 +336,7 @@ where
         })
     }
 
-    /// Compare every peer's `nodes()` view to detect partition-like splits.
+    /// Compare every peer's `nodes(connected)` view to detect partition-like splits.
     ///
     /// Returns [`FleetError::NoPeers`] only when no peer was in `Up` state at
     /// survey start (nothing was dispatched). Otherwise returns a

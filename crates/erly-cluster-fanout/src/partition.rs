@@ -8,12 +8,11 @@ use crate::error::FleetError;
 /// Point-in-time snapshot of cluster-membership agreement.
 ///
 /// Built by [`FleetSession::partition_view`](crate::FleetSession::partition_view) from each peer's
-/// `erlang:nodes()` view. `views_by_node` preserves the raw per-peer
-/// `nodes()` output verbatim (so consumers see exactly what each peer
+/// `erlang:nodes(connected)` view. `views_by_node` preserves the raw per-peer
+/// `nodes(connected)` output verbatim (so consumers see exactly what each peer
 /// reported); the derived `consensus_set` and `disagreement` treat every
 /// observer as a member of its own view, matching OTP semantics where
-/// `erlang:nodes()` lists every visible peer *except* self
-/// (erlang.erl: `nodes() -> nodes(visible)`).
+/// `erlang:nodes(connected)` lists every visible or hidden peer *except* self.
 ///
 /// The consensus computation runs over the peers that answered
 /// (`views_by_node`). Peers that failed to answer or were not in `Up` state
@@ -24,14 +23,14 @@ use crate::error::FleetError;
 /// behind a confident-looking `consensus_set`.
 #[derive(Debug)]
 pub struct PartitionView {
-    /// Every peer's `nodes()` view, keyed by the observing node. Stored
+    /// Every peer's membership view, keyed by the observing node. Stored
     /// verbatim: each list excludes the observer itself, matching the raw
     /// OTP contract.
     pub views_by_node: HashMap<NodeName, Vec<NodeName>>,
     /// Intersection of every observer's view *after self-normalisation*: a
     /// node `N` is in `consensus_set` iff every observer either is `N` or
     /// has `N` in its raw view. So a fully-connected three-node cluster
-    /// yields `{n1, n2, n3}` despite each raw `nodes()` list excluding
+    /// yields `{n1, n2, n3}` despite each raw view list excluding
     /// self.
     pub consensus_set: BTreeSet<NodeName>,
     /// Pairs of `(missing_node, observer)` where `observer`'s self-
@@ -58,7 +57,7 @@ pub struct PartitionView {
 impl PartitionView {
     /// Compute a `PartitionView` from a raw `views_by_node` map.
     ///
-    /// Typically the map is gathered by fanning `erlang:nodes()` across the
+    /// Typically the map is gathered by fanning `erlang:nodes(connected)` across the
     /// fleet via [`FleetSession::partition_view`](crate::FleetSession::partition_view),
     /// but any source of per-observer membership views is valid -- e.g. a
     /// tool building a snapshot from cached telemetry, or a diagnostic
@@ -68,8 +67,8 @@ impl PartitionView {
     /// derived sets, each observer's view is normalised by inserting the
     /// observer itself before computing the intersection (consensus) and
     /// missing-node pairs (disagreement). This matches OTP's
-    /// `erlang:nodes()` contract: an observer is a member of its own
-    /// cluster, the `nodes()` list just omits self. Returns an empty
+    /// `erlang:nodes(connected)` contract: an observer is a member of its own
+    /// cluster, the returned list just omits self. Returns an empty
     /// `PartitionView` (no consensus, no disagreement) when `views_by_node`
     /// is empty.
     ///
@@ -108,7 +107,7 @@ impl PartitionView {
         }
 
         // Self-normalised per-observer views: each observer is treated as
-        // present in its own view (`erlang:nodes()` omits self by OTP
+        // present in its own view (`erlang:nodes(connected)` omits self by OTP
         // contract).
         let normalised: HashMap<NodeName, BTreeSet<NodeName>> = views_by_node
             .iter()
