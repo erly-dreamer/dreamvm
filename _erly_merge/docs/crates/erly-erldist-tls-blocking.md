@@ -3,8 +3,8 @@
 Status: ready (v0.1)
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `erly-symbols`,
-`erly-erldist`, `erly-epmd-blocking`, `rustls`, `rustls-pemfile`,
-`webpki-roots` (optional))
+`erly-erldist`, `erly-erldist-blocking`, `erly-epmd-blocking`,
+`rustls`, `rustls-pki-types`, `md-5`, `nix`)
 
 ## What this crate is
 
@@ -518,13 +518,13 @@ clean way to surface "the allow-list the consumer has
 configured" through the operator's `ClientCertVerifier`
 trait impl.
 
-`allowed_versions` defaults to `[TLSv1_2, TLSv1_3]`. OTP's
-`inet_tls_dist.erl:dist_defaults/1` (see `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
-around the `dist_defaults` function) defaults to `['tlsv1.2']` only when the
-operator has not configured `versions`; erly is intentionally more permissive
-because TLS version negotiation makes the broader set safe -- a TLS 1.2-only
-peer will simply negotiate TLS 1.2. Operators constraining to a single version,
-or testing against an older OTP that only does TLS 1.2, can override.
+`allowed_versions` defaults to `[TLSv1_2]`, matching OTP's
+`inet_tls_dist.erl:dist_defaults/1` (see
+`~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl` around the
+`dist_defaults` function), which injects `['tlsv1.2']` when the
+operator has not configured `versions`. TLS 1.3 remains an explicit
+consumer opt-in by adding `&rustls::version::TLS13` to
+`allowed_versions`.
 
 ### Handler panic semantics
 
@@ -619,11 +619,11 @@ pub enum ConfigError {
 
 Four focused helpers, one per mode per side. Each produces a
 `TlsConfig` or `TlsServerConfig` with
-`allowed_versions = [TLSv1.2, TLSv1.3]` and (for the initiator
-helpers) `server_name_override = None`. Consumers needing
-different defaults build the structs by hand.
+`allowed_versions = [TLSv1.2]` and (for the initiator helpers)
+`server_name_override = None`. Consumers needing different defaults
+build the structs by hand.
 
-`rustls-pemfile` does the parsing. The helpers do not invoke
+`rustls-pki-types` does the parsing. The helpers do not invoke
 the network; failures are file I/O or PEM-shape problems.
 
 A second set of four helpers accepts in-memory PEM bytes (`&[u8]`)
