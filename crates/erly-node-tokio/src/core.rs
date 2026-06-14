@@ -73,7 +73,22 @@ pub(crate) enum RegisterPeer {
 static NEXT_PEER_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_peer_token() -> u64 {
-    NEXT_PEER_TOKEN.fetch_add(1, Ordering::Relaxed)
+    next_peer_token_from(&NEXT_PEER_TOKEN)
+}
+
+fn next_peer_token_from(counter: &AtomicU64) -> u64 {
+    loop {
+        let current = counter.load(Ordering::Relaxed);
+        let next = current
+            .checked_add(1)
+            .expect("peer token counter exhausted");
+        if counter
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,6 +1721,8 @@ pub(crate) fn pid_node_name(pid: &Pid) -> Option<NodeName> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use super::*;
 
     fn node_name(name: &str) -> NodeName {
@@ -1782,6 +1799,14 @@ mod tests {
         assert!(core.is_peer_current(&peer, 2));
         assert_eq!(core.peer_count(), 1);
         assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
+    }
+
+    #[test]
+    #[should_panic(expected = "peer token counter exhausted")]
+    fn next_peer_token_fails_before_wrap() {
+        let counter = AtomicU64::new(u64::MAX);
+
+        let _ = next_peer_token_from(&counter);
     }
 
     #[test]

@@ -61,10 +61,10 @@ impl ProcessRegistry {
             .expect("ref construction from valid counter array never fails")
     }
 
-    /// Next unlink-id. Monotonically increasing; wraps at u64::MAX.
+    /// Next unlink-id. Monotonically increasing; fails fast on exhaustion.
     pub fn next_unlink_id(&mut self) -> u64 {
         let id = self.unlink_id_counter;
-        self.unlink_id_counter = self.unlink_id_counter.wrapping_add(1);
+        self.unlink_id_counter = id.checked_add(1).expect("unlink id counter exhausted");
         id
     }
 
@@ -86,5 +86,19 @@ impl ProcessRegistry {
         let node =
             Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName already validated UTF-8");
         Pid::new(node, 0, 0, self.creation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "unlink id counter exhausted")]
+    fn next_unlink_id_fails_before_wrap() {
+        let mut registry = ProcessRegistry::new(Atom::known("node@host"), 1);
+        registry.unlink_id_counter = u64::MAX;
+
+        let _ = registry.next_unlink_id();
     }
 }
