@@ -21,7 +21,7 @@
 //!    erly peer observes the `From` unchanged at `nonode@nohost` / `0`, the
 //!    correct shape for a non-distributed node (OTP's `erts_this_node` init).
 //!
-//! Self-skips when `epmd` is absent on PATH (headless CI convention).
+//! Uses the in-process EPMD daemon (no external `epmd` binary).
 //!
 //! # OTP reference
 //!
@@ -49,7 +49,7 @@ use erly_erldist_tokio::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
-use common::{EpmdGuard, epmd_available, initiator_dflags, initiator_identity};
+use common::{EpmdGuard, initiator_dflags, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c4cwirecookie";
@@ -139,16 +139,7 @@ fn acceptor_dflags() -> DFlags {
 /// + EPMD-assigned creation on the wire.
 #[tokio::test]
 async fn registered_local_pid_resolves_on_wire() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -228,16 +219,7 @@ async fn registered_local_pid_resolves_on_wire() {
 /// test above does not reach.
 #[tokio::test]
 async fn registered_payload_nested_pids_resolve_on_wire() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -340,16 +322,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
 /// wire -- the correct non-distributed shape.
 #[tokio::test]
 async fn pre_registration_local_pid_stays_nonode() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     // An erly acceptor registered with EPMD that DREAM will dial.
     let acceptor_epmd = daemon.addr();

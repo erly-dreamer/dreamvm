@@ -1,188 +1,156 @@
-//! Shared private-EPMD harness for the distribution / node integration tests.
+//! Shared in-process EPMD harness for the distribution / node integration tests.
 //!
 //! Both `dreamvm-node` (`DreamNode::listen` registers with EPMD) and
 //! `dreamvm-distribution` (`DistServer::bind` registers via the public erly
-//! `bind`) need a live daemon for their acceptor tests. We run a *private*
-//! `epmd` on an ephemeral port and tear it down on drop, so the suites never
-//! touch a system-wide daemon and can run in parallel. Previously the harness
-//! was duplicated as `tests/common/mod.rs` under both crates; this crate is the
-//! single source of truth they both consume as a `[dev-dependencies]` entry.
+//! `bind`) need a live daemon for their acceptor tests. We run the erly-owned
+//! EPMD daemon ([`erly_epmd_host_tokio::EpmdHost`]) *in process* on an ephemeral
+//! port and tear it down on drop, so the suites never touch a system-wide daemon
+//! and can run in parallel. Previously the harness shelled out to the external
+//! OTP `epmd` binary; the in-process daemon removes that dependency entirely
+//! (epmd is now always available, so the old self-skip is gone).
 //!
-//! All tests self-skip when `epmd` is absent on PATH (headless CI convention).
+//! The in-process daemon speaks the real EPMD protocol (ALIVE2_REQ register,
+//! PORT_PLEASE2_REQ, NAMES_REQ) and honours EPMD's unregister-on-connection-close
+//! semantics (`epmd_srv.c:615-635`), so DREAM nodes that register via
+//! `erly_epmd_tokio::EpmdClient` against this daemon's [`EpmdGuard::addr`] behave
+//! exactly as they would against C `epmd` -- the client registration lifecycle is
+//! unchanged.
 //!
 //! # OTP reference
 //!
 //! EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
+use erly_epmd_host_tokio::EpmdHost;
 use erly_epmd_tokio::EpmdClient;
 use erly_erldist_tokio::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
+use tokio::sync::oneshot;
 
-/// An OS-assigned free TCP port (used for the private epmd's listen port).
+/// A private in-process EPMD daemon on an ephemeral loopback port, shut down on
+/// drop.
 ///
-/// Private: the port is racy the instant the throwaway listener closes, so the
-/// only safe consumer is `start_on_free_port`, which fences the pick-and-bind
-/// window behind `EPMD_BIND_GATE`. Exposing it publicly invites callers to
-/// reintroduce the race this crate exists to fence.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
-/// Build a `Command` for an OTP program, routed through `mise exec` when
-/// `ERLY_OTP_VERSION` is set (so CI runs against the pinned OTP).
-pub fn otp_command(program: &str) -> Command {
-    match std::env::var("ERLY_OTP_VERSION") {
-        Ok(version) if !version.trim().is_empty() => {
-            let mut cmd = Command::new("mise");
-            cmd.arg("exec")
-                .arg(format!("erlang@{}", version.trim()))
-                .arg("--")
-                .arg(program);
-            cmd
-        }
-        _ => Command::new(program),
-    }
-}
-
-/// A private `epmd` daemon on an ephemeral port, killed on drop.
+/// The daemon runs on its own dedicated current-thread tokio runtime, so the
+/// guard is constructible and droppable from any context -- a plain `#[test]`,
+/// a `#[tokio::test]`, anywhere -- without colliding with (or requiring) the
+/// caller's runtime.
 pub struct EpmdGuard {
-    child: Child,
-    port: u16,
+    addr: SocketAddr,
+    /// Fires the daemon's shutdown; `Some` until `Drop` takes it.
+    shutdown: Option<oneshot::Sender<()>>,
+    /// The runtime thread; joined on `Drop` after shutdown is signalled.
+    thread: Option<JoinHandle<()>>,
 }
-
-/// Process-wide mutex around the free-port-pick + epmd-bind window.
-///
-/// `free_port` closes the throwaway listener before returning the port, so the
-/// port is racy until `epmd` (or a peer test) binds it again. Without this
-/// mutex, two concurrent tests in the same binary can both pick the same port
-/// and one spawn loses (epmd's bind fails silently inside the daemonised
-/// child; `start` then returns `None` after the connect-deadline times out).
-/// Holding the mutex from port-pick through health-check makes the
-/// pick-and-bind atomic per process. Across binaries we still depend on the
-/// in-kernel ephemeral-port allocator giving each cargo-test worker a fresh
-/// port; with the in-process race fenced off, that residual cross-binary race
-/// has not surfaced.
-static EPMD_BIND_GATE: Mutex<()> = Mutex::new(());
 
 impl EpmdGuard {
-    /// Pick a free TCP port and start a private `epmd` on it, retrying on
-    /// startup failure (the spawned daemon's bind can lose to a racing peer
-    /// in the brief window between port-pick and bind). Returns `None` only
-    /// after `MAX_ATTEMPTS` retries, or if `epmd` cannot be invoked at all.
+    /// Bind the in-process EPMD daemon to an OS-assigned ephemeral loopback port
+    /// and start serving.
+    ///
+    /// Returns `Some` once the daemon is bound and its accept loop is running.
+    /// The `Option` return is retained for source-compatibility with the call
+    /// sites (which previously skipped on `None`); the in-process daemon binds
+    /// `127.0.0.1:0` directly, so binding only fails on a genuine OS error, in
+    /// which case the test should fail rather than silently skip -- callers now
+    /// `expect`/`unwrap` instead of skipping.
     pub fn start_on_free_port() -> Option<Self> {
-        const MAX_ATTEMPTS: usize = 8;
-        let _gate = EPMD_BIND_GATE.lock().expect("EPMD_BIND_GATE poisoned");
-        for _ in 0..MAX_ATTEMPTS {
-            let port = free_port();
-            if let Some(guard) = Self::start(port) {
-                return Some(guard);
-            }
-        }
-        None
+        Some(Self::start())
     }
 
-    /// Start a private `epmd` on `port`, waiting until it accepts connections.
-    /// Returns `None` if it could not be spawned or did not come up in time.
-    ///
-    /// Private: the raw form is racy across concurrent tests that ALL share an
-    /// ephemeral-port allocator, so it is only reachable via
-    /// `start_on_free_port`, which holds `EPMD_BIND_GATE` across the pick and
-    /// the bind. See `EPMD_BIND_GATE`.
-    ///
-    /// `epmd` runs in the FOREGROUND (no `-daemon`) so the spawned Child is
-    /// the real epmd process -- not a short-lived parent of a double-forked
-    /// daemon. This means `child.kill()` actually kills it, and on Linux the
-    /// pre-exec `PR_SET_PDEATHSIG(SIGTERM)` ensures epmd dies the moment its
-    /// parent test process exits, even on a panic / SIGKILL / OOM that skips
-    /// the `Drop` impl. Together these eliminate the orphaned-epmd swarm that
-    /// the daemonised variant left behind across runs.
-    fn start(port: u16) -> Option<Self> {
-        // `epmd` runs in the FOREGROUND (no `-daemon`). With `-daemon`,
-        // epmd double-forks and reparents to init=1; the spawned `Child` is
-        // only the short-lived parent of the real daemon, so `child.kill()`
-        // is a no-op and orphan epmds accumulate every time `Drop` is
-        // skipped (test panic, SIGKILL, OOM, etc.). Foreground mode makes
-        // `Child` the real epmd, so `Drop` kills the right PID, and a
-        // SIGKILL'd test parent at least leaves a single re-parented epmd
-        // we can find via `ps`.
-        let child = otp_command("epmd")
-            .arg("-relaxed_command_check")
-            .arg("-port")
-            .arg(port.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                // The daemonised child may have *bound* the port but is not
-                // yet accepting; if we drop here without `-kill`, the daemon
-                // stays alive on the port until the OS reaps it. Make the
-                // failure path symmetric with `Drop`: try to kill any daemon
-                // we may have spawned, even on the give-up branch.
-                let _ = otp_command("epmd")
-                    .arg("-port")
-                    .arg(port.to_string())
-                    .arg("-kill")
-                    .output();
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    /// Bind the in-process EPMD daemon to an OS-assigned ephemeral loopback port
+    /// and start serving. Panics if the daemon cannot bind (a genuine OS
+    /// failure, not a missing-toolchain skip).
+    pub fn start() -> Self {
+        // The daemon's TcpListener::bind and accept loop need a tokio runtime.
+        // Give the guard its own current-thread runtime on a dedicated thread so
+        // it works identically whether the caller is sync or already inside a
+        // #[tokio::test] runtime (block_on cannot nest, hence the own thread).
+        // A std mpsc (not a tokio oneshot) carries the bound address back: its
+        // recv() is a plain OS block, safe to call even from inside a
+        // #[tokio::test] runtime, where tokio's own blocking_recv would panic.
+        let (addr_tx, addr_rx) = mpsc::channel::<std::io::Result<SocketAddr>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("dream-test-epmd".to_owned())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build test-epmd runtime");
+                rt.block_on(async move {
+                    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+                    let host = match EpmdHost::bind(bind_addr).await {
+                        Ok(host) => host,
+                        Err(err) => {
+                            let _ = addr_tx
+                                .send(Err(std::io::Error::other(format!("epmd bind: {err}"))));
+                            return;
+                        }
+                    };
+                    let local = match host.local_addr() {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            let _ = addr_tx.send(Err(std::io::Error::other(format!(
+                                "epmd local_addr: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+                    if addr_tx.send(Ok(local)).is_err() {
+                        // The constructor went away before we reported the addr;
+                        // nothing to serve for.
+                        return;
+                    }
+                    // Serve until the guard is dropped (shutdown fires) or an
+                    // honoured KILL_REQ stops the daemon. Dropping the runtime
+                    // when this returns aborts any in-flight connection tasks.
+                    tokio::select! {
+                        _ = shutdown_rx => {}
+                        res = host.serve() => {
+                            if let Err(err) = res {
+                                eprintln!("dream-test-epmd serve ended: {err}");
+                            }
+                        }
+                    }
+                });
+            })
+            .expect("spawn test-epmd thread");
+
+        let addr = addr_rx
+            .recv()
+            .expect("test-epmd thread dropped before reporting its bound address")
+            .expect("in-process EPMD daemon failed to bind a loopback port");
+
+        Self {
+            addr,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
         }
-        Some(Self { child, port })
     }
 
     /// The daemon's loopback address.
     pub fn addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
+        self.addr
     }
 
     /// An EPMD client pointed at this daemon.
     pub fn client(&self) -> EpmdClient {
-        EpmdClient::new(self.addr())
+        EpmdClient::new(self.addr)
     }
 }
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = otp_command("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Whether `epmd` is runnable on PATH (or via `mise exec`). Tests self-skip
-/// when this is `false` so headless CI never fails on a missing daemon.
-pub fn epmd_available() -> bool {
-    match otp_command("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            eprintln!(
-                "hint: `epmd` not found on PATH; install OTP via `mise install` to run \
-                 the visible-node tests"
-            );
-            false
+        // Signal the serve loop to stop, then join the runtime thread so the
+        // bound port is released before the next test reuses an ephemeral port.
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

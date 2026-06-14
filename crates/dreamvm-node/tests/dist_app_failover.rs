@@ -69,7 +69,7 @@ use dreamvm_term::ReprView;
 use erly_erldist_tokio::{ConnectOptions, HandshakeIdentity, HandshakeRole, connect};
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_dflags};
+use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "distapp_failover_cookie";
@@ -107,21 +107,10 @@ fn is_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) -> bo
 /// doc for the full gap description and required work.
 #[tokio::test]
 async fn distributed_app_failover_n2_starts_after_n1_goes_down() {
-    // Skip gracefully when EPMD is not in PATH (e.g. on a bare CI image that
-    // does not install OTP).  The test is already #[ignore]d; this guard
-    // prevents a panic obscuring the ignore reason if someone forces a run.
-    if !epmd_available() {
-        eprintln!("skipping: epmd not available");
-        return;
-    }
-
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("skipping: could not start private epmd on a free port");
-            return;
-        }
-    };
+    // EPMD runs in-process (no external `epmd` binary), so there is no
+    // toolchain gate here. The test is still #[ignore]d pending the `dist_ac`
+    // orchestrator; see the module doc.
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     // --- N2: the standby node that should receive nodedown and trigger failover.

@@ -31,10 +31,11 @@
 //! 5. **`tls_san_pin_matching_host_accepted`** (v0.6) -- cert has `127.0.0.1`
 //!    SAN DNS; the SAN check fires before the CN check and accepts the connection.
 //!
-//! Tests 1-2 run a private `epmd`; tests 3-5 use `node_name_pin` with
-//! `verify_node_name_pin` directly (pure cert logic, no network required).
-//! All generate fresh certs in-test via `rcgen` and self-skip when `epmd` is
-//! absent (headless CI convention).
+//! Tests 1-2 run a private in-process `epmd` ([`EpmdGuard`]); tests 3-5 use
+//! `node_name_pin` with `verify_node_name_pin` directly (pure cert logic, no
+//! network required). All generate fresh certs in-test via `rcgen`. The
+//! in-process EPMD daemon needs no external OTP binary, so these tests always
+//! run (no self-skip).
 //!
 //! # OTP reference
 //!
@@ -58,19 +59,15 @@ use dreamvm_term::Term;
 
 mod common;
 use common::TlsCertFiles;
-use dreamvm_test_epmd::{EpmdGuard, epmd_available};
+use dreamvm_test_epmd::EpmdGuard;
 
 const COOKIE: &str = "tlsdistcookie";
 
-/// Start a private epmd, returning the guard + its address, or `None` to skip.
-fn start_epmd() -> Option<(EpmdGuard, SocketAddr)> {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping TLS dist test");
-        return None;
-    }
-    let daemon = EpmdGuard::start_on_free_port()?;
+/// Start a private in-process epmd, returning the guard + its address.
+fn start_epmd() -> (EpmdGuard, SocketAddr) {
+    let daemon = EpmdGuard::start();
     let addr = daemon.addr();
-    Some((daemon, addr))
+    (daemon, addr)
 }
 
 /// Full mutual-TLS round-trip: DREAM dials DREAM over TLS, a SEND routes.
@@ -83,9 +80,7 @@ fn start_epmd() -> Option<(EpmdGuard, SocketAddr)> {
 /// DREAM scheduler runs distribution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_mutual_auth_roundtrip() {
-    let Some((_daemon, epmd_addr)) = start_epmd() else {
-        return;
-    };
+    let (_daemon, epmd_addr) = start_epmd();
 
     // One CA + node cert/key, shared by both ends (each is configured MutualAuth
     // against this CA, so each end's cert chains to a CA the other trusts).
@@ -181,9 +176,7 @@ async fn tls_mutual_auth_roundtrip() {
 /// handshake (mutual-TLS node auth), before the dist handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_wrong_ca_peer_is_rejected() {
-    let Some((_daemon, epmd_addr)) = start_epmd() else {
-        return;
-    };
+    let (_daemon, epmd_addr) = start_epmd();
 
     // The acceptor trusts CA "good"; the initiator presents a cert from CA "bad"
     // and trusts only "bad". Their CAs differ, so each rejects the other's cert.

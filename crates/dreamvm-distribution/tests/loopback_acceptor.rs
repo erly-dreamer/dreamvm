@@ -13,10 +13,9 @@
 //!
 //! This is the analogue of `live_node.rs`: instead of DREAM dialing OTP, an
 //! initiator dials DREAM. Both ends are in-process; since v0.5 C2 the acceptor's
-//! `bind` registers with EPMD, so a private `epmd` (from the pinned OTP) is
-//! started in-test. The initiator still dials the acceptor directly via
-//! `connect_at` (no EPMD lookup). The test self-skips when `epmd` is absent on
-//! PATH, matching the crate's headless convention.
+//! `bind` registers with EPMD, so a private in-process `epmd` is started
+//! in-test (no external `epmd` binary). The initiator still dials the acceptor
+//! directly via `connect_at` (no EPMD lookup).
 //!
 //! # OTP reference
 //!
@@ -36,7 +35,7 @@ use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistEvent, DistMessage, c
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
-use common::{EpmdGuard, epmd_available, initiator_identity};
+use common::{EpmdGuard, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "loopbackcookie";
@@ -46,22 +45,12 @@ const COOKIE: &str = "loopbackcookie";
 // shared `common` harness runs a private `epmd` on an ephemeral port; the
 // initiator still dials the acceptor directly via `connect_at` (no EPMD
 // lookup), so the handshake + SEND routing assertions are unchanged from C1.
-// The tests self-skip when `epmd` is absent on PATH (headless convention).
+// EPMD registration runs against the in-process daemon (no external `epmd`).
 
 /// Full loopback: DREAM accepts an inbound handshake, then routes a SEND.
 #[tokio::test]
 async fn dream_accepts_inbound_handshake_and_routes_send() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping loopback acceptor test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -164,17 +153,7 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
 /// bit 2 (`0x04`) = `SEQ_TRACE_PRINT` (`erl_process.h:1811-1813`).
 #[tokio::test]
 async fn dop_send_sender_tt_token_installed_on_receiver() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping DOP_SEND_SENDER_TT token test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -312,17 +291,7 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
 /// `erl_process.h:1443-1447`.
 #[tokio::test]
 async fn dop_reg_send_tt_token_installed_on_receiver() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping DOP_REG_SEND_TT token test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -457,17 +426,7 @@ async fn dop_reg_send_tt_token_installed_on_receiver() {
 /// Validates task #115: erts_internal:dist_spawn_request/4 wire-level path.
 #[tokio::test]
 async fn spawn_request_round_trip() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping spawn round-trip test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -588,17 +547,7 @@ async fn spawn_request_round_trip() {
 /// A peer presenting the wrong cookie fails the acceptor-side digest check.
 #[tokio::test]
 async fn dream_rejects_bad_cookie_peer() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping bad-cookie acceptor test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
 
@@ -672,17 +621,7 @@ async fn dream_rejects_bad_cookie_peer() {
 /// `dist.c` never sets a token on `erts_proc_sig_send_monitor_down`.
 #[tokio::test]
 async fn dop_exit_tt_token_installed_on_receiver() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping DOP_EXIT_TT token test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -876,17 +815,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
 /// `erl_process.h:1443-1447`, with the timestamp-type bits at `erl_process.h:1811-1823`.
 #[tokio::test]
 async fn dream_emits_seq_trace_token_on_remote_send() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping send-side seq_trace token test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
 

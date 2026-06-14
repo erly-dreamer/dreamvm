@@ -1940,9 +1940,11 @@ dependencies = [
 name = "dreamvm-test-epmd"
 version = "0.4.0"
 dependencies = [
+ "erly-epmd-host-tokio",
  "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-symbols",
+ "tokio",
 ]
 
 [[package]]
@@ -2215,6 +2217,22 @@ name = "erly-epmd-blocking"
 version = "0.0.0"
 dependencies = [
  "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-host-core",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -36,7 +36,7 @@ use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
-use common::{EpmdGuard, epmd_available, initiator_dflags};
+use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
@@ -251,7 +251,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
 /// transport the host's discover / local_data / update ride on actually fires
 /// over the wire. The receiving end (router -> scope name -> handle_peer_message)
 /// is proven by the inbound test above; the full two-DREAM-node convergence is
-/// G1. Self-skips when EPMD is unavailable (headless CI convention).
+/// G1. Uses the in-process EPMD daemon (no external `epmd` binary).
 #[test]
 fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     use erly_erldist_tokio::{
@@ -259,16 +259,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
         bind,
     };
 
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());

@@ -15,7 +15,7 @@
 //!    handshake -- the coordinator-level "peer pings DREAM and connects" path.
 //! 3. `stop_listening` deregisters the node (the held registration drops).
 //!
-//! Self-skips when `epmd` is absent on PATH. Run directly:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run directly:
 //!   cargo test -p dreamvm-node --test epmd_visible_node
 //!
 //! # OTP reference
@@ -33,7 +33,7 @@ use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_identity};
+use common::{EpmdGuard, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "nodeepmdc2";
@@ -46,16 +46,7 @@ const COOKIE: &str = "nodeepmdc2";
 /// resolves the registered port, and `stop_listening` deregisters it.
 #[tokio::test]
 async fn listen_registers_visible_node_and_stop_deregisters() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_node_c2@localhost";
@@ -113,16 +104,7 @@ async fn listen_registers_visible_node_and_stop_deregisters() {
 /// coordinator's `accept_one` completes the acceptor handshake.
 #[tokio::test]
 async fn peer_discovers_and_node_accepts() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     // Literal IPv4 host so the initiator's `@host` resolution matches the
@@ -174,16 +156,7 @@ async fn peer_discovers_and_node_accepts() {
 /// advertised in `send_challenge` (`lib/kernel/src/dist_util.erl`).
 #[tokio::test]
 async fn listen_adopts_epmd_creation_observed_by_peer() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_node_c4b@127.0.0.1";

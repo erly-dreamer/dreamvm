@@ -17,7 +17,7 @@
 //! The peer is dropped by closing the erly initiator's socket (EOF ->
 //! `NodeDownReason::ConnectionClosed` -> `noconnection`).
 //!
-//! Self-skips when `epmd` is absent on PATH. Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test nodedown_fanout
 //!
 //! # OTP reference
@@ -44,7 +44,7 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
-use common::{EpmdGuard, epmd_available, initiator_dflags};
+use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c4nodedowncookie";
@@ -53,16 +53,7 @@ const HUB: &str = "dream_c4nd@127.0.0.1";
 
 #[tokio::test]
 async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());

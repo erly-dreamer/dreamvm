@@ -169,6 +169,20 @@ remaining work items.
 
 ## Distribution
 
+- **In-process EPMD test harness -- DONE (harness half).** The
+  `dreamvm-test-epmd` `EpmdGuard` now binds the erly-owned in-process
+  EPMD daemon (`erly_epmd_host_tokio::EpmdHost`) on an ephemeral loopback
+  port instead of shelling out to the external OTP `epmd` binary. The
+  external-binary dependency, the `otp_command` builder, the
+  pick-and-bind race gate, and the `epmd_available()` self-skip are
+  removed; the ~27 dist/node acceptor tests that previously skipped when
+  `epmd` was absent are un-gated and now always run. Round-trip coverage
+  (`tests/in_process_roundtrip.rs`) proves the daemon answers
+  `ALIVE2_REQ` + `NAMES_REQ` + `PORT_PLEASE2_REQ` and unregisters on
+  connection close, with no OTP binary. **Remaining (separate chunk,
+  owned elsewhere -- see Compat-binary tree P1 CB-5):** embed the same
+  in-process EPMD host in the production `dreamvm-cli daemon` so a
+  deployed DREAM node hosts its own EPMD without the external binary.
 - **Dist fragmentation wire-format defect -- FIXED (erly + DREAM
   consumer).** The 64 KiB+ frag path nested a spurious `131 'D'`
   dist-header inside the FRAG_HEADER (a silent BEAM-divergence, ADR

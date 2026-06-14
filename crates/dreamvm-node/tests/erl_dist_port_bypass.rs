@@ -10,8 +10,10 @@
 //! 3. Two DREAM nodes connect to each other -- the full round-trip with no
 //!    EPMD process running anywhere.
 //!
-//! Because no EPMD is involved, the main test runs unconditionally (unlike the
-//! `epmd_visible_node` tests that skip when `epmd` is absent on PATH).
+//! Because no EPMD is involved, the main test exercises the pure
+//! `ERL_DIST_PORT` bypass; the regression test below uses the in-process EPMD
+//! daemon (like the `epmd_visible_node` tests) to prove the standard path still
+//! works.
 //!
 //! # OTP citation
 //!
@@ -133,21 +135,12 @@ async fn two_dream_nodes_connect_without_epmd() {
 
 /// Regression: the EPMD path is not broken when ERL_DIST_PORT is NOT set.
 /// Two DreamNodes connect via the standard EPMD path (same as the existing
-/// `epmd_visible_node` tests). Self-skips when `epmd` is absent.
+/// `epmd_visible_node` tests), using the in-process EPMD daemon.
 #[tokio::test]
 async fn epmd_path_not_regressed_without_erl_dist_port() {
-    use dreamvm_test_epmd::{EpmdGuard, epmd_available};
+    use dreamvm_test_epmd::EpmdGuard;
 
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table_a = Arc::new(AtomTable::default());

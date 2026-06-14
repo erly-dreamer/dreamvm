@@ -1,10 +1,10 @@
 //! TLS cert harness for the distribution crate's TLS dist tests (v0.5 C5 + v0.6).
 //!
-//! The shared private-EPMD harness (`EpmdGuard`, `initiator_*`, `otp_command`,
-//! `epmd_available`) lives in the `dreamvm-test-epmd` crate so
-//! the node + distribution test trees do not duplicate it; this module is the
-//! distribution-only TLS helper that supplies a self-signed CA + node cert/key
-//! to the TLS round-trip + bad-cert rejection tests.
+//! The shared in-process EPMD harness (`EpmdGuard`, `initiator_*`) lives in the
+//! `dreamvm-test-epmd` crate so the node + distribution test trees do not
+//! duplicate it; this module is the distribution-only TLS helper that supplies a
+//! self-signed CA + node cert/key to the TLS round-trip + bad-cert rejection
+//! tests.
 
 // Only `tls_dist.rs` consumes this module; other test binaries that include it
 // would otherwise see a dead-code warning.

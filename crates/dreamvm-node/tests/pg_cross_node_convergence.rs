@@ -28,7 +28,7 @@
 //!    leaving must propagate cross-node, not just joining). A's `update` delta
 //!    with a populated `remove` set rides the same capture -> re-emit seam.
 //!
-//! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test pg_cross_node_convergence
 //!
 //! # OTP reference
@@ -52,7 +52,7 @@ use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
-use common::{EpmdGuard, epmd_available};
+use common::EpmdGuard;
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "pg_converge_cookie";
@@ -163,16 +163,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
 
 #[test]
 fn two_dream_nodes_converge_pg_membership_over_the_wire() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let node_a_name = "dream_pg_a@127.0.0.1";

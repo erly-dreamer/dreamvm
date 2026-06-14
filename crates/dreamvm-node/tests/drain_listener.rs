@@ -15,7 +15,7 @@
 //! 3. A peer that was accepted BEFORE the drain step stays in the pool --
 //!    `nodes_connected()` still lists it.
 //!
-//! Self-skips when `epmd` is absent on PATH. Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test drain_listener
 //!
 //! # OTP correspondence
@@ -35,7 +35,7 @@ use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_identity};
+use common::{EpmdGuard, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "drainlistcookie";
@@ -46,16 +46,7 @@ const COOKIE: &str = "drainlistcookie";
 /// - A pre-drain peer remains in `nodes_connected()`.
 #[tokio::test]
 async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());

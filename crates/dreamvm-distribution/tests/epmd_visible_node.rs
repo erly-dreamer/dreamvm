@@ -18,8 +18,9 @@
 //!    acceptor completes the handshake. This is the "peer pings DREAM and the
 //!    connection establishes" path end-to-end.
 //!
-//! These tests self-skip when `epmd` is absent on PATH, so headless CI without
-//! the OTP toolchain never fails on them. Run directly:
+//! These tests use the in-process EPMD daemon (no external `epmd` binary), so
+//! they always run, including on headless CI without the OTP toolchain. Run
+//! directly:
 //!   cargo test -p dreamvm-distribution --test epmd_visible_node
 //!
 //! # OTP reference
@@ -41,7 +42,7 @@ use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_identity};
+use common::{EpmdGuard, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "epmdc2cookie";
@@ -54,16 +55,7 @@ const COOKIE: &str = "epmdc2cookie";
 /// port. Dropping the listener deregisters (its held `EpmdRegistration` closes).
 #[tokio::test]
 async fn visible_node_is_discoverable_via_port_please() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     // The short name EPMD registers is the part before '@'.
@@ -122,16 +114,7 @@ async fn visible_node_is_discoverable_via_port_please() {
 /// completes the handshake. This is the `net_adm:ping`-shaped path.
 #[tokio::test]
 async fn peer_discovers_via_epmd_then_connects() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));

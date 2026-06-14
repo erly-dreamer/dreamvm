@@ -21,7 +21,7 @@
 //! returns within one short read window. This both proves the fix and would
 //! have caught the C3 stall.
 //!
-//! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test concurrent_drive
 //!
 //! # OTP reference
@@ -45,7 +45,7 @@ use erly_erldist_tokio::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_dflags};
+use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c4concurrentcookie";
@@ -54,16 +54,7 @@ const COOKIE: &str = "c4concurrentcookie";
 /// routes the active SEND well under the ~15 s tick interval.
 #[tokio::test]
 async fn quiet_peer_does_not_stall_active_peer_delivery() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());

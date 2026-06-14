@@ -16,7 +16,7 @@
 //! 4. Each inbound peer routes a SEND into a local DREAM mailbox via one
 //!    `poll_all` drive-all step; DREAM routes a SEND out to the outbound peer.
 //!
-//! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test multi_peer_pool
 //!
 //! # OTP reference
@@ -41,7 +41,7 @@ use erly_erldist_tokio::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
-use common::{EpmdGuard, epmd_available, initiator_dflags};
+use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c3poolcookie";
@@ -61,16 +61,7 @@ fn hidden_initiator_identity(node: &str) -> HandshakeIdentity {
 
 #[tokio::test]
 async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
-    if !epmd_available() {
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());

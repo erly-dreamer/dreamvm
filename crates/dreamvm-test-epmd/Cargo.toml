@@ -7,9 +7,11 @@ license.workspace = true
 description = "Shared private-EPMD test harness for the distribution / node integration tests"
 
 [dependencies]
+erly-epmd-host-tokio = { workspace = true }
 erly-epmd-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-symbols = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

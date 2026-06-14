@@ -23,7 +23,7 @@
 //!
 //! A `[link, monitor]` variant asserts both flag bits ride the same reply.
 //!
-//! Self-skips when `epmd` is absent on PATH (headless CI convention). Run:
+//! Uses the in-process EPMD daemon (no external `epmd` binary). Run:
 //!   cargo test -p dreamvm-node --test daemon_spawn_reply_monitor
 //!
 //! # OTP reference
@@ -50,7 +50,7 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::{NodeName, Ref as ErlRef};
 
-use common::{EpmdGuard, epmd_available, initiator_identity};
+use common::{EpmdGuard, initiator_identity};
 use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "daemonspawnmoncookie";
@@ -167,17 +167,7 @@ fn spawn_ref(peer_node: &str, id: &[u32]) -> ErlRef {
 /// records the monitor, and the child's exit fires `DOP_MONITOR_P_EXIT`.
 #[tokio::test]
 async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping daemon spawn-reply monitor test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -239,17 +229,7 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
 /// reply (the link path was already wired; this guards the parallel).
 #[tokio::test]
 async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
-    if !epmd_available() {
-        eprintln!("hint: `epmd` not on PATH; skipping daemon spawn-reply link+monitor test");
-        return;
-    }
-    let daemon = match EpmdGuard::start_on_free_port() {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on a free port; skipping");
-            return;
-        }
-    };
+    let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
