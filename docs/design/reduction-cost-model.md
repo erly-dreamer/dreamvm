@@ -567,6 +567,70 @@ OTP citation: `erts/emulator/beam/erl_gc.c::erts_garbage_collect` (the
 GC-on-heap-overflow entry) + `erts/emulator/beam/beam_common.c` `test_heap`
 need-check against `HEAP_LIMIT(p)`.
 
+### Chunk 1 Residual 2b -- GC `need` parameter (K3) -- RESOLVED
+
+The `need` residual Residual 2 deferred (Open question #4: exact "GC enough
+to fit N words" sizing). Investigated and resolved: a `need` parameter as
+OTP shapes it has **no failure analogue in DREAM**, because DREAM has no
+flat word-addressable young heap.
+
+In C BEAM the young heap is one contiguous `Eterm[]` (`HEAP_START ..
+HEAP_LIMIT`), so a `test_heap N` must guarantee `N` *contiguous* unused
+words after GC or the allocation overruns the buffer. OTP threads `need`
+into `erts_garbage_collect(Process*, Uint need, ...)` and, after the sweep,
+sizes the new heap to `next_heap_size(p, MAX(size_before, need), 0)` (minor,
+`erl_gc.c:1462`) / `adjust_after_fullsweep`'s `need_after = htop - heap +
+need + stack + S_RESERVED` (`erl_gc.c:2042`), growing if the post-sweep free
+space is short, with the postcondition `ASSERT(need <= HEAP_LIMIT(p) -
+HEAP_TOP(p))` (`erl_gc.c:930`).
+
+DREAM has nothing to assert against: there is no single free-word count an
+allocation draws from.
+
+- **Cons cells** bump a slab-list arena (`Region::bump`,
+  `dreamvm-term/arena_kernel.rs`) that rolls a fresh `Slab` on demand when
+  the current one is full. It NEVER fails for want of space, so an
+  arbitrarily long list spine (`lists:seq(1, 100000)`) allocates
+  successfully regardless of the young limit. Under the snapshot collector
+  the young gen is a `Vec<Term>` that grows geometrically -- same property.
+- **Boxed terms** (tuple, binary, bignum) are each a single owned
+  `Box`/`Vec` (`Term::tuple` -> `Boxed::Tuple(Vec<Term>)`), one allocation
+  that owns its storage. None draws from a shared contiguous region, so a
+  large `<<binary>>` or big tuple built atomically cannot fail for want of
+  contiguous heap.
+- **`test_heap`** is a no-op in DREAM's interpreter (`op_test_heap` records
+  the `live` hint and advances; no pre-reservation), precisely because there
+  is no flat heap to pre-reserve into.
+
+The one genuine gap the investigation surfaced: the **post-GC limit growth**
+stepped a single OTP table entry (an `if young_before >= young_limit {
+grow() }`) even when one slot's live set jumped several entries (a 1000-cell
+survivor set with a 233-word limit landed at 376, not 1598). That diverges
+from OTP, which snaps the limit to fit the whole live set in one shot
+(`process_info(heap_size)` would lag). Fixed by `grow_to_fit(current, need)`
+(`heap.rs`): snap to the smallest table entry strictly greater than `need`
+(the OTP `next_heap_size(MAX(size_before, need), 0)` shape), applied at every
+minor + major grow site, both builds. The strict-greater keeps headroom
+since the limit is also the GC trigger.
+
+**Gates (all green):**
+
+- `gc_minor_grows_to_fit_oversized_live_set` (snapshot) +
+  `gc_minor_arena_grows_to_fit_oversized_live_set` (arena): a 1000-cell
+  single-slot allocation succeeds, survives GC structurally intact, and the
+  young + old limits snap to fit the live set (not a single step). Verified
+  failing-test-first (reverting `grow_to_fit` -> `grow` panics at
+  "young_limit (376) must snap ... not step once").
+- `grow_to_fit_snaps_to_the_need_in_one_step`: the helper's boundaries
+  (1000 -> 1598, exact-entry steps once for headroom, monotonic).
+- `cargo test -p dreamvm-gc` green (default), `--features unsafe-arena`
+  green, `--no-default-features` green; `just gate` green.
+
+OTP citation: `erts/emulator/beam/erl_gc.c` -- `erts_garbage_collect`
+`need` postcondition (`:930`), minor sizing `next_heap_size(p,
+MAX(size_before, need), 0)` (`:1462`), `adjust_after_fullsweep` `need_after`
+(`:2042`).
+
 ### Chunk 2 -- Size-proportional BIF costs (Gap B) -- LANDED
 
 Landed `feat(interp): size-proportional BIF reduction costs (K3 Gap B)`.

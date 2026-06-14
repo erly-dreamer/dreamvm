@@ -115,7 +115,7 @@ remaining work items.
   `gc_cost(total_kept, total_kept)` (OTP `erl_gc.c:1094,1101`); charged
   at both run_loop hibernate sites and in `SignalDispatch::hibernate`.
 - **Allocation-pressure GC trigger -- mid-slot trigger DONE; `need`
-  parameter + per-BIF budget RESIDUAL.** C BEAM also collects mid-
+  parameter RESOLVED; per-BIF budget RESIDUAL.** C BEAM also collects mid-
   execution on allocation pressure (`test_heap`/`HAlloc` runs
   `erts_garbage_collect` when an allocation would overflow the young gen
   against `HEAP_LIMIT(p)`), not only at the reduction-yield point. DONE:
@@ -131,12 +131,24 @@ remaining work items.
   `dreamvm-gc/tests/alloc_pressure_trigger.rs` (mechanism, both legs,
   failing-test-first) + `dreamvm-sched/tests/alloc_pressure_oracle.rs`
   (full-VM composition over `alloc_pressure_probe.beam`). See
-  reduction-cost-model.md "Chunk 1 Residual 2". *Residual:* the `need`
-  parameter on `gc_minor`/`gc_major` (Open question #4 -- exact "GC enough
-  to fit N words" sizing, not needed for correctness given grow-on-demand
-  sizing); and a per-BIF allocation budget (a single mega-allocating BIF
-  like `lists:seq/2` builds its list atomically, mirroring OTP's in-BIF
-  `HAlloc`; the dispatch-loop trigger cannot interrupt mid-BIF).
+  reduction-cost-model.md "Chunk 1 Residual 2". `need` parameter
+  RESOLVED: DREAM has no flat word-addressable young heap, so OTP's
+  contiguous "`need` words must fit after GC" (`ASSERT(need <=
+  HEAP_LIMIT(p) - HEAP_TOP(p))`, `erl_gc.c:930`) has no failure analogue
+  -- cons cells bump a slab-list arena that rolls a fresh slab on demand
+  (`Region::bump`, never fails), and boxed terms (tuple/binary/bignum)
+  each own a single `Box`/`Vec`. The one genuine gap -- the post-GC
+  limit growing a single table step when one slot's live set jumped
+  several entries -- is fixed by `grow_to_fit` (snap to
+  `next_heap_size(MAX(size_before, need), 0)`, OTP `erl_gc.c:1462` minor
+  / `:2042` fullsweep) on every minor/major grow site. Gated by
+  `gc_minor_grows_to_fit_oversized_live_set` (snapshot) +
+  `gc_minor_arena_grows_to_fit_oversized_live_set` (arena), both
+  proving a 1000-cell single-slot alloc succeeds and the heap snaps to
+  fit, both builds. *Residual:* only the per-BIF allocation budget (a
+  single mega-allocating BIF like `lists:seq/2` builds its list
+  atomically, mirroring OTP's in-BIF `HAlloc`; the dispatch-loop trigger
+  cannot interrupt mid-BIF).
 - **Live-tagged x_reg root subset (flip-OFF default only).** The
   flip-OFF default GC root set still includes all 1024 x_regs; OTP
   narrows to the `live` operand only. Over-conserves binaries in dead

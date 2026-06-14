@@ -345,7 +345,7 @@ the `ResourceInner` destructor for the leftover allocation.
   and the BIF-dispatch path.
 - **Allocation-pressure GC trigger.** K3. **Slot-boundary trigger
   landed; mid-slot allocation-pressure trigger LANDED; `need` parameter
-  still deferred.** The scheduler fires `gc_minor` when the young
+  RESOLVED.** The scheduler fires `gc_minor` when the young
   generation reaches its occupancy limit (`ProcessHeap::young_full()`),
   not at every slot boundary -- matching C BEAM's heap-full model
   (`beam_emu.c OpCase(test_heap)`, `erl_gc.c:728`). The previous per-slot
@@ -381,11 +381,33 @@ the `ResourceInner` destructor for the leftover allocation.
   snapshot). Guarded by `dreamvm-gc/tests/alloc_pressure_trigger.rs` (the
   load-bearing mechanism proof, both feature legs, failing-test-first
   verified) + `dreamvm-sched/tests/alloc_pressure_oracle.rs` (full-VM
-  composition over a real `.beam`). *Still deferred:* the `need` parameter
-  on `gc_minor`/`gc_major` (Open question #4) -- an exact "GC enough to fit
-  N words" sizing input, not required for correctness given grow-on-demand
-  sizing; and a per-BIF allocation budget (a single mega-allocating BIF
-  like `lists:seq/2` builds atomically, mirroring OTP's in-BIF `HAlloc`).
+  composition over a real `.beam`).
+
+  *`need` parameter (RESOLVED, Open question #4).* OTP's `need` -- the
+  extra contiguous heap words a caller requires, asserted to fit after the
+  sweep (`ASSERT(need <= HEAP_LIMIT(p) - HEAP_TOP(p))`, `erl_gc.c:930`) --
+  has no failure analogue in DREAM, because DREAM has no flat
+  word-addressable young heap. Cons cells bump a slab-list arena
+  (`Region::bump`) that rolls a fresh slab on demand (never fails); boxed
+  terms (tuple/binary/bignum) each own a single `Box`/`Vec`; `op_test_heap`
+  is a no-op (nothing to pre-reserve). So a large list/binary/tuple built
+  atomically (`lists:seq(1, 100000)`) always allocates -- there is no
+  contiguous free-word count an allocation can come up short against. The
+  one genuine gap surfaced: the post-GC limit grew a single OTP table entry
+  even when one slot's live set jumped several (a 1000-cell survivor set at
+  a 233-word limit landed at 376, not 1598), lagging OTP's
+  `process_info(heap_size)`. Fixed by `grow_to_fit(current, need)`: snap to
+  the smallest table entry strictly greater than the post-sweep occupancy
+  (OTP `next_heap_size(MAX(size_before, need), 0)`, minor `erl_gc.c:1462` /
+  fullsweep `:2042`), applied at every minor + major grow site, both
+  builds. Guarded by `gc_minor_grows_to_fit_oversized_live_set` (snapshot)
+  + `gc_minor_arena_grows_to_fit_oversized_live_set` (arena), both proving
+  a 1000-cell single-slot alloc succeeds, survives GC intact, and the heap
+  snaps to fit; + `grow_to_fit_snaps_to_the_need_in_one_step` (helper
+  boundaries). Failing-test-first verified. *Still deferred:* a per-BIF
+  allocation budget (a single mega-allocating BIF like `lists:seq/2` builds
+  atomically, mirroring OTP's in-BIF `HAlloc`; the dispatch-loop trigger
+  cannot interrupt mid-BIF).
 - **Live-tagged root subset vs full x_regs.** K3-adjacent. v0.6-IN.
   C BEAM scans only the `live`-tagged prefix of the register file as GC
   roots (`beam_common.c:1325,1386,1654`). DREAM's flip-OFF default still
@@ -534,11 +556,18 @@ are not the scheduler may be sans-io.
    `process_info(P, heap_size)` observable diverges from C BEAM when the
    initial old-gen pre-allocation differs from OTP's zero-start.
 
-4. **`need`-driven escalation parity with BEAM.** OTP forces full sweeps
-   via `F_NEED_FULLSWEEP` on heap pressure or allocation failure
-   (`erts/emulator/beam/erl_gc.c:800-818`), not via the minor-GC counter
-   alone. DREAM's `gc_minor` lacks an equivalent `need` parameter. At v0.2
-   with single-pool workloads this is fine; B2's scheduler integration may
-   need a `gc_with_need(roots, hook, need: usize) -> GcStats` API to mirror
-   BEAM's "allocation needed this much; please ensure heap has room"
-   semantics.
+4. **`need`-driven escalation parity with BEAM.** RESOLVED (K3). OTP's
+   `need` (the contiguous heap words a caller requires, asserted to fit
+   after the sweep -- `erl_gc.c:930`) has no failure analogue in DREAM:
+   there is no flat word-addressable young heap an allocation can come up
+   short against. Cons cells bump a slab-list arena that rolls a fresh slab
+   on demand (`Region::bump`, never fails); boxed terms each own a single
+   `Box`/`Vec`; `op_test_heap` is a no-op. A large list/binary/tuple built
+   atomically (`lists:seq(1, 100000)`) always allocates. A `gc_with_need`
+   API would have nothing to enforce. The one real divergence the
+   investigation found -- the post-GC limit stepping a single OTP table
+   entry when a slot's live set jumped several -- is fixed by `grow_to_fit`
+   (snap to OTP's `next_heap_size(MAX(size_before, need), 0)` sizing) at
+   every minor + major grow site, both builds. See the "Allocation-pressure
+   GC trigger" entry's `need` paragraph above and
+   reduction-cost-model.md "Chunk 1 Residual 2b".

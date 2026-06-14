@@ -27,7 +27,12 @@
 //!   Stage 1 (indices 2..22) is Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`,
 //!   seeded `s[0]=12, s[1]=38`); stage 2 (index 23+) is 20% growth
 //!   (`s[i] = s[i-1] + s[i-1]/5`), capped at the 64-bit max-heap ceiling.
-//!   A generation that fills grows to the next-larger table entry via
+//!   A generation that fills grows via [`grow_to_fit`], which snaps the
+//!   limit to the smallest table entry that holds the post-sweep live set
+//!   (the OTP `need` analogue: `next_heap_size(MAX(size_before, need), 0)`,
+//!   `erl_gc.c:1462` minor / `:2042` fullsweep). When the live set jumps
+//!   several entries in one slot (`lists:seq(1, 100000)`) it snaps in one
+//!   shot rather than stepping entry-by-entry. Both helpers ride
 //!   [`next_heap_size`], the binary search mirroring `erts_next_heap_size`
 //!   (`erl_gc.c:310-337`). This keeps the process_info-observable
 //!   `heap_size`/`total_heap_size` sequence in lockstep with C BEAM rather
@@ -621,11 +626,16 @@ impl ProcessHeap {
         self.install_arena();
 
         // Grow limits on the SAME triggers as the snapshot model (lockstep).
+        // When the pre-GC young gen overflowed, snap the limit to fit that
+        // `need` in one shot (OTP `next_heap_size(MAX(size_before, need), 0)`,
+        // `erl_gc.c:1462`) rather than stepping a single table entry -- a
+        // `lists:seq(1, 100000)` burst jumps several entries at once.
         if young_before >= self.young_limit {
-            self.young_limit = grow(self.young_limit);
+            self.young_limit = grow_to_fit(self.young_limit, young_before);
         }
-        while self.old_region.len() >= self.old_limit {
-            self.old_limit = grow(self.old_limit);
+        let old_now = self.old_region.len();
+        if old_now >= self.old_limit {
+            self.old_limit = grow_to_fit(self.old_limit, old_now);
         }
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
 
@@ -675,14 +685,17 @@ impl ProcessHeap {
         }
 
         // Grow young limit if the pre-GC young gen had hit the limit
-        // (prepare for next allocation burst).
+        // (prepare for next allocation burst). Snap to fit the overflow `need`
+        // in one shot (OTP `next_heap_size(MAX(size_before, need), 0)`,
+        // `erl_gc.c:1462`) rather than stepping a single table entry.
         if young_before >= self.young_limit {
-            self.young_limit = grow(self.young_limit);
+            self.young_limit = grow_to_fit(self.young_limit, young_before);
         }
 
-        // Grow old limit if it is now under pressure.
-        while self.old.len() >= self.old_limit {
-            self.old_limit = grow(self.old_limit);
+        // Grow old limit if it is now under pressure -- snap to fit the
+        // survivors that just landed there in one shot.
+        if self.old.len() >= self.old_limit {
+            self.old_limit = grow_to_fit(self.old_limit, self.old.len());
         }
 
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
@@ -801,11 +814,11 @@ impl ProcessHeap {
         self.install_arena();
 
         // adjust_after_fullsweep sizing (the retained old_limit shrink/grow).
+        // The grow branch snaps to fit `need_after` in one shot, mirroring OTP's
+        // `next_heap_size(p, need_after, 0)` (`erl_gc.c:2042`).
         let need_after = self.old_region.len();
         if need_after >= self.old_limit {
-            while self.old_region.len() >= self.old_limit {
-                self.old_limit = grow(self.old_limit);
-            }
+            self.old_limit = grow_to_fit(self.old_limit, need_after);
         } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
             let wanted = 2 * need_after;
             let shrunk = if wanted < INITIAL_HEAP_SIZE {
@@ -881,10 +894,9 @@ impl ProcessHeap {
         // under it, never both).
         let need_after = self.old.len();
         if need_after >= self.old_limit {
-            // Too small: grow until the limit comfortably exceeds occupancy.
-            while self.old.len() >= self.old_limit {
-                self.old_limit = grow(self.old_limit);
-            }
+            // Too small: snap to fit `need_after` in one shot, mirroring OTP's
+            // `next_heap_size(p, need_after, 0)` (`erl_gc.c:2042`).
+            self.old_limit = grow_to_fit(self.old_limit, need_after);
         } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
             // Survivors need under 25% of capacity: shrink toward `2 *
             // need_after`, snapped to an OTP table entry, floored at the
@@ -1022,14 +1034,35 @@ fn next_heap_size(size: usize, offset: usize) -> usize {
     HEAP_SIZES[NUM_HEAP_SIZES - 1]
 }
 
-/// Grow a generation limit to the next-larger OTP heap size.
+/// Grow a generation limit so it fits an allocation `need` in a single snap --
+/// the DREAM analogue of OTP's `need` parameter to `erts_garbage_collect`.
 ///
-/// Mirrors C BEAM growing a full heap via `erts_next_heap_size(size, 1)`.
-/// `current` is expected to be a table entry (DREAM's limits always land on
-/// one), so this returns the next index up; the `.max(current + 1)` guard
-/// keeps growth monotonic for any off-table input.
-fn grow(current: usize) -> usize {
-    next_heap_size(current, 1).max(current + 1)
+/// When one slot allocates a live set larger than the current limit by more
+/// than one table step (e.g. `lists:seq(1, 100000)` building 100k cells before
+/// the slot yields), a single [`grow`] step undershoots: the limit would have
+/// to be grown once per table entry to clear the live set. OTP instead sizes the
+/// post-GC heap directly to `next_heap_size(p, MAX(size_before, need), 0)`
+/// (`erl_gc.c:1462` minor; `adjust_after_fullsweep` `need_after` `erl_gc.c:2042`
+/// fullsweep), snapping to the smallest table entry that holds the whole live
+/// set in one shot.
+///
+/// `need` is the post-sweep generation occupancy (the live survivors that must
+/// fit). The returned limit is the smallest OTP table entry strictly greater
+/// than `need` (strict so the limit, which is also the GC *trigger*, leaves room
+/// for the occupancy it just sized for rather than tripping immediately), never
+/// below `current` (growth is monotonic; a slot that did not overflow keeps its
+/// limit).
+fn grow_to_fit(current: usize, need: usize) -> usize {
+    // `next_heap_size(need, 0)` is the smallest entry >= need; if that equals
+    // need exactly, step once more so the limit strictly exceeds occupancy
+    // (the trigger has headroom). Mirrors OTP sizing to MAX(size_before, need).
+    let snapped = next_heap_size(need, 0);
+    let fit = if snapped <= need {
+        next_heap_size(need, 1)
+    } else {
+        snapped
+    };
+    fit.max(current)
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,6 +1205,61 @@ mod tests {
         // The surviving term must still be reachable from old-gen.
         assert!(heap.old.iter().any(|t| t == &int(42)));
         assert!(!heap.old.iter().any(|t| t == &int(99)));
+    }
+
+    // ------------------------------------------------------------------
+    // Minor GC: oversized live set (the OTP `need` analogue)
+    // ------------------------------------------------------------------
+
+    /// A single slot allocates far more live terms than the young default (233),
+    /// spanning several OTP heap-size table entries in one go. After the
+    /// collection the heap MUST have grown to fit the whole live set -- not
+    /// merely one table step. OTP sizes the post-GC heap to
+    /// `next_heap_size(MAX(size_before, need), 0)` (`erl_gc.c:1462`,
+    /// `adjust_after_fullsweep` `erl_gc.c:2042`), snapping to the smallest entry
+    /// that holds the live set in one shot; a single-step grow would undershoot.
+    ///
+    /// Snapshot build: the live set lands in old (survivors), so `old_limit`
+    /// must clear `old.len()`. The growth loop already snaps old; this guards
+    /// the young limit gets the same one-snap-to-fit treatment.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; arena build has its own (see below)
+    fn gc_minor_grows_to_fit_oversized_live_set() {
+        let mut heap = ProcessHeap::new();
+        assert_eq!(
+            heap.young_limit(),
+            INITIAL_HEAP_SIZE,
+            "start at the default"
+        );
+
+        // 1000 distinct live terms in one slot -- ~4x the young default, a
+        // jump of several table entries past 233 (-> 376 -> 610 -> 987 -> 1598).
+        const LIVE: i64 = 1000;
+        let roots: Vec<Term> = (0..LIVE).map(int).collect();
+        for r in &roots {
+            heap.alloc(r.clone());
+        }
+        // The young gen exceeded its limit before the GC -- the `need` analogue.
+        assert!(heap.young_len() as i64 >= LIVE);
+
+        let stats = heap.gc_minor(&roots, None);
+        assert_eq!(stats.young_kept, LIVE as usize, "every root survives");
+
+        // The whole live set is now in old; the old limit must fit it in one
+        // snap, not undershoot.
+        assert_eq!(heap.old_len(), LIVE as usize);
+        assert!(
+            heap.old_limit() > LIVE as usize,
+            "old_limit ({}) must fit the {LIVE}-term live set after GC",
+            heap.old_limit()
+        );
+        // The young limit must also snap to fit a same-sized next burst, not
+        // merely step once from 233 to 376 (which a single-step grow would do).
+        assert!(
+            heap.young_limit() > LIVE as usize,
+            "young_limit ({}) must snap to fit the {LIVE}-term need, not step once",
+            heap.young_limit()
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1531,24 +1619,6 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Growth factor helper
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn grow_increases_capacity() {
-        assert!(grow(100) > 100);
-        assert!(grow(233) > 233);
-        // 233 is HEAP_SIZES[5]; the next table entry up is HEAP_SIZES[6] = 376.
-        assert_eq!(grow(233), 376);
-    }
-
-    #[test]
-    fn grow_minimum_is_plus_one() {
-        // Even at size 1, grow() must return at least 2.
-        assert!(grow(1) >= 2);
-    }
-
-    // ------------------------------------------------------------------
     // OTP heap-size growth table (erl_gc.c:265-291, 310-337)
     // ------------------------------------------------------------------
 
@@ -1591,14 +1661,44 @@ mod tests {
     }
 
     #[test]
-    fn grow_walks_the_otp_table_in_order() {
-        // Starting from the BEAM default, repeated growth follows the OTP
-        // table entry-by-entry -- the heap-size sequence process_info would
-        // report. Previously the flat 1.5x factor diverged after the first step.
+    fn grow_to_fit_snaps_to_the_need_in_one_step() {
+        // The OTP `need` analogue: snap to the smallest table entry STRICTLY
+        // greater than the need, so the limit (also the GC trigger) has headroom.
+        // A 1000-cell need jumps straight to 1598 (HEAP_SIZES[9]) regardless of
+        // the current limit -- no per-entry stepping.
+        assert_eq!(grow_to_fit(INITIAL_HEAP_SIZE, 1000), 1598);
+        assert_eq!(
+            grow_to_fit(INITIAL_HEAP_SIZE, 100000),
+            next_heap_size(100000, 0)
+        );
+        // need exactly on a table entry: step once so the limit strictly exceeds
+        // occupancy (otherwise the trigger fires immediately at that occupancy).
+        assert_eq!(
+            grow_to_fit(12, 233),
+            376,
+            "exact entry steps once for headroom"
+        );
+        // Never shrinks below the current limit.
+        assert_eq!(
+            grow_to_fit(2586, 100),
+            2586,
+            "monotonic: keeps the larger limit"
+        );
+    }
+
+    #[test]
+    fn growth_walks_the_otp_table_in_order() {
+        // Starting from the BEAM default, single-step growth (the OTP
+        // `erts_next_heap_size(size, 1)` shape that `grow_to_fit` reduces to
+        // when the need is just over the current entry) follows the OTP table
+        // entry-by-entry -- the heap-size sequence process_info would report.
+        // Previously the flat 1.5x factor diverged after the first step.
         let mut size = INITIAL_HEAP_SIZE; // 233 == HEAP_SIZES[5]
         let want = [376usize, 610, 987, 1598, 2586, 4185];
         for &expected in &want {
-            size = grow(size);
+            // need == size means "just overflowed at this entry": snap to the
+            // next strictly-larger entry, the single-step walk.
+            size = grow_to_fit(size, size);
             assert_eq!(size, expected, "growth sequence diverges from OTP table");
         }
     }
@@ -1736,6 +1836,79 @@ mod tests {
         crate::exit_arena();
         std::mem::forget(survivor);
         std::mem::forget(transient);
+    }
+
+    /// Arena build, the OTP `need` analogue: a single slot builds one cons spine
+    /// far longer than the young default (233), spanning several heap-size table
+    /// entries. Two invariants must hold like C BEAM:
+    ///
+    /// 1. The allocation SUCCEEDS -- the young `Region` rolls a fresh slab on
+    ///    demand (`Region::bump`), so a large list never fails for want of
+    ///    contiguous heap the way OTP's flat `test_heap N` can. DREAM has no
+    ///    flat word-addressable young heap: cons cells bump a slab-list arena,
+    ///    boxed terms (tuple/binary/bignum) each own a single `Box`/`Vec`.
+    /// 2. After the GC promotes the live spine to old, the limits snap to fit
+    ///    the whole live set in ONE shot (`grow_to_fit`, the OTP
+    ///    `next_heap_size(MAX(size_before, need), 0)` shape, `erl_gc.c:1462`),
+    ///    not a single table step.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn gc_minor_arena_grows_to_fit_oversized_live_set() {
+        let mut heap = ProcessHeap::new();
+        assert_eq!(
+            heap.young_limit(),
+            INITIAL_HEAP_SIZE,
+            "start at the default"
+        );
+        heap.install_arena();
+
+        // One big list `[0, 1, ..., LIVE-1]` built in a single slot: ~4x the
+        // young default, jumping several table entries (233 -> 376 -> 610 ->
+        // 987 -> 1598). Every cons bumps the arena, which rolls fresh slabs --
+        // the large alloc must SUCCEED without a contiguous-heap failure.
+        const LIVE: i64 = 1000;
+        let mut list = Term::nil();
+        for n in (0..LIVE).rev() {
+            list = Term::cons(int(n), list);
+        }
+        assert!(
+            heap.young_len() as i64 >= LIVE,
+            "the {LIVE}-cell spine bumped the young region (the `need`)"
+        );
+
+        // GC with the whole spine rooted: every cell survives, promoted to old.
+        crate::exit_arena();
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut list);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+
+        // The spine is structurally intact after relocation (deref tripwire).
+        let mut cur = list.clone();
+        for expect in 0..LIVE {
+            let (h, tl) = cur.as_cons().expect("spine cons intact after GC");
+            assert_eq!(h.as_int(), Some(expect), "spine element intact");
+            cur = tl.clone();
+        }
+        assert!(cur.is_nil(), "spine terminates in nil");
+
+        // The survivors landed in old; both limits snapped to fit the need in
+        // one shot, not a single 233 -> 376 step.
+        assert_eq!(heap.old_len(), LIVE as usize, "whole spine promoted to old");
+        assert!(
+            heap.old_limit() > LIVE as usize,
+            "old_limit ({}) must fit the {LIVE}-cell live set",
+            heap.old_limit()
+        );
+        assert!(
+            heap.young_limit() > LIVE as usize,
+            "young_limit ({}) must snap to the {LIVE}-cell need, not step once",
+            heap.young_limit()
+        );
+
+        crate::exit_arena();
+        std::mem::forget(list);
     }
 
     #[test]
