@@ -277,16 +277,23 @@ p99 30-33. C-BEAM small p50 12 us.
 
 ## Gate-2 verdict (current)
 
-**Gate 2 (comparable-or-better perf vs C BEAM): the APPLICATION gate (the one
-ADR 0018 names as the real v0.6 gate) PASSES; the compute microbenches still
-miss, but those are the levers ADR 0018 already adjudicated as NOT the gate.**
+**Gate 2 (comparable-or-better perf vs C BEAM): NOT closed. The application
+gate PASSES only on the latency-bound synchronous floor; under saturation it
+FAILS by the same ~50-70x dispatch margin as the compute microbenches.**
 
-The single most important Gate-2 update since the prior flip-ON measurement:
-**Workload class 1 (Phoenix LiveView under load) is now MEASURED and PASSES**
-(parity-or-faster vs C BEAM on the server-side channel round-trip; see the
-Class-1 section above + `perf-phoenix-liveview-load-2026-06-14.md`). ADR 0018
-holds the application workloads, not the fib microbench, are the gate; that
-gate's measurable slice is now green.
+The single most important Gate-2 update since the prior flip-ON measurement is a
+CORRECTION, not a win: **Workload class 1 (Phoenix LiveView under load) was
+deepened (2026-06-14) past the synchronous ping/pong floor, and the deeper modes
+break the bar.** The synchronous channel round-trip is at parity (PASS), but a
+**saturation** sweep (a pipeline of in-flight requests per client) exposes a
+~52-70x throughput gap -- the SAME order as fib/sieve -- and **PubSub fan-out**
+is ~2-3x over the bar. The "the dispatch cliff does NOT carry into the app path"
+reading held only because the original rig measured a latency-bound (RTT-
+dominated) shape where the server never saturated. Once the workload is
+throughput-bound or message-amplified, the dispatch cliff carries straight
+through. See the Class-1 section below + `perf-phoenix-liveview-load-2026-06-14.md`.
+ADR 0018 is right that the application workloads (not fib) are the gate; the new
+finding is that those application workloads do NOT yet clear the bar under load.
 
 Named compute workloads that PASS: **1 of 5 (factorial)** -- unchanged
 count, but ring nearly halved its gap (~99x -> ~54-64x). Per ADR 0018 the
@@ -299,8 +306,15 @@ load = 9):
 - **PASS (4):** factorial (~0.32x), cold-start daemon-no-app (~80 ms <
   100 ms, NEWLY passing -- was straddling), the per-proc RSS gap now within
   ~1.7x (the X-reg footprint CONTINGENT is de-triggered), and **Class-1
-  Phoenix LiveView channel round-trip (1.10x at 16 clients, 0.68x/DREAM-faster
-  at 32 clients) -- NEWLY measured, the real ADR-0018 gate**.
+  Phoenix LiveView SYNCHRONOUS channel round-trip (1.10x at 16 clients,
+  0.68x/DREAM-faster at 32) -- PASS only on the latency-bound floor (see the
+  saturation FAIL below)**.
+- **FAIL, NEWLY measured Class-1 application sub-workloads (2):** Class-1
+  **saturation** (pipeline 8: ~52-70x throughput, ~105-112x p50 -- the SAME
+  dispatch order as fib/sieve, rock-stable) and Class-1 **fanout** (PubSub
+  broadcast amplification: ~2-3x). These are the deeper application shapes the
+  bar names; both over 1.5x. Class-1 **presence churn** is BLOCKED on a DREAM
+  Tracker interp bug.
 - **STRADDLE / noise-limited (1):** dist small-msg throughput (C/D
   1.18x-1.77x, median ~1.45-1.47x) -- on the bar, host-noise-dominated,
   not a stable miss. The obvious "per-message encode/copy" lever was
@@ -348,27 +362,45 @@ message/IO-bound application hot path (handle_in/3 -> reply -> WS frame),
 the floor of the LiveView-event path. Full methodology + verbatim output:
 `docs/process/perf-phoenix-liveview-load-2026-06-14.md`.
 
-**Result: PASS.** DREAM is within 1.5x of C BEAM (parity-or-faster):
+**Result: MIXED -- the synchronous floor PASSES, saturation + fan-out FAIL.**
+The rig was deepened (2026-06-14) with three more driver modes; 3 of the 4
+Class-1 sub-workloads are now measured on DREAM (was 1), and the verdict is no
+longer a clean PASS:
 
-| Load          | throughput C/D | p50 D/C | p99 D/C | verdict |
-|---------------|----------------|---------|---------|---------|
-| 16 clients    | 1.10x          | 1.07x   | 1.40x   | PASS    |
-| 32 clients    | **0.68x** (DREAM faster) | 0.98x | **0.67x** | PASS |
+| Sub-workload (mode)   | ratio (DREAM vs C BEAM)            | verdict |
+|-----------------------|------------------------------------|---------|
+| pingpong (sync floor) | 1.03-1.10x throughput + latency    | PASS    |
+| saturation (pipeline 8)| **~52-70x** throughput, ~105-112x p50 | **FAIL** |
+| fanout (PubSub amp.)  | ~2.0-2.2x deliveries/s, ~3.0-3.3x p50 | **FAIL** |
+| presence churn        | not measurable (DREAM Tracker crash) | BLOCKED |
 
-This is the ADR-0018 thesis measured: the ~46x fib dispatch cliff does NOT
-carry into the application path. The single dispatch-dominated workload is a
-microbench artifact, not a representative production path.
+Original synchronous ping/pong (still holds, the latency-bound floor):
+16 clients 1.10x throughput / 1.07x p50 / 1.40x p99 PASS; 32 clients 0.68x
+throughput (DREAM faster) PASS.
 
-Still NOT measured within Class-1: PubSub broadcast fan-out, cross-node
-Presence churn, browser render / LiveView diff, and a saturation sweep --
-the follow-on driver modes (additive to the same rig). See the dedicated doc.
+**Revised reading:** the earlier "Gate-2 app-workload PASSES" was true only for
+the latency-bound synchronous request shape. The **saturation** mode (pipeline
+of in-flight requests per client) makes the SAME app workload throughput-bound
+and the gap jumps to ~52-70x -- the SAME order as the fib/sieve dispatch
+microbenches, and rock-stable across runs (DREAM ~1870 rt/s vs C BEAM ~98k-131k
+rt/s). So the dispatch cliff DOES carry into the application path once it stops
+being RTT-bound. **fanout** (1 publish -> N LV re-render diffs) is ~2-3x
+(modest, within reach); 400/400 deliveries correct every run (BEAM-compat
+intact). **presence churn** is blocked by a real DREAM interp bug: the
+Phoenix.Tracker heartbeat crashes (`FunctionClauseError in
+Phoenix.Tracker.State.down_replicas/1` -- a `for {k,v} <- map` comprehension
+yields the wrong shape). Filed; routed to the interp/maps lane.
+
+Full methodology + verbatim output for all modes:
+`docs/process/perf-phoenix-liveview-load-2026-06-14.md`.
 
 ### What was NOT measured (honest gaps)
 
-- **Class-1 Phoenix-LiveView: PubSub fan-out / Presence churn / saturation
-  sweep / browser render.** The server-side channel round-trip slice is now
-  measured and PASSES (see above); these sub-workloads are the remaining
-  Class-1 follow-on. Partial -- the floor is measured.
+- **Class-1 Phoenix-LiveView: saturation + fan-out NOW MEASURED (and FAIL);
+  Presence churn BLOCKED; browser render still not measured.** The sync floor
+  PASSES, saturation (~52-70x) and fan-out (~2-3x) FAIL, presence churn is
+  blocked on a DREAM Tracker interp bug (`down_replicas/1` map-comprehension).
+  3 of 4 sub-workloads now have a DREAM number; the gate is no longer "PASS".
 - **Class-4 Phoenix-app cold start** (the <1.5x-of-`erl -boot` bullet).
   No acceptance Phoenix boot wall-clock harness. NOT MEASURED.
 - **Cluster cold-formation timing** -- the dist rig's formation leg

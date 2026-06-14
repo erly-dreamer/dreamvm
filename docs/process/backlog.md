@@ -842,6 +842,21 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   `DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard` in a 3-daemon
   run to confirm and identify the crash reason. Investigation notes
   in `docs/process/tracker-noproc-investigation.md`.
+- **`Phoenix.Tracker.State.down_replicas/1` map-comprehension crash
+  (SINGLE-node, `nonode@nohost`).** Surfaced by the Class-1 fan-out /
+  presence load rig (`scripts/perf-phoenix-liveview-load.sh`,
+  `perf-phoenix-liveview-load-2026-06-14.md`). Once 2+ presences are
+  tracked, the Tracker's 1500ms heartbeat raises
+  `FunctionClauseError in Phoenix.Tracker.State.down_replicas/1` with the
+  bare KEY tuple `{nonode@nohost, vsn}` as the arg. Root cause: the
+  `for {replica, :down} <- replicas` generator over the `replicas` MAP is
+  yielding the key instead of a `{key, value}` pair -- a DREAM
+  map-comprehension / map-enumeration bug (interp/maps lane, NOT pg/app).
+  Blocks Presence-churn measurement and bounds PubSub fan-out to a <1.5s
+  burst. Repro: `MODE=fanout CLIENTS=2 BUMPS=4` with the publish settle
+  raised above 1500ms, or `MODE=presence`. Write a failing `.beam` fixture
+  exercising `for {k,v} <- SomeMap` over a map with 2-tuple keys, then fix
+  the generator lowering. The C4 flip / X-reg work is unrelated.
 
 ## Compat-binary tree
 
@@ -2179,7 +2194,25 @@ perf-rig work that still gates CONTINGENT triggers:
   resource-guard discipline -- `systemd-run MemoryMax` + bounded counts +
   timeouts, because the dispatch cliff makes heavy runs a box-killing
   runaway risk). A standalone release-readiness-walk script, not
-  `just preflight`.
+  `just preflight`. **BUILT + DEEPENED 2026-06-14** -- the rig exists
+  (`scripts/perf-phoenix-liveview-load.sh`, 4 modes) and the numbers are in.
+
+- **Class-1 SATURATION lever -- the dominant new Gate-2 application FAIL
+  (2026-06-14).** The deepened Class-1 rig's `saturation` mode (a pipeline
+  of in-flight ping/pong requests per client) shows DREAM **~52-70x slower**
+  than C BEAM on saturated throughput (DREAM ~1870 rt/s vs C BEAM
+  ~98k-131k rt/s, rock-stable across runs) -- the SAME order as the
+  fib/sieve dispatch microbenches. The synchronous `pingpong` mode PASSES
+  (~1.0x) only because it is latency/RTT-bound and never saturates the
+  server. **This is the load-bearing finding: the interpreter dispatch
+  cliff DOES carry into the real application path once the workload is
+  throughput-bound, not just RTT-bound.** The lever is the SAME one
+  `perf-bar-current` names for fib/sieve/ring: dispatch-encoding / IR
+  instruction-count reduction + the per-message mailbox/copy path -- NOT
+  the JIT. The Class-1 `fanout` mode (PubSub broadcast amplification,
+  1 publish -> N LV diffs) is a more modest ~2-3x, the within-reach part of
+  the same dispatch+copy lever. See
+  `docs/process/perf-phoenix-liveview-load-2026-06-14.md`.
 
 ---
 
