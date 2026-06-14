@@ -441,9 +441,6 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   ordered blockers. Once both land, un-ignore the ranch probe and
   confirm no additional BIF gaps. See
   `docs/process/ranch-verify-investigation.md`.
-- Mutual TLS: full server-side client certificate verification
-  (connect-side client certs and CN/SAN-to-node-name pinning in
-  mTLS dist already work).
 - `inet:controlling_process/2` caller-pid check (`{error, not_owner}`)
   + mailbox flush. Requires caller-pid threading into the BIF
   dispatch surface (cross-cutting change touching every BIF crate's
