@@ -193,6 +193,16 @@ remaining work items.
   UB-clean (gc 22/0, term 18/0), default workspace build green (only the
   pre-existing `erts_internal_purge_module` v0.5 stub still fails), zero perf
   impact. `default = ["unsafe-arena"]` on `dreamvm` + `dreamvm-cli`.
+  **COMPREHENSIVE workspace soak (2026-06-14) CONFIRMS the milestone:**
+  `cargo test --workspace --no-fail-fast` under the default flip-ON build
+  (feature unification builds EVERY flip crate's own test binary flip-ON --
+  verified via `dreamvm-term`'s `arena::tests` running green) =
+  **6245 passed / 0 failed / 12 env-or-known-flake `#[ignore]` skips**,
+  exit 0; `just gate` green; flip-OFF differential build intact. ZERO
+  flip-ON-only defects. (The C15-noted `erts_internal_purge_module` stub
+  failure no longer reproduces -- closed on this base.) Verdict: the
+  default-ON flip is comprehensively sound across the workspace. See
+  `docs/process/c4-flip-on-workspace-soak-2026-06-14.md`.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

@@ -4015,6 +4015,31 @@ and `dreamvm-cli` crates; the lower flip crates keep `default = []` so a flip-OF
 differential build is a `--no-default-features` away. The shipped VM is the
 copying collector; the perf milestone ships.
 
+##### 9.11.19 Comprehensive flip-default-ON workspace soak (2026-06-14) -- CONFIRMS the milestone.
+
+C15 shipped default-ON on a targeted verify. This soak is the comprehensive
+companion: a single `cargo test --workspace --no-fail-fast` under the default
+flip-ON build, proving every crate + integration test passes with the live
+copying collector. Feature unification guarantees genuine workspace-wide flip-ON
+coverage -- `dreamvm`'s default `unsafe-arena` forwards through `dreamvm-sched`
+down to `dreamvm-term`, enabling the feature for every flip crate's OWN
+`unittests` test binary, not just the top-level crate. Proven by
+`dreamvm-term`'s `arena::tests::*` (a module that only compiles under
+`unsafe-arena`) running green inside the same `--workspace` invocation.
+
+Result: **6245 passed / 0 failed / 12 ignored**, exit 0. Zero flip-ON-only
+defects. The C15-noted `erts_internal_purge_module_returns_correct_op_shapes`
+stub failure no longer reproduces on this base (closed between C15 and the soak
+base), so the soak tree is strictly cleaner than C15's. `just gate` green; the
+`--no-default-features` flip-OFF differential build is intact. The 12 ignored are
+environment / known-issue self-skips unrelated to the flip (PLT-dependent
+dialyzer, prebuilt Elixir IO, live-cluster harness, the deferred-GC
+`garbage_collect/0` item, etc.). Full numbers + flip-sensitive site list in
+`docs/process/c4-flip-on-workspace-soak-2026-06-14.md`.
+
+**Verdict: the shipped default-ON C4 copying-collector flip is COMPREHENSIVELY
+SOUND across the workspace.**
+
 ---
 
 ## 10. The benchmark target and expected delta
