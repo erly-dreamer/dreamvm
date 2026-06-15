@@ -52,14 +52,16 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**The v0.6 keystones: build the C4 copying collector (SHIPPED DEFAULT-ON,
-C15 -- item 1), and boot `file_server_2` through the kernel supervisor
-(Chain-A AC boot -- LANDED, item 2).** The substrate arcs (narrow `Term`, multi-scheduler
+**Current front: drop-in compat-binary behaviour (CB-4).** The C4 copying
+collector is default-on and the Chain-A `file_server_2` / release-handler
+path has landed. The substrate arcs (narrow `Term`, multi-scheduler
 runtime, the NodeSubstrate seam, the observability surface) substantially
 landed; the v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`)
-is the authoritative inventory of what is done vs what remains. The C4
-collector leads; the Chain-A gate is recorded as landed below for the
-R-series sequencing:
+is the authoritative inventory of what is done vs what remains. The active
+v0.6 priority is the top `backlog.md` item: make `erl` / `erlc` /
+`escript` / `elixir` / `iex` / `mix` behave as drop-in PATH binaries,
+with functional parity before Gate-2 perf polish. The landed keystone
+record remains below for cold context:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
    The cons-cell slab pool (allocation half) is in. The *collection* half --
@@ -258,73 +260,41 @@ R-series sequencing:
    purge kills-and-drops). Detail + sequencing:
    `docs/design/release-handling-and-dist-applications.md` §4.
 
-The C4 collector is the remaining open keystone; the rest of the v0.6 close
-(perf-bar levers, the IN BIF/OTP surface drain, the perf rigs, the
-push) is queued in `backlog.md` and sequenced in the readiness audit's
-"to declare v0.6 done" checklist.
+The keystones are landed. The rest of the v0.6 close is queued in
+`backlog.md` and sequenced in the readiness audit's "to declare v0.6
+done" checklist, with functional compat ahead of deferred Gate-2 ratio
+work.
 
 ## Remaining / next (forward-looking)
 
-The *Now*-adjacent slice behind the two keystones; full detail in
-`backlog.md` + the readiness audit.
+The *Now*-adjacent slice is the drop-in compat-binary path; full detail in
+`backlog.md`, `docs/design/compat-binary-install-and-arity.md`, and the
+dev-tool usability floor note.
 
-1. **Close the dispatch arc (A-series + N4) and re-measure fib.** Either
-   it clears the 1.5x bar (unlikely alone) or it arms the ADR-0017
-   Tier-2 trigger with the residual proven pure-dispatch -- the decision
-   point ADR 0017 pre-specifies. Re-run `scripts/perf-throughput.sh` +
-   `scripts/perf-spawn-rss.sh` under the multi-scheduler daemon.
-   **Cross-module-call lever LANDED (separate from the fib/intra-module
-   arc):** `call_ext`/`call_ext_only`/`apply`/`apply_last` resolved their
-   target MFA by an O(functions) scan per call; `DreamModule::resolve_function`
-   (lazy `(name,arity)->entry_ip` cache) made it O(1) -- ~10x per-call drop
-   on a 200-fn module, the lever for the rebar3/Elixir-boot call storm
-   (CB-3 in `backlog.md`). Does not move fib (intra-module `op_call`).
-   **Intra-module cons-clone sub-lever LANDED (2026-06-13):** `term_to_vec`
-   (the spine-to-`Vec` collector behind ~30 list BIFs) walked by clone-then-
-   destructure; now walks by borrow (`view()`), ~2.4x isolated. The companion
-   `eval_operand` bounds-check sub-lever was investigated and kept safe (the
-   safe `.get()` fusion measured ~0%; `unsafe` cannot meet ADR 0009's >=20%
-   bar). **Per-opcode `Term::clone` sub-lever LANDED (2026-06-14):** a borrow
-   reader `peek_operand(op, process) -> &Term` replaced the `eval_operand`
-   clone in the read-only opcode families (all type-test / comparison guards,
-   `select_val` / `select_tuple_arity` / `is_function2` scrutinees) and the
-   element-extract ops (`get_tuple_element` / `get_hd` / `get_tl` / `get_list`
-   -- the last cloned the whole list spine before destructuring it). Criterion:
-   list_walk(2000) -22.2%, fib(28) -11.0%, factorial(20) -3.7% (all p<0.05),
-   zero behaviour change. Remaining intra-module lever: the 457-arm dispatch
-   `match` itself + the genuine move/store/construct clones (op_move, put_*).
-   See `rebar3-empirical-investigation.md`.
-2. **Scheduler/spawn + mailbox/messaging levers** for ring (~95x) and
-   gen_server (~19x); fix the closure-spawn-child scheduling bug
-   (`unlink_ack_protocol_passes`); land cross-table mid-flight migration
-   + the remaining per-seam loom harnesses (ADR 0014 DoD).
-3. **GC reduction-cost model (K3 Gap A)** -- charge GC work to the
-   reduction budget (conflicts the C4 precise-rootset work; serialize
-   after the flip lands). The `garbage_collect/0` deferred-GC symptom is
-   gone: `system_monitor_large_heap_fires` is an active, passing test
-   again -- not `#[ignore]`'d.
-4. **Narrow-`Term` N4 + N5** (bignum/float boxing perf guard; magic
-   refs). Term-rep chunks serialize.
-5. **Drain the v0.6-IN BIF/OTP-surface backlog**, prioritizing the known
-   incompatibilities Gate 1 must surface (`process_limit`/`port_limit`
-   defaults, `BangOpResult::Badsig` drop, `erlang:send/2` for ports,
-   `Inspect.Reference` non-ASCII, the dispatch-shim `catch_unwind` /
-   hard-`assert!` resilience gaps), then the larger
-   surfaces (`release_handler`/relup, distributed applications, `re:`
-   PCRE2, password hashing, mTLS residuals).
-6. **Build the missing perf rigs** (Phoenix-under-load, distribution
-   throughput, cold-start) and adjudicate the remaining bar classes.
-7. **Push both mains** (DREAM + erly), respecting the erly/DREAM
+1. **CB-4f flag-surface support classes + raise-on-unsupported discovery
+   engine.** Extend the CB-4a flag enumeration into a per-tool support map
+   (`supported` / `passthrough` / `raise-not-yet`) so recognised but missing
+   OTP flags fail loudly and produce the missing-surface inventory.
+2. **CB-4c basename symlink PATH harness.** Build the temp-dir symlink test
+   that puts `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix` on PATH
+   as `dream` symlinks and asserts basename behaviour matches the
+   subcommands.
+3. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
+   `rebar3 compile` GAP-R2 `{badfun}`, IEx prompt hang, Elixir
+   `Module.ParallelChecker.verify/1`, and string-literal forwarding for
+   `erl -eval` / `elixir -e`.
+4. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
+   is no longer hiding missing surfaces.
+5. **Push both mains** (DREAM + erly), respecting the erly/DREAM
    atomic-landing discipline for any trait-shape commit.
 
 ## Last completed
 
-**The substrate-buildout session.** The narrow-`Term` tagged-word flip,
-the N-thread multi-scheduler runtime, the NodeSubstrate-over-ProcessTable
-seam, and the BEAM observability surface substantially landed, plus the
-cons-cell slab pool (C4 allocation half) and ADRs 0013-0017. Git log is
-the authoritative list; the design-doc status sections and
-`docs/process/v0.6-readiness-audit.md` carry the per-arc landed-state.
+**CB-4a erlexec arity table.** The `erl` shim shell-decision scan now uses
+erlexec positional value skipping for known launcher flags while preserving
+`user_sup` exact-arity shell semantics. The regression set covers
+`-env FOO -noshell`, unknown flags, `-noshell foo`, and the bare/glued `+`
+flag cases, including OTP's conditional `+B` behaviour.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

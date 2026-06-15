@@ -137,10 +137,12 @@ rule** -- it greedily takes every following non-`-`/`+` token.
 #### `+` (plus) emulator flags
 
 `erlexec.c:869-1101`. Every `+X` here rewrites to `-X` and forwards to the
-emulator. The arity rule is: **if the flag letter is bare (`argv[i][2] ==
-'\0'`) it takes 1 following token; if a value is glued (`+S4`, `+P2000`)
-it takes 0** (the value is part of the token). Bare-flag value scan uses
-`NEXT_ARG_CHECK` -- same `"--"`-only stop.
+emulator. Most bare known `+` flags take 1 following token; a glued value
+form (`+S4`, `+P2000`) takes 0 because the value is part of the token.
+Bare-flag value scan uses `NEXT_ARG_CHECK`, with the same `"--"`-only stop. `+B`
+is the exception: bare `+B` consumes one following token only when that
+token is a break-mode value (`c`, `d`, or `i`); `erl +B -noshell` leaves
+`-noshell` visible and starts headless on OTP 29.
 
 | Flag (bare form) | Arity bare | Glued form | erlexec.c |
 |------------------|-----------:|-----------|-----------|
@@ -149,13 +151,14 @@ it takes 0** (the value is part of the token). Bare-flag value scan uses
 | `+IOt +IOp +IOPt +IOPp +IOs` | 1 | -- | 902-934 |
 | `+J` | 1 | -- | 936-942 |
 | `+S +SP +SDcpu +SDPcpu +SDio` | 1 | glued: 0 | 943-966 |
-| `+B` | 0 or 1 (`+Bi/+Bc/+Bd` glued = 0; bare `+B i` = 1) | -- | 967-988 |
+| `+B` | 0 or 1 (`+Bi/+Bc/+Bd` glued = 0; bare `+B i` = 1; bare `+B -noshell` = 0) | -- | 967-988 |
 | any other `+xxx` | 0 (`the_default`) | -- | 1097-1099 |
 
 For the shim's purposes the `+` flags matter only for **value grouping**
 (so the scan finds the next real flag); none of them affect the
 shell decision. A pragmatic, faithful encoding: a bare known `+letter`
-(token length 2) takes 1 value; a glued one (length > 2) takes 0.
+(token length 2) takes 1 value; a glued one (length > 2) takes 0; `+B`
+uses the conditional break-mode check above.
 
 ### 1.3 How the shim consults the table
 
@@ -181,17 +184,18 @@ fn erl_shim_wants_shell(flags):
     while i < len:
         tok = flags[i]
         if tok == "-extra": break
-        n = number of value tokens this flag consumes (see grouping rule)
-        // decide shell from the *flag*, before skipping its values:
-        match (tok, n):
-            ("-noshell"|"-noinput"|"-nouser", _) -> wants = false
-            ("-oldshell", _) if !detached        -> wants = true
-            ("-user"|"-master", _)               -> wants = false
+        init_n = consecutive following non-flag tokens
+        skip_n = number of value tokens erlexec consumes (see grouping rule)
+        // decide shell from the flag's user_sup arity, before skipping:
+        match (tok, init_n):
+            ("-noshell"|"-noinput"|"-nouser", 0) -> wants = false
+            ("-oldshell", 0) if !detached        -> wants = true
+            ("-user"|"-master", 1)               -> wants = false
             ("-detached"|"-make"|"-compile", _)  -> wants = false
             ("-S", _)                            -> return false
             ("-configfd", _) if flags[i+1]=="0"  -> wants = false
             _                                    -> {}
-        i += 1 + n
+        i += 1 + skip_n
     wants
 ```
 
@@ -217,14 +221,25 @@ Grouping rule (the positional model):
 The shell-decision clauses (`-noshell`, `-user`, etc.) stay anchored in
 `user_sup:check_flags/3` semantics (last-match-wins; see the existing
 doc-comment at `daemon_cmd.rs:450-476`, which is correct and should be
-preserved). The **only** change is *how value tokens are grouped* so the
-scan lands on the right flags.
+preserved). That is why the implementation keeps two counts: the
+`user_sup` arity for the current flag, and the erlexec positional skip
+that decides where the scan resumes. The **only** change is *how the scan
+lands on the next flag*. The `-detached` pre-scan that gates `-oldshell`
+uses the same erlexec skip, so a token consumed as another flag's value
+does not act like a real detached flag.
 
 ### 1.4 Why this is faithful + the regression that proves it
 
 `erl -env FOO -noshell` -> shell opens (erlexec consumes `-noshell` as
-`-env`'s VARVALUE). `erl -env FOO bar` -> shell opens. `erl -noshell`
--> suppressed. `erl -myflag x -noshell` -> suppressed (`-myflag` arity 0).
+`-env`'s VARVALUE). `erl -env FOO bar -noshell` -> suppressed.
+`erl -noshell` -> suppressed. `erl -noshell foo` -> shell opens because
+`user_sup` sees a non-zero arity `noshell` flag. `erl -myflag x -noshell`
+-> suppressed (`-myflag` arity 0). `erl +A -noshell` -> shell opens
+because bare `+A` consumes the following token; `erl +B -noshell` remains
+suppressed because `-noshell` is not a break-mode value. `erl -noshell
+-env FOO -detached -oldshell` -> shell opens because `-env` consumes the
+dash-looking value and the later `-oldshell` is not gated by a real
+`-detached` flag.
 
 The differential gate (section 4) compares DREAM's shell-vs-noshell
 decision against C BEAM for each of these argv vectors. The failing-test-
@@ -406,8 +421,10 @@ table-driven positional scan (section 1.3). Add `flag_arity`.
 shell code; this spec is the contract.*
 - Gate (failing-test-first): a unit test asserting `erl -env FOO
   -noshell` -> shell, `erl -myflag x -noshell` -> noshell, `erl -env FOO
-  bar` -> shell, `erl -noshell` -> noshell. The `-env FOO -noshell` case
-  fails under the old heuristic, passes after.
+  bar -noshell` -> noshell, `erl -noshell foo` -> shell, `erl +A
+  -noshell` -> shell, and `erl +B -noshell` -> noshell. The `-env FOO
+  -noshell` and `+A -noshell` cases fail under the old heuristic, pass
+  after.
 - Gate (differential, ADR 0008): for each argv vector above, compare
   DREAM's shell decision against C BEAM 29.0.1 (observe: does an
   interactive prompt appear / does `init:get_argument(noshell)` answer

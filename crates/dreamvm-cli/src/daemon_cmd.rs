@@ -461,6 +461,85 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
     Ok(out)
 }
 
+fn is_erl_flag_token(t: &str) -> bool {
+    t.starts_with('-') || t.starts_with('+')
+}
+
+fn init_shell_value_count(erl_flags: &[String], flag_index: usize) -> usize {
+    erl_flags[flag_index + 1..]
+        .iter()
+        .take_while(|t| !is_erl_flag_token(t))
+        .count()
+}
+
+fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
+    let tok = erl_flags[flag_index].as_str();
+    let rest = &erl_flags[flag_index + 1..];
+
+    match tok {
+        "-env" => fixed_erlexec_value_skip(rest, 2),
+        "-name" | "-sname" | "-proto_dist" | "-epmd" | "-start_epmd" | "-configfd"
+        | "-emu_type" | "-emu_flavor" | "-boot" => fixed_erlexec_value_skip(rest, 1),
+        "-config" => rest.iter().take_while(|t| !is_erl_flag_token(t)).count(),
+        "+B" => {
+            rest.first()
+                .is_some_and(|value| matches!(value.as_str(), "c" | "d" | "i")) as usize
+        }
+        _ => plus_erlexec_fixed_arity(tok)
+            .map(|arity| fixed_erlexec_value_skip(rest, arity))
+            .unwrap_or(0),
+    }
+}
+
+fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
+    rest.iter()
+        .take(arity)
+        .take_while(|t| t.as_str() != "--")
+        .count()
+}
+
+fn plus_erlexec_fixed_arity(tok: &str) -> Option<usize> {
+    match tok {
+        "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs" | "+J" | "+S" | "+SP" | "+SDcpu"
+        | "+SDPcpu" | "+SDio" => Some(1),
+        _ if tok.len() == 2
+            && matches!(
+                tok.as_bytes()[1],
+                b'a' | b'A'
+                    | b'C'
+                    | b'e'
+                    | b'i'
+                    | b'n'
+                    | b'P'
+                    | b'Q'
+                    | b't'
+                    | b'T'
+                    | b'R'
+                    | b'W'
+                    | b'K'
+            ) =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
+    let mut i = 0;
+    while i < erl_flags.len() {
+        let tok = erl_flags[i].as_str();
+        if tok == "-extra" {
+            break;
+        }
+        if tok == needle {
+            return true;
+        }
+        i += 1 + erlexec_value_skip(erl_flags, i);
+    }
+    false
+}
+
 /// Decide whether an argv[0]=`erl` shim invocation boots the interactive
 /// shell. OTP's `erl` defaults to a shell; the decision is a fold over the
 /// flag list in `user_sup:check_flags/3` -- **last match wins**, and each
@@ -489,11 +568,7 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
 /// Scanning stops at `-extra`: everything after it belongs to
 /// `init:get_plain_arguments/0`, not the flag set.
 fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
-    let is_flag = |t: &str| t.starts_with('-') || t.starts_with('+');
-    let detached = erl_flags
-        .iter()
-        .take_while(|t| *t != "-extra")
-        .any(|t| t == "-detached");
+    let detached = erl_shim_sees_flag(erl_flags, "-detached");
     let mut wants = true;
     let mut i = 0;
     while i < erl_flags.len() {
@@ -501,11 +576,10 @@ fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
         if tok == "-extra" {
             break;
         }
-        // This flag's values: the consecutive non-flag tokens after it.
-        let values = erl_flags[i + 1..]
-            .iter()
-            .take_while(|t| !is_flag(t))
-            .count();
+        // user_sup matches flag arity after init groups plain values, while
+        // erlexec skips known launcher flags positionally before init sees
+        // them. Keep those two decisions separate.
+        let values = init_shell_value_count(erl_flags, i);
         match (tok, values) {
             ("-noshell" | "-noinput" | "-nouser", 0) => wants = false,
             ("-oldshell", 0) if !detached => wants = true,
@@ -515,7 +589,7 @@ fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
             ("-configfd", _) if erl_flags.get(i + 1).is_some_and(|v| v == "0") => wants = false,
             _ => {}
         }
-        i += 1 + values;
+        i += 1 + erlexec_value_skip(erl_flags, i);
     }
     wants
 }
@@ -7856,6 +7930,37 @@ mod tests {
         }
     }
 
+    /// `-env` is consumed by erlexec before `init` sees the flag stream. Its
+    /// values are positional, so a dash-prefixed value is still a value.
+    /// Verified against real OTP 29: `erl -env FOO -noshell` opens a shell.
+    #[test]
+    fn erl_shim_env_consumes_dash_looking_value() {
+        assert!(erl_shim_wants_shell(&flags(&["-env", "FOO", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&[
+            "-env", "FOO", "bar", "-noshell"
+        ])));
+    }
+
+    /// Unknown erlexec flags do not consume a following plain token in the
+    /// launcher's scan, so later shell suppressors remain visible.
+    #[test]
+    fn erl_shim_unknown_flag_does_not_consume_later_suppressor() {
+        assert!(!erl_shim_wants_shell(&flags(&[
+            "-myflag", "value", "-noshell"
+        ])));
+    }
+
+    /// Bare known `+` flags consume their next token positionally. Glued or
+    /// already-valued forms leave a following suppressor visible.
+    #[test]
+    fn erl_shim_plus_flag_positional_value_consumption() {
+        assert!(erl_shim_wants_shell(&flags(&["+A", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&["+A", "1", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&["+A1", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&["+B", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&["+B", "d", "-noshell"])));
+    }
+
     /// The fold is last-match-wins: `-oldshell` after `-noshell`
     /// re-selects an interactive shell (verified against real OTP 29) --
     /// unless `-detached` appears anywhere, which gates the `-oldshell`
@@ -7868,6 +7973,19 @@ mod tests {
             "-noshell",
             "-oldshell",
             "-detached"
+        ])));
+        assert!(erl_shim_wants_shell(&flags(&[
+            "-noshell",
+            "-env",
+            "FOO",
+            "-detached",
+            "-oldshell"
+        ])));
+        assert!(erl_shim_wants_shell(&flags(&[
+            "-noshell",
+            "+A",
+            "-detached",
+            "-oldshell"
         ])));
     }
 

@@ -75,17 +75,16 @@ Per `docs/stewardship/scope-and-completeness.md`:
 > compat-binary-tree.md`). The remaining FUNCTIONAL work, promoted to the
 > front of the queue:
 > - **CB-4 basename-dispatch + flag fidelity (the drop-in BEHAVIOUR)**
->   (spec'd in `docs/design/compat-binary-install-and-arity.md`, NOT
->   built). The goal is NOT that DREAM ships a system installer -- it is
->   that `erl`/`erlc`/... **behave identically when basename-invoked from a
->   user's PATH** (correct argv[0] dispatch + faithful args/flags). So the
->   substance is: **CB-4a** the erlexec-arity table folded into the shim
->   scan (faithful flag grouping; fixes the `-env FOO -noshell`
->   divergence), **CB-4c** symlink wiring + a TEST harness that just adds a
->   temp dir of `erl`->`dream` symlinks to `PATH` and asserts each
->   basename behaves like OTP, and **CB-4f** below. **CB-4b** (FHS/`$ROOT`
->   system-install layout) is DE-EMPHASISED -- a test PATH dir suffices for
->   validation; a real installer is packaging, not a v0.6 goal.
+>   (spec'd in `docs/design/compat-binary-install-and-arity.md`, using
+>   CB-4a's arity-scan base). The goal is NOT that DREAM ships a system
+>   installer. It is that `erl`/`erlc`/... **behave identically when
+>   basename-invoked from a user's PATH** (correct argv[0] dispatch +
+>   faithful args/flags). The remaining substance is: **CB-4c** symlink
+>   wiring + a TEST harness that adds a temp dir of `erl`->`dream` symlinks
+>   to `PATH` and asserts each basename behaves like OTP, and **CB-4f**
+>   below. **CB-4b** (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
+>   A test PATH dir suffices for validation; a real installer is packaging,
+>   not a v0.6 goal.
 > - **CB-4f flag-surface support-class + raise-on-unsupported discovery
 >   engine** (NEW): give every compat binary's flag surface a support class
 >   per flag (`supported` | `raise-not-yet` | `passthrough`); on an

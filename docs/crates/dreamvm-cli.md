@@ -8,6 +8,8 @@ Milestone: v0.2 (routes through Vm::run_scheduled at C1);
   `[dist] epmd` knob);
   v0.6 #erl-1 (argv[0]-aware OTP-compat dispatch: `erl`/`iex`/`elixir`/`mix`
   symlinks bypass clap, route to daemon OTP-flag parser);
+  v0.6 CB-4a (`erl` shim shell scan uses erlexec positional value skipping
+  while preserving `user_sup` exact-arity semantics);
   v0.6 #cc-1 (`cluster status`: RPC-based peer query via `erly-rpc-tokio`);
   v0.6 #cc-3 (`doctor`: local health-check battery);
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
@@ -35,12 +37,16 @@ command surface as of v0.5:
   history incl. `shell_history` persistence, OTP-faithful `q().` ordering,
   banner-clean boot); the six `dream_erl_smoke` tests run un-ignored and
   pin the contract end-to-end. The argv[0]=erl shim defaults to
-  shell-unless-suppressed per `user_sup:check_flags/3`.
+  shell-unless-suppressed per `user_sup:check_flags/3`, with erlexec-style
+  positional skipping for known launcher flags such as `-env`.
 
 In addition, when the binary is invoked under an OTP-shim name
-(`erl`/`iex`/`elixir`/`mix`, e.g. via a `bin/erl` symlink), `argv[0]`-aware
-dispatch bypasses clap and feeds the entire argv into the daemon's OTP-flag
-parser (v0.6 #erl-1).
+(`erl` plus the Class-A launchers such as `erlc`, `escript`, `elixir`,
+`iex`, `mix`, `dialyzer`, `typer`, and `ct_run`, e.g. via a `bin/erl`
+symlink), `argv[0]`-aware dispatch bypasses clap. Pure `erl` feeds the
+entire argv into the daemon's OTP-flag parser; the launchers prepend their
+OTP-compatible fixed flag prefixes and then route through the same
+`run_as_erl` path.
 
 This crate is the CLI skin over the `dreamvm` library and the runtime
 crates (`dreamvm-sched`, `dreamvm-node`, `dreamvm-config`); it owns the
