@@ -336,9 +336,39 @@ B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
 **DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP). [IN PROGRESS 2026-06-14 cont'd -- CT now
-boots its full framework tree; blocked on B-CT-GL + B-CT-TRAP, see
-`backlog.md` §10.]** Empirical state: `dream ct_run -dir suites -suite
+summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-2) -- B-CT-GL
++ B-CT-TRAP RESOLVED + verified; CT now produces the full log tree and
+REACHES testcase execution; SOLE remaining blocker is `erlang:append_element/2`
+undefined (B-CT-APPEND), see `backlog.md` §10.]**
+
+**RE-VERIFIED 2026-06-15 (slot-2).** A real
+`dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE
+-logdir <d>` (the 2-pass/2-fail suite) against the pinned OTP 29.0.1 now:
+boots distributed (B-DIST), brings up the whole CT framework tree,
+**writes the complete logdir tree matching C BEAM's structure** --
+`index.html`, `all_runs.html`, `ct_default.css` + jquery assets, the
+timestamped `ct_run.ct.<ts>/` dir with `totals.info` / `ctlog.html` /
+`index.html`, and the per-suite `trivial_SUITE.logs/run.<ts>/` with
+`init_per_suite.html`, `suite.log`, `suite.log.html` -- so GAP-2
+(filelib + HTML log output) and GAP-3 (group-leader io capture) are
+**effectively closed**: B-CT-GL works, captured io reaches the log tree,
+not the console. CT then reaches **actual testcase execution**
+(`test_server:run_test_case_apply/1`) and fails on the FIRST testcase
+apply because **`erlang:append_element/2` is undefined on DREAM**
+(`{undefined,[{erlang,append_element,2,...},{test_server,
+run_test_case_apply,1,[..line 413..]},...]}`). `test_server` builds
+every testcase apply-tuple with `erlang:append_element/2`, so all 4
+cases fail `ct_framework:init_tc` identically and the run aborts with
+`Test run failed!` (the suite.log records `=== Starting test, 4 test
+cases` then the append_element EXIT). The C BEAM oracle for the same
+suite is `ct:run_test/1 -> {2,2,{0,0}}` (verified live this session:
+`TEST COMPLETE, 2 ok, 2 failed of 4 test cases`). DT-CT-2 completes
+once **B-CT-APPEND** (`erlang:append_element/2`, `dreamvm-bif-erlang`)
+lands -- one missing BIF, the only thing between DREAM and the
+`{2,2,{0,0}}` tally. (Historical: blocked on B-CT-GL + B-CT-TRAP, both
+now RESOLVED + verified.)
+
+Empirical state (historical): `dream ct_run -dir suites -suite
 trivial_SUITE -logdir <d> -no_auto_compile` boots distributed (B-DIST
 done), clears the AC `unset_env` call (B-CT-AC done) and the
 `io_lib:format("~4.10.0B",...)` timestamp path (B-CT-IOLIB done via

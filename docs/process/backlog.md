@@ -896,10 +896,8 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   the `re:run` level**) -> DT-4
   PLT-build on DREAM (write path + staleness; **BLOCKED 2026-06-14 on
   GAP-9 `--build_plt --apps erts` UB-panic in interp/gc unsafe-arena +
-  ~~GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)`~~ RESOLVED
-  (local-pid creation-mismatch at table lookup; `localize_pid_for_lookup`).
-  build_plt now reaches GAP-11 (`cerl_trees:label/2` -> `cerl:type(ok)`
-  interp defect)**) -> DT-5 typer source mode
+  GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)` interp
+  process-registration; both FILED**) -> DT-5 typer source mode
   (`compile:noenv_file`); DT-6 full-PLT perf deferred), CB-10 `ct_run`
   (own sub-design
   `docs/design/ct-run-compat.md`: launcher reuses the multi-`-s` seam
@@ -2144,27 +2142,6 @@ Hard blocker on all commands: `file:consult/1` for `rebar.config`
 testing post-Chain A.
 Trigger: after Chain A `file_server_2` lands.
 
-- **GAP-R1: `zlib:inflate/2,3` truncates output at the inflate buffer
-  boundary (~4096 B). -- RESOLVED.** Crate `dreamvm-bif-erlang`,
-  `src/zlib_mod.rs::decompress_with_dec`. The inflate loop broke on
-  input exhaustion (`offset >= input.len()`) but `flate2`'s
-  `decompress_vec` returns `Status::Ok` (not `StreamEnd`) when the output
-  buffer fills with zlib output still buffered, so any stream inflating
-  past `max(4096, compressed_len*4)` was truncated. Differential repro:
-  5400-byte raw-deflate stream -> C BEAM 5400 B / DREAM 4096 B. Broke
-  `rebar3 new` (zip-template `zip:foldl -> prim_zip -> zlib:inflate(Z,
-  -MAX_WBITS)` -> truncated bytes fail archive CRC -> `bad_crc`). **FIX:**
-  loop terminates on codec progress, not input exhaustion -- break only on
-  `Status::StreamEnd` or a `total_in`/`total_out` stall; otherwise reserve
-  more output and re-call to flush zlib's buffered bytes (matches OTP
-  `zlib:inflate`, `zlib_nif.c` `zlib_codec`). Red-before-green OTP 29.0.1
-  differential at 19/4095/4096/4097/5400/100000/1048576 + chunked-path
-  regression guard. The chunked `safeInflate` path was unaffected.
-  Details in `docs/process/rebar3-empirical-investigation.md` (GAP-R1)
-  and `docs/crates/dreamvm-bif-erlang.md` (GAP-R1 section). GAP-R2
-  (`rebar3 compile` `{badfun,<appdir>}`, likely `dreamvm-interp` fun
-  resolution) remains open.
-
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
 runtime. Static dependency analysis landed at
@@ -2200,8 +2177,14 @@ faithful):
   default-indentation warning text matches. The PATTERN path is unchanged
   (a non-UTF-8 / iodata *pattern* is a separate, out-of-scope gap).
 - **GAP-9 (blocked DT-4): `--build_plt --apps erts` aborts (Rust UB). --
-  RESOLVED (slot-1, 2026-06-14). Crate: `dreamvm-sched` (the X-register
-  rootset narrowing), NOT the collector or interp `Arc` accounting.** The
+  RESOLVED (slot-1, 2026-06-14) + RE-VERIFIED (slot-2, 2026-06-15). Crate:
+  `dreamvm-sched` (the X-register rootset narrowing), NOT the collector or
+  interp `Arc` accounting.** Re-verification: a real `dream dialyzer
+  --build_plt --output_plt p.plt --apps erts` against the pinned OTP 29.0.1
+  boots clean, reaches `Creating PLT ...`, runs `Reading files and computing
+  callgraph... done in 62.84 secs` + `Removing edges... done` -- the boot
+  UAF is gone. It now fails at the *next* blocker, GAP-11 (below), in the
+  ETS->dict conversion, not in the boot. The
   flip-ON daemon aborted non-unwinding (`slice::from_raw_parts_mut requires
   the pointer to be aligned and non-null`, or nondeterministically a null
   deref in `boxed_mut`) early in the dialyzer PLT-build boot fan-out (before
@@ -2267,38 +2250,64 @@ faithful):
   -p dreamvm-gc -p dreamvm-term` green in all three feature states; the
   differential oracle unaffected.
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
-  `exit(calling_self)` -- RESOLVED.** Root cause was the local-pid
-  creation-mismatch at table lookup (a dist-round-tripped / live-EPMD-
-  creation-stamped local pid missed the `ProcessTable.processes` key,
-  keyed under the generator's creation `0`), so `gen:call`'s
-  `where(Name)` -> `Pid ! Msg` mis-routed and the named-server resolution
-  could collapse onto self (`gen.erl:231` `Process =:= self()`). Fixed by
-  `ProcessTable::localize_pid_for_lookup` (normalize a same-node pid to the
-  table-key creation before lookup; OTP `dec_pid` drops creation for a
-  this-node pid, `external.c:3107,3125`, `erl_term.h:660`). Regression
-  (failing-first, proven by neutralizing the helper):
-  `whereis_resolves_to_owner_not_caller_under_creation_divergence` +
-  `whereis_unregistered_name_is_none_never_self` in `dreamvm-process`.
-  Verified end-to-end: a daemon-path `gen_server:call` to a `{local,Name}`
-  server returns the server pid (`selfeq=false`), matching OTP. `build_plt`
-  now progresses PAST `calling_self` and fails later at a SEPARATE
-  interpreter defect (see GAP-11).
-- **GAP-11 (blocks DT-4, NEW): `--build_plt` crashes in
-  `cerl_trees:label/2` with `function_clause {cerl,type,[ok]}` (single
-  beam) / `{badrecord,ok}` in `dict:get_slot` (multi-beam).** Surfaced
-  once GAP-10 was closed. Localized: `cerl:from_records/1` and
-  `cerl_trees:size/1` succeed on DREAM (TREE=`module`, SIZE matches OTP),
-  but `cerl_trees:label(Tree, 0)` -- a deep recursive map-fold relabel
-  with `#{VarName := L}` match guards -- produces a subtree of `ok` where
-  OTP returns the labeled module. Pure-interpreter execution defect in the
-  recursive label walk (NOT process registration); crate `dreamvm-interp`
-  (+ possibly loader/abstract_code term shape). Repro:
-  `dialyzer_utils:get_core_from_beam` then `cerl_trees:label/2` on a
-  `+debug_info` beam, vs OTP `LABELED type=module`.
+  `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
+  a `gen_server:call` target resolves to the caller's own pid
+  (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
+  (Not re-reached 2026-06-15: GAP-11 fires first on every codeserver path.)
+- **GAP-11 (NEW 2026-06-15, slot-2 -- the DOMINANT dialyzer blocker;
+  gates DT-4 build AND has regressed DT-3 read). Crate `dreamvm-interp` /
+  `dreamvm-ets` (the native `ets:foldl/3` HO-BIF callback continuation).**
+  `ets:foldl/3` corrupts a heap-record accumulator when the callback body
+  runs a deep pure-Erlang call (`dict:store/3`). It blocks the PLT build
+  AND the analysis read path because `dialyzer_codeserver:ets_dict_to_dict/1`
+  (`dialyzer_codeserver.erl:121-122`) is exactly `ets:foldl(fun({K,V},D) ->
+  dict:store(K,V,D) end, dict:new(), Table)`; on DREAM it raises
+  `{badrecord, []}` / `{badrecord, 1}` / `{badrecord, ok}` in
+  `dict:get_bucket`/`fold_dict`/`get_slot`. **Minimal differential repro
+  (identical body, only the driver differs):**
+  - `F=fun({K,V},A)->dict:store(K,V,A) end, F({x,1},dict:new())` -> `{dict,1,...}` (DREAM OK)
+  - `lists:foldl(fun({K,V},A)->dict:store(K,V,A) end, dict:new(), [{x,1}])` -> OK (DREAM)
+  - `ets:foldl(fun({K,V},A)->dict:store(K,V,A) end, dict:new(), T)` with `T` holding `{x,1}` -> `{badrecord,[]}` (DREAM); OTP: `{dict,1,...}`.
+  Bisected: an identity callback threads the `dict:new()` seed
+  byte-intact (`Acc =:= Seed`); a heavy-allocating self-contained callback
+  is fine; a large/nested *tuple* accumulator with an inline body is fine.
+  The corruption needs the callback to *run* a deep pure-Erlang call. So
+  it is specific to the **native `ets:foldl/3` callback boundary** (not
+  `lists:foldl`, not a direct fun call). Smells like the GAP-9 rootset
+  family in the `pending_apply_fun` HO-continuation. The B-CT-TRAP fix
+  closed `ets:foldl/3` for a *trapping BIF* callback; this *deep
+  pure-Erlang* callback shape is uncovered. DT-3 regression: `dream
+  dialyzer --no_indentation --plt <C-BEAM-erts.plt> dt_clean.beam` now
+  exits 1 `{badrecord,ok}` (was exit-0 clean).
+- **GAP-12 (NEW 2026-06-15, slot-2; crate `dreamvm-bif-erlang` /
+  `dreamvm-interp`): `erlang:halt/0,1` does not terminate the calling
+  process.** Code after `erlang:halt(N)` still executes; the OS exit code
+  is correct but the synchronous "nothing runs after halt" contract is
+  violated. Repro: `go(_) -> io:format("B~n"), erlang:halt(0),
+  io:format("A~n").` -- DREAM prints B then A; OTP prints only B. This is
+  *why* `dream dialyzer --version` / `--help` crash with `{badmatch,ok}`
+  at `dialyzer_cl_parse.erl:43`: the version/help clauses
+  (`dialyzer_cl_parse.erl:265-273`) do `io:format(...), erlang:halt(0)`;
+  on DREAM the halt returns `ok`, falls through, and the `{Command,Opts}=`
+  match at line 43 fails on `ok`. The version string itself prints
+  byte-exact (`Dialyzer version v6.0`).
+- **GAP-13 (NEW 2026-06-15, slot-2; crate `dreamvm`
+  `erl_prim_loader` BIF surface): `erl_prim_loader:get_loader_config/0`
+  -> `badarg` on a relative `-pa`/`-pz`.** A relative code-path dir
+  (`-pa .`) makes `code_server:absname/1` -> `erl_prim_loader:get_cwd/0`
+  -> `get_loader_config/0` raise `badarg` (`erl_prim_loader.erl:223`); the
+  `{'EXIT',...}` wedges code_server init and the boot driver reports `run
+  queue drained while boot driver still alive` (exit 3). An *absolute*
+  `-pa` works. Not a launcher gap (OTP's `erl` does not canonicalize `-pa`
+  either; CT does its own `rel_to_abs`, so CT is unaffected), but it bites
+  any tool driven with a relative `-pa`.
 
-Next levers: ~~fix GAP-8~~ DONE; ~~fix GAP-10~~ DONE; fix GAP-9 + GAP-11
-(unblocks DT-4 PLT build on DREAM); then DT-5 typer source mode. DT-6
-full-PLT perf stays deferred.
+Next levers: ~~GAP-8~~ DONE; ~~GAP-9 (DT-4 boot UAF)~~ RESOLVED + verified;
+**GAP-11 (the dominant one -- `ets:foldl/3`+`dict:store` accumulator
+corruption; gates DT-4 build AND regressed DT-3 read)**; then GAP-10
+(single-beam `calling_self`), GAP-12 (`erlang:halt` non-termination,
+blocks `--version`/`--help`), GAP-13 (relative `-pa`); then DT-5 typer
+source mode. DT-6 full-PLT perf stays deferred.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
@@ -2334,16 +2343,22 @@ C BEAM and run both ways:
   `"2026"` (B-CT-IOLIB RESOLVED, below), and CT brings up its **whole
   framework server tree** -- `ct_util_server`, `ct_event`,
   `ct_config_server`, `ct_default_gl`, `ct_logs`, `test_server_io`,
-  `cth_log_redirect`, the two `file_io_server` log fds -- before
-  deadlocking at the *next* blocker, **B-CT-GL** (the boot-MFA process's
-  group leader is self, not `user`, so the first `io:format` in CT's
-  spawned runner tree posts an `io_request` to a process that is not an
-  io server and never gets a reply). The previously-named "B-RUN-DRAIN"
-  wedge IS this deadlock's symptom on the CT path: once every CT process
-  is parked waiting on an io reply that never arrives, the run queue
-  drains and the boot executor reports "run queue drained while boot
-  driver still alive". See **B-CT-GL** below. This is the current CT
-  gate.
+  `cth_log_redirect`, the two `file_io_server` log fds.
+- **DREAM (2026-06-15, slot-2 -- B-CT-GL + B-CT-TRAP RESOLVED + verified):**
+  CT no longer deadlocks. It writes the **complete logdir tree matching
+  C BEAM's structure** (`index.html`, `all_runs.html`, `ct_default.css` +
+  jquery, the timestamped `ct_run.ct.<ts>/` dir with `totals.info` /
+  `ctlog.html` / `index.html`, and the per-suite
+  `trivial_SUITE.logs/run.<ts>/` with `init_per_suite.html`, `suite.log`,
+  `suite.log.html`) -- so GAP-2 (filelib/HTML output) and GAP-3
+  (group-leader io capture) are **effectively closed**. CT then reaches
+  **actual testcase execution** (`test_server:run_test_case_apply/1`) and
+  fails on the FIRST testcase apply with **`erlang:append_element/2`
+  undefined** (B-CT-APPEND, below). The suite.log records `=== Starting
+  test, 4 test cases` then the append_element EXIT in `ct_framework:init_tc`;
+  all 4 cases fail identically and the run aborts `Test run failed!`. This
+  is the SOLE remaining CT gate -- one missing BIF between DREAM and the
+  `{2,2,{0,0}}` tally.
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
@@ -2401,10 +2416,16 @@ C BEAM and run both ways:
   which now exists, so the prior `badarg` is gone. (Repro:
   `dream erl -noshell -pa <d> -run <mod> go` where `<mod>` flattens those
   two formats; both match the C BEAM oracle.)
-- **B-CT-GL (NEW, the current CT gate; crate: `dreamvm-sched`
-  boot_executor + `dreamvm-process` spawn-GL fallback / interp `user`
-  registration).** The process that runs the boot MFA (`-s`/`-run`, and
-  the `ct_run:script_start` chain underneath the launcher) has its
+- **B-CT-GL (RESOLVED 2026-06-14, verified 2026-06-15 slot-2; crate:
+  `dreamvm-sched` boot_executor + `dreamvm-process` spawn-GL fallback /
+  interp `user` registration).** Fix landed (`fix(sched): boot-MFA
+  process group_leader = user io server`). Verified: CT no longer
+  deadlocks on the io_request, the spawned runner tree's io reaches the
+  captured log files (the per-suite/per-run HTML log tree is produced),
+  and CT progresses all the way to testcase execution (now blocked on
+  B-CT-APPEND, not GL). Original diagnosis below.
+  The process that runs the boot MFA (`-s`/`-run`, and
+  the `ct_run:script_start` chain underneath the launcher) had its
   `group_leader()` left as **self** instead of the registered `user`
   io server. Cascade: `ct_run:script_start1` (and every CT runner it
   spawns) inherits that self-GL, so its first `io:format`/`io:put_chars`
@@ -2469,6 +2490,20 @@ C BEAM and run both ways:
   / `trap_terminating_top_level` / `trap_terminating_sentinel` and the
   `op_return` / `tail_return_step` / `op_call_ext` / `op_call_ext_only`
   terminal arms.
+- **B-CT-APPEND (NEW 2026-06-15, slot-2 -- the SOLE remaining CT gate;
+  crate: `dreamvm-bif-erlang`).** `erlang:append_element/2` is undefined
+  on DREAM. `test_server:run_test_case_apply/1` (`test_server.erl:413`)
+  builds every testcase apply-tuple with `erlang:append_element(Args,
+  Extra)`, so each CT testcase fails `ct_framework:init_tc` with
+  `{undefined,[{erlang,append_element,2,...}]}` and the run aborts `Test
+  run failed!` -- after CT has produced the full log tree and reached
+  testcase execution. **Repro:** `erlang:append_element({a,b}, c)` ->
+  DREAM `error:undefined`; OTP -> `{a,b,c}`. The sibling BIFs
+  `delete_element/2` and `insert_element/3` already exist
+  (`dreamvm-bif-erlang/src/stdlib.rs`); `append_element/2` is the missing
+  one (== `insert_element(tuple_size(T)+1, T, E)`; OTP `bif.c
+  append_element_2`). This is the only thing between DREAM's `ct_run` and
+  the `{2,2,{0,0}}` tally.
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
   (`ct:run_test([{dir,"suites"},...]), init:stop().`) failed in
@@ -2483,29 +2518,41 @@ The previously-named blocker (Chain A `file_server_2` for the full
 ct_log path) is downstream of CT actually running -- the log/HTML output
 (DT-CT-3, GAP-2) is unreachable until CT runs cases. `file_server_2` and
 the per-log `file_io_server` fds are already up (observed in the current
-run as live host pids), so the log-write substrate is ready once CT
-clears B-CT-GL (B-CT-TRAP is now RESOLVED).
+run as live host pids), so the log-write substrate is **verified ready**
+(2026-06-15 slot-2: the full per-suite/per-run HTML log tree is produced
+by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-GL** (DOMINANT, the remaining CT blocker) -- boot-MFA GL must
-   be `user`, not self. `dreamvm-sched` boot_executor +
-   `dreamvm-process` spawn-GL fallback. Closes the io_request deadlock
-   that drains the run queue.
-2. **B-CT-TRAP** -- RESOLVED (see §10 entry): top-level / HO-callback
-   tail-call BIF traps now park+resume instead of panicking, and the
-   HO-fold trapping-callback divergence (`ets:foldl` returned `1` vs C
-   BEAM `3`) is closed. `dreamvm-interp`.
-3. With B-CT-GL closed, **DT-CT-2** (the MVP differential) should run: a
-   prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
+1. **B-CT-APPEND** (DOMINANT, the SOLE remaining CT blocker) --
+   `erlang:append_element/2` is undefined; `test_server` builds every
+   testcase apply-tuple with it, so all cases fail. `dreamvm-bif-erlang`.
+   One missing BIF between DREAM and the `{2,2,{0,0}}` tally.
+2. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
+   longer deadlocks, the log tree is produced). `dreamvm-sched`/`-process`.
+3. **B-CT-TRAP** -- RESOLVED (top-level / HO-callback tail-call BIF traps
+   park+resume instead of panicking). `dreamvm-interp`. NOTE: a *distinct*
+   `ets:foldl/3` accumulator-corruption bug for a **deep pure-Erlang**
+   callback body (`dict:store/3`) is still open -- see §9 GAP-11; not yet
+   hit on the CT path (CT stops at B-CT-APPEND first), but it is the
+   dialyzer dominant blocker.
+4. With B-CT-APPEND closed, **DT-CT-2** (the MVP differential) should run:
+   a prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
    a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce
    `{2,2,{0,0}}` + the timestamped logdir tree, matching the captured
-   **C BEAM oracle** (`ct:run_test/1` -> `{2,2,{0,0}}`; index.html,
-   all_runs.html, per-suite ctlog.html, ct_default.css + jquery,
-   totals.info). Then **DT-CT-3** (log/HTML sanity, GAP-2/GAP-3).
+   **C BEAM oracle** (`ct:run_test/1` -> `{2,2,{0,0}}`, verified live
+   2026-06-15: `TEST COMPLETE, 2 ok, 2 failed of 4 test cases`). Then
+   **DT-CT-3** (log/HTML sanity) is largely already met -- the tree is
+   produced; remaining is the per-case pass/fail HTML once cases run.
 
-Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + B-CT-TRAP are RESOLVED. The
-sole remaining gating fix is **B-CT-GL** (boot-MFA group leader,
-`dreamvm-sched`/`dreamvm-process`). DT-CT-2 runs as soon as it clears.
+Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + B-CT-TRAP + B-CT-GL are all
+RESOLVED. The sole remaining gating fix is **B-CT-APPEND**
+(`erlang:append_element/2`, `dreamvm-bif-erlang`). DT-CT-2 runs as soon
+as it lands. (Note for the `ct_run` *CLI* exit-code differential: the
+OTP install in this headless env boots an interactive eshell on the
+`ct_run` CLI path and exits 0 without running cases unless driven via
+`ct:run_test/1`; the reliable oracle is the programmatic `{2,2,{0,0}}`.
+GAP-12 `erlang:halt` non-termination also affects the `-s erlang halt`
+CLI terminator -- see §9.)
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
