@@ -441,24 +441,28 @@ for flags we KNOW are real OTP flags with real semantics we haven't built.
   OTP-faithful (passed to init). The accumulated report is dumpable.
 *Lands with / right after CB-4a (shares the flag-surface table).*
 
-**CB-4b -- `$ROOT`-shaped install layout + scriptable install.**
-Materialise section 2.2: `$PREFIX/bin/dream` + the basename symlink set
-(only the already-dispatchable basenames) + vendored OTP
-`lib/<app>-<vsn>/ebin` + `releases/start_erl.data` + `bin/*.boot`. A
-deterministic install path (`dream install --prefix` or an `Install`
-script).
-- Gate: after a real install into a scratch `$PREFIX` with `$PREFIX/bin`
-  prepended to PATH, `which erl` resolves to the DREAM symlink, and
-  `erl -noshell -eval 'io:format("~s~n",[code:root_dir()]),halt().'`
-  prints `$PREFIX` (DREAM's root, not the system OTP's).
+**CB-4c -- basename symlink wiring + test-PATH validation (the real
+goal).** The v0.6 goal is that the binaries **behave identically when
+basename-invoked from a user's PATH**, NOT that DREAM ships an installer.
+So validation does not need a system install: a TEST harness creates a
+temp dir of `erl`/`erlc`/`escript`/`elixir`/`iex`/`mix` symlinks ->
+the built `dream`, prepends it to `PATH`, and asserts each basename
+dispatches + behaves like OTP 29.0.1.
+- Gate: through the temp-PATH symlinks (argv[0] basename), `erlc
+  --version`, `escript -h`, `erl -noshell -eval 'halt(0).'`, and a real
+  `erlc foo.erl` each run + match C BEAM stdout/exit. `iex`/`elixir`/`mix`
+  symlinks dispatch to the Elixir path (smoke basename resolution if CB-3
+  boot is incomplete). `which erl` (with the temp dir on PATH) resolves to
+  the DREAM symlink.
 
-**CB-4c -- basename symlink wiring + smoke.**
-Confirm each installed symlink dispatches to its basename handler.
-- Gate: `erlc --version` / `escript -h` / bare `erl -noshell -eval
-  'halt(0).'` each run through the symlink (argv[0] basename) and exit 0,
-  matching C BEAM exit codes. `iex`/`elixir`/`mix` symlinks dispatch to
-  the Elixir path (gated on CB-3 landing; smoke only the basename
-  resolution if CB-3 is incomplete).
+**CB-4b (DE-EMPHASISED -- packaging, not a v0.6 goal) -- `$ROOT`-shaped
+install layout + scriptable install.**
+Per Daniel (2026-06-15): we do NOT need to ship a system installer for
+v0.6; a test PATH dir (CB-4c) suffices to prove drop-in behaviour. Defer
+the full `$PREFIX/bin/dream` + vendored OTP `lib/<app>-<vsn>/ebin` +
+`releases/start_erl.data` + `bin/*.boot` + `dream install --prefix`
+packaging until there is a real distribution/packaging need. The
+*behaviour* (CB-4a/c/f) is the priority; the *install mechanism* is later.
 
 **CB-4d (CONTINGENT) -- `erts-<vsn>/bin` shim directory.**
 Only if a downstream tool is found to shell out to
