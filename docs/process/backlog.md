@@ -99,15 +99,39 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   PATH". Distinguish two perf concerns: the Gate-2 *ratio* (within 1.5x
 >   of C BEAM) is deferred polish; the *usability floor* (boot completes
 >   in tolerable time + memory) is a functional prerequisite of the
->   drop-in goal and is NOT deferred. Known offenders (RE-MEASURE on
->   current main -- numbers are last-known, much landed since): Elixir/iex
->   boot OOM-aborts under a 3 GB cap (**likely a memory BUG -- leak /
->   non-reclamation / footprint in the module-load path -- triage it;
->   independent of the dispatch ratio**); rebar3 `version` ~12s + dialyzer
->   erts-PLT ~6min (the genuine per-instruction cliff, BUT a chunk of
->   absolute boot cost is addressable by SUBSTRATE levers that are not the
->   ratio work: eager-load stdlib (Chain C), a caching/faster loader for
->   the re-parsed `erl_parse.beam` hot path). The irreducible "slower than
+>   drop-in goal and is NOT deferred.
+>   **RE-MEASURED 2026-06-15 on current main (flip-ON default) -- full
+>   table + method in `docs/process/devtool-usability-2026-06-15.md`.**
+>   The stale alarms are resolved:
+>   - **Elixir OOM is STALE -- DROP THE ALARM.** `elixir -e
+>     'IO.puts(:ok)'` completes in ~0.72s at ~436 MB RSS, exit 0. No
+>     OOM, no blowup. The old "OOM under a 3 GB cap" was a stale
+>     `ulimit`/cgroup cap, NOT a memory bug. There is no leak /
+>     non-reclamation signal anywhere in the sweep -- DREAM's footprint
+>     is a flat ~190-470 MB/tool (~2.6-5x C BEAM), steady across repeats,
+>     a static cost well inside the floor.
+>   - **`rebar3 version` is now ~0.80s (was ~12s, ~15x faster), exit 0,
+>     byte-identical output.** Non-issue.
+>   USABLE today (fast, no OOM/hang, correct): `erl` boot (~0.49s),
+>   `erlc` (~0.72s, `.beam` byte-identical), `escript` (~0.70s), `rebar3
+>   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `dialyzer
+>   --version` (~0.65s).
+>   The remaining usability-floor blockers are FUNCTIONAL gaps, not
+>   OOM/perf (each tracked below / in the usability doc):
+>   - `rebar3 compile` -> GAP-R2 `{badfun,"<appdir>"}` (the Erlang build
+>     wall; see GAP-R2).
+>   - `iex` HANGS -- boots (~366 MB) but never reaches/exits a responsive
+>     prompt; times out. NOT an OOM. (interactive Elixir shell gap.)
+>   - `mix --version` + `elixir <file>.exs` -> `Module.ParallelChecker.
+>     verify/1 is undefined` (the Elixir compiler-path / build-tool wall;
+>     `elixir -e` with an atom arg works because it bypasses the checker).
+>   - `erl -eval` / `elixir -e` mangle string *literals* (`io:format("ok~n")`
+>     -> `erl_scan {illegal,string}`; `IO.puts("ok")` -> `undefined
+>     variable "ok"`). Bare/atom forms work, so it is the boot-driver
+>     `-eval`/`-e` argument-forwarding plumbing, not boot.
+>   dialyzer's erts-PLT full build remains the genuine per-instruction
+>   cliff (known-glacial; a SUBSTRATE/ratio concern, not a usability-floor
+>   question for `--version`, which passes). The irreducible "slower than
 >   OTP" remainder is acceptable for v0.6 dev use; full speed = the JIT
 >   (1.x). Goal: tools go from "barely runs / 12s" to "usable", NOT to
 >   "as fast as OTP".
@@ -759,10 +783,16 @@ design). The launcher seams for `erlc` / `escript` / `elixir`/`iex` /
 the open work is the boot/dispatch perf wall and the P1/P2 ops chunks:
 
 - **The dispatch-loop perf wall (shared by the whole compat-tool tier).**
-  rebar3, Elixir/iex, and typer/dialyzer all boot but hit the same
-  interpreter dispatch cliff (rebar3 `version` ~12s after the O(1)
-  cross-module-call cache + cons-spine borrow-walk + read-only-operand
-  borrow reader; Elixir boot still OOM-aborts under a 3 GB cap). Remaining
+  rebar3, Elixir/iex, and typer/dialyzer all boot through the same
+  interpreter dispatch path. RE-MEASURED 2026-06-15 (current main,
+  flip-ON; see `docs/process/devtool-usability-2026-06-15.md`): the
+  earlier cliff is GONE for the usability floor -- `rebar3 version`
+  ~0.80s (was ~12s; the O(1) cross-module-call cache + cons-spine
+  borrow-walk + read-only-operand borrow reader landed it), and Elixir
+  `-e` boots in ~0.72s at ~436 MB with NO OOM (the "OOM under a 3 GB cap"
+  was a stale ulimit, not a memory bug). What remains is the Gate-2
+  *ratio* (~4.4-6.4x slower wall than C BEAM, ~2.6-5x RSS) -- deferred
+  polish, not a usability blocker. Remaining
   lever: the dispatch `match` tax + the genuine move/store/construct clones
   (`op_move`, `put_list`, `put_tuple`); fib(35) DREAM ~2.9s / C BEAM 0.15s.
   Hot workload is `erl_scan`/`erl_parse` during `.app` parsing (687 KB
