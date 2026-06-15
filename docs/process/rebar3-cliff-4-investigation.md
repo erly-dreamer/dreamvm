@@ -89,10 +89,12 @@ All previously-identified cliff-#4 sub-blockers are green:
 | `.app` consult | `file:consult/1` Rust intercept | GREEN |
 | DAG serialization | `erlang:term_to_binary/2` `{compressed, N}` | GREEN |
 
-## Next cliff: what remains for a full `rebar3 compile` run
+## Historical next cliffs for `rebar3 compile`
 
-With cliff #4 cleared, the next blockers for a live `rebar3 compile`
-against a real project are:
+Follow-up 2026-06-15: `rebar3 compile` on a generated `mylib` now verifies
+dependencies, analyzes applications, compiles `mylib`, and exits 0. The
+cliffs below are the historical blocker map that led to the current green
+state.
 
 ### Cliff 5: `open_port` with `use_stdio` option
 

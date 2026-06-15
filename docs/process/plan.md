@@ -272,9 +272,8 @@ The *Now*-adjacent slice is the drop-in compat-binary path; full detail in
 dev-tool usability floor note.
 
 1. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
-   `rebar3 compile` GAP-R2 `{badfun}`, IEx prompt hang, Elixir
-   `Module.ParallelChecker.verify/1`, and any newly surfaced compat-tool
-   functional gaps.
+   IEx prompt hang, Elixir `Module.ParallelChecker.verify/1`, and any newly
+   surfaced compat-tool functional gaps.
 2. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
    is no longer hiding missing surfaces.
 3. **Push both mains** (DREAM + erly), respecting the erly/DREAM
@@ -282,12 +281,12 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u rebar3 escript glued VM flags.** The compat flag preflight and
-`dreamvm-config` VM flag parser now accept OTP's glued numeric and
-scheduler-bind forms such as `+A1`, `+P65536`, `+sbtu`, and `+stbtu`. This
-unblocks the stock rebar3 escript header (`%%! +sbtu +A1`) so
-`rebar3 compile` reaches the documented GAP-R2 `{badfun,"<appdir>"}` wall
-again instead of failing early on an unsupported launcher flag.
+**CB-4u rebar3 compile GAP-R2.** Direct `CallFun` / `CallFun2` dispatch now
+resolves the target module and any autoload request before laying closure env
+terms into X registers. This keeps the fun register intact for the scheduler's
+autoload retry and closes the `{badfun,"<appdir>"}` wall in
+`rebar_compiler_erl:context/1`. A generated `rebar3 new lib mylib` project now
+passes `rebar3 compile` under DREAM's default unsafe-arena build.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

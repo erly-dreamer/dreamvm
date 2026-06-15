@@ -15923,20 +15923,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
             return Err(InterpError::Exception(exc));
         }
-        // Bind captured env into X[arity..arity+num_free]. Grow the bank to
-        // cover the top env slot before writing: args occupy X[0..arity) and
-        // the fun was read from X[arity], but the env slots can run past the
-        // initial bank, so a raw `x_regs[arity + i]` write would panic on a
-        // closure with enough free vars (the same right-size regression class
-        // as make_fun). `ensure_x` is the no-op fast path when the slot is
-        // already allocated.
-        let env_top = arity_usize + closure.env.len();
-        if env_top > 0 {
-            self.process.ensure_x(env_top - 1);
-        }
-        for (i, env_t) in closure.env.iter().enumerate() {
-            self.process.x_regs[arity_usize + i] = env_t.clone();
-        }
         // Sentinel fun_label = u32::MAX means external fun (from make_fun/3:
         // `fun M:F/A`). Dispatch via BIF table first (BEAM-faithful
         // precedence, Phase 0 task #71) so a `fun lists:member/2` resolves
@@ -16207,13 +16193,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                 return Err(InterpError::Exception(exc));
             };
+            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
+            // Bind captured env into X[arity..arity+num_free] only after every
+            // autoload / badfun early return is behind us. Autoload re-runs the
+            // same CallFun instruction with the original X registers; writing env
+            // first replaces the fun slot X[arity] with env[0], so the re-run sees
+            // `badfun(env0)`. This mirrors `setup_apply2`'s resolve-before-layout
+            // ordering and preserves the caller registers until the jump is known.
+            let env_top = arity_usize + closure.env.len();
+            if env_top > 0 {
+                self.process.ensure_x(env_top - 1);
+            }
+            for (i, env_t) in closure.env.iter().enumerate() {
+                self.process.x_regs[arity_usize + i] = env_t.clone();
+            }
             self.process.call_stack.push(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(Arc::clone(&self.cur_module)),
                 caller_y_top: self.process.y_top,
                 return_trace: None,
             });
-            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             self.process.ip = entry_ip;
             self.cur_module = target_module;
         }
@@ -21095,6 +21094,62 @@ mod tests {
             "X[900] must hold the closure make_fun3 created"
         );
         assert_eq!(result, Term::from(7i64), "X[0] is the return value");
+    }
+
+    #[test]
+    fn call_fun2_autoload_preserves_fun_register_before_retry() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use dreamvm_term::FunKind;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let target_mod = atom_table.intern("missing_fun_owner").unwrap();
+        let target_fun = atom_table.intern("-owner/1-fun-0-").unwrap();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let module = minimal_module(vec![Instruction::CallFun2 {
+            arity: 1,
+            fun_reg: Register::X(1),
+        }]);
+        let closure = Term::fun(FunClosure {
+            module: target_mod.clone(),
+            function: target_fun,
+            arity: 1,
+            fun_label: 42,
+            env: vec![Term::from(1234i64)],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        let mut process = make_process();
+        process.x_regs[0] = Term::from(7i64);
+        process.x_regs[1] = closure;
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
+
+        match err {
+            InterpError::ModuleNotLoaded { module, resume_ip } => {
+                assert_eq!(module, target_mod);
+                assert_eq!(resume_ip, 0);
+            }
+            other => panic!("expected ModuleNotLoaded, got {other:?}"),
+        }
+        assert!(
+            matches!(process.x_regs[1].view(), ReprView::Fun(_)),
+            "autoload must leave X[1] as the retryable fun, got {:?}",
+            process.x_regs[1]
+        );
+        assert_ne!(
+            process.x_regs[1],
+            Term::from(1234i64),
+            "env[0] must not be written into the fun register before autoload"
+        );
     }
 
     /// An index AT or beyond the logical register count is genuinely out of

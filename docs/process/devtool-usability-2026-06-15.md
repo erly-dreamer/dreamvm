@@ -38,7 +38,7 @@ Wall + RSS are the median of 2-3 runs. "Ratio" = DREAM / C-BEAM wall
 | `escript` (trivial source) | 0.70s | 460 MB | 0 | 0.16s | 86 MB | ~4.4x | USABLE (stdout matches) |
 | `rebar3 version` | 0.80s | 427 MB | 0 | 0.18s | 84 MB | ~4.4x | USABLE (was ~12s -- ~15x faster) |
 | `rebar3 new lib mylib` | 1.82s | 437 MB | 0 | -- | -- | -- | USABLE (all 6 files written) |
-| `rebar3 compile` | 0.84s | 443 MB | 1 | 0.24s | 95 MB | -- | BROKEN (GAP-R2 `{badfun}`) |
+| `rebar3 compile` | fixed post-sweep | 443 MB | 0 | 0.24s | 95 MB | n/a | USABLE (GAP-R2 closed) |
 | `elixir -e 'IO.puts(:ok)'` | 0.72s | 436 MB | 0 | 0.15s | 85 MB | ~4.7x | USABLE (NO OOM) |
 | `iex` (boot to prompt + exit) | TIMEOUT | 366 MB | TIMEOUT | 0.18s | 89 MB | -- | BROKEN (hangs, not OOM) |
 | `mix --version` | 0.68s | 415 MB | 1 | 0.20s | 95 MB | -- | BROKEN (ParallelChecker gap) |
@@ -71,34 +71,20 @@ The session's dispatch/loader work moved it from the last-known ~12s to
 BEAM (`rebar 3.25.1 on Erlang/OTP 29 Erts 17.0.1`). This is now a
 non-issue for the usability floor.
 
-### Where does `rebar3 compile` stop? GAP-R2, unchanged.
+### `rebar3 compile` follow-up: GAP-R2 closed.
 
-Fails fast (~0.84s, exit 1) right after "Analyzing applications...",
-before "Compiling": `{badfun,"<appdir>"}` raised at
-`rebar_core:do/2` (rebar_core.erl:168). Later re-localization in
-`rebar3-empirical-investigation.md` shows the app-dir string is read from
-the fun register of the list-comprehension closure built in
-`rebar_compiler_erl:context/1`; the earlier `fun erlang:apply/2` worker-pool
-hypothesis is closed. This matches the GAP-R2 backlog entry. `rebar3 new`
-works; `compile` is the wall.
+The sweep originally found a `{badfun,"<appdir>"}` wall right after
+"Analyzing applications...". Later localization showed direct `CallFun2`
+autoload re-entry was not replay-safe: the dispatcher wrote the closure env
+into `X[arity..]` before it knew whether the closure owner module was loaded.
+When autoload requested a retry of the same instruction, the fun register
+`X[1]` had already been replaced by env[0], the captured app-dir string.
 
-2026-06-15 follow-up: a transient earlier failure on the rebar3 escript
-header (`%%! +sbtu +A1`) is closed. DREAM now accepts the glued
-scheduler-bind and async-thread VM flag forms, so `compile` reaches this
-same GAP-R2 failure again.
-
-Observed stack (DIAGNOSTIC=1):
-
-```
-{badfun,"/tmp/devtool-bench/r3test/mylib"}
-[{rebar_core,do,2,[{file,"rebar_core.erl"},{line,168}]},
- {rebar3,run_aux,2,...},
- {rebar3,main,1,...},
- {escript,run,2,...},
- {escript,start,1,...},
- {dreamvm_boot_driver,handle_apply,3,...},
- {dreamvm_boot_driver,eval_script,1,...}]
-```
+The fix mirrors the existing `apply/2` setup discipline: resolve the target
+module, including any autoload request, before laying env terms into X
+registers. Recheck on 2026-06-15 with a generated `rebar3 new lib mylib`
+project and `REBAR_OFFLINE=1`: DREAM verifies dependencies, analyzes
+applications, prints `Compiling mylib`, and exits 0.
 
 ## New bugs surfaced this sweep (file as backlog notes, not fixed here)
 
@@ -148,7 +134,6 @@ leak. **The headline alarm (Elixir OOM) is stale and should be dropped.**
 
 The genuine usability-floor blockers that remain are functional gaps,
 not memory/perf:
-- `rebar3 compile` -> GAP-R2 `{badfun}` (the Erlang build wall).
 - `iex` hangs (interactive Elixir shell never reaches/exits prompt).
 - `mix` + `.exs` compilation -> `ParallelChecker.verify/1 undefined`
   (the Elixir build-tool wall).

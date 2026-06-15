@@ -130,11 +130,6 @@ one buffer / one module / one iteration is a "passes while broken" trap.
 
 ## 5. Concrete OPEN bugs already filed in the backlog (for the next session)
 - **B-CT-TSSPIN** -- test_server timetrap busy-spin (CT MVP gate). interp/sched.
-- **rebar3 compile closure-env GC defect** -- an lc-fun reads the captured env
-  *string* instead of the closure under rebar3's deep-boot heap state;
-  not reproducible in isolation; GC/term-tier closure-rootset suspicion
-  (the apply/2-via-call_fun half is fixed). This may itself be another
-  instance of finding #1.
 - **GAP-R4** -- `{spawn,Cmd}` port data is always a binary even in list mode
   (OTP gives a charlist); rebar3 LICENSE-author comes back empty. Non-blocking.
 - **`erlang:system_info(creation)`** -- flips `global_converge.rs`

@@ -104,12 +104,10 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >     byte-identical output.** Non-issue.
 >   USABLE today (fast, no OOM/hang, correct): `erl` boot (~0.49s),
 >   `erlc` (~0.72s, `.beam` byte-identical), `escript` (~0.70s), `rebar3
->   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `dialyzer
->   --version` (~0.65s).
+>   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `rebar3
+>   compile` on the generated lib, `dialyzer --version` (~0.65s).
 >   The remaining usability-floor blockers are FUNCTIONAL gaps, not
 >   OOM/perf (each tracked below / in the usability doc):
->   - `rebar3 compile` -> GAP-R2 `{badfun,"<appdir>"}` (the Erlang build
->     wall; see GAP-R2).
 >   - `iex` HANGS -- boots (~366 MB) but never reaches/exits a responsive
 >     prompt; times out. NOT an OOM. (interactive Elixir shell gap.)
 >   - `mix --version` + `elixir <file>.exs` -> `Module.ParallelChecker.
@@ -1971,26 +1969,16 @@ Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +
 empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
 
-State: `rebar3 version` AND `rebar3 new lib mylib` run green: `version` is
-byte-identical, exit 0; `new` produces all 6 files (offline AND online),
-matching C BEAM (the boot-driver-drain blocker is closed: the `-s`/`-eval`/
-`-run` boot driver's `drive_until_exit` loop now retries on open ports when the
-run queue drains, so a process parked on a `{spawn,Cmd}` port `receive` is woken
-by the tokio reader delivery instead of wedging -- the same gap `os:cmd/1`,
-`rebar_utils:sh/2`, and CT's `test_server` port watchdog all hit).
+State: `rebar3 version`, `rebar3 new lib mylib`, and `rebar3 compile` run
+green: `version` is byte-identical, exit 0; `new` produces all 6 files (offline
+AND online), matching C BEAM; `compile` on the generated project verifies
+dependencies, analyzes applications, and compiles `mylib` exit 0. The
+boot-driver-drain blocker is closed: the `-s`/`-eval`/`-run` boot driver's
+`drive_until_exit` loop now retries on open ports when the run queue drains, so
+a process parked on a `{spawn,Cmd}` port `receive` is woken by the tokio reader
+delivery instead of wedging. The same gap affected `os:cmd/1`,
+`rebar_utils:sh/2`, and CT's `test_server` port watchdog.
 Open blockers:
-- **GAP-R2 (open; `dreamvm-interp` / `dreamvm-process`): `rebar3 compile`
-  -> `{badfun,"<appdir>"}`** while `rebar_compiler:analyze_all/2` is
-  gathering source contexts. Re-localization in
-  `docs/process/rebar3-empirical-investigation.md` shows the earlier
-  `fun erlang:apply/2` worker-pool and `erlang:raise/3` hypotheses are
-  closed. The current first blocker is the state-dependent
-  `lists:-filter/2-lc$^0/1-0-/2` closure from
-  `rebar_compiler_erl:context/1`, whose fun register reads back as the
-  captured app-dir string under rebar3's deep boot state. Re-confirmed
-  2026-06-15 on current main after accepting the rebar3 escript header
-  flags `+sbtu +A1` (`{badfun,"/tmp/.../mylib"}`, exit 1, after
-  "Analyzing applications...").
 - **GAP-R4 (open; `dreamvm-port`): `{spawn, Cmd}` port data ignores list
   (non-binary) mode.** `open_port({spawn, "echo hi"}, [exit_status])` (no
   `binary` opt) delivers `{P, {data, <<"hi\n">>}}` on DREAM where C BEAM 29.0.1

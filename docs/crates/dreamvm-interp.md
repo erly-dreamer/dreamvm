@@ -1974,3 +1974,12 @@ the relevant commits for diffs and per-iter context.
   in `dreamvm-bif-erlang.md`'s post-iter-52 issues list (mirrors
   the architecture-follow-ups pattern of intercept-helper extraction
   noted at iter 42).
+
+- **CallFun autoload retry preserves caller registers.** Direct
+  `CallFun` / `CallFun2` now resolves the target module, including any
+  `ModuleNotLoaded` autoload request, before writing closure env terms into
+  `X[arity..]`. The old order made autoload retry non-idempotent for local
+  closures: env[0] overwrote the fun register, so the replayed instruction
+  raised `badfun(env0)`. This closed the rebar3 GAP-R2
+  `{badfun,"<appdir>"}` failure in `rebar_compiler_erl:context/1`.
+  Regression: `call_fun2_autoload_preserves_fun_register_before_retry`.

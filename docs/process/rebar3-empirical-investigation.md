@@ -20,16 +20,15 @@
 ## Empirical re-run 2026-06-14 (OTP 29.0.1, bundled OTP-29 rebar3 3.25.1)
 
 Ran the actual OTP-29 rebar3 escript on both VMs (C BEAM `escript` vs
-`dream escript`) and diffed output / artifacts / exit codes. Headline:
-**rebar3 does NOT yet compile a project on DREAM** -- two runtime-crate
-gaps stand in the way (full repros + fix recipes in `backlog.md` §8 as
-GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
+`dream escript`) and diffed output / artifacts / exit codes. Follow-up
+2026-06-15: **rebar3 now compiles a generated library project on DREAM**.
+The `dream escript` launcher itself is faithful.
 
 | Command | C BEAM | DREAM | Gap |
 | ------- | ------ | ----- | --- |
 | `rebar3 version` | `rebar 3.25.1 ...` exit 0 | identical, exit 0, ~2.7s | none (perf cliff much improved: ~90s->~12s->~2.7s as dispatch work landed) |
 | `rebar3 new lib mylib` | 6 files, exit 0 | **6 files, exit 0** (offline AND online) -- WORKING DROP-IN as of 2026-06-15 (slot-3) | GAP-R1 + GAP-R3 RESOLVED; the boot-driver-drain blocker CLOSED by the spawn-port drain fix (see below). Residual: GAP-R4 (LICENSE author empty -- port list-mode encoding) |
-| `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,"<appdir>"}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** (still present; re-confirmed 2026-06-15) |
+| `rebar3 compile` (generated `mylib`) | 3 artifacts, exit 0 | verifies dependencies, analyzes applications, compiles `mylib`, exit 0 | none (GAP-R2 closed 2026-06-15) |
 
 ### `rebar3 new` UNBLOCKED 2026-06-15 (slot-3): spawn-port drain + GAP-R4
 
@@ -81,16 +80,10 @@ pinned OTP-29 rebar3 3.25.1
   isolation surfaces it as `error:rust_panic`; rebar3 catches it ("Uncaught
   error in rebar_core") and writes no files. So `rebar3 new` is unblocked from
   GAP-R1 but re-blocked by GAP-R3.
-- **`rebar3 compile`** (on a C-BEAM-premade `mylib`, `REBAR_OFFLINE=1`) -- still
-  fails at **GAP-R2**: clears "Verifying dependencies" + "Analyzing
-  applications...", then `Uncaught error: {badfun,"/tmp/cmp-dream2"}` (the app
-  dir string applied as a fun). DIAGNOSTIC=1 + `rebar3.crashdump` show only the
-  re-raise frame (`rebar_core:do/2:168` -> `erlang:raise(error, undef, Stack)`);
-  the later re-localization below refutes `raise/3` truncation and the
-  worker-pool apply hypothesis. The current origin is the
-  `lists:-filter/2-lc$^0/1-0-/2` closure from
-  `rebar_compiler_erl:context/1`: an env-capturing fun reaches the call site
-  with its captured app-dir string in the fun register instead.
+- **`rebar3 compile`** (generated `mylib`, `REBAR_OFFLINE=1`) is green as of
+  the 2026-06-15 follow-up: verifies dependencies, analyzes applications,
+  compiles `mylib`, exit 0. The old GAP-R2 `{badfun,"<appdir>"}` was the
+  CallFun2 autoload retry ordering bug described below.
 
 ### GAP-R3 (crate `dreamvm-bif-erlang`): reused inflate/deflate stream offset panic [RESOLVED 2026-06-15, slot-2]
 
@@ -187,55 +180,46 @@ blocker is a separate GAP to be filed for the interp/sched owner.
   regression guard (`safe_inflate_chunked_reassembles_large_stream`).
   Every size > buffer failed pre-fix (100000 truncated to 20496). The
   chunked `safeInflate` path was already correct and is preserved.
-- **GAP-R2: `rebar3 compile` -> `{badfun,"<appdir>"}`. [RE-LOCALIZED
-  2026-06-15, slot-2]** After R1 is bypassed (project pre-built under C BEAM),
-  `compile` clears install_deps/lock/compile-provider/hooks and fails during
+- **GAP-R2: `rebar3 compile` -> `{badfun,"<appdir>"}`. [CLOSED
+  2026-06-15]** After R1 was bypassed (project pre-built under C BEAM),
+  `compile` cleared install_deps/lock/compile-provider/hooks and failed during
   "Analyzing applications..." with the app-dir string raised as a `badfun`.
-  The two earlier hypotheses (a `rebar_parallel:pool(fun erlang:apply/2, ...)`
-  worker-pool fun-corruption AND a truncating `erlang:raise/3`) were chased to
-  ground:
-  - **`fun erlang:apply/2` via `call_fun` -- REAL BUG, FIXED.** `erlang:apply/
+  The final root cause was direct `CallFun2` autoload re-entry mutating the
+  fun register too early: `dispatch_call_fun_term` wrote the closure env into
+  `X[arity..]` before resolving the closure owner module. An autoload request
+  re-ran the same instruction with `X[1]` holding env[0], the captured app-dir
+  string. The fix resolves the target module, including any autoload request,
+  before laying out env registers. Regression:
+  `call_fun2_autoload_preserves_fun_register_before_retry`.
+
+  Earlier hypotheses were chased to ground:
+  - **`fun erlang:apply/2` via `call_fun` (real bug, fixed).** `erlang:apply/
     {2,3}` are interp intercepts, not registered BIFs; `dispatch_call_fun_term`
     looked them up in the `BifTable` only, so a captured `fun erlang:apply/2`
     invoked as a variable fun (the pool's `WorkF(Task, WArgs)`) raised
     `error:{badfun, fun erlang:apply/2}`. The call_fun branch now routes
     apply/{2,3} through `try_intercept_apply{2,3}`. Pinned by
     `crates/dreamvm-interp/tests/parallel_pool_apply.rs` (red-before-green).
-    But this is NOT the rebar3 first-blocker: the badfun fires BEFORE the pool
-    runs (see below).
-  - **`erlang:raise/3` -- NOT truncating (hypothesis refuted).** Verified
+    This was not the rebar3 first-blocker: the app-dir badfun fired before the
+    pool ran.
+  - **`erlang:raise/3` was not truncating (hypothesis refuted).** Verified
     verbatim round-trip of an auto-generated captured stack
     (`crates/dreamvm-interp/tests/raise_reraise.rs`). The single-frame
     crashdump was the `{badfun, ...}` propagating UNCAUGHT past
     `rebar_core:do/2`'s `catch error:undef:Stack` (a badfun is not an undef).
-  - **Actual first-blocker: a state-dependent `{badfun, "<appdir>"}` in
+  - **Actual first-blocker was a state-dependent `{badfun, "<appdir>"}` in
     `lists:-filter/2-lc$^0/1-0-/2`** from `rebar_compiler_erl:context/1`'s
     `lists:filter(fun(D) -> ec_file:is_dir(filename:join(OutDir, D)) end,
-    SrcDirs)` (run in `gather_contexts`, in the MAIN process -- the pool is
-    never reached). The closure captures `OutDir` (env_len=1) and is built
-    correctly (`make_fun3 {x,0},{list,[{y,4}]}`; verified intact at make_fun3
-    and at `filter/2`'s swap), but by the time the lc-fun reads the fun
-    register (`call_fun2 ... {x,1}`) it holds the captured env STRING instead
-    of the closure. NOT reproducible in isolation: env-capturing closures
-    through `lists:filter` pass under single-process, the real `dream` daemon,
-    a forced `erlang:garbage_collect/0` between make_fun and the call, and
-    2000-element heavy-GC-pressure runs. The clean env-for-closure substitution
-    (not random corruption) points at a closure rootset / register-save defect
-    in the GC or term tier, triggered by rebar3's deep-boot heap state -- a
-    separate GAP, NOT the apply-fun call path (now fixed) and NOT raise/3.
+    SrcDirs)`. The closure captures `OutDir` (env_len=1) and is built
+    correctly, but the first call's autoload retry reread the env string from
+    the fun register. The trigger was retry ordering, not the closure or
+    list-filter logic alone.
 
-GAP-R1 and GAP-R3 are both RESOLVED in `dreamvm-bif-erlang` (the inflate
-flush-loop fix + the cumulative->delta offset fix + the deflate sync-flush
-routing fix, all above). Re-validated 2026-06-15 (slot-2): `rebar3 new` no
-longer panics in `zlib` and advances past the zip-template inflate; it now hits
-a NEW non-zlib blocker (`run queue drained while boot driver still alive`,
-interp/sched tier) so it does not yet emit its 6 files. `rebar3 compile` still
-hits **GAP-R2** (re-localized above: the apply-fun + raise/3 sub-defects are
-closed, the residual is a state-dependent closure-register corruption in the
-GC/term tier surfacing through `lists:filter`). Next: file the boot-driver/
-scheduler liveness GAP surfaced by `rebar3 new`, then chase the GAP-R2 closure-
-rootset defect in the GC/term tier (the apply-fun call path is no longer the
-lead).
+GAP-R1, GAP-R2, and GAP-R3 are RESOLVED. Re-validated 2026-06-15:
+`rebar3 new` emits all 6 files, and `rebar3 compile` on the generated library
+verifies dependencies, analyzes applications, compiles `mylib`, and exits 0.
+The remaining documented rebar divergence is GAP-R4, the `{spawn, Cmd}` port
+list-mode encoding gap that leaves the generated LICENSE author blank.
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the
@@ -879,7 +863,7 @@ before ANY rebar3 code is accessible).
 | `binary` | faithful | widespread | No |
 | `calendar` | auto-load | n/a direct | No |
 | `code` | partial/faithful for load path | all | No (root_dir wired) |
-| `compile` | blocked (4 sub-blockers) | rebar3 compile | **Yes (#3)** |
+| `compile` | green for generated `mylib` | rebar3 compile | No |
 | `cover` | auto-load; form-patch blocked | eunit --cover | **Yes (#3)** |
 | `crypto` | partial/faithful | startup | No |
 | `ct` | auto-load; full boot unverified | rebar3 ct | **Untested** |
