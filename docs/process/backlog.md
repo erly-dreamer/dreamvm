@@ -483,9 +483,10 @@ remaining work items.
   ParallelChecker), NOT a missing function. Precompiled Elixir `.beam`
   (e.g. the prod Phoenix acceptance app) runs fine -- only on-the-fly
   `.exs` compilation hits this. Does not affect the acceptance gate
-  (precompiled beams). Scope spot-check whether `dream iex` /
-  `dream mix compile` share the path. Sibling-owned crate; filed from
-  the acceptance lane.
+  (precompiled beams). Re-measure 2026-06-15 CONFIRMED `mix --version`
+  also hits it (mix routes through the same `.exs`/compiler path); `iex`
+  fails differently (hangs -- its own entry above), so it is NOT the same
+  path. Sibling-owned crate; filed from the acceptance lane.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -2078,13 +2079,32 @@ design doc.) Remaining forward work:
   compile (shares the `compile:file` source prereq with typer DT-5 /
   dialyzer DT-2), **DT-CT-5** realistic single-node suite; DT-CT-6
   distributed CT / hooks / cover deferred.
-- **B-EVAL-SCAN (open, minor; `dreamvm-cli`/interp `-eval`).** A `-eval`
-  string mixing single-quoted atoms + nested parens
-  (`ct:run_test([{dir,"suites"},...]), init:stop().`) fails in DREAM's
-  boot-driver `erl_eval:eval_str/1` with `{illegal, string}` from `erl_scan`
-  where C BEAM accepts it verbatim (worked around with a compiled driver +
-  `-run`). Worth a targeted differential on `-eval` scanning of
-  quoted-atom/string-mixed expressions.
+- **`-eval`/`-e` STRING-LITERAL mangling (open, HIGH; `dreamvm-cli`
+  boot-driver arg-forwarding; was filed narrow as "B-EVAL-SCAN").**
+  Re-measure 2026-06-15 (`devtool-usability-2026-06-15.md`) showed this is
+  far broader + more severe than the original CT-specific filing: DREAM's
+  boot-driver mangles plain STRING LITERALS in both `erl -eval` and
+  `elixir -e`. `erl -noshell -eval 'io:format("ok~n"), halt().'` ->
+  `erl_scan {illegal,string}`; `elixir -e 'IO.puts("ok")'` -> `undefined
+  variable "ok"`. Bare/atom forms work (`erlang:display(ok)` /
+  `IO.puts(:ok)`), so it is the `-eval`/`-e` argument-forwarding plumbing
+  in `dreamvm_boot_driver`, NOT boot or the scanner per se -- a quoting/
+  escaping mishandling of the passed expression string. **This breaks
+  `erl -eval 'io:format(...)'`, THE canonical erl invocation, so it is a
+  top compat-binary functional bug (CB-4-adjacent), not minor.** The
+  original CT case (a `-eval` mixing single-quoted atoms + nested parens,
+  worked around with a compiled driver + `-run`) is the same bug. Fix the
+  arg-forwarding/quoting; differential `erl -eval`/`elixir -e` over
+  string-literal + quoted-atom + nested-paren expressions vs C BEAM.
+- **`iex` hangs (open; `dreamvm-cli`/interp interactive Elixir shell).**
+  Re-measure 2026-06-15: `iex` boots (~366 MB steady, no OOM) but never
+  reaches/exits a responsive prompt -- it TIMES OUT even on `--version`
+  and on an `:init.stop()`-via-stdin attempt. NOT an OOM, NOT a perf-floor
+  issue. Distinct from the `ParallelChecker` `.exs` gap (that's the
+  compiler path; this is the interactive read-eval loop / IEx user-shell
+  I/O). Needs a repro: drive `iex` with input + EOF, find where the shell
+  loop wedges (the IEx server's `receive` / group-leader I/O path on the
+  interactive `-user elixir +iex` launch). Blocks `iex` + `iex -S mix`.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
