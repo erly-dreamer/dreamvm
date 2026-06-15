@@ -271,6 +271,12 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_receive_park_test.beam");
 
+// GAP-11: ets:foldl threading a heap-record accumulator through a DEEP
+// pure-Erlang callback call (the `dialyzer_codeserver:ets_dict_to_dict/1`
+// shape). The callback GCs mid-fold; the accumulator must survive.
+static ETS_FOLDL_DEEP_ACC_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_foldl_deep_acc_test.beam");
+
 // ---------------------------------------------------------------------------
 // #135: nested HO BIF stack regression pin.
 // An outer ets:foldl whose closure calls an inner ets:foldl -- exercises the
@@ -1055,6 +1061,9 @@ static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logg
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
 static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
 static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
+// GAP-11: real OTP `dict` -- the `ets:foldl(..,dict:store(..),dict:new(),T)`
+// callback the dialyzer codeserver runs (`ets_dict_to_dict/1`).
+static OTP_DICT_BEAM: &[u8] = include_bytes!("../fixtures/otp/dict.beam");
 static OTP_IO_BEAM: &[u8] = include_bytes!("../fixtures/otp/io.beam");
 static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
 // OTP 27+ json module (pure Erlang; binary pattern matching + unicode).
@@ -1161,6 +1170,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // #54 chunk 7: receive-park inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
+        // GAP-11: ets:foldl deep-callback record-accumulator threading.
+        "ets_foldl_deep_acc_test" => ETS_FOLDL_DEEP_ACC_TEST_BEAM,
         // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
         // v0.6 G1: on_load actual execution fixtures.
@@ -1316,6 +1327,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
+        "otp/dict" => OTP_DICT_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_event" => OTP_GEN_EVENT_BEAM,
@@ -1471,6 +1483,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "error_handler_flag",
         "ets_basic_test",
+        "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "exceptions",
         "factorial",
@@ -1543,6 +1556,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/application",
         "otp/application_controller",
         "otp/code",
+        "otp/dict",
         "otp/error_logger",
         "otp/gen",
         "otp/gen_event",

@@ -70,6 +70,30 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
     leaves the sentinel framed rather than tracking it solely in
     `pending_apply_fun`. Differential (`= 3` vs C BEAM) + failing-first verified
     by `crates/dreamvm/tests/spawned_fun_trapping_tail_call.rs`.
+  - **ETS fold cross-module closure `cur_module` restore -- RESOLVED
+    (GAP-11, 2026-06-15).** The native `ets:foldl/3` / `foldr/3` dispatch
+    arms (both `call_ext` non-tail and `call_ext_last` tail) returned
+    `BifReturn::ApplyFunCall` WITHOUT pushing the caller's module onto
+    `Process.ho_caller_modules`, and `handle_sentinel_with_pending_apply_fun`
+    was gated NOT to restore the caller module for the `EtsFold` continuation
+    -- unlike the lists/maps HO-BIF arms, which push-and-restore. When the
+    fold closure switches modules (the dialyzer codeserver's
+    `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table)`,
+    whose closure body is a `call_ext_only` TAIL call into `dict`), the fold
+    completed with `cur_module` left on the callee (`dict`), then set
+    `ip = resume_ip` (a caller-module offset) and decoded it against `dict` --
+    a `dict` interpreter fault (`RegisterOutOfBounds Y(1)`), surfacing
+    downstream as `{badrecord, ...}` / the atom `ok`. Invisible for
+    same-module closures (`ets_foldl_receive_park_test` never switches
+    `cur_module`); reproduces identically on BOTH flip states (dispatch logic,
+    not GC); fires on the FIRST fold iteration (N=1). Fix: push
+    `ho_caller_modules` at every ETS fold `ApplyFunCall` site (recording the
+    module that owns `resume_ip`) and drop the `EtsFold` special-case so the
+    sentinel handler restores `cur_module` uniformly -- which also keeps
+    `ho_caller_modules` 1:1 with `pending_apply_fun`, the invariant the
+    exception-unwind truncation (`raise_exception`) already assumed.
+    Failing-first + differential vs OTP 29.0.1, green both flip states:
+    `crates/dreamvm-interp/tests/ets_foldl_deep_acc.rs`.
   - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
     intercept (`op_nif_start_bif_intercept`, the local-call arm for a
     `-nifs`-declared function whose MFA resolves to a native BIF) threads

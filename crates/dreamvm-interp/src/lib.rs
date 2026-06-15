@@ -8385,12 +8385,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let resume_ip = pending.resume_ip;
 
-        // The lists/maps HO BIF dispatch arms push the caller's module onto
-        // `ho_caller_modules` (the closure may run cross-module); their resume
-        // must restore it on completion. The ETS fold arm does not push, so its
-        // resume must not pop. Gate the restore on the continuation variant.
-        let restores_caller_module =
-            !matches!(pending.continuation, ApplyFunContinuation::EtsFold { .. });
+        // Every HO-BIF dispatch arm -- lists, maps, AND ETS fold -- pushes the
+        // caller's module onto `ho_caller_modules` at the `ApplyFunCall` site
+        // (the fold closure may run, or tail-call, cross-module: the dialyzer
+        // codeserver's `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end,
+        // dict:new(), T)` switches cur_module to `dict`). So the resume must
+        // always pop+restore it on completion, keeping `ho_caller_modules` 1:1
+        // with `pending_apply_fun` (the exception-unwind truncation relies on
+        // that invariant too). Previously the ETS arm neither pushed nor
+        // restored, which was invisible only for same-module closures and
+        // corrupted `cur_module` (decoding the caller `resume_ip` against the
+        // callee module) for any cross-module fold callback (GAP-11).
 
         let bif_result = match pending.continuation {
             ApplyFunContinuation::MapsUpdateWith3 { pairs, key, idx } => {
@@ -8561,9 +8566,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // HO BIF is done: place result in X[0] and restore the caller's
                 // module (the closure may have run in a different module).
                 self.process.x_regs[0] = result;
-                if restores_caller_module
-                    && let Some(caller_module) = self.process.ho_caller_modules.pop()
-                {
+                if let Some(caller_module) = self.process.ho_caller_modules.pop() {
                     self.cur_module = Arc::clone(&caller_module);
                     self.process.dispatch_module = Some(caller_module);
                 }
@@ -12147,6 +12150,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         Ok(BifReturn::ApplyFunCall { cont }) => {
                                             // setup_closure_entry set self.process.ip = closure entry.
                                             let closure_entry_ip = self.process.ip;
+                                            // Preserve the caller's module for restore on
+                                            // completion. The fold closure may run (or
+                                            // tail-call) cross-module -- the dialyzer
+                                            // codeserver's `ets:foldl(fun({K,V},D) ->
+                                            // dict:store(K,V,D) end, dict:new(), T)` switches
+                                            // `cur_module` to `dict` and never returns through
+                                            // a `return_module`-bearing frame (the closure
+                                            // body is a `call_ext_only` tail call). Without
+                                            // this push (and the symmetric restore in the
+                                            // sentinel handler) the fold completes with
+                                            // `cur_module` still pointing at the callee, so
+                                            // the caller-module `resume_ip` decodes against
+                                            // the wrong instruction stream. Mirrors the
+                                            // lists/maps HO-BIF arms; also keeps
+                                            // `ho_caller_modules` 1:1 with `pending_apply_fun`
+                                            // for the exception-unwind truncation.
+                                            self.process
+                                                .ho_caller_modules
+                                                .push(Arc::clone(&self.cur_module));
                                             return Err(InterpError::ApplyFunRequested {
                                                 closure_entry_ip,
                                                 resume_ip: outer_resume_ip,
@@ -13137,6 +13159,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     // Closure body tail-called ets:foldl;
                                                     // treat the fold like a nested HO BIF
                                                     // and propagate to the outer sentinel.
+                                                    // `resume_ip == closure_entry_ip` is a
+                                                    // cur_module offset, so the caller-module
+                                                    // restore target is the live cur_module.
+                                                    self.process
+                                                        .ho_caller_modules
+                                                        .push(Arc::clone(&self.cur_module));
                                                     return Err(InterpError::ApplyFunRequested {
                                                         closure_entry_ip,
                                                         resume_ip: closure_entry_ip,
@@ -13148,6 +13176,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     // cur_module so the fold closure starts
                                                     // with the correct frame base.
                                                     self.process.y_top = frame.caller_y_top;
+                                                    // The fold's `resume_ip` is the popped
+                                                    // frame's `return_ip`, which is owned by
+                                                    // the frame's `return_module` (or, when
+                                                    // the frame carried no module tag, the
+                                                    // current cur_module). Record that module
+                                                    // on `ho_caller_modules` so the sentinel
+                                                    // handler restores it when the fold
+                                                    // completes -- a cross-module fold closure
+                                                    // (e.g. `dict:store`) otherwise leaves
+                                                    // cur_module on the callee and decodes the
+                                                    // caller `resume_ip` against the wrong
+                                                    // module. Mirrors the non-tail ETS arm and
+                                                    // keeps `ho_caller_modules` 1:1 with
+                                                    // `pending_apply_fun`.
+                                                    let resume_module =
+                                                        frame.return_module.clone().unwrap_or_else(
+                                                            || Arc::clone(&self.cur_module),
+                                                        );
+                                                    self.process
+                                                        .ho_caller_modules
+                                                        .push(resume_module);
                                                     if let Some(cm) = frame.return_module {
                                                         self.cur_module = cm;
                                                     }
@@ -13159,6 +13208,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 }
                                                 None => {
                                                     // Top-level process: no caller frame.
+                                                    // `resume_ip == closure_entry_ip` is a
+                                                    // cur_module offset.
+                                                    self.process
+                                                        .ho_caller_modules
+                                                        .push(Arc::clone(&self.cur_module));
                                                     return Err(InterpError::ApplyFunRequested {
                                                         closure_entry_ip,
                                                         resume_ip: closure_entry_ip,
