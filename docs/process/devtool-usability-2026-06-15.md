@@ -75,11 +75,17 @@ non-issue for the usability floor.
 
 Fails fast (~0.84s, exit 1) right after "Analyzing applications...",
 before "Compiling": `{badfun,"<appdir>"}` raised at
-`rebar_core:do/2` (rebar_core.erl:168). The app dir *string* is being
-applied as a fun -- the `rebar_parallel:pool(fun erlang:apply/2, ...)`
-worker-pool shape in `rebar_compiler_dag:populate_sources/5`. This
-exactly matches the existing GAP-R2 backlog entry (re-confirmed on
-current main). `rebar3 new` works; `compile` is the wall.
+`rebar_core:do/2` (rebar_core.erl:168). Later re-localization in
+`rebar3-empirical-investigation.md` shows the app-dir string is read from
+the fun register of the list-comprehension closure built in
+`rebar_compiler_erl:context/1`; the earlier `fun erlang:apply/2` worker-pool
+hypothesis is closed. This matches the GAP-R2 backlog entry. `rebar3 new`
+works; `compile` is the wall.
+
+2026-06-15 follow-up: a transient earlier failure on the rebar3 escript
+header (`%%! +sbtu +A1`) is closed. DREAM now accepts the glued
+scheduler-bind and async-thread VM flag forms, so `compile` reaches this
+same GAP-R2 failure again.
 
 Observed stack (DIAGNOSTIC=1):
 

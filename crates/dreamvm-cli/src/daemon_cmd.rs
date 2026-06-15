@@ -512,7 +512,7 @@ fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
 fn plus_erlexec_fixed_arity(tok: &str) -> Option<usize> {
     match tok {
         "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs" | "+J" | "+S" | "+SP" | "+SDcpu"
-        | "+SDPcpu" | "+SDio" => Some(1),
+        | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" => Some(1),
         _ if tok.len() == 2
             && matches!(
                 tok.as_bytes()[1],
@@ -665,6 +665,8 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B"
         | "+W" | "+K" | "+stbt" | "+sbt" => Supported,
+        t if is_supported_glued_scheduler_bind_type(t) => Supported,
+        t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_filename_encoding_flag(t) => Supported,
 
         // OTP/erlexec `+` flags recognised by the launcher but not implemented
@@ -708,16 +710,53 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
 }
 
 fn is_unsupported_glued_plus_flag(tok: &str) -> bool {
-    if let Some(rest) = tok.strip_prefix("+sbt") {
-        return !rest.is_empty();
-    }
     if let Some(rest) = tok.strip_prefix("+stbt") {
-        return !rest.is_empty();
+        return !rest.is_empty() && !is_scheduler_bind_type_value(rest);
+    }
+    if let Some(rest) = tok.strip_prefix("+sbt") {
+        return !rest.is_empty() && !is_scheduler_bind_type_value(rest);
     }
 
     ["+P", "+Q", "+S", "+t", "+A", "+e", "+W", "+K"]
         .iter()
         .any(|prefix| tok.starts_with(prefix) && tok.len() > prefix.len())
+}
+
+fn is_supported_glued_scheduler_bind_type(tok: &str) -> bool {
+    tok.strip_prefix("+stbt")
+        .filter(|rest| !rest.is_empty())
+        .or_else(|| tok.strip_prefix("+sbt").filter(|rest| !rest.is_empty()))
+        .is_some_and(is_scheduler_bind_type_value)
+}
+
+fn is_scheduler_bind_type_value(value: &str) -> bool {
+    matches!(
+        value,
+        "u" | "db" | "s" | "ps" | "ts" | "tnnps" | "nnps" | "nnts" | "ns"
+    )
+}
+
+fn is_supported_glued_numeric_vm_flag(tok: &str) -> bool {
+    glued_numeric_vm_flag_value(tok).is_some_and(|(prefix, value)| match prefix {
+        "+P" | "+Q" | "+t" | "+zdbbl" => value.parse::<u64>().is_ok(),
+        "+S" => value
+            .split(':')
+            .next()
+            .is_some_and(|n| n.parse::<u32>().is_ok()),
+        "+A" | "+e" => value.parse::<u32>().is_ok(),
+        _ => false,
+    })
+}
+
+fn glued_numeric_vm_flag_value(tok: &str) -> Option<(&'static str, &str)> {
+    for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
+        if let Some(value) = tok.strip_prefix(prefix)
+            && !value.is_empty()
+        {
+            return Some((prefix, value));
+        }
+    }
+    None
 }
 
 fn is_supported_filename_encoding_flag(tok: &str) -> bool {
@@ -8271,10 +8310,35 @@ mod tests {
     }
 
     #[test]
+    fn compat_support_accepts_rebar3_escript_scheduler_flags() {
+        check_compat_flag_support("escript", &flags(&["+sbtu", "+A1", "-noshell"]))
+            .expect("rebar3 escript header scheduler flags must not raise");
+    }
+
+    #[test]
+    fn compat_support_accepts_glued_numeric_vm_flags() {
+        check_compat_flag_support(
+            "erl",
+            &flags(&["+A0", "+P65536", "+Q1024", "+S1:1", "+t1048576"]),
+        )
+        .expect("valid glued numeric VM flags must not raise");
+    }
+
+    #[test]
+    fn compat_support_split_sbt_consumes_value_positionally() {
+        check_compat_flag_support("erl", &flags(&["+sbt", "-detached", "-noshell"]))
+            .expect("-detached is a +sbt value here, not a flag");
+    }
+
+    #[test]
     fn compat_support_raises_known_glued_plus_forms_we_do_not_parse() {
-        let err = check_compat_flag_support("erl", &flags(&["+A0"]))
-            .expect_err("glued +A values are recognised but not yet parsed");
-        assert_eq!(err.message, "dream: erl: flag '+A0' not yet supported");
+        let err = check_compat_flag_support("erl", &flags(&["+sbtx"]))
+            .expect_err("invalid glued +sbt values remain a recognised gap");
+        assert_eq!(err.message, "dream: erl: flag '+sbtx' not yet supported");
+
+        let err = check_compat_flag_support("erl", &flags(&["+Ax"]))
+            .expect_err("invalid glued +A values remain a recognised gap");
+        assert_eq!(err.message, "dream: erl: flag '+Ax' not yet supported");
     }
 
     /// `configure_init_args` seeds a real filesystem path (or the "dream"
@@ -8977,6 +9041,17 @@ mod tests {
             extract_async_threads(&args, None),
             Some(16),
             "+A 16 must be extracted from erl_flags"
+        );
+    }
+
+    #[test]
+    fn extract_async_threads_reads_glued_plus_a_from_erl_flags() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+A1".to_string()];
+        assert_eq!(
+            extract_async_threads(&args, None),
+            Some(1),
+            "+A1 must be extracted from erl_flags"
         );
     }
 

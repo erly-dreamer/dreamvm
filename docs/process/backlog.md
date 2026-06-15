@@ -1980,13 +1980,17 @@ by the tokio reader delivery instead of wedging -- the same gap `os:cmd/1`,
 `rebar_utils:sh/2`, and CT's `test_server` port watchdog all hit).
 Open blockers:
 - **GAP-R2 (open; `dreamvm-interp` / `dreamvm-process`): `rebar3 compile`
-  -> `{badfun,"<appdir>"}`** from `rebar_compiler:analyze_all/2` ->
-  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
-  erlang:apply/2, ...)` worker pool. SHARPENED (simple cross-process /
-  external-fun shapes pass; needs the full pool shape). Compounded by
-  DREAM's `erlang:raise/3` truncating the rethrown stack (origin frames
-  lost). Re-confirmed 2026-06-15 on current main (`{badfun,"/tmp/.../cmp"}`,
-  exit 1, after "Analyzing applications...").
+  -> `{badfun,"<appdir>"}`** while `rebar_compiler:analyze_all/2` is
+  gathering source contexts. Re-localization in
+  `docs/process/rebar3-empirical-investigation.md` shows the earlier
+  `fun erlang:apply/2` worker-pool and `erlang:raise/3` hypotheses are
+  closed. The current first blocker is the state-dependent
+  `lists:-filter/2-lc$^0/1-0-/2` closure from
+  `rebar_compiler_erl:context/1`, whose fun register reads back as the
+  captured app-dir string under rebar3's deep boot state. Re-confirmed
+  2026-06-15 on current main after accepting the rebar3 escript header
+  flags `+sbtu +A1` (`{badfun,"/tmp/.../mylib"}`, exit 1, after
+  "Analyzing applications...").
 - **GAP-R4 (open; `dreamvm-port`): `{spawn, Cmd}` port data ignores list
   (non-binary) mode.** `open_port({spawn, "echo hi"}, [exit_status])` (no
   `binary` opt) delivers `{P, {data, <<"hi\n">>}}` on DREAM where C BEAM 29.0.1

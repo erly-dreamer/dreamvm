@@ -86,13 +86,11 @@ pinned OTP-29 rebar3 3.25.1
   applications...", then `Uncaught error: {badfun,"/tmp/cmp-dream2"}` (the app
   dir string applied as a fun). DIAGNOSTIC=1 + `rebar3.crashdump` show only the
   re-raise frame (`rebar_core:do/2:168` -> `erlang:raise(error, undef, Stack)`);
-  the inner frames are LOST -- DREAM's `erlang:raise/3` truncates the rethrown
-  stack, hiding the badfun origin. The origin is `rebar_compiler:analyze_all/2`
-  -> `rebar_compiler_dag:populate_sources/5`, which runs work via
-  `rebar_parallel:pool(fun erlang:apply/2, ...)`: a pool of worker processes
-  that `erlang:apply(WorkFun, [])` closures (`fun() -> {new, prepopulate_deps(
-  ..)} end`) received over the coordinator->worker message hops. (`compile_order`
-  short-circuits for a single app, so it is NOT the source.)
+  the later re-localization below refutes `raise/3` truncation and the
+  worker-pool apply hypothesis. The current origin is the
+  `lists:-filter/2-lc$^0/1-0-/2` closure from
+  `rebar_compiler_erl:context/1`: an env-capturing fun reaches the call site
+  with its captured app-dir string in the fun register instead.
 
 ### GAP-R3 (crate `dreamvm-bif-erlang`): reused inflate/deflate stream offset panic [RESOLVED 2026-06-15, slot-2]
 

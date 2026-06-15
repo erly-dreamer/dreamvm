@@ -282,11 +282,12 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u string-literal eval forwarding.** Inline compat argv tokens are now
-escaped when reshaped into vm.args text, preserving literal quotes,
-backslashes, intra-line whitespace, and `#` through the existing parser. The
-`erl -eval 'io:format("ok~n"), halt().'` and `elixir -e 'IO.puts("ok")'`
-probes now match the pinned OTP / Elixir outputs.
+**CB-4u rebar3 escript glued VM flags.** The compat flag preflight and
+`dreamvm-config` VM flag parser now accept OTP's glued numeric and
+scheduler-bind forms such as `+A1`, `+P65536`, `+sbtu`, and `+stbtu`. This
+unblocks the stock rebar3 escript header (`%%! +sbtu +A1`) so
+`rebar3 compile` reaches the documented GAP-R2 `{badfun,"<appdir>"}` wall
+again instead of failing early on an unsupported launcher flag.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

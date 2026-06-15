@@ -161,8 +161,8 @@ impl CliOverrides {
 /// | `+Bc`   | `break_mode`           | (none)                   |
 /// | `+W`    | `driver_warning`       | `w`, `e`, or `i`         |
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
-/// | `+stbt` | `scheduler_bind_type`  | bind-type string         |
-/// | `+sbt`  | `scheduler_bind_type`  | bind-type string         |
+/// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
+/// | `+sbt` / `+sbtX`   | `scheduler_bind_type`  | bind-type string         |
 /// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
 /// | `+fnu*` | `filename_encoding`    | (glued: `u`, `uw`/`ui`/`ue`) |
 /// | `+fna*` | `filename_encoding`    | (glued: `a`, `aw`/`ai`/`ae`) |
@@ -196,6 +196,52 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
         if let Some(enc_arg) = flag.name.strip_prefix("+fn") {
             match FilenameEncoding::parse(enc_arg) {
                 Some(enc) => flags.filename_encoding = Some(enc),
+                None => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
+        if let Some((name, value)) = glued_numeric_flag_arg(&flag.name) {
+            match name {
+                "+P" => match value.parse::<u64>() {
+                    Ok(n) => flags.max_processes = Some(n),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                "+Q" => match value.parse::<u64>() {
+                    Ok(n) => flags.max_ports = Some(n),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                "+S" => {
+                    let n_str = value.split(':').next().unwrap_or(value);
+                    match n_str.parse::<u32>() {
+                        Ok(n) => flags.schedulers = Some(n),
+                        Err(_) => unknown.push(flag.name.clone()),
+                    }
+                }
+                "+t" => match value.parse::<u64>() {
+                    Ok(n) => flags.atom_table_size = Some(n),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                "+A" => match value.parse::<u32>() {
+                    Ok(n) => flags.async_threads = Some(n),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                "+e" => match value.parse::<u32>() {
+                    Ok(n) => flags.max_tables = Some(n),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                "+zdbbl" => match value.parse::<u64>() {
+                    Ok(n) => flags.dist_buf_busy_limit = Some(n * 1024),
+                    Err(_) => unknown.push(flag.name.clone()),
+                },
+                _ => unreachable!("glued numeric helper returned unsupported flag"),
+            }
+            continue;
+        }
+
+        if let Some(bt_arg) = scheduler_bind_type_arg(&flag.name, flag.args.first()) {
+            match SchedulerBindType::parse(bt_arg) {
+                Some(bt) => flags.scheduler_bind_type = Some(bt),
                 None => unknown.push(flag.name.clone()),
             }
             continue;
@@ -260,15 +306,6 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                 Some("false") => flags.kernel_poll = Some(false),
                 _ => unknown.push(flag.name.clone()),
             },
-            // `+stbt` (try -- silently ignores unsupported topology) and `+sbt`
-            // (strict -- errors on unsupported topology). DREAM is no-op for
-            // both (tokio owns thread placement); we parse and store the bind
-            // type for `erlang:system_info(scheduler_bind_type)` readback.
-            // OTP reference: `erl_cpu_topology.c:erts_init_scheduler_bind_type_string`.
-            "+stbt" | "+sbt" => match flag.args.first().and_then(|s| SchedulerBindType::parse(s)) {
-                Some(bt) => flags.scheduler_bind_type = Some(bt),
-                None => unknown.push(flag.name.clone()),
-            },
             // Other `+` flags that OTP passes through to the emulator
             // (+R, +T, +M*, +n, +i, +SP, +SDcpu/SDio, +IOt, +IOp,
             // +B with trailing arg, +Di, +J, etc.).  Accept-and-ignore so a
@@ -278,6 +315,29 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
     }
 
     (flags, unknown)
+}
+
+fn glued_numeric_flag_arg(name: &str) -> Option<(&'static str, &str)> {
+    for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
+        if let Some(value) = name.strip_prefix(prefix)
+            && !value.is_empty()
+        {
+            return Some((prefix, value));
+        }
+    }
+    None
+}
+
+fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> Option<&'a str> {
+    if name == "+sbt" || name == "+stbt" {
+        return first_arg.map(String::as_str);
+    }
+    name.strip_prefix("+stbt")
+        .filter(|suffix| !suffix.is_empty())
+        .or_else(|| {
+            name.strip_prefix("+sbt")
+                .filter(|suffix| !suffix.is_empty())
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +565,22 @@ mod tests {
     }
 
     #[test]
+    fn glued_plus_a_sets_async_threads() {
+        let args = parse("+A1\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.async_threads, Some(1));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn glued_plus_p_sets_max_processes() {
+        let args = parse("+P65536\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.max_processes, Some(65_536));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
     fn plus_e_sets_max_tables() {
         let args = parse("+e 2048\n");
         let (flags, unknown) = parse_vm_flags(&args);
@@ -677,6 +753,32 @@ mod tests {
             Some(SchedulerBindType::ProcessorSpread)
         );
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn glued_plus_sbt_unbound_sets_bind_type() {
+        use crate::SchedulerBindType;
+        let args = parse("+sbtu\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, Some(SchedulerBindType::Unbound));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn glued_plus_stbt_unbound_sets_bind_type() {
+        use crate::SchedulerBindType;
+        let args = parse("+stbtu\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, Some(SchedulerBindType::Unbound));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn glued_plus_sbt_invalid_value_pushes_to_unknown() {
+        let args = parse("+sbtx\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, None);
+        assert!(unknown.contains(&"+sbtx".to_string()));
     }
 
     #[test]

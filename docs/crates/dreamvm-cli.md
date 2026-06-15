@@ -413,15 +413,16 @@ surface is still future work.
 
   | Flag       | Meaning                      | Wired today?                  |
   |------------|------------------------------|-------------------------------|
-  | `+P <N>`   | Max processes                | Yes. Wires `ProcessTable::set_max_processes`. |
-  | `+Q <N>`   | Max ports                    | Logged; port table cap not yet exposed. |
-  | `+S <N>`   | Scheduler count              | Yes. `vm_flags.schedulers` -> `config.scheduler.scheduler_count` -> the non-distributed serve path's N-thread `SchedulerSet` (`drive_scheduler_until_signal`). Default 1. See **Multi-scheduler serving** below. |
-  | `+t <N>`   | Atom table size              | Yes. Wired pre-boot via `extract_atom_table_size` + `AtomTable::new(cap)`. |
-  | `+e <N>`   | Max ETS tables               | Yes. Wires `EtsRegistry::set_max_tables`. |
-  | `+A <N>`   | Async pool size              | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
-  | `+zdbbl <N>` | Dist buffer busy limit     | Yes. Wires `set_dist_buf_busy_limit`. |
+  | `+P <N>` / `+P<N>` | Max processes        | Yes. Wires `ProcessTable::set_max_processes`. |
+  | `+Q <N>` / `+Q<N>` | Max ports            | Logged; port table cap not yet exposed. |
+  | `+S <N>` / `+S<N>` | Scheduler count      | Yes. `vm_flags.schedulers` -> `config.scheduler.scheduler_count` -> the non-distributed serve path's N-thread `SchedulerSet` (`drive_scheduler_until_signal`). Default 1. See **Multi-scheduler serving** below. |
+  | `+t <N>` / `+t<N>` | Atom table size      | Yes. Wired pre-boot via `extract_atom_table_size` + `AtomTable::new(cap)`. |
+  | `+e <N>` / `+e<N>` | Max ETS tables       | Yes. Wires `EtsRegistry::set_max_tables`. |
+  | `+A <N>` / `+A<N>` | Async pool size      | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
+  | `+zdbbl <N>` / `+zdbbl<N>` | Dist buffer busy limit | Yes. Wires `set_dist_buf_busy_limit`. |
   | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Logged; handler fixed at v0.5. |
   | `+W w/e/i` | Driver warning mode          | Logged; port layer not wired. |
+  | `+sbt <Type>` / `+sbt<Type>` / `+stbt <Type>` / `+stbt<Type>` | Scheduler bind type | Parsed for readback; CPU affinity remains host-runtime owned. |
 
   **Multi-scheduler serving (`+S > 1`, ADR 0014).** The non-distributed
   serve path (`drive_scheduler_until_signal`) builds an N-thread
