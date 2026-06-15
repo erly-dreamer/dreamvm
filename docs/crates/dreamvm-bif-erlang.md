@@ -2794,3 +2794,66 @@ pre-fix, e.g. 100000 truncated to 20496):
   stream in 64-byte pieces through `safeInflate`, proving the chunked path
   still reassembles correctly (it was already correct; this guards against
   regression).
+
+## GAP-R3: reused inflate/deflate stream cumulative-offset fix (`src/zlib_mod.rs`)
+
+After GAP-R1, `rebar3 new` reached a *different* fault in the same inflate
+path: a panic `range start index N out of range for slice of length M`
+(surfaced as `error:rust_panic`). `prim_zip` (the zip-archive reader) feeds
+ONE `zlib` inflate stream MULTIPLE `inflate/2` chunks -- one per archive
+member -- WITHOUT an intervening `inflateReset`.
+
+**Root cause.** `flate2`'s `Decompress::total_in` / `Compress::total_in` are
+*cumulative over the codec's whole lifetime*, not per-call (the `zlib.h`
+`z_stream.total_in` contract). `decompress_with_dec` computed the per-call
+input offset directly from `dec.total_in()`. On the 2nd `inflate/2` call the
+cumulative counter already covered the 1st call's input, so `offset` (e.g.
+32768) indexed into the 2nd call's shorter `input` slice (e.g. 16384) ->
+`&input[offset..]` panicked. The same cumulative-offset bug existed in the
+deflate helpers `compress_all_with_enc` and `compress_sync_flush`.
+
+**Fix (cumulative -> delta).** Each helper now captures
+`consumed_before_call = {dec,enc}.total_in() as usize` at entry and indexes
+this call's `input` by the DELTA `{dec,enc}.total_in() as usize -
+consumed_before_call`. The codec's cumulative counters keep advancing across
+calls (the streaming contract is preserved); only the per-call slice index is
+made relative to the input passed to *this* call. The GAP-R1 flush-loop fix is
+untouched.
+
+**Deflate `sync`/`full` flush routing (companion fix).** Validating the
+deflate analog surfaced a second, genuine BEAM-compat divergence in the same
+helpers: `bif_zlib_deflate_3` routed `FlushKind::Sync | Full` through
+`compress_all_with_enc`, which uses `FlushCompress::Finish` -- that *closes*
+the stream on every sync. OTP `zlib:deflate(Z, Data, sync)` emits a sync
+marker but keeps the stream OPEN, so successive sync chunks concatenate into
+ONE inflatable stream. DREAM's broken routing produced a multi-stream
+concatenation that a single raw `inflate` truncated after the first marker.
+Fixed by routing `Sync | Full` to `compress_sync_flush` (which uses
+`FlushCompress::Sync`), matching OTP. Verified by an OTP-side round-trip in
+the oracle generator.
+
+**Differential proof** (OTP 29.0.1 oracles, real `zlib:` path, no mocks):
+
+- `reused_inflate_stream_matches_otp_no_offset_panic`
+  (`tests/oracles/zlib_inflate_reuse.txt`) -- two reused-stream shapes on one
+  `inflateInit2(-15)` stream: (1) SPLIT, one raw-deflate member fed in two
+  `inflate/2` halves (the exact panic trigger -- cumulative offset exceeds the
+  2nd half's length), asserting the reassembled output == the OTP whole
+  member; (2) MEMBERS, multiple complete members fed with no reset, asserting
+  DREAM matches OTP exactly (OTP returns the 1st member then EMPTY `[]` on the
+  finished stream -- the literal `prim_zip` shape). Red-before-green confirmed:
+  the SPLIT call panicked `range start index 22 out of range for slice of
+  length 19` pre-fix.
+- `reused_deflate_stream_matches_otp_no_offset_panic`
+  (`tests/oracles/zlib_deflate_reuse.txt`) -- a reused `Compress` encoder fed
+  two `sync` chunks then `finish`; DREAM deflates through the shared encoder,
+  inflates the result back (raw `inflateInit2(-15)`), and asserts byte-for-byte
+  == the OTP-verified concatenated input. Failed pre-routing-fix (recovered
+  only the first chunk).
+
+**End-to-end status.** With GAP-R3 fixed, `dream escript rebar3 new lib mylib`
+no longer panics in `zlib`; the zip-template archive read proceeds past the
+inflate path. `rebar3 new` now advances to a *separate*, non-zlib runtime
+blocker (`run queue drained while boot driver still alive`, a boot-driver /
+scheduler liveness issue involving a Port -- owned by the interp/sched tier,
+not this crate). The GAP-R3 zlib panic is closed.

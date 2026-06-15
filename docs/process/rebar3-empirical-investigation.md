@@ -28,7 +28,7 @@ GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
 | Command | C BEAM | DREAM | Gap |
 | ------- | ------ | ----- | --- |
 | `rebar3 version` | `rebar 3.25.1 ...` exit 0 | identical, exit 0, ~2.7s | none (perf cliff much improved: ~90s->~12s->~2.7s as dispatch work landed) |
-| `rebar3 new lib mylib` | 6 files, exit 0 | PANIC `range start index 32768 out of range for slice of length 16384` (`zlib_mod.rs:1379`); rebar3 catches the isolated `error:rust_panic`, "Uncaught error in rebar_core", no files | **GAP-R3** (GAP-R1 `bad_crc` is RESOLVED -- the truncation is gone; a *new* panic in the same inflate path now blocks it) |
+| `rebar3 new lib mylib` | 6 files, exit 0 | (GAP-R3 RESOLVED 2026-06-15) no longer panics in zlib; advances past the template-archive inflate to a NEW non-zlib blocker `run queue drained while boot driver still alive` (exit 3), no files yet | GAP-R1 + **GAP-R3** RESOLVED; remaining blocker is a boot-driver/scheduler liveness fault (interp/sched tier), to be filed separately |
 | `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,"<appdir>"}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** (still present after GAP-R1 fix) |
 
 ## Re-validation 2026-06-15 (post-GAP-R1 fix; slot-4)
@@ -61,7 +61,7 @@ pinned OTP-29 rebar3 3.25.1
   ..)} end`) received over the coordinator->worker message hops. (`compile_order`
   short-circuits for a single app, so it is NOT the source.)
 
-### GAP-R3 (NEW 2026-06-15, slot-4; crate `dreamvm-bif-erlang`): reused inflate/deflate stream offset panic
+### GAP-R3 (crate `dreamvm-bif-erlang`): reused inflate/deflate stream offset panic [RESOLVED 2026-06-15, slot-2]
 
 **`zlib:inflate/2` (and `zlib:deflate/2`) on a REUSED stream panics:
 `range start index N out of range for slice of length M`.** Fed two chunks to
@@ -106,6 +106,32 @@ index by the DELTA: `offset = dec.total_in() as usize - consumed_before_call;`.
 The GAP-R1 flush-loop fix (break on codec progress, not input exhaustion) stays
 correct; this only corrects the per-call offset on a reused stream.
 
+**RESOLVED 2026-06-15 (slot-2).** Applied the cumulative -> delta fix to all
+three helpers. Validating the deflate analog surfaced a *companion*
+BEAM-compat divergence: `bif_zlib_deflate_3` routed `sync`/`full` flush through
+`compress_all_with_enc` (which uses `FlushCompress::Finish` and CLOSES the
+stream every sync); OTP `deflate(Z, Data, sync)` keeps the stream open so
+successive sync chunks form ONE inflatable stream. Re-routed `Sync | Full` to
+`compress_sync_flush` (`FlushCompress::Sync`) to match OTP. Differential proof
+(red-before-green, OTP 29.0.1 oracles, real `zlib:` path):
+`zlib_mod::tests::reused_inflate_stream_matches_otp_no_offset_panic`
+(`tests/oracles/zlib_inflate_reuse.txt`, SPLIT + MEMBERS shapes) and
+`reused_deflate_stream_matches_otp_no_offset_panic`
+(`tests/oracles/zlib_deflate_reuse.txt`). The SPLIT inflate call panicked
+`range start index 22 out of range for slice of length 19` pre-fix; passes
+after. `cargo test -p dreamvm-bif-erlang` green both default and
+`--features dreamvm-term/unsafe-arena`; GAP-R1 boundary tests still green.
+
+**rebar3 new e2e (post-GAP-R3, 2026-06-15).** `dream escript rebar3 new lib
+mylib` no longer panics in `zlib` -- the zip-template archive read proceeds
+past the inflate path. It now advances to a NEW, non-zlib blocker:
+`error: ... run queue drained while boot driver still alive` (exit 3), a
+boot-driver / scheduler liveness fault involving a `#Port<0.1>` (the live-proc
+dump shows a Port `{data, ...}`/`closed` message pair). This is interp/sched
+tier, NOT `dreamvm-bif-erlang`. So `rebar3 new` does NOT yet produce its 6
+files, but GAP-R3 (the zlib offset panic) is fully closed; the remaining
+blocker is a separate GAP to be filed for the interp/sched owner.
+
 - **GAP-R1: `zlib:inflate/2,3` truncates at ~4096 B. [RESOLVED]**
   `dreamvm-bif-erlang::zlib_mod::decompress_with_dec` broke the inflate
   loop on `offset >= input.len()` (all input consumed) but `flate2`'s
@@ -149,13 +175,15 @@ correct; this only corrects the per-call offset on a reused stream.
   frames C BEAM would carry. Both are sibling-owned (`dreamvm-interp` /
   `dreamvm-process` fun resolution + `erlang:raise/3` stack preservation).
 
-GAP-R1 is RESOLVED in `dreamvm-bif-erlang` (the inflate flush-loop fix above).
-Re-validated end-to-end 2026-06-15 (slot-4): the `bad_crc` truncation is gone,
-but `rebar3 new` is re-blocked by **GAP-R3** (reused-stream inflate offset
-panic, same crate -- fix recipe above) and `rebar3 compile` still hits
-**GAP-R2** (sharpened above). Both R2 and R3 are FILED for their sibling owners.
-Next: land GAP-R3's three-line offset fix (unblocks `rebar3 new` template
-reading end-to-end), then chase GAP-R2's parallel-pool fun resolution.
+GAP-R1 and GAP-R3 are both RESOLVED in `dreamvm-bif-erlang` (the inflate
+flush-loop fix + the cumulative->delta offset fix + the deflate sync-flush
+routing fix, all above). Re-validated 2026-06-15 (slot-2): `rebar3 new` no
+longer panics in `zlib` and advances past the zip-template inflate; it now hits
+a NEW non-zlib blocker (`run queue drained while boot driver still alive`,
+interp/sched tier) so it does not yet emit its 6 files. `rebar3 compile` still
+hits **GAP-R2** (sharpened above). Next: file the boot-driver/scheduler
+liveness GAP surfaced by `rebar3 new`, then chase GAP-R2's parallel-pool fun
+resolution.
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the

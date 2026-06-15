@@ -2182,14 +2182,23 @@ empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
 
 State (re-validated 2026-06-15, slot-4, OTP-29 rebar3 3.25.1, both VMs):
 - `rebar3 version` -- green, byte-identical, exit 0.
-- `rebar3 new lib mylib` -- **GAP-R1 RESOLVED** (`bad_crc` gone; inflate
-  no longer truncates) but re-blocked by **GAP-R3** (NEW): a reused
-  `zlib` inflate stream (prim_zip multi-member read) panics in
-  `zlib_mod::decompress_with_dec` -- per-call offset uses cumulative
-  `dec.total_in()`, so `&input[offset..]` overruns on the 2nd chunk.
-  Same cumulative-offset bug in the deflate helpers. Crate
-  `dreamvm-bif-erlang`; minimal differential repro + three-line fix
-  recipe in the investigation doc. FILED.
+- `rebar3 new lib mylib` -- **GAP-R1 + GAP-R3 RESOLVED** (slot-2,
+  2026-06-15). GAP-R3: the reused-`zlib`-stream offset panic
+  (`zlib_mod::decompress_with_dec` indexed `&input[offset..]` by the
+  cumulative `dec.total_in()`, overrunning the 2nd chunk's slice) fixed by
+  capturing a per-call baseline and indexing by the DELTA; same fix applied
+  to the deflate helpers `compress_all_with_enc` / `compress_sync_flush`. A
+  companion BEAM-compat divergence was fixed alongside: `deflate(Z,_,sync)`
+  was routed through the `Finish` path (closing the stream every sync); now
+  routed to `compress_sync_flush` (`FlushCompress::Sync`) to keep the stream
+  open per OTP. Differential proof (OTP 29.0.1 oracles, red-before-green):
+  `reused_inflate_stream_matches_otp_no_offset_panic` +
+  `reused_deflate_stream_matches_otp_no_offset_panic`. `rebar3 new` no longer
+  panics in zlib and advances past the template-archive inflate; it now hits
+  a NEW non-zlib blocker (`run queue drained while boot driver still alive`,
+  exit 3 -- a boot-driver/scheduler liveness fault involving a Port,
+  interp/sched tier) so it does not yet emit its 6 files. That residual
+  blocker is to be FILED for the interp/sched owner.
 - `rebar3 compile` (premade project) -- still **GAP-R2**:
   `{badfun,"<appdir>"}` from `rebar_compiler:analyze_all/2` ->
   `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
@@ -2199,7 +2208,8 @@ State (re-validated 2026-06-15, slot-4, OTP-29 rebar3 3.25.1, both VMs):
   lost). Sibling-owned (`dreamvm-interp` / `dreamvm-process`). FILED.
 
 Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff. Next:
-land GAP-R3's offset fix (unblocks `rebar3 new` end-to-end), then GAP-R2.
+file the boot-driver/scheduler liveness blocker surfaced by `rebar3 new`
+(interp/sched tier), then GAP-R2.
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the

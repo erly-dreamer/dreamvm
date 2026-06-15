@@ -663,10 +663,19 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
                         Ok(Term::binary(Vec::new()))
                     }
                     FlushKind::Sync | FlushKind::Full => {
+                        // `sync`/`full` flush must keep the stream OPEN (OTP
+                        // `zlib:deflate(Z, Data, sync)` emits a sync marker but
+                        // does NOT close the stream, so successive sync chunks
+                        // concatenate into ONE inflatable stream). Routing this
+                        // through `compress_all_with_enc` (which uses
+                        // `FlushCompress::Finish`) closed the stream on every
+                        // sync, yielding a broken multi-stream concatenation
+                        // that a single raw `inflate` truncated after the first
+                        // marker. `compress_sync_flush` uses `FlushCompress::Sync`
+                        // and so preserves stream continuity. Verified against
+                        // OTP 29.0.1 (`tests/oracles/zlib_deflate_reuse.txt`).
                         let full_input = std::mem::take(&mut ds.pending);
-                        let mode = ds.mode;
-                        let level = ds.level;
-                        let out = compress_all_with_enc(&mut ds.enc, &full_input, mode, level)?;
+                        let out = compress_sync_flush(&mut ds.enc, &full_input)?;
                         Ok(binary_term(out))
                     }
                 }
@@ -1279,6 +1288,13 @@ fn compress_all_with_enc(
         ZlibMode::Zlib | ZlibMode::Raw => {
             let chunk = 4096.max(input.len() * 2);
             let mut out = Vec::with_capacity(chunk);
+            // `Compress::total_in` is cumulative over the encoder's lifetime,
+            // not per-call. On a REUSED encoder (one `deflate_init` then
+            // multiple `deflate/2` calls) the per-call offset must index this
+            // call's `input` by the DELTA since entry, not by the cumulative
+            // total (which would exceed `input.len()` and panic). Mirrors the
+            // inflate fix in `decompress_with_dec`.
+            let consumed_before_call = enc.total_in() as usize;
             let mut offset = 0usize;
             loop {
                 // Ensure enough spare capacity for the next call.
@@ -1288,7 +1304,7 @@ fn compress_all_with_enc(
                 let status = enc
                     .compress_vec(&input[offset..], &mut out, FlushCompress::Finish)
                     .map_err(|_| badarg())?;
-                offset = enc.total_in() as usize;
+                offset = enc.total_in() as usize - consumed_before_call;
                 if status == Status::StreamEnd {
                     break;
                 }
@@ -1315,6 +1331,11 @@ fn compress_all_with_enc(
 fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exception> {
     let chunk = 4096.max(input.len() * 2);
     let mut out = Vec::with_capacity(chunk);
+    // `Compress::total_in` is cumulative; index this call's `input` by the
+    // delta since entry (see `compress_all_with_enc` for the reused-stream
+    // rationale). The `offset >= input.len()` break guard below is now a
+    // per-call comparison (delta vs this call's input length), as intended.
+    let consumed_before_call = enc.total_in() as usize;
     let mut offset = 0usize;
     loop {
         if out.capacity() - out.len() < chunk {
@@ -1323,7 +1344,7 @@ fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exce
         let status = enc
             .compress_vec(&input[offset..], &mut out, FlushCompress::Sync)
             .map_err(|_| badarg())?;
-        offset = enc.total_in() as usize;
+        offset = enc.total_in() as usize - consumed_before_call;
         if status == Status::StreamEnd {
             break;
         }
@@ -1368,6 +1389,16 @@ fn decompress_with_dec(
         ZlibMode::Zlib | ZlibMode::Raw => {
             let chunk = 4096.max(input.len() * 4);
             let mut out = Vec::with_capacity(chunk);
+            // `Decompress::total_in` is cumulative over the codec's whole
+            // lifetime, not per-call. On a REUSED stream (one `inflate_init`
+            // then multiple `inflate/2` calls feeding separate compressed
+            // chunks, as `prim_zip` does for multi-member archives), the
+            // cumulative counter already covers earlier calls' input, so the
+            // per-call offset must be measured RELATIVE to this call's `input`
+            // -- the delta since entry -- not from the cumulative total (which
+            // would index past `input.len()` and panic). The codec's counters
+            // keep advancing across calls; only our slice index is per-call.
+            let consumed_before_call = dec.total_in() as usize;
             let mut offset = 0usize;
             loop {
                 if out.capacity() - out.len() < chunk {
@@ -1385,7 +1416,7 @@ fn decompress_with_dec(
                             data_error()
                         }
                     })?;
-                offset = dec.total_in() as usize;
+                offset = dec.total_in() as usize - consumed_before_call;
                 if status == Status::StreamEnd {
                     break;
                 }
@@ -2305,5 +2336,203 @@ mod tests {
 
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// Parse a `<key> <hex>` oracle file into key -> raw-byte pairs (preserving
+    /// order, since the MEMBERS shape repeats `member_in`/`member_out`).
+    fn parse_hex_oracle(raw: &str) -> Vec<(String, Vec<u8>)> {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let mut it = l.split_whitespace();
+                let key = it.next().expect("oracle key").to_string();
+                let hex = it.next().unwrap_or("");
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+                    .collect();
+                (key, bytes)
+            })
+            .collect()
+    }
+
+    /// GAP-R3: a REUSED `zlib` inflate stream (one `inflateInit`, multiple
+    /// `inflate/2` calls on the SAME stream, NO `inflateReset` between) must NOT
+    /// panic and must match OTP byte-for-byte. This is the `prim_zip`
+    /// multi-member archive shape that `rebar3 new` exercises.
+    ///
+    /// Two sub-shapes, both from a real OTP 29.0.1 oracle
+    /// (`tests/oracles/zlib_inflate_reuse.txt`):
+    ///
+    /// 1. SPLIT -- one raw-deflate member fed in two `inflate/2` halves. On the
+    ///    2nd call the decoder's CUMULATIVE `total_in` (e.g. 32768) exceeds the
+    ///    2nd chunk's `input.len()` (e.g. 16384). Pre-fix `&input[offset..]`
+    ///    panicked `range start index N out of range for slice of length M`
+    ///    (`zlib_mod.rs:1379`). The reassembled output must equal OTP's whole
+    ///    decompressed member.
+    /// 2. MEMBERS -- multiple complete raw-deflate members fed in sequence with
+    ///    no reset. OTP returns the first member on the first call and EMPTY
+    ///    (`[]`) on subsequent calls to the now-finished stream (verified in the
+    ///    oracle). DREAM must do the same and never panic on the cumulative
+    ///    offset.
+    ///
+    /// zlib streaming contract: `inflate`'s `total_in`/`total_out` are
+    /// cumulative over the codec's lifetime (`zlib.h` `z_stream.total_in`);
+    /// the per-call slice index must therefore be the per-call DELTA, not the
+    /// cumulative total.
+    #[test]
+    fn reused_inflate_stream_matches_otp_no_offset_panic() {
+        let oracle = parse_hex_oracle(include_str!("../tests/oracles/zlib_inflate_reuse.txt"));
+        let get = |k: &str| {
+            oracle
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("oracle missing {k}"))
+        };
+
+        // --- SPLIT shape: one member, two inflate/2 halves, one reused stream.
+        let split_a = get("split_in_a");
+        let split_b = get("split_in_b");
+        let split_out = get("split_out");
+
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_2_inner(z.clone(), int_term(-15)).unwrap();
+        let o1 = bif_zlib_inflate_2_inner(z.clone(), Term::binary(split_a)).unwrap();
+        // Pre-fix THIS call panicked: cumulative total_in indexed into the 2nd
+        // chunk's shorter slice.
+        let o2 = bif_zlib_inflate_2_inner(z.clone(), Term::binary(split_b)).unwrap();
+        bif_zlib_inflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+
+        let mut reassembled = Vec::new();
+        for part in [&o1, &o2] {
+            match part.view() {
+                ReprView::Binary(b) => reassembled.extend_from_slice(b),
+                _ => panic!("expected binary, got {part:?}"),
+            }
+        }
+        assert_eq!(
+            reassembled, split_out,
+            "reused-stream split inflate != OTP original"
+        );
+
+        // --- MEMBERS shape: multiple complete members, one reused stream.
+        let members: Vec<(Vec<u8>, Vec<u8>)> = {
+            let ins: Vec<&Vec<u8>> = oracle
+                .iter()
+                .filter(|(k, _)| k == "member_in")
+                .map(|(_, v)| v)
+                .collect();
+            let outs: Vec<&Vec<u8>> = oracle
+                .iter()
+                .filter(|(k, _)| k == "member_out")
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(ins.len(), outs.len(), "member_in/out count mismatch");
+            assert!(ins.len() >= 2, "need >=2 members to exercise the reuse bug");
+            ins.into_iter()
+                .cloned()
+                .zip(outs.into_iter().cloned())
+                .collect()
+        };
+
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_2_inner(z.clone(), int_term(-15)).unwrap();
+        for (i, (comp, expected)) in members.iter().enumerate() {
+            // The 2nd+ calls carry a cumulative total_in past this member's
+            // length -- the exact prim_zip panic trigger pre-fix.
+            let out = bif_zlib_inflate_2_inner(z.clone(), Term::binary(comp.clone())).unwrap();
+            match out.view() {
+                ReprView::Binary(b) => assert_eq!(
+                    b,
+                    expected.as_slice(),
+                    "member {i}: reused-stream inflate != OTP ({} vs {} bytes)",
+                    b.len(),
+                    expected.len()
+                ),
+                _ => panic!("member {i}: expected binary, got {out:?}"),
+            }
+        }
+        bif_zlib_inflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// GAP-R3 deflate analog: a REUSED `Compress` encoder (one `deflateInit`,
+    /// multiple `deflate/2` calls with `sync` flush, then `finish`) must NOT
+    /// panic on the cumulative `total_in` offset and must round-trip. Each
+    /// `sync`/`finish` re-enters `compress_all_with_enc` on the same encoder, so
+    /// the 2nd chunk's per-call offset is the cumulative total minus this call's
+    /// baseline -- not the raw cumulative total (which would exceed the chunk's
+    /// `input.len()` and panic).
+    ///
+    /// Differential: the OTP oracle's `expected` is the concatenated original
+    /// input; the OTP-side round-trip is verified at oracle-generation time. We
+    /// deflate the two chunks through DREAM's reused encoder, inflate the result
+    /// back (raw `inflateInit(-15)`), and assert == the OTP `expected`.
+    #[test]
+    fn reused_deflate_stream_matches_otp_no_offset_panic() {
+        let oracle = parse_hex_oracle(include_str!("../tests/oracles/zlib_deflate_reuse.txt"));
+        let get = |k: &str| {
+            oracle
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("oracle missing {k}"))
+        };
+        let in_a = get("in_a");
+        let in_b = get("in_b");
+        let expected = get("expected");
+
+        let default_atom = atom_term("default");
+        let deflated_atom = atom_term("deflated");
+        let sync_atom = atom_term("sync");
+        let finish_atom = atom_term("finish");
+
+        // Raw deflate stream, -15 window bits, reused across two sync chunks.
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_deflate_init_6_inner(
+            z.clone(),
+            default_atom,
+            deflated_atom,
+            int_term(-15),
+            int_term(8),
+            atom_term("default"),
+        )
+        .unwrap();
+
+        let mut compressed = Vec::new();
+        // Pre-fix the 2nd `sync` deflate panicked on the cumulative offset.
+        for (chunk, flush) in [(in_a, sync_atom.clone()), (in_b, sync_atom)] {
+            let part = bif_zlib_deflate_3_inner(z.clone(), Term::binary(chunk), flush).unwrap();
+            if let ReprView::Binary(b) = part.view() {
+                compressed.extend_from_slice(b);
+            }
+        }
+        let tail =
+            bif_zlib_deflate_3_inner(z.clone(), Term::binary(Vec::new()), finish_atom).unwrap();
+        if let ReprView::Binary(b) = tail.view() {
+            compressed.extend_from_slice(b);
+        }
+        bif_zlib_deflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+
+        // Inflate back and assert byte-for-byte against the OTP-verified input.
+        let zi = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_2_inner(zi.clone(), int_term(-15)).unwrap();
+        let back = bif_zlib_inflate_2_inner(zi.clone(), Term::binary(compressed)).unwrap();
+        bif_zlib_inflate_end_inner(zi.clone()).unwrap();
+        bif_zlib_close_inner(zi).unwrap();
+
+        match back.view() {
+            ReprView::Binary(b) => assert_eq!(
+                b,
+                expected.as_slice(),
+                "reused-encoder deflate round-trip != OTP input ({} vs {} bytes)",
+                b.len(),
+                expected.len()
+            ),
+            _ => panic!("expected binary, got {back:?}"),
+        }
     }
 }
