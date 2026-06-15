@@ -37,9 +37,39 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
     clears it, and returns `Ok(x_regs[0])` -- terminating with the trap result.
     The one-shot is checked once per slot entry, never in the hot loop. Covered
     by `crates/dreamvm/tests/top_level_trapping_tail_call.rs` (real
-    `prim_file:sync/1` fixture, failing-first verified). Still fail-fast: the
-    `APPLY_FUN_RETURN_SENTINEL` sentinel-frame edge (a closure body trapping
-    under `apply_fun`) -- a genuinely different shape not on the top-level path.
+    `prim_file:sync/1` fixture, failing-first verified). The spawned-fun shape
+    (`spawn(fun() -> io:format(...) end)`, the B-CT-TRAP report) reduces to THIS
+    case: `erlang:spawn/1` decomposes the closure into a `SpawnIntent::Mfa`
+    (`dreamvm-bif-erlang::bif_spawn_opt_2`), so the child runs the closure's
+    generated function as an ordinary MFA with an empty call stack -- the same
+    `trap_terminating_top_level` arm. Pinned by
+    `crates/dreamvm/tests/spawned_fun_trapping_tail_call.rs` (drives the spawned
+    CHILD to a `normal` exit through `spawn_monitor`).
+  - **HO-BIF callback trapping tail-call -- RESOLVED (B-CT-TRAP follow-on).**
+    A native higher-order BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) returns
+    `BifReturn::ApplyFunCall` and runs the closure body on its own preemptible
+    slot, tracking the fold/map continuation in `Process.pending_apply_fun`
+    (NOT a frame on the call stack). When the callback traps a blocking-I/O BIF,
+    it resumes at `ip+1` with the body's own frame already unwound, so the
+    closure's terminal `return` / tail-BIF-pop reaches the EMPTY-call-stack arm
+    while the continuation still lives in `pending_apply_fun`. Pre-fix the
+    `None` arms `Halt`ed the process after the FIRST trapping element,
+    abandoning the rest of the fold -- `ets:foldl/3` over 3 rows with a trapping
+    callback returned `1` where **C BEAM returns `3`** (a silent BEAM-compat
+    divergence for any HO callback that traps). The fix funnels every
+    empty-stack / sentinel-on-stack terminal through `return_terminal`:
+    `pending_apply_fun` non-empty -> resume the HO continuation
+    (`handle_sentinel_with_pending_apply_fun`); empty -> `Halt` a genuine
+    top-level return. `trap_terminating_top_level` arms the
+    `resume_via_sentinel_return` one-shot (not `terminate_on_resume`) when a
+    continuation is pending, and the matching slot-entry one-shot runs
+    `tail_return_step` -> `return_terminal` on wake. The
+    `APPLY_FUN_RETURN_SENTINEL`-on-the-call-stack edge
+    (`trap_terminating_sentinel`, re-pushing the sentinel for the wake) is
+    handled symmetrically -- defensive for the closure-invocation path that
+    leaves the sentinel framed rather than tracking it solely in
+    `pending_apply_fun`. Differential (`= 3` vs C BEAM) + failing-first verified
+    by `crates/dreamvm/tests/spawned_fun_trapping_tail_call.rs`.
   - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
     intercept (`op_nif_start_bif_intercept`, the local-call arm for a
     `-nifs`-declared function whose MFA resolves to a native BIF) threads
@@ -52,9 +82,11 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
     `nif_intercept_trap_unsupported` exception -- a latent VM-crash for any
     async NIF-intercepted BIF reached via a local call (`prim_tty:read_nif/3`
     had this shape before its 2026-06-11 sync-read reshape). The bare
-    top-level tail-call edge fails fast with
-    `nif_intercept_trap_from_top_level_tail_call`, same rationale as the
-    `CallExtOnly` case above.
+    top-level / sentinel-frame tail-call edges now route through
+    `trap_terminating_top_level` / `trap_terminating_sentinel` like the
+    `CallExtOnly` case above, so a NIF-intercepted trapping BIF tail-called
+    under `apply_fun` or at the process top level parks + resumes instead of
+    raising the synthetic exception.
 - **Reduction charging (K3).** The BIF-dispatch sites now charge the BIF's
   declared `cost` (policy-scaled, the `#[bif]`-macro formula) -- previously a
   direct-dispatch BIF cost only its `CallExt` opcode's 1 reduction. The ETS

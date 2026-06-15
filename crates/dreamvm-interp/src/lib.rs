@@ -1704,6 +1704,30 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// loop is untouched.
     pub terminate_on_resume: bool,
 
+    /// One-shot: on the next slot entry perform the
+    /// [`APPLY_FUN_RETURN_SENTINEL`] return path with `x_regs[0]` as the closure
+    /// result (B-CT-TRAP).
+    ///
+    /// Set when a trapping BIF is tail-called as the LAST expression of a
+    /// CLOSURE body whose return frame is the `APPLY_FUN_RETURN_SENTINEL` barrier
+    /// -- a spawned fun / `apply(F, [])` / native-HO-BIF closure
+    /// (`lists:filtermap`, `ets:foldl`, ...) whose body ends in a trapping
+    /// `call_ext_only`. There is no real caller frame to resume into, only the
+    /// sentinel. The trapping arm leaves the sentinel ON the call stack, parks
+    /// with `InterpError::Trapped`, and arms this flag; `resume_completed_traps`
+    /// writes the future's result into `x_regs[0]` and re-enters
+    /// `Dispatcher::run`, which observes the flag at slot entry and runs
+    /// `tail_return_step` (the sentinel arm). That routes the result to the
+    /// correct terminal: a top-level closure (`pending_apply_fun` empty) HALTs
+    /// the process with the result (the process exits `normal` with the BIF's
+    /// value -- exactly as OTP runs a spawned `fun() -> io:format(...) end`); a
+    /// native-HO-BIF closure (`pending_apply_fun` non-empty) resumes the HO
+    /// continuation with the result, continuing the iteration.
+    ///
+    /// One-shot (cleared on the slot that consumes it). Checked at slot entry
+    /// only -- the hot dispatch loop is untouched.
+    pub resume_via_sentinel_return: bool,
+
     /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
     /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
@@ -4999,6 +5023,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fr_regs: Vec::new(),
             failed_autoload: None,
             terminate_on_resume: false,
+            resume_via_sentinel_return: false,
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
             caught_stacktrace: Term::nil(),
@@ -6856,9 +6881,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // with Err). Route it through `raise_exception` so catch/try frames are
         // consulted before the exception propagates to the scheduler.
         if let Some(exc) = self.process.exception.take() {
-            // An Err-resolved trap clears any armed top-level terminate one-shot:
-            // the exception propagates instead of a normal termination.
+            // An Err-resolved trap clears any armed top-level terminate /
+            // sentinel-return one-shot: the exception propagates (through the
+            // APPLY_FUN_RETURN_SENTINEL barrier, which `raise_exception` honours)
+            // instead of a normal termination or sentinel return.
             self.process.terminate_on_resume = false;
+            self.process.resume_via_sentinel_return = false;
             let cur = &*self.cur_module;
             match raise_exception(self.process, cur, exc) {
                 Ok((handler_ip, handler_mod)) => {
@@ -6881,6 +6909,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.terminate_on_resume {
             self.process.terminate_on_resume = false;
             return Ok(self.process.x_regs[0].clone());
+        }
+        // Sentinel / HO-continuation trapping-tail-call resume (one-shot). A
+        // trapping BIF tail-called as the last expression of a closure body run
+        // by a native HO BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) parked
+        // with this flag armed -- either with the `APPLY_FUN_RETURN_SENTINEL`
+        // re-pushed on the call stack (`trap_terminating_sentinel`) or with an
+        // empty call stack and the continuation still in `pending_apply_fun`
+        // (`trap_terminating_top_level`'s HO-callback variant). The scheduler has
+        // now written the resolved trap result into `x_regs[0]`; run
+        // `tail_return_step`, which (via `return_terminal`) routes the result to
+        // the correct terminal -- HALT (top-level closure, no pending
+        // continuation) or HO-continuation resume (native HO BIF). It may switch
+        // `cur_module`/`ip`, so run it before the loop-local `module_arc` is
+        // cloned below. Checked once per slot entry, never in the hot loop.
+        if self.process.resume_via_sentinel_return {
+            self.process.resume_via_sentinel_return = false;
+            match self.tail_return_step()? {
+                DispatchStep::Continue => {
+                    // HO continuation resumed (next closure entry or outer
+                    // resume_ip set): fall through into the dispatch loop.
+                }
+                other => return self.finalize_step(other),
+            }
         }
         // Hold the active module's `Arc` in a loop-local, detached from the
         // `&mut self` borrow that `dispatch_instr` needs. This is the A1
@@ -7161,26 +7212,113 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// never actually dispatched -- the slot-entry one-shot returns before the
     /// loop runs -- but a valid in-range IP keeps the scheduler's bookkeeping
     /// (trace hooks, `ip`-reading diagnostics) well-defined on the resume slot.
+    ///
+    /// HO-BIF-callback variant (`pending_apply_fun` non-empty): the empty call
+    /// stack does NOT mean a top-level process return -- it means a native
+    /// higher-order BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) ran the closure
+    /// body on its own slot and the body's frame has already unwound, while the
+    /// fold/map continuation still lives in `pending_apply_fun`. Terminating the
+    /// process here would abandon the rest of the fold (the C-BEAM-divergent
+    /// "returns after the first trapping element" bug). Instead arm the
+    /// `resume_via_sentinel_return` one-shot so the wake runs `tail_return_step`
+    /// -> `return_terminal` -> `handle_sentinel_with_pending_apply_fun`, threading
+    /// the BIF's result back into the iteration.
     fn trap_terminating_top_level(
         &mut self,
         future: dreamvm_process::TrapFuture,
     ) -> Result<DispatchStep, InterpError> {
-        self.process.terminate_on_resume = true;
+        if self.process.pending_apply_fun.is_empty() {
+            self.process.terminate_on_resume = true;
+        } else {
+            self.process.resume_via_sentinel_return = true;
+        }
         Err(InterpError::Trapped {
             resume_ip: self.process.ip,
             future: DebugFuture(future),
         })
     }
 
+    /// Trap from a trapping BIF tail-called as the LAST expression of a closure
+    /// body whose return frame is the [`APPLY_FUN_RETURN_SENTINEL`] barrier --
+    /// the spawned-fun / `apply(F, [])` shape (B-CT-TRAP).
+    ///
+    /// A Common Test testcase runs as a spawned fun; its body tail-calls into
+    /// `io:format/_`, which traps. The closure entry (`setup_closure_entry`)
+    /// pushed the sentinel as the *only* frame, so a tail-BIF trap finds the
+    /// sentinel on top with no real caller frame to resume into. Previously this
+    /// raised `UnsupportedInstruction { "trap_from_top_level_tail_call" }` ->
+    /// scheduler panic.
+    ///
+    /// On a normal return such a closure runs `tail_return_step`'s sentinel arm,
+    /// which routes the result to the correct terminal: a TOP-LEVEL closure
+    /// (`pending_apply_fun` empty -- spawned fun / `apply(F, [])`) HALTs the
+    /// process with `x_regs[0]`; a native-HO-BIF closure (`pending_apply_fun`
+    /// non-empty -- `lists:filtermap`, `ets:foldl`, ...) resumes the HO
+    /// continuation via `handle_sentinel_with_pending_apply_fun`. A trap must
+    /// reach that same terminal once the BIF completes, so this re-pushes the
+    /// sentinel `frame` the caller popped, arms the `resume_via_sentinel_return`
+    /// one-shot, and parks with `InterpError::Trapped`. On wake
+    /// `resume_completed_traps` writes the future's result into `x_regs[0]` and
+    /// the next slot entry runs `tail_return_step` on the restored sentinel --
+    /// the io_request round-trip completes and the closure finishes exactly as
+    /// OTP runs it (a spawned `fun() -> io:format(...) end` exits `normal`; a
+    /// `lists:filtermap` callback's io is threaded back into the fold).
+    ///
+    /// Mirrors [`Self::trap_terminating_top_level`] (the EMPTY-call-stack entry-
+    /// MFA shape) but for the sentinel frame: same park-and-one-shot mechanism,
+    /// routed through the sentinel return rather than a bare process exit.
+    fn trap_terminating_sentinel(
+        &mut self,
+        frame: ReturnFrame,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<DispatchStep, InterpError> {
+        // Restore the sentinel the caller popped: the slot-entry one-shot runs
+        // `tail_return_step`, which pops + interprets it on wake.
+        self.process.call_stack.push(frame);
+        self.process.resume_via_sentinel_return = true;
+        Err(InterpError::Trapped {
+            resume_ip: self.process.ip,
+            future: DebugFuture(future),
+        })
+    }
+
+    /// The terminal step when a return / tail-return unwinds with NO real caller
+    /// frame left on the call stack.
+    ///
+    /// Two cases, distinguished by `pending_apply_fun`:
+    ///
+    /// - **HO-BIF closure body finished (`pending_apply_fun` non-empty).** A
+    ///   native higher-order BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) parked
+    ///   the process with a fold/map continuation and ran the closure body on its
+    ///   own preemptible slot. The closure's `APPLY_FUN_RETURN_SENTINEL` frame
+    ///   is normally on top of the call stack at the body's return, but a
+    ///   trap+resume INSIDE the body (a blocking-I/O BIF like `prim_file:sync`)
+    ///   resumes at `ip+1` with the body's own frame already unwound, leaving the
+    ///   call stack EMPTY while the continuation still lives in
+    ///   `pending_apply_fun`. Routing X[0] (the closure result) through
+    ///   `handle_sentinel_with_pending_apply_fun` resumes the iteration -- the
+    ///   exact same terminal the on-stack-sentinel arms reach. Without this, the
+    ///   `None` arm would `Halt` the process after the FIRST trapping element,
+    ///   abandoning the rest of the fold (DREAM returned `1` where C BEAM returns
+    ///   the full count -- a BEAM-compat divergence for any HO callback that
+    ///   tail-or-non-tail-traps).
+    ///
+    /// - **True top-level return (`pending_apply_fun` empty).** The process's
+    ///   entry function returned with no caller: `Halt` with X[0] as the exit
+    ///   value (OTP process-exit semantics).
+    fn return_terminal(&mut self) -> Result<DispatchStep, InterpError> {
+        if !self.process.pending_apply_fun.is_empty() {
+            let closure_result = self.process.x_regs[0].clone();
+            return self.handle_sentinel_with_pending_apply_fun(closure_result);
+        }
+        Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))
+    }
+
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    if !self.process.pending_apply_fun.is_empty() {
-                        let closure_result = self.process.x_regs[0].clone();
-                        return self.handle_sentinel_with_pending_apply_fun(closure_result);
-                    }
-                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                    return self.return_terminal();
                 }
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
@@ -7199,7 +7337,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(DispatchStep::Continue)
             }
-            None => Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
+            None => self.return_terminal(),
         }
     }
 
@@ -7923,11 +8061,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // returns `InterpError::Trapped { resume_ip }`.
                 match self.process.call_stack.pop() {
                     Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
-                        std::mem::drop(future);
-                        Err(InterpError::UnsupportedInstruction {
-                            opcode: 0,
-                            name: "nif_intercept_trap_from_top_level_tail_call",
-                        })
+                        // Closure body (spawned fun / apply) whose final action
+                        // is a local call to a `-nifs`-declared trapping BIF.
+                        // Same top-level-termination shape as the CallExtOnly arm.
+                        self.trap_terminating_sentinel(frame, future)
                     }
                     Some(frame) => {
                         self.process.y_top = frame.caller_y_top;
@@ -7940,13 +8077,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             future: DebugFuture(future),
                         })
                     }
-                    None => {
-                        std::mem::drop(future);
-                        Err(InterpError::UnsupportedInstruction {
-                            opcode: 0,
-                            name: "nif_intercept_trap_from_top_level_tail_call",
-                        })
-                    }
+                    None => self.trap_terminating_top_level(future),
                 }
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
@@ -8088,15 +8219,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    // `apply_fun` barrier: closure body finished.
-                    if !self.process.pending_apply_fun.is_empty() {
-                        // (#54 chunk 4+5) A HO BIF parked the process with a
-                        // continuation. Resume the HO BIF with the closure result.
-                        let closure_result = self.process.x_regs[0].clone();
-                        return self.handle_sentinel_with_pending_apply_fun(closure_result);
-                    }
-                    // No pending continuation: old-style apply_fun_inner recursion path.
-                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                    // `apply_fun` barrier: closure body finished. Route through
+                    // `return_terminal` (resume the HO continuation if pending,
+                    // else Halt) -- the same terminal the trap+resume empty-stack
+                    // path reaches.
+                    return self.return_terminal();
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
                 // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
@@ -8197,7 +8324,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             }
-            None => return Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
+            None => return self.return_terminal(),
         };
         Ok(DispatchStep::Continue)
     }
@@ -10400,15 +10527,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                if !self.process.pending_apply_fun.is_empty() {
-                                    let closure_result = self.process.x_regs[0].clone();
-                                    return Some(
-                                        self.handle_sentinel_with_pending_apply_fun(closure_result),
-                                    );
-                                }
-                                return Some(Ok(DispatchStep::Halt(
-                                    self.process.x_regs[0].clone(),
-                                )));
+                                return Some(self.return_terminal());
                             }
                             self.process.y_top = frame.caller_y_top;
                             self.process.ip = frame.return_ip;
@@ -10417,7 +10536,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }
                             Some(Ok(DispatchStep::Continue))
                         }
-                        None => Some(Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))),
+                        None => Some(self.return_terminal()),
                     }
                 }
                 Ok(BifReturn::Trap(future)) => {
@@ -10431,10 +10550,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     match self.process.call_stack.pop() {
                         Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
-                            Some(Err(InterpError::UnsupportedInstruction {
-                                opcode: 0,
-                                name: "trap_from_top_level_tail_call",
-                            }))
+                            Some(self.trap_terminating_sentinel(frame, future))
                         }
                         Some(frame) => {
                             self.process.y_top = frame.caller_y_top;
@@ -10447,10 +10563,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 future: DebugFuture(future),
                             }))
                         }
-                        None => Some(Err(InterpError::UnsupportedInstruction {
-                            opcode: 0,
-                            name: "trap_from_top_level_tail_call",
-                        })),
+                        None => Some(self.trap_terminating_top_level(future)),
                     }
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
@@ -12550,18 +12663,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Some(frame) => {
                                     // apply_fun barrier: a closure body whose
                                     // final action is a tail BIF call pops the
-                                    // sentinel here -> return the result to
-                                    // apply_fun, never load the sentinel IP.
+                                    // sentinel here -> route the result to the
+                                    // terminal (HO continuation resume or Halt),
+                                    // never load the sentinel IP.
                                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                        if !self.process.pending_apply_fun.is_empty() {
-                                            let closure_result = self.process.x_regs[0].clone();
-                                            return self.handle_sentinel_with_pending_apply_fun(
-                                                closure_result,
-                                            );
-                                        }
-                                        return Ok(DispatchStep::Halt(
-                                            self.process.x_regs[0].clone(),
-                                        ));
+                                        return self.return_terminal();
                                     }
                                     tracing::trace!(
                                         target: "dreamvm_interp::tail_return",
@@ -12584,7 +12690,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 }
                                 None => {
-                                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                                    return self.return_terminal();
                                 }
                             }
                         }
@@ -12593,10 +12699,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // Same sentinel / empty-stack edge cases as the Term arm above.
                             match self.process.call_stack.pop() {
                                 Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        opcode: 0,
-                                        name: "trap_from_top_level_tail_call",
-                                    });
+                                    // Closure body (spawned fun / `apply(F, [])`)
+                                    // tail-calling a trapping BIF. Park + arm the
+                                    // terminate one-shot so the io_request round-
+                                    // trip completes and the fun exits `normal`.
+                                    return self.trap_terminating_sentinel(frame, future);
                                 }
                                 Some(frame) => {
                                     self.process.y_top = frame.caller_y_top;
@@ -12743,10 +12850,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         Some(frame)
                                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
                                         {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                opcode: 0,
-                                                name: "trap_from_top_level_tail_call",
-                                            });
+                                            // Closure body (spawned fun / apply)
+                                            // tail-calling a trapping process-BIF.
+                                            return self.trap_terminating_sentinel(frame, future);
                                         }
                                         Some(frame) => {
                                             self.process.y_top = frame.caller_y_top;
@@ -12760,10 +12866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             });
                                         }
                                         None => {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                opcode: 0,
-                                                name: "trap_from_top_level_tail_call",
-                                            });
+                                            return self.trap_terminating_top_level(future);
                                         }
                                     }
                                 }

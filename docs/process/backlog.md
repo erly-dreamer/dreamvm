@@ -700,24 +700,15 @@ byte-identical values.
   single-node `register_name`/`whereis_name` round-trips (see
   `dreamvm-sched/tests/global_smoke.rs`). Remaining blockers for full
   single-node smoke: Chain A AC proper boot needed for auto-start
-  through kernel supervisor. **Multi-node convergence nodeup Info-shape
-  mismatch RESOLVED** -- the nodeup/nodedown drain now emits the
-  map-shaped Info `{nodeup, Node, #{connection_id => CId, node_type =>
-  visible}}` to MAP-option `monitor_nodes` subscribers (which OTP 29's
-  `global_name_server` uses) while keeping the legacy proplist for
-  LIST-option subscribers. `monitor_nodes/2` option parsing distinguishes
-  the two forms via OTP's `list => true` marker; the per-peer
-  `connection_id` is threaded from the node coordinator through
-  `DistEvent::NodeUp`. global's `handle_info({nodeup, Node,
-  #{connection_id := CId}}, ...)` clause now matches, unblocking the
-  cross-node registry sync. Shape proven by failing-first unit tests in
-  `dreamvm-sched` (`apply_node_up_map_subscriber_gets_map_info`) and
-  `dreamvm-bif-erlang` (`monitor_nodes_tuple_form_tracks_map_vs_list_shape`).
-  End-to-end 2-node `register_name`/`whereis_name` convergence not yet
-  exercised in-test (still gated on Chain A AC auto-start of the global
-  supervisor tree); the shape fix removes the protocol-level blocker.
-  Also needs `erlang:system_info(creation)` system_info key (backlogged
-  separately under BIF surface gap-fill).
+  through kernel supervisor. **Multi-node convergence is BROKEN by the
+  nodeup Info-shape mismatch** -- DREAM emits the legacy proplist
+  `{nodeup, Node, [{node_type, visible}]}` but OTP 29's
+  `global_name_server` requires the map Info `#{connection_id := CId}`,
+  so global rejects every nodeup as "unexpected" and the cross-node
+  registry never syncs. Full root cause, deterministic repro, OTP
+  differential, and fix location filed under §7 *Cluster ops smoke ->
+  Sweep results*. Also needs `erlang:system_info(creation)` system_info
+  key (backlogged separately under BIF surface gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -2087,30 +2078,8 @@ WORKING (validated live against real daemons):
   on a remote node via RPC, distributed-app placement / failover /
   takeover. GREEN (R5b/R6).
 
-GAP RESOLVED (was: **OTP `global` multi-node registry never converges
-(nodeup Info-shape mismatch)**). FIX LANDED -- the nodeup/nodedown
-drain now distinguishes MAP-option subscribers from legacy LIST-option
-subscribers and emits the map-shaped Info `{nodeup, Node,
-#{connection_id => CId, node_type => visible}}` (symmetric for
-nodedown) that OTP 29's `global_name_server` requires, so global's
-`handle_info({nodeup, Node, #{connection_id := CId}}, ...)` clause now
-matches. Implementation: `monitor_nodes/2` option parsing in
-`dreamvm-bif-erlang/src/process.rs` reads OTP's `list => true` marker
-to set a new `monitor_nodes_with_map_info_count` process flag; the
-per-peer `connection_id` is threaded from the node coordinator
-(`dreamvm-node`) through `DistEvent::NodeUp` into both delivery paths
-(`dreamvm-sched/src/run_loop/helpers.rs::apply_nodeup_to_subscribers`
-+ the `dreamvm-distribution/src/router.rs::deliver_nodeup` legacy
-single-peer path). Failing-first shape proofs:
-`apply_node_up_map_subscriber_gets_map_info` (sched) and
-`monitor_nodes_tuple_form_tracks_map_vs_list_shape` (bif-erlang). The
-stale `process.rs` comment claiming the proplist "is enough for global"
-is corrected. End-to-end 2-node `register_name`/`whereis_name`
-convergence is still gated on Chain A AC auto-starting the global
-supervisor tree (separate item), but the protocol-level blocker is
-gone. Original diagnosis retained below for history.
-
-OTP's `global_name_server` (kernel
+GAP FILED -- **OTP `global` multi-node registry never converges
+(nodeup Info-shape mismatch).** OTP's `global_name_server` (kernel
 11.0.1, `global.erl:800`) subscribes with
 `net_kernel:monitor_nodes(true, #{connection_id => true})` and its
 `handle_info` nodeup clauses (`global.erl:1427,1433`) require EITHER
@@ -2167,80 +2136,11 @@ as `AppStatusArgs` already does. Low risk; operator-ergonomics only.
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Static BIF
-cliff map + the historical cliff arc (5/9 closed: set_primary_archive,
-file:consult, compile:file/2, beam_lib:chunks, phash/2, run_aux) in
-`docs/process/rebar3-empirical-investigation.md`. The launcher
-(`dream escript <rebar3>`) is faithful -- no `dreamvm-cli` gap.
-
-**EMPIRICAL RE-RUN (2026-06-14, OTP 29.0.1, the bundled OTP-29 rebar3
-3.25.1 escript run on both VMs):**
-
-- `rebar3 version` -- **GREEN, byte-exact.** `rebar 3.25.1 on
-  Erlang/OTP 29 Erts 17.0.1`, exit 0, ~2.7s wall (down from the ~12s /
-  ~90s in the historical doc -- the dispatch/ReturnFrame perf work
-  landed since). Matches C BEAM.
-- `rebar3 new lib mylib` -- **BLOCKED by GAP-R1 (zlib inflate
-  truncation).** C BEAM writes 6 files (exit 0); DREAM raises
-  `{"rebar/ebin/rebar.app",{"rebar/ebin/rebar.app",bad_crc}}` from the
-  `new` provider (`rebar_core:do/2`). The `new` provider reads its
-  templates out of the escript archive via OTP `zip:foldl` /
-  `prim_zip` -> `zlib:inflate/2` (raw, window `-?MAX_WBITS`), unlike
-  `version` which used `erl_prim_loader:read_file/1`.
-- `rebar3 compile` (run on a C-BEAM-pre-generated `mylib`, to step past
-  GAP-R1) -- gets impressively far (Found top-level apps, install_deps,
-  lock, compile provider, hooks all GREEN) then **BLOCKED by GAP-R2**:
-  `{badfun,"<appdir>"}` raised in `rebar_compiler:analyze_all/2`
-  ("Analyzing applications..." phase), before any `erlc` runs.
-
-So: **rebar3 does NOT yet compile a project on DREAM.** Roadmap is two
-runtime-crate gaps (both FILED below; neither is a `dreamvm-cli` item):
-
-- **GAP-R1 -- `zlib:inflate/2,3` truncates output at the first output
-  buffer boundary (~4096 B). Crate: `dreamvm-bif-erlang`,
-  `src/zlib_mod.rs::decompress_with_dec`.** The loop breaks on
-  `status == BufError || offset >= input.len()` (line ~1376). But
-  `flate2::Decompress::decompress_vec` only fills the spare capacity of
-  `out` and returns `Status::Ok` (not `StreamEnd`) when `out` fills
-  while input is exhausted -- zlib still has buffered output to flush.
-  Breaking on `offset >= input.len()` truncates at the first chunk
-  (`chunk = 4096.max(input.len()*4)`). Minimal differential repro
-  (escript, identical on both VMs except the result): raw
-  deflate/inflate roundtrip of 5400 bytes -- C BEAM inflates 5400 B
-  (`match=true`); DREAM inflates only **4096 B** (`match=false`). The
-  existing `streaming_deflate_inflate_roundtrip` test uses a 19-byte
-  input, below the 4096 threshold -- a "passes while broken" gap.
-  `crc32` is NOT implicated (both VMs agree on the original-data CRC).
-  FIX (failing-first, ~2 lines): loop until `status == StreamEnd`,
-  growing `out` each iteration; do NOT break solely because input is
-  consumed -- only `BufError` *with no output progress AND no input
-  remaining* is a genuine stall. Add a >4096-byte inflate roundtrip
-  test (the historical "cliff 9 / zlib gap / `safeInflate`" entry is
-  this same family; `safeInflate`'s chunked contract is separate and
-  was not re-verified this run). Unblocks `rebar3 new` and every
-  archive-template path.
-- **GAP-R2 -- `rebar3 compile` raises `{badfun,<appdir>}` in
-  `rebar_compiler:analyze_all/2`.** Likely crate: `dreamvm-interp` /
-  `dreamvm-bif-erlang` (fun / external-fun resolution in the
-  DAG-analysis path; the app dir string flows into a site that calls it
-  as a fun). Repro: `dream escript <rebar3> compile` in a pre-built
-  `rebar3 new lib mylib` project (generate it under C BEAM to bypass
-  GAP-R1); fails after "Analyzing applications..." with stack
-  `[{rebar_core,do,2,...line 168},{rebar3,run_aux,2},...]` and payload
-  `{badfun,"<absolute appdir>"}`. digraph + ordinary `fun` apply work
-  in isolation (probed), so it is specific to `rebar_compiler`'s
-  analyze path (`gather_contexts` / `rebar_compiler_dag` prune /
-  propagate_stamps / compile_order). Needs a finer interp error trace
-  to pin the inner frame; not reproduced by a minimal digraph+fun
-  program. Blocks `compile`, and downstream `eunit`/`ct`/`release`.
-
-REMAINING (forward-looking, unchanged from the historical doc, gated
-behind R1+R2): `open_port use_stdio` for `rebar_utils:sh` (compile
-shell-out -- doc says wired but not re-verified this run since R2 fires
-first), interactive `rebar3 shell` REPL (io_server), inets/httpc for
-online hex dep fetch (network may be sandbox-unavailable; use
-`REBAR_OFFLINE=1`), zip *compressed-create* mode for `release`.
-Trigger: fix GAP-R1 (zlib inflate, ~2-line + test) -> re-run `rebar3
-new` + `compile`; then GAP-R2.
+cliff map landed (`docs/process/rebar3-empirical-investigation.md`).
+Hard blocker on all commands: `file:consult/1` for `rebar.config`
+(needs Chain A `file_server_2`). Use `REBAR_OFFLINE=1` for initial
+testing post-Chain A.
+Trigger: after Chain A `file_server_2` lands.
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
@@ -2387,16 +2287,15 @@ C BEAM and run both ways:
   framework server tree** -- `ct_util_server`, `ct_event`,
   `ct_config_server`, `ct_default_gl`, `ct_logs`, `test_server_io`,
   `cth_log_redirect`, the two `file_io_server` log fds -- before
-  deadlocking at what was the *next* blocker, **B-CT-GL** (now RESOLVED).
-  B-CT-GL was the boot-MFA process's group leader being self, not `user`,
-  so the first `io:format` in CT's spawned runner tree posted an
-  `io_request` to a process that is not an io server and never replied
-  (compounded by `dreamvm_user_io` replying to the ref tag rather than
-  the caller pid, so even with GL fixed the reply was dropped). The
-  previously-named "B-RUN-DRAIN" wedge IS this deadlock's symptom on the
-  CT path. Both halves are now fixed (see **B-CT-GL** below); the
-  remaining CT gate is **B-CT-TRAP** (top-level tail-call BIF trap,
-  `dreamvm-interp`).
+  deadlocking at the *next* blocker, **B-CT-GL** (the boot-MFA process's
+  group leader is self, not `user`, so the first `io:format` in CT's
+  spawned runner tree posts an `io_request` to a process that is not an
+  io server and never gets a reply). The previously-named "B-RUN-DRAIN"
+  wedge IS this deadlock's symptom on the CT path: once every CT process
+  is parked waiting on an io reply that never arrives, the run queue
+  drains and the boot executor reports "run queue drained while boot
+  driver still alive". See **B-CT-GL** below. This is the current CT
+  gate.
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
@@ -2454,48 +2353,7 @@ C BEAM and run both ways:
   which now exists, so the prior `badarg` is gone. (Repro:
   `dream erl -noshell -pa <d> -run <mod> go` where `<mod>` flattens those
   two formats; both match the C BEAM oracle.)
-- **B-CT-GL (RESOLVED 2026-06-14 cont'd; crate: `dreamvm-sched`
-  boot_executor + `dreamvm-sched` `dreamvm_user_io` io-server fixture).
-  Also closes B-RUN-DRAIN (its CT-path symptom).** Two distinct bugs
-  had to be fixed for a boot-process io tree to work end-to-end:
-  **(1) boot-MFA group leader was self, not `user`.** Fixed in
-  `boot_executor.rs::BootExecutor::run`: after spawning the
-  `dreamvm_boot_driver` process, resolve `whereis(user)` and set the
-  driver's `group_leader` to it (the daemon brings the kernel io tree up
-  via `register_kernel_io_processes` *before* dispatching `-run`/`-s`, so
-  `user` is registered by then). When `user` is not yet registered --
-  notably the `dreamvm_user_io:ensure_kernel_io` bring-up boot itself --
-  the GL is left unset so the self-fallback (-> stdout fast path) holds.
-  New helper `resolve_user_io_server`. **(2) `dreamvm_user_io.erl`
-  replied to the wrong target.** Its `reply/2` sent
-  `ReplyAs ! {io_reply, ReplyAs, Reply}` to the *ref* tag; DREAM routes a
-  ref-target send through the alias table (where the io-reply ref is not
-  registered, since `io:format`'s trap registers it under the caller's
-  `io_reply_waiters`), so the reply was silently dropped and the caller's
-  io trap never resolved -- the tree wedged even with GL inheritance
-  correct. Fixed to `From ! {io_reply, ReplyAs, Reply}` (the caller pid),
-  matching OTP `group:io_reply/3` (`From ! {io_reply,ReplyAs,Reply}`,
-  `lib/kernel/src/group.erl:690`); `ProcessTable::send_with_token`
-  intercepts the `{io_reply, Ref, _}` addressed to that pid and fills the
-  trap slot. Fixture `dreamvm_user_io.beam` recompiled from the updated
-  source against the `mise.toml` OTP. **OTP-verified oracle:** under
-  C BEAM the `-run`/`-s` boot-MFA process's `group_leader()` IS
-  `whereis(user)` with `{registered_name, user}`. **Failing-first proof
-  + regression:** `boot_executor.rs` tests
-  `boot_process_group_leader_is_user` (GL == `whereis(user)`),
-  `boot_process_child_io_format_does_not_wedge_under_user_gl` (a boot
-  child's `io:format` reaches `user` and returns), and
-  `kernel_io_bring_up_boot_succeeds_with_no_user_yet` (the `None`-branch:
-  the bring-up boot runs before `user` exists). All three fail with the
-  fix(es) disabled, pass with them on, in both flip states. **Verified
-  on the real binary:** `dream daemon -- -noshell -pa <d> -run gltest go`
-  where `go/0` spawns a child that `io:format`s then signals the parent
-  prints both child + parent output and exits 0 (previously wedged).
-  *Residual:* a child whose `io:format` is in **tail position**
-  (`CallExtOnly`) still panics on **B-CT-TRAP** (below, `dreamvm-interp`,
-  separate lane) -- the GL/io-reply path is correct, the interp
-  tail-call-trap gap is orthogonal.
-- **B-CT-GL (historical detail, RESOLVED above; crate: `dreamvm-sched`
+- **B-CT-GL (NEW, the current CT gate; crate: `dreamvm-sched`
   boot_executor + `dreamvm-process` spawn-GL fallback / interp `user`
   registration).** The process that runs the boot MFA (`-s`/`-run`, and
   the `ct_run:script_start` chain underneath the launcher) has its
@@ -2531,24 +2389,38 @@ C BEAM and run both ways:
   where the MFA `spawn`s a child that calls `io:format` -- the child's
   io deadlocks (its GL is the non-io-server boot process). A trivial
   `gltest:go/0` reproduces it without any of CT.
-- **B-CT-TRAP (NEW, secondary; crate: `dreamvm-interp`).** When a
-  top-level **tail-call** BIF that needs to trap is hit at the top of a
-  process with no return frame (e.g. a spawned `fun` whose body ends in
-  `io:format(...)` as a `CallExtOnly`, which traps for the io_request
-  round-trip), the interp raises
-  `UnsupportedInstruction { opcode: 0, name: "trap_from_top_level_tail_call" }`
-  and the scheduler turns it into a `PANIC` (catch-all at
-  `dreamvm-sched/src/run_loop/mod.rs:2593`). Already documented by
-  `crates/dreamvm/tests/top_level_trapping_tail_call.rs`. This surfaces
-  on the CT runner path too (testcase bodies tail-call into io). With
-  B-CT-GL now RESOLVED, this is the **sole remaining CT gate** -- the io
-  *deadlock* is gone (boot GL is `user` and the io-reply reaches the
-  caller), but a tail-call io trap still panics. **Confirmed live
-  (2026-06-14 cont'd):** `dream daemon -- -noshell -pa <d> -run gltest go`
-  where `go/0` spawns a child whose body ends in `io:format(...)` (tail
-  position) panics `trap_from_top_level_tail_call`; the same child with a
-  non-tail `io:format` (followed by `Parent ! done`) prints and exits 0.
-  Source: `crates/dreamvm-interp/src/lib.rs:10436,10452,12598,12748,12765`.
+- **B-CT-TRAP (RESOLVED; crate: `dreamvm-interp`).** A top-level
+  tail-call trapping BIF with no return frame (a spawned `fun` whose
+  body ends in `io:format(...)`) previously raised
+  `UnsupportedInstruction { name: "trap_from_top_level_tail_call" }`
+  -> scheduler `PANIC`. Reducing the real shapes against the dispatcher
+  found TWO cases. (1) **Spawned fun (empty stack):** `spawn(Fun)`
+  decomposes the closure into a `SpawnIntent::Mfa`
+  (`dreamvm-bif-erlang::bif_spawn_opt_2`), so the child runs the
+  closure's generated function as an ordinary MFA with an empty call
+  stack -- already covered by the entry-MFA `trap_terminating_top_level`
+  fix (`top_level_trapping_tail_call.rs`). Now pinned for the `spawn`
+  path by `spawned_fun_trapping_tail_call.rs::go/1` (drives the spawned
+  CHILD to a `normal` exit). (2) **HO-BIF callback (reachable
+  divergence):** a trapping BIF inside an `ets:foldl/3` / `lists:*` HO
+  callback runs on a fresh slot with the fold/map continuation in
+  `Process.pending_apply_fun` and an empty call stack; the pre-fix
+  `None`/sentinel terminal arms `Halt`ed after the FIRST trapping
+  element -- `ets:foldl/3` over 3 rows returned `1` where C BEAM returns
+  `3`. Fix: route every empty-stack / sentinel-on-stack terminal through
+  `return_terminal` (resume the HO continuation when
+  `pending_apply_fun` is non-empty, else `Halt`); make
+  `trap_terminating_top_level` arm `resume_via_sentinel_return` (not
+  `terminate_on_resume`) when a continuation is pending; symmetric
+  `trap_terminating_sentinel` for the sentinel-on-stack edge.
+  Differential (`= 3` vs C BEAM) + failing-first verified by
+  `crates/dreamvm/tests/spawned_fun_trapping_tail_call.rs`. The CT
+  runner path (testcase bodies tail-calling into io) no longer panics on
+  this shape; B-CT-GL (boot-MFA group leader) remains the dominant CT
+  blocker. Source: `crates/dreamvm-interp/src/lib.rs` `return_terminal`
+  / `trap_terminating_top_level` / `trap_terminating_sentinel` and the
+  `op_return` / `tail_return_step` / `op_call_ext` / `op_call_ext_only`
+  terminal arms.
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
   (`ct:run_test([{dir,"suites"},...]), init:stop().`) failed in
@@ -2564,22 +2436,18 @@ ct_log path) is downstream of CT actually running -- the log/HTML output
 (DT-CT-3, GAP-2) is unreachable until CT runs cases. `file_server_2` and
 the per-log `file_io_server` fds are already up (observed in the current
 run as live host pids), so the log-write substrate is ready once CT
-clears B-CT-GL/B-CT-TRAP.
+clears B-CT-GL (B-CT-TRAP is now RESOLVED).
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-GL** (RESOLVED 2026-06-14 cont'd) -- boot-MFA GL is now `user`,
-   not self (`dreamvm-sched` boot_executor), and `dreamvm_user_io`'s
-   `reply` now targets the caller pid `From` not the ref `ReplyAs`
-   (`dreamvm-sched` fixture), so the io_request round-trip completes
-   instead of draining the run queue. The boot-process io deadlock is
-   closed (B-RUN-DRAIN too). See the B-CT-GL entry above.
-2. **B-CT-TRAP** (NOW DOMINANT) -- top-level tail-call BIF trap must not
-   panic. `dreamvm-interp`. CT testcase bodies tail-call into io; with
-   B-CT-GL closed, this is the remaining gate for any io-producing
-   testcase to complete. Confirmed live on the real binary: a boot child
-   whose `io:format` is in tail position panics
-   `trap_from_top_level_tail_call` while a non-tail `io:format` works.
-3. With B-CT-TRAP closed, **DT-CT-2** (the MVP differential) should run: a
+1. **B-CT-GL** (DOMINANT, the remaining CT blocker) -- boot-MFA GL must
+   be `user`, not self. `dreamvm-sched` boot_executor +
+   `dreamvm-process` spawn-GL fallback. Closes the io_request deadlock
+   that drains the run queue.
+2. **B-CT-TRAP** -- RESOLVED (see §10 entry): top-level / HO-callback
+   tail-call BIF traps now park+resume instead of panicking, and the
+   HO-fold trapping-callback divergence (`ets:foldl` returned `1` vs C
+   BEAM `3`) is closed. `dreamvm-interp`.
+3. With B-CT-GL closed, **DT-CT-2** (the MVP differential) should run: a
    prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
    a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce
    `{2,2,{0,0}}` + the timestamped logdir tree, matching the captured
@@ -2587,9 +2455,9 @@ clears B-CT-GL/B-CT-TRAP.
    all_runs.html, per-suite ctlog.html, ct_default.css + jquery,
    totals.info). Then **DT-CT-3** (log/HTML sanity, GAP-2/GAP-3).
 
-Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + **B-CT-GL** are RESOLVED. The
-sole remaining gating fix is **B-CT-TRAP** (top-level tail-call BIF trap,
-`dreamvm-interp`). DT-CT-2 runs as soon as it clears.
+Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + B-CT-TRAP are RESOLVED. The
+sole remaining gating fix is **B-CT-GL** (boot-MFA group leader,
+`dreamvm-sched`/`dreamvm-process`). DT-CT-2 runs as soon as it clears.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
