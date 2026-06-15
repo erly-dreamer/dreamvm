@@ -582,19 +582,18 @@ remaining residual is the `+pc unicode` `~p` follow-up above.
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-- **`global` multi-node registry convergence -- one open ETS residual.**
+- **`global` multi-node registry convergence -- `system_info(creation)` gate.**
   The nodeup map-Info exchange, the dist-churn survival, and the
   nodeup-driven resolver/locker `init_connect`/`lock_set`/`exchange`
   handshake all run end-to-end on a live 2-daemon cluster (cross-node
   `register_name`/`whereis_name` resolve, matching the OTP 29 2-node
-  `peer` differential). The SOLE remaining blocker on
-  `EXPECT_CONVERGENCE = true` is a `dreamvm-ets` table-visibility defect:
-  `global:registered_names/0` (`ets:select(global_names, ...)`) reads an
-  empty `global_names` while a `lookup`-by-key on the same named table
-  returns the just-inserted row. See the open ETS-visibility entry under
-  §7 *Cluster ops smoke -> Sweep results*. Convergence also needs the
+  `peer` differential). The ETS named-table copy-out defect that blocked
+  `global:registered_names/0` is closed (ETS reads now copy off-heap
+  objects into the reader's arena like `lookup`). The remaining blocker
+  on flipping `EXPECT_CONVERGENCE = true` in `global_converge.rs` is the
   `erlang:system_info(creation)` key (backlogged under BIF surface
-  gap-fill).
+  gap-fill); flip the flag once that lands and the 2-node probe shows
+  full convergence.
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
