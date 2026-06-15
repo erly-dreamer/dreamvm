@@ -336,10 +336,40 @@ B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
 **DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-2) -- B-CT-GL
-+ B-CT-TRAP RESOLVED + verified; CT now produces the full log tree and
-REACHES testcase execution; SOLE remaining blocker is `erlang:append_element/2`
-undefined (B-CT-APPEND), see `backlog.md` §10.]**
+summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-3) -- B-CT-APPEND
+RESOLVED + verified; CT now reaches `init_per_suite` AND its body, but the
+FIRST `ct_logs:tc_io_format/3` `io:format(GL, ...)` raises `badarg`, so
+`init_per_suite` fails and all 4 cases auto-skip -> DREAM `{0,0,0,4,...}`
+vs C BEAM `{2,2,{0,0}}`. NEW SOLE blocker: B-CT-IOFMT (`io:format/3` to an
+io-server device must send OTP's function-form io request and defer
+formatting to the io server). See `backlog.md` §10.]**
+
+**RE-VERIFIED 2026-06-15 (slot-3) -- B-CT-APPEND CLOSED, B-CT-IOFMT IS THE
+NEW GATE.** With `erlang:append_element/2` landed, a real
+`dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
+(the 2-pass/2-fail suite, OTP 29.0.1) now boots dist, writes the full log
+tree, AND reaches `test_server:run_test_case_apply/1` + `init_per_suite`.
+It then fails on the FIRST `ct_logs:init_tc/1 -> tc_io_format/3` call
+(`ct_logs.erl:1283`) with `badarg`. `tc_io_format/3` does
+`io:format(group_leader(), ["$tc_html", Format0], Args)` -- the format
+string is a **deep iolist** prefixed with the magic `"$tc_html"`. DREAM's
+`io:format/3` (`dreamvm-bif-erlang/src/io_format.rs::format_and_write`)
+**renders the format locally** via `format_to_string` for ALL devices
+(including io-server pids), then sends the rendered 3-tuple
+`{put_chars, unicode, Binary}`. Two divergences from OTP: (1) `format_string`
+rejects the deep iolist `["$tc_html", Format0]` (it walks the list expecting
+integer codepoints, hits the `"$tc_html"` sub-list, returns `None` -> badarg)
+BEFORE any send; (2) even on a flat format string, DREAM sends the
+**rendered** form, not OTP's **function form**
+`{put_chars, unicode, io_lib, format, [Format, Args]}` (io.erl:794 ->
+io_request `{format,F,A} -> {put_chars,unicode,io_lib,format,[F,A]}`), so
+`test_server_gl:io_req/3` (test_server_gl.erl:307-313) never sees
+`[Format, Args]` to strip `"$tc_html"` and apply `io_lib:format` itself.
+init_per_suite fails -> all 4 cases auto-skip. **DREAM tally:
+`{0,0,0,4,...}` (0 ok / 0 failed / 4 skipped). C BEAM oracle: `{2,2,{0,0}}`
+(verified live this session).** This is a `dreamvm-bif-erlang` (sibling)
+fix; the launcher is GREEN. See `backlog.md` §10 B-CT-IOFMT for the full
+repro + OTP citations.
 
 **RE-VERIFIED 2026-06-15 (slot-2).** A real
 `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE

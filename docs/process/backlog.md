@@ -2463,11 +2463,25 @@ C BEAM and run both ways:
   (group-leader io capture) are **effectively closed**. CT then reaches
   **actual testcase execution** (`test_server:run_test_case_apply/1`) and
   fails on the FIRST testcase apply with **`erlang:append_element/2`
-  undefined** (B-CT-APPEND, below). The suite.log records `=== Starting
-  test, 4 test cases` then the append_element EXIT in `ct_framework:init_tc`;
-  all 4 cases fail identically and the run aborts `Test run failed!`. This
-  is the SOLE remaining CT gate -- one missing BIF between DREAM and the
-  `{2,2,{0,0}}` tally.
+  undefined** (B-CT-APPEND, RESOLVED below).
+- **DREAM (2026-06-15, slot-3 -- B-CT-APPEND RESOLVED + verified; NEW gate
+  B-CT-IOFMT):** With `erlang:append_element/2` landed (commit
+  `feat(bif-erlang): erlang:append_element/2`), a real
+  `dreamvm-cli ct_run -no_auto_compile -dir suites -suite trivial_SUITE
+  -logdir <d>` (same 2-pass/2-fail suite, OTP 29.0.1) now boots dist,
+  writes the full log tree, AND reaches `init_per_suite` execution
+  (append_element is no longer the blocker). It then fails on the FIRST
+  `ct_logs:init_tc/1 -> tc_io_format/3` `io:format(group_leader(), ...)`
+  call with **`badarg`** -- the format string is the deep iolist
+  `["$tc_html", Format0]` that DREAM's `io:format/3` cannot handle
+  (B-CT-IOFMT, below). `init_per_suite` fails, all 4 cases **auto-skip**.
+  suite.log records `=== TEST COMPLETE, 0 ok, 0 failed, 4 skipped of 4
+  test cases`; suite.summary `{summary,{0,0,0,4,...}}`. **DREAM tally:
+  `{0,0,0,4,...}`. C BEAM oracle (`ct:run_test/1`): `{2,2,{0,0}}`
+  (re-verified live this session: `TEST COMPLETE, 2 ok, 2 failed of 4
+  test cases`, full log tree).** CT does NOT yet complete the suite
+  end-to-end matching the oracle; the SOLE remaining gate is B-CT-IOFMT
+  (`dreamvm-bif-erlang`, sibling-owned). The launcher is GREEN.
 
 ### Gap roadmap surfaced by the CT run (precise repros)
 
@@ -2599,20 +2613,72 @@ C BEAM and run both ways:
   / `trap_terminating_top_level` / `trap_terminating_sentinel` and the
   `op_return` / `tail_return_step` / `op_call_ext` / `op_call_ext_only`
   terminal arms.
-- **B-CT-APPEND (NEW 2026-06-15, slot-2 -- the SOLE remaining CT gate;
-  crate: `dreamvm-bif-erlang`).** `erlang:append_element/2` is undefined
-  on DREAM. `test_server:run_test_case_apply/1` (`test_server.erl:413`)
+- **B-CT-APPEND (RESOLVED 2026-06-15, slot-2; verified slot-3; crate:
+  `dreamvm-bif-erlang`).** `erlang:append_element/2` was undefined on
+  DREAM. `test_server:run_test_case_apply/1` (`test_server.erl:413`)
   builds every testcase apply-tuple with `erlang:append_element(Args,
-  Extra)`, so each CT testcase fails `ct_framework:init_tc` with
-  `{undefined,[{erlang,append_element,2,...}]}` and the run aborts `Test
-  run failed!` -- after CT has produced the full log tree and reached
-  testcase execution. **Repro:** `erlang:append_element({a,b}, c)` ->
-  DREAM `error:undefined`; OTP -> `{a,b,c}`. The sibling BIFs
-  `delete_element/2` and `insert_element/3` already exist
-  (`dreamvm-bif-erlang/src/stdlib.rs`); `append_element/2` is the missing
-  one (== `insert_element(tuple_size(T)+1, T, E)`; OTP `bif.c
-  append_element_2`). This is the only thing between DREAM's `ct_run` and
-  the `{2,2,{0,0}}` tally.
+  Extra)`. Fixed (commit `feat(bif-erlang): erlang:append_element/2`;
+  `dreamvm-bif-erlang/src/stdlib.rs`, == `insert_element(tuple_size(T)+1,
+  T, E)`; OTP `bif.c append_element_2`). **Verified:**
+  `erlang:append_element({a,b}, c)` -> `{a,b,c}` on DREAM (matches OTP);
+  CT now passes the append_element apply-tuple build and reaches
+  `init_per_suite` execution -- the blocker moved one step downstream to
+  B-CT-IOFMT.
+- **B-CT-IOFMT (NEW 2026-06-15, slot-3 -- the SOLE remaining CT gate;
+  crate: `dreamvm-bif-erlang`, sibling-owned).** `io:format/3` to an
+  io-server (group-leader pid) device diverges from OTP: DREAM **renders
+  the format string locally** (`io_format.rs::format_and_write` ->
+  `format_to_string`) for ALL devices and sends the **rendered** 3-tuple
+  io_request `{put_chars, unicode, Binary}`. OTP's `io:format(Pid, Fmt,
+  Args)` does NOT render client-side: it sends the **function-form**
+  io_request `{put_chars, unicode, io_lib, format, [Fmt, Args]}`
+  (io.erl:794 `o_request` -> io.erl io_request clause
+  `{format,F,A} -> bc_req(Pid,{put_chars,unicode,io_lib,format,[F,A]},
+  false)`), forwarding `Fmt`/`Args` **unevaluated** so the io server runs
+  `io_lib:format` itself.
+  **Why CT needs it:** `ct_logs:tc_io_format/3` (`ct_logs.erl:1280-1283`)
+  does `io:format(group_leader(), ["$tc_html", Format0], Args)` -- the
+  format string is a **deep iolist** prefixed with the magic `"$tc_html"`.
+  The GL is `test_server_gl`, whose `io_req/3`
+  (`test_server_gl.erl:307-313`) pattern-matches the function-form request
+  `{put_chars,Enc,Mod,Func,[Format,Args]}`, strips `["$tc_html",Format0]
+  -> Format0`, then applies `Mod:Func(Format0, Args)`. DREAM never sends
+  that shape AND, worse, `format_string` raises `badarg` on the deep
+  iolist `["$tc_html",Format0]` (walks it expecting integer codepoints,
+  hits the `"$tc_html"` sub-list, returns `None`) BEFORE any send. So
+  `ct_logs:init_tc/1` raises `badarg`, `init_per_suite` fails, and all 4
+  testcases auto-skip. **DREAM tally `{0,0,0,4,...}` vs C BEAM
+  `{2,2,{0,0}}`.**
+  **Repro (no CT needed):** on DREAM `io:format(user, ["$tc_html",
+  "x ~p~n"], [world])` -> `badarg`; also `io:format(user, ["plain ",
+  "~p~n"], [42])` -> `badarg` (DREAM rejects ANY deep iolist format
+  string sent to a pid device). On C BEAM these go to a *plain* `user`
+  device and also error (because `user`/`io_lib:format` reject deep iolist
+  formats), but CT works because the device is `test_server_gl` which
+  pattern-matches the function-form request and handles `"$tc_html"`
+  specially -- it never calls `io_lib:format` on the wrapped iolist. A
+  flat format string (`io:format(user, "flat ~p~n", [7])`) works on
+  DREAM.
+  **Fix (sibling-owned, `dreamvm-bif-erlang`):** for an `IoServer` (pid)
+  device, do NOT render locally; send the function-form io_request
+  `{put_chars, unicode, io_lib, format, [Format, Args]}` with `Format`/
+  `Args` forwarded unevaluated as terms (let the io server format). Keep
+  local rendering only for the `Stdout`/`Stderr`/`PrimFileFd` fast paths
+  (which do not run an io server). This restores OTP's protocol shape and
+  lets custom io servers (test_server_gl, and any user io server doing
+  `Mod:Func` dispatch) work. OTP refs: `lib/stdlib/src/io.erl:163-172`
+  (`o_request` builds `{format,Format,Args}`), io.erl `io_request`
+  `{format,...}` -> `{put_chars,unicode,io_lib,format,[F,A]}`;
+  `lib/common_test/src/test_server_gl.erl:307-313`;
+  `lib/common_test/src/ct_logs.erl:1280-1283`. This is the only thing
+  between DREAM's `ct_run` and the `{2,2,{0,0}}` tally.
+  (Secondary, downstream of the abort: after the auto-skip the run still
+  writes index/all_runs/totals but the `-s erlang halt` terminator does
+  not stop the boot driver -- the run ends with `apply
+  dreamvm_boot_driver:run/1 exceeded slot budget`, a known halt-path
+  issue, and `test_server_ctrl` logs an `exception error: shutdown`
+  CRASH REPORT as the runner tears down. Both are downstream of the
+  B-CT-IOFMT abort, not separate CT gaps.)
 - **B-EVAL-SCAN (MINOR; crate: `dreamvm-cli`/interp `-eval`).** A
   `-eval` string containing single-quoted atoms + nested parens
   (`ct:run_test([{dir,"suites"},...]), init:stop().`) failed in
@@ -2632,19 +2698,27 @@ run as live host pids), so the log-write substrate is **verified ready**
 by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-APPEND** (DOMINANT, the SOLE remaining CT blocker) --
-   `erlang:append_element/2` is undefined; `test_server` builds every
-   testcase apply-tuple with it, so all cases fail. `dreamvm-bif-erlang`.
-   One missing BIF between DREAM and the `{2,2,{0,0}}` tally.
-2. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
+1. **B-CT-IOFMT** (DOMINANT, the SOLE remaining CT blocker) --
+   `io:format/3` to an io-server (pid) device must send OTP's function-form
+   io_request `{put_chars, unicode, io_lib, format, [Fmt, Args]}` (defer
+   formatting to the io server) instead of rendering locally and sending
+   the rendered `{put_chars, unicode, Binary}`. `ct_logs:tc_io_format/3`
+   sends the deep iolist `["$tc_html", Fmt0]` format string that DREAM's
+   local render rejects with `badarg`; `init_per_suite` fails -> all 4
+   cases auto-skip -> `{0,0,0,4,...}` vs `{2,2,{0,0}}`. `dreamvm-bif-erlang`
+   (sibling-owned). One BIF-protocol fix between DREAM and the
+   `{2,2,{0,0}}` tally.
+2. **B-CT-APPEND** -- RESOLVED + verified (`erlang:append_element/2`;
+   CT now reaches `init_per_suite` execution). `dreamvm-bif-erlang`.
+3. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
    longer deadlocks, the log tree is produced). `dreamvm-sched`/`-process`.
-3. **B-CT-TRAP** -- RESOLVED (top-level / HO-callback tail-call BIF traps
+4. **B-CT-TRAP** -- RESOLVED (top-level / HO-callback tail-call BIF traps
    park+resume instead of panicking). `dreamvm-interp`. NOTE: a *distinct*
    `ets:foldl/3` accumulator-corruption bug for a **deep pure-Erlang**
    callback body (`dict:store/3`) is still open -- see §9 GAP-11; not yet
-   hit on the CT path (CT stops at B-CT-APPEND first), but it is the
+   hit on the CT path (CT stops at B-CT-IOFMT first), but it is the
    dialyzer dominant blocker.
-4. With B-CT-APPEND closed, **DT-CT-2** (the MVP differential) should run:
+5. With B-CT-IOFMT closed, **DT-CT-2** (the MVP differential) should run:
    a prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
    a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce
    `{2,2,{0,0}}` + the timestamped logdir tree, matching the captured
@@ -2653,10 +2727,11 @@ by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
    **DT-CT-3** (log/HTML sanity) is largely already met -- the tree is
    produced; remaining is the per-case pass/fail HTML once cases run.
 
-Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + B-CT-TRAP + B-CT-GL are all
-RESOLVED. The sole remaining gating fix is **B-CT-APPEND**
-(`erlang:append_element/2`, `dreamvm-bif-erlang`). DT-CT-2 runs as soon
-as it lands. (Note for the `ct_run` *CLI* exit-code differential: the
+Trigger: B-DIST + B-CT-AC + B-CT-IOLIB + B-CT-TRAP + B-CT-GL + B-CT-APPEND
+are all RESOLVED. The sole remaining gating fix is **B-CT-IOFMT**
+(`io:format/3` function-form io_request to pid devices, `dreamvm-bif-erlang`).
+DT-CT-2 runs as soon as it lands. (Note for the `ct_run` *CLI* exit-code
+differential: the
 OTP install in this headless env boots an interactive eshell on the
 `ct_run` CLI path and exits 0 without running cases unless driven via
 `ct:run_test/1`; the reliable oracle is the programmatic `{2,2,{0,0}}`.
