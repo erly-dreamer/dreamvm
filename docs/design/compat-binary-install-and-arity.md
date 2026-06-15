@@ -414,6 +414,33 @@ shell code; this spec is the contract.*
   `{ok,[[]]}`). Reuse the existing daemon/`-noshell` differential
   harness.
 
+**CB-4f -- flag-surface support-class + raise-on-unsupported discovery
+engine.** Extends CB-4a's flag enumeration into a discovery discipline.
+The arity table (section 1.2) already enumerates the recognised flag
+surface for grouping; give each flag (per binary: `erl`, `erlc`,
+`escript`, `elixir`/`iex`/`mix`) a **support class**:
+- `supported` -- DREAM honours it (today's behaviour).
+- `passthrough` -- forwarded verbatim to the boot/`init:get_argument`
+  layer (e.g. `-pa`/`-config`/`-name`), no special handling needed.
+- `raise-not-yet` -- a recognised OTP flag DREAM does not yet implement:
+  the launcher RAISES a precise, uniform error
+  (`dream: <tool>: flag '-X' not yet supported`) AND records it (a
+  structured log line / a `DREAM_COMPAT_REPORT` sink), rather than
+  silently ignoring or diverging.
+Rationale (Daniel, 2026-06-15): "support the same args and flags; if we
+don't support them yet, raise initially and use that to eventually get to
+a point where we know what's still missing." Running the real tools then
+emits the exact map of missing flags -- a self-generating backlog of
+compat gaps, instead of discovering them one user-bug-report at a time.
+The default for an UNRECOGNISED flag stays OTP-faithful (OTP passes
+unknown `-`/`+` flags to `init` as plain args); `raise-not-yet` is only
+for flags we KNOW are real OTP flags with real semantics we haven't built.
+- Gate: a recognised-but-unimplemented flag (pick a real one DREAM lacks)
+  raises the uniform error + is recorded; a supported flag and a
+  passthrough flag are unaffected; an unrecognised flag stays
+  OTP-faithful (passed to init). The accumulated report is dumpable.
+*Lands with / right after CB-4a (shares the flag-surface table).*
+
 **CB-4b -- `$ROOT`-shaped install layout + scriptable install.**
 Materialise section 2.2: `$PREFIX/bin/dream` + the basename symlink set
 (only the already-dispatchable basenames) + vendored OTP

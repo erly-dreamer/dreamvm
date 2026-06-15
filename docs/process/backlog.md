@@ -65,6 +65,33 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 # v0.6-IN -- BEAM-compat parity
 
+> **TOP PRIORITY (2026-06-15): drop-in compat binaries.** Making `erl`,
+> `erlc`, `escript`, `elixir`, `iex`, `mix`, etc. real binaries on a user's
+> PATH that look + feel identical (same args/flags) is the lead
+> functional-parity goal -- it is what makes DREAM a *drop-in* and is the
+> gate to mix / rebar3 / Elixir dev-environment UX out of the box. The
+> launchers mostly exist (basename dispatch + parallel `dream <sub>` share
+> the same code; see `## Compat-binary tree` + `docs/design/
+> compat-binary-tree.md`). The remaining FUNCTIONAL work, promoted to the
+> front of the queue:
+> - **CB-4 install layout + symlink wiring + erlexec-arity table** (spec'd
+>   in `docs/design/compat-binary-install-and-arity.md`, NOT built): drop
+>   the `erl`->`dream` symlinks on PATH so `which erl` resolves; fold the
+>   per-flag arity table into the shim scan so flag grouping is faithful
+>   (fixes the `-env FOO -noshell` divergence). CB-4a arity -> CB-4b
+>   install -> CB-4c symlinks.
+> - **CB-4f flag-surface support-class + raise-on-unsupported discovery
+>   engine** (NEW): give every compat binary's flag surface a support class
+>   per flag (`supported` | `raise-not-yet` | `passthrough`); on an
+>   unsupported-but-recognised flag RAISE a precise `dream: <tool>: flag
+>   '-X' not yet supported` instead of silently diverging, and record it.
+>   Running real tools then yields the exact map of what's still missing.
+>   Extends the CB-4a flag enumeration; this is the systematic
+>   gap-discovery discipline.
+> The shared dispatch-perf wall (tools boot but feel slow) is a SEPARATE,
+> DEFERRED concern -- see `# Performance (Gate-2) -- DEFERRED`; do NOT
+> couple the functional drop-in work to it.
+
 ## Substrate / scheduler readiness
 
 > **Governing direction: `docs/design/multi-scheduler-runtime.md` +

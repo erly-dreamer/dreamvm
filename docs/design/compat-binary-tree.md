@@ -453,8 +453,15 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 **P1 -- distribution/ops tooling.**
 
 5. **CB-4 install layout + `which erl` + basename dispatch + arity
-   table.** Single `dream` binary, `$ROOT`-shaped install, symlinks for
-   each basename, erlexec-arity table folded into `erl_shim_wants_shell`.
+   table. [TOP FUNCTIONAL PRIORITY 2026-06-15 -- the drop-in goal.]**
+   Single `dream` binary, `$ROOT`-shaped install, symlinks for each
+   basename, erlexec-arity table folded into `erl_shim_wants_shell`. Now
+   includes **CB-4f** (flag-surface support-class + raise-on-unsupported
+   discovery engine -- see `compat-binary-install-and-arity.md` §4). This
+   is what makes the binaries genuinely drop-in (PATH + faithful flags +
+   a self-generating map of missing flags); promoted ahead of the rest of
+   the functional queue. The shared dispatch-perf wall is a SEPARATE
+   deferred concern (do not couple).
    *Unblocks:* `which erl`-based discovery (version managers, `rebar3`'s
    `erl` lookup, Elixir's launcher scripts), and makes the shim faithful.
 6. **CB-5 `epmd` daemon (ERLY-OWNED).** New `erly-epmd-host-{core,tokio}`
