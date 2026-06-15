@@ -589,6 +589,34 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                     retry_sleep_ms_total += 1;
                     continue;
                 }
+                // Port-output liveness: when the run queue drains while a
+                // `{spawn, Cmd}` / `{spawn_executable, Path}` port is open, the
+                // owner is typically parked in a `receive` waiting for the port's
+                // `{data, _}` / `eof` / `{exit_status, _}` messages. Those are
+                // produced on a tokio reader thread and pushed into the port
+                // table asynchronously; `run_one` drains them into the owner's
+                // mailbox (`deliver_async_io_messages`) at the top of its next
+                // call, but only once we loop back. Without this retry the boot
+                // executor declares the run wedged (or, when a `receive...after`
+                // timetrap is also pending, spins the timer branch until the slot
+                // budget exhausts) before the reader thread ever delivers -- the
+                // exact deadlock `os:cmd/1` and `rebar_utils:sh/2` (`open_port` +
+                // blocking receive) hit on the `-s`/`-eval`/`-run` boot path, and
+                // the same shape `common_test`'s `test_server` timetrap port
+                // takes. Mirror the trap-waiting retry: a parked owner + an open
+                // port means an in-flight delivery, so sleep briefly and re-drain
+                // rather than surfacing a spurious wedge. The main scheduler loop
+                // (`Scheduler::run`) already gets this for free via its
+                // `data_notify`-driven idle park (mod.rs ~2804); the inline boot
+                // driver did not.
+                if !scheduler.port_table_mut().is_empty() {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    retry_sleep_ms_total += 1;
+                    continue;
+                }
                 // A4 (boot-executor mirror): if a `receive ... after T` timer is
                 // pending (e.g. a probe's post-detach `after 500 -> ok` path),
                 // sleep until the nearest deadline and loop so `run_one`'s
@@ -1112,6 +1140,101 @@ mod tests {
         );
 
         reg.deregister(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Port-output liveness regression: a process driven through the boot
+    /// executor that opens a `{spawn, Cmd}` port and blocks in a `receive` for
+    /// the port's `{data, _}` / `{exit_status, _}` messages must be woken when
+    /// the tokio reader thread delivers them -- it must NOT wedge.
+    ///
+    /// This is the exact shape `os:cmd/1` and `rebar_utils:sh/2` take on the
+    /// `-s`/`-eval`/`-run` boot path, and the shape `common_test`'s
+    /// `test_server` port watchdog takes. Before the fix, when the run queue
+    /// drained with the owner parked on the port `receive` (no `TrapWaiting`,
+    /// no `receive...after` timer, no in-flight socket), `drive_until_exit`
+    /// declared the run `Wedged` -- the port reader thread never got a slot to
+    /// deliver into. The fix adds a port-aware retry: an open port + a drained
+    /// queue means an in-flight delivery, so sleep briefly and re-drain.
+    ///
+    /// Real boot, no mocks: a real `erlc`-compiled `.beam` opens a real
+    /// `{spawn, "echo dreamvm_port_live"}` port and is driven through the real
+    /// `BootExecutor` under a real tokio runtime (the port reader runs on a
+    /// tokio blocking thread). C BEAM delivers `{exit_status, 0}`; DREAM must
+    /// too, returning the normal `ok` rather than wedging.
+    #[test]
+    fn boot_process_blocking_on_spawn_port_is_woken_not_wedged() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        // `{spawn, "echo ..."}` runs the command via /bin/sh -c; skip if absent.
+        if !Path::new("/bin/sh").exists() {
+            eprintln!("skipping: /bin/sh not found");
+            return;
+        }
+
+        // The port reader task runs on tokio; `open_port` calls
+        // `Handle::try_current()` in its BIF body, so an entered runtime is
+        // required (same contract as `tests/port_bif_wiring.rs`).
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+
+        let dir = unique_tmpdir("spawn-port-live");
+
+        // go/0 opens a spawn port and blocks in a selective receive for the
+        // port's data + exit_status. Without the port-drain retry the queue
+        // drains while go/0 is parked here and the executor reports a wedge.
+        // The `after 10000 -> exit(port_wedged)` makes a stranded receive a
+        // loud failure rather than a hang.
+        compile(
+            &erlc,
+            &dir,
+            "boot_spawn_port_live",
+            "-module(boot_spawn_port_live).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 P = open_port({spawn, \"echo dreamvm_port_live\"},\n\
+                               [exit_status, binary, eof]),\n\
+                 collect(P, []).\n\
+             collect(P, Acc) ->\n\
+                 receive\n\
+                     {P, {data, D}} -> collect(P, [D | Acc]);\n\
+                     {P, eof} -> collect(P, Acc);\n\
+                     {P, {exit_status, 0}} -> ok;\n\
+                     {P, {exit_status, S}} -> {bad_exit, S}\n\
+                 after 10000 -> exit(port_wedged)\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_spawn_port_live");
+        sched.register_module(Arc::new(module));
+
+        let outcome = BootExecutor::new(&mut sched)
+            .with_apply_slot_budget(2_000_000)
+            .run(&apply_script("boot_spawn_port_live", "go"));
+
+        match outcome {
+            Ok(()) => {}
+            Err(BootExecError::ApplyFailed { reason, .. })
+                if reason.contains("run queue drained") =>
+            {
+                panic!(
+                    "spawn-port owner wedged: the run queue drained while the owner was \
+                     parked on the port receive and the reader thread never delivered \
+                     (the port-drain retry regressed):\n{reason}"
+                );
+            }
+            Err(BootExecError::ApplyWedged { .. }) => {
+                panic!(
+                    "spawn-port owner spun the slot budget: the parked owner was never woken \
+                     by a port delivery (the port-drain retry regressed)"
+                );
+            }
+            Err(e) => panic!("spawn-port boot must return ok, got {e}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -582,17 +582,19 @@ remaining residual is the `+pc unicode` `~p` follow-up above.
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-- **`global` multi-node registry convergence.**
+- **`global` multi-node registry convergence -- one open ETS residual.**
   The nodeup map-Info exchange, the dist-churn survival, and the
   nodeup-driven resolver/locker `init_connect`/`lock_set`/`exchange`
   handshake all run end-to-end on a live 2-daemon cluster (cross-node
   `register_name`/`whereis_name` resolve, matching the OTP 29 2-node
-  `peer` differential). The `dreamvm-ets` table-visibility defect that
-  blocked `global:registered_names/0` (the named-table copy-out invariant)
-  is closed. Convergence also needs the `erlang:system_info(creation)`
-  key (backlogged under BIF surface gap-fill); flip
-  `EXPECT_CONVERGENCE = true` in `global_converge.rs` once that lands and
-  the live 2-node probe returns `[myglobal]` on both nodes.
+  `peer` differential). The SOLE remaining blocker on
+  `EXPECT_CONVERGENCE = true` is a `dreamvm-ets` table-visibility defect:
+  `global:registered_names/0` (`ets:select(global_names, ...)`) reads an
+  empty `global_names` while a `lookup`-by-key on the same named table
+  returns the just-inserted row. See the open ETS-visibility entry under
+  §7 *Cluster ops smoke -> Sweep results*. Convergence also needs the
+  `erlang:system_info(creation)` key (backlogged under BIF surface
+  gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -1800,8 +1802,25 @@ The 2-node `dreamvm-cli daemon` cluster sweep (connectivity, RPC,
 distributed processes, pg, distributed-app placement, and the OTP
 `global` nodeup map-Info exchange + resolver/locker handshake) is
 validated live against real daemons and differential vs an OTP 29.0.1
-`erl -name` cluster. The remaining open residual from that sweep is the
-`dreamvm-cli cluster ping|nodes|status` EPMD-address ergonomics entry below.
+`erl -name` cluster. The remaining open residuals from that sweep:
+
+- **Open (dreamvm-ets): `global:registered_names/0` reads an empty
+  `global_names` table.** With the resolver/locker exchange running and
+  cross-node `whereis_name` resolving, the convergence probe fails ONLY at
+  `registered_names/0` (`ets:select(global_names, [{{'$1','$2','$3','$4'},
+  [], ['$1']}])`). On the registering node the `ets:insert(global_names,
+  {Name,Pid,Method,Ref})` lands (an immediate `ets:lookup` by key returns
+  the row) and NO delete runs afterward, yet a later `ets:select` /
+  `tab2list` reads the table as EMPTY. `ets:select` + `tab2list` work in
+  isolation on the exact 4-tuple row shape and a non-owner reader, so this
+  is a LIVE table-visibility defect in `dreamvm-ets` -- `lookup`-by-key
+  resolves while `select`/`tab2list` reads empty for the same named table.
+  This is the sole remaining blocker on `EXPECT_CONVERGENCE = true` in the
+  `global_converge` acceptance test (which today asserts only the
+  churn-survival invariant and PANICS if convergence lands while the flag
+  is still `false`, forcing this entry to update when the ETS defect
+  closes). OTP 29 differential reference: `registered_names()` ->
+  `[myglobal]` on both nodes.
 
 The pre-fix `global` nodeup-shape / wedge-sentinel / inbound-churn-SIGSEGV
 defects and the resolver/locker `lock_set`-drop + receive-timer-wake stalls
@@ -1825,52 +1844,39 @@ Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +
 empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
 
-State: `rebar3 version` runs green/byte-identical. Open blockers:
-- **rebar3 boot-driver-drain (open; interp/sched tier).** `rebar3 new lib
-  mylib` advances past the template-archive inflate (the zlib reused-stream
-  GAP-R1/GAP-R3 offset/flush defects are fixed) but hits `run queue drained
-  while boot driver still alive` (exit 3) -- a boot-driver/scheduler
-  liveness fault involving a Port -- so it does not yet emit its 6 files.
-  File for the interp/sched owner.
-- **GAP-R2 (open; GC/term tier): `rebar3 compile` -> `{badfun,"<appdir>"}`.**
-  RE-LOCALIZED 2026-06-15 (slot-2) -- the earlier diagnosis was partly wrong;
-  two named sub-defects are now closed and the real blocker is pinned to a
-  different site.
-  - **CLOSED (was the suspected origin): `fun erlang:apply/2` via `call_fun`.**
-    `erlang:apply/{2,3}` are interp intercepts, not registered BIFs; the
-    `call_fun`/`call_fun2` external-fun branch (`dispatch_call_fun_term`)
-    looked them up in the `BifTable` only, so a captured `fun erlang:apply/2`
-    invoked as a variable fun raised `error:{badfun, fun erlang:apply/2}` --
-    the `rebar_parallel:pool(fun erlang:apply/2, ...)` worker shape
-    (`WorkF(Task, WArgs)`). FIXED: the `call_fun` branch now routes
-    apply/{2,3} through `try_intercept_apply{2,3}` (same as CallExt). Red-
-    before-green over `crates/dreamvm-interp/tests/parallel_pool_apply.rs`.
-  - **REFUTED: `erlang:raise/3` does NOT truncate.** Verified verbatim round-
-    trip of an auto-generated captured stack (`crates/dreamvm-interp/tests/
-    raise_reraise.rs`, `S2 =:= S`, head frames match OTP). The single-frame
-    rebar3 crashdump was the `{badfun, ...}` propagating UNCAUGHT past
-    `rebar_core`'s `catch error:undef:Stack` (a badfun is not an undef), not a
-    raise/3 defect.
-  - **REMAINING (the actual first blocker): a state-dependent `{badfun,
-    "<appdir>"}` in `lists:-filter/2-lc$^0/1-0-/2`** invoked from
-    `rebar_compiler_erl:context/1`'s `lists:filter(fun(D) ->
-    ec_file:is_dir(filename:join(OutDir, D)) end, SrcDirs)`. The closure
-    captures `OutDir` (env_len=1) and is built correctly by `make_fun3
-    {x,0},{list,[{y,4}]}` (verified: the Fun is intact at make_fun3 and at
-    `filter/2`'s `swap`); by the time the lc-fun reads the fun register
-    (`call_fun2 ... {x,1}`) it holds the captured env STRING instead of the
-    closure -- the closure's env value cleanly replaced the closure in the
-    register. NOT reproducible in isolation: env-capturing closures through
-    `lists:filter` pass under single-process, the real `dream` daemon, a forced
-    `erlang:garbage_collect/0` between make_fun and the call, and 2000-element
-    heavy-GC-pressure runs. The trigger is entangled with rebar3's deep-boot
-    heap/scheduler state; the clean env-for-closure substitution points at a
-    closure rootset / register-save defect in the GC or term tier (NOT the
-    apply-fun call path, which is now fixed). Reproduce: precompile a `mylib`
-    project under C BEAM, then `REBAR_OFFLINE=1 dream escript <rebar3> compile`
-    (still exits 1 here).
+State: `rebar3 version` AND `rebar3 new lib mylib` run green: `version` is
+byte-identical, exit 0; `new` produces all 6 files (offline AND online),
+matching C BEAM (the boot-driver-drain blocker is closed: the `-s`/`-eval`/
+`-run` boot driver's `drive_until_exit` loop now retries on open ports when the
+run queue drains, so a process parked on a `{spawn,Cmd}` port `receive` is woken
+by the tokio reader delivery instead of wedging -- the same gap `os:cmd/1`,
+`rebar_utils:sh/2`, and CT's `test_server` port watchdog all hit).
+Open blockers:
+- **GAP-R2 (open; `dreamvm-interp` / `dreamvm-process`): `rebar3 compile`
+  -> `{badfun,"<appdir>"}`** from `rebar_compiler:analyze_all/2` ->
+  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
+  erlang:apply/2, ...)` worker pool. SHARPENED (simple cross-process /
+  external-fun shapes pass; needs the full pool shape). Compounded by
+  DREAM's `erlang:raise/3` truncating the rethrown stack (origin frames
+  lost). Re-confirmed 2026-06-15 on current main (`{badfun,"/tmp/.../cmp"}`,
+  exit 1, after "Analyzing applications...").
+- **GAP-R4 (open; `dreamvm-port`): `{spawn, Cmd}` port data ignores list
+  (non-binary) mode.** `open_port({spawn, "echo hi"}, [exit_status])` (no
+  `binary` opt) delivers `{P, {data, <<"hi\n">>}}` on DREAM where C BEAM 29.0.1
+  delivers `{P, {data, "hi\n"}}` (a charlist). DREAM always hands port output
+  back as a binary regardless of the port's list/binary mode. Minimal repro:
+  `P = open_port({spawn, "echo hi"}, [exit_status]), receive {P,{data,D}} -> D
+  end` -> C BEAM `"hi\n"` (list), DREAM `<<"hi\n">>`. Downstream effect:
+  `rebar3 new`'s LICENSE author line comes back empty (`Copyright 2026, <>`)
+  vs C BEAM's git-config author, because rebar3 string-matches `os:cmd` output
+  (`os:cmd` is a `{spawn}` port). Non-blocking for `new` (6 files still
+  produced) but a real BEAM-compat divergence. Fix: honour the port's
+  `binary`/list opt in the data-message encoding (OTP `io.c` `deliver_read_message`
+  builds a list when the port is not in binary mode).
 
-Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff.
+Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff (not required
+since the drain fix -- `rebar3 new` boots the inets tree cleanly now -- but
+still useful for hermetic runs).
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
@@ -1897,14 +1903,36 @@ The `ct_run` launcher (DT-CT-1) and the CT runtime blockers it surfaced
 (native dist boot, application_controller `unset_env`, `integer_to_list/2`
 radix-pad, boot-MFA group-leader, top-level/HO-callback trapping tail-call,
 `erlang:append_element/2`, and the `io:format/3` function-form io_request to
-pid devices) are all in place: a real DREAM `ct_run` now boots dist, writes
-the full per-suite/per-run HTML log tree, and runs testcases. Remaining
-forward work:
+pid devices) are all in place: a real DREAM `ct_run -no_auto_compile -dir
+suites -suite trivial_SUITE` now boots dist, writes the full
+per-suite/per-run HTML log tree, AND enters testcase execution (the 4 cases'
+processes spawn and exit; their `{'DOWN',...,normal}` lands). C BEAM oracle
+re-captured 2026-06-15: `ct:run_test/1` -> `{2,2,{0,0}}` (2 ok / 2 failed of
+4). (The OTP `ct_run` CLI binary itself crashes early in this sandbox -- `***
+Terminating erlang` right after "Common Test starting", a no-tty `-s` shell
+artifact -- so `ct:run_test/1` is the authoritative C BEAM oracle per the
+design doc.) Remaining forward work:
 
-- **DT-CT-2 MVP differential** (next): a prebuilt `trivial_SUITE` (2 pass /
-  2 fail across a top-level case + a `groups/0` group, `init_per_suite`/
-  `end_per_suite`) must produce `{2,2,{0,0}}` + the timestamped logdir tree,
-  matching the captured C BEAM oracle (`ct:run_test/1` -> `{2,2,{0,0}}`).
+- **B-CT-TSSPIN (open, the DT-CT-2 gate; `dreamvm-interp`/`dreamvm-sched`,
+  test_server watchdog spin).** After B-CT-IOFMT, CT runs all 4 testcases but
+  does NOT reach the `{2,2,{0,0}}` tally: it wedges in `init_per_suite`
+  result-collection. The boot-driver snapshot at the wedge shows two
+  `test_server_sup` processes (the per-testcase timetrap watchdogs) stuck
+  `Runnable` with empty mailboxes (ip=171 / ip=42) -- a genuine CPU busy-loop,
+  not a parked `receive` -- which burns the 1M slot budget (`apply
+  dreamvm_boot_driver:run/1 exceeded slot budget`). Raising the budget to 50M
+  did NOT complete (timed out at 400s wall): a true infinite spin, not slow
+  progress. `test_server_sup:timetrap/*` should park in `receive...after Time`
+  (`Waiting`), not spin. Three kernel `*_sup` gen_servers also show `Runnable`
+  with `mbox=1` (a message they never consume). This is the next-and-final CT
+  blocker before the MVP differential. Repro: build the 2-pass/2-fail
+  `trivial_SUITE`, `dream ct_run -no_auto_compile -dir suites -suite
+  trivial_SUITE -logdir <d>` -> BudgetExceeded at the `test_server_sup` spin.
+  Sibling-owned (interp/sched: a `receive...after` timetrap that fails to park,
+  or a gen_server that re-queues without consuming its message).
+- **DT-CT-2 MVP differential** (gated on B-CT-TSSPIN): a prebuilt
+  `trivial_SUITE` (2 pass / 2 fail) must produce `{2,2,{0,0}}` + the
+  timestamped logdir tree, matching the captured C BEAM oracle.
 - **DT-CT-3** log/HTML sanity (largely met -- the tree is produced; remaining
   is per-case pass/fail HTML once cases run), **DT-CT-4** runtime suite
   compile (shares the `compile:file` source prereq with typer DT-5 /

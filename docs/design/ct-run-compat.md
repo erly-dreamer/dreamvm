@@ -336,15 +336,22 @@ B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
 **DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-3) -- B-CT-APPEND
-RESOLVED + verified; CT now reaches `init_per_suite` AND its body, but the
-FIRST `ct_logs:tc_io_format/3` `io:format(GL, ...)` raises `badarg`, so
-`init_per_suite` fails and all 4 cases auto-skip -> DREAM `{0,0,0,4,...}`
-vs C BEAM `{2,2,{0,0}}`. B-CT-IOFMT RESOLVED 2026-06-15 (slot-1):
-`io:format/{2,3}` to an io-server device now sends OTP's function-form io
-request and defers formatting to the io server, so the deep-iolist Format
-no longer badargs BIF-side. The end-to-end CT-tally re-run is owned by the
-CT lane. See `backlog.md` §10.]**
+summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-3) -- B-CT-IOFMT
+RE-VERIFIED end-to-end: it cleared the io:format gate. CT now boots dist, writes
+the full HTML log tree, AND runs all 4 testcase processes (they spawn + exit
+`normal`; their `{'DOWN',...,normal}` lands). It does NOT yet reach
+`{2,2,{0,0}}`: the run wedges in `init_per_suite` result-collection. The
+boot-driver snapshot at the wedge shows two `test_server_sup` timetrap watchdog
+processes stuck `Runnable` with EMPTY mailboxes (ip=171 / ip=42) -- a CPU
+busy-spin, not a parked `receive` -- burning the 1M slot budget (`apply
+dreamvm_boot_driver:run/1 exceeded slot budget`). Raising the budget to 50M did
+NOT complete (timed out at 400s): a true infinite spin. This is the new gate,
+**B-CT-TSSPIN** (interp/sched: a `receive...after` timetrap that fails to park,
+or a gen_server re-queuing without consuming -- three kernel `*_sup` gen_servers
+also sit `Runnable mbox=1`). C BEAM oracle re-captured this session via
+`ct:run_test/1` -> `{2,2,{0,0}}` (the OTP `ct_run` CLI binary crashes early in
+this sandbox -- no-tty `-s` shell artifact -- so the programmatic API is the
+authoritative oracle). See `backlog.md` §10 B-CT-TSSPIN.]**
 
 **B-CT-IOFMT RESOLVED 2026-06-15 (slot-1).** `dreamvm-bif-erlang`'s
 `io:format/{2,3}` + `io:fwrite/{2,3}` now forward the OTP function-form
