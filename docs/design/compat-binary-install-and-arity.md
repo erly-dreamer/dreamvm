@@ -466,8 +466,8 @@ unrecognised pass-through, `-extra`, consumed dash-looking values, supported
 and passthrough flags, glued `+` forms DREAM does not yet parse, and an
 `erl` symlink e2e with the report sink.
 
-**CB-4c -- basename symlink wiring + test-PATH validation (the real
-goal).** The v0.6 goal is that the binaries **behave identically when
+**CB-4c: basename symlink wiring + test-PATH validation (LANDED).** The
+v0.6 goal is that the binaries **behave identically when
 basename-invoked from a user's PATH**, NOT that DREAM ships an installer.
 So validation does not need a system install: a TEST harness creates a
 temp dir of `erl`/`erlc`/`escript`/`elixir`/`iex`/`mix` symlinks ->
@@ -475,12 +475,19 @@ the built `dream`, prepends it to `PATH`, and asserts each basename
 dispatches + behaves like OTP 29.0.1.
 - Gate: through the temp-PATH symlinks (argv[0] basename), `erlc
   --version`, `escript -h`, `erl -noshell -eval 'halt(0).'`, and a real
-  `erlc foo.erl` each run + match C BEAM stdout/exit. `iex`/`elixir`/`mix`
-  symlinks dispatch to the Elixir path (smoke basename resolution if CB-3
-  boot is incomplete). `which erl` (with the temp dir on PATH) resolves to
-  the DREAM symlink.
+  `erlc foo.erl` each run + match C BEAM stdout/exit where OTP produces a
+  stable frontend result. `iex`/`elixir`/`mix` symlinks dispatch to the
+  Elixir path (smoke basename resolution if CB-3 boot is incomplete).
+  `which erl` (with the temp dir on PATH) resolves to the DREAM symlink.
+Implementation: `integration.rs` builds the temp PATH symlink set and drives
+the pinned OTP 29.0.1 frontends for comparison. `discover_otp_root` and
+`discover_elixir_root` now keep scanning PATH after a candidate resolves to
+DREAM's own compat symlink, which is the real drop-in layout. The escript
+launcher mirrors `escript.c` by stripping leading pre-script options into
+`escript:start/1` arguments and by returning the C frontend's missing-filename
+error before VM boot when no script remains.
 
-**CB-4b (DE-EMPHASISED -- packaging, not a v0.6 goal) -- `$ROOT`-shaped
+**CB-4b (DE-EMPHASISED, packaging, not a v0.6 goal): `$ROOT`-shaped
 install layout + scriptable install.**
 Per Daniel (2026-06-15): we do NOT need to ship a system installer for
 v0.6; a test PATH dir (CB-4c) suffices to prove drop-in behaviour. Defer

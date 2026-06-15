@@ -79,10 +79,9 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   CB-4a's arity-scan base). The goal is NOT that DREAM ships a system
 >   installer. It is that `erl`/`erlc`/... **behave identically when
 >   basename-invoked from a user's PATH** (correct argv[0] dispatch +
->   faithful args/flags). The remaining substance is: **CB-4c** symlink
->   wiring + a TEST harness that adds a temp dir of `erl`->`dream` symlinks
->   to `PATH` and asserts each basename behaves like OTP. **CB-4b**
->   (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
+>   faithful args/flags). **CB-4a**, **CB-4c**, and **CB-4f** are landed.
+>   The remaining drop-in blocker is the **CB-4u** usability floor below.
+>   **CB-4b** (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
 >   A test PATH dir suffices for validation; a real installer is packaging,
 >   not a v0.6 goal.
 > - **CB-4u dev-tool USABILITY FLOOR (NOT deferred, rides with this

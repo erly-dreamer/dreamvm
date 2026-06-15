@@ -151,24 +151,54 @@ fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// part of the escript *contract*; it governs Ctrl-C/Ctrl-G handling, which the
 /// DREAM daemon owns directly).
 fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let split = split_escript_args(&user_args);
     let mut flags = vec![
         "-noshell".to_string(),
         "-boot".to_string(),
         "no_dot_erlang".to_string(),
     ];
-    // Splice the `%%!` row's args (if any) before `-run escript start`, matching
-    // `escript.c::append_shebang_args`. The script path is the first user arg.
-    if let Some(script_path) = user_args.first() {
+    // Splice the `%%!` row's args (if any) before `-run escript start`,
+    // matching `escript.c::append_shebang_args`. Leading options are not the
+    // script path; the first non-option token is.
+    if let Some((_, script_path, _)) = split.as_ref() {
         flags.extend(parse_shebang_args(std::path::Path::new(script_path)));
     }
     flags.extend([
         "-run".to_string(),
         "escript".to_string(),
         "start".to_string(),
-        "-extra".to_string(),
     ]);
-    flags.extend(user_args);
+    if let Some((options, script_path, script_args)) = split {
+        flags.extend(options);
+        flags.push("-extra".to_string());
+        flags.push(script_path);
+        flags.extend(script_args);
+    } else {
+        flags.push("-extra".to_string());
+    }
     flags
+}
+
+fn run_as_escript(user_args: Vec<String>) -> ExitCode {
+    if split_escript_args(&user_args).is_none() {
+        eprintln!("escript: Missing filename\n");
+        return ExitCode::FAILURE;
+    }
+    daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(user_args))
+}
+
+fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<String>)> {
+    let mut options = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = user_args.get(i)
+        && arg.starts_with('-')
+    {
+        options.push(arg.strip_prefix('-').unwrap_or(arg).to_string());
+        i += 1;
+    }
+    let script_path = user_args.get(i)?.clone();
+    let script_args = user_args[i + 1..].to_vec();
+    Some((options, script_path, script_args))
 }
 
 /// Parse the `%%!` emu-args row of an escript and return its whitespace-split
@@ -372,9 +402,9 @@ fn elixir_root_flags() -> Vec<String> {
 }
 
 /// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`,
-/// `lib/iex/ebin`, ...): `DREAM_ELIXIR_ROOT` if set, else the `elixir` (or
-/// `iex`) binary on PATH resolved to its real path and walked up two levels
-/// (`<root>/bin/elixir` -> `<root>`).
+/// `lib/iex/ebin`, ...): `DREAM_ELIXIR_ROOT` if set, else each `elixir`,
+/// `iex`, and `mix` candidate on PATH resolved to its real path and walked up
+/// two levels (`<root>/bin/elixir` -> `<root>`).
 ///
 /// Mirrors the `bin/elixir` launcher, which computes `SCRIPT_PATH` as
 /// `dirname(readlink_f("$0"))` and uses `$SCRIPT_PATH/../lib`. DREAM walks the
@@ -396,21 +426,20 @@ fn discover_elixir_root() -> Option<PathBuf> {
         return None;
     }
 
-    // The `elixir`/`iex`/`mix` on PATH lives at `<root>/bin/<name>`. Resolve
-    // symlinks (mise shims, asdf), then walk `bin/<name>` -> `bin` -> `<root>`.
+    // The real `elixir`/`iex`/`mix` on PATH lives at `<root>/bin/<name>`.
+    // Resolve symlinks (mise shims, asdf), then walk `bin/<name>` -> `bin` ->
+    // `<root>`. If DREAM's compat symlink is first on PATH, keep scanning so a
+    // drop-in PATH layout can still discover the backing Elixir install.
     for name in ["elixir", "iex", "mix"] {
-        let Some(bin) = which_on_path(name) else {
-            continue;
-        };
-        // If this is our own symlink (the OTP-shim install), skip it -- it would
-        // not have a `lib/elixir/ebin` sibling anyway.
-        let Ok(real) = bin.canonicalize() else {
-            continue;
-        };
-        if let Some(root) = real.parent().and_then(Path::parent)
-            && root.join("lib").join("elixir").join("ebin").is_dir()
-        {
-            return Some(root.to_path_buf());
+        for bin in path_candidates(name) {
+            let Ok(real) = bin.canonicalize() else {
+                continue;
+            };
+            if let Some(root) = real.parent().and_then(Path::parent)
+                && root.join("lib").join("elixir").join("ebin").is_dir()
+            {
+                return Some(root.to_path_buf());
+            }
         }
     }
 
@@ -422,13 +451,16 @@ fn discover_elixir_root() -> Option<PathBuf> {
     None
 }
 
-/// Minimal PATH lookup (std has no `which`): first executable named `name` in
-/// the `PATH` env var's entries. Mirrors `daemon_cmd::which_on_path`.
-fn which_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+/// Minimal PATH lookup (std has no `which`): executable files named `name` in
+/// PATH order. Mirrors `daemon_cmd::path_candidates`.
+fn path_candidates(name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .filter(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// DT-CT-1: assemble the `erl_flags` vector for a `ct_run` invocation, consuming
@@ -962,7 +994,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "escript"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(user_args));
+        return run_as_escript(user_args);
     }
 
     // DT-CT-1: `ct_run` launcher. When invoked as `ct_run` (a symlink to
@@ -1072,9 +1104,7 @@ fn main() -> ExitCode {
             daemon_cmd::run(args)
         }
         Command::Erlc { args } => daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(args)),
-        Command::Escript { args } => {
-            daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(args))
-        }
+        Command::Escript { args } => run_as_escript(args),
         Command::CtRun { args } => daemon_cmd::run_as_erl_tool("ct_run", ct_run_erl_flags(args)),
         Command::Dialyzer { args } => {
             daemon_cmd::run_as_erl_tool("dialyzer", dialyzer_erl_flags(args))
@@ -1949,6 +1979,31 @@ mod unit_tests {
                 "beta",
             ]
         );
+    }
+
+    #[test]
+    fn escript_erl_flags_strips_pre_script_options() {
+        // escript.c pushes options before the script as arguments to
+        // escript:start/1, with one leading hyphen stripped, then puts the
+        // first non-option token after `-extra` as the script path.
+        let flags = escript_erl_flags(vec![
+            "-s".into(),
+            "--emu".into(),
+            "hello.escript".into(),
+            "alpha".into(),
+        ]);
+        let run = flags.iter().position(|f| f == "-run").unwrap();
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(
+            &flags[run..extra],
+            &["-run", "escript", "start", "s", "-emu"]
+        );
+        assert_eq!(&flags[extra + 1..], &["hello.escript", "alpha"]);
+    }
+
+    #[test]
+    fn split_escript_args_missing_when_only_options() {
+        assert!(split_escript_args(&["-h".to_string()]).is_none());
     }
 
     #[test]

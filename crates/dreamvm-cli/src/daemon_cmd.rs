@@ -2631,9 +2631,9 @@ fn discover_otp_lib_ebins() -> Option<(PathBuf, Vec<PathBuf>)> {
 /// The PATH query handles every install method uniformly (system
 /// package, kerl, mise shims) without hardcoding version-manager
 /// layouts. Two guards against `erl` resolving back to DREAM itself
-/// (the OTP-shim symlink dispatch): a canonical-path comparison with
-/// the current executable, plus the `DREAMVM_OTP_DISCOVERY` env marker
-/// that makes a shim-invoked dreamvm-cli exit immediately instead of
+/// (the OTP-shim symlink dispatch): scan past candidates whose canonical
+/// path is the current executable, and set the `DREAMVM_OTP_DISCOVERY`
+/// env marker so a shim-invoked dreamvm-cli exits immediately instead of
 /// booting a daemon (see `main.rs`).
 fn discover_otp_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
@@ -2648,42 +2648,53 @@ fn discover_otp_root() -> Option<PathBuf> {
         return None;
     }
 
-    let erl = which_on_path("erl")?;
-    if let (Ok(resolved), Ok(me)) = (
-        erl.canonicalize(),
-        std::env::current_exe().and_then(|p| p.canonicalize()),
-    ) && resolved == me
-    {
-        // `erl` on PATH is this very binary (OTP-shim symlink); asking
-        // it for code:root_dir() would recurse.
-        return None;
-    }
+    let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    for erl in path_candidates("erl") {
+        if let (Ok(resolved), Some(me)) = (erl.canonicalize(), me.as_ref())
+            && resolved == *me
+        {
+            // `erl` on PATH is this very binary (OTP-shim symlink). Keep
+            // scanning for the real OTP install behind the compat PATH entry.
+            continue;
+        }
 
-    let out = std::process::Command::new(&erl)
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-        ])
-        .env("DREAMVM_OTP_DISCOVERY", "1")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        let Ok(out) = std::process::Command::new(&erl)
+            .args([
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+            ])
+            .env("DREAMVM_OTP_DISCOVERY", "1")
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(stdout) = String::from_utf8(out.stdout) else {
+            continue;
+        };
+        let root = PathBuf::from(stdout.trim());
+        if root.is_dir() {
+            return Some(root);
+        }
     }
-    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    root.is_dir().then_some(root)
+    None
 }
 
-/// Minimal PATH lookup (std has no `which`): first executable named
-/// `name` in the `PATH` env var's entries.
-fn which_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+/// Minimal PATH lookup (std has no `which`): executable files named `name` in
+/// PATH order.
+fn path_candidates(name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .filter(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// Return the value of the last `-boot <value>` flag in the token stream, or

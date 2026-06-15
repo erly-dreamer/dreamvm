@@ -20,6 +20,97 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
     dreamvm_test_fixtures::fixture_path(name)
 }
 
+#[cfg(unix)]
+struct CapturedOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(unix)]
+fn command_output_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    context: &str,
+) -> CapturedOutput {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {context}: {e}"));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().expect("wait after kill");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout).unwrap();
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+
+    if timed_out {
+        panic!(
+            "{context} did not exit within {timeout:?}\nstatus: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    CapturedOutput {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(unix)]
+fn compat_path_symlink_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::TempDir::new().expect("create compat PATH tempdir");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    for name in ["erl", "erlc", "escript", "elixir", "iex", "mix"] {
+        symlink(&bin, tmp.path().join(name))
+            .unwrap_or_else(|e| panic!("create {name} compat symlink: {e}"));
+    }
+    tmp
+}
+
+#[cfg(unix)]
+fn path_with_prepended(dir: &std::path::Path) -> std::ffi::OsString {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).expect("join PATH entries")
+}
+
+#[cfg(unix)]
+fn dream_path_command(name: &str, path: &std::ffi::OsStr) -> std::process::Command {
+    let mut command = std::process::Command::new(name);
+    command
+        .env("PATH", path)
+        .env("DREAM_LOG", "warn")
+        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAM_ELIXIR_ROOT");
+    command
+}
+
 // ---------------------------------------------------------------------------
 // `run` subcommand: happy path
 // ---------------------------------------------------------------------------
@@ -1439,6 +1530,220 @@ fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
         status.success(),
         "mix -noshell must exit 0 on SIGTERM, got {status:?}"
     );
+}
+
+/// CB-4c: a user's shell must resolve `erl` to DREAM's compat symlink when the
+/// DREAM bin dir is first on PATH.
+#[cfg(unix)]
+#[test]
+fn compat_path_resolves_erl_to_temp_dream_symlink() {
+    let symlinks = compat_path_symlink_dir();
+    let path = path_with_prepended(symlinks.path());
+
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "command -v erl"]).env("PATH", &path);
+    let out = command_output_with_timeout(
+        command,
+        std::time::Duration::from_secs(5),
+        "command -v erl with compat PATH",
+    );
+
+    assert!(
+        out.status.success(),
+        "command -v erl failed: {}",
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout.trim(),
+        symlinks.path().join("erl").to_str().unwrap(),
+        "PATH lookup must choose DREAM's erl symlink first"
+    );
+}
+
+/// CB-4c: the Erlang-family basenames must run through PATH symlinks, while
+/// OTP root discovery skips those symlinks and finds the real pinned OTP.
+#[cfg(unix)]
+#[test]
+fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping CB-4c PATH smoke: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    let real_erlc = otp_root.join("bin/erlc");
+    let real_escript = otp_root.join("bin/escript");
+    if !(real_erl.is_file() && real_erlc.is_file() && real_escript.is_file()) {
+        eprintln!("skipping CB-4c PATH smoke: pinned OTP frontends are incomplete");
+        return;
+    }
+
+    let symlinks = compat_path_symlink_dir();
+    let path = path_with_prepended(symlinks.path());
+    let timeout = std::time::Duration::from_secs(30);
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), "halt().".into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(c_erl, timeout, "C BEAM erl -eval halt");
+
+    let mut dream_erl = dream_path_command("erl", &path);
+    dream_erl.args(&eval_args);
+    let dream_erl = command_output_with_timeout(dream_erl, timeout, "DREAM erl -eval halt");
+    assert_eq!(dream_erl.status.code(), c_erl.status.code());
+    assert_eq!(dream_erl.stdout, c_erl.stdout);
+    assert_eq!(dream_erl.stderr, c_erl.stderr);
+
+    let mut c_erlc_version = std::process::Command::new(&real_erlc);
+    c_erlc_version.arg("--version");
+    let c_erlc_version =
+        command_output_with_timeout(c_erlc_version, timeout, "C BEAM erlc --version");
+
+    let mut dream_erlc_version = dream_path_command("erlc", &path);
+    dream_erlc_version.arg("--version");
+    let dream_erlc_version =
+        command_output_with_timeout(dream_erlc_version, timeout, "DREAM erlc --version");
+    assert_eq!(
+        dream_erlc_version.status.code(),
+        c_erlc_version.status.code()
+    );
+    assert_eq!(dream_erlc_version.stdout, c_erlc_version.stdout);
+    assert_eq!(dream_erlc_version.stderr, c_erlc_version.stderr);
+
+    let mut c_escript_help = std::process::Command::new(&real_escript);
+    c_escript_help.arg("-h");
+    let c_escript_help = command_output_with_timeout(c_escript_help, timeout, "C BEAM escript -h");
+
+    let mut dream_escript_help = dream_path_command("escript", &path);
+    dream_escript_help.arg("-h");
+    let dream_escript_help =
+        command_output_with_timeout(dream_escript_help, timeout, "DREAM escript -h");
+    assert_eq!(
+        dream_escript_help.status.code(),
+        c_escript_help.status.code()
+    );
+    assert_eq!(dream_escript_help.stdout, c_escript_help.stdout);
+    assert_eq!(dream_escript_help.stderr, c_escript_help.stderr);
+
+    let compile_dir = tempfile::TempDir::new().expect("create erlc compile tempdir");
+    let source = compile_dir.path().join("cb4c_path_probe.erl");
+    std::fs::write(
+        &source,
+        "-module(cb4c_path_probe).\n-export([main/0]).\nmain() -> ok.\n",
+    )
+    .expect("write erlc source");
+    let c_out = compile_dir.path().join("c_beam");
+    let dream_out = compile_dir.path().join("dream");
+    std::fs::create_dir_all(&c_out).expect("create C BEAM output dir");
+    std::fs::create_dir_all(&dream_out).expect("create DREAM output dir");
+
+    let mut c_compile = std::process::Command::new(&real_erlc);
+    c_compile.arg("-o").arg(&c_out).arg(&source);
+    let c_compile = command_output_with_timeout(c_compile, timeout, "C BEAM erlc compile");
+
+    let mut dream_compile = dream_path_command("erlc", &path);
+    dream_compile.arg("-o").arg(&dream_out).arg(&source);
+    let dream_compile = command_output_with_timeout(dream_compile, timeout, "DREAM erlc compile");
+    assert_eq!(dream_compile.status.code(), c_compile.status.code());
+    assert_eq!(dream_compile.stdout, c_compile.stdout);
+    assert_eq!(dream_compile.stderr, c_compile.stderr);
+    assert!(
+        dream_out.join("cb4c_path_probe.beam").is_file(),
+        "DREAM erlc through PATH must write the compiled beam"
+    );
+}
+
+/// CB-4c: with DREAM's `elixir`, `iex`, and `mix` symlinks first on PATH, the
+/// launchers still find the real Elixir install behind those compat entries.
+#[cfg(unix)]
+#[test]
+fn compat_path_elixir_basenames_skip_self_symlinks_for_root_discovery() {
+    let Some(_elixir_root) = mise_elixir_root_dir() else {
+        eprintln!("skipping CB-4c Elixir PATH smoke: mise Elixir not installed");
+        return;
+    };
+
+    let symlinks = compat_path_symlink_dir();
+    let path = path_with_prepended(symlinks.path());
+
+    let mut elixir = dream_path_command("elixir", &path);
+    elixir.args(["-e", ":erlang.halt(0)"]);
+    let elixir = command_output_with_timeout(
+        elixir,
+        std::time::Duration::from_secs(45),
+        "DREAM elixir -e through compat PATH",
+    );
+    assert!(
+        elixir.status.success(),
+        "elixir through compat PATH must halt cleanly\nstdout:\n{}\nstderr:\n{}",
+        elixir.stdout,
+        elixir.stderr
+    );
+    assert!(
+        !elixir.stderr.contains("no Elixir installation found"),
+        "Elixir discovery must skip DREAM's PATH symlink and find the real install"
+    );
+
+    for name in ["iex", "mix"] {
+        use std::io::Read;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut command = dream_path_command(name, &path);
+        command
+            .arg("-noshell")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {name} through compat PATH: {e}"));
+        std::thread::sleep(Duration::from_millis(500));
+
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!(
+                "{name} exited prematurely through compat PATH with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+
+        let pid = child.id().to_string();
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{name} did not exit within 5s of SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            status.success(),
+            "{name} -noshell through compat PATH must exit 0 on SIGTERM, got {status:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

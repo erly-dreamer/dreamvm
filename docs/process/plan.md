@@ -271,27 +271,24 @@ The *Now*-adjacent slice is the drop-in compat-binary path; full detail in
 `backlog.md`, `docs/design/compat-binary-install-and-arity.md`, and the
 dev-tool usability floor note.
 
-1. **CB-4c basename symlink PATH harness.** Build the temp-dir symlink test
-   that puts `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix` on PATH
-   as `dream` symlinks and asserts basename behaviour matches the
-   subcommands.
-2. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
+1. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
    `rebar3 compile` GAP-R2 `{badfun}`, IEx prompt hang, Elixir
    `Module.ParallelChecker.verify/1`, and string-literal forwarding for
    `erl -eval` / `elixir -e`.
-3. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
+2. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
    is no longer hiding missing surfaces.
-4. **Push both mains** (DREAM + erly), respecting the erly/DREAM
+3. **Push both mains** (DREAM + erly), respecting the erly/DREAM
    atomic-landing discipline for any trait-shape commit.
 
 ## Last completed
 
-**CB-4f flag-surface support classes.** The compat launcher path now
-classifies recognised OTP launcher flags as `supported`, `passthrough`, or
-`raise-not-yet` after `-args_file` expansion and before boot. Recognised
-unsupported flags fail with `dream: <tool>: flag '<flag>' not yet supported`
-and write a `DREAM_COMPAT_REPORT` record when configured; unrecognised flags
-still pass through to the existing OTP-compatible warn/strict path.
+**CB-4c basename symlink PATH harness.** The integration suite now creates a
+temp dir containing `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix`
+symlinks to `dreamvm-cli`, prepends it to PATH, verifies shell resolution,
+and runs OTP-matched smoke probes through those basenames. OTP and Elixir
+discovery now scan past DREAM's own compat symlinks, so drop-in PATH layouts
+can still find the backing pinned installs. The escript launcher also mirrors
+OTP's pre-script option split and missing-filename error.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

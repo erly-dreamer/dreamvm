@@ -12,6 +12,7 @@ Milestone: v0.2 (routes through Vm::run_scheduled at C1);
   while preserving `user_sup` exact-arity semantics);
   v0.6 CB-4f (compat launcher flag support classes, recognised unsupported
   flags raise + report);
+  v0.6 CB-4c (temp PATH compat symlink harness + self-symlink discovery skip);
   v0.6 #cc-1 (`cluster status`: RPC-based peer query via `erly-rpc-tokio`);
   v0.6 #cc-3 (`doctor`: local health-check battery);
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
@@ -583,6 +584,16 @@ surface is still future work.
   Unrecognised flags still pass through to the existing forward-compat
   warn/strict path. When `DREAM_COMPAT_REPORT` names a file, each raised gap
   is appended as a tab-separated record for backlog discovery.
+
+  **CB-4c PATH symlink validation.** Integration coverage now builds a temp
+  PATH directory with `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix`
+  symlinks to `dreamvm-cli` and invokes the basenames through shell lookup,
+  matching the real drop-in layout. OTP root discovery and Elixir root
+  discovery scan past DREAM's own compat symlinks so the backing pinned
+  installs remain discoverable when DREAM is first on PATH. The `escript`
+  launcher also mirrors OTP's C frontend option split: leading pre-script
+  options are stripped into `escript:start/1` arguments, and a missing script
+  exits before VM boot with OTP's missing-filename diagnostic.
 
   **Gleam invocation forms handled:**
 
