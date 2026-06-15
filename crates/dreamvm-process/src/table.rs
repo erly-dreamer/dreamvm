@@ -4168,6 +4168,105 @@ mod tests {
         );
     }
 
+    /// GAP-10 regression: a registered server name must resolve to its OWNER
+    /// pid and route to that owner -- never to the calling process -- even when
+    /// the caller's pid carries a divergent (live EPMD) creation.
+    ///
+    /// This is the process-registration half of the dialyzer `--build_plt`
+    /// `exit(calling_self)` defect. OTP's `gen:call` does `Process = where(Name)`
+    /// (i.e. `whereis(Name)`) then guards `Process =:= self() -> exit(calling_self)`
+    /// (`gen.erl:231`). The bug surfaced when a local pid that had round-tripped
+    /// over distribution came back stamped with the live creation: keyed under
+    /// the generator's creation (`0`), the stamped pid missed the
+    /// `ProcessTable.processes` hash and a `Pid ! Msg` silently dropped. A
+    /// caller whose own identity diverged could then have a named send mis-route
+    /// such that the resolved target effectively collapsed onto self.
+    ///
+    /// The two invariants this locks in:
+    ///   1. `whereis_name(Name)` returns the OWNER's registry pid, distinct from
+    ///      any creation-divergent caller pid -- it never collapses onto self.
+    ///   2. Routing to that resolved pid reaches the owner's mailbox under the
+    ///      table key, regardless of the resolved pid's creation field.
+    ///
+    /// OTP reference: `register.c::erts_whereis_name_to_id` (name -> owner id) +
+    /// `external.c:3107,3125` (`dec_pid` drops creation for a this-node pid, so
+    /// an internal pid's identity is `(num, ser)` only -- `erl_term.h:660`).
+    #[test]
+    fn whereis_resolves_to_owner_not_caller_under_creation_divergence() {
+        let mut t = table();
+        // The CALLER (the gen:call'er). It registers nothing.
+        let caller = t.spawn(SpawnOpts::default());
+        // A DIFFERENT process: the registered server (the gen_server owner).
+        let owner = t.spawn(SpawnOpts::default());
+        let name = t.atom_table.intern("dialyzer_codeserver").unwrap();
+        t.register_name(name.clone(), owner.clone())
+            .expect("register the owner under the name");
+
+        // (1) whereis resolves to the owner -- NOT the caller / self.
+        let resolved = match t.whereis_name(&name) {
+            Some(RegName::Pid(p)) => p,
+            other => panic!("whereis must resolve to the owner pid, got {other:?}"),
+        };
+        assert_eq!(resolved, owner, "whereis(Name) must return the OWNER's pid");
+        assert_ne!(
+            resolved, caller,
+            "whereis(Name) must never collapse onto the caller's pid \
+             (this is the `Process =:= self()` -> calling_self surface)"
+        );
+
+        // (2) A `gen:call`-shaped send to the resolved pid must reach the OWNER,
+        // even when the resolved pid is presented with a divergent creation (as
+        // a dist-round-tripped local pid would be). It must NOT land in the
+        // caller's own mailbox and must NOT route off-node.
+        const LIVE_CREATION: u32 = 1_781_443_644;
+        let resolved_stamped = ErlPid::new(
+            resolved.node().clone(),
+            resolved.id(),
+            resolved.serial(),
+            LIVE_CREATION,
+        );
+        let to = Term::pid(Pid::new(resolved_stamped));
+        let routed = t
+            .deliver_send(&caller, &to, Term::from(7i64), false)
+            .expect("send to the resolved name must route, not error");
+        assert_eq!(
+            routed,
+            Some(owner.clone()),
+            "the send must resolve to the OWNER under its table key"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "a local owner pid (any creation) routes locally, never via dist"
+        );
+        assert_eq!(
+            t.get(&owner).expect("owner alive").mailbox.len(),
+            1,
+            "the message must land in the OWNER's mailbox"
+        );
+        assert_eq!(
+            t.get(&caller).expect("caller alive").mailbox.len(),
+            0,
+            "the message must NOT land in the caller's own mailbox (calling_self)"
+        );
+    }
+
+    /// GAP-10 companion: an unregistered name resolves to `None` (the BIF layer
+    /// maps this to the atom `undefined`), never to the caller. OTP's
+    /// `erts_whereis_name_to_id` initialises `res = am_undefined` and only
+    /// overwrites it on a hash hit (`register.c`), so an unknown name can never
+    /// surface as a live pid -- let alone self.
+    #[test]
+    fn whereis_unregistered_name_is_none_never_self() {
+        let mut t = table();
+        let _caller = t.spawn(SpawnOpts::default());
+        let unknown = t.atom_table.intern("no_such_registered_name").unwrap();
+        assert_eq!(
+            t.whereis_name(&unknown),
+            None,
+            "an unregistered name resolves to None (undefined), never a pid"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Link / Unlink
     // -----------------------------------------------------------------------

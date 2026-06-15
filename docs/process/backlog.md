@@ -896,8 +896,10 @@ Chunk sequence (priority by tooling unblock; full DoD in the design):
   the `re:run` level**) -> DT-4
   PLT-build on DREAM (write path + staleness; **BLOCKED 2026-06-14 on
   GAP-9 `--build_plt --apps erts` UB-panic in interp/gc unsafe-arena +
-  GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)` interp
-  process-registration; both FILED**) -> DT-5 typer source mode
+  ~~GAP-10 `--build_plt <single.beam>` -> `exit(calling_self)`~~ RESOLVED
+  (local-pid creation-mismatch at table lookup; `localize_pid_for_lookup`).
+  build_plt now reaches GAP-11 (`cerl_trees:label/2` -> `cerl:type(ok)`
+  interp defect)**) -> DT-5 typer source mode
   (`compile:noenv_file`); DT-6 full-PLT perf deferred), CB-10 `ct_run`
   (own sub-design
   `docs/design/ct-run-compat.md`: launcher reuses the multi-`-s` seam
@@ -2265,11 +2267,36 @@ faithful):
   -p dreamvm-gc -p dreamvm-term` green in all three feature states; the
   differential oracle unaffected.
 - **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
-  `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
-  a `gen_server:call` target resolves to the caller's own pid
-  (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
+  `exit(calling_self)` -- RESOLVED.** Root cause was the local-pid
+  creation-mismatch at table lookup (a dist-round-tripped / live-EPMD-
+  creation-stamped local pid missed the `ProcessTable.processes` key,
+  keyed under the generator's creation `0`), so `gen:call`'s
+  `where(Name)` -> `Pid ! Msg` mis-routed and the named-server resolution
+  could collapse onto self (`gen.erl:231` `Process =:= self()`). Fixed by
+  `ProcessTable::localize_pid_for_lookup` (normalize a same-node pid to the
+  table-key creation before lookup; OTP `dec_pid` drops creation for a
+  this-node pid, `external.c:3107,3125`, `erl_term.h:660`). Regression
+  (failing-first, proven by neutralizing the helper):
+  `whereis_resolves_to_owner_not_caller_under_creation_divergence` +
+  `whereis_unregistered_name_is_none_never_self` in `dreamvm-process`.
+  Verified end-to-end: a daemon-path `gen_server:call` to a `{local,Name}`
+  server returns the server pid (`selfeq=false`), matching OTP. `build_plt`
+  now progresses PAST `calling_self` and fails later at a SEPARATE
+  interpreter defect (see GAP-11).
+- **GAP-11 (blocks DT-4, NEW): `--build_plt` crashes in
+  `cerl_trees:label/2` with `function_clause {cerl,type,[ok]}` (single
+  beam) / `{badrecord,ok}` in `dict:get_slot` (multi-beam).** Surfaced
+  once GAP-10 was closed. Localized: `cerl:from_records/1` and
+  `cerl_trees:size/1` succeed on DREAM (TREE=`module`, SIZE matches OTP),
+  but `cerl_trees:label(Tree, 0)` -- a deep recursive map-fold relabel
+  with `#{VarName := L}` match guards -- produces a subtree of `ok` where
+  OTP returns the labeled module. Pure-interpreter execution defect in the
+  recursive label walk (NOT process registration); crate `dreamvm-interp`
+  (+ possibly loader/abstract_code term shape). Repro:
+  `dialyzer_utils:get_core_from_beam` then `cerl_trees:label/2` on a
+  `+debug_info` beam, vs OTP `LABELED type=module`.
 
-Next levers: ~~fix GAP-8 (1-spot, closes DT-3a byte-exact)~~ DONE; fix GAP-9+GAP-10
+Next levers: ~~fix GAP-8~~ DONE; ~~fix GAP-10~~ DONE; fix GAP-9 + GAP-11
 (unblocks DT-4 PLT build on DREAM); then DT-5 typer source mode. DT-6
 full-PLT perf stays deferred.
 

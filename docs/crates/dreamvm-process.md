@@ -275,7 +275,13 @@ Exit signal semantics cited from OTP source:
     `_unchecked_internal_pid_node` is always `erts_this_node`,
     `erl_term.h:660`). Same shape as `normalize_timer_ref_for_lookup` in
     `dreamvm-bif-erlang`, which strips a round-tripped timer ref's creation at
-    lookup time.
+    lookup time. This normalization is also what made `dialyzer --build_plt`'s
+    `exit(calling_self)` (GAP-10) disappear: `gen:call`'s `where(Name)` ->
+    `Pid ! Msg` to a named server mis-routed when the resolved local pid carried
+    a divergent creation, so the named resolution could collapse onto self.
+    Regression: `whereis_resolves_to_owner_not_caller_under_creation_divergence`
+    + `whereis_unregistered_name_is_none_never_self` (failing-first against a
+    neutralized helper).
   - **Alias-ref local-vs-remote classification (`deliver_send` `Ref` arm,
     `LOCAL_REF_NODE_SENTINEL`).** A `Pid ! Msg` whose target is a `Ref`
     (the `[alias|Ref]` reply tag `gen_server:call` uses, OTP 24+) routes
