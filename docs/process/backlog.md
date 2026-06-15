@@ -2257,15 +2257,32 @@ runtime. Static dependency analysis landed at
 sequence + readiness in `docs/design/dialyzer-typer-compat.md`.
 Trigger: after dialyzer scoping pass lands.
 
-State (empirical loop 2026-06-14, OTP 29.0.1): **dialyzer builds nothing
-new but the READ path is a drop-in.** `dream dialyzer --plt <prebuilt>
-<mod.beam>` boots OTP's `dialyzer.beam`, reads a C-BEAM-built classic
-PLT, analyses, and emits warnings + exit codes byte-exact with C BEAM
-under `--no_indentation` (clean -> exit 0 `done (passed successfully)`;
-spec/typing discrepancy -> exit 2 with identical warning text). DT-1/2/3
-are green. Three runtime-crate gaps found by pushing past DT-3 (all FILED
-in the design doc; none is a `dreamvm-cli` gap -- the launcher is
-faithful):
+State (FULL drop-in verified end-to-end 2026-06-15, slot-4, OTP 29.0.1):
+**dialyzer is a working drop-in on DREAM end-to-end -- build a PLT on
+DREAM, then analyze against it, byte-exact with C BEAM.** Verified with
+real `dream dialyzer`/`typer` (no mocks):
+- **Build PLT on DREAM (DT-4):** `dream dialyzer --build_plt --apps erts`
+  writes a valid 126 KB classic PLT; `--plt_info` reads back the identical
+  22-file erts module list as C BEAM; the DREAM-built PLT is cross-VM
+  portable (C BEAM dialyzer reads + analyzes with it byte-exact). Single-
+  beam build byte-identical too (GAP-10 closed). Build cost ~6m40s vs
+  C BEAM ~0.76s (~525x; the DT-6 interpreter perf boundary, not a
+  correctness gap).
+- **Analyze (DT-3):** `dream dialyzer --plt <plt> <mod.beam>` byte-exact
+  vs C BEAM under BOTH a DREAM-built and a C-BEAM-built PLT (clean ->
+  exit 0 `done (passed successfully)`; discrepancy -> exit 2 identical
+  warning), and under BOTH default- and `--no_indentation` (DT-3a closed:
+  the wrapped signature incl. intra-tuple spacing matches).
+- **typer (DT-5):** `dream typer --plt <plt> mod.erl` emits inferred
+  `-spec`s byte-identical to C BEAM (full `compile:noenv_file` source->Core).
+DT-1/2/3/3a/4/5 all green. The committed differential
+`crates/dreamvm-cli/tests/dream_dialyzer_diff.rs` (`#[ignore]`d, minutes
+on the interpreter) covers DT-3 (no-indent + default-indent) and DT-4
+(build-on-DREAM + cross-VM `plt_info`); both pass.
+
+The runtime-crate gaps found pushing past DT-3, now resolved (none was a
+`dreamvm-cli` gap -- the launcher is faithful); the one residual is
+GAP-12:
 
 - **GAP-8 (closes DT-3a): `re:run/2,3` reject iolist subjects. --
   RESOLVED.** Crate `dreamvm-bif-erlang`, `src/re.rs`. The SUBJECT path
@@ -2357,11 +2374,13 @@ faithful):
   consecutive minor GCs (the inets/dialyzer shape), Miri-clean. `cargo test
   -p dreamvm-gc -p dreamvm-term` green in all three feature states; the
   differential oracle unaffected.
-- **GAP-10 (blocks DT-4): `--build_plt <single.beam>` ->
-  `exit(calling_self)`.** Crate `dreamvm-interp` (process registration):
-  a `gen_server:call` target resolves to the caller's own pid
-  (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
-  (Not re-reached 2026-06-15: GAP-11 fires first on every codeserver path.)
+- **GAP-10 (`--build_plt <single.beam>` -> `exit(calling_self)`). --
+  RESOLVED (re-verified 2026-06-15, slot-4).** The `calling_self` symptom
+  was downstream of the GAP-11 `ets:foldl/3` corruption on the codeserver
+  path; with GAP-11 closed, `dream dialyzer --build_plt --output_plt p.plt
+  dt_clean.beam` COMPLETES byte-identical to C BEAM (exit 2,
+  `erlang:get_module_info/{1,2}` unknown-fn warnings, valid single-module
+  PLT). No process-registration fix was needed.
 - **GAP-11 / GAP-14 (RESOLVED 2026-06-15, slot-1; crate `dreamvm-interp`
   -- the native `ets:foldl/3` HO-BIF tail-call resume path). Was the
   DOMINANT dialyzer blocker; gated DT-4 build AND regressed DT-3 read.**
@@ -2412,37 +2431,18 @@ faithful):
   and writes a structurally-valid classic PLT (`plt_info` reads it back,
   warnings byte-match OTP). DT-4 write path is unblocked; DT-3 read-path
   regression is resolved (the same `ets_dict_to_dict` conversion).
-- **GAP-12 (RESOLVED 2026-06-15, slot-3; crate `dreamvm-interp`):
-  `erlang:halt/0,1` does not terminate the calling process.** Code after
-  `erlang:halt(N)` still executed; the OS exit code was correct but the
-  synchronous "nothing runs after halt" contract was violated. Repro:
-  `go(_) -> io:format("B~n"), erlang:halt(0), io:format("A~n").` -- DREAM
-  printed B then A; OTP prints only B. This was *why* `dream dialyzer
-  --version` / `--help` crashed with `{badmatch,ok}` at
-  `dialyzer_cl_parse.erl:43`: the version/help clauses
-  (`dialyzer_cl_parse.erl:265-273`) do `io:format(...), erlang:halt(0)`; on
-  DREAM the halt returned `ok`, fell through, and the `{Command,Opts}=` match
-  at line 43 failed on `ok`. ROOT CAUSE: `maybe_arm_halt_drain` (the flush=true
-  integer-status path) armed the VM-wide drain (`ctx.halt_request`) but then
-  returned `Some(Ok(ok))` to the caller, so the calling process kept executing
-  to run-queue quiescence -- the `ok` was the dialyzer `{badmatch, ok}`. FIX:
-  added `ProcessBifCtx::halt_caller` (per-caller fate, distinct from the VM-wide
-  `halt_request` drain that `init:stop` also arms but which IS async). The
-  flush=true halt path now sets `halt_caller = true`; the four runtime-BIF
-  intercept sites (the two `finish_intercept_value_or_halt` calls + the two
-  apply-path inline checks) read it after dispatch and finalize the slot as a
-  normal process exit (`DispatchStep::Halt`) instead of returning `ok` and
-  advancing past the call -- no bytecode after `halt` runs in the caller, while
-  the drain STILL flushes other processes' io before the OS exit (existing drain
-  tests stay green). Matches OTP `halt_2` -> `erts_halt` (never `BIF_RET`s to
-  its caller; `erts/emulator/beam/bif.c`, `erts/emulator/beam/erl_process.c`).
-  Failing-first proof: two real-fixture differential tests
-  (`erlang_halt_terminates_caller_at_halt_site`,
-  `erlang_halt_no_badmatch_ok_from_caller_continuation` in
-  `dreamvm-sched/tests/halt_drain.rs`) FAIL with the fix reverted (the
-  `error(after_halt_ran)`/`{badmatch, ok}` signatures) and PASS with it. Green
-  both flip states. Verified end-to-end: `dream dialyzer --version` now prints
-  `Dialyzer version v6.0` and exits 0 (no `{badmatch, ok}`).
+- **GAP-12 (NEW 2026-06-15, slot-2; crate `dreamvm-bif-erlang` /
+  `dreamvm-interp`): `erlang:halt/0,1` does not terminate the calling
+  process.** Code after `erlang:halt(N)` still executes; the OS exit code
+  is correct but the synchronous "nothing runs after halt" contract is
+  violated. Repro: `go(_) -> io:format("B~n"), erlang:halt(0),
+  io:format("A~n").` -- DREAM prints B then A; OTP prints only B. This is
+  *why* `dream dialyzer --version` / `--help` crash with `{badmatch,ok}`
+  at `dialyzer_cl_parse.erl:43`: the version/help clauses
+  (`dialyzer_cl_parse.erl:265-273`) do `io:format(...), erlang:halt(0)`;
+  on DREAM the halt returns `ok`, falls through, and the `{Command,Opts}=`
+  match at line 43 fails on `ok`. The version string itself prints
+  byte-exact (`Dialyzer version v6.0`).
 - **GAP-13 (FIXED 2026-06-15, slot-4; crate `dreamvm-cli`):
   `erl_prim_loader:get_loader_config/0` -> `badarg` on a relative
   `-pa`/`-pz`.** A relative code-path dir (`-pa .`) made
@@ -2468,13 +2468,16 @@ faithful):
   `daemon_cmd::tests::seed_prim_loader_config_installs_efile_undefined`.
 
 Next levers: ~~GAP-8~~ DONE; ~~GAP-9 (DT-4 boot UAF)~~ RESOLVED + verified;
-~~GAP-11/GAP-14 (`ets:foldl/3` tail-call resume accumulator corruption;
-gated DT-4 build AND regressed DT-3 read)~~ **RESOLVED 2026-06-15 (slot-1)
--- DT-4 `--build_plt --apps erts` now COMPLETES + writes a valid PLT**;
-then GAP-10 (single-beam `calling_self`); ~~GAP-12 (`erlang:halt`
-non-termination, blocked `--version`/`--help`)~~ RESOLVED 2026-06-15
-(slot-3); ~~GAP-13 (relative `-pa`)~~ FIXED 2026-06-15 (slot-4); then DT-5
-typer source mode. DT-6 full-PLT perf stays deferred.
+~~GAP-11/GAP-14 (`ets:foldl/3` tail-call resume; gated DT-4 build AND
+regressed DT-3 read)~~ RESOLVED (slot-1); ~~GAP-10 (single-beam
+`calling_self`)~~ RESOLVED (slot-4, fell out with GAP-11); ~~GAP-13
+(relative `-pa`)~~ FIXED (slot-4); ~~DT-4 (build PLT on DREAM)~~ DONE +
+verified e2e (slot-4); ~~DT-5 typer source mode~~ DONE + verified e2e
+(slot-4). **The only residual is GAP-12** (`erlang:halt` non-termination,
+`dreamvm-interp`/`dreamvm-bif-erlang`: blocks `--version`/`--help` +
+typer's no-PLT error path -- both off the main workflow). DT-6 full-PLT
+*perf* stays deferred (the erts build is ~525x C BEAM on the interpreter;
+cost, not capability).
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
@@ -2682,29 +2685,8 @@ C BEAM and run both ways:
   CT now passes the append_element apply-tuple build and reaches
   `init_per_suite` execution -- the blocker moved one step downstream to
   B-CT-IOFMT.
-- **B-CT-IOFMT (RESOLVED 2026-06-15, slot-1; crate:
-  `dreamvm-bif-erlang`).** `io:format/{2,3}` + `io:fwrite/{2,3}` to an
-  io-server (pid) device now forward the OTP function-form io_request
-  `{put_chars, unicode, io_lib, format|fwrite, [Format, Args]}` with
-  `Format`/`Args` UNEVALUATED (`io_format.rs::format_to_io_pid`), routed
-  from `format_and_write`'s `IoServer` arm and the explicit-pid arms of
-  `bif_io_format_3`/`bif_io_fwrite_3`. Local rendering is kept ONLY for
-  the `Stdout`/`Stderr`/`PrimFileFd` fast paths. The deep-iolist Format
-  (`["$tc_html", Fmt0]`) no longer badargs BIF-side -- it reaches the io
-  server intact. OTP refs verified against source: `lib/stdlib/src/io.erl`
-  io_request clauses `{format,F,A} -> bc_req(Pid,
-  {put_chars,unicode,io_lib,format,[F,A]},false)` (io.erl:1752-1753),
-  `{fwrite,F,A}` (io.erl:1754-1755), `bc_req/3` returns the request
-  unchanged for a modern io_server (io.erl:1734-1738);
-  `lib/common_test/src/test_server_gl.erl:307` matches the 5-tuple and
-  strips `["$tc_html",Format0]`. Failing-first proven (reverting the
-  routing fails the function-form + deep-iolist + gl_routing tests).
-  Coverage: `io_format.rs` `pid_device_routing_tests`
-  (`io_format_3_to_pid_device_sends_function_form_unevaluated`,
-  `io_format_3_to_pid_device_deep_iolist_format_does_not_badarg`,
-  `io_fwrite_3_to_pid_device_sends_fwrite_function_form`) + updated
-  `gl_routing_tests`. The original analysis follows.
-  `io:format/3` to an
+- **B-CT-IOFMT (NEW 2026-06-15, slot-3 -- the SOLE remaining CT gate;
+  crate: `dreamvm-bif-erlang`, sibling-owned).** `io:format/3` to an
   io-server (group-leader pid) device diverges from OTP: DREAM **renders
   the format string locally** (`io_format.rs::format_and_write` ->
   `format_to_string`) for ALL devices and sends the **rendered** 3-tuple
@@ -2777,15 +2759,16 @@ run as live host pids), so the log-write substrate is **verified ready**
 by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-IOFMT** -- RESOLVED 2026-06-15 (slot-1). `io:format/{2,3}` +
-   `io:fwrite/{2,3}` to an io-server (pid) device now send OTP's
-   function-form io_request `{put_chars, unicode, io_lib, format|fwrite,
-   [Fmt, Args]}` (formatting deferred to the io server) instead of
-   rendering locally. The deep-iolist `["$tc_html", Fmt0]` Format reaches
-   the server unevaluated (no BIF-side badarg). `dreamvm-bif-erlang`. The
-   CT-side end-to-end re-verification of the `{2,2,{0,0}}` tally is owned
-   by the CT lane (this fix removes the BIF-protocol blocker; CT run is
-   not reachable from this crate's worktree).
+1. **B-CT-IOFMT** (DOMINANT, the SOLE remaining CT blocker) --
+   `io:format/3` to an io-server (pid) device must send OTP's function-form
+   io_request `{put_chars, unicode, io_lib, format, [Fmt, Args]}` (defer
+   formatting to the io server) instead of rendering locally and sending
+   the rendered `{put_chars, unicode, Binary}`. `ct_logs:tc_io_format/3`
+   sends the deep iolist `["$tc_html", Fmt0]` format string that DREAM's
+   local render rejects with `badarg`; `init_per_suite` fails -> all 4
+   cases auto-skip -> `{0,0,0,4,...}` vs `{2,2,{0,0}}`. `dreamvm-bif-erlang`
+   (sibling-owned). One BIF-protocol fix between DREAM and the
+   `{2,2,{0,0}}` tally.
 2. **B-CT-APPEND** -- RESOLVED + verified (`erlang:append_element/2`;
    CT now reaches `init_per_suite` execution). `dreamvm-bif-erlang`.
 3. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
@@ -2813,8 +2796,8 @@ differential: the
 OTP install in this headless env boots an interactive eshell on the
 `ct_run` CLI path and exits 0 without running cases unless driven via
 `ct:run_test/1`; the reliable oracle is the programmatic `{2,2,{0,0}}`.
-GAP-12 `erlang:halt` non-termination (now RESOLVED, slot-3) also affected
-the `-s erlang halt` CLI terminator -- see §9.)
+GAP-12 `erlang:halt` non-termination also affects the `-s erlang halt`
+CLI terminator -- see §9.)
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

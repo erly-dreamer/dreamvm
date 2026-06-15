@@ -22,16 +22,17 @@
 //! (DT-2), and the analysis modules (`dialyzer_dep`, `dialyzer_succ_typings`,
 //! `dialyzer_codeserver`, `digraph_utils`, ...) running on DREAM's interpreter.
 //!
-//! ## `--no_indentation` (the exact differential)
+//! ## Indentation: both modes are byte-exact
 //!
 //! The default warning formatter wraps the success-typing signature across
-//! lines via `dialyzer.erl:sig/2`'s indent path. DREAM's analysis result is
-//! identical, but the *default* indent path currently falls back to the
-//! unwrapped form on DREAM (a residual tracked in
-//! `docs/design/dialyzer-typer-compat.md`, DT-3 notes). `--no_indentation`
-//! (`dialyzer.erl:sig(Src, false) -> Src`) pins the warning text to the
-//! single-line form on *both* VMs, making the differential exact and
-//! CI-stable. Under it, DREAM matches OTP byte-for-byte.
+//! lines via `dialyzer.erl:sig/2`'s indent path (`pp_spec` -> `re:run` over an
+//! `erl_pp` deep iolist). That path is now byte-exact on DREAM: the GAP-8
+//! `re:run` iolist-subject fix (`dreamvm-bif-erlang`) made `pp_spec` return the
+//! wrapped signature, so DREAM's *default*-indent warning matches OTP including
+//! the line-wrap and intra-tuple spacing (`{'tuple', 'here'}`). The
+//! `--no_indentation` differential below pins the single-line form
+//! (`dialyzer.erl:sig(Src, false) -> Src`) for a stable assertion; the
+//! `default_indentation_matches` variant proves the wrapped form matches too.
 //!
 //! ## Why `#[ignore]`
 //!
@@ -99,14 +100,29 @@ fn otp_compile(otp_root: &Path, dir: &Path, name: &str, src: &str) -> PathBuf {
 /// the single-line form on both VMs. DREAM emits operator INFO progress lines
 /// on stdout (tracing); they are stripped here the way the CB-1 erlc test
 /// strips daemon banner lines, leaving only the dialyzer-authored output.
-fn run_dialyzer(mut cmd: Command, subcommand: bool, subject: &Path, plt: &Path) -> (String, i32) {
+fn run_dialyzer(cmd: Command, subcommand: bool, subject: &Path, plt: &Path) -> (String, i32) {
+    run_dialyzer_indent(cmd, subcommand, subject, plt, false)
+}
+
+/// As `run_dialyzer`, but `default_indent = true` drops `--no_indentation` so
+/// dialyzer wraps the success-typing signature (the DT-3a default path: the
+/// GAP-8 `re:run` iolist fix makes this byte-exact on DREAM too).
+fn run_dialyzer_indent(
+    mut cmd: Command,
+    subcommand: bool,
+    subject: &Path,
+    plt: &Path,
+    default_indent: bool,
+) -> (String, i32) {
     // DREAM is invoked as `dream dialyzer ...` (the subcommand); OTP's own
     // `dialyzer` binary IS dialyzer, so it takes no leading subcommand arg.
     if subcommand {
         cmd.arg("dialyzer");
     }
+    if !default_indent {
+        cmd.arg("--no_indentation");
+    }
     let out = cmd
-        .arg("--no_indentation")
         .arg("--plt")
         .arg(plt)
         .arg(subject)
@@ -259,5 +275,158 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
         dream_bad.contains("Invalid type specification for function dt_bad:f/0")
             && dream_bad.contains("The return types do not overlap"),
         "the discrepancy warning text is missing from DREAM's output:\n{dream_bad}"
+    );
+
+    // --- DT-3a: the *default* (wrapping) indent path is byte-exact too -----
+    // No `--no_indentation`: dialyzer's `pp_spec` wraps the signature across
+    // lines via `re:run` over an `erl_pp` deep iolist (the GAP-8 path). DREAM
+    // must match OTP including the wrap and intra-tuple `{'tuple', 'here'}`.
+    let (otp_bad_def, otp_bad_def_code) = run_dialyzer_indent(
+        Command::new(otp_bin(&otp_root, "dialyzer")),
+        false,
+        &bad,
+        &plt,
+        true,
+    );
+    let mut dream_cmd_def = Command::new(&bin);
+    dream_cmd_def.env("DREAM_OTP_ROOT", &otp_root);
+    let (dream_bad_def, dream_bad_def_code) =
+        run_dialyzer_indent(dream_cmd_def, true, &bad, &plt, true);
+    assert_eq!(
+        otp_bad_def_code, 2,
+        "oracle sanity: default-indent bad -> 2"
+    );
+    assert_eq!(
+        dream_bad_def_code, 2,
+        "DREAM default-indent bad module must exit 2"
+    );
+    assert_eq!(
+        dream_bad_def, otp_bad_def,
+        "DREAM default-indent (wrapped) warning must match OTP byte-for-byte\n\
+         OTP:\n{otp_bad_def}\nDREAM:\n{dream_bad_def}"
+    );
+}
+
+/// Build a classic PLT with `dialyzer_bin` (OTP's or DREAM's) over `--apps
+/// erts`, returning the exit code. The PLT is written to `plt`. `--build_plt`
+/// over erts cannot see kernel/stdlib so it emits "unknown function" warnings
+/// and exits 2; the PLT is still written.
+fn build_erts_plt(
+    dialyzer_bin: &Path,
+    subcommand: bool,
+    otp_root: &Path,
+    dir: &Path,
+    plt: &Path,
+) -> i32 {
+    let mut cmd = Command::new(dialyzer_bin);
+    // DREAM resolves OTP libs from DREAM_OTP_ROOT when set; OTP's own dialyzer
+    // ignores it, so setting it unconditionally is harmless.
+    cmd.env("DREAM_OTP_ROOT", otp_root);
+    if subcommand {
+        cmd.arg("dialyzer");
+    }
+    let status = cmd
+        .args(["--build_plt", "--output_plt"])
+        .arg(plt)
+        .args(["--apps", "erts"])
+        .current_dir(dir)
+        .status()
+        .expect("spawn dialyzer --build_plt");
+    status.code().unwrap_or(-1)
+}
+
+/// DT-4: build the classic PLT *on DREAM* (not C BEAM), then prove an analysis
+/// using the DREAM-built PLT matches OTP's oracle byte-for-byte. This exercises
+/// the PLT *write* path on DREAM (`term_to_binary([compressed])` +
+/// `beam_lib:all_chunks` + the `erlang:md5` implementation/file md5 + the
+/// `spawn_monitor` subproc fan-out) -- the half DT-3 (read-only) never touched.
+/// A DREAM-built PLT that produces identical warnings is the proof dialyzer is a
+/// full drop-in: build + analyze + matching output, no C BEAM in the loop.
+///
+/// `#[ignore]`d for the same reason as the DT-3 test, and additionally because
+/// the erts PLT build on DREAM's interpreter is minutes of CPU (the DT-6 perf
+/// boundary). Run on demand:
+///   cargo test -p dreamvm-cli --test dream_dialyzer_diff -- --ignored --nocapture
+#[test]
+#[ignore = "DT-4: building an erts PLT on DREAM's interpreter is minutes of \
+            CPU (the DT-6 perf boundary). Run on demand with --ignored."]
+fn dream_built_plt_matches_otp_analysis() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.1");
+        return;
+    };
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.is_file(), "missing test binary: {}", bin.display());
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let clean = otp_compile(&otp_root, dir, "dt_clean", CLEAN_SRC);
+    let bad = otp_compile(&otp_root, dir, "dt_bad", BAD_SRC);
+
+    // --- build the PLT on DREAM (the write path) ---------------------------
+    let dream_plt = dir.join("dream.plt");
+    let dream_build_code = build_erts_plt(&bin, true, &otp_root, dir, &dream_plt);
+    assert_eq!(
+        dream_build_code, 2,
+        "DREAM --build_plt --apps erts must exit 2 (unknown-fn warnings), \
+         matching OTP; the PLT is still written"
+    );
+    assert!(
+        dream_plt.is_file(),
+        "DREAM did not write the PLT (the write path failed)"
+    );
+
+    // The DREAM-built PLT must read back via plt_info on OTP -- proving it is a
+    // genuine cross-VM-portable classic PLT, not a DREAM-only artifact.
+    let plt_info = Command::new(otp_bin(&otp_root, "dialyzer"))
+        .arg("--plt")
+        .arg(&dream_plt)
+        .arg("--plt_info")
+        .output()
+        .expect("spawn OTP dialyzer --plt_info");
+    assert!(
+        plt_info.status.success(),
+        "OTP could not read the DREAM-built PLT: {plt_info:?}"
+    );
+
+    // --- analyze with the DREAM-built PLT, on both VMs ---------------------
+    // Oracle: OTP analyzing against the DREAM-built PLT.
+    let (otp_bad, otp_bad_code) = run_dialyzer(
+        Command::new(otp_bin(&otp_root, "dialyzer")),
+        false,
+        &bad,
+        &dream_plt,
+    );
+    // DREAM analyzing against its own DREAM-built PLT.
+    let mut dream_analyze = Command::new(&bin);
+    dream_analyze.env("DREAM_OTP_ROOT", &otp_root);
+    let (dream_bad, dream_bad_code) = run_dialyzer(dream_analyze, true, &bad, &dream_plt);
+
+    assert_eq!(otp_bad_code, 2, "OTP on DREAM-built PLT: bad module -> 2");
+    assert_eq!(
+        dream_bad_code, 2,
+        "DREAM on DREAM-built PLT: bad module -> 2"
+    );
+    assert_eq!(
+        dream_bad, otp_bad,
+        "DREAM-built-PLT analysis must match OTP byte-for-byte\n\
+         OTP:\n{otp_bad}\nDREAM:\n{dream_bad}"
+    );
+
+    // Clean module against the DREAM-built PLT -> no warnings, exit 0 on both.
+    let (otp_clean, otp_clean_code) = run_dialyzer(
+        Command::new(otp_bin(&otp_root, "dialyzer")),
+        false,
+        &clean,
+        &dream_plt,
+    );
+    let mut dream_clean_cmd = Command::new(&bin);
+    dream_clean_cmd.env("DREAM_OTP_ROOT", &otp_root);
+    let (dream_clean, dream_clean_code) = run_dialyzer(dream_clean_cmd, true, &clean, &dream_plt);
+    assert_eq!(otp_clean_code, 0);
+    assert_eq!(dream_clean_code, 0);
+    assert_eq!(
+        dream_clean, otp_clean,
+        "DREAM-built-PLT clean analysis must match OTP\nOTP:\n{otp_clean}\nDREAM:\n{dream_clean}"
     );
 }

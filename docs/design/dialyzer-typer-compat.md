@@ -290,12 +290,15 @@ pure-Erlang paths* that only a real run flushes out:
   build no longer reaches a *finished* PLT only because it hits the
   *next* blocker (GAP-11, below) during `dialyzer_codeserver`'s
   ETS->dict conversion -- a distinct bug, not GAP-9.
-- **GAP-10: `--build_plt <single.beam>` raises `exit(calling_self)` where
-  OTP exits 0. -- FILED (`dreamvm-interp`, process registration).** A
-  registered server name resolves to the caller's own pid on DREAM;
-  details in the DT-4 section. (Not re-reached in the 2026-06-15 run:
-  GAP-11 fires first on both the `--apps` and the single-beam paths,
-  since both route through `dialyzer_codeserver:ets_dict_to_dict/1`.)
+- **GAP-10: `--build_plt <single.beam>` raised `exit(calling_self)` where
+  OTP exits 0. -- RESOLVED (re-verified 2026-06-15, slot-4).** The
+  `calling_self` symptom was a downstream effect of the GAP-11
+  `ets:foldl/3` tail-call resume corruption on the codeserver path; with
+  GAP-11 closed, `dream dialyzer --build_plt --output_plt p.plt
+  dt_clean.beam` now COMPLETES byte-identical to C BEAM (exit 2, same
+  "Unknown functions" warnings -- `erlang:get_module_info/{1,2}` -- and a
+  valid single-module PLT that reads back via `--plt_info`). No separate
+  process-registration fix was needed.
 - **GAP-11 / GAP-14 (RESOLVED 2026-06-15, slot-1; crate `dreamvm-interp`,
   the `ets:foldl/3` HO-BIF *tail-call* resume path).** Was the dominant
   dialyzer blocker; gated DT-4 (PLT build) and regressed DT-3 (read).
@@ -342,40 +345,29 @@ pure-Erlang paths* that only a real run flushes out:
   byte-match OTP). DT-4 write path is unblocked; the DT-3 read-path
   regression (same `ets_dict_to_dict` conversion) is resolved.
 - **GAP-12 (`erlang:halt/0,1` does not terminate the calling process;
-  crate `dreamvm-interp`). RESOLVED 2026-06-15 (slot-3).** `erlang:halt(N)`
-  / `erlang:halt()` returned control to the caller instead of stopping it
-  at the halt site: code *after* the `halt` call still executed. The OS
-  exit code was correct but the synchronous "nothing runs after halt"
-  contract was violated. **Repro (`-run` path, abs `-pa` to avoid GAP-13):**
+  crate `dreamvm-bif-erlang` / `dreamvm-interp`). FILED 2026-06-15
+  (slot-2).** `erlang:halt(N)` / `erlang:halt()` returns control to the
+  caller instead of halting the VM immediately: code *after* the `halt`
+  call still executes. The final OS exit code is correct (the boot
+  driver's MFA eventually returns and shutdown propagates the code), but
+  the synchronous "nothing runs after halt" contract is violated.
+  **Repro (`-run` path, abs `-pa` to avoid GAP-13):**
 
   ```erlang
   go(_) -> io:format("B~n"), erlang:halt(0), io:format("A~n").
-  %% Pre-fix DREAM printed B then A (exit 0); OTP prints only B (exit 0).
+  %% DREAM prints B then A (exit 0); OTP prints only B (exit 0).
+  %% halt(7): DREAM prints B then A but exits 7; OTP prints only B, exits 7.
   ```
 
-  This was *why* dialyzer `--version` and `--help` crashed with `{badmatch,
+  This is *why* dialyzer `--version` and `--help` crash with `{badmatch,
   ok}` at `dialyzer_cl_parse.erl:43`: `postprocess_side_effects/1`'s
   version/help clauses (`dialyzer_cl_parse.erl:265-273`) do `io:format(...)
-  , erlang:halt(?RET_NOTHING_SUSPICIOUS)`; on DREAM the `halt(0)` returned
-  `ok`, fell through, and the caller's `{Command, Opts} =
-  postprocess_side_effects(ArgMap)` match failed on `ok`. OTP halts at the
-  `halt` and never reaches line 43. ROOT CAUSE: `maybe_arm_halt_drain`
-  (flush=true integer-status path) armed the VM-wide drain
-  (`ctx.halt_request`) but returned `Some(Ok(ok))` to the caller, so the
-  calling process ran on to run-queue quiescence -- the `ok` was the
-  `{badmatch, ok}`. FIX: a new `ProcessBifCtx::halt_caller` flag (per-caller
-  fate, distinct from the VM-wide `halt_request` drain that `init:stop` also
-  arms but which IS async -- its caller returns `ok` and runs on). The
-  flush=true halt path sets it; the four runtime-BIF intercept sites finalize
-  the slot as a normal process exit (`DispatchStep::Halt`) so no bytecode
-  after `halt` runs in the caller, while the drain STILL flushes other
-  processes' io before the OS exit. Matches OTP `halt_2` -> `erts_halt`
-  (never `BIF_RET`s to its caller). Failing-first: two real-fixture tests in
-  `dreamvm-sched/tests/halt_drain.rs`
-  (`erlang_halt_terminates_caller_at_halt_site`,
-  `erlang_halt_no_badmatch_ok_from_caller_continuation`) FAIL reverted, PASS
-  fixed, green both flip states. Verified end-to-end: `dream dialyzer
-  --version` prints `Dialyzer version v6.0` and exits 0 (no `{badmatch, ok}`).
+  , erlang:halt(?RET_NOTHING_SUSPICIOUS)`; on DREAM the `halt(0)` returns
+  `ok`, falls through, and the caller's `{Command, Opts} =
+  postprocess_side_effects(ArgMap)` match fails on `ok`. OTP halts at the
+  `io:format`/`halt` and never reaches line 43. The version string
+  (`Dialyzer version v6.0`) prints byte-exact on DREAM -- only the
+  non-termination diverges.
 - **GAP-13 (`erl_prim_loader:get_loader_config/0` -> `badarg` on a
   relative `-pa`/`-pz`; crate `dreamvm-cli`). FIXED 2026-06-15 (slot-4).**
   A relative code-path dir (`-pa .`) made `code_server:absname/1` call
@@ -401,16 +393,66 @@ were the *new* gaps the DT-3 run flushed out; GAP-8 (DT-3a), GAP-9
 (DT-4 boot UAF), and **GAP-11/GAP-14 (the `ets:foldl/3` tail-call resume
 accumulator corruption -- the dominant DT-4 build + DT-3 read blocker)**
 are **RESOLVED**; GAP-13 (relative `-pa`) is **FIXED** (slot-4,
-`dreamvm-cli`); GAP-12 (`erlang:halt` non-termination) is **RESOLVED**
-(slot-3, `dreamvm-interp`); GAP-10 is the residual runtime-crate gap the
-launcher cannot reach, filed for its owner. **DT-4 (PLT build on
-DREAM) now COMPLETES**: `--build_plt --apps erts` writes a valid classic
-PLT (`plt_info` reads it back; warnings byte-match OTP). The remaining
-DT-4/DT-5 items are GAP-10 (single-beam `calling_self`) and typer
-source mode (DT-5); GAP-12 (`erlang:halt` non-termination, blocked
-`--version`/`--help`) is now RESOLVED -- `dialyzer --version` exits
-cleanly. The dialyzer *launcher* (`dreamvm-cli`) is faithful
-and DT-1/DT-2 stay green.
+`dreamvm-cli`); **GAP-10 (single-beam `--build_plt` `calling_self`) is
+RESOLVED** (the GAP-11 codeserver-path fix closed it -- re-verified
+2026-06-15, slot-4). GAP-12 (`erlang:halt` non-termination) remains the
+only residual runtime-crate gap; it blocks `--version`/`--help` and
+typer's *no-PLT* error path, filed for its owner. The dialyzer
+*launcher* (`dreamvm-cli`) is faithful and DT-1/DT-2 stay green.
+
+### DROP-IN STATUS (verified end-to-end 2026-06-15, slot-4, OTP 29.0.1)
+
+**dialyzer is a working drop-in on DREAM end-to-end.** A full workflow --
+build a classic PLT *on DREAM*, then analyze real modules against it --
+runs and matches C BEAM byte-for-byte. Verified empirically with real
+`dream dialyzer`/`typer` against the pinned OTP 29.0.1 reference (no
+mocks):
+
+- **PLT build on DREAM (DT-4 write path) COMPLETES.**
+  `dream dialyzer --build_plt --output_plt p.plt --apps erts` writes a
+  valid 126 KB classic PLT; `--plt_info` reads back the identical 22-file
+  erts module list (same order) as C BEAM's PLT. The build *output*
+  ("Unknown functions"/"Unknown types" + exit 2) matches C BEAM. The
+  single-beam `--build_plt <one.beam>` build is byte-identical too
+  (GAP-10 closed).
+- **DREAM-built PLT is cross-VM portable.** C BEAM dialyzer reads the
+  DREAM-built PLT (`--plt_info` ok; analysis with it byte-exact) -- the
+  PLT is a genuine classic PLT, not a DREAM-only artifact.
+- **Analyze (DT-3 read path) byte-exact, all four PLT x VM crosses.**
+  `dream dialyzer --plt <plt> <mod.beam>`: clean module -> exit 0,
+  `done (passed successfully)`; discrepancy module -> exit 2 with the
+  `Invalid type specification ... The return types do not overlap`
+  warning, byte-identical to C BEAM under BOTH a DREAM-built and a
+  C-BEAM-built PLT.
+- **DT-3a default-indent byte-exact (GAP-8 fix verified end-to-end).**
+  Without `--no_indentation`, the wrapped success-typing signature
+  (`dt_bad:f\n          () -> {'tuple', 'here'}`) -- including the
+  line-wrap and intra-tuple spacing -- matches C BEAM. The DT-3a residual
+  is **closed**.
+- **typer source mode (DT-5) byte-exact.** `dream typer --plt <plt>
+  mod.erl` emits the inferred specs (`-spec add(number(),number()) ->
+  number().`, `-spec tag(_) -> {'ok',_}.`) byte-identical to C BEAM,
+  exit 0. This exercises the full `compile:noenv_file` source->Core path.
+- **Residual (GAP-12 only):** typer's *no-PLT* error path prints the
+  "No PLT file given" message byte-exact, then -- because DREAM's
+  `erlang:halt/N` does not terminate the calling process (GAP-12) --
+  continues into `typer_core:collect_info/1` and crashes (`{error,
+  badarg}`, exit 3) instead of `halt`ing cleanly (C BEAM exits 1). Same
+  root cause as `dialyzer --version`/`--help`. Owned by `dreamvm-interp`
+  / `dreamvm-bif-erlang`; the launcher cannot reach it. With a PLT (the
+  real workflow) typer is byte-exact.
+
+- **Perf boundary (DT-6, honest):** the erts PLT build on DREAM's
+  interpreter takes **~6m40s vs C BEAM's ~0.76s (~525x)**; analysis is
+  fast (sub-second to ~0.6s, comparable to C BEAM once booted, plus a
+  ~1.2s kernel boot per invocation). The build cost is the known DT-6
+  deferred perf concern (the dispatch/codegen cliff, not a correctness
+  gap) -- it does not affect drop-in *capability*, only build time.
+
+The committed differential (`crates/dreamvm-cli/tests/dream_dialyzer_diff.rs`,
+`#[ignore]`d -- minutes on the interpreter) now covers both DT-3
+(prebuilt-PLT analyze, no-indent + default-indent) and DT-4 (build PLT on
+DREAM + analyze + cross-VM `plt_info`). Both pass.
 
 ## 3. The launcher decision
 
@@ -584,21 +626,31 @@ parity, failing-first proven. DT-3a is closed end-to-end at the `re:run`
 level: `pp_spec` now returns the wrapped signature and DREAM's
 default-indent warning text matches OTP. No `dreamvm-cli` change needed.
 
-**DT-4 -- PLT build on DREAM (gate: DREAM-built PLT == C-BEAM-built
-PLT for the same app, and analysis with it matches).** Build the same
-small PLT *on DREAM* (`--build_plt`), then (a) assert the analysis using
-the DREAM-built PLT matches DT-3's oracle, and (b) sanity-check the PLT
-record (version, the `file_md5_list` covers the same modules). Closes
-the `term_to_binary([compressed])` + `beam_lib:all_chunks`/`md5` write
-path. *Note:* exact-byte PLT equality is **not** required (dict/set
-iteration order, timestamps) -- equality is *behavioural* (same
-warnings) per BEAM-compat doctrine. *Gate:* DREAM-built-PLT analysis
-matches the oracle.
+**DT-4 -- PLT build on DREAM. -- DONE (2026-06-15, slot-4).** Build the
+same small PLT *on DREAM* (`--build_plt`), then (a) assert the analysis
+using the DREAM-built PLT matches DT-3's oracle, and (b) sanity-check the
+PLT. **Verified end-to-end:** `dream dialyzer --build_plt --apps erts`
+writes a valid 126 KB classic PLT; `--plt_info` reads back the identical
+22-file erts module list as C BEAM; the DREAM-built PLT is cross-VM
+portable (C BEAM dialyzer reads it and analyzes byte-exact); and DREAM
+analysis with the DREAM-built PLT matches OTP byte-for-byte (clean -> 0,
+discrepancy -> 2 with the identical warning). The single-beam build is
+byte-identical too. This closes the `term_to_binary([compressed])` +
+`beam_lib:all_chunks`/`md5` write path + the `spawn_monitor` subproc
+fan-out. As doctrine predicted, exact-byte PLT equality is **not**
+required (the DREAM single-beam PLT is 508 B vs C BEAM's 507 B -- dict/set
+iteration order inside the compressed term -- but both read back
+correctly); equality is *behavioural* (same warnings). Covered by
+`dream_built_plt_matches_otp_analysis` in `dream_dialyzer_diff.rs`. The
+build *cost* (~525x C BEAM on the interpreter) is the DT-6 perf concern,
+not a correctness gap.
 
-**DT-4 empirical attempt (2026-06-14) -- BLOCKED on two runtime gaps,
-both FILED (not `dreamvm-cli` gaps).** A real `--build_plt` run on DREAM
-against the same OTP 29.0.1 install surfaced two blockers (the DT-3 read
-path stays green throughout):
+**DT-4 empirical history (the gaps it flushed, all now closed):**
+
+The DT-4 build path flushed three runtime gaps en route, all now closed
+(GAP-9 boot UAF, GAP-10 single-beam `calling_self`, GAP-11 `ets:foldl/3`
+tail-call resume). The empirical history is preserved below for the root
+causes:
 
 - **GAP-9: `dialyzer --build_plt --apps erts` aborts with a Rust UB
   panic. -- RESOLVED (slot-1, 2026-06-14). Crate: `dreamvm-sched` (the
@@ -673,23 +725,26 @@ path stays green throughout):
   (vs OTP, which exits 0). This is independent of GAP-9 (different code
   path: no `--apps`, no fan-out abort).
 
-**Update 2026-06-15 (slot-2): GAP-9 RESOLVED + re-verified; GAP-11 is the
-new dominant blocker and has *regressed* DT-3.** The DT-3 *read* path is
-no longer green: `dream dialyzer --no_indentation --plt
-<C-BEAM-erts.plt> dt_clean.beam` now exits 1 with `{badrecord, ok}` at
-`dialyzer_codeserver:ets_dict_to_dict/1` -- the same GAP-11 `ets:foldl/3`
-+ `dict:store` corruption, which sits on the analysis read path too
-(`dialyzer_succ_typings` inflates the PLT dicts via the same codeserver
-conversion). Until GAP-11 closes, *both* the PLT build (DT-4 write path)
-and the analysis (DT-3 read path) are blocked at the ETS->dict step.
-GAP-10 (`--build_plt <single.beam>` `calling_self`) was not re-reached
-(GAP-11 fires first on every path that routes through the codeserver).
+**History (slot-2 -> slot-1 -> slot-4):** GAP-9 RESOLVED; GAP-11 was the
+dominant blocker and had transiently *regressed* DT-3 (`ets:foldl/3` +
+`dict:store` corruption in `dialyzer_codeserver:ets_dict_to_dict/1`, on
+both the PLT-build write path and the analysis read path). **GAP-11 is
+now RESOLVED (slot-1) and GAP-10 fell out with it (slot-4):** DT-3 is
+green again, DT-4 (build on DREAM) COMPLETES, and the single-beam build
+no longer hits `calling_self`. All ETS->dict-step blockers are closed.
 
-**DT-5 -- typer (gate: annotation matches OTP).** typer needs the
-source-compile path (GAP-2 fully). *Oracle:* `typer <mod>.erl` on C BEAM
--> capture the emitted `-spec` annotations; assert DREAM emits identical
-specs for the same source. *Gate:* annotations match. Deferred behind
-DT-3/DT-4 because it pulls the whole compiler-on-source surface.
+**DT-5 -- typer (gate: annotation matches OTP). -- DONE (2026-06-15,
+slot-4).** typer needs the source-compile path (GAP-2: `compile:noenv_file`,
+source -> Core). **Verified byte-exact:** `dream typer --plt <plt>
+mod.erl` on a spec-less source emits the inferred annotations
+(`-spec add(number(),number()) -> number().`,
+`-spec tag(_) -> {'ok',_}.`) byte-identical to C BEAM, exit 0 -- proving
+the compiler-on-source surface holds on the typer analysis path. The one
+divergence is the *no-PLT* error path (GAP-12 `erlang:halt`
+non-termination: typer prints "No PLT file given" byte-exact, then
+continues past the `halt` into `typer_core:collect_info/1` and crashes
+instead of exiting 1). That is a runtime-crate gap, not a typer/launcher
+gap; with a PLT (the real workflow) typer is a drop-in.
 
 **DT-6 (deferred / large) -- full-PLT-build perf + incremental PLT.**
 Building `erts+kernel+stdlib` (GAP-3) and the `--incremental` iplt path.
@@ -698,50 +753,39 @@ MVP (DT-3) is green and a real consumer needs a full PLT.
 
 ### MVP vs deferred (explicit)
 
-- **MVP (close CB-9's headline value): DONE.** DT-1 + DT-2 + DT-3 -- run
-  dialyzer on DREAM against a **prebuilt** classic PLT and match C BEAM's
-  warnings + exit codes on a small app with a known type error. This is
-  the smallest end-to-end proof that dialyzer works as a drop-in, and it
-  is green (byte-exact under `--no_indentation`; see DT-3's residual).
-- **Next (root causes now found + FILED, 2026-06-14):**
-  - **DT-3a** -- root cause **GAP-8** (`re:run` rejected iolist subjects,
-    `dreamvm-bif-erlang`): **RESOLVED 2026-06-14.** `re.rs::term_to_bytes`
-    now accepts full `iodata()` subjects via `stdlib::collect_iolist`, so
-    the deep-iolist `pp_spec` subject returns `{match,...}` (parity proven
-    by differential unit tests). DT-3a is closed at the `re:run` level.
-    Remaining verification (end-to-end, requires the full launcher path):
-    re-run `dream dialyzer` (no `--no_indentation`) on `dt_bad` and diff
-    against the OTP default-indent reference captured in the DT-3a section
-    -- expected byte-exact now that the wrapped signature is produced.
-  - **DT-4** -- BLOCKED on **GAP-9** (`--build_plt --apps erts` UB-panic,
-    `dreamvm-interp`/`dreamvm-gc` unsafe-arena) and **GAP-10**
-    (`--build_plt <single.beam>` -> `exit(calling_self)`,
-    `dreamvm-interp` process registration). Both must close before the
-    write path (`term_to_binary([compressed])` + `beam_lib:all_chunks` +
-    `erlang:md5`) can be exercised on DREAM.
-  - **DT-5** (typer source mode) -- unchanged below.
-  - **DT-4 (PLT build on DREAM)** now needs: building a classic PLT *on
-    DREAM* (`--build_plt`), exercising `term_to_binary([compressed])` +
-    `beam_lib:all_chunks` + the `erlang:md5` write path + the
-    `spawn_monitor` subproc fan-out, then asserting an analysis with the
-    DREAM-built PLT matches DT-3's oracle. The read path (DT-3) already
-    works; the write path is unexercised. Note the PLT-staleness check
-    over an erts-sized PLT is the current cost driver (each `ets:info` +
-    `beam_lib:all_chunks` + `md5` per cached module) -- a bigger PLT
-    inflates the up-to-date check, so DT-4/DT-6 should watch that.
-  - **DT-5 (typer source mode)** now needs: the `typer` launcher (DONE,
-    DT-1) plus the full `compile:noenv_file` (source -> Core) surface
-    that typer pulls via `dialyzer_utils:get_core_from_src/2`. CB-1
-    (`dream erlc` compiling end-to-end) is strong evidence it holds; the
-    typer differential (`typer <mod>.erl` -> emitted `-spec`s) is the
-    gate that proves it on the analysis path. No typer-specific substrate
-    gap is known yet -- it is unexercised, not blocked.
+- **Full drop-in (CB-9 headline value): DONE.** DT-1 + DT-2 + DT-3 +
+  **DT-3a + DT-4 + DT-5** -- the complete dialyzer workflow runs on DREAM
+  and matches C BEAM byte-for-byte: **build a classic PLT on DREAM**, then
+  **analyze** real modules against it (clean -> 0, discrepancy -> 2 with
+  the identical warning, both default- and `--no_indentation`), and
+  **typer** source-mode spec inference. See the DROP-IN STATUS block in
+  s2. Verified end-to-end 2026-06-15 (slot-4) against OTP 29.0.1.
+  - **DT-3a** -- **CLOSED end-to-end.** Root cause GAP-8 (`re:run`
+    rejected iolist subjects, `dreamvm-bif-erlang`, fixed via
+    `stdlib::collect_iolist`); the default-indent wrapped warning now
+    matches C BEAM byte-for-byte through the full launcher path.
+  - **DT-4 (PLT build on DREAM)** -- **DONE.** `--build_plt` exercises
+    `term_to_binary([compressed])` + `beam_lib:all_chunks` + the
+    `erlang:md5` write path + the `spawn_monitor` subproc fan-out; the
+    DREAM-built PLT reads back via `plt_info` (on both VMs) and analysis
+    with it matches the oracle. (GAP-9 / GAP-10 / GAP-11 all closed.)
+  - **DT-5 (typer source mode)** -- **DONE.** The full
+    `compile:noenv_file` (source -> Core) surface holds on the typer path;
+    emitted `-spec`s match C BEAM byte-for-byte (with a PLT). The no-PLT
+    error path is the only divergence (GAP-12 `erlang:halt`, runtime
+    crate, not typer).
+- **Residual (one runtime-crate gap):** GAP-12 (`erlang:halt/N` does not
+  terminate the caller, `dreamvm-interp`/`dreamvm-bif-erlang`). It blocks
+  `dialyzer --version`/`--help` and typer's no-PLT error path -- both are
+  off the main analyze/build workflow. Filed for its owner; the launcher
+  cannot reach it.
 - **Deferred (large, own gate):** DT-6 -- full-stdlib PLT build *perf*
-  and the incremental PLT mode. These are scale/soak items, not
-  correctness blockers, and have no internal consumer until a real
-  type-check CI target appears. (Not a tombstone: the engineering reason
-  to defer is that they gate only *cost*, not *capability* -- the MVP
-  proves capability with a small prebuilt PLT.)
+  and the incremental PLT mode. The erts PLT build is ~525x C BEAM on the
+  interpreter (the dispatch/codegen cliff); a real `erts+kernel+stdlib`
+  build is minutes. These are scale/soak items, not correctness blockers,
+  and gate only *cost*, not *capability* -- the workflow above proves
+  capability. No internal consumer until a real type-check CI target
+  appears.
 
 ## 5. Key OTP citations
 
