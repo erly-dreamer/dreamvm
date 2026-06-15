@@ -81,19 +81,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   basename-invoked from a user's PATH** (correct argv[0] dispatch +
 >   faithful args/flags). The remaining substance is: **CB-4c** symlink
 >   wiring + a TEST harness that adds a temp dir of `erl`->`dream` symlinks
->   to `PATH` and asserts each basename behaves like OTP, and **CB-4f**
->   below. **CB-4b** (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
+>   to `PATH` and asserts each basename behaves like OTP. **CB-4b**
+>   (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
 >   A test PATH dir suffices for validation; a real installer is packaging,
 >   not a v0.6 goal.
-> - **CB-4f flag-surface support-class + raise-on-unsupported discovery
->   engine** (NEW): give every compat binary's flag surface a support class
->   per flag (`supported` | `raise-not-yet` | `passthrough`); on an
->   unsupported-but-recognised flag RAISE a precise `dream: <tool>: flag
->   '-X' not yet supported` instead of silently diverging, and record it.
->   Running real tools then yields the exact map of what's still missing.
->   Extends the CB-4a flag enumeration; this is the systematic
->   gap-discovery discipline.
- - **CB-4u dev-tool USABILITY FLOOR (NOT deferred -- rides with this
+> - **CB-4u dev-tool USABILITY FLOOR (NOT deferred, rides with this
 >   priority).** A compat binary that OOMs or hangs does not "work on
 >   PATH". Distinguish two perf concerns: the Gate-2 *ratio* (within 1.5x
 >   of C BEAM) is deferred polish; the *usability floor* (boot completes

@@ -431,8 +431,8 @@ shell code; this spec is the contract.*
   `{ok,[[]]}`). Reuse the existing daemon/`-noshell` differential
   harness.
 
-**CB-4f -- flag-surface support-class + raise-on-unsupported discovery
-engine.** Extends CB-4a's flag enumeration into a discovery discipline.
+**CB-4f: flag-surface support-class + raise-on-unsupported discovery
+engine (LANDED).** Extends CB-4a's flag enumeration into a discovery discipline.
 The arity table (section 1.2) already enumerates the recognised flag
 surface for grouping; give each flag (per binary: `erl`, `erlc`,
 `escript`, `elixir`/`iex`/`mix`) a **support class**:
@@ -456,7 +456,15 @@ for flags we KNOW are real OTP flags with real semantics we haven't built.
   raises the uniform error + is recorded; a supported flag and a
   passthrough flag are unaffected; an unrecognised flag stays
   OTP-faithful (passed to init). The accumulated report is dumpable.
-*Lands with / right after CB-4a (shares the flag-surface table).*
+Implementation: `daemon_cmd::run_as_erl_tool` validates the expanded
+launcher flag stream before boot. It stops at `-extra`, uses the same
+erlexec positional skip as the CB-4a shell scanner, reports recognised
+unsupported flags with the stable user-facing tool name, and appends a
+tab-separated `DREAM_COMPAT_REPORT` record when that environment variable
+names a file. The regression suite covers `-env`, tool-specific error text,
+unrecognised pass-through, `-extra`, consumed dash-looking values, supported
+and passthrough flags, glued `+` forms DREAM does not yet parse, and an
+`erl` symlink e2e with the report sink.
 
 **CB-4c -- basename symlink wiring + test-PATH validation (the real
 goal).** The v0.6 goal is that the binaries **behave identically when

@@ -949,7 +949,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "erlc"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(erlc_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(user_args));
     }
 
     // CB-2: `escript` launcher. When invoked as `escript` (a symlink to
@@ -962,7 +962,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "escript"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(escript_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(user_args));
     }
 
     // DT-CT-1: `ct_run` launcher. When invoked as `ct_run` (a symlink to
@@ -975,7 +975,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "ct_run"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(ct_run_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("ct_run", ct_run_erl_flags(user_args));
     }
 
     // DT-1: `dialyzer` launcher. When invoked as `dialyzer` (a symlink to
@@ -987,7 +987,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "dialyzer"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(dialyzer_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("dialyzer", dialyzer_erl_flags(user_args));
     }
 
     // DT-1: `typer` launcher. Same shape as dialyzer, invoking `typer:start/0`.
@@ -995,7 +995,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "typer"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(typer_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("typer", typer_erl_flags(user_args));
     }
 
     // CB-3: `elixir` launcher. When invoked as `elixir` (a symlink to `dream`,
@@ -1007,7 +1007,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "elixir"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(elixir_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(user_args));
     }
 
     // CB-3: `iex` launcher. The interactive-shell variant of `elixir`
@@ -1016,7 +1016,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "iex"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(iex_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(user_args));
     }
 
     // CB-3: `mix` launcher. Equivalent to `elixir -S mix <args>`: the `-S`
@@ -1026,7 +1026,7 @@ fn main() -> ExitCode {
         && argv0_basename(&argv0) == "mix"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(mix_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(user_args));
     }
 
     if is_otp_shim_invocation() {
@@ -1071,14 +1071,18 @@ fn main() -> ExitCode {
             args.shell = true;
             daemon_cmd::run(args)
         }
-        Command::Erlc { args } => daemon_cmd::run_as_erl(erlc_erl_flags(args)),
-        Command::Escript { args } => daemon_cmd::run_as_erl(escript_erl_flags(args)),
-        Command::CtRun { args } => daemon_cmd::run_as_erl(ct_run_erl_flags(args)),
-        Command::Dialyzer { args } => daemon_cmd::run_as_erl(dialyzer_erl_flags(args)),
-        Command::Typer { args } => daemon_cmd::run_as_erl(typer_erl_flags(args)),
-        Command::Elixir { args } => daemon_cmd::run_as_erl(elixir_erl_flags(args)),
-        Command::Iex { args } => daemon_cmd::run_as_erl(iex_erl_flags(args)),
-        Command::Mix { args } => daemon_cmd::run_as_erl(mix_erl_flags(args)),
+        Command::Erlc { args } => daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(args)),
+        Command::Escript { args } => {
+            daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(args))
+        }
+        Command::CtRun { args } => daemon_cmd::run_as_erl_tool("ct_run", ct_run_erl_flags(args)),
+        Command::Dialyzer { args } => {
+            daemon_cmd::run_as_erl_tool("dialyzer", dialyzer_erl_flags(args))
+        }
+        Command::Typer { args } => daemon_cmd::run_as_erl_tool("typer", typer_erl_flags(args)),
+        Command::Elixir { args } => daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(args)),
+        Command::Iex { args } => daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(args)),
+        Command::Mix { args } => daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(args)),
     }
 }
 

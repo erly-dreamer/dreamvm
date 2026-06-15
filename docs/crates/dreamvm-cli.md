@@ -10,6 +10,8 @@ Milestone: v0.2 (routes through Vm::run_scheduled at C1);
   symlinks bypass clap, route to daemon OTP-flag parser);
   v0.6 CB-4a (`erl` shim shell scan uses erlexec positional value skipping
   while preserving `user_sup` exact-arity semantics);
+  v0.6 CB-4f (compat launcher flag support classes, recognised unsupported
+  flags raise + report);
   v0.6 #cc-1 (`cluster status`: RPC-based peer query via `erly-rpc-tokio`);
   v0.6 #cc-3 (`doctor`: local health-check battery);
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
@@ -572,7 +574,18 @@ surface is still future work.
   development use.  The `cargo xtask install` path copies them into the
   FHS layout under `~/.local/share/dream/<vsn>/bin/`.
 
+  **CB-4f support-class discovery.** All compat launchers route through
+  `daemon_cmd::run_as_erl_tool(<tool>, Flags)` after their fixed OTP prefix is
+  assembled. The named entry point validates the expanded pre-`-extra` flag
+  stream before boot: supported flags continue, passthrough flags remain
+  visible to boot / `init:get_argument/1`, and recognised unsupported OTP
+  launcher flags fail with `dream: <tool>: flag '<flag>' not yet supported`.
+  Unrecognised flags still pass through to the existing forward-compat
+  warn/strict path. When `DREAM_COMPAT_REPORT` names a file, each raised gap
+  is appended as a tab-separated record for backlog discovery.
+
   **Gleam invocation forms handled:**
+
   - `erl +B -noshell -boot start_clean -run escript start -extra ...`
     (compile phase)
   - `erl -pa <ebin...> -eval testapp@@main:run(...) -noshell -extra`

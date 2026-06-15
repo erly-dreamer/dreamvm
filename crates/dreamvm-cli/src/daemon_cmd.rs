@@ -319,8 +319,15 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
     }
 }
 
-/// OTP-compat entry point: invoked when the binary is called as `erl`, `iex`,
-/// `elixir`, or `mix` (via a symlink from `bin/erl` -> `dreamvm-cli`).
+/// OTP-compat entry point: invoked when the binary is called as `erl`.
+///
+/// Dedicated OTP-tool launchers should call [`run_as_erl_tool`] with their
+/// stable tool name so compatibility diagnostics name the user-facing binary.
+pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
+    run_as_erl_tool("erl", erl_flags)
+}
+
+/// OTP-compat entry point for a named compat tool (`erlc`, `escript`, etc.).
 ///
 /// The entire argv (everything after `argv[0]`) is treated as OTP-style flags
 /// -- no clap subcommand prefix required. This is exactly the `daemon` path
@@ -346,7 +353,7 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
 /// `-noshell` (and `iex` adds `-user elixir`, which the explicit-`-user`
 /// precedence in `init:get_argument(user)` honours), and `mix` is an
 /// `elixir` escript.
-pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
+pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::process::ExitCode {
     // OTP-tool launcher: suppress the DREAM banner + daemon progress notes.
     // `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix` all reach the VM through this
     // entry, and none of them print the `dreamvm daemon: ...` lines OTP itself
@@ -367,6 +374,10 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
             return std::process::ExitCode::from(code);
         }
     };
+    if let Err(DaemonError { code, message }) = check_compat_flag_support(tool, &erl_flags) {
+        eprintln!("error: {message}");
+        return std::process::ExitCode::from(code);
+    }
     // CB-0: surface any `-boot <value>` so the boot-script executor
     // (`run_boot_script`) drives it. A NAMED value (`-boot no_dot_erlang`, as
     // passed by the `erlc`/`escript` launchers) resolves to its `.boot` file
@@ -592,6 +603,128 @@ fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
         i += 1 + erlexec_value_skip(erl_flags, i);
     }
     wants
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompatFlagSupport {
+    Supported,
+    Passthrough,
+    RaiseNotYet,
+}
+
+fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), DaemonError> {
+    let mut i = 0;
+    while i < erl_flags.len() {
+        let tok = erl_flags[i].as_str();
+        if tok == "-extra" {
+            break;
+        }
+        if compat_flag_support(tok) == Some(CompatFlagSupport::RaiseNotYet) {
+            record_compat_flag_gap(tool, tok);
+            return Err(DaemonError::usage(format!(
+                "dream: {tool}: flag '{tok}' not yet supported"
+            )));
+        }
+        i += 1 + erlexec_value_skip(erl_flags, i);
+    }
+    Ok(())
+}
+
+fn record_compat_flag_gap(tool: &str, flag: &str) {
+    tracing::warn!(
+        target: "dreamvm_cli::compat",
+        tool,
+        flag,
+        support = "raise-not-yet",
+        "compat flag not yet supported"
+    );
+
+    if let Some(path) = std::env::var_os("DREAM_COMPAT_REPORT") {
+        let line = format!("tool={tool}\tflag={flag}\tsupport=raise-not-yet\n");
+        if let Err(e) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(line.as_bytes())
+            })
+        {
+            eprintln!(
+                "dream: compat report write failed for {}: {e}",
+                std::path::Path::new(&path).display()
+            );
+        }
+    }
+}
+
+fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
+    use CompatFlagSupport::{Passthrough, RaiseNotYet, Supported};
+
+    let support = match tok {
+        // VM/runtime flags DREAM applies or deliberately accepts today.
+        "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B"
+        | "+W" | "+K" | "+stbt" | "+sbt" => Supported,
+        t if is_supported_filename_encoding_flag(t) => Supported,
+
+        // OTP/erlexec `+` flags recognised by the launcher but not implemented
+        // by DREAM's VM flag parser. Leave unknown `+ZZ...` pass-through so
+        // typo handling stays on the existing warn/strict path.
+        "+a" | "+C" | "+i" | "+n" | "+T" | "+R" | "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp"
+        | "+IOs" | "+J" | "+SP" | "+SDcpu" | "+SDPcpu" | "+SDio" => RaiseNotYet,
+        t if is_unsupported_glued_plus_flag(t) => RaiseNotYet,
+
+        // Init / boot flags that are either applied by the daemon or made
+        // visible to OTP code through init:get_argument/1.
+        "-boot" | "-config" | "-mode" | "-noshell" | "-noinput" | "-nouser" | "-oldshell"
+        | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
+        | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
+        | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
+        | "-heart" => Passthrough,
+
+        // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
+        // not yet reproduce. Failing loud is the CB-4f discovery discipline.
+        "-env"
+        | "-configfd"
+        | "-emu_type"
+        | "-emu_flavor"
+        | "-epmd"
+        | "-start_epmd"
+        | "-detached"
+        | "-make"
+        | "-compile"
+        | "-S"
+        | "-man"
+        | "-version"
+        | "-emu_args"
+        | "-emu_args_exit"
+        | "-emu_name_exit"
+        | "-emu_qouted_cmd_exit"
+        | "-master" => RaiseNotYet,
+
+        _ => return None,
+    };
+    Some(support)
+}
+
+fn is_unsupported_glued_plus_flag(tok: &str) -> bool {
+    if let Some(rest) = tok.strip_prefix("+sbt") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = tok.strip_prefix("+stbt") {
+        return !rest.is_empty();
+    }
+
+    ["+P", "+Q", "+S", "+t", "+A", "+e", "+W", "+K"]
+        .iter()
+        .any(|prefix| tok.starts_with(prefix) && tok.len() > prefix.len())
+}
+
+fn is_supported_filename_encoding_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "+fnl" | "+fnu" | "+fnuw" | "+fnui" | "+fnue" | "+fna" | "+fnaw" | "+fnai" | "+fnae"
+    )
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
@@ -8019,6 +8152,74 @@ mod tests {
     #[test]
     fn erl_shim_oldshell_keeps_shell() {
         assert!(erl_shim_wants_shell(&flags(&["-oldshell"])));
+    }
+
+    // CB-4f: compat flag support classes.
+
+    #[test]
+    fn compat_support_raises_recognised_unsupported_flag() {
+        let err = check_compat_flag_support("erl", &flags(&["-env", "FOO", "bar"]))
+            .expect_err("-env is recognised but not yet supported");
+        assert_eq!(err.code, EXIT_USAGE);
+        assert_eq!(err.message, "dream: erl: flag '-env' not yet supported");
+    }
+
+    #[test]
+    fn compat_support_names_the_calling_tool() {
+        let err = check_compat_flag_support("elixir", &flags(&["-detached"]))
+            .expect_err("-detached is recognised but not yet supported");
+        assert_eq!(
+            err.message,
+            "dream: elixir: flag '-detached' not yet supported"
+        );
+    }
+
+    #[test]
+    fn compat_support_unknown_flags_stay_otp_faithful() {
+        check_compat_flag_support("erl", &flags(&["-myflag", "value", "+ZZunknown", "x"]))
+            .expect("unrecognised flags pass through to the existing OTP-compatible paths");
+    }
+
+    #[test]
+    fn compat_support_stops_at_extra() {
+        check_compat_flag_support("escript", &flags(&["-extra", "-env", "FOO", "bar"]))
+            .expect("tokens after -extra are plain arguments, not launcher flags");
+    }
+
+    #[test]
+    fn compat_support_respects_erlexec_value_skipping() {
+        check_compat_flag_support("erl", &flags(&["-name", "-env", "-noshell"]))
+            .expect("-env is a node-name value here, not a flag");
+        check_compat_flag_support("erl", &flags(&["+A", "-detached", "-oldshell"]))
+            .expect("-detached is a +A value here, not a flag");
+    }
+
+    #[test]
+    fn compat_support_accepts_supported_and_passthrough_flags() {
+        check_compat_flag_support(
+            "erl",
+            &flags(&[
+                "+P",
+                "32768",
+                "+B",
+                "-noshell",
+                "-boot",
+                "start_clean",
+                "-pa",
+                "ebin",
+                "-eval",
+                "halt().",
+                "-heart",
+            ]),
+        )
+        .expect("supported/passthrough flags must not raise");
+    }
+
+    #[test]
+    fn compat_support_raises_known_glued_plus_forms_we_do_not_parse() {
+        let err = check_compat_flag_support("erl", &flags(&["+A0"]))
+            .expect_err("glued +A values are recognised but not yet parsed");
+        assert_eq!(err.message, "dream: erl: flag '+A0' not yet supported");
     }
 
     /// `configure_init_args` seeds a real filesystem path (or the "dream"

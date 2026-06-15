@@ -1271,6 +1271,47 @@ fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
     );
 }
 
+/// CB-4f: recognised-but-unsupported OTP launcher flags fail loud instead of
+/// silently diverging. `-env` is an erlexec flag that sets an OS environment
+/// variable before boot; DREAM does not implement that yet, so the compat shim
+/// must report the gap precisely and record it when DREAM_COMPAT_REPORT is set.
+#[cfg(unix)]
+#[test]
+fn erl_symlink_unsupported_recognised_flag_raises_and_records() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let erl_path = tmp.path().join("erl");
+    let report = tmp.path().join("compat.report");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &erl_path).expect("create erl symlink");
+
+    let out = Command::new(&erl_path)
+        .args(["-env", "FOO", "bar"])
+        .env("DREAM_COMPAT_REPORT", &report)
+        .output()
+        .expect("spawn erl");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unsupported flag is a usage error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("dream: erl: flag '-env' not yet supported"),
+        "stderr must name the unsupported compat flag, got:\n{stderr}"
+    );
+
+    let report_text = std::fs::read_to_string(&report).expect("compat report must be written");
+    assert!(
+        report_text.contains("tool=erl\tflag=-env\tsupport=raise-not-yet"),
+        "compat report must record the missing flag, got:\n{report_text}"
+    );
+}
+
 /// `iex` symlink routes through the same OTP-compat path as `erl`.
 ///
 /// Elixir's `iex` invokes `erl -noshell -s elixir start_iex -extra ...`.

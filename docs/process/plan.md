@@ -271,30 +271,27 @@ The *Now*-adjacent slice is the drop-in compat-binary path; full detail in
 `backlog.md`, `docs/design/compat-binary-install-and-arity.md`, and the
 dev-tool usability floor note.
 
-1. **CB-4f flag-surface support classes + raise-on-unsupported discovery
-   engine.** Extend the CB-4a flag enumeration into a per-tool support map
-   (`supported` / `passthrough` / `raise-not-yet`) so recognised but missing
-   OTP flags fail loudly and produce the missing-surface inventory.
-2. **CB-4c basename symlink PATH harness.** Build the temp-dir symlink test
+1. **CB-4c basename symlink PATH harness.** Build the temp-dir symlink test
    that puts `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix` on PATH
    as `dream` symlinks and asserts basename behaviour matches the
    subcommands.
-3. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
+2. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
    `rebar3 compile` GAP-R2 `{badfun}`, IEx prompt hang, Elixir
    `Module.ParallelChecker.verify/1`, and string-literal forwarding for
    `erl -eval` / `elixir -e`.
-4. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
+3. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
    is no longer hiding missing surfaces.
-5. **Push both mains** (DREAM + erly), respecting the erly/DREAM
+4. **Push both mains** (DREAM + erly), respecting the erly/DREAM
    atomic-landing discipline for any trait-shape commit.
 
 ## Last completed
 
-**CB-4a erlexec arity table.** The `erl` shim shell-decision scan now uses
-erlexec positional value skipping for known launcher flags while preserving
-`user_sup` exact-arity shell semantics. The regression set covers
-`-env FOO -noshell`, unknown flags, `-noshell foo`, and the bare/glued `+`
-flag cases, including OTP's conditional `+B` behaviour.
+**CB-4f flag-surface support classes.** The compat launcher path now
+classifies recognised OTP launcher flags as `supported`, `passthrough`, or
+`raise-not-yet` after `-args_file` expansion and before boot. Recognised
+unsupported flags fail with `dream: <tool>: flag '<flag>' not yet supported`
+and write a `DREAM_COMPAT_REPORT` record when configured; unrecognised flags
+still pass through to the existing OTP-compatible warn/strict path.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
