@@ -15945,6 +15945,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if closure.fun_label == u32::MAX {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
+            // apply/2 + apply/3 intercept (external-fun call). `erlang:apply/2`
+            // and `erlang:apply/3` are interpreter intercepts, NOT registered
+            // BIFs, so a `fun erlang:apply/2` invoked via call_fun would miss
+            // the BifTable lookup below, fall through to module dispatch (no
+            // `erlang.beam` entry), and raise `error:{badfun, fun erlang:apply/2}`.
+            // This is GAP-R2: `rebar_compiler_dag:populate_sources/5` builds a
+            // worker pool with `rebar_parallel:pool(fun erlang:apply/2, [], ...)`
+            // and each worker runs `WorkF(Task, WArgs)` -- a call_fun2 of the
+            // captured `fun erlang:apply/2` -- so the whole pool crashed before
+            // any source was analysed. CallExt/CallExtOnly already route apply
+            // through `try_intercept_apply{2,3}` (the operand layout there --
+            // x0=Fun/M, x1=Args/F, [x2=Args] -- is identical to the call_fun arg
+            // layout X[0..arity)); reuse them here. call_fun is non-tail
+            // (returns to ip+1), so `is_tail = false`.
+            if let Some(step) = self.try_intercept_apply2(&mod_name, &fun_name, arity, false) {
+                return step;
+            }
+            if let Some(step) = self.try_intercept_apply3(&mod_name, &fun_name, arity, false) {
+                return step;
+            }
             // Pdict intercept (external-fun call): checked before the static
             // BifTable lookup because the pdict BIFs ARE registered there as
             // misroute stubs; a `fun erlang:put/2` applied via call_fun must

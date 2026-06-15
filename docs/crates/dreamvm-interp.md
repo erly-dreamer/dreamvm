@@ -198,6 +198,17 @@ residual:
   OTP-29.0.1 oracle) and
   `fixture_raise_3_preserves_supplied_stacktrace_verbatim`, both over the real
   `stacktrace_fidelity.beam` fixture compiled with line info.
+  `crates/dreamvm-interp/tests/raise_reraise.rs` additionally pins the
+  *auto-generated* path: a deep compiled call chain raises, the trace is
+  captured via `catch error:_:S`, then re-raised with `erlang:raise(error,
+  undef, S)` and caught again -- the round-trip is byte-identical (`S2 =:=
+  S`), and the captured head frames (`c/0` raising frame, `capture/0` try
+  frame; the tail-called `deep/a/b` correctly elided) match OTP 29.0.1
+  frame-for-frame. This refutes the GAP-R2 "raise/3 truncates the rethrown
+  stack" hypothesis: raise/3 does not truncate; the single-frame rebar3
+  crashdump came from the `{badfun, ...}` propagating uncaught past
+  `rebar_core`'s `catch error:undef:Stack` clause (a badfun is not an undef),
+  not from a raise/3 defect.
 
 ## v0.6 -- `bs_get_tail` fail-restore invariant (P0 HTTP/2)
 
@@ -372,9 +383,28 @@ arm), so `Trap` / `ApplyFunCall` are `unreachable!` here. Covered by
 `pdict_via_higher_order_bif_apply_fun` (code intercept) in
 `dreamvm-sched/tests/erlang_runtime_bifs.rs`.
 
-The `call_fun` opcode path (`dispatch_call_fun_term`) already carried this
-full ordering; the gap was only the synchronous `apply_fun_inner` path that
-native HO BIFs drive.
+The `call_fun` opcode path (`dispatch_call_fun_term`) already carried the
+runtime-state + pdict ordering; the gap was only the synchronous
+`apply_fun_inner` path that native HO BIFs drive.
+
+**`fun erlang:apply/{2,3}` invoked via `call_fun` / `call_fun2`.**
+`erlang:apply/2` and `erlang:apply/3` are interpreter intercepts
+(`try_intercept_apply2` / `try_intercept_apply3`), **not** registered
+`BifTable` entries. The `call_fun` external-fun branch
+(`dispatch_call_fun_term`) looked the MFA up in the `BifTable` first, so a
+captured `fun erlang:apply/2` invoked as a variable fun (`F = fun
+erlang:apply/2, F(Task, Args)` -> `call_fun2`) missed every registry, fell
+through to module dispatch (no `erlang.beam` `apply/2` body), and raised
+`error:{badfun, fun erlang:apply/2}`. `CallExt`/`CallExtOnly` already route
+apply through `try_intercept_apply{2,3}`; the `call_fun` branch now does too
+(non-tail, since `call_fun` returns to `ip+1`), reusing the same operand
+layout (x0=Fun/M, x1=Args/F, [x2=Args] == the `call_fun` arg slots
+`X[0..arity)`). This was the `rebar_parallel:pool(fun erlang:apply/2, ...)`
+worker shape (each worker runs `WorkF(Task, WArgs)`). Covered by
+`crates/dreamvm-interp/tests/parallel_pool_apply.rs` (the pool worker shape;
+fails red with `{badfun, fun erlang:apply/2}` pre-fix). OTP source:
+`bif.c` `apply_2` / `apply_3` are emulator-resolved, mirroring DREAM's
+intercept precedence.
 
 **Loader-path atom lowering:** `AtomTableLowerer` (the `code:*` / `apply_fun`
 inline-load IR-lowering wrapper) overrides `try_lower_atom` to surface a

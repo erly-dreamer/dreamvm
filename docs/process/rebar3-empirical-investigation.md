@@ -156,24 +156,42 @@ blocker is a separate GAP to be filed for the interp/sched owner.
   regression guard (`safe_inflate_chunked_reassembles_large_stream`).
   Every size > buffer failed pre-fix (100000 truncated to 20496). The
   chunked `safeInflate` path was already correct and is preserved.
-- **GAP-R2: `rebar3 compile` -> `{badfun,"<appdir>"}`. [SHARPENED 2026-06-15,
-  slot-4]** After R1 is bypassed (project pre-built under C BEAM), `compile`
-  clears install_deps/lock/compile-provider/hooks and fails in
-  `rebar_compiler:analyze_all/2` ("Analyzing applications...") with the app dir
-  string raised as a `badfun`. SHARPENED: the origin is
-  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
-  erlang:apply/2, ...)` worker pool (per-source `fun() -> {new,
-  prepopulate_deps(..)} end` closures applied in worker processes over the
-  coordinator->worker message hops). `compile_order/4` short-circuits for a
-  single app, so it is NOT the source. The simple cross-process shapes (a
-  closure capturing a string sent + applied in a worker; `fun erlang:apply/2`
-  applied to a closure cross-process) BOTH work on DREAM -- the badfun needs the
-  fuller `rebar_parallel` coordinator/worker pool shape or a `prepopulate_deps`
-  internal. A SECOND divergence compounds the diagnosis: DREAM's `erlang:raise(
-  error, undef, Stack)` (`rebar_core.erl:168`) TRUNCATES the rethrown stack --
-  the crashdump shows only the re-raise frame, losing the inner badfun origin
-  frames C BEAM would carry. Both are sibling-owned (`dreamvm-interp` /
-  `dreamvm-process` fun resolution + `erlang:raise/3` stack preservation).
+- **GAP-R2: `rebar3 compile` -> `{badfun,"<appdir>"}`. [RE-LOCALIZED
+  2026-06-15, slot-2]** After R1 is bypassed (project pre-built under C BEAM),
+  `compile` clears install_deps/lock/compile-provider/hooks and fails during
+  "Analyzing applications..." with the app-dir string raised as a `badfun`.
+  The two earlier hypotheses (a `rebar_parallel:pool(fun erlang:apply/2, ...)`
+  worker-pool fun-corruption AND a truncating `erlang:raise/3`) were chased to
+  ground:
+  - **`fun erlang:apply/2` via `call_fun` -- REAL BUG, FIXED.** `erlang:apply/
+    {2,3}` are interp intercepts, not registered BIFs; `dispatch_call_fun_term`
+    looked them up in the `BifTable` only, so a captured `fun erlang:apply/2`
+    invoked as a variable fun (the pool's `WorkF(Task, WArgs)`) raised
+    `error:{badfun, fun erlang:apply/2}`. The call_fun branch now routes
+    apply/{2,3} through `try_intercept_apply{2,3}`. Pinned by
+    `crates/dreamvm-interp/tests/parallel_pool_apply.rs` (red-before-green).
+    But this is NOT the rebar3 first-blocker: the badfun fires BEFORE the pool
+    runs (see below).
+  - **`erlang:raise/3` -- NOT truncating (hypothesis refuted).** Verified
+    verbatim round-trip of an auto-generated captured stack
+    (`crates/dreamvm-interp/tests/raise_reraise.rs`). The single-frame
+    crashdump was the `{badfun, ...}` propagating UNCAUGHT past
+    `rebar_core:do/2`'s `catch error:undef:Stack` (a badfun is not an undef).
+  - **Actual first-blocker: a state-dependent `{badfun, "<appdir>"}` in
+    `lists:-filter/2-lc$^0/1-0-/2`** from `rebar_compiler_erl:context/1`'s
+    `lists:filter(fun(D) -> ec_file:is_dir(filename:join(OutDir, D)) end,
+    SrcDirs)` (run in `gather_contexts`, in the MAIN process -- the pool is
+    never reached). The closure captures `OutDir` (env_len=1) and is built
+    correctly (`make_fun3 {x,0},{list,[{y,4}]}`; verified intact at make_fun3
+    and at `filter/2`'s swap), but by the time the lc-fun reads the fun
+    register (`call_fun2 ... {x,1}`) it holds the captured env STRING instead
+    of the closure. NOT reproducible in isolation: env-capturing closures
+    through `lists:filter` pass under single-process, the real `dream` daemon,
+    a forced `erlang:garbage_collect/0` between make_fun and the call, and
+    2000-element heavy-GC-pressure runs. The clean env-for-closure substitution
+    (not random corruption) points at a closure rootset / register-save defect
+    in the GC or term tier, triggered by rebar3's deep-boot heap state -- a
+    separate GAP, NOT the apply-fun call path (now fixed) and NOT raise/3.
 
 GAP-R1 and GAP-R3 are both RESOLVED in `dreamvm-bif-erlang` (the inflate
 flush-loop fix + the cumulative->delta offset fix + the deflate sync-flush
@@ -181,9 +199,12 @@ routing fix, all above). Re-validated 2026-06-15 (slot-2): `rebar3 new` no
 longer panics in `zlib` and advances past the zip-template inflate; it now hits
 a NEW non-zlib blocker (`run queue drained while boot driver still alive`,
 interp/sched tier) so it does not yet emit its 6 files. `rebar3 compile` still
-hits **GAP-R2** (sharpened above). Next: file the boot-driver/scheduler
-liveness GAP surfaced by `rebar3 new`, then chase GAP-R2's parallel-pool fun
-resolution.
+hits **GAP-R2** (re-localized above: the apply-fun + raise/3 sub-defects are
+closed, the residual is a state-dependent closure-register corruption in the
+GC/term tier surfacing through `lists:filter`). Next: file the boot-driver/
+scheduler liveness GAP surfaced by `rebar3 new`, then chase the GAP-R2 closure-
+rootset defect in the GC/term tier (the apply-fun call path is no longer the
+lead).
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the

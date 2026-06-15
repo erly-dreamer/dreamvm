@@ -1832,13 +1832,43 @@ State: `rebar3 version` runs green/byte-identical. Open blockers:
   while boot driver still alive` (exit 3) -- a boot-driver/scheduler
   liveness fault involving a Port -- so it does not yet emit its 6 files.
   File for the interp/sched owner.
-- **GAP-R2 (open; `dreamvm-interp` / `dreamvm-process`): `rebar3 compile`
-  -> `{badfun,"<appdir>"}`** from `rebar_compiler:analyze_all/2` ->
-  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
-  erlang:apply/2, ...)` worker pool. SHARPENED (simple cross-process /
-  external-fun shapes pass; needs the full pool shape). Compounded by
-  DREAM's `erlang:raise/3` truncating the rethrown stack (origin frames
-  lost).
+- **GAP-R2 (open; GC/term tier): `rebar3 compile` -> `{badfun,"<appdir>"}`.**
+  RE-LOCALIZED 2026-06-15 (slot-2) -- the earlier diagnosis was partly wrong;
+  two named sub-defects are now closed and the real blocker is pinned to a
+  different site.
+  - **CLOSED (was the suspected origin): `fun erlang:apply/2` via `call_fun`.**
+    `erlang:apply/{2,3}` are interp intercepts, not registered BIFs; the
+    `call_fun`/`call_fun2` external-fun branch (`dispatch_call_fun_term`)
+    looked them up in the `BifTable` only, so a captured `fun erlang:apply/2`
+    invoked as a variable fun raised `error:{badfun, fun erlang:apply/2}` --
+    the `rebar_parallel:pool(fun erlang:apply/2, ...)` worker shape
+    (`WorkF(Task, WArgs)`). FIXED: the `call_fun` branch now routes
+    apply/{2,3} through `try_intercept_apply{2,3}` (same as CallExt). Red-
+    before-green over `crates/dreamvm-interp/tests/parallel_pool_apply.rs`.
+  - **REFUTED: `erlang:raise/3` does NOT truncate.** Verified verbatim round-
+    trip of an auto-generated captured stack (`crates/dreamvm-interp/tests/
+    raise_reraise.rs`, `S2 =:= S`, head frames match OTP). The single-frame
+    rebar3 crashdump was the `{badfun, ...}` propagating UNCAUGHT past
+    `rebar_core`'s `catch error:undef:Stack` (a badfun is not an undef), not a
+    raise/3 defect.
+  - **REMAINING (the actual first blocker): a state-dependent `{badfun,
+    "<appdir>"}` in `lists:-filter/2-lc$^0/1-0-/2`** invoked from
+    `rebar_compiler_erl:context/1`'s `lists:filter(fun(D) ->
+    ec_file:is_dir(filename:join(OutDir, D)) end, SrcDirs)`. The closure
+    captures `OutDir` (env_len=1) and is built correctly by `make_fun3
+    {x,0},{list,[{y,4}]}` (verified: the Fun is intact at make_fun3 and at
+    `filter/2`'s `swap`); by the time the lc-fun reads the fun register
+    (`call_fun2 ... {x,1}`) it holds the captured env STRING instead of the
+    closure -- the closure's env value cleanly replaced the closure in the
+    register. NOT reproducible in isolation: env-capturing closures through
+    `lists:filter` pass under single-process, the real `dream` daemon, a forced
+    `erlang:garbage_collect/0` between make_fun and the call, and 2000-element
+    heavy-GC-pressure runs. The trigger is entangled with rebar3's deep-boot
+    heap/scheduler state; the clean env-for-closure substitution points at a
+    closure rootset / register-save defect in the GC or term tier (NOT the
+    apply-fun call path, which is now fixed). Reproduce: precompile a `mylib`
+    project under C BEAM, then `REBAR_OFFLINE=1 dream escript <rebar3> compile`
+    (still exits 1 here).
 
 Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff.
 

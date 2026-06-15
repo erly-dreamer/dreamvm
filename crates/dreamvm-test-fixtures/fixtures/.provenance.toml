@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-15T02:48:25Z"
-git_commit   = "66c43d10b426913e0e1d4917c247fd15a2da579a"
+generated_at = "2026-06-15T04:37:34Z"
+git_commit   = "3c2a1f9e6210e1c93ffe70f9b8738fe2866eb864"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -125,6 +125,7 @@ nested_ho_bif_test = "8f2bc7c0ec22e05cf97e3a976dd413a03b9307b371d16f8a71335b544f
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
 on_load_ok = "e6967f55890daf5273f43fb5635ba2d268282662ee2d356a1de24a1c9b176865"
 os_mon_callback_probe = "5a837d51bb4ec03efe00f3281cb657dfa1eefb05a945cc472fcb88cec7366bef"
+parallel_pool_apply_test = "760e04b5b2ea3ecc0d32dcaa2a371ff5941d26a0d3f939ac636087342ccbc52b"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
@@ -145,6 +146,7 @@ r5_dist_app = "d847da0a28d48047fa5979cb79b32ddcaa0d75380bac9db6db3be726ffcb137e"
 r5_dist_app_driver = "f0136f1ef87216bf735bd1c35ac8b04177b369cfe7827449296970dc8f70dbb8"
 r5_dist_app_server = "0daed17c3894d692de0c4ba7be6d0f0e83572b797705485ce8b8957ca6c58413"
 r5_dist_app_sup = "5e48fa574d0a3438c7d83136efe5dcf8db8db2b57a86063b7313aa938bc80abf"
+raise_reraise_test = "9525129ecaa8085f763070932be1e1e3aebe854736b2d09fd0292ccde3f460f2"
 ranch_acceptor_model_echo = "fc0022cfa4285032a109ad4cf4e6bda79abeab83c7f6abdaafdac5dad96807c4"
 rand_pdict_drain = "257f085cc98e7fb2f77731d7128b4338f4b243c4485fd3b065e32472dba4ea8f"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"

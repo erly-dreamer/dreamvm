@@ -228,6 +228,8 @@ static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.bea
 static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.beam");
 static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
+static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/parallel_pool_apply_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
 // Chain T: large-map iteration order (100-entry map) and cross-path map equality.
@@ -649,6 +651,7 @@ static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
 /// `dreamvm-sched/tests/purge_live_frame_oracle.rs`, which stages the two
 /// generations.
 static PURGE_LIVE_FRAME_BEAM: &[u8] = include_bytes!("../fixtures/purge_live_frame.beam");
+static RAISE_RERAISE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/raise_reraise_test.beam");
 
 /// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
@@ -1167,6 +1170,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fun_call_test" => FUN_CALL_TEST_BEAM,
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
+        "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
         // v0.4 A1d receive-marker opcode-coverage fixture.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
@@ -1232,6 +1236,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
+        "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         "max_heap_size_mailbox_flood" => MAX_HEAP_SIZE_MAILBOX_FLOOD_BEAM,
@@ -1588,6 +1593,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/proc_lib",
         "otp/supervisor",
         "otp/sys",
+        "parallel_pool_apply_test",
         "ping_pong_bench",
         "process_info_cross_o4b",
         "process_info_cross_o4c",
@@ -1608,6 +1614,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // Access v2 bytes via fixture_bytes("r3_relup_server_v2").
         "r3_relup_sup",
         "r4_releases_lifecycle_driver",
+        "raise_reraise_test",
         "ranch_acceptor_model_echo",
         "rand_pdict_drain",
         "recv_marker_test",
