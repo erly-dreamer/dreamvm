@@ -12,6 +12,45 @@ OTP-truth flip; the daemon spawns `+S` threads, default 1 -- multi-scheduler
 runtime COMPLETE)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+## Gate-2 parallelism -- R6 scaling (DEFERRED behind functional parity)
+
+> Owner-doc note for the scheduling half of the v0.6 Gate-2 perf story.
+> See `docs/crates/dreamvm-interp.md` ("Gate-2 dispatch performance") for
+> the dominant per-thread dispatch cliff, and
+> `docs/process/design-review-2026-06-15.md` #2. De-prioritised until the
+> functional-parity backlog is clear.
+
+DREAM currently does NOT scale with cores on the serving workload: BEAM
+spawn is local (child runs on the spawning scheduler) and inbound
+connections all accept on one scheduler, so per-connection work piles
+there while siblings idle. Matched-scheduler measurement: `+S1`-vs-`+S1`
+saturation ~26x C BEAM, `+S32`-vs-`+S32` WIDENS to ~56x (DREAM flat while
+C BEAM scales). Multi-sched WS serving is correct (0 errors at +S1/4/32
+after the IO-registry/cross-sched-signal/teardown fixes), but the
+placement is static.
+
+**Honest framing: R6 is scaling-hygiene, NOT a Gate-2 closer.** Even
+perfect parallelism only recovers DREAM toward the ~26x *per-thread*
+dispatch floor (parallelism does not close a per-thread gap; C BEAM
+itself only scales ~2.2x on the pipeline-saturation shape). It matters so
+a loaded node does not get *worse* with cores, and it is required before
+any "app workloads pass under parallel load" claim is honest.
+
+**The R6 increments (the path):**
+1. Spawn-time placement (round-robin / least-loaded at first enqueue) --
+   the mechanism is landed (`spawn_placement_enabled`, default-OFF) but
+   HELD OFF for serving: ThousandIsland hands the accepted **socket** to
+   the freshly-spawned handler, so re-homing severs the socket (its
+   reactor registration is bound to the acceptor's scheduler). Proven to
+   re-break serving when enabled.
+2. **Socket-resource migration** (the real blocker) -- make the socket
+   future re-pollable from any scheduler (a scheduler-agnostic reactor)
+   so a process owning in-flight async I/O can move cores without losing
+   it. This unblocks both spawn-placement and mid-flight steal for
+   serving. Deep R6 work.
+3. Mid-flight `TrapWaiting` migration (same primitive as 2) + re-enabling
+   steal in the daemon.
+
 ## What this crate is
 
 The process scheduler for DREAM. Owns the run-queue, reduction-budget

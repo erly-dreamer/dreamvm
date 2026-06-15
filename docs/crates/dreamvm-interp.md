@@ -4,6 +4,87 @@ Status: ready
 Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging); v0.6 (caught_stacktrace field + get_stacktrace/0 intercept; Chain B call event hook: maybe_emit_call_trace at CallExt + user-module dispatch)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+## Gate-2 dispatch performance -- current state + path to parity (canonical home)
+
+> **Priority: DEFERRED behind functional parity.** This is the owner-doc
+> home for the v0.6 Gate-2 perf story (the dispatch loop lives here). Per
+> ADR 0018 + `docs/process/design-review-2026-06-15.md`, the remaining
+> perf drift is NOT a v0.6-blocking engineering task -- it is de-prioritised
+> until the functional-parity (Gate-1) backlog is clear. The bar is
+> reframed (below), and the path to closing the residual *eventually* is
+> documented here + in `dreamvm-jit-cranelift.md` + `dreamvm-sched.md` so a
+> future perf push has a clear map. Do not nibble these levers ahead of
+> parity work.
+
+**The gap.** On throughput-bound / compute work DREAM runs ~26x C BEAM
+per thread (saturation), ~46x on fib (near-pure dispatch), ~10-14x sieve,
+~10-12x gen_server. It is almost entirely **interpreter dispatch cost**,
+and it is structural to the chosen shape:
+- The hot loop is a `match` over ~592 `Instruction` variants. LLVM emits a
+  jump table, but the hot state (`x_regs`/`y_stack`/`ip`/`fcalls`/module)
+  lives behind `&mut Dispatcher` -- a pointer -- so each handler loads and
+  stores through memory. C BEAM's threaded code keeps the reduction
+  counter, stack top, and instruction pointer pinned in machine registers,
+  and its loaded code *is* an array of handler addresses (zero per-op
+  decode). That delta -- memory-resident-pointer-state + tagged-enum decode
+  vs register-resident + address-threaded -- is the irreducible residual.
+- fib isolates exactly this (no GC, no messaging, no copy), which is why
+  it is the worst and why **fib-at-1.5x is structurally unreachable** by
+  any interpreter tweak.
+
+**Levers EXHAUSTED + proven insufficient (do not re-attempt without new
+evidence):**
+- IR instruction-count reduction (Move elimination): CLOSED -- erlc's SSA
+  passes already coalesce every move that reaches bytecode (zero on the
+  real corpus; see the move-elim assessment section).
+- Operand pre-resolution: DONE (operands pre-resolved at lower time).
+- Superinstructions: MEASURED + REVERTED -- fusing the top opcode pair cut
+  dispatch count ~9% but *regressed* fib +8-19% because adding match arms
+  perturbs LLVM's layout of the inlined ~592-variant match (the C12-C16
+  codegen-layout ceiling: dispatch-count is not a proxy for wall-clock in
+  this loop).
+- Switch -> threaded dispatch (`become`/`musttail`): NO-GO -- nightly-only
+  (DREAM pins stable; E0554) AND measured a *regression* on DREAM's shape
+  (fn-pointer table 3.2-3.6x slower; `become` 1.4-1.8x slower at 256
+  variants). The threaded-code win does not transfer because the hot state
+  is pointer-resident, not register-resident. See
+  `docs/design/threaded-dispatch-feasibility.md`.
+
+**Remaining cheap squeeze levers (narrow the residual, never close it;
+pull opportunistically, NOT ahead of parity):**
+- Sound exact-X-register rootset -- reclaims the ~19% sieve lever the C12
+  revert cost (the GAP-9 correctness fix roots the full X file; a *sound*
+  exact-live-X source needs an interp-lowering origin, the thing GAP-9
+  proved cannot be faked). See the GC backlog entry.
+- Batch the reduction / `should_yield` check (every N instructions, not
+  every one) if profiling shows the per-op cost model is non-trivial.
+- Tighten the immediate-only fast path (fib is all small ints; make that
+  branch-free).
+- Out-of-band superinstructions -- fuse hot pairs in a SEPARATE handler
+  path that does not perturb the megamorphic match's layout (the prior
+  attempt failed by growing the inline match).
+
+**The real ceiling-raiser (the eventual answer): the JIT.** A tiered
+method JIT (`dreamvm-jit-cranelift`) is the only thing that closes the
+dispatch cliff to ~2-4x. See that crate's "Current state -> Gate-2
+(sequenced path)" section for the honest multi-quarter scope (non-leaf
+call ABI, GC stack maps, deopt, reduction accounting, tiering). It is a
+1.x milestone, NOT v0.6. A BeamAsm-class template JIT buys ~2x; an
+optimizing cranelift JIT can do better on compute-bound code.
+
+**The reframed bar (per ADR 0018).** v0.6 perf is gated on the
+*application* workloads + the compute mix under realistic parallel load,
+NOT pure-dispatch microbenches. fib-class microbenches are documented at
+"best-achievable by the in-scope interpreter," the structural cost of a
+safe-Rust switch interpreter vs a threaded-code-interpreter-plus-copy-patch-JIT
+reference. The honest validation still owed (Phase 0.5 in the design
+review): benchmark a *realistic* application (mixed compute+IO+messaging)
+under parallel load -- most production BEAM workloads are message/IO/GC-bound
+(where C4 + the scheduler + the mailbox are already competitive and the
+dispatch cliff barely shows). Parallelism itself (`dreamvm-sched` R6) is
+scaling-hygiene -- it stops DREAM getting *worse* with cores but does not
+close a per-thread gap.
+
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 
 - **`InterpError::Trapped { resume_ip }`.** A new dispatch outcome alongside

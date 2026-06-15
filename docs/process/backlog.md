@@ -9,6 +9,19 @@ parity, no known incompatibilities, comparable-or-better perf vs
 C BEAM, no DREAM-shaped extensions in scope. 1.0 follows v0.6 per
 ADR 0007. See `docs/design/02-roadmap.md`.
 
+> **PRIORITY (2026-06-15): functional parity FIRST; Gate-2 perf drift is
+> DEFERRED.** The remaining work is dominated by Gate-1 functional-parity
+> items (the `# v0.6-IN` section below). The Gate-2 perf residual (the
+> interpreter dispatch cliff + parallelism) is reframed per ADR 0018 and
+> **de-prioritised until the functional-parity backlog is clear** -- it is
+> NOT a v0.6-blocking engineering task. Its analysis + the eventual
+> path-to-parity live in the OWNER crate docs (`dreamvm-interp.md`
+> "Gate-2 dispatch performance", `dreamvm-jit-cranelift.md` "Current
+> state -> Gate-2", `dreamvm-sched.md` "Gate-2 parallelism -- R6") and
+> are summarised in the `# Performance (Gate-2) -- DEFERRED` section at the
+> end of this file + `docs/process/design-review-2026-06-15.md`. Do not
+> pull perf levers ahead of parity work.
+
 > **RULE -- delete-on-completion (no tombstones).** When a chunk
 > LANDS, its backlog entry is **REMOVED** from this file. The durable
 > record is the git commit plus the design / scope / crate doc -- never
@@ -2108,3 +2121,54 @@ Ongoing context; each awaits a forcing function.
   erly's OTP-service hosts (on `NodeSubstrate` seam) + DREAM's VM
   substrate. See ADR 0011, `docs/stewardship/erly-boundary.md`,
   `docs/crates/dreamvm-node-substrate.md`.
+
+---
+
+# Performance (Gate-2) -- DEFERRED until functional parity
+
+Per the PRIORITY note at the top + ADR 0018 + `design-review-2026-06-15.md`:
+the Gate-2 perf residual is reframed and de-prioritised behind the
+functional-parity (`# v0.6-IN`) work. This section is the backlog's single
+pointer-home for it; the detailed analysis + path-to-parity live in the
+OWNER crate docs. Do NOT pull these ahead of parity.
+
+**Reframed bar (ADR 0018):** gate on application workloads + the compute
+mix under realistic parallel load, NOT pure-dispatch microbenches.
+fib-class microbenches are documented at "best-achievable by the in-scope
+interpreter" (the structural cost of a safe-Rust switch interpreter vs C
+BEAM's threaded-code + copy-patch JIT). The dispatch cliff is ~26x/thread
+on saturation, ~46x fib.
+
+- **The dispatch cliff (owner: `dreamvm-interp.md` "Gate-2 dispatch
+  performance").** Cheap squeeze levers (narrow, never close): sound
+  exact-X-register rootset (~19% sieve, reclaims the C12-revert cost --
+  needs an interp-lowering live-X source); reduction/yield-check batching;
+  immediate fast-path tightening; out-of-band superinstructions. EXHAUSTED
+  + proven insufficient (do not re-attempt): IR move-elim (erlc
+  pre-coalesces), operand pre-resolution (done), inline superinstructions
+  (codegen-layout regression), switch->threaded dispatch (NO-GO: nightly +
+  measured regression, see `docs/design/threaded-dispatch-feasibility.md`).
+- **The real ceiling-raiser: the JIT (owner: `dreamvm-jit-cranelift.md`
+  "Current state -> Gate-2").** A tiered cranelift method JIT (GC stack
+  maps, deopt, non-leaf call ABI, reduction accounting) is the only path
+  to ~2-4x. Multi-quarter; a 1.x milestone, NOT v0.6. JIT *correctness*
+  items (reduction accounting / anti-spin) stay v0.6-IN independent of the
+  perf defer.
+- **Parallelism / R6 (owner: `dreamvm-sched.md` "Gate-2 parallelism").**
+  DREAM scales negatively with cores on serving (static placement); R6
+  (socket-resource migration so a process keeps in-flight async I/O across
+  schedulers) is scaling-hygiene, NOT a per-thread-gap closer. Required
+  before any "app workloads pass under parallel load" claim is honest.
+- **Phase 0.5 -- the measurement that may dissolve the problem.** Before
+  any big perf spend: benchmark a REALISTIC application (mixed
+  compute+IO+messaging) under parallel load on a quiesced host, with
+  per-workload flamegraph attribution. Most production BEAM workloads are
+  message/IO/GC-bound (C4 + scheduler + mailbox already competitive); if a
+  real app lands within 1.5x aggregate, Gate-2 is met for what matters and
+  the JIT is a 1.x nicety, not a v0.6 blocker. This decides whether the
+  JIT is ever a v0.6 commitment.
+
+Scattered perf prose elsewhere in this file (the `## Substrate` R6
+entries, the `## GC + reduction model` dispatch-match-tax entry) is
+subsumed here -- those entries carry the per-site detail; this section is
+the priority + the map.
