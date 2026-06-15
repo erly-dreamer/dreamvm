@@ -24,6 +24,12 @@
 #   4. GC churn         soak_gc_churn:run/2     -- build + discard large
 #                       lists/maps/binaries; checks data integrity across many
 #                       collections + that GC actually fired.
+#   5. closure churn    soak_closure_churn:run/2 -- env-capturing closures
+#                       crossing spawn boundaries; the GAP-9 boxed-Fun rootset
+#                       shape; checksum integrity, abort = UAF reproduced.
+#   6. ring             ring:run/2              -- N-proc ring, K token hops;
+#                       scheduler + wakeup/park churn (wakeup-loss wedge area);
+#                       hop count vs OTP, hang/non-zero rc = wedge.
 #
 # CORRECTNESS DISCIPLINE (ADR 0008 / BEAM-compat)
 #   Each workload's return value is a deterministic anchor.  The script runs
@@ -96,12 +102,16 @@ if [ "$SCALE" = quick ]; then
   MBOX_PROD=20;      MBOX_PER=2000      # 40k messages
   ETS_ROUNDS=20;     ETS_KEYS=500       # 30k ops/table
   GC_ROUNDS=20;      GC_SIZE=2000
+  CLO_ROUNDS=50;     CLO_PER=200        # 10k env-capturing closures (GAP-9 shape)
+  RING_N=500;        RING_K=20000       # 500-proc ring, 20k token hops
   LADDER="200 400"                      # leak-ladder spawn batch sizes
 else
   SPAWN_BATCHES=200; SPAWN_PER=500      # 100k spawns per run
   MBOX_PROD=50;      MBOX_PER=5000      # 250k messages
   ETS_ROUNDS=200;    ETS_KEYS=1000      # 600k ops/table
   GC_ROUNDS=300;     GC_SIZE=4000
+  CLO_ROUNDS=300;    CLO_PER=400        # 120k env-capturing closures (GAP-9 shape)
+  RING_N=2000;       RING_K=200000      # 2k-proc ring, 200k token hops
   LADDER="500 1000 2000"                # leak-ladder spawn batch sizes
 fi
 
@@ -228,12 +238,58 @@ fi
 echo
 
 # ===========================================================================
-# 5. SPAWN LEAK LADDER -- per-process RSS slope across an increasing burst.
+# 5. CLOSURE-ENV CHURN -- the GAP-9 boxed-Fun rootset shape under load.
+#   Builds env-capturing closures, stores them in cons cells, hands them
+#   across a spawn boundary (env crosses onto a child heap), invokes them,
+#   and discards them -- the exact term shape implicated in the GAP-9 GC
+#   X-reg-rootset UAF.  A deterministic checksum is the correctness anchor;
+#   an abort is the GAP-9-class UAF reproduced under pure closure churn.
+# ===========================================================================
+echo "[5] closure-env churn -- soak_closure_churn:run($CLO_ROUNDS, $CLO_PER)"
+echo "    ($((CLO_ROUNDS*CLO_PER)) env-capturing closures crossing spawn boundaries)"
+run_dream "$FIXTURES/soak_closure_churn.beam" 'soak_closure_churn:run/2' "$CLO_ROUNDS" "$CLO_PER"
+run_otp soak_closure_churn "soak_closure_churn:run($CLO_ROUNDS, $CLO_PER)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "closure churn: DREAM exited rc=$DREAM_RC (GAP-9 boxed-Fun UAF / abort?) -- $DREAM_OUT"
+elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
+  note_pass "closure churn: checksum matches OTP across the churn ($DREAM_OUT)"
+else
+  note_fail "closure churn: checksum mismatch (corrupted env). DREAM=$DREAM_OUT OTP=$OTP_OUT"
+fi
+echo
+
+# ===========================================================================
+# 6. RING -- N processes in a ring, K token hops.  Heavy scheduler + mailbox
+#   churn: each hop is a send + a context switch.  Exercises the wakeup /
+#   park path under sustained inter-process messaging (the wakeup-loss wedge
+#   area -- a lost wakeup would hang the ring instead of returning the hop
+#   count, so a non-zero rc / hang is the wedge signal; the hop count is the
+#   correctness anchor vs OTP).
+# ===========================================================================
+echo "[6] ring -- ring:run($RING_N, $RING_K)"
+echo "    ($RING_N-proc ring, $RING_K token hops -- scheduler + wakeup churn)"
+run_dream "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"
+run_otp ring "ring:run($RING_N, $RING_K)"
+echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
+echo "    OTP   out=$OTP_OUT"
+if [ "$DREAM_RC" -ne 0 ]; then
+  note_fail "ring: DREAM exited rc=$DREAM_RC (wedge / lost wakeup hang?) -- $DREAM_OUT"
+elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
+  note_pass "ring: hop count matches OTP, no wedge ($DREAM_OUT)"
+else
+  note_fail "ring: hop count mismatch vs OTP. DREAM=$DREAM_OUT OTP=$OTP_OUT"
+fi
+echo
+
+# ===========================================================================
+# 7. SPAWN LEAK LADDER -- per-process RSS slope across an increasing burst.
 #   A flat per-process marginal across the ladder = reclaiming correctly; a
 #   growing marginal = leak.  We measure peak RSS holding N idle processes
 #   (spawn_idle), then the marginal kB/proc; the ladder should be ~constant.
 # ===========================================================================
-echo "[5] spawn leak ladder -- spawn_idle peak RSS marginal across ladder"
+echo "[7] spawn leak ladder -- spawn_idle peak RSS marginal across ladder"
 declare -A LADDER_RSS
 BASE_RSS=0
 run_dream "$FIXTURES/spawn_idle.beam" 'spawn_idle:run/2' 0 1500

@@ -977,6 +977,17 @@ across other clusters. This section names them as a coherent set.
   harness sharing VmRegistries across tests. Workaround:
   `cargo test ... -- --test-threads=1` for trace tests, or serialize
   via `serial_test` per-binary mutex.
+- **`cluster ping`/`nodes`/`status` lack `--epmd-address`.** Only
+  `cluster global-converge` (GlobalConvergeArgs) carries the
+  `--epmd-address` flag; the `ProbeArgs`-based probes resolve a peer
+  through the default EPMD / `ERL_EPMD_PORT` only, which does not
+  reliably reach a peer registered with an EMBEDDED EPMD on a
+  non-standard port (`epmd_mode=auto`). Surfaced by `scripts/soak-dist.sh`:
+  its supplementary `cluster ping` liveness probe reports `pang` against a
+  healthy embedded-EPMD cluster (the load-bearing `global-converge` probe,
+  which has the flag, drives the real churn fine). Add `--epmd-address` to
+  `ProbeArgs` for probe/CLI parity. `crates/dreamvm-cli/src/cluster_cmd.rs`
+  (`ProbeArgs`). Display/probe parity, not a runtime fault.
 
 # Erly consumption
 
@@ -1296,6 +1307,14 @@ direction already settled.
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
   scope doc; promote when a strict consumer appears.
+- **`dream run` term printer does not pretty-print.** It emits a term flat on
+  one line; OTP's `io:format("~p", [Term])` line-wraps large lists/maps once they
+  cross the default print width (one element per line, leading-space indent). The
+  VALUES are identical -- this is print framing only -- but it means `dream run`
+  stdout is not byte-for-byte comparable to bare `erl` `~p` output without
+  whitespace canonicalisation (the soak harnesses strip whitespace before
+  diffing). Promote if a byte-exact `dream run` CLI-output differential is ever
+  wanted. `crates/dreamvm-cli` (the run-path term printer).
 ### ERLY-OWNED (route to erly agent-pool)
 
 - **Loader accepts the OTP-20 legacy `Atom` chunk that C BEAM rejects.**
@@ -1963,6 +1982,23 @@ through the headless `dream run` path against committed `.beam` fixtures
 value against the mise-pinned OTP 29.0.1 and sampling peak RSS for leak
 signal. Runs in minutes; no cluster needed. `SCALE=quick|full`.
 Trigger: rerun on each substrate chunk + before each readiness-walk.
+
+### Dist-churn + GC-dialyzer soak companions
+Two focused soaks that target the memory-safety-batch shapes the VM-core
+loop does not exercise:
+- `scripts/soak-dist.sh` -- a real 2-daemon DREAM cluster (kernel+stdlib
+  booted, embedded EPMD) under sustained inbound `global-converge` RPC +
+  nodeup/nodedown churn for many rounds, asserting both daemons SURVIVE
+  every round (the inbound-churn SIGSEGV + wakeup-loss wedge area) and hold
+  RSS (leak check end-vs-baseline). The soak analogue of the committed
+  `dreamvm-acceptance` `global_converge` survival gate, at heavier load.
+  `ROUNDS=N`.
+- `scripts/soak-gc-dialyzer.sh` -- the GAP-9/11/14 dialyzer-shape rootset
+  path: drives the committed `ets_foldl_*` / `foldl_closure_env_test`
+  fixtures through `dream run --pa <otp ebins>`, byte-exact vs OTP across
+  many rounds + a `via_wrapper(N)` ladder forcing slot-boundary GCs
+  mid-fold. `ROUNDS=N`, `LADDER=...`.
+Trigger: rerun with `soak.sh` on each substrate / GC / dist chunk.
 
 ## 12. Migration documentation smoke
 Walk the BEAM-user-to-DREAM migration path with the
