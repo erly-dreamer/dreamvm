@@ -2120,84 +2120,48 @@ MapOpts has no `list` marker). Verified live (2026-06-15, real
     the n1 pid, `global:registered_names()` -> `[myglobal]`,
     `converged=true`). DREAM must match this.
 
-RESOLVED -- **both dist+sched defects (the wakeup-loss wedge + the
-inbound-dist-churn SIGSEGV) are FIXED, regression-tested, and
-ASan-proven.** The two runtime defects that blocked the live `global`
-convergence proof were root-caused precisely and fixed in the producer
-crates (`dreamvm-sched` + `dreamvm-process`); neither was in
-`global`, the nodeup fix, or the accept/handshake path.
-
-  1. **Wakeup-loss wedge -- root cause + fix.** `run_one` drained
-     `pending_wakeups` ONCE, at the top of the slot, BEFORE the
-     inbound-event drains (`drain_dist_inbox` / `drain_host_ops` /
-     `drain_substrate_queries` / `drain_scheduler_inbox`). Those drains
-     are Category-B producers: they `deliver_external` / `push_signal`
-     and push the woken pid onto `pending_wakeups` but do NOT
-     `pool.wake` (the enqueue is the scheduler's job). So a process
-     woken by an inbound dist event this slot (e.g. `global_name_server`
-     on a nodeup / RegSend at each peer connect) stayed `Runnable` but
-     un-enqueued; if it was the only runnable process, `pool.dequeue`
-     returned `Drained` and the daemon parked, stranding it on
-     `pending_wakeups` until the idle safety-net timeout or the next
-     inbound event re-entered `run_one`. The debug-only
-     `check_wedge_invariant` sentinel recovered it (the storm); a
-     release build lost it silently. **Fix:** a SECOND
-     `drain_table_signal_wakeups()` after the inbound-event drains and
-     before `pool.dequeue`, so an inbound-event wakeup is enqueued the
-     same slot. Regression test
-     `dreamvm-sched/tests/wedge_sentinel.rs::inbound_dist_send_wakes_parked_process_without_wedge`
-     (a per-scheduler wedge-detection counter is the oracle: 0 across
-     the wake slot with the fix; the test fails -- count 1 -- with the
-     second drain removed). Sentinel stays debug-only as
-     defense-in-depth.
-
-  2. **Inbound-dist-churn SIGSEGV -- ASan root cause + fix.** A
-     `RemotePid ! Msg` (and `exit/2` / `spawn_request` to a remote
-     target) parks the payload on a table-global `pending_dist_*` queue,
-     which the daemon loop ETF-encodes AFTER the BEAM slot returns --
-     and possibly after the sending process has EXITED. Under the
-     `unsafe-arena` copying collector the payload was built in the
-     sender's young `Region`, so it dangled the moment the sender GC'd
-     or exited; the daemon then encoded freed memory. ASan pinned it
-     exactly: `heap-use-after-free` -- the parked `msg` read after
-     `Slab::drop` (`dreamvm-term/src/arena_kernel.rs`) freed the young
-     region's 64KiB slab. **Fix (two complementary mechanisms):**
-     (a) detach the payload off-heap at the park site
-     (`dreamvm-process::detach_remote_msg`, applied in `deliver_send`'s
-     three remote arms + the link-exit reason at `exit_process`), so it
-     survives the producing process's heap drop -- mirroring the
-     local-send escape (`push_with_token` copies into the receiver's
-     arena) and the message/ETS/exception escape boundaries; and
-     (b) root the table-global queues across the slot-boundary +
-     hibernate GC (`ProcessTable::pending_dist_term_roots_mut` +
-     `get_mut_with_pending_dist_roots`, folded into the `dreamvm-sched`
-     rootset), covering the across-GC-while-alive case for the two
-     queues whose payloads are parked from a sibling-owned crate
-     (`pending_dist_exits` / `pending_dist_spawn_requests` in
-     `dreamvm-bif-erlang`). Both compose; rooting alone is insufficient
-     (exit drops the heap regardless). Deterministic in-process
-     regression: `dreamvm-sched/tests/dist_send_gc_rootset.rs` (sends
-     `[42]` to a remote pid, forces a GC via `erlang:garbage_collect/0`,
-     asserts the parked term survives) -- it SIGSEGV'd / ASan-flagged
-     before the fix, passes + ASan-clean after.
-
-  Proof: `dreamvm-process` + `dreamvm-sched` + `dreamvm-distribution` +
-  `dreamvm-node` + `dreamvm-gc` + `dreamvm-term` suites green both
-  default and `--features unsafe-arena`; ASan-clean on the changed
-  paths under `unsafe-arena`; R5b + R6 distributed-app differential
-  (vs C BEAM, real 2-daemon clusters) GREEN; `just gate` exit 0.
-
-  HARDENING FOLLOW-ON (sibling-owned, not memory-unsafe given the
-  rootset coverage above): the `pending_dist_exits` / `spawn_requests`
-  park sites in `dreamvm-bif-erlang` (`process.rs` ~2634 / ~6323) could
-  ALSO `detach_remote_msg` their payloads at park time for symmetry with
-  `deliver_send`. The GC rootset already keeps them alive across a GC
-  while the caller is alive (the caller does not exit in the same slot
-  for either path -- `exit/2` returns `true`, `spawn_request` blocks on
-  receive), so this is defense-in-depth, not a live UAF.
-
-REMAINING for full `global` convergence parity (unchanged, separate):
-`erlang:system_info(creation)` (filed separately).
+GAP FILED (BLOCKS the convergence PROOF -- runtime crates, not
+acceptance-harness-owned, so filed not fixed) -- **repeated inbound
+dist RPC wedges the kernel processes and SEGFAULTS the daemon.** With
+the nodeup fix in place I could NOT drive `register_name`/`sync`/
+`whereis_name` across the live cluster to prove registry convergence,
+because the dist request/reply path on the daemon is unstable under
+repeated short-lived inbound connections from a hidden control node:
+  - Repro (deterministic): boot 2 DREAM daemons (OTP ebins,
+    `start_apps=["kernel","stdlib"]`, shared embedded EPMD). From an
+    OTP 29 `escript` hidden control node, connect and issue several
+    `rpc:call`/`erpc:call` (or repeated `dreamvm-cli cluster
+    app-status`). The FIRST one or two calls succeed
+    (`erlang:whereis`, one `app-status kernel` -> `running`); then
+    calls start returning `{badrpc,timeout}` / `{erpc,timeout}` /
+    `dist channel went down before ... completed` intermittently, and
+    within a few rounds the EPMD-hosting daemon dies with
+    `Segmentation fault (core dumped)`.
+  - Correlated symptom: a STORM of
+    `dreamvm_sched::wedge: wedge-sentinel: process is Runnable but
+    not in run queue; producer flipped status without enqueueing --
+    auto-recovering` on the kernel pids 15/16/17/20
+    (`global_name_server` is 17) every time a new inbound peer
+    connects -- the wakeup-loss invariant the debug-only
+    `check_wedge_invariant` sentinel
+    (`dreamvm-sched/src/run_loop/drain.rs`,
+    `#[cfg(debug_assertions)]`) masks. In a RELEASE build the
+    sentinel is compiled out, so those wedged kernel procs would be
+    permanently lost (rpc would hang forever, not intermittently).
+  - Two distinct runtime defects, both in the dist+sched seam (NOT
+    `global`, NOT the nodeup fix): (1) the wakeup-loss on kernel
+    procs at each nodeup/inbound-connect (a real bug the sentinel
+    only papers over in debug); (2) the SIGSEGV under inbound-dist
+    churn (no Rust panic / backtrace -- a raw segfault, suspect the
+    accept/handshake path or the unsafe-arena GC under connection
+    churn). Owners: `dreamvm-sched` (wakeup-loss) + `dreamvm-node` /
+    `dreamvm-distribution` (accept/handshake) / `dreamvm` GC.
+  - Scope: this is the residual gate on PROVING `global` cluster-wide
+    name registration end-to-end. The nodeup-shape half (this
+    session's target) is DONE; convergence cannot be asserted on a
+    live cluster until the kernel-proc wedge + the segfault are
+    fixed. Also still needs `erlang:system_info(creation)` (filed
+    separately) for full global parity.
 
 GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
 ping|nodes|status` ignore the EPMD address.** Only `cluster
@@ -2213,12 +2177,29 @@ as `AppStatusArgs` already does. Low risk; operator-ergonomics only.
 
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
-shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Static BIF
-cliff map landed (`docs/process/rebar3-empirical-investigation.md`).
-Hard blocker on all commands: `file:consult/1` for `rebar.config`
-(needs Chain A `file_server_2`). Use `REBAR_OFFLINE=1` for initial
-testing post-Chain A.
-Trigger: after Chain A `file_server_2` lands.
+shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +
+empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
+
+State (re-validated 2026-06-15, slot-4, OTP-29 rebar3 3.25.1, both VMs):
+- `rebar3 version` -- green, byte-identical, exit 0.
+- `rebar3 new lib mylib` -- **GAP-R1 RESOLVED** (`bad_crc` gone; inflate
+  no longer truncates) but re-blocked by **GAP-R3** (NEW): a reused
+  `zlib` inflate stream (prim_zip multi-member read) panics in
+  `zlib_mod::decompress_with_dec` -- per-call offset uses cumulative
+  `dec.total_in()`, so `&input[offset..]` overruns on the 2nd chunk.
+  Same cumulative-offset bug in the deflate helpers. Crate
+  `dreamvm-bif-erlang`; minimal differential repro + three-line fix
+  recipe in the investigation doc. FILED.
+- `rebar3 compile` (premade project) -- still **GAP-R2**:
+  `{badfun,"<appdir>"}` from `rebar_compiler:analyze_all/2` ->
+  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
+  erlang:apply/2, ...)` worker pool. SHARPENED (simple cross-process /
+  external-fun shapes pass; needs the full pool shape). Compounded by
+  DREAM's `erlang:raise/3` TRUNCATING the rethrown stack (origin frames
+  lost). Sibling-owned (`dreamvm-interp` / `dreamvm-process`). FILED.
+
+Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff. Next:
+land GAP-R3's offset fix (unblocks `rebar3 new` end-to-end), then GAP-R2.
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
@@ -2261,8 +2242,7 @@ faithful):
   --build_plt --output_plt p.plt --apps erts` against the pinned OTP 29.0.1
   boots clean, reaches `Creating PLT ...`, runs `Reading files and computing
   callgraph... done in 62.84 secs` + `Removing edges... done` -- the boot
-  UAF is gone. It now fails at the *next* blocker (GAP-11 -- RESOLVED
-  2026-06-15 -- then GAP-14, below), in the
+  UAF is gone. It now fails at the *next* blocker, GAP-11 (below), in the
   ETS->dict conversion, not in the boot. The
   flip-ON daemon aborted non-unwinding (`slice::from_raw_parts_mut requires
   the pointer to be aligned and non-null`, or nondeterministically a null
@@ -2333,43 +2313,31 @@ faithful):
   a `gen_server:call` target resolves to the caller's own pid
   (`gen.erl:231`) where OTP exits 0. A registered name resolving to self.
   (Not re-reached 2026-06-15: GAP-11 fires first on every codeserver path.)
-- **GAP-11 -- RESOLVED 2026-06-15 (slot-1). Crate `dreamvm-interp` (the
-  native `ets:foldl/3` HO-BIF callback continuation).** The accumulator was
-  never corrupted; the bug was a `cur_module` restore gap. The native
-  `ets:foldl/3` / `foldr/3` dispatch arms (both the `call_ext` non-tail and
-  the `call_ext_last` tail variant) did NOT push the caller's module onto
-  `ho_caller_modules` on the `ApplyFunCall` trap, and the sentinel resume
-  (`handle_sentinel_with_pending_apply_fun`) was explicitly gated NOT to
-  restore the caller module for the `EtsFold` continuation. When the fold
-  closure makes a cross-module call -- the dialyzer codeserver's exact shape,
-  `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table)`, whose
-  closure body is a `call_ext_only` TAIL call into `dict` -- `cur_module` is
-  left on `dict` when the fold completes. The fold then sets
-  `ip = resume_ip` (a *caller-module* offset) but decodes it against `dict`,
-  faulting in `dict` bytecode (`RegisterOutOfBounds Y(1)` at a `put_tuple`,
-  then surfacing as `{badrecord, ...}` / the atom `ok`). The bug was invisible
-  for same-module closures (`ets_foldl_receive_park_test`) -- those never
-  switch `cur_module` -- and reproduced on BOTH flip states identically (it
-  is logic, not GC/rootset). It is also independent of fold length: it fires
-  on the FIRST iteration (N=1). **Fix:** push `ho_caller_modules` at every ETS
-  fold `ApplyFunCall` site (recording the module that owns `resume_ip`) and
-  remove the `EtsFold` special-case so the sentinel handler restores
-  `cur_module` uniformly -- the same push/restore the lists/maps HO-BIF arms
-  already did. This also keeps `ho_caller_modules` 1:1 with
-  `pending_apply_fun`, which the exception-unwind truncation
-  (`raise_exception`) already assumed. **Regression test:**
-  `crates/dreamvm-interp/tests/ets_foldl_deep_acc.rs` -- the exact
-  `ets:foldl`+`dict:store` codeserver shape plus a record-accumulator deep
-  helper, asserting byte-equality vs the OTP 29.0.1 oracle, with `lists:foldl`
-  / direct-call controls; failing-first (verified), passing after, green both
-  flip states. **DT effect:** the `dialyzer_codeserver:ets_dict_to_dict/1`
-  conversion now passes -- `dream dialyzer --plt <plt> dt_clean.beam` (debug
-  -info beam) reaches `Reading files and computing callgraph... done` +
-  `Removing edges... done`, past the GAP-11 fault. A DISTINCT downstream
-  blocker now surfaces in the SAME `ets_dict_to_dict/1` fold (the callback is
-  invoked with `[ok, {Pid,done,{plt,...}}]` -- a stray gen_server reply tuple
-  as the accumulator and `ok` as the object), which is a PLT-population /
-  process-messaging issue, NOT the HO-fun threading; filed as GAP-14 below.
+- **GAP-11 (NEW 2026-06-15, slot-2 -- the DOMINANT dialyzer blocker;
+  gates DT-4 build AND has regressed DT-3 read). Crate `dreamvm-interp` /
+  `dreamvm-ets` (the native `ets:foldl/3` HO-BIF callback continuation).**
+  `ets:foldl/3` corrupts a heap-record accumulator when the callback body
+  runs a deep pure-Erlang call (`dict:store/3`). It blocks the PLT build
+  AND the analysis read path because `dialyzer_codeserver:ets_dict_to_dict/1`
+  (`dialyzer_codeserver.erl:121-122`) is exactly `ets:foldl(fun({K,V},D) ->
+  dict:store(K,V,D) end, dict:new(), Table)`; on DREAM it raises
+  `{badrecord, []}` / `{badrecord, 1}` / `{badrecord, ok}` in
+  `dict:get_bucket`/`fold_dict`/`get_slot`. **Minimal differential repro
+  (identical body, only the driver differs):**
+  - `F=fun({K,V},A)->dict:store(K,V,A) end, F({x,1},dict:new())` -> `{dict,1,...}` (DREAM OK)
+  - `lists:foldl(fun({K,V},A)->dict:store(K,V,A) end, dict:new(), [{x,1}])` -> OK (DREAM)
+  - `ets:foldl(fun({K,V},A)->dict:store(K,V,A) end, dict:new(), T)` with `T` holding `{x,1}` -> `{badrecord,[]}` (DREAM); OTP: `{dict,1,...}`.
+  Bisected: an identity callback threads the `dict:new()` seed
+  byte-intact (`Acc =:= Seed`); a heavy-allocating self-contained callback
+  is fine; a large/nested *tuple* accumulator with an inline body is fine.
+  The corruption needs the callback to *run* a deep pure-Erlang call. So
+  it is specific to the **native `ets:foldl/3` callback boundary** (not
+  `lists:foldl`, not a direct fun call). Smells like the GAP-9 rootset
+  family in the `pending_apply_fun` HO-continuation. The B-CT-TRAP fix
+  closed `ets:foldl/3` for a *trapping BIF* callback; this *deep
+  pure-Erlang* callback shape is uncovered. DT-3 regression: `dream
+  dialyzer --no_indentation --plt <C-BEAM-erts.plt> dt_clean.beam` now
+  exits 1 `{badrecord,ok}` (was exit-0 clean).
 - **GAP-12 (NEW 2026-06-15, slot-2; crate `dreamvm-bif-erlang` /
   `dreamvm-interp`): `erlang:halt/0,1` does not terminate the calling
   process.** Code after `erlang:halt(N)` still executes; the OS exit code
@@ -2382,59 +2350,36 @@ faithful):
   on DREAM the halt returns `ok`, falls through, and the `{Command,Opts}=`
   match at line 43 fails on `ok`. The version string itself prints
   byte-exact (`Dialyzer version v6.0`).
-  ROOT CAUSE CONFIRMED (slot-2, 2026-06-15): this is an `dreamvm-interp`
-  concern, NOT `dreamvm-bif-erlang`. The bif-erlang `halt/{0,1,2}` bodies
-  (`lifecycle.rs`) correctly call `std::process::exit()` and never return.
-  The divergence is `maybe_arm_halt_drain` in `dreamvm-interp/src/lib.rs`:
-  for the flush=true integer-status path it ARMS the scheduler halt-drain
-  (`ctx.halt_request = Some(code)`) and returns `Some(Ok(ok))` to the
-  caller, so the calling process keeps running until run-queue quiescence
-  instead of terminating at the halt site. This is the same deliberate
-  "run-past-halt" drain-design tradeoff already noted under *escript
-  run-past-halt* above and in `docs/process/escript-verify-investigation.md`
-  (chosen so pending io flushes to the tty before exit). The fix lives in
-  interp/sched (terminate the calling process at the halt site while still
-  draining other runnable io processes); it is out of `dreamvm-bif-erlang`
-  scope and is FILED here for the interp owner rather than worked around in
-  the BIF layer. The flush=false / abort / slogan paths already fall through
-  to the immediate-exit BIF body and are unaffected.
-- **GAP-13 (NEW 2026-06-15, slot-2; crate `dreamvm`
-  `erl_prim_loader` BIF surface): `erl_prim_loader:get_loader_config/0`
-  -> `badarg` on a relative `-pa`/`-pz`.** A relative code-path dir
-  (`-pa .`) makes `code_server:absname/1` -> `erl_prim_loader:get_cwd/0`
-  -> `get_loader_config/0` raise `badarg` (`erl_prim_loader.erl:223`); the
-  `{'EXIT',...}` wedges code_server init and the boot driver reports `run
-  queue drained while boot driver still alive` (exit 3). An *absolute*
-  `-pa` works. Not a launcher gap (OTP's `erl` does not canonicalize `-pa`
-  either; CT does its own `rel_to_abs`, so CT is unaffected), but it bites
-  any tool driven with a relative `-pa`.
-- **GAP-14 (NEW 2026-06-15, slot-1; the next dialyzer blocker after GAP-11,
-  unmasked once the codeserver fold decodes correctly; crate TBD --
-  PLT population / process messaging, NOT `dreamvm-interp` HO-fun threading).**
-  After GAP-11 closed, `dream dialyzer --plt <plt> dt_clean.beam` (debug-info
-  beam) reaches `Reading files and computing callgraph... done` +
-  `Removing edges... done`, then raises `function_clause` in
-  `dialyzer_codeserver:'-ets_dict_to_dict/1-fun-0-'/2`: the
-  `fun({Key,Value},Dict) -> dict:store(...) end` fold callback is invoked with
-  `[ok, {<Pid>,done,{plt,...}}]` -- i.e. the OBJECT is the atom `ok` and the
-  ACCUMULATOR is a `{From, done, PLT}` gen_server-reply tuple, not the
-  `dict:new()` seed. The fold threading itself is correct (GAP-11 + the
-  `ets_foldl_deep_acc` regression prove it); the wrong VALUES mean either the
-  ETS table being folded holds the wrong objects or a process reply leaked
-  into the fold's argument registers / table. Needs the dialyzer PLT-build
-  data path traced (the table that `ets_dict_to_dict/1` folds is populated by
-  `dialyzer_plt`/`dialyzer_codeserver` inserts; a `gen_server:call` reply
-  shape in the acc points at a messaging / table-ownership divergence). Gates
-  the same DT-3 read + DT-4 build paths GAP-11 did.
+- **GAP-13 (FIXED 2026-06-15, slot-4; crate `dreamvm-cli`):
+  `erl_prim_loader:get_loader_config/0` -> `badarg` on a relative
+  `-pa`/`-pz`.** A relative code-path dir (`-pa .`) made
+  `code_server:absname/1` -> `erl_prim_loader:get_cwd/0` ->
+  `get_loader_config/0` raise `badarg` (`erl_prim_loader.erl:223`,
+  `persistent_term:get(erl_prim_loader)` on an unseeded key) -> boot
+  drains (exit 3); an absolute `-pa` worked (it skips `absname`).
+  ROOT CAUSE: the `{efile, undefined}` loader-config seed
+  (`seed_prim_loader_config`) ran ONLY on the `--boot` path
+  (`run_boot_script`); the lazy-load flow left the persistent_term unset.
+  In C BEAM the emulator starts `erl_prim_loader` (efile mode) BEFORE
+  `init`/`code_server`, so `get_loader_config/0` always answers regardless
+  of boot mode. FIX: call `seed_prim_loader_config` unconditionally in
+  `run_node` (right after `configure_code_path`), before any boot/start
+  path runs, so every mode is seeded; the gated `--boot` call is removed.
+  OTP ref: `erts/preloaded/src/erl_prim_loader.erl` (`start_efile/1` ->
+  `set_loader_config({efile, undefined})`, `get_loader_config/0` =
+  `persistent_term:get(?MODULE)`). Verified failing-first: pre-fix
+  `dream erl -noshell -pa . -run relpa go x` drained (exit 3,
+  `erl_prim_loader:get_cwd` undef); post-fix it prints
+  `relpa_loaded_from_relative_pa` byte-identical to C BEAM (exit 0), and
+  relative `-pz` + relative subdir `-pa` likewise. Regression test:
+  `daemon_cmd::tests::seed_prim_loader_config_installs_efile_undefined`.
 
 Next levers: ~~GAP-8~~ DONE; ~~GAP-9 (DT-4 boot UAF)~~ RESOLVED + verified;
-~~GAP-11 (`ets:foldl/3` cross-module fold-closure cur_module restore)~~
-RESOLVED + verified (slot-1); **GAP-14 (the next dialyzer blocker: stray
-gen_server reply in the codeserver fold -- PLT population / messaging)**;
-then GAP-10
+**GAP-11 (the dominant one -- `ets:foldl/3`+`dict:store` accumulator
+corruption; gates DT-4 build AND regressed DT-3 read)**; then GAP-10
 (single-beam `calling_self`), GAP-12 (`erlang:halt` non-termination,
-blocks `--version`/`--help`), GAP-13 (relative `-pa`); then DT-5 typer
-source mode. DT-6 full-PLT perf stays deferred.
+blocks `--version`/`--help`); ~~GAP-13 (relative `-pa`)~~ FIXED 2026-06-15
+(slot-4); then DT-5 typer source mode. DT-6 full-PLT perf stays deferred.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
@@ -2617,17 +2562,8 @@ C BEAM and run both ways:
   / `trap_terminating_top_level` / `trap_terminating_sentinel` and the
   `op_return` / `tail_return_step` / `op_call_ext` / `op_call_ext_only`
   terminal arms.
-- **B-CT-APPEND (RESOLVED 2026-06-15, slot-2; crate: `dreamvm-bif-erlang`).**
-  `erlang:append_element/2` implemented in `stdlib.rs` (mirrors the sibling
-  `insert_element/3` / `delete_element/2`; cites `bif.c append_element_2`):
-  copies the tuple's elements and appends the term; `badarg` if arg1 is not
-  a tuple. Differential vs OTP 29.0.1 confirmed byte-for-byte
-  (`{a,b},c -> {a,b,c}`; `{},x -> {x}`; `notatuple,x -> badarg`). Three unit
-  tests added (`append_element_*`); `cargo test -p dreamvm-bif-erlang` green
-  under default and `dreamvm-term/unsafe-arena`. CT should now progress past
-  the `ct_framework:init_tc` `append_element` EXIT to actual testcase
-  execution. Original report retained below.
-  `erlang:append_element/2` was undefined
+- **B-CT-APPEND (NEW 2026-06-15, slot-2 -- the SOLE remaining CT gate;
+  crate: `dreamvm-bif-erlang`).** `erlang:append_element/2` is undefined
   on DREAM. `test_server:run_test_case_apply/1` (`test_server.erl:413`)
   builds every testcase apply-tuple with `erlang:append_element(Args,
   Extra)`, so each CT testcase fails `ct_framework:init_tc` with
@@ -2659,19 +2595,18 @@ run as live host pids), so the log-write substrate is **verified ready**
 by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-APPEND** -- RESOLVED (2026-06-15, slot-2). `erlang:append_element/2`
-   implemented in `dreamvm-bif-erlang/src/stdlib.rs`, differential vs OTP
-   29.0.1 confirmed. The CT-blocking `init_tc` apply-tuple build now succeeds;
-   CT should reach actual testcase execution (next: DT-CT-2 below).
+1. **B-CT-APPEND** (DOMINANT, the SOLE remaining CT blocker) --
+   `erlang:append_element/2` is undefined; `test_server` builds every
+   testcase apply-tuple with it, so all cases fail. `dreamvm-bif-erlang`.
+   One missing BIF between DREAM and the `{2,2,{0,0}}` tally.
 2. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
    longer deadlocks, the log tree is produced). `dreamvm-sched`/`-process`.
 3. **B-CT-TRAP** -- RESOLVED (top-level / HO-callback tail-call BIF traps
-   park+resume instead of panicking). `dreamvm-interp`. NOTE: the *distinct*
-   `ets:foldl/3` symptom for a **cross-module** deep callback body
-   (`dict:store/3`) -- see §9 GAP-11 -- is now ALSO RESOLVED (2026-06-15,
-   slot-1: it was a `cur_module` restore gap on the native fold's apply
-   boundary, not accumulator corruption; not hit on the CT path, CT stops at
-   B-CT-APPEND first).
+   park+resume instead of panicking). `dreamvm-interp`. NOTE: a *distinct*
+   `ets:foldl/3` accumulator-corruption bug for a **deep pure-Erlang**
+   callback body (`dict:store/3`) is still open -- see §9 GAP-11; not yet
+   hit on the CT path (CT stops at B-CT-APPEND first), but it is the
+   dialyzer dominant blocker.
 4. With B-CT-APPEND closed, **DT-CT-2** (the MVP differential) should run:
    a prebuilt `trivial_SUITE` (2 pass / 2 fail across a top-level case +
    a `groups/0` group, `init_per_suite`/`end_per_suite`) must produce

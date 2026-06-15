@@ -1550,6 +1550,22 @@ async fn run_node(
     // hundreds of modules lazily on first call.
     configure_code_path(&mut scheduler, &args, &config, effective_vm_args)?;
 
+    // GAP-13: seed the `erl_prim_loader` loader config unconditionally, before
+    // any boot/start path runs. In C BEAM the emulator starts `erl_prim_loader`
+    // (efile mode) *before* `init`, so `erl_prim_loader:get_loader_config/0`
+    // (`persistent_term:get(erl_prim_loader)`) always answers regardless of
+    // whether a `.boot` script runs. DREAM does its own module loading and never
+    // starts `erl_prim_loader`; without this seed, the lazy-load flow (no
+    // `--boot`) leaves the persistent_term unset. A RELATIVE `-pa`/`-pz` then
+    // wedges code_server boot: `code_server:absname/1` -> `erl_prim_loader:get_cwd/0`
+    // -> `get_loader_config/0` raises `badarg` (an ABSOLUTE `-pa` skips the
+    // `absname` resolution, which is why it worked). Seeding here -- not only in
+    // `run_boot_script` -- closes the relative-path gap for every boot mode.
+    // OTP reference: `erts/preloaded/src/erl_prim_loader.erl`
+    // (`start_efile/1` -> `set_loader_config({efile, undefined})`,
+    // `get_loader_config/0` = `persistent_term:get(?MODULE)`).
+    seed_prim_loader_config(&mut scheduler);
+
     // Plumb the parsed command-line flags into the scheduler so the
     // `init:get_argument/1` intercept in dreamvm-interp can answer real
     // operator-supplied flags (`progname`, `boot`, `cookie`, feature flags,
@@ -3577,20 +3593,12 @@ fn run_boot_script(
     let script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
-    // CB-1: seed the `erl_prim_loader` loader config before the script runs.
-    // In C BEAM the emulator starts `erl_prim_loader` (efile mode) *before*
-    // `init`, so by the time the boot script reaches `code_server:init/3` the
-    // call `erl_prim_loader:get_loader_config/0` -- a `persistent_term:get(
-    // erl_prim_loader)` -- answers `{efile, undefined}`. DREAM does its own
-    // module loading and never starts `erl_prim_loader`, so without this seed
-    // `code_server:init/3` crashes with `badarg` at `get_loader_config/0` and
-    // the boot wedges. Seeding the persistent_term to the normal efile value
-    // (`prim_init/0` sets `primary_archive = undefined`) is the faithful
-    // bridge: `get_cwd/0` then routes through `prim_file:get_cwd/0`, which
-    // DREAM implements. Reference: `erts/preloaded/src/erl_prim_loader.erl`
-    // (`start_efile/1` -> `set_loader_config({efile, undefined})`,
-    // `get_loader_config/0`).
-    seed_prim_loader_config(scheduler);
+    // The `erl_prim_loader` loader config is seeded unconditionally in
+    // `run_node` (right after `configure_code_path`), before this boot path or
+    // the lazy-load `run_start_apps` path runs -- so `code_server:init/3`'s
+    // `erl_prim_loader:get_loader_config/0` answers `{efile, undefined}` here
+    // exactly as it would in C BEAM. See `seed_prim_loader_config` and its
+    // GAP-13 call-site rationale.
 
     daemon_note!(
         "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0012)",
@@ -3607,8 +3615,10 @@ fn run_boot_script(
 
 /// Seed `persistent_term:put(erl_prim_loader, {efile, undefined})` so the OTP
 /// `code_server`/`init` boot path finds the loader config the C emulator would
-/// have set before `init` ran. See the call site in [`run_boot_script`] for
-/// the rationale and OTP reference.
+/// have set before `init` ran. Called unconditionally from [`run_node`] (after
+/// `configure_code_path`) so every boot mode -- `.boot` script and lazy-load
+/// alike -- has the config seeded; see that call site for the GAP-13 rationale
+/// (relative `-pa` wedging `code_server` boot) and the OTP reference.
 fn seed_prim_loader_config(scheduler: &mut Scheduler) {
     use dreamvm_term::Term;
 
@@ -6789,6 +6799,59 @@ pub fn sd_notify_stopping() {
 mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
+
+    // GAP-13: a relative `-pa`/`-pz` wedged code_server boot because
+    // `erl_prim_loader:get_loader_config/0` (`persistent_term:get(erl_prim_loader)`)
+    // raised `badarg` -- the loader config was only seeded on the `--boot` path,
+    // not the lazy-load path. The seed must install `{efile, undefined}` so the
+    // OTP `erl_prim_loader.beam` answers `get_loader_config/0` in every boot mode.
+    #[test]
+    fn seed_prim_loader_config_installs_efile_undefined() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::BifTable;
+        use dreamvm_sched::Scheduler;
+        use dreamvm_term::Term;
+
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+
+        // Pre-condition: the loader-config persistent_term is absent, exactly
+        // the lazy-load state that made `get_loader_config/0` raise `badarg`.
+        let key = Term::atom_indexed(
+            scheduler
+                .atom_table()
+                .intern("erl_prim_loader")
+                .expect("intern erl_prim_loader"),
+        );
+        assert!(
+            scheduler.persistent_term_table().get(&key).is_none(),
+            "loader config should be unseeded before seed_prim_loader_config"
+        );
+
+        seed_prim_loader_config(&mut scheduler);
+
+        // Post-condition: persistent_term holds `{efile, undefined}`, the value
+        // C BEAM's `start_efile/1` installs before `init`/`code_server` run.
+        let efile = scheduler
+            .atom_table()
+            .intern("efile")
+            .expect("intern efile");
+        let undefined = scheduler
+            .atom_table()
+            .intern("undefined")
+            .expect("intern undefined");
+        let expected = Term::tuple(vec![
+            Term::atom_indexed(efile),
+            Term::atom_indexed(undefined),
+        ]);
+        let got = scheduler
+            .persistent_term_table()
+            .get(&key)
+            .expect("loader config must be seeded");
+        assert_eq!(
+            got, expected,
+            "seed must install {{efile, undefined}} (OTP set_loader_config value)"
+        );
+    }
 
     #[test]
     fn erl_flags_reshape_into_vm_args_lines() {

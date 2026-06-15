@@ -103,7 +103,15 @@ surface is still future work.
   boot a `dreamvm-sched::Scheduler` (the VM substrate that owns the
   `ProcessTable` the node routes into and the `ac_tab` the seeders write);
   seed `.app` env then `sys.config` into that controller at boot order via
-  B2's `seed_app_env` / `seed_sys_config`; construct a `DreamNode` from the
+  B2's `seed_app_env` / `seed_sys_config`;
+  seed the `erl_prim_loader` loader config (`persistent_term:put(
+  erl_prim_loader, {efile, undefined})`) unconditionally after the code path
+  is configured, so `erl_prim_loader:get_loader_config/0` answers in every
+  boot mode -- this is what the C emulator's pre-`init` `erl_prim_loader`
+  start does, and without it a relative `-pa`/`-pz` wedges `code_server`
+  boot (`code_server:absname/1` -> `get_cwd/0` -> `get_loader_config/0`
+  badarg; GAP-13);
+  construct a `DreamNode` from the
   resolved node name + cookie (see cookie fallback below), enabling TLS
   distribution (the C5 `DreamNode::with_tls` seam) when `dream.toml [dist]`
   carries TLS material;

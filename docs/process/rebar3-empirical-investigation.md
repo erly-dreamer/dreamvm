@@ -28,8 +28,83 @@ GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
 | Command | C BEAM | DREAM | Gap |
 | ------- | ------ | ----- | --- |
 | `rebar3 version` | `rebar 3.25.1 ...` exit 0 | identical, exit 0, ~2.7s | none (perf cliff much improved: ~90s->~12s->~2.7s as dispatch work landed) |
-| `rebar3 new lib mylib` | 6 files, exit 0 | `bad_crc` on `rebar/ebin/rebar.app`, exit 1 | **GAP-R1** |
-| `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,<appdir>}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** |
+| `rebar3 new lib mylib` | 6 files, exit 0 | PANIC `range start index 32768 out of range for slice of length 16384` (`zlib_mod.rs:1379`); rebar3 catches the isolated `error:rust_panic`, "Uncaught error in rebar_core", no files | **GAP-R3** (GAP-R1 `bad_crc` is RESOLVED -- the truncation is gone; a *new* panic in the same inflate path now blocks it) |
+| `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,"<appdir>"}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** (still present after GAP-R1 fix) |
+
+## Re-validation 2026-06-15 (post-GAP-R1 fix; slot-4)
+
+Re-ran the ladder on both VMs (C BEAM `escript` vs `dream escript`) against the
+pinned OTP-29 rebar3 3.25.1
+(`~/.local/share/mise/installs/elixir/1.20.0-rc.6-otp-29/.mix/elixir/1-20-otp-29/rebar3`).
+
+- **`rebar3 version`** -- still green, byte-identical, exit 0 on both.
+- **`rebar3 new lib mylib`** -- GAP-R1 (`bad_crc`) is GONE: the inflate
+  truncation no longer corrupts the zip template, so the CRC check passes. But
+  reading the template archive now triggers a NEW panic, **GAP-R3** (see below):
+  `prim_zip` feeds the *same* `zlib` inflate stream multiple `inflate/2` chunks
+  (one per member, no reset between), and `decompress_with_dec`'s per-call offset
+  uses the decoder's *cumulative* `total_in()` -- so the second chunk indexes
+  `&input[offset..]` with `offset > input.len()` and panics. The BIF-panic
+  isolation surfaces it as `error:rust_panic`; rebar3 catches it ("Uncaught
+  error in rebar_core") and writes no files. So `rebar3 new` is unblocked from
+  GAP-R1 but re-blocked by GAP-R3.
+- **`rebar3 compile`** (on a C-BEAM-premade `mylib`, `REBAR_OFFLINE=1`) -- still
+  fails at **GAP-R2**: clears "Verifying dependencies" + "Analyzing
+  applications...", then `Uncaught error: {badfun,"/tmp/cmp-dream2"}` (the app
+  dir string applied as a fun). DIAGNOSTIC=1 + `rebar3.crashdump` show only the
+  re-raise frame (`rebar_core:do/2:168` -> `erlang:raise(error, undef, Stack)`);
+  the inner frames are LOST -- DREAM's `erlang:raise/3` truncates the rethrown
+  stack, hiding the badfun origin. The origin is `rebar_compiler:analyze_all/2`
+  -> `rebar_compiler_dag:populate_sources/5`, which runs work via
+  `rebar_parallel:pool(fun erlang:apply/2, ...)`: a pool of worker processes
+  that `erlang:apply(WorkFun, [])` closures (`fun() -> {new, prepopulate_deps(
+  ..)} end`) received over the coordinator->worker message hops. (`compile_order`
+  short-circuits for a single app, so it is NOT the source.)
+
+### GAP-R3 (NEW 2026-06-15, slot-4; crate `dreamvm-bif-erlang`): reused inflate/deflate stream offset panic
+
+**`zlib:inflate/2` (and `zlib:deflate/2`) on a REUSED stream panics:
+`range start index N out of range for slice of length M`.** Fed two chunks to
+one `zlib` stream without an intervening `inflateReset`,
+`zlib_mod::decompress_with_dec` computes the per-call input offset from the
+decoder's CUMULATIVE `dec.total_in()` (which spans the stream's whole lifetime,
+not just this call's `input`). On the second chunk `offset = total_in()` exceeds
+the new `input.len()`, so `&input[offset..]` panics. The same cumulative-offset
+bug exists in the deflate helpers `compress_all_with_enc` (`enc.total_in()`,
+line ~1291) and `compress_sync_flush` (line ~1326) for reused encoders.
+
+Minimal differential repro (raw-deflate one payload, inflate it back in two
+chunks on a single stream, no reset):
+
+```erlang
+go() ->
+    P = list_to_binary(lists:duplicate(20000, $a)),
+    C = raw_deflate(P),
+    Z = zlib:open(), ok = zlib:inflateInit(Z, -15),
+    Half = byte_size(C) div 2,
+    <<A:Half/binary, B/binary>> = C,
+    O1 = iolist_to_binary(zlib:inflate(Z, A)),
+    O2 = iolist_to_binary(zlib:inflate(Z, B)),   %% PANIC here on DREAM
+    zlib:close(Z),
+    io:format("total=~p ok=~p~n",
+              [byte_size(O1)+byte_size(O2), iolist_to_binary([O1,O2]) =:= P]).
+raw_deflate(Bin) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+    Out = iolist_to_binary([zlib:deflate(Z, Bin), zlib:deflate(Z, <<>>, finish)]),
+    zlib:close(Z), Out.
+```
+
+C BEAM: `total=20000 ok=true`. DREAM: panics at `zlib_mod.rs:1379`
+(`range start index 23 out of range for slice of length 19`), surfaced as
+`error:rust_panic`. **rebar3 hits this via `prim_zip`'s multi-member inflate.**
+
+**Fix recipe (sibling-owned, `dreamvm-bif-erlang`):** in
+`decompress_with_dec` / `compress_all_with_enc` / `compress_sync_flush`, capture
+`let consumed_before_call = dec.total_in() as usize;` (resp. `enc`) at entry and
+index by the DELTA: `offset = dec.total_in() as usize - consumed_before_call;`.
+The GAP-R1 flush-loop fix (break on codec progress, not input exhaustion) stays
+correct; this only corrects the per-call offset on a reused stream.
 
 - **GAP-R1: `zlib:inflate/2,3` truncates at ~4096 B. [RESOLVED]**
   `dreamvm-bif-erlang::zlib_mod::decompress_with_dec` broke the inflate
@@ -55,18 +130,32 @@ GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
   regression guard (`safe_inflate_chunked_reassembles_large_stream`).
   Every size > buffer failed pre-fix (100000 truncated to 20496). The
   chunked `safeInflate` path was already correct and is preserved.
-- **GAP-R2: `rebar3 compile` -> `{badfun,<appdir>}`.** After R1 is
-  bypassed (project pre-built under C BEAM), `compile` clears
-  install_deps/lock/compile-provider/hooks and fails in
-  `rebar_compiler:analyze_all/2` ("Analyzing applications...") with the
-  app dir string raised as a `badfun`. Specific to rebar_compiler's
-  analyze path (digraph + plain fun apply work in isolation); needs a
-  finer interp error trace. Likely `dreamvm-interp` fun resolution.
+- **GAP-R2: `rebar3 compile` -> `{badfun,"<appdir>"}`. [SHARPENED 2026-06-15,
+  slot-4]** After R1 is bypassed (project pre-built under C BEAM), `compile`
+  clears install_deps/lock/compile-provider/hooks and fails in
+  `rebar_compiler:analyze_all/2` ("Analyzing applications...") with the app dir
+  string raised as a `badfun`. SHARPENED: the origin is
+  `rebar_compiler_dag:populate_sources/5`'s `rebar_parallel:pool(fun
+  erlang:apply/2, ...)` worker pool (per-source `fun() -> {new,
+  prepopulate_deps(..)} end` closures applied in worker processes over the
+  coordinator->worker message hops). `compile_order/4` short-circuits for a
+  single app, so it is NOT the source. The simple cross-process shapes (a
+  closure capturing a string sent + applied in a worker; `fun erlang:apply/2`
+  applied to a closure cross-process) BOTH work on DREAM -- the badfun needs the
+  fuller `rebar_parallel` coordinator/worker pool shape or a `prepopulate_deps`
+  internal. A SECOND divergence compounds the diagnosis: DREAM's `erlang:raise(
+  error, undef, Stack)` (`rebar_core.erl:168`) TRUNCATES the rethrown stack --
+  the crashdump shows only the re-raise frame, losing the inner badfun origin
+  frames C BEAM would carry. Both are sibling-owned (`dreamvm-interp` /
+  `dreamvm-process` fun resolution + `erlang:raise/3` stack preservation).
 
-GAP-R1 is now RESOLVED in `dreamvm-bif-erlang` (the inflate flush-loop fix
-above). GAP-R2 remains FILED (sibling runtime crate, likely
-`dreamvm-interp` fun resolution). Next: re-run `rebar3 new` + `compile`
-end-to-end now that inflate no longer truncates, then chase GAP-R2.
+GAP-R1 is RESOLVED in `dreamvm-bif-erlang` (the inflate flush-loop fix above).
+Re-validated end-to-end 2026-06-15 (slot-4): the `bad_crc` truncation is gone,
+but `rebar3 new` is re-blocked by **GAP-R3** (reused-stream inflate offset
+panic, same crate -- fix recipe above) and `rebar3 compile` still hits
+**GAP-R2** (sharpened above). Both R2 and R3 are FILED for their sibling owners.
+Next: land GAP-R3's three-line offset fix (unblocks `rebar3 new` template
+reading end-to-end), then chase GAP-R2's parallel-pool fun resolution.
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the
