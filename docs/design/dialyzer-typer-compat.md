@@ -296,48 +296,51 @@ pure-Erlang paths* that only a real run flushes out:
   details in the DT-4 section. (Not re-reached in the 2026-06-15 run:
   GAP-11 fires first on both the `--apps` and the single-beam paths,
   since both route through `dialyzer_codeserver:ets_dict_to_dict/1`.)
-- **GAP-11 (the new dominant dialyzer blocker; crate `dreamvm-interp` /
-  `dreamvm-ets`, the HO-BIF `ets:foldl/3` callback continuation). FILED
-  2026-06-15 (slot-2).** `ets:foldl/3` corrupts a heap-record
-  accumulator when the callback body calls a deep pure-Erlang function
-  (`dict:store/3`). It blocks BOTH the PLT *build* and the analysis
-  *read* path, because `dialyzer_codeserver:ets_dict_to_dict/1`
-  (`dialyzer_codeserver.erl:121-122`) is exactly
-  `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table)`.
-  On DREAM this raises `{badrecord, []}` / `{badrecord, 1}` / `{badrecord,
-  ok}` inside `dict:get_bucket`/`fold_dict`/`get_slot` -- the `#dict{}`
-  record reaching `dict`'s internals is corrupt. **Minimal differential
-  repro (the body is identical in all three; only the driver differs):**
+- **GAP-11 / GAP-14 (RESOLVED 2026-06-15, slot-1; crate `dreamvm-interp`,
+  the `ets:foldl/3` HO-BIF *tail-call* resume path).** Was the dominant
+  dialyzer blocker; gated DT-4 (PLT build) and regressed DT-3 (read).
+  `ets:foldl/3` corrupted the accumulator when the fold was reached via a
+  TAIL call (`call_ext_only`) AND the callback ran a deep cross-module call
+  (`dict:store/3`) that forced a slot-boundary GC mid-fold. It blocked BOTH
+  the PLT *build* and the analysis *read* path, because
+  `dialyzer_codeserver:ets_dict_to_dict/1` (`dialyzer_codeserver.erl:
+  121-122`) is exactly `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end,
+  dict:new(), Table)` -- in its own function, so the `ets:foldl` is a tail
+  call from `get_contracts`/`finalize_*`. On DREAM it raised
+  `{badrecord, []}` / `{badrecord, 1}` / `{badrecord, ok}` inside
+  `dict:get_slot`/`fold_dict`; `--build_plt` died at
+  `dialyzer_codeserver.erl:122` right after "Removing edges... done".
 
-  ```erlang
-  %% direct fun call  -> [{x,1}]   (DREAM OK, OTP OK)
-  F = fun({K,V},Acc) -> dict:store(K,V,Acc) end, dict:to_list(F({x,1}, dict:new())).
-  %% lists:foldl/3    -> [{x,1}]   (DREAM OK, OTP OK)
-  dict:to_list(lists:foldl(fun({K,V},A) -> dict:store(K,V,A) end, dict:new(), [{x,1}])).
-  %% ets:foldl/3      -> {badrecord,[]} on DREAM (OTP: [{x,1}])
-  T = ets:new(t,[set]), ets:insert(T,{x,1}),
-  dict:to_list(ets:foldl(fun({K,V},A) -> dict:store(K,V,A) end, dict:new(), T)).
-  ```
+  **ROOT CAUSE.** The `call_ext_only` ETS HO-BIF dispatch arm hand-rolled
+  the closure-entry frame handling instead of using the shared
+  `ho_tail_apply_fun_call` helper (which the lists/maps tail arms use). It
+  popped the `APPLY_FUN_RETURN_SENTINEL` that `setup_closure_entry` had
+  JUST pushed and mistook it for the caller frame, setting
+  `resume_ip = closure_entry_ip`. On fold completion the sentinel handler
+  jumped back to the closure ENTRY instead of the caller, re-running the
+  closure head (`fun({K,V}, Acc)`) against the accumulator -- the head
+  `is_tuple`/`test_arity` then missed on the acc list (`func_info` ->
+  `function_clause`) or `dict`'s internals raised `{badrecord, ...}`. The
+  arm also never re-pushed the sentinel. The earlier cur_module commit was
+  a partial fix (cross-module `cur_module` restore only). **FIX:** route
+  the arm through `self.ho_tail_apply_fun_call(cont)` -- it pops the
+  sentinel, inspects the real caller frame below it to compute `resume_ip`
+  (a real `return_ip` or `APPLY_FUN_TAIL_RETURN`), and re-pushes the
+  sentinel. The non-tail (`call_ext`) ETS arm was always correct.
 
-  Bisected: an *identity* callback (`fun(_,Acc)->Acc end`) threads the
-  `dict:new()` seed through `ets:foldl/3` byte-intact (`Acc =:= Seed`);
-  a heavy-allocating self-contained callback (build a 2000-elem list,
-  thread a `{acc,L}` record) is also fine; a large/nested *tuple*
-  accumulator with an inline body is fine. The corruption requires the
-  callback body to *run* a deep pure-Erlang call (`dict:store/3`).
-  `lists:foldl` (pure Erlang) and a direct fun application both work --
-  so this is specific to the **native `ets:foldl/3` HO-BIF callback
-  boundary**, not folds in general. Strongly smells like the GAP-9
-  rootset family in the `pending_apply_fun` HO-continuation: when the
-  callback's deep call allocates/yields, the accumulator term held across
-  the `ets:foldl` continuation is not preserved correctly. This is the
-  same wedge the B-CT-TRAP note claimed to close for `ets:foldl/3` (the
-  "returned 1, C BEAM returns 3" case) -- that fix handled a *trapping
-  BIF* in the callback but not this *deep pure-Erlang* callback shape.
-  This is the SOLE remaining correctness blocker for DT-4 (PLT build) and
-  it has *regressed* DT-3 (the analysis read path: `dream dialyzer
-  --no_indentation --plt <C-BEAM-erts.plt> dt_clean.beam` now exits 1
-  with `{badrecord,ok}` instead of the documented exit-0 clean result).
+  **Bisection (the trigger):** the IDENTICAL `ets:foldl + dict:store` fold
+  runs correctly INLINE (non-tail arm) but crashes when lifted into a
+  separate tail-called function. `lists:foldl` (pure Erlang) and a direct
+  fun call work -- specific to the native `ets:foldl/3` tail dispatch.
+  Verified failing-first + differential vs OTP 29.0.1; regression
+  `dreamvm-interp/tests/ets_foldl_tail_call_resume.rs` (fixture
+  `ets_foldl_tail_call_resume_test`), green flip-ON + flip-OFF.
+
+  **PLT-build status (the headline):** a mini 2-module `--build_plt` and a
+  real `--build_plt --apps erts` now COMPLETE on DREAM and write a
+  structurally-valid classic PLT (`plt_info` reads it back; warnings
+  byte-match OTP). DT-4 write path is unblocked; the DT-3 read-path
+  regression (same `ets_dict_to_dict` conversion) is resolved.
 - **GAP-12 (`erlang:halt/0,1` does not terminate the calling process;
   crate `dreamvm-bif-erlang` / `dreamvm-interp`). FILED 2026-06-15
   (slot-2).** `erlang:halt(N)` / `erlang:halt()` returns control to the
@@ -383,13 +386,18 @@ pure-Erlang paths* that only a real run flushes out:
 
 The investigation's "Blocker 1/3" and the iplt `term_to_binary`
 uncertainty are **retired** -- closed in code, verified above. GAP-5/6/7
-were the *new* gaps the DT-3 run flushed out; GAP-8 (DT-3a) and GAP-9
-(DT-4 boot UAF) are **RESOLVED**; GAP-13 (relative `-pa`) is **FIXED**
-(slot-4, `dreamvm-cli`); GAP-10/11/12 are the residual runtime-crate
-gaps the launcher cannot reach, filed for their owners.
-**GAP-11 is the dominant one** -- it gates DT-4 (PLT build) and has
-regressed DT-3 (analysis read path). The dialyzer *launcher*
-(`dreamvm-cli`) is faithful and DT-1/DT-2 stay green.
+were the *new* gaps the DT-3 run flushed out; GAP-8 (DT-3a), GAP-9
+(DT-4 boot UAF), and **GAP-11/GAP-14 (the `ets:foldl/3` tail-call resume
+accumulator corruption -- the dominant DT-4 build + DT-3 read blocker)**
+are **RESOLVED**; GAP-13 (relative `-pa`) is **FIXED** (slot-4,
+`dreamvm-cli`); GAP-10/12 are the residual runtime-crate gaps the
+launcher cannot reach, filed for their owners. **DT-4 (PLT build on
+DREAM) now COMPLETES**: `--build_plt --apps erts` writes a valid classic
+PLT (`plt_info` reads it back; warnings byte-match OTP). The remaining
+DT-4/DT-5 items are GAP-10 (single-beam `calling_self`), GAP-12
+(`erlang:halt` non-termination, blocks `--version`/`--help`), and typer
+source mode (DT-5). The dialyzer *launcher* (`dreamvm-cli`) is faithful
+and DT-1/DT-2 stay green.
 
 ## 3. The launcher decision
 

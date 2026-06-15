@@ -94,6 +94,34 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
     exception-unwind truncation (`raise_exception`) already assumed.
     Failing-first + differential vs OTP 29.0.1, green both flip states:
     `crates/dreamvm-interp/tests/ets_foldl_deep_acc.rs`.
+  - **ETS fold tail-call resume routes to the closure entry -- RESOLVED
+    (GAP-14, 2026-06-15).** The follow-on to GAP-11 on the SAME
+    `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table)`
+    shape (the cur_module fix above was partial). The `call_ext_only` ETS
+    HO-BIF dispatch arm hand-rolled the closure-entry frame handling instead
+    of delegating to `ho_tail_apply_fun_call` (the shared helper the
+    lists/maps tail arms use). It popped the `APPLY_FUN_RETURN_SENTINEL` that
+    `setup_closure_entry` had JUST pushed and mistook it for the caller frame,
+    setting `resume_ip = closure_entry_ip` and never re-pushing the sentinel.
+    On fold completion the sentinel handler (`handle_sentinel_with_pending_apply_fun`,
+    `BifReturn::Term` arm) set `ip = resume_ip`, jumping back to the closure
+    ENTRY instead of the caller -- re-running the closure head
+    (`is_tuple`/`test_arity` on the accumulator) -> `func_info` ->
+    `function_clause`, or `dict`'s internals raising `{badrecord, ...}` /
+    the atom `ok`. This is what crashed `dream dialyzer --build_plt` at
+    `dialyzer_codeserver.erl:122` right after "Removing edges... done"
+    (`ets_dict_to_dict/1` is a tail-called `ets:foldl`). The trigger is
+    specifically the TAIL form: the IDENTICAL fold INLINE goes through the
+    non-tail `call_ext` arm (always correct: `resume_ip = outer_resume_ip`)
+    and passes. Fix: replace the hand-rolled arm with
+    `self.ho_tail_apply_fun_call(cont)` -- it pops the sentinel, inspects the
+    real caller frame below it to compute `resume_ip` (a real `return_ip` or
+    `APPLY_FUN_TAIL_RETURN`), re-pushes the sentinel, and records the caller
+    module on `ho_caller_modules`. Failing-first + differential vs OTP
+    29.0.1, green both flip states:
+    `crates/dreamvm-interp/tests/ets_foldl_tail_call_resume.rs`. Headline:
+    `dream dialyzer --build_plt --apps erts` now COMPLETES and writes a
+    valid classic PLT.
   - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
     intercept (`op_nif_start_bif_intercept`, the local-call arm for a
     `-nifs`-declared function whose MFA resolves to a native BIF) threads

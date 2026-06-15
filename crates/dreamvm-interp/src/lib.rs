@@ -5624,7 +5624,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (i, env_term) in closure.env.iter().enumerate() {
             self.x_regs[expected_arity + i] = env_term.clone();
         }
-
         // Push APPLY_FUN_RETURN_SENTINEL and set ip to closure entry.
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
@@ -13130,96 +13129,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             return self.tail_return_step();
                                         }
                                         Ok(BifReturn::ApplyFunCall { cont }) => {
-                                            // `call_ext_last` is a tail call: pop the
-                                            // caller's frame before the closure runs.
+                                            // `call_ext_only`/`call_ext_last` is a tail
+                                            // call: the HO BIF's logical return target is
+                                            // the caller frame sitting BELOW the
+                                            // `APPLY_FUN_RETURN_SENTINEL` that
+                                            // `setup_closure_entry` just pushed. Route
+                                            // through the shared `ho_tail_apply_fun_call`
+                                            // helper -- identical to the lists/maps tail
+                                            // arms above -- which pops the sentinel,
+                                            // inspects the real caller frame below it to
+                                            // compute `resume_ip` (a real `return_ip`, or
+                                            // `APPLY_FUN_TAIL_RETURN` for a sentinel/halt
+                                            // caller), re-pushes the sentinel so the
+                                            // closure return still routes through the
+                                            // sentinel handler, and records the caller
+                                            // module on `ho_caller_modules`.
                                             //
-                                            // Without this pop the caller's frame stays
-                                            // on the stack. When the fold completes and
-                                            // the sentinel resumes at `resume_ip` (the
-                                            // popped frame's `return_ip`), the leftover
-                                            // frame causes execution to re-enter the
-                                            // caller on the next function return --
-                                            // doubling up the call-return sequence and
-                                            // producing wrong results (e.g., a second
-                                            // `check_if_exists` call seeing a Store that
-                                            // now has a `create_table` op from the first
-                                            // run, yielding `{already_exists, Tab}`).
-                                            //
-                                            // OTP: `call_ext_last` semantics: pop (via
-                                            // the implicit `deallocate N` prefix) then
-                                            // tail-jump. We mirror by popping the
-                                            // call-stack frame and using its `return_ip`
-                                            // as `resume_ip`.
-                                            let closure_entry_ip = self.process.ip;
-                                            match self.process.call_stack.pop() {
-                                                Some(frame)
-                                                    if frame.return_ip
-                                                        == APPLY_FUN_RETURN_SENTINEL =>
-                                                {
-                                                    // Closure body tail-called ets:foldl;
-                                                    // treat the fold like a nested HO BIF
-                                                    // and propagate to the outer sentinel.
-                                                    // `resume_ip == closure_entry_ip` is a
-                                                    // cur_module offset, so the caller-module
-                                                    // restore target is the live cur_module.
-                                                    self.process
-                                                        .ho_caller_modules
-                                                        .push(Arc::clone(&self.cur_module));
-                                                    return Err(InterpError::ApplyFunRequested {
-                                                        closure_entry_ip,
-                                                        resume_ip: closure_entry_ip,
-                                                        cont: Box::new(cont),
-                                                    });
-                                                }
-                                                Some(frame) => {
-                                                    // Normal caller frame: restore y_top and
-                                                    // cur_module so the fold closure starts
-                                                    // with the correct frame base.
-                                                    self.process.y_top = frame.caller_y_top;
-                                                    // The fold's `resume_ip` is the popped
-                                                    // frame's `return_ip`, which is owned by
-                                                    // the frame's `return_module` (or, when
-                                                    // the frame carried no module tag, the
-                                                    // current cur_module). Record that module
-                                                    // on `ho_caller_modules` so the sentinel
-                                                    // handler restores it when the fold
-                                                    // completes -- a cross-module fold closure
-                                                    // (e.g. `dict:store`) otherwise leaves
-                                                    // cur_module on the callee and decodes the
-                                                    // caller `resume_ip` against the wrong
-                                                    // module. Mirrors the non-tail ETS arm and
-                                                    // keeps `ho_caller_modules` 1:1 with
-                                                    // `pending_apply_fun`.
-                                                    let resume_module =
-                                                        frame.return_module.clone().unwrap_or_else(
-                                                            || Arc::clone(&self.cur_module),
-                                                        );
-                                                    self.process
-                                                        .ho_caller_modules
-                                                        .push(resume_module);
-                                                    if let Some(cm) = frame.return_module {
-                                                        self.cur_module = cm;
-                                                    }
-                                                    return Err(InterpError::ApplyFunRequested {
-                                                        closure_entry_ip,
-                                                        resume_ip: frame.return_ip,
-                                                        cont: Box::new(cont),
-                                                    });
-                                                }
-                                                None => {
-                                                    // Top-level process: no caller frame.
-                                                    // `resume_ip == closure_entry_ip` is a
-                                                    // cur_module offset.
-                                                    self.process
-                                                        .ho_caller_modules
-                                                        .push(Arc::clone(&self.cur_module));
-                                                    return Err(InterpError::ApplyFunRequested {
-                                                        closure_entry_ip,
-                                                        resume_ip: closure_entry_ip,
-                                                        cont: Box::new(cont),
-                                                    });
-                                                }
-                                            }
+                                            // GAP-14: the previous hand-rolled logic popped
+                                            // the sentinel itself and mistook it for the
+                                            // caller frame, setting `resume_ip =
+                                            // closure_entry_ip`. On fold completion the
+                                            // sentinel handler then jumped back to the
+                                            // closure entry instead of the caller, re-
+                                            // running the closure head against the
+                                            // accumulator (`function_clause` / `badrecord`)
+                                            // -- the `dialyzer_codeserver:ets_dict_to_dict`
+                                            // PLT-build crash. It also never re-pushed the
+                                            // sentinel, leaving the closure return without a
+                                            // barrier to route through. `ho_tail_apply_fun_call`
+                                            // (shared with lists/maps) gets all three right.
+                                            return self.ho_tail_apply_fun_call(cont);
                                         }
                                         Ok(BifReturn::Trap(_)) => {
                                             unreachable!("ETS fold does not trap")

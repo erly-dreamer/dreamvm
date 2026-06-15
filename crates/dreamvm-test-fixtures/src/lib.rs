@@ -277,6 +277,15 @@ static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
 static ETS_FOLDL_DEEP_ACC_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_deep_acc_test.beam");
 
+// GAP-14: `ets:foldl/3` reached via a TAIL call (`call_ext_only`), threading an
+// accumulator through `dict:store/3` -- the `dialyzer_codeserver:
+// ets_dict_to_dict/1` shape that gates the dialyzer PLT build. The tail
+// dispatch arm popped the closure-entry sentinel and resumed at the closure
+// entry instead of the caller, crashing the fold with function_clause /
+// {badrecord, ...}.
+static ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_foldl_tail_call_resume_test.beam");
+
 // ---------------------------------------------------------------------------
 // #135: nested HO BIF stack regression pin.
 // An outer ets:foldl whose closure calls an inner ets:foldl -- exercises the
@@ -1172,6 +1181,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // GAP-11: ets:foldl deep-callback record-accumulator threading.
         "ets_foldl_deep_acc_test" => ETS_FOLDL_DEEP_ACC_TEST_BEAM,
+        // GAP-14: ets:foldl reached via a tail call (call_ext_only), threading a
+        // dict accumulator -- the dialyzer_codeserver:ets_dict_to_dict/1 shape.
+        "ets_foldl_tail_call_resume_test" => ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM,
         // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
         // v0.6 G1: on_load actual execution fixtures.
@@ -1485,6 +1497,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_basic_test",
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
+        "ets_foldl_tail_call_resume_test",
         "exceptions",
         "factorial",
         "fairness_balanced",
