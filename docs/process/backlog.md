@@ -2120,48 +2120,87 @@ MapOpts has no `list` marker). Verified live (2026-06-15, real
     the n1 pid, `global:registered_names()` -> `[myglobal]`,
     `converged=true`). DREAM must match this.
 
-GAP FILED (BLOCKS the convergence PROOF -- runtime crates, not
-acceptance-harness-owned, so filed not fixed) -- **repeated inbound
-dist RPC wedges the kernel processes and SEGFAULTS the daemon.** With
-the nodeup fix in place I could NOT drive `register_name`/`sync`/
-`whereis_name` across the live cluster to prove registry convergence,
-because the dist request/reply path on the daemon is unstable under
-repeated short-lived inbound connections from a hidden control node:
+RESOLVED -- **the wakeup-wedge + the inbound-churn SIGSEGV are FIXED
+and the fix is VALIDATED end-to-end on a live 2-daemon cluster under
+sustained inbound RPC churn.** The two dist+sched defects that
+previously blocked the convergence proof ("fix(sched,process): close
+the dist-load wakeup wedge + the inbound-churn SIGSEGV") are gone.
+Verified live (2026-06-15, slot-4, real `dreamvm-cli daemon` 2-node
+cluster, OTP ebins, `start_apps=["kernel","stdlib"]`, embedded EPMD):
+6 rounds of `dreamvm-cli cluster global-converge` (each: a fresh
+hidden-node dist handshake issuing `erlang:whereis` + `global:sync` +
+read-only `global` calls -- the exact short-lived-inbound-connection
+shape that previously segfaulted) -> **BOTH daemons survived every
+round: 0 wedge-sentinel lines, 0 segfaults, 0 panics, both alive at
+the end.** Committed as the survival invariant of the
+`global_converge` acceptance test (`crates/dreamvm-acceptance/
+tests/global_converge.rs`), which fails loud (with the OS exit status)
+if either daemon dies during the churn. The earlier "filed not fixed"
+gap (wedge masked by the debug-only `check_wedge_invariant` sentinel +
+the unsafe-arena UAF segfault) is closed.
+
+GAP FILED (NEW -- the residual gate on convergence; runtime crates,
+not acceptance-harness-owned, so filed not fixed) -- **OTP `global`
+never completes the nodeup-driven `init_connect` / resolver-locker
+exchange, so `known`/`synced` stay EMPTY and `global:register_name/2`
+hangs.** With the wedge + segfault gone I drove the full
+register/sync/whereis sequence on the live cluster and pinpointed why
+the registry does not converge:
   - Repro (deterministic): boot 2 DREAM daemons (OTP ebins,
-    `start_apps=["kernel","stdlib"]`, shared embedded EPMD). From an
-    OTP 29 `escript` hidden control node, connect and issue several
-    `rpc:call`/`erpc:call` (or repeated `dreamvm-cli cluster
-    app-status`). The FIRST one or two calls succeed
-    (`erlang:whereis`, one `app-status kernel` -> `running`); then
-    calls start returning `{badrpc,timeout}` / `{erpc,timeout}` /
-    `dist channel went down before ... completed` intermittently, and
-    within a few rounds the EPMD-hosting daemon dies with
-    `Segmentation fault (core dumped)`.
-  - Correlated symptom: a STORM of
-    `dreamvm_sched::wedge: wedge-sentinel: process is Runnable but
-    not in run queue; producer flipped status without enqueueing --
-    auto-recovering` on the kernel pids 15/16/17/20
-    (`global_name_server` is 17) every time a new inbound peer
-    connects -- the wakeup-loss invariant the debug-only
-    `check_wedge_invariant` sentinel
-    (`dreamvm-sched/src/run_loop/drain.rs`,
-    `#[cfg(debug_assertions)]`) masks. In a RELEASE build the
-    sentinel is compiled out, so those wedged kernel procs would be
-    permanently lost (rpc would hang forever, not intermittently).
-  - Two distinct runtime defects, both in the dist+sched seam (NOT
-    `global`, NOT the nodeup fix): (1) the wakeup-loss on kernel
-    procs at each nodeup/inbound-connect (a real bug the sentinel
-    only papers over in debug); (2) the SIGSEGV under inbound-dist
-    churn (no Rust panic / backtrace -- a raw segfault, suspect the
-    accept/handshake path or the unsafe-arena GC under connection
-    churn). Owners: `dreamvm-sched` (wakeup-loss) + `dreamvm-node` /
-    `dreamvm-distribution` (accept/handshake) / `dreamvm` GC.
-  - Scope: this is the residual gate on PROVING `global` cluster-wide
-    name registration end-to-end. The nodeup-shape half (this
-    session's target) is DONE; convergence cannot be asserted on a
-    live cluster until the kernel-proc wedge + the segfault are
-    fixed. Also still needs `erlang:system_info(creation)` (filed
-    separately) for full global parity.
+    `start_apps=["kernel","stdlib"]`, embedded EPMD), then
+    `dreamvm-cli cluster global-converge gn1 gn2 --epmd-address ...`.
+    `erlang:whereis(global_name_server)` -> a live pid on n1 (OK), then
+    `global:register_name(myglobal, Pid)` HANGS (probe times out;
+    daemons stay alive -- a clean hang, NOT a crash).
+  - Localised via the DREAM-native RPC probe (NOT an OTP escript -- an
+    OTP hidden control node's `net_adm:ping` into DREAM hangs
+    separately; the DREAM prober's own dist path is the authoritative
+    driver here):
+    * `global:info/0` (local `gen_server:call`) on n1 -> OK.
+    * n1-originated cross-node `gen_server:call({global_name_server,
+      n2}, info)` -> OK. So name-addressed cross-node delivery (the
+      `gen_server:multi_call` shape `set_lock` uses) WORKS.
+    * `gen_server:call(global_name_server, get_known)` and
+      `get_synced` -> **`[]` (empty) on BOTH n1 AND n2.**
+    * `global:sync()` on both nodes -> returns `ok`, but `get_known` /
+      `get_synced` are STILL `[]` afterwards. sync is a no-op because
+      global considers itself connected to zero global peers.
+  - Root cause: `global:register_name/2` (`global.erl:452-466`) does
+    `gen_server:call(global_name_server, {registrar, Fun})`; the
+    registrar runs `trans_all_known(Fun)` (`global.erl:1728`) whose
+    lock-node set is `[node() | get_known()]`. With `get_known() = []`
+    the lock loop (`set_lock_known`, `global.erl:1737`) never settles
+    and `register` blocks. `known` is populated by `handle_nodeup`
+    (`global.erl:2981`), which on a map-shaped `{nodeup, Node,
+    #{connection_id := CId}}` does `gen_server:cast({global_name_server,
+    Node}, {init_connect, ...})` + spawns a resolver; the resolver +
+    the_locker then exchange `{lock,...}` / `{exchange,...}` messages
+    **PID-to-PID** (direct `Pid ! Msg` between the two nodes' locker
+    processes, plus `gns_volatile_send`). That exchange never
+    completes on DREAM, so `known` never gets the peer. The nodeup
+    map-shape itself is correct (global accepts it, 0 unexpected-msg
+    warnings -- validated separately); the breakdown is the
+    subsequent resolver/locker exchange.
+  - Likely suspects (for the fix lane): (1) the cross-node
+    `gen_server:cast` to a remote registered name (`reg_send` of the
+    `init_connect` message) on nodeup, or (2) the PID-to-PID
+    `the_locker`/resolver message exchange across dist (the
+    `monitor`/`{lock,...}` round-trip), or (3) `insert_lock`'s
+    `erlang:monitor(process, Pid, [priority])` (`global.erl:2109` --
+    the `[priority]` monitor option). Owners: `dreamvm-distribution`
+    (reg_send-cast + PID-to-PID dist delivery on nodeup) /
+    `dreamvm-sched`. Also still needs `erlang:system_info(creation)`
+    (filed separately) for full global parity.
+  - Differential reference (OTP 29 2-node `peer` cluster, captured
+    live 2026-06-15): `register_name(myglobal, Pid1)` -> `yes`,
+    `whereis_name(myglobal)` on n2 -> the n1 pid, `registered_names()`
+    -> `[myglobal]` on both, `CONVERGED: true`. DREAM must match.
+  - The `global_converge` acceptance test carries an
+    `EXPECT_CONVERGENCE` flag (currently `false`): it asserts the
+    churn-survival invariant today and, when this gap closes, the
+    probe's full register/sync/whereis convergence assertion flips on
+    (the test PANICS if convergence lands while the flag is still
+    `false`, forcing the flag + this entry to be updated).
 
 GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
 ping|nodes|status` ignore the EPMD address.** Only `cluster

@@ -63,6 +63,44 @@ pub enum ClusterWhat {
     /// distributed-application placement: `my_app` must be `running` on the
     /// primary node and `loaded` (or absent) on the standby.
     AppStatus(AppStatusArgs),
+    /// Drive OTP `global` registered-name convergence across a 2-node cluster
+    /// and report whether the registry converges. Registers a name on `n1`
+    /// (bound to a real daemon-resident pid), `global:sync/0`s both nodes, then
+    /// resolves the name on `n2` and asserts it matches the `n1` pid -- the
+    /// cross-node `global` registry convergence proof. Prints `converged` on
+    /// success.
+    GlobalConverge(GlobalConvergeArgs),
+}
+
+/// Arguments for `cluster global-converge <n1> <n2>`.
+#[derive(Args, Debug)]
+pub struct GlobalConvergeArgs {
+    /// The first (registering) node name to dial (`name@host`).
+    pub n1: String,
+    /// The second (resolving) node name to dial (`name@host`).
+    pub n2: String,
+    /// The global name to register / resolve. Default `myglobal`.
+    #[arg(long = "global-name", value_name = "NAME", default_value = "myglobal")]
+    pub global_name: String,
+    /// This prober's own (transient, hidden) node name.
+    #[arg(
+        long = "name",
+        value_name = "NODE",
+        default_value = "dream_gprobe@127.0.0.1"
+    )]
+    pub name: String,
+    /// The shared distribution cookie. Must match the peers' cookie.
+    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
+    pub cookie: String,
+    /// The EPMD address to resolve the peers' dist ports through (`host:port`).
+    /// Set this for a private / embedded EPMD on a non-standard port (CB-5).
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
+    /// Per-RPC timeout in milliseconds. `global:register_name/2` runs a
+    /// cluster-wide `global:trans` lock that on a debug build needs more
+    /// headroom than the 5s default. Default 30000.
+    #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
+    pub timeout_ms: u64,
 }
 
 /// Arguments for `cluster app-status <app> <peer>`.
@@ -125,6 +163,7 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
             ClusterWhat::Nodes(p) => probe_nodes(p).await,
             ClusterWhat::Status(p) => probe_status(p).await,
             ClusterWhat::AppStatus(p) => probe_app_status(p).await,
+            ClusterWhat::GlobalConverge(p) => probe_global_converge(p).await,
         }
     });
     std::process::ExitCode::from(code)
@@ -247,6 +286,58 @@ fn atom_arg_list(atom_str: &str) -> Term {
         elements: vec![Term::Atom(a)],
         tail: Box::new(Term::Nil),
     }
+}
+
+/// Build a proper Erlang argument list from a vector of terms (`[A, B, ...]`).
+fn arg_list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Connect to `peer` as a transient hidden node and spawn an `AsyncClient` that
+/// drives `rpc:call` over the dist connection (no local DREAM scheduler). The
+/// shared phase-1/2 path used by `status`, `app-status`, and `global-converge`.
+async fn connect_rpc_client(
+    self_name: &str,
+    peer: &str,
+    cookie: &str,
+    epmd_address: Option<&str>,
+) -> Result<AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>, u8> {
+    let local_name = NodeName::parse(self_name).map_err(|e| {
+        eprintln!("error: invalid prober node name {self_name:?}: {e}");
+        EXIT_USAGE
+    })?;
+    let peer_name = NodeName::parse(peer).map_err(|e| {
+        eprintln!("error: invalid peer node name {peer:?}: {e}");
+        EXIT_USAGE
+    })?;
+
+    let dflags = DFlags::default();
+    let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
+    let mut opts = ConnectOptions::default();
+    if let Some(addr) = epmd_address {
+        opts.epmd_address = addr.parse().map_err(|e| {
+            eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
+            EXIT_USAGE
+        })?;
+    }
+
+    let conn = erly_erldist_tokio::connect(&identity, &peer_name, cookie, &opts)
+        .await
+        .map_err(|e| {
+            eprintln!("error: could not connect to {peer}: {e}");
+            EXIT_EXCEPTION
+        })?;
+
+    let creation = conn.local_creation();
+    let local_for_rpc = LocalCaller::try_from_raw(conn.local_node_name().clone(), creation)
+        .or_else(|| LocalCaller::try_from_raw(conn.local_node_name().clone(), 1))
+        .expect("creation = 1 is non-zero");
+    let spawn_negotiated = conn.negotiated_flags().contains(DFlag::Spawn);
+    let rpc = Rpc::new(local_for_rpc, spawn_negotiated);
+    Ok(AsyncClient::spawn(conn, rpc))
 }
 
 /// Decode an ETF term as a list of atom node names.
@@ -627,4 +718,187 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
 
     client.shutdown().await;
     EXIT_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// cluster global-converge: OTP `global` cross-node registry convergence probe
+// ---------------------------------------------------------------------------
+
+/// `cluster global-converge <n1> <n2>`: drive OTP `global` registered-name
+/// convergence across a 2-node cluster and report whether the registry
+/// converges -- the cross-node `global` proof.
+///
+/// Sequence (all over real `rpc:call` from a transient hidden prober):
+///
+///   1. `Pid1 = rpc(n1, erlang, whereis, [global_name_server])` -- a real,
+///      always-present daemon-resident pid to register (no fixture needed).
+///   2. `rpc(n1, global, register_name, [Name, Pid1])` -> must be `yes`.
+///   3. `rpc(n1, global, sync, [])` and `rpc(n2, global, sync, [])` -- force
+///      the registries to exchange and settle.
+///   4. `rpc(n2, global, whereis_name, [Name])` -> must equal `Pid1` (the n1
+///      pid, resolved cross-node).
+///   5. `rpc(n1|n2, global, registered_names, [])` -> must contain `Name` on
+///      both nodes.
+///
+/// Prints `converged` on success. On a reachable-but-divergent result prints a
+/// `divergent: ...` diagnostic and exits non-zero. This is the live differential
+/// against an OTP 29 2-node cluster (which converges).
+///
+/// OTP refs: `global:register_name/2`, `global:sync/0`, `global:whereis_name/1`,
+/// `global:registered_names/0` (`lib/kernel/src/global.erl`).
+async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
+    let epmd = args.epmd_address.as_deref();
+    let name_atom = match Atom::from_utf8(args.global_name.as_bytes()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: invalid --global-name {:?}: {e}", args.global_name);
+            return EXIT_USAGE;
+        }
+    };
+
+    // Two RPC clients: one per node. `register_name` runs `global:trans`
+    // (cluster-wide locking) which needs more headroom than the 5s default.
+    let call_timeout = std::time::Duration::from_millis(args.timeout_ms);
+    let mut c1 = match connect_rpc_client(&args.name, &args.n1, &args.cookie, epmd).await {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    c1.set_rpc_timeout(call_timeout);
+    let mut c2 = match connect_rpc_client(&args.name, &args.n2, &args.cookie, epmd).await {
+        Ok(c) => c,
+        Err(code) => {
+            c1.shutdown().await;
+            return code;
+        }
+    };
+    c2.set_rpc_timeout(call_timeout);
+
+    // Run the convergence sequence; on any RPC error bail with a diagnostic.
+    let outcome = global_converge_seq(&c1, &c2, &args, name_atom).await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+
+    match outcome {
+        Ok(pid_repr) => {
+            println!("converged");
+            eprintln!(
+                "global converged: {} on {} resolves on {} to {pid_repr}",
+                args.global_name, args.n1, args.n2
+            );
+            EXIT_SUCCESS
+        }
+        Err(diag) => {
+            println!("divergent");
+            eprintln!("global divergent: {diag}");
+            EXIT_EXCEPTION
+        }
+    }
+}
+
+/// The convergence sequence. Returns `Ok(pid_repr)` (a printable form of the
+/// resolved pid) when the registry converges, or `Err(diagnostic)` otherwise.
+async fn global_converge_seq(
+    c1: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    c2: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    args: &GlobalConvergeArgs,
+    name_atom: Atom,
+) -> Result<String, String> {
+    // 1. Resolve a real daemon-resident pid on n1 to register.
+    let pid1 = rpc_call(
+        c1,
+        "erlang",
+        "whereis",
+        atom_arg_list("global_name_server"),
+        "erlang:whereis(global_name_server)",
+    )
+    .await
+    .map_err(|e| format!("erlang:whereis on {} failed: {e}", args.n1))?;
+    let Term::Pid(_) = &pid1 else {
+        return Err(format!(
+            "global_name_server is not a live pid on {} (got {pid1:?}); is the kernel app booted?",
+            args.n1
+        ));
+    };
+
+    // 2. global:register_name(Name, Pid1) on n1 -> yes.
+    let reg = rpc_call(
+        c1,
+        "global",
+        "register_name",
+        arg_list(vec![Term::Atom(name_atom.clone()), pid1.clone()]),
+        "global:register_name/2",
+    )
+    .await
+    .map_err(|e| format!("global:register_name on {} failed: {e}", args.n1))?;
+    if !matches!(&reg, Term::Atom(a) if a.as_str() == "yes") {
+        return Err(format!(
+            "global:register_name({}, _) on {} returned {reg:?}, expected `yes`",
+            args.global_name, args.n1
+        ));
+    }
+
+    // 3. global:sync() on both nodes to force the registries to settle.
+    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
+        let sync = rpc_call(c, "global", "sync", Term::Nil, "global:sync/0")
+            .await
+            .map_err(|e| format!("global:sync on {node} failed: {e}"))?;
+        // sync returns `ok` (or `{error, _}` on a timeout).
+        if !matches!(&sync, Term::Atom(a) if a.as_str() == "ok") {
+            return Err(format!(
+                "global:sync on {node} returned {sync:?}, expected `ok`"
+            ));
+        }
+    }
+
+    // 4. global:whereis_name(Name) on n2 -> must equal pid1 (resolved cross-node).
+    let resolved = rpc_call(
+        c2,
+        "global",
+        "whereis_name",
+        arg_list(vec![Term::Atom(name_atom.clone())]),
+        "global:whereis_name/1",
+    )
+    .await
+    .map_err(|e| format!("global:whereis_name on {} failed: {e}", args.n2))?;
+    if resolved == Term::Atom(Atom::from_utf8(b"undefined").expect("undefined is ASCII")) {
+        return Err(format!(
+            "global:whereis_name({}) on {} returned `undefined` -- name did not \
+             replicate cross-node",
+            args.global_name, args.n2
+        ));
+    }
+    if resolved != pid1 {
+        return Err(format!(
+            "global:whereis_name({}) on {} resolved to {resolved:?}, expected the n1 \
+             pid {pid1:?} -- registry resolved to the WRONG pid",
+            args.global_name, args.n2
+        ));
+    }
+
+    // 5. global:registered_names() must contain Name on both nodes.
+    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
+        let names = rpc_call(
+            c,
+            "global",
+            "registered_names",
+            Term::Nil,
+            "global:registered_names/0",
+        )
+        .await
+        .map_err(|e| format!("global:registered_names on {node} failed: {e}"))?;
+        let has = match &names {
+            Term::List { elements, .. } => elements
+                .iter()
+                .any(|t| matches!(t, Term::Atom(a) if *a == name_atom)),
+            _ => false,
+        };
+        if !has {
+            return Err(format!(
+                "global:registered_names() on {node} = {names:?} does not contain {}",
+                args.global_name
+            ));
+        }
+    }
+
+    Ok(format!("{resolved:?}"))
 }
