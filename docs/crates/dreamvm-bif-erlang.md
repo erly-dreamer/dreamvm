@@ -31,6 +31,8 @@ Arithmetic (each `cost = 2`):
   returns Float; `error:badarith` on non-number args
 - `erlang:*/2` -- multiplication; auto-promotes on `i64` overflow (v0.4 P2); Float * Int
   returns Float; `error:badarith` on non-number args
+- `erlang:'/2` (floating division); returns Float; `error:badarith` on
+  non-number args, divide-by-zero, or out-of-range bignum coercion
 - `erlang:div/2` -- integer division (truncates toward zero); `error:badarith` on
   type mismatch or divide-by-zero
 - `erlang:rem/2` -- integer remainder; `error:badarith` on type mismatch or

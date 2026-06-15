@@ -106,13 +106,10 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   `erlc` (~0.72s, `.beam` byte-identical), `escript` (~0.70s), `rebar3
 >   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `rebar3
 >   compile` on the generated lib, `dialyzer --version` (~0.65s).
->   The remaining usability-floor blockers are FUNCTIONAL gaps, not
->   OOM/perf (each tracked below / in the usability doc):
+>   The remaining usability-floor blocker is a FUNCTIONAL gap, not
+>   OOM/perf (tracked below / in the usability doc):
 >   - `iex` HANGS -- boots (~366 MB) but never reaches/exits a responsive
 >     prompt; times out. NOT an OOM. (interactive Elixir shell gap.)
->   - `mix --version` + `elixir <file>.exs` -> `Module.ParallelChecker.
->     verify/1 is undefined` (the Elixir compiler-path / build-tool wall;
->     `elixir -e` with an atom arg works because it bypasses the checker).
 >   dialyzer's erts-PLT full build remains the genuine per-instruction
 >   cliff (known-glacial; a SUBSTRATE/ratio concern, not a usability-floor
 >   question for `--version`, which passes). The irreducible "slower than
@@ -456,21 +453,6 @@ remaining work items.
   `io_lib:format("~2.16.0b", [130])`. Common in hex-dump / encoding
   helpers; surfaced while building an HPACK differential. Plain
   `~.16b` works; only the padded field-width form fails.
-- **`dream elixir <script>` / on-the-fly Elixir `.exs` compile is broken
-  (`dreamvm-cli` / interp / code-server, found 2026-06-14).** ANY `.exs`
-  run via `dream elixir` (even `IO.puts("hi")`) fails with
-  `(UndefinedFunctionError) function Module.ParallelChecker.verify/1 is
-  undefined or private. Did you mean: * verify/1 * verify/2` from
-  `Code.require_file/2`. The "Did you mean verify/1" while reporting
-  verify/1 as undefined points at a dispatch / module-version / purge
-  mismatch on a runtime-compiled module (the Elixir compiler's
-  ParallelChecker), NOT a missing function. Precompiled Elixir `.beam`
-  (e.g. the prod Phoenix acceptance app) runs fine -- only on-the-fly
-  `.exs` compilation hits this. Does not affect the acceptance gate
-  (precompiled beams). Re-measure 2026-06-15 CONFIRMED `mix --version`
-  also hits it (mix routes through the same `.exs`/compiler path); `iex`
-  fails differently (hangs -- its own entry above), so it is NOT the same
-  path. Sibling-owned crate; filed from the acceptance lane.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -2061,10 +2043,9 @@ design doc.) Remaining forward work:
   Re-measure 2026-06-15: `iex` boots (~366 MB steady, no OOM) but never
   reaches/exits a responsive prompt -- it TIMES OUT even on `--version`
   and on an `:init.stop()`-via-stdin attempt. NOT an OOM, NOT a perf-floor
-  issue. Distinct from the `ParallelChecker` `.exs` gap (that's the
-  compiler path; this is the interactive read-eval loop / IEx user-shell
-  I/O). Needs a repro: drive `iex` with input + EOF, find where the shell
-  loop wedges (the IEx server's `receive` / group-leader I/O path on the
+  issue. This is the interactive read-eval loop / IEx user-shell I/O path.
+  Needs a repro: drive `iex` with input + EOF, find where the shell loop
+  wedges (the IEx server's `receive` / group-leader I/O path on the
   interactive `-user elixir +iex` launch). Blocks `iex` + `iex -S mix`.
 
 ## 11. Stress / soak

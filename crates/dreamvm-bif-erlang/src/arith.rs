@@ -1,9 +1,9 @@
-//! Integer arithmetic BIFs: `+/2`, `-/2`, `*/2`, `div/2`, `rem/2`.
+//! Arithmetic BIFs: `+/2`, `-/2`, `*/2`, `/2`, `div/2`, `rem/2`.
 //!
-//! All five raise `error:badarith` on non-number arguments (float args are
-//! accepted for the binary operators but not for `div/2` and `rem/2`, which
-//! are integer-only). `div/2` and `rem/2` additionally raise `error:badarith`
-//! on division by zero.
+//! All six raise `error:badarith` on non-number arguments (float args are
+//! accepted for the floating arithmetic operators but not for `div/2` and
+//! `rem/2`, which are integer-only). `/2`, `div/2`, and `rem/2` additionally
+//! raise `error:badarith` on division by zero.
 //!
 //! ## Overflow and BigInt promotion (v0.4 P2)
 //!
@@ -66,6 +66,21 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
 fn finite_float(v: f64) -> Result<Term, Exception> {
     if v.is_finite() {
         Ok(Term::from(v))
+    } else {
+        Err(Exception::badarith_no_interner())
+    }
+}
+
+#[inline]
+fn finite_number_to_f64(t: &Term) -> Result<f64, Exception> {
+    let value = match t.view() {
+        ReprView::Float(f) => f,
+        ReprView::Int(i) => i as f64,
+        ReprView::BigInt(n) => int_to_f64(n),
+        _ => return Err(Exception::badarith_no_interner()),
+    };
+    if value.is_finite() {
+        Ok(value)
     } else {
         Err(Exception::badarith_no_interner())
     }
@@ -254,9 +269,18 @@ pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:div/2
-// ---------------------------------------------------------------------------
+/// `erlang:'/2` as exported under the atom `'/'`.
+///
+/// Floating division always returns a Float. Integer operands are converted to
+/// finite `f64` values before the operation, matching OTP's `big_to_double`
+/// failure path for out-of-range bignums. Division by zero and non-finite
+/// results raise `badarith`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "/", arity = 2, cost = 2)]
+pub fn bif_float_div(a: Term, b: Term) -> Result<Term, Exception> {
+    let av = finite_number_to_f64(&a)?;
+    let bv = finite_number_to_f64(&b)?;
+    finite_float(av / bv)
+}
 
 /// `erlang:div/2` -- integer division, truncates toward zero.
 ///
@@ -545,5 +569,49 @@ pub fn bif_round(a: Term) -> Result<Term, Exception> {
             }
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn float_value(term: Term) -> f64 {
+        match term.view() {
+            ReprView::Float(value) => value,
+            other => panic!("expected float, got {other:?}"),
+        }
+    }
+
+    fn assert_badarith(result: Result<Term, Exception>) {
+        let err = result.expect_err("operation must raise");
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarith"),
+            "expected badarith, got {:?}",
+            err.value
+        );
+    }
+
+    #[test]
+    fn float_division_returns_float_for_integer_inputs() {
+        let result = bif_float_div_inner(Term::from(7i64), Term::from(2i64)).unwrap();
+        assert_eq!(float_value(result), 3.5);
+
+        let result = bif_float_div_inner(Term::from(6i64), Term::from(3i64)).unwrap();
+        assert_eq!(float_value(result), 2.0);
+    }
+
+    #[test]
+    fn float_division_raises_badarith_on_zero_and_non_numbers() {
+        assert_badarith(bif_float_div_inner(Term::from(1i64), Term::from(0i64)));
+        assert_badarith(bif_float_div_inner(Term::from(1.0f64), Term::from(0.0f64)));
+        assert_badarith(bif_float_div_inner(Term::nil(), Term::from(1i64)));
+    }
+
+    #[test]
+    fn float_division_rejects_out_of_range_bignums_before_dividing() {
+        let huge = Term::bigint(num_bigint::BigInt::from(1u64) << 2000u32);
+        assert_badarith(bif_float_div_inner(huge.clone(), Term::from(2i64)));
+        assert_badarith(bif_float_div_inner(Term::from(1i64), huge));
     }
 }

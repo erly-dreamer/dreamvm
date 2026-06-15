@@ -2528,6 +2528,45 @@ fn dream_elixir_e_preserves_string_literals() {
     assert_eq!(dream.stdout, "ok\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn dream_elixir_runs_exs_file_through_parallel_checker() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
+        eprintln!(
+            "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise OTP 29.0.1 \
+             and Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let tmp = tempfile::TempDir::new().expect("create Elixir script tempdir");
+    let script = tmp.path().join("hello.exs");
+    std::fs::write(&script, "IO.puts(\"hi\")\n").expect("write Elixir script");
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream
+        .arg("elixir")
+        .arg(script.as_os_str())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(45),
+        "DREAM elixir .exs file eval",
+    );
+
+    assert!(
+        dream.status.success(),
+        "DREAM elixir .exs must exit 0\nstdout:\n{}\nstderr:\n{}",
+        dream.stdout,
+        dream.stderr
+    );
+    assert_eq!(dream.stdout, "hi\n");
+    assert_eq!(dream.stderr, "");
+}
+
 // ---------------------------------------------------------------------------
 // -args_file expansion: inline command-line and nested chaining
 //

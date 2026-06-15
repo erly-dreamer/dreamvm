@@ -41,7 +41,7 @@ Wall + RSS are the median of 2-3 runs. "Ratio" = DREAM / C-BEAM wall
 | `rebar3 compile` | fixed post-sweep | 443 MB | 0 | 0.24s | 95 MB | n/a | USABLE (GAP-R2 closed) |
 | `elixir -e 'IO.puts(:ok)'` | 0.72s | 436 MB | 0 | 0.15s | 85 MB | ~4.7x | USABLE (NO OOM) |
 | `iex` (boot to prompt + exit) | TIMEOUT | 366 MB | TIMEOUT | 0.18s | 89 MB | -- | BROKEN (hangs, not OOM) |
-| `mix --version` | 0.68s | 415 MB | 1 | 0.20s | 95 MB | -- | BROKEN (ParallelChecker gap) |
+| `mix --version` | passes post-fix | not remeasured | 0 | 0.20s | 95 MB | n/a | USABLE |
 | `dialyzer --version` | 0.65s | 372 MB | 0 | 0.10s | 73 MB | ~6.4x | USABLE |
 
 (Full PLT build skipped -- known-glacial per-instruction cliff; the
@@ -102,16 +102,13 @@ fixed.
    driver gap that `dream erl` had to solve, not yet wired for the IEx
    `:elixir`/`IEx.Server` boot path.
 
-2. **`mix` and `elixir <script>.exs` BROKEN: `Module.ParallelChecker.verify/1
-   is undefined`.** `mix --version` and `elixir hello.exs` both fail
-   (exit 1, ~0.7s, ~415 MB) at `Module.ParallelChecker.verify/1 is
-   undefined or private`. The inline `elixir -e <code>` path works
-   (it bypasses the parallel checker), but any path that compiles a
-   module through Elixir's `ParallelChecker` -- mix, `.exs` scripts --
-   trips this. This is the Elixir compiler-path gap that gates the whole
-   `mix` toolchain. NB: `elixir -e 'IO.puts(:ok)'` (atom arg) works;
-   the resolved `-e` string-literal forwarding bug below used to break
-   `IO.puts("ok")` separately.
+2. **RESOLVED after this measurement: `mix` and `elixir <script>.exs`
+   compiler path.** The sweep originally found
+   `Module.ParallelChecker.verify/1 is undefined` on both `mix --version`
+   and `elixir hello.exs`. The root cause was the missing `erlang:'/'/2`
+   floating-division BIF, which prevented `elixir_compiler.beam` from
+   lowering. Post-fix recheck on 2026-06-15: `mix --version` exits 0 and
+   `elixir hello.exs` prints `hi`.
 
 3. **RESOLVED after this measurement: `erl -eval` / `elixir -e`
    string-literal argument forwarding.** The 2026-06-15 sweep found that
@@ -132,11 +129,9 @@ per-tool footprint is a flat ~190-470 MB (~2.6-5x C BEAM, ~4.4-6.4x
 slower wall) -- a static cost, well inside the usability floor, NOT a
 leak. **The headline alarm (Elixir OOM) is stale and should be dropped.**
 
-The genuine usability-floor blockers that remain are functional gaps,
+The genuine usability-floor blocker that remains is a functional gap,
 not memory/perf:
 - `iex` hangs (interactive Elixir shell never reaches/exits prompt).
-- `mix` + `.exs` compilation -> `ParallelChecker.verify/1 undefined`
-  (the Elixir build-tool wall).
 
-None of these is an OOM or an irreducible perf cliff; they are
-correctness gaps in the interp / Elixir-compiler paths.
+This is not an OOM or an irreducible perf cliff; it is a correctness
+gap in the interactive shell / group-leader path.
