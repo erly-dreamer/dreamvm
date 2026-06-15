@@ -62,6 +62,16 @@ Per `docs/stewardship/scope-and-completeness.md`:
 > cross-scheduler send. The entries below are the residuals the runtime
 > buildout did not close.
 
+- **Boot-driver "retry on Drained" special-case accretion (design smell).**
+  The synchronous boot driver (`-s`/`-run`/`-eval`/escript,
+  `boot_executor`/`drive_until_exit`) answers "is the system genuinely
+  quiescent vs just waiting on external IO/timers?" with an ad-hoc, growing
+  retry-on-`Drained` list (trap futures, sockets, ports, receive-timer wake --
+  each a separate point-fix). A unified predicate ("any process parked on an
+  unresolved external condition -> not done") would close the class. The
+  inverse failure is the open **B-CT-TSSPIN** bug (test_server timetrap
+  busy-spins instead of parking -- the CT MVP gate). See
+  `docs/process/design-review-2026-06-15.md` #2.
 - **Cross-table process migration mid-flight -- the parallelism residual
   (ADR 0014 "After R6").** A *running* process is not migrated between
   scheduler tables coherently: migrating a mid-flight I/O-bound process
@@ -224,6 +234,24 @@ remaining work items.
 
 ## Arena (C4 copying-collector)
 
+- **Ownership-boundary escape audit + systematic guard (HIGH -- recurring
+  flip-ON UAF class).** Under flip-ON, `Term::clone` SHARES (word-copy +
+  Arc bump); any term crossing an ownership/GC boundary must `copy_into` the
+  destination, not `clone`, or it dangles when the producer/reader GCs --
+  a nondeterministic, ships-by-default, ASan-only UAF. The 2026-06-15 session
+  fixed FIVE instances (ETS read copy-out, `bs_get_tail` match-context,
+  dist-send remote-arm payloads, spawn-args, the C12 X-reg rootset = GAP-9);
+  the C4 "long tail CLOSED" claim was over-optimistic. Only the *signal*
+  boundary is guarded by construction (`push_signal` auto-`detach_terms`);
+  every other boundary is per-call-site `copy_into` that regresses silently.
+  Do: (1) re-run the escape audit over EVERY boundary (mailbox/`deliver_send`,
+  cross-sched signal, ETS read+write, dist send, exception raise, spawn intent,
+  apply-fun/HO-BIF continuation, monitor/link reason); (2) converge boundaries
+  onto single choke-point guards like `push_signal` (e.g. auto-`copy_into` at
+  the mailbox push); (3) add a debug-build invariant checker (like
+  `check_wedge_invariant` / `DREAMVM_GC_VERIFY`) that flags a cross-boundary
+  shared-arena pointer, turning the next regression deterministic. See
+  `docs/process/design-review-2026-06-15.md` #1.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

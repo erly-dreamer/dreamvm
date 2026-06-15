@@ -24,7 +24,16 @@ rehash / a `Process` move; section 8.1 option B) are LANDED**. **S3b C1 (the
 visited-set + the HamtMap kernel-side no-op/tripwire), C1.6 (the HamtMap off-heap
 promotion), and C2 (the atomic cons flip + heap-model rewrite + boxed
 reclamation + the cross-boundary detaches) are all BUILT behind `unsafe-arena`
-(default OFF). The rootset audit + the term-escape long tail are CLOSED (9.10.1).
+(default OFF). The rootset audit + the term-escape long tail were declared
+CLOSED (9.10.1), but that was over-optimistic: the 2026-06-15 session found
+FIVE more escapes of this exact class (ETS read copy-out, `bs_get_tail`
+match-context, the dist-send remote-arm payloads, the spawn-args escape, and
+the C12 X-reg rootset gap = GAP-9). The class is a RECURRING long tail, not
+closed, and only the *signal* boundary is guarded by construction
+(`push_signal` auto-`detach_terms`); every other boundary relies on
+per-call-site `copy_into`/detach that regresses silently (flip-ON-only,
+ASan-only UAF). See `docs/process/design-review-2026-06-15.md` finding #1 for
+the re-opened audit + the choke-point-convergence + debug-checker plan.
 The boxed-from-cons lifetime hole (9.10.1's residual ~7 binaries) was RESOLVED by
 DESIGN (section 9.11) and **C3 (the `Arc<Boxed>` refcount swap) is BUILT (section
 9.11.7).** **C5 (section 9.11.8) then root-caused + FIXED
@@ -116,7 +125,10 @@ MEASURED, behind `unsafe-arena` (default OFF, byte-identical default build, all
 default gates green). The headline ADR-0009 criterion is DECISIVELY MET: sieve
 N=2000 ~25x (96% compute-subtracted); ring flat (dispatch-bound); factorial no
 regression. Miri UB-clean on the live-flip paths. The rootset audit + the
-term-escape long tail are CLOSED (9.10.1: 12 of ~20 integration binaries green).
+term-escape long tail was declared CLOSED (9.10.1: 12 of ~20 integration
+binaries green) -- but 5 more escapes surfaced 2026-06-15 (see the note at the
+top of this doc + `docs/process/design-review-2026-06-15.md` #1); treat the
+class as a recurring long tail needing a systematic guard, not closed.
 The residual ~7 binaries (compile_forms / inets x2 / phase4_elixir_boot / tprof /
 the dream_erl REPL pair) were root-caused to the boxed-from-cons lifetime hole in
 the hybrid model and that hole is now RESOLVED (9.11): refcount the boxed payloads
@@ -479,10 +491,15 @@ filter.
 Cons memory is now per-process and GC-owned. Every place a `Term` crosses a
 process/heap boundary must **copy cons cells into the target's arena** rather
 than share a pointer into another process's (collectable, relocatable) young
-heap. The boundary map established that DREAM **already copies** at every one of
-these boundaries today (the RAII `Clone` deep-copies the spine). The collector
-*keeps that copy* but changes its target: the copy must land in the
-**destination heap's arena**, not in an anonymous thread-local pool.
+heap. The boundary map ASSUMED DREAM **already copies** at every one of these
+boundaries today (the RAII `Clone` deep-copies the spine, so flip-OFF is safe).
+The collector *keeps that copy* but changes its target: the copy must land in
+the **destination heap's arena**, not in an anonymous thread-local pool.
+**CAVEAT (2026-06-15): that "already copies at every boundary" assumption was
+wrong under flip-ON.** Several boundaries (notably ETS *reads*) used a plain
+`clone`, which is a deep copy flip-OFF but a SHARE flip-ON -- so they did NOT
+copy into the destination arena and dangled. Do not trust this assumption per
+boundary; verify each `copy_into`s. See the doc-top note + design-review #1.
 
 ### 3.1 Message send -- the copying send (OTP's `copy_struct`)
 
