@@ -582,19 +582,17 @@ remaining residual is the `+pc unicode` `~p` follow-up above.
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-- **`global` multi-node registry convergence -- one open ETS residual.**
+- **`global` multi-node registry convergence.**
   The nodeup map-Info exchange, the dist-churn survival, and the
   nodeup-driven resolver/locker `init_connect`/`lock_set`/`exchange`
   handshake all run end-to-end on a live 2-daemon cluster (cross-node
   `register_name`/`whereis_name` resolve, matching the OTP 29 2-node
-  `peer` differential). The SOLE remaining blocker on
-  `EXPECT_CONVERGENCE = true` is a `dreamvm-ets` table-visibility defect:
-  `global:registered_names/0` (`ets:select(global_names, ...)`) reads an
-  empty `global_names` while a `lookup`-by-key on the same named table
-  returns the just-inserted row. See the open ETS-visibility entry under
-  §7 *Cluster ops smoke -> Sweep results*. Convergence also needs the
-  `erlang:system_info(creation)` key (backlogged under BIF surface
-  gap-fill).
+  `peer` differential). The `dreamvm-ets` table-visibility defect that
+  blocked `global:registered_names/0` (the named-table copy-out invariant)
+  is closed. Convergence also needs the `erlang:system_info(creation)`
+  key (backlogged under BIF surface gap-fill); flip
+  `EXPECT_CONVERGENCE = true` in `global_converge.rs` once that lands and
+  the live 2-node probe returns `[myglobal]` on both nodes.
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -1802,25 +1800,8 @@ The 2-node `dreamvm-cli daemon` cluster sweep (connectivity, RPC,
 distributed processes, pg, distributed-app placement, and the OTP
 `global` nodeup map-Info exchange + resolver/locker handshake) is
 validated live against real daemons and differential vs an OTP 29.0.1
-`erl -name` cluster. The remaining open residuals from that sweep:
-
-- **Open (dreamvm-ets): `global:registered_names/0` reads an empty
-  `global_names` table.** With the resolver/locker exchange running and
-  cross-node `whereis_name` resolving, the convergence probe fails ONLY at
-  `registered_names/0` (`ets:select(global_names, [{{'$1','$2','$3','$4'},
-  [], ['$1']}])`). On the registering node the `ets:insert(global_names,
-  {Name,Pid,Method,Ref})` lands (an immediate `ets:lookup` by key returns
-  the row) and NO delete runs afterward, yet a later `ets:select` /
-  `tab2list` reads the table as EMPTY. `ets:select` + `tab2list` work in
-  isolation on the exact 4-tuple row shape and a non-owner reader, so this
-  is a LIVE table-visibility defect in `dreamvm-ets` -- `lookup`-by-key
-  resolves while `select`/`tab2list` reads empty for the same named table.
-  This is the sole remaining blocker on `EXPECT_CONVERGENCE = true` in the
-  `global_converge` acceptance test (which today asserts only the
-  churn-survival invariant and PANICS if convergence lands while the flag
-  is still `false`, forcing this entry to update when the ETS defect
-  closes). OTP 29 differential reference: `registered_names()` ->
-  `[myglobal]` on both nodes.
+`erl -name` cluster. The remaining open residual from that sweep is the
+`dreamvm-cli cluster ping|nodes|status` EPMD-address ergonomics entry below.
 
 The pre-fix `global` nodeup-shape / wedge-sentinel / inbound-churn-SIGSEGV
 defects and the resolver/locker `lock_set`-drop + receive-timer-wake stalls

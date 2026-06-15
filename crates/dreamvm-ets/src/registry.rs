@@ -3031,6 +3031,148 @@ mod tests {
         assert_eq!(elems, vec![obj]);
     }
 
+    // Regression: a NAMED protected table must resolve identically for
+    // `lookup`-by-key, `select`, `tab2list`, and `match` -- all addressed by
+    // the table NAME atom (as `global:registered_names/0` does), for both the
+    // owner and a non-owner reader. This is the `global_names` visibility
+    // scenario: `ets:insert(global_names, {Name,Pid,Method,Ref})` lands and an
+    // immediate `ets:lookup(global_names, Name)` returns it, yet a later
+    // `ets:select(global_names, [{{'$1','$2','$3','$4'},[],['$1']}])` (and
+    // `tab2list`) read EMPTY. OTP `erl_db.c` resolves the named-table id once
+    // (`meta_name_tab` -> `DbTable`) and every op -- `ets_lookup_2`,
+    // `ets_select_2`, `ets_match_object_2`, `tab2list` -- traverses the SAME
+    // `DbTable`, so all readers (any process, protected access) see the same
+    // committed rows.
+    #[test]
+    fn named_protected_table_lookup_select_tab2list_match_all_see_the_row() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let reader = make_pid(2); // a NON-owner reader
+        let mut opts = default_opts();
+        opts.named_table = true; // protected by default -- the global_names shape
+        reg.new_table(atom("global_names"), opts, owner.clone())
+            .unwrap();
+
+        // Address the table by NAME, exactly as global.erl does.
+        let name = atom("global_names");
+        let row = tuple(vec![atom("myglobal"), int(7), atom("random"), int(99)]);
+        reg.insert(&name, &owner, row.clone()).unwrap();
+
+        // lookup-by-key resolves (the reported "lookup finds it") for owner.
+        let looked = reg.lookup(&name, &owner, atom("myglobal")).unwrap();
+        assert_eq!(
+            term_to_list(&looked).unwrap(),
+            vec![row.clone()],
+            "lookup-by-key must return the inserted row"
+        );
+
+        // The match spec `global:registered_names/0` actually runs.
+        let spec = list_term(vec![tuple(vec![
+            tuple(vec![atom("$1"), atom("$2"), atom("$3"), atom("$4")]),
+            list_term(vec![]),
+            list_term(vec![atom("$1")]),
+        ])]);
+
+        // select / tab2list / match must ALL see the row, from owner AND a
+        // non-owner reader. These are the ops that read EMPTY in the defect.
+        for caller in [&owner, &reader] {
+            let selected = reg.select(&name, caller, &spec).unwrap();
+            assert_eq!(
+                term_to_list(&selected).unwrap(),
+                vec![atom("myglobal")],
+                "select on the named table must see the row (caller {caller})"
+            );
+
+            let listed = reg.tab2list(&name, caller).unwrap();
+            assert_eq!(
+                term_to_list(&listed).unwrap(),
+                vec![row.clone()],
+                "tab2list on the named table must see the row (caller {caller})"
+            );
+
+            let match_pat = tuple(vec![atom("$1"), atom("$2"), atom("$3"), atom("$4")]);
+            let matched = reg.match_pattern(&name, caller, &match_pat).unwrap();
+            assert_eq!(
+                term_to_list(&matched).unwrap().len(),
+                1,
+                "match on the named table must see the row (caller {caller})"
+            );
+        }
+    }
+
+    // C4 off-heap copy-OUT invariant (design section 3.3): a value read from an
+    // ETS table must be an INDEPENDENT copy in the reader's arena, NOT a share
+    // of the table's off-heap storage. `ets:lookup` always copied out; the scan
+    // family (`tab2list`/`select`/`slot`/`foldr`) did NOT -- they plain-cloned,
+    // which under the `unsafe-arena` flip is a WORD copy that SHARES the off-heap
+    // cells (cons word verbatim, tuple `Arc` bumped) into the reader. A later
+    // in-place table mutation (`ets:update_element`, which mutates the stored
+    // `Arc<Boxed::Tuple>` interior via `view_mut`) would then be observed
+    // through the previously-read SHARED reference, and the reader's GC could
+    // relocate/reap the shared cells out from under the table -- the live
+    // `global_names` defect (`lookup` finds the row; a later `select`/`tab2list`
+    // reads EMPTY). With copy-OUT the read is severed from the table: the
+    // captured result is frozen at read time. OTP's `db_match_traverse` copies
+    // each matched object out the same way (`erl_db.c`). This is observable
+    // WITHOUT a GC: under sharing the captured read mutates with the table.
+    #[test]
+    fn ets_reads_are_independent_copies_not_shares_of_table_storage() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+
+        // A 4-element row keyed on element 1 (the global_names shape).
+        let row = tuple(vec![atom("k"), int(1), int(2), int(3)]);
+        reg.insert(&tid, &owner, row.clone()).unwrap();
+
+        // Capture a read via each scan-family op BEFORE the mutation.
+        let via_tab2list = reg.tab2list(&tid, &owner).unwrap();
+        // `[{'$1', [], ['$1']}]` -- bind the whole object to `$1`, return it.
+        let spec = list_term(vec![tuple(vec![
+            atom("$1"),
+            list_term(vec![]),
+            list_term(vec![atom("$1")]),
+        ])]);
+        let via_select = reg.select(&tid, &owner, &spec).unwrap();
+        let via_slot = reg.slot(&tid, &owner, &int(0)).unwrap();
+
+        // Mutate the stored row in place: set element 2 to a new value.
+        reg.update_element(&tid, &owner, atom("k"), &tuple(vec![int(2), int(999)]))
+            .unwrap();
+
+        // The captured reads must STILL reflect the value at read time (1), NOT
+        // the post-mutation value (999). A shared read would observe 999.
+        let expect = vec![row.clone()];
+        assert_eq!(
+            term_to_list(&via_tab2list).unwrap(),
+            expect,
+            "tab2list result must be an independent copy, not a share of the \
+             table's off-heap storage"
+        );
+        assert_eq!(
+            term_to_list(&via_select).unwrap(),
+            expect,
+            "select result must be an independent copy"
+        );
+        assert_eq!(
+            term_to_list(&via_slot).unwrap(),
+            expect,
+            "slot result must be an independent copy"
+        );
+
+        // And the table itself does reflect the mutation (sanity: the update
+        // landed; the reads were copied out, the table was not).
+        let after = reg.lookup(&tid, &owner, atom("k")).unwrap();
+        assert_eq!(
+            term_to_list(&after).unwrap(),
+            vec![tuple(vec![atom("k"), int(999), int(2), int(3)])],
+            "the table row must reflect the in-place update"
+        );
+    }
+
     #[test]
     fn member_returns_true_after_insert() {
         let mut reg = EtsRegistry::new();

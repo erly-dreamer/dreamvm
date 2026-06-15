@@ -917,11 +917,28 @@ impl Table {
     /// OTP source: `erl_db.c::ets_tab2list_1` delegates to per-backend
     /// `db_select_chunk` with a match-all pattern.
     pub(crate) fn tab2list(&self) -> Vec<Term> {
+        // C4 copying-collector S1 seam (design section 3.3): every ETS READ
+        // copies the table-owned objects OUT into the reading process's arena,
+        // exactly as `lookup` does -- OTP's `copy_struct` out on `ets:select` /
+        // `ets:tab2list` / the whole scan family, matching the per-op copy-out
+        // `erl_db.c` performs in `db_match_traverse`. A plain `.clone()` under
+        // the `unsafe-arena` flip is a WORD copy that SHARES the off-heap cons
+        // cells into the reader's collectable Region; the reader's next GC would
+        // then trace/relocate/reap them out from under the table, so a LATER
+        // scan reads the table EMPTY while a `lookup`-by-key (which copies out)
+        // still finds the row. `copy_into` severs the share -- the independent
+        // copy lives in the reader's arena, the table keeps its off-heap form.
+        // Under flip-OFF `copy_into` == `clone`, so this is byte-identical.
+        let mut arena = Arena::current();
         let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => map.values().flatten().cloned().collect(),
-            TableBackend::BTree(map) => map.values().flatten().cloned().collect(),
-        }
+        let values = match &*guard {
+            TableBackend::Hash(map) => map.values().flatten().collect::<Vec<_>>(),
+            TableBackend::BTree(map) => map.values().flatten().collect::<Vec<_>>(),
+        };
+        values
+            .into_iter()
+            .map(|o| o.copy_into(&mut arena))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -1291,25 +1308,12 @@ impl Table {
     /// For `ordered_set`: returns objects in descending key order.
     /// For hash-backed tables: arbitrary (HashMap) reversed iteration order.
     pub(crate) fn all_objects_foldr(&self) -> Vec<Term> {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => map
-                .values()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
-            TableBackend::BTree(map) => map
-                .values()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
-        }
+        // Copy table-owned objects OUT into the reader's arena (design section
+        // 3.3) -- see `tab2list` for why a plain share corrupts the table under
+        // the GC. `tab2list` already copies out, so reverse its result.
+        let mut objs = self.tab2list();
+        objs.reverse();
+        objs
     }
 
     // -----------------------------------------------------------------------
@@ -1352,8 +1356,15 @@ impl Table {
         &self,
         slot_idx: u64,
     ) -> Result<Option<Vec<Term>>, crate::error::EtsError> {
+        // Copy the slot's objects OUT into the reader's arena (design section
+        // 3.3): an ETS read must not hand a process a shared reference into the
+        // table's off-heap storage. See `tab2list` for the corruption a plain
+        // share causes under the copying collector.
+        let mut arena = Arena::current();
         let guard = self.inner.read().unwrap();
-        match &*guard {
+        // Pick the slot's stored objects under the read lock, then copy them OUT
+        // into the reader's arena (design section 3.3 -- see `tab2list`).
+        let stored: Option<Vec<Term>> = match &*guard {
             TableBackend::Hash(map) => {
                 let key_count = map.len() as u64;
                 if slot_idx > key_count {
@@ -1366,12 +1377,7 @@ impl Table {
                 // position `slot_idx`.  HashMap iteration order is arbitrary but
                 // stable within a single table snapshot (no concurrent writes in
                 // DREAM's single-scheduler model).
-                let objs = map
-                    .values()
-                    .nth(slot_idx as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(Some(objs))
+                map.values().nth(slot_idx as usize).cloned()
             }
             TableBackend::BTree(map) => {
                 let key_count = map.len() as u64;
@@ -1383,14 +1389,16 @@ impl Table {
                 }
                 // ordered_set: slot I is the I-th object in ascending key order.
                 // BTreeMap::values() iterates in key order.
-                let objs = map
-                    .values()
-                    .nth(slot_idx as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(Some(objs))
+                map.values().nth(slot_idx as usize).cloned()
             }
-        }
+        };
+        Ok(Some(
+            stored
+                .unwrap_or_default()
+                .iter()
+                .map(|o| o.copy_into(&mut arena))
+                .collect(),
+        ))
     }
 
     // -----------------------------------------------------------------------

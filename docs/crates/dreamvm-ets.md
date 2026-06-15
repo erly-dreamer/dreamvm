@@ -54,6 +54,36 @@ At v0.3 DREAM targets the BIF subset required for gen_server state storage and
 Phoenix.PubSub's internal tables. Full Mnesia support (which wraps ETS heavily)
 is deferred.
 
+### Off-heap copy-in / copy-out invariant (all reads, not just `lookup`)
+
+An ETS table is **off-heap** w.r.t. any process's collectable arena (C4 design
+section 3.3). It must never hand a process a term that shares heap cells with the
+table's storage, and must never store a term that points into a process's
+collectable arena -- OTP's `erts_db_alloc` + `copy_struct` on the way in and out
+(`erl_db.c`). DREAM mirrors this with `Term::copy_into`:
+
+- **Insert copies IN**: `Table::insert_one` does `copy_into(Arena::off_heap())`
+  before storing (`erl_db.c::ets_insert_2` -> `copy_struct`).
+- **Every object-returning read copies OUT** into the reader's arena
+  (`copy_into(Arena::current())`): `Table::lookup`, `tab2list` (the spine for
+  `select`/`match`/`match_object`/`foldl`/`foldr`/`select_count`/`select_replace`),
+  `objects_at_virtual_slot` (`ets:slot/2`), and the `*_lookup` family (via
+  `lookup`). OTP's `db_match_traverse` copies each matched object out the same
+  way (`erl_db.c`).
+
+The invariant is **all reads, not just `lookup`**. Under the `unsafe-arena`
+copying-collector flip a plain `Term::clone` is a WORD copy that SHARES the
+table's off-heap cells (cons word verbatim, tuple `Arc` strong-count bumped)
+into the reader; the reader's GC would then relocate or reclaim those cells out
+from under the table, and a later in-place table mutation (`ets:update_element`)
+would be observed through the shared reference. The historical defect: `lookup`
+copied out but `select`/`tab2list`/`slot`/`foldr` plain-cloned, so on a NAMED
+protected table a `lookup`-by-key found a row while a later `select`/`tab2list`
+read EMPTY (the `global:registered_names/0` -> `global_names` visibility bug).
+Tests `named_protected_table_lookup_select_tab2list_match_all_see_the_row` and
+`ets_reads_are_independent_copies_not_shares_of_table_storage` pin the invariant.
+Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
+
 ## Scope
 
 - Four table types: `set`, `ordered_set`, `bag`, `duplicate_bag`.
