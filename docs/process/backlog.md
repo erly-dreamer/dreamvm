@@ -2142,6 +2142,27 @@ Hard blocker on all commands: `file:consult/1` for `rebar.config`
 testing post-Chain A.
 Trigger: after Chain A `file_server_2` lands.
 
+- **GAP-R1: `zlib:inflate/2,3` truncates output at the inflate buffer
+  boundary (~4096 B). -- RESOLVED.** Crate `dreamvm-bif-erlang`,
+  `src/zlib_mod.rs::decompress_with_dec`. The inflate loop broke on
+  input exhaustion (`offset >= input.len()`) but `flate2`'s
+  `decompress_vec` returns `Status::Ok` (not `StreamEnd`) when the output
+  buffer fills with zlib output still buffered, so any stream inflating
+  past `max(4096, compressed_len*4)` was truncated. Differential repro:
+  5400-byte raw-deflate stream -> C BEAM 5400 B / DREAM 4096 B. Broke
+  `rebar3 new` (zip-template `zip:foldl -> prim_zip -> zlib:inflate(Z,
+  -MAX_WBITS)` -> truncated bytes fail archive CRC -> `bad_crc`). **FIX:**
+  loop terminates on codec progress, not input exhaustion -- break only on
+  `Status::StreamEnd` or a `total_in`/`total_out` stall; otherwise reserve
+  more output and re-call to flush zlib's buffered bytes (matches OTP
+  `zlib:inflate`, `zlib_nif.c` `zlib_codec`). Red-before-green OTP 29.0.1
+  differential at 19/4095/4096/4097/5400/100000/1048576 + chunked-path
+  regression guard. The chunked `safeInflate` path was unaffected.
+  Details in `docs/process/rebar3-empirical-investigation.md` (GAP-R1)
+  and `docs/crates/dreamvm-bif-erlang.md` (GAP-R1 section). GAP-R2
+  (`rebar3 compile` `{badfun,<appdir>}`, likely `dreamvm-interp` fun
+  resolution) remains open.
+
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
 runtime. Static dependency analysis landed at

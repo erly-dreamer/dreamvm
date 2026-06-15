@@ -31,19 +31,30 @@ GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
 | `rebar3 new lib mylib` | 6 files, exit 0 | `bad_crc` on `rebar/ebin/rebar.app`, exit 1 | **GAP-R1** |
 | `rebar3 compile` (on a premade project) | 3 artifacts, exit 0 | `{badfun,<appdir>}` in `rebar_compiler:analyze_all/2`, exit 1 | **GAP-R2** |
 
-- **GAP-R1: `zlib:inflate/2,3` truncates at ~4096 B.**
-  `dreamvm-bif-erlang::zlib_mod::decompress_with_dec` breaks the inflate
+- **GAP-R1: `zlib:inflate/2,3` truncates at ~4096 B. [RESOLVED]**
+  `dreamvm-bif-erlang::zlib_mod::decompress_with_dec` broke the inflate
   loop on `offset >= input.len()` (all input consumed) but `flate2`'s
   `decompress_vec` returns `Status::Ok` (not `StreamEnd`) when the
   output buffer fills before the stream ends -- zlib still has buffered
-  output. Minimal differential repro: raw deflate then inflate of 5400
-  bytes -- C BEAM returns 5400 B, DREAM returns 4096 B. rebar3's `new`
-  provider reads templates via `zip:foldl`/`prim_zip` ->
-  `zlib:inflate(Z, Compressed)` with `inflateInit(Z, -?MAX_WBITS)`
-  (`zip.erl:2452`, `prim_zip.erl:207`), so the truncated bytes fail the
-  archive CRC check -> `bad_crc`. This is the historical "cliff 9 /
-  zlib gap" surfacing in a non-`release` path. ~2-line fix + a
-  >4096-byte roundtrip test; the existing 19-byte test never tripped it.
+  output. (The buffer is `max(4096, compressed_len*4)`; for rebar3's
+  tiny compressed templates that is the 4096 floor.) Minimal differential
+  repro: raw deflate then inflate of 5400 bytes -- C BEAM returns 5400 B,
+  DREAM returned 4096 B. rebar3's `new` provider reads templates via
+  `zip:foldl`/`prim_zip` -> `zlib:inflate(Z, Compressed)` with
+  `inflateInit(Z, -?MAX_WBITS)` (`zip.erl:2452`, `prim_zip.erl:207`), so
+  the truncated bytes failed the archive CRC check -> `bad_crc`.
+  **FIX:** the inflate loop now terminates on codec *progress*, not input
+  exhaustion -- break only on `Status::StreamEnd` or when neither
+  `total_in` nor `total_out` advances; otherwise reserve more output and
+  call `decompress_vec` again to flush zlib's buffered output even with
+  input exhausted (matches OTP `zlib:inflate`'s flush loop,
+  `zlib_nif.c` `zlib_codec` / `zlib.erl`). Validated by a red-before-green
+  OTP 29.0.1 differential at sizes 19/4095/4096/4097/5400/100000/1048576
+  (`zlib_mod::tests::inflate_boundary_sizes_match_otp_no_truncation`,
+  oracle `tests/oracles/zlib_inflate_boundary.txt`) plus a chunked-path
+  regression guard (`safe_inflate_chunked_reassembles_large_stream`).
+  Every size > buffer failed pre-fix (100000 truncated to 20496). The
+  chunked `safeInflate` path was already correct and is preserved.
 - **GAP-R2: `rebar3 compile` -> `{badfun,<appdir>}`.** After R1 is
   bypassed (project pre-built under C BEAM), `compile` clears
   install_deps/lock/compile-provider/hooks and fails in
@@ -52,9 +63,10 @@ GAP-R1 / GAP-R2). The `dream escript` launcher itself is faithful.
   analyze path (digraph + plain fun apply work in isolation); needs a
   finer interp error trace. Likely `dreamvm-interp` fun resolution.
 
-Both gaps are FILED (not fixed here -- this was the cli-launcher slot;
-the gaps are sibling runtime crates). Fix GAP-R1 first (cheap), then
-re-run `new` + `compile`, then chase GAP-R2.
+GAP-R1 is now RESOLVED in `dreamvm-bif-erlang` (the inflate flush-loop fix
+above). GAP-R2 remains FILED (sibling runtime crate, likely
+`dreamvm-interp` fun resolution). Next: re-run `rebar3 new` + `compile`
+end-to-end now that inflate no longer truncates, then chase GAP-R2.
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the

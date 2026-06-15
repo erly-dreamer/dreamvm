@@ -2728,3 +2728,53 @@ sequence is asserted message-for-message against OTP 29.0.1 (both halves:
 `cargo xtask gen-trace-oracle` captures OTP, `cargo test -p dreamvm-sched
 --test trace_oracle` checks DREAM). The fixture clears the token flags at the
 end so the token does not leak into post-workload sends.
+
+## GAP-R1: `zlib:inflate/2,3` output-truncation fix (`src/zlib_mod.rs`)
+
+`zlib:inflate/2,3` truncated decompressed output whenever the inflated size
+exceeded the inflate working buffer. The buffer is sized
+`max(4096, compressed_len * 4)`, so for the common rebar3 shape (a small
+compressed input that expands well past the buffer) the output was clipped
+to ~4096 bytes. Differential repro: a 5400-byte raw-deflate stream inflated
+to 5400 B on C BEAM (match) but 4096 B on DREAM (mismatch). This broke
+`rebar3 new`, whose zip-template reader walks `zip:foldl -> prim_zip ->
+zlib:inflate(Z, -MAX_WBITS)` (raw deflate); the truncated bytes failed the
+archive CRC. crc32 was never implicated -- both VMs agreed on the original
+checksum; only inflate output was short.
+
+**Root cause.** `decompress_with_dec` broke its inflate loop on
+`offset >= input.len()` (all *input* consumed). But zlib's `inflate` buffers
+decompressed output internally: when the output buffer fills while input is
+exhausted, `flate2::Decompress::decompress_vec` returns `Status::Ok` (not
+`Status::StreamEnd`) with bytes still pending to flush. The loop exited there,
+truncating at the buffer size. The pre-existing tests used 19-byte inputs that
+fit in one buffer, so they passed while the path was broken -- a small-fixture
+blind spot.
+
+**Fix.** Drive loop termination by codec *progress*, not input exhaustion.
+After each `decompress_vec`, break only on `Status::StreamEnd` or when neither
+`total_in` nor `total_out` advanced across an iteration that had spare output
+capacity (a genuine stall, e.g. a truncated stream). As long as either total
+moves, the loop reserves more output and calls `decompress_vec` again -- even
+with input exhausted -- until zlib flushes everything. This matches OTP's
+`zlib:inflate`, which loops the driver until all output is flushed for the
+given input (`erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate path
+/ `erts/preloaded/src/zlib.erl`). The chunked `safeInflate` path is a separate
+loop (`FlushDecompress::Sync` + leftover `pending` tracking) and was not
+affected; the cross-call streaming contract is preserved.
+
+**Differential proof** (OTP 29.0.1 oracle,
+`tests/oracles/zlib_inflate_boundary.txt`): OTP raw-deflates
+(`deflateInit(Z, default, deflated, -15, 8, default)`) a deterministic byte
+sequence at sizes 19 / 4095 / 4096 / 4097 / 5400 / 100000 / 1048576; DREAM
+inflates the OTP-produced bytes via `inflateInit2(-15)` (the rebar3 raw shape)
+and asserts byte-for-byte equality with the regenerated original. Tests
+(inline `#[cfg(test)]`, red-before-green -- every size > buffer FAILED
+pre-fix, e.g. 100000 truncated to 20496):
+
+- `inflate_boundary_sizes_match_otp_no_truncation` -- one-shot `inflate/2`
+  over all boundary sizes vs OTP.
+- `safe_inflate_chunked_reassembles_large_stream` -- feeds the 5400-byte
+  stream in 64-byte pieces through `safeInflate`, proving the chunked path
+  still reassembles correctly (it was already correct; this guards against
+  regression).

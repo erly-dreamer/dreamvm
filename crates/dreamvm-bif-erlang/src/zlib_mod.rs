@@ -1342,6 +1342,20 @@ fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exce
 /// `decompress_vec` only fills the spare capacity of the output vec (does not
 /// grow it), so we loop with increasing allocations until `StreamEnd`.
 ///
+/// Termination is driven by codec *progress*, not by input exhaustion: zlib's
+/// `inflate` buffers decompressed output internally, so even after the whole
+/// input is consumed (`total_in == input.len()`) a call that returned
+/// `Status::Ok` because the output buffer filled may still have bytes to flush.
+/// Breaking on `offset >= input.len()` (the old bug) truncated any stream whose
+/// decompressed size exceeded the working buffer -- e.g. 5400 bytes truncated at
+/// 4096 -- because the loop exited with input consumed but output incomplete.
+/// We instead loop until `Status::StreamEnd` or the codec makes no forward
+/// progress (neither `total_in` nor `total_out` advances across an iteration
+/// that had spare output capacity), matching OTP `zlib:inflate/2,3`, which loops
+/// the driver until all output is flushed for the given input
+/// (`erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate path /
+/// `erts/preloaded/src/zlib.erl` `inflate_loop`).
+///
 /// Returns `Err` with a `{need_dictionary, Adler32}` exception when the stream
 /// requires a preset dictionary (mirrors OTP `inflate/2,3` error contract:
 /// `error:{need_dictionary, Adler32}`).
@@ -1359,6 +1373,8 @@ fn decompress_with_dec(
                 if out.capacity() - out.len() < chunk {
                     out.reserve(chunk);
                 }
+                let in_before = dec.total_in();
+                let out_before = dec.total_out();
                 let status = dec
                     .decompress_vec(&input[offset..], &mut out, FlushDecompress::Finish)
                     .map_err(|e| {
@@ -1373,7 +1389,14 @@ fn decompress_with_dec(
                 if status == Status::StreamEnd {
                     break;
                 }
-                if status == Status::BufError || offset >= input.len() {
+                // Forward progress: bytes consumed from input OR bytes produced
+                // into output. As long as either advances, keep flushing -- even
+                // with input exhausted, zlib may still have buffered output to
+                // emit into the freshly reserved capacity. Stall on both means
+                // there is nothing more this input can yield (e.g. a truncated
+                // stream); break to avoid spinning.
+                let made_progress = dec.total_in() != in_before || dec.total_out() != out_before;
+                if !made_progress {
                     break;
                 }
             }
@@ -2108,6 +2131,178 @@ mod tests {
             ReprView::Binary(b) => assert_eq!(b, input),
             _ => panic!("expected binary, got {:?}", out),
         }
+        bif_zlib_inflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // GAP-R1: zlib:inflate must not truncate output at the working-buffer
+    // boundary (~4096 bytes). Differential against OTP 29.0.1.
+    //
+    // The bug: decompress_with_dec broke its inflate loop on `offset >=
+    // input.len()` (all INPUT consumed), but zlib's inflate buffers
+    // decompressed output internally -- when the output buffer fills while
+    // input is exhausted, decompress_vec returns Status::Ok (not StreamEnd)
+    // and there are still bytes to flush. The old loop exited early, so any
+    // stream whose decompressed size exceeded ~4096 bytes was truncated to
+    // 4096. The existing tests used 19-byte inputs (one buffer), so they
+    // passed while reality was broken -- a small-fixture blind spot. This
+    // broke rebar3's zip:foldl -> prim_zip -> zlib:inflate(Z,-MAX_WBITS)
+    // template reading (truncated bytes failed the archive CRC).
+    //
+    // The oracle (tests/oracles/zlib_inflate_boundary.txt) holds OTP-produced
+    // RAW-deflate compressed bytes for inputs straddling the 4096 boundary;
+    // we inflate them through DREAM's stateful inflate (inflateInit2(-15), the
+    // rebar3 shape) and assert byte equality with the original.
+    // -----------------------------------------------------------------------
+
+    /// Deterministic input regenerator -- mirrors the escript that produced
+    /// the OTP oracle compressed bytes: byte[i] = ((i*1103515245 + 12345) >> 7)
+    /// & 0xFF for i in 1..=size. (Wrapping arithmetic on i64 to match the
+    /// escript's bignum-then-mask; the low byte is identical either way.)
+    fn gen_boundary_orig(size: usize) -> Vec<u8> {
+        (1..=size as i64)
+            .map(|i| {
+                let v = i.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((v >> 7) & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    /// Parse the boundary oracle file into `(orig_size, otp_compressed_bytes)`.
+    fn boundary_oracle() -> Vec<(usize, Vec<u8>)> {
+        let raw = include_str!("../tests/oracles/zlib_inflate_boundary.txt");
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let mut it = l.split_whitespace();
+                let size: usize = it.next().expect("size").parse().expect("size int");
+                let hex = it.next().expect("hex");
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+                    .collect();
+                (size, bytes)
+            })
+            .collect()
+    }
+
+    /// One-shot `zlib:inflate(Z, OtpCompressed)` (raw mode) must return ALL
+    /// decompressed bytes -- byte-for-byte equal to the OTP original -- for
+    /// every boundary size, NOT a 4096-byte truncation.
+    ///
+    /// OTP 29.0.1 oracle: raw deflate via `deflateInit(Z,default,deflated,-15,
+    /// 8,default)`. Sizes 19/4095/4096/4097/5400/100000/1048576.
+    ///
+    /// Pre-fix: every size > 4096 (5400, 100000, 1048576) FAILED, truncated to
+    /// 4096 bytes. Post-fix: all pass.
+    #[test]
+    fn inflate_boundary_sizes_match_otp_no_truncation() {
+        for (size, otp_compressed) in boundary_oracle() {
+            let orig = gen_boundary_orig(size);
+
+            let z = bif_zlib_open_inner().unwrap();
+            // Raw inflate (-15) -- the rebar3 zip:foldl / prim_zip shape.
+            bif_zlib_inflate_init_2_inner(z.clone(), int_term(-15)).unwrap();
+            let out = bif_zlib_inflate_2_inner(z.clone(), Term::binary(otp_compressed)).unwrap();
+            bif_zlib_inflate_end_inner(z.clone()).unwrap();
+            bif_zlib_close_inner(z).unwrap();
+
+            match out.view() {
+                ReprView::Binary(b) => {
+                    assert_eq!(
+                        b.len(),
+                        size,
+                        "size {size}: inflated {} bytes, expected {size} (truncation?)",
+                        b.len()
+                    );
+                    assert_eq!(
+                        b,
+                        orig.as_slice(),
+                        "size {size}: inflated bytes != OTP original"
+                    );
+                }
+                _ => panic!("size {size}: expected binary, got {out:?}"),
+            }
+        }
+    }
+
+    /// The chunked `safeInflate` path must reassemble a >4096-byte stream fed
+    /// in small pieces -- proving the fix did not regress the cross-call
+    /// streaming contract (leftover input tracked in `pending`, StreamEnd
+    /// flushed across calls).
+    ///
+    /// Feeds OTP's raw-deflate compressed bytes for the 5400-byte input in
+    /// 64-byte chunks and asserts the reassembled output == the OTP original.
+    #[test]
+    fn safe_inflate_chunked_reassembles_large_stream() {
+        let (size, otp_compressed) = boundary_oracle()
+            .into_iter()
+            .find(|(s, _)| *s == 5400)
+            .expect("5400 oracle entry");
+        let orig = gen_boundary_orig(size);
+
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_2_inner(z.clone(), int_term(-15)).unwrap();
+
+        let mut out = Vec::new();
+        let mut finished = false;
+        for piece in otp_compressed.chunks(64) {
+            // safeInflate may need to be called repeatedly on the same buffered
+            // input until it stops producing output; loop until {continue, []}
+            // or {finished, _}.
+            let mut data = Term::binary(piece.to_vec());
+            loop {
+                let result = bif_zlib_safe_inflate_inner(z.clone(), data.clone()).unwrap();
+                let (tag, produced) = match result.view() {
+                    ReprView::Tuple(elems) => {
+                        let tag = match elems[0].view() {
+                            ReprView::Atom(a) => a.atom().as_str().to_string(),
+                            _ => panic!("expected tag atom"),
+                        };
+                        let mut buf = Vec::new();
+                        let mut cursor = elems[1].clone();
+                        loop {
+                            match cursor.view() {
+                                ReprView::Nil => break,
+                                ReprView::Cons(h, t) => {
+                                    if let ReprView::Binary(b) = h.view() {
+                                        buf.extend_from_slice(b);
+                                    }
+                                    cursor = t.clone();
+                                }
+                                _ => panic!("unexpected output shape"),
+                            }
+                        }
+                        (tag, buf)
+                    }
+                    _ => panic!("expected tuple, got {result:?}"),
+                };
+                let made_output = !produced.is_empty();
+                out.extend_from_slice(&produced);
+                if tag == "finished" {
+                    finished = true;
+                    break;
+                }
+                // Drain buffered output with empty subsequent calls.
+                data = Term::binary(Vec::new());
+                if !made_output {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+
+        assert!(finished, "chunked safeInflate never reached finished");
+        assert_eq!(out.len(), size, "chunked inflate length mismatch");
+        assert_eq!(
+            out.as_slice(),
+            orig.as_slice(),
+            "chunked inflate != OTP original"
+        );
+
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
