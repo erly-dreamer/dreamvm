@@ -94,9 +94,27 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   Running real tools then yields the exact map of what's still missing.
 >   Extends the CB-4a flag enumeration; this is the systematic
 >   gap-discovery discipline.
-> The shared dispatch-perf wall (tools boot but feel slow) is a SEPARATE,
-> DEFERRED concern -- see `# Performance (Gate-2) -- DEFERRED`; do NOT
-> couple the functional drop-in work to it.
+ - **CB-4u dev-tool USABILITY FLOOR (NOT deferred -- rides with this
+>   priority).** A compat binary that OOMs or hangs does not "work on
+>   PATH". Distinguish two perf concerns: the Gate-2 *ratio* (within 1.5x
+>   of C BEAM) is deferred polish; the *usability floor* (boot completes
+>   in tolerable time + memory) is a functional prerequisite of the
+>   drop-in goal and is NOT deferred. Known offenders (RE-MEASURE on
+>   current main -- numbers are last-known, much landed since): Elixir/iex
+>   boot OOM-aborts under a 3 GB cap (**likely a memory BUG -- leak /
+>   non-reclamation / footprint in the module-load path -- triage it;
+>   independent of the dispatch ratio**); rebar3 `version` ~12s + dialyzer
+>   erts-PLT ~6min (the genuine per-instruction cliff, BUT a chunk of
+>   absolute boot cost is addressable by SUBSTRATE levers that are not the
+>   ratio work: eager-load stdlib (Chain C), a caching/faster loader for
+>   the re-parsed `erl_parse.beam` hot path). The irreducible "slower than
+>   OTP" remainder is acceptable for v0.6 dev use; full speed = the JIT
+>   (1.x). Goal: tools go from "barely runs / 12s" to "usable", NOT to
+>   "as fast as OTP".
+> The Gate-2 *ratio* / fib-microbench / make-it-as-fast-as-C-BEAM work is
+> the SEPARATE DEFERRED concern -- see `# Performance (Gate-2) --
+> DEFERRED`. Do NOT couple the functional drop-in work to the ratio; DO
+> treat the usability floor (CB-4u) as part of it.
 
 ## Substrate / scheduler readiness
 
@@ -2164,6 +2182,15 @@ the Gate-2 perf residual is reframed and de-prioritised behind the
 functional-parity (`# v0.6-IN`) work. This section is the backlog's single
 pointer-home for it; the detailed analysis + path-to-parity live in the
 OWNER crate docs. Do NOT pull these ahead of parity.
+
+> **SCOPE of "deferred": the RATIO, not usability.** What is deferred is
+> *competitiveness* -- being within 1.5x of C BEAM / making the dev tools
+> as FAST as OTP / the fib microbench. What is NOT deferred is the dev-tool
+> *usability floor* (boot completes in tolerable time + memory, no OOM, no
+> hang) -- that is a functional prerequisite of the drop-in compat-binary
+> priority and rides with it (see CB-4u in the v0.6-IN TOP-PRIORITY note).
+> A tool that OOMs is a bug to fix now; a tool that merely runs slower than
+> OTP is the deferred ratio.
 
 **Reframed bar (ADR 0018):** gate on application workloads + the compute
 mix under realistic parallel load, NOT pure-dispatch microbenches.
