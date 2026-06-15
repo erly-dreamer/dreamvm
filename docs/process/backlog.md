@@ -2120,48 +2120,84 @@ MapOpts has no `list` marker). Verified live (2026-06-15, real
     the n1 pid, `global:registered_names()` -> `[myglobal]`,
     `converged=true`). DREAM must match this.
 
-GAP FILED (BLOCKS the convergence PROOF -- runtime crates, not
-acceptance-harness-owned, so filed not fixed) -- **repeated inbound
-dist RPC wedges the kernel processes and SEGFAULTS the daemon.** With
-the nodeup fix in place I could NOT drive `register_name`/`sync`/
-`whereis_name` across the live cluster to prove registry convergence,
-because the dist request/reply path on the daemon is unstable under
-repeated short-lived inbound connections from a hidden control node:
-  - Repro (deterministic): boot 2 DREAM daemons (OTP ebins,
-    `start_apps=["kernel","stdlib"]`, shared embedded EPMD). From an
-    OTP 29 `escript` hidden control node, connect and issue several
-    `rpc:call`/`erpc:call` (or repeated `dreamvm-cli cluster
-    app-status`). The FIRST one or two calls succeed
-    (`erlang:whereis`, one `app-status kernel` -> `running`); then
-    calls start returning `{badrpc,timeout}` / `{erpc,timeout}` /
-    `dist channel went down before ... completed` intermittently, and
-    within a few rounds the EPMD-hosting daemon dies with
-    `Segmentation fault (core dumped)`.
-  - Correlated symptom: a STORM of
-    `dreamvm_sched::wedge: wedge-sentinel: process is Runnable but
-    not in run queue; producer flipped status without enqueueing --
-    auto-recovering` on the kernel pids 15/16/17/20
-    (`global_name_server` is 17) every time a new inbound peer
-    connects -- the wakeup-loss invariant the debug-only
-    `check_wedge_invariant` sentinel
-    (`dreamvm-sched/src/run_loop/drain.rs`,
-    `#[cfg(debug_assertions)]`) masks. In a RELEASE build the
-    sentinel is compiled out, so those wedged kernel procs would be
-    permanently lost (rpc would hang forever, not intermittently).
-  - Two distinct runtime defects, both in the dist+sched seam (NOT
-    `global`, NOT the nodeup fix): (1) the wakeup-loss on kernel
-    procs at each nodeup/inbound-connect (a real bug the sentinel
-    only papers over in debug); (2) the SIGSEGV under inbound-dist
-    churn (no Rust panic / backtrace -- a raw segfault, suspect the
-    accept/handshake path or the unsafe-arena GC under connection
-    churn). Owners: `dreamvm-sched` (wakeup-loss) + `dreamvm-node` /
-    `dreamvm-distribution` (accept/handshake) / `dreamvm` GC.
-  - Scope: this is the residual gate on PROVING `global` cluster-wide
-    name registration end-to-end. The nodeup-shape half (this
-    session's target) is DONE; convergence cannot be asserted on a
-    live cluster until the kernel-proc wedge + the segfault are
-    fixed. Also still needs `erlang:system_info(creation)` (filed
-    separately) for full global parity.
+RESOLVED -- **both dist+sched defects (the wakeup-loss wedge + the
+inbound-dist-churn SIGSEGV) are FIXED, regression-tested, and
+ASan-proven.** The two runtime defects that blocked the live `global`
+convergence proof were root-caused precisely and fixed in the producer
+crates (`dreamvm-sched` + `dreamvm-process`); neither was in
+`global`, the nodeup fix, or the accept/handshake path.
+
+  1. **Wakeup-loss wedge -- root cause + fix.** `run_one` drained
+     `pending_wakeups` ONCE, at the top of the slot, BEFORE the
+     inbound-event drains (`drain_dist_inbox` / `drain_host_ops` /
+     `drain_substrate_queries` / `drain_scheduler_inbox`). Those drains
+     are Category-B producers: they `deliver_external` / `push_signal`
+     and push the woken pid onto `pending_wakeups` but do NOT
+     `pool.wake` (the enqueue is the scheduler's job). So a process
+     woken by an inbound dist event this slot (e.g. `global_name_server`
+     on a nodeup / RegSend at each peer connect) stayed `Runnable` but
+     un-enqueued; if it was the only runnable process, `pool.dequeue`
+     returned `Drained` and the daemon parked, stranding it on
+     `pending_wakeups` until the idle safety-net timeout or the next
+     inbound event re-entered `run_one`. The debug-only
+     `check_wedge_invariant` sentinel recovered it (the storm); a
+     release build lost it silently. **Fix:** a SECOND
+     `drain_table_signal_wakeups()` after the inbound-event drains and
+     before `pool.dequeue`, so an inbound-event wakeup is enqueued the
+     same slot. Regression test
+     `dreamvm-sched/tests/wedge_sentinel.rs::inbound_dist_send_wakes_parked_process_without_wedge`
+     (a per-scheduler wedge-detection counter is the oracle: 0 across
+     the wake slot with the fix; the test fails -- count 1 -- with the
+     second drain removed). Sentinel stays debug-only as
+     defense-in-depth.
+
+  2. **Inbound-dist-churn SIGSEGV -- ASan root cause + fix.** A
+     `RemotePid ! Msg` (and `exit/2` / `spawn_request` to a remote
+     target) parks the payload on a table-global `pending_dist_*` queue,
+     which the daemon loop ETF-encodes AFTER the BEAM slot returns --
+     and possibly after the sending process has EXITED. Under the
+     `unsafe-arena` copying collector the payload was built in the
+     sender's young `Region`, so it dangled the moment the sender GC'd
+     or exited; the daemon then encoded freed memory. ASan pinned it
+     exactly: `heap-use-after-free` -- the parked `msg` read after
+     `Slab::drop` (`dreamvm-term/src/arena_kernel.rs`) freed the young
+     region's 64KiB slab. **Fix (two complementary mechanisms):**
+     (a) detach the payload off-heap at the park site
+     (`dreamvm-process::detach_remote_msg`, applied in `deliver_send`'s
+     three remote arms + the link-exit reason at `exit_process`), so it
+     survives the producing process's heap drop -- mirroring the
+     local-send escape (`push_with_token` copies into the receiver's
+     arena) and the message/ETS/exception escape boundaries; and
+     (b) root the table-global queues across the slot-boundary +
+     hibernate GC (`ProcessTable::pending_dist_term_roots_mut` +
+     `get_mut_with_pending_dist_roots`, folded into the `dreamvm-sched`
+     rootset), covering the across-GC-while-alive case for the two
+     queues whose payloads are parked from a sibling-owned crate
+     (`pending_dist_exits` / `pending_dist_spawn_requests` in
+     `dreamvm-bif-erlang`). Both compose; rooting alone is insufficient
+     (exit drops the heap regardless). Deterministic in-process
+     regression: `dreamvm-sched/tests/dist_send_gc_rootset.rs` (sends
+     `[42]` to a remote pid, forces a GC via `erlang:garbage_collect/0`,
+     asserts the parked term survives) -- it SIGSEGV'd / ASan-flagged
+     before the fix, passes + ASan-clean after.
+
+  Proof: `dreamvm-process` + `dreamvm-sched` + `dreamvm-distribution` +
+  `dreamvm-node` + `dreamvm-gc` + `dreamvm-term` suites green both
+  default and `--features unsafe-arena`; ASan-clean on the changed
+  paths under `unsafe-arena`; R5b + R6 distributed-app differential
+  (vs C BEAM, real 2-daemon clusters) GREEN; `just gate` exit 0.
+
+  HARDENING FOLLOW-ON (sibling-owned, not memory-unsafe given the
+  rootset coverage above): the `pending_dist_exits` / `spawn_requests`
+  park sites in `dreamvm-bif-erlang` (`process.rs` ~2634 / ~6323) could
+  ALSO `detach_remote_msg` their payloads at park time for symmetry with
+  `deliver_send`. The GC rootset already keeps them alive across a GC
+  while the caller is alive (the caller does not exit in the same slot
+  for either path -- `exit/2` returns `true`, `spawn_request` blocks on
+  receive), so this is defense-in-depth, not a live UAF.
+
+REMAINING for full `global` convergence parity (unchanged, separate):
+`erlang:system_info(creation)` (filed separately).
 
 GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
 ping|nodes|status` ignore the EPMD address.** Only `cluster

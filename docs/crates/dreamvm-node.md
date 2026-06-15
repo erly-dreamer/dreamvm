@@ -77,7 +77,15 @@ peer-disconnect direction (`nodedown_fanout`) lives here for the same reason.
 - `DreamNode::send(to, msg, from)` -- outbound SEND to a remote PID via the
   pool. Returns `NoConnection` for an unreachable peer; the `!` BIF adapter
   absorbs that and returns the message (OTP fire-and-forget), while RPC-style
-  callers can observe it.
+  callers can observe it. The `msg` it ETF-encodes here was parked on
+  `ProcessTable::pending_dist_sends` during a BEAM slot and drained by the
+  daemon loop only after that slot returned; under the `unsafe-arena` flip that
+  parked term is detached off-heap at the park site + rooted across the
+  slot-boundary GC (`dreamvm-process` `detach_remote_msg` +
+  `dreamvm-sched` `pending_dist_term_roots_mut`), so by the time `send` reads it
+  here it is never a reclaimed arena cell. Without that discipline a GC or the
+  sending process's exit between park and this encode was a use-after-free that
+  SIGSEGV'd the daemon under inbound dist-RPC churn (backlog §7).
 - `DreamNode::poll_all(dist_inbox)` -- drive the receive loop on all peer
   connections; pushes dist events into the `DistInboxSender` rather than
   directly routing into a `&mut ProcessTable`. The scheduler drains the inbox

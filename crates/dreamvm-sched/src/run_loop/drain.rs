@@ -27,6 +27,17 @@ use super::helpers::{
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
 impl Scheduler {
+    /// Total wedge-sentinel detections on THIS scheduler (debug builds only).
+    ///
+    /// A nonzero value means some producer flipped a process `Runnable` without
+    /// enqueueing it and the sentinel had to recover it. A correct slot leaves
+    /// this unchanged. Used by the wakeup-loss-wedge regression test; the
+    /// sentinel and this counter are both `#[cfg(debug_assertions)]`.
+    #[cfg(debug_assertions)]
+    pub fn wedge_detection_count(&self) -> u64 {
+        self.wedge_detections
+    }
+
     /// Drain pending wakeups from `ProcessTable` into the run pool.
     ///
     /// Drains `ProcessTable::pending_wakeups` and re-enqueues any process that
@@ -211,6 +222,15 @@ impl Scheduler {
             })
             .cloned()
             .collect();
+
+        // Record detections so a regression test can assert the invariant held
+        // (0 wedges) on a real wake path without scraping `tracing` output. This
+        // is the oracle for the wakeup-loss-wedge fix (backlog §7): the
+        // second-wakeup-drain in `run_one` must enqueue an inbound-dist-event
+        // wakeup BEFORE this sentinel runs, so a correct slot leaves this count
+        // unchanged. Per-scheduler (not process-global) so parallel test
+        // binaries do not cross-contaminate. Debug-only, like the sentinel.
+        self.wedge_detections = self.wedge_detections.saturating_add(wedged.len() as u64);
 
         for pid in wedged {
             tracing::warn!(

@@ -89,7 +89,14 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   `DistEvent::{RegExit, AliasExit, DemonitorPName}` variants + the name-target
   noproc reply naming the watched name (see the ALTACT_SIG_SEND and MONITOR_P
   entries below).
-- Outgoing control message encode: SEND, REG_SEND.
+- Outgoing control message encode: SEND, REG_SEND. The DREAM `Term` handed to
+  `dream_to_etf` for an outbound SEND/REG_SEND/EXIT/SPAWN_REQUEST was parked on
+  one of `ProcessTable`'s `pending_dist_*` queues during a BEAM slot and encoded
+  by the daemon loop only afterward; under the `unsafe-arena` flip that term is
+  detached off-heap + GC-rooted by the producer crates (`dreamvm-process` /
+  `dreamvm-sched`, backlog §7) so the encode never reads a reclaimed arena cell
+  (the dist-churn SIGSEGV). The encode path here is unchanged; the lifetime
+  guarantee is upstream of the wire layer.
 - `seq_trace` cross-node token propagation (observability O6): when a local
   process with an active `seq_trace` token sends to a remote pid / registered
   name, the token rides the dist wire as the trailing 5-tuple `{Flags, Label,

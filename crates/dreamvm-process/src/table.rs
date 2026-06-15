@@ -342,6 +342,41 @@ pub enum SendError {
 /// shape, destination node (vs local) for pid targets, and the caller's
 /// pid -- enough to diagnose whether a remote send is routing through the
 /// dist queue.
+/// Detach a message bound for a REMOTE peer off the sending process's heap.
+///
+/// A `RemotePid ! Msg` (and the `{Name,Node}` / alias-ref variants) parks `Msg`
+/// on the table-global `pending_dist_sends` queue, which the daemon loop drains
+/// and ETF-encodes AFTER the sending process's slot returns -- and possibly
+/// after that process has EXITED (its heap dropped). Under the `unsafe-arena`
+/// copying collector `Msg` was built in the sender's young `Region`, so it would
+/// dangle into a bulk-reclaimed slab the moment the sender GCs or exits, and the
+/// daemon would encode freed memory -- the GAP-9-class use-after-free that
+/// segfaults the EPMD-hosting daemon under inbound dist-RPC churn.
+///
+/// Copying into the heap-independent off-heap `Box`-RAII form here makes the
+/// parked message survive detached from any process arena, exactly as
+/// `Process::push_with_token` copies a LOCAL message into the receiver's arena
+/// and as the message / ETS / exception escape boundaries already do (C4 design
+/// section 3 / 9.10 gap 2). The scheduler ALSO roots `pending_dist_sends` across
+/// the slot-boundary GC (`pending_dist_term_roots_mut`), but rooting alone is
+/// insufficient: the GC rewrites the parked term to its promoted old-gen
+/// address, and the process exit then drops the OLD region too -- the off-heap
+/// detach is what lets the message outlive the producing process entirely.
+///
+/// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a deep copy
+/// of an already-heap-independent term: correct and behaviour-identical.
+#[inline]
+fn detach_remote_msg(msg: Term) -> Term {
+    #[cfg(feature = "unsafe-arena")]
+    {
+        msg.copy_into(&mut dreamvm_term::Arena::off_heap())
+    }
+    #[cfg(not(feature = "unsafe-arena"))]
+    {
+        msg
+    }
+}
+
 fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
     if !tracing::enabled!(target: "dreamvm_process::send", tracing::Level::TRACE) {
         return;
@@ -426,6 +461,21 @@ pub struct PendingDistSend {
     /// Already updated via `SeqTraceToken::update_serial_for_send` before
     /// being stored here (the same update applied to local sends).
     pub trace_token: Option<SeqTraceToken>,
+}
+
+impl PendingDistSend {
+    /// C4 copying-collector flip: the message term as a mutable GC root.
+    ///
+    /// `bif_send`/`bif_send_3` build `msg` inside the sending process's slot, so
+    /// under `unsafe-arena` its cons cells are arena-resident in that process's
+    /// young `Region`. The entry is parked here and drained by the daemon loop
+    /// AFTER the slot's boundary GC, so without rooting it the GC reclaims the
+    /// arena cells `msg` points to and the daemon then ETF-encodes a dangling
+    /// term -- the GAP-9-class use-after-free that segfaults under inbound dist
+    /// churn. Rooting it makes the GC trace + rewrite `msg` like any live term.
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        std::iter::once(&mut self.msg)
+    }
 }
 
 /// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
@@ -544,6 +594,18 @@ pub struct PendingDistExit {
     pub reason: Term,
 }
 
+impl PendingDistExit {
+    /// C4 copying-collector flip: the `reason` term as a mutable GC root.
+    ///
+    /// `erlang:exit/2` builds `reason` inside its slot (arena-resident under
+    /// `unsafe-arena`); the entry is drained by the daemon loop after the
+    /// boundary GC. Root it so the GC does not reclaim the arena cells it
+    /// points to (the GAP-9-class dist-churn UAF). See [`PendingDistSend`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        std::iter::once(&mut self.reason)
+    }
+}
+
 /// One pending reverse `DOP_EXIT` (link-death) to every remote node that
 /// linked to a now-dead local process.
 ///
@@ -574,6 +636,18 @@ pub struct PendingDistLinkExit {
     pub pid: ErlPid,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
     pub reason: Term,
+}
+
+impl PendingDistLinkExit {
+    /// C4 copying-collector flip: the `reason` term as a mutable GC root.
+    ///
+    /// Parked by `exit_process` when a dying local process has remote links;
+    /// drained by the daemon loop after the boundary GC. The reason term can be
+    /// arena-resident (the dying process's slot built it), so root it to avoid
+    /// the GAP-9-class dist-churn UAF. See [`PendingDistSend`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        std::iter::once(&mut self.reason)
+    }
 }
 
 /// One pending outbound `DOP_UNLINK_ID` to a remote pid.
@@ -669,6 +743,19 @@ pub struct PendingDistSpawnRequest {
     /// `{spawn_reply, Ref, ok, Pid}` once the remote side replies. This ref
     /// is generated by the BIF before queuing.
     pub request_ref: ErlRef,
+}
+
+impl PendingDistSpawnRequest {
+    /// C4 copying-collector flip: the `args` list term as a mutable GC root.
+    ///
+    /// `erts_internal:dist_spawn_request/4` builds `args` inside its slot
+    /// (arena-resident under `unsafe-arena`); drained by the daemon loop after
+    /// the boundary GC. Root it so the GC does not reclaim the arena cells the
+    /// arg-list spine points to (the GAP-9-class dist-churn UAF). See
+    /// [`PendingDistSend`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        std::iter::once(&mut self.args)
+    }
 }
 
 /// The process registry for a single DREAM node.
@@ -1105,6 +1192,95 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_sends)
     }
 
+    /// C4 copying-collector flip: every `Term` parked in the table-global
+    /// outbound-dist queues, as mutable GC roots.
+    ///
+    /// These queues hold terms a BIF built INSIDE a process slot (so, under
+    /// `unsafe-arena`, arena-resident in that process's young `Region`) and that
+    /// the daemon loop drains AFTER the slot's boundary GC. Without rooting them
+    /// the GC reclaims the arena cells they point to and the daemon then
+    /// ETF-encodes a dangling term -- the GAP-9-class use-after-free that
+    /// segfaults under inbound dist churn (a remote send / exit / spawn while
+    /// the sending process keeps allocating across slots). The scheduler folds
+    /// this into the slot-boundary rootset alongside `pending_apply_fun` /
+    /// `pending_pdict_writes` (the other park-across-a-GC term holders).
+    ///
+    /// Cheap when empty (the common no-dist case): four `Vec::iter_mut` over
+    /// empty Vecs yields nothing, so the rootset is unchanged. A term that does
+    /// not point into the collecting process's from-space is a scan-in-place
+    /// no-op in the Cheney pass, so rooting the whole table-global set on every
+    /// process's GC is correct, not just the sending process's.
+    ///
+    /// OTP roots in-transit signal payloads + NIF/BIF trap state the same way
+    /// (`erl_gc.c::setup_rootset`); these queues are DREAM's layer-7/8 split of
+    /// "a signal payload built but not yet handed to the transport."
+    pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        self.pending_dist_sends
+            .iter_mut()
+            .flat_map(PendingDistSend::term_roots_mut)
+            .chain(
+                self.pending_dist_exits
+                    .iter_mut()
+                    .flat_map(PendingDistExit::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_link_exits
+                    .iter_mut()
+                    .flat_map(PendingDistLinkExit::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_spawn_requests
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnRequest::term_roots_mut),
+            )
+    }
+
+    /// Split-borrow the collecting process AND the table-global outbound-dist
+    /// term roots in one call, for the slot-boundary GC.
+    ///
+    /// The scheduler holds `&mut Process` (from `get_mut`) for the duration of
+    /// the rootset build, which exclusively borrows the whole `ProcessTable` and
+    /// so blocks a second `self.table.pending_dist_term_roots_mut()` call. This
+    /// method reaches the `processes` map and the four `pending_dist_*` Vecs as
+    /// DISJOINT struct fields, so both `&mut` borrows co-exist -- the same
+    /// disjoint-field-borrow trick the scheduler uses across `self.pool` /
+    /// `self.table`. Returns the process (if present) and an iterator over every
+    /// parked-dist `Term` as a `&mut` GC root. See
+    /// [`Self::pending_dist_term_roots_mut`] for why these must be rooted.
+    pub fn get_mut_with_pending_dist_roots(
+        &mut self,
+        pid: &ErlPid,
+    ) -> (Option<&mut Process>, Vec<&mut Term>) {
+        let proc = self.processes.get_mut(pid);
+        // Collect into a `Vec<&mut Term>` (a concrete type with one clear
+        // lifetime) rather than returning an `impl Iterator`: the iterator
+        // adaptor over-captures the `&mut self` borrow under the Rust 2024
+        // capture rules, extending the table borrow to the caller's binding
+        // scope and colliding with later disjoint-field re-borrows. The Vec
+        // moves cleanly into the rootset and drops without that over-capture.
+        let dist_roots: Vec<&mut Term> = self
+            .pending_dist_sends
+            .iter_mut()
+            .flat_map(PendingDistSend::term_roots_mut)
+            .chain(
+                self.pending_dist_exits
+                    .iter_mut()
+                    .flat_map(PendingDistExit::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_link_exits
+                    .iter_mut()
+                    .flat_map(PendingDistLinkExit::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_spawn_requests
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnRequest::term_roots_mut),
+            )
+            .collect();
+        (proc, dist_roots)
+    }
+
     /// Drain accumulated `PendingDistMonitor` entries (analogous to
     /// `take_pending_dist_sends`). Called by the daemon's drive loop
     /// between BEAM batches; each drained entry is routed through
@@ -1279,7 +1455,7 @@ impl ProcessTable {
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::Pid(target),
                         from: caller.clone(),
-                        msg,
+                        msg: detach_remote_msg(msg),
                         trace_token: sender_token,
                     });
                     Ok(None)
@@ -1319,7 +1495,7 @@ impl ProcessTable {
                             node: node_idx.clone(),
                         },
                         from: caller.clone(),
-                        msg,
+                        msg: detach_remote_msg(msg),
                         trace_token: sender_token,
                     });
                 }
@@ -1367,7 +1543,7 @@ impl ProcessTable {
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::AliasRef { alias: inner },
                         from: caller.clone(),
-                        msg,
+                        msg: detach_remote_msg(msg),
                         trace_token: None,
                     });
                     return Ok(None);
@@ -2914,7 +3090,12 @@ impl ProcessTable {
         // C BEAM walking the link set on every exit.
         self.pending_dist_link_exits.push(PendingDistLinkExit {
             pid: pid.clone(),
-            reason: reason.term_clone(&self.atom_table),
+            // Detach off-heap: this runs at process exit, which drops the dying
+            // process's heap; the daemon drains + encodes this reason AFTER, so a
+            // reason term still pointing into the (now-freed) heap would be a
+            // use-after-free under the flip (the dist-churn UAF class). See
+            // `detach_remote_msg`.
+            reason: detach_remote_msg(reason.term_clone(&self.atom_table)),
         });
 
         // Deliver DOWN notifications to monitors-in observers via the signal

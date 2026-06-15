@@ -438,6 +438,16 @@ pub struct Scheduler {
     /// NOT a wall clock, just a slot tick, so the cooldown is deterministic.
     slot_clock: u64,
 
+    /// Debug-only count of wedge-sentinel detections on THIS scheduler (a
+    /// process found `Runnable` but absent from the run queue at the slot
+    /// boundary). A correct slot leaves it unchanged; the wakeup-loss-wedge
+    /// regression test asserts it stays 0 across an inbound-dist wake. Per
+    /// scheduler (not a process-global) so parallel test binaries that
+    /// deliberately inject a wedge do not cross-contaminate the count. The field
+    /// + the sentinel are both debug-only.
+    #[cfg(debug_assertions)]
+    wedge_detections: u64,
+
     /// Steal-on-idle state (multi-scheduler M2): the sibling run-queue stealers,
     /// the sibling inbox notifies, this scheduler's home index, and the
     /// round-robin probe cursor. `None` at N=1 (no sibling to steal from), so the
@@ -634,6 +644,8 @@ impl Scheduler {
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
             id: SchedulerId::FIRST,
             slot_clock: 0,
+            #[cfg(debug_assertions)]
+            wedge_detections: 0,
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
@@ -691,6 +703,8 @@ impl Scheduler {
             io: SchedulerIo::new(),
             id,
             slot_clock: 0,
+            #[cfg(debug_assertions)]
+            wedge_detections: 0,
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,

@@ -306,6 +306,43 @@ impl Scheduler {
         // send self-routes on the fast path) and this is byte-identical.
         self.drain_scheduler_inbox();
 
+        // Second wakeup drain -- the wedge fix (backlog §7, "wakeup-loss wedge").
+        //
+        // The `drain_table_signal_wakeups()` at the top of this slot (above
+        // `expire_timers`) ran BEFORE the inbound-event drains just above
+        // (`drain_dist_inbox`, `drain_host_ops`, `drain_substrate_queries`,
+        // `drain_scheduler_inbox`). Those drains are Category-B producers: they
+        // push a signal / mailbox message and a pid onto
+        // `ProcessTable::pending_wakeups` (flipping the target `Waiting ->
+        // Runnable` via `deliver_external`, or leaving it `Waiting` for a
+        // signal), but they do NOT call `pool.wake` themselves -- they cannot,
+        // because the enqueue is the scheduler's job (`drain_table_signal_wakeups`
+        // owns the `&mut self.pool` enqueue + the priority sync). So any wakeup an
+        // inbound dist/host/cross-sched event produced this slot would otherwise
+        // sit in `pending_wakeups` un-enqueued until the NEXT slot's top-of-loop
+        // drain -- and if those are the only runnable processes, `pool.dequeue`
+        // below returns `Drained` and the daemon parks, stranding the woken
+        // process (e.g. `global_name_server` waking on a nodeup/RegSend at each
+        // inbound peer connect) on the `pending_wakeups` Vec until the idle
+        // safety-net timeout or the next inbound event happens to re-enter
+        // run_one. In a release build (no wedge sentinel) that is the silent
+        // wakeup loss the backlog filed; in debug it surfaced as the
+        // `check_wedge_invariant` storm.
+        //
+        // Draining a SECOND time here -- after every inbound-event producer and
+        // before `pool.dequeue` -- enqueues those wakeups in the SAME slot, so a
+        // process woken by an inbound event is on the run queue before the
+        // Drained check, exactly like the top-of-slot timer / async-io / trap
+        // wakeups already are. At N=1 with no inbound traffic the inbox drains
+        // pushed nothing, so `pending_wakeups` is empty and this is a single
+        // `take_pending_wakeups()` on an empty Vec -- byte-identical.
+        //
+        // OTP analogue: `erts_proc_notify_new_sig` enqueues the receiver onto its
+        // run queue atomically with the signal append; DREAM defers the enqueue
+        // to this drain, so the drain must run after the last signal-append of the
+        // slot, not before it.
+        self.drain_table_signal_wakeups();
+
         // Periodic push-rebalance trigger (multi-scheduler M5). On the balance
         // cadence (every REBALANCE_INTERVAL_SLOTS of this scheduler's slots), an
         // over-full scheduler pushes its lower-priority tail toward its shortest
@@ -1440,7 +1477,14 @@ impl Scheduler {
                 .get(&erl_pid)
                 .map(|p| p.mailbox.len())
                 .unwrap_or(0);
-            let roots_len: usize = interp_roots_len + mailbox_roots_len;
+            // Table-global outbound-dist queue terms parked across this GC (the
+            // dist-churn UAF fix). Counted so `with_capacity` and the `will_gc`
+            // young-fullness prediction stay exact -- under the flip-OFF
+            // snapshot model these roots are pushed into the young gen like every
+            // other root, so the post-push occupancy `will_gc` mirrors must
+            // include them.
+            let pending_dist_roots_len: usize = self.table.pending_dist_term_roots_mut().count();
+            let roots_len: usize = interp_roots_len + mailbox_roots_len + pending_dist_roots_len;
 
             // Chain B trace + system_monitor hooks both need state from inside
             // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -1533,7 +1577,16 @@ impl Scheduler {
             // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
             // with no value snapshot (C4 S0).
             let interp_task = self.pool.get_task_mut(&erl_pid);
-            if let (Some(proc), Some(task)) = (self.table.get_mut(&erl_pid), interp_task) {
+            // Split-borrow the collecting process AND the table-global
+            // outbound-dist term roots (the dist-churn UAF fix): `proc` and
+            // `pending_dist_roots` reach DISJOINT `ProcessTable` fields, so both
+            // `&mut` borrows co-exist. `pending_dist_roots` is consumed into the
+            // rootset below; it borrows only the four `pending_dist_*` Vecs, not
+            // the `processes` map `proc` came from.
+            let (proc_opt, pending_dist_roots) =
+                self.table.get_mut_with_pending_dist_roots(&erl_pid);
+            let mut pending_dist_roots = Some(pending_dist_roots);
+            if let (Some(proc), Some(task)) = (proc_opt, interp_task) {
                 // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
                 //
                 // `ProcessFlags::gc_requested` is set by those BIFs. It causes the
@@ -1650,6 +1703,22 @@ impl Scheduler {
                     for v in proc.io_opts.values_mut() {
                         roots.push(v);
                     }
+                    // Table-global outbound-dist queue terms (the dist-churn UAF
+                    // fix): a `!` / `exit/2` / `spawn_request` to a remote target
+                    // built its payload in THIS process's slot (arena-resident
+                    // under the flip) and parked it for the daemon loop, which
+                    // drains it only AFTER this boundary GC. Rooting it here makes
+                    // the Cheney pass trace + rewrite the payload so the daemon
+                    // never ETF-encodes a reclaimed cell. Empty in the no-dist
+                    // case (the iterator yields nothing). See
+                    // `ProcessTable::get_mut_with_pending_dist_roots`. Taken out
+                    // of the `Option` so the borrow it holds on the table's
+                    // `pending_dist_*` Vecs ends with the rootset (consumed into
+                    // `roots`), not at the enclosing block where it would extend
+                    // past the later pool/table re-borrows.
+                    if let Some(dist_roots) = pending_dist_roots.take() {
+                        roots.extend(dist_roots);
+                    }
 
                     // Push the root terms into young gen. This is the v0.2
                     // equivalent of BEAM's `test_heap` instruction pre-allocating
@@ -1716,6 +1785,11 @@ impl Scheduler {
                     }
                     should_gc
                 };
+                // The pending-dist roots were consumed into `roots` above (now
+                // dropped). Explicitly drop the (now-`None`) holder so the borrow
+                // it held on the table's `pending_dist_*` Vecs ends HERE, before
+                // the post-GC sections re-borrow `self.pool` / `self.table`.
+                drop(pending_dist_roots);
                 gc_elapsed = gc_start.elapsed();
                 gc_did_run = should_gc;
 
@@ -2263,13 +2337,14 @@ impl Scheduler {
                 // value-API is behaviour-identical, so we keep it there.
                 #[cfg(feature = "unsafe-arena")]
                 {
-                    let proc = self.table.get_mut(&erl_pid);
+                    let (proc, pending_dist_roots) =
+                        self.table.get_mut_with_pending_dist_roots(&erl_pid);
                     let task = self.pool.get_task_mut(&erl_pid);
                     if let (Some(proc), Some(task)) = (proc, task) {
                         let hook = ForceCloseResourceDropHook;
                         let x_end = task.interp.x_regs.len();
                         let mut roots = dreamvm_gc::Rootset::with_capacity(
-                            x_end + task.interp.y_stack.len() + 4,
+                            x_end + task.interp.y_stack.len() + pending_dist_roots.len() + 4,
                         );
                         roots.extend(task.interp.x_regs.iter_mut());
                         roots.extend(task.interp.y_stack.iter_mut());
@@ -2279,6 +2354,11 @@ impl Scheduler {
                         }
                         roots.push(&mut task.interp.caught_stacktrace);
                         roots.extend(proc.mailbox.roots_mut());
+                        // Dist-churn UAF fix: root the table-global outbound-dist
+                        // terms across the hibernate full-sweep too (a process can
+                        // `! RemotePid` then `hibernate`). Same rationale as the
+                        // slot-boundary GC above.
+                        roots.extend(pending_dist_roots);
                         // K3 residual: hibernate full-sweep charges reductions.
                         // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1100-1101`)
                         // calls `BUMP_REDS(p, gc_cost(final_size, final_size))`.

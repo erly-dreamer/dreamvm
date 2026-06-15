@@ -122,6 +122,43 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   two-table unit test (`dreamvm-process`). R6 installs the outbox across N
   threads + wires stealing. See ADR 0014 /
   `docs/design/multi-scheduler-runtime.md` (R2).
+- Slot-boundary wakeup discipline (the wakeup-loss-wedge fix, backlog §7).
+  `run_one` drains `ProcessTable::pending_wakeups` TWICE in its prologue: once
+  after `expire_timers` (for timer wakeups, which also carry a resume-IP the
+  drain consumes), and a SECOND time after every inbound-event drain
+  (`drain_dist_inbox` / `drain_host_ops` / `drain_substrate_queries` /
+  `drain_scheduler_inbox`) and before `pool.dequeue`. Those inbound drains are
+  Category-B producers -- they `deliver_external` / `push_signal` + push the
+  target onto `pending_wakeups` but do NOT call `pool.wake` (the enqueue is the
+  scheduler's job). Without the second drain a process woken by an inbound dist
+  event (e.g. `global_name_server` on a nodeup / RegSend at each peer connect)
+  sat `Runnable` but un-enqueued until the NEXT slot's first drain; if it was
+  the only runnable process, `pool.dequeue` returned `Drained` and the daemon
+  parked, stranding it on `pending_wakeups` until the idle safety-net timeout --
+  the silent wakeup loss a release build cannot detect (the debug-only
+  `check_wedge_invariant` sentinel only papered over it). The sentinel stays
+  debug-only as defense-in-depth; the real fix is not losing the wakeup. At N=1
+  with no inbound traffic the second drain is a `take` of an empty Vec --
+  byte-identical.
+- Slot-boundary GC roots the table-global outbound-dist queues (the dist-churn
+  SIGSEGV fix, backlog §7). The rootset folds in
+  `ProcessTable::pending_dist_term_roots_mut()` (the `msg` / `reason` / `args`
+  terms parked on `pending_dist_sends` / `pending_dist_exits` /
+  `pending_dist_link_exits` / `pending_dist_spawn_requests`) alongside
+  `pending_apply_fun` / `pending_pdict_writes`. A `RemotePid ! Msg` (etc.)
+  builds its payload in the sending process's slot -- arena-resident under the
+  flip -- and parks it for the daemon loop, which ETF-encodes it AFTER the
+  slot's boundary GC. Without rooting, the GC reclaimed the payload's arena
+  cells and the daemon encoded freed memory (an ASan-confirmed
+  heap-use-after-free: `Slab::drop` frees, the daemon reads). `ProcessTable`
+  ALSO detaches the payload off-heap at the park site (`detach_remote_msg`, +
+  the link-exit reason at `exit_process`), so the term survives the producing
+  process's EXIT (which drops its heap, including the old gen the GC promoted
+  into). Both mechanisms compose; rooting alone is insufficient because exit
+  drops the heap regardless of rooting. Cheap when no dist traffic is parked
+  (empty iterators), and the off-heap detach mirrors the local-send escape
+  (`Process::push_with_token` copies into the receiver's arena) and the
+  message / ETS / exception escape boundaries (C4 design section 3).
 - Work-stealing run-queue backing (multi-scheduler R3): `PriorityQueue`'s
   per-priority-level backing swaps from `VecDeque` to
   `crossbeam_deque::Worker` (a Chase-Lev work-stealing deque). Each lane is a
