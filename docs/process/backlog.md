@@ -2663,8 +2663,29 @@ C BEAM and run both ways:
   CT now passes the append_element apply-tuple build and reaches
   `init_per_suite` execution -- the blocker moved one step downstream to
   B-CT-IOFMT.
-- **B-CT-IOFMT (NEW 2026-06-15, slot-3 -- the SOLE remaining CT gate;
-  crate: `dreamvm-bif-erlang`, sibling-owned).** `io:format/3` to an
+- **B-CT-IOFMT (RESOLVED 2026-06-15, slot-1; crate:
+  `dreamvm-bif-erlang`).** `io:format/{2,3}` + `io:fwrite/{2,3}` to an
+  io-server (pid) device now forward the OTP function-form io_request
+  `{put_chars, unicode, io_lib, format|fwrite, [Format, Args]}` with
+  `Format`/`Args` UNEVALUATED (`io_format.rs::format_to_io_pid`), routed
+  from `format_and_write`'s `IoServer` arm and the explicit-pid arms of
+  `bif_io_format_3`/`bif_io_fwrite_3`. Local rendering is kept ONLY for
+  the `Stdout`/`Stderr`/`PrimFileFd` fast paths. The deep-iolist Format
+  (`["$tc_html", Fmt0]`) no longer badargs BIF-side -- it reaches the io
+  server intact. OTP refs verified against source: `lib/stdlib/src/io.erl`
+  io_request clauses `{format,F,A} -> bc_req(Pid,
+  {put_chars,unicode,io_lib,format,[F,A]},false)` (io.erl:1752-1753),
+  `{fwrite,F,A}` (io.erl:1754-1755), `bc_req/3` returns the request
+  unchanged for a modern io_server (io.erl:1734-1738);
+  `lib/common_test/src/test_server_gl.erl:307` matches the 5-tuple and
+  strips `["$tc_html",Format0]`. Failing-first proven (reverting the
+  routing fails the function-form + deep-iolist + gl_routing tests).
+  Coverage: `io_format.rs` `pid_device_routing_tests`
+  (`io_format_3_to_pid_device_sends_function_form_unevaluated`,
+  `io_format_3_to_pid_device_deep_iolist_format_does_not_badarg`,
+  `io_fwrite_3_to_pid_device_sends_fwrite_function_form`) + updated
+  `gl_routing_tests`. The original analysis follows.
+  `io:format/3` to an
   io-server (group-leader pid) device diverges from OTP: DREAM **renders
   the format string locally** (`io_format.rs::format_and_write` ->
   `format_to_string`) for ALL devices and sends the **rendered** 3-tuple
@@ -2737,16 +2758,15 @@ run as live host pids), so the log-write substrate is **verified ready**
 by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-IOFMT** (DOMINANT, the SOLE remaining CT blocker) --
-   `io:format/3` to an io-server (pid) device must send OTP's function-form
-   io_request `{put_chars, unicode, io_lib, format, [Fmt, Args]}` (defer
-   formatting to the io server) instead of rendering locally and sending
-   the rendered `{put_chars, unicode, Binary}`. `ct_logs:tc_io_format/3`
-   sends the deep iolist `["$tc_html", Fmt0]` format string that DREAM's
-   local render rejects with `badarg`; `init_per_suite` fails -> all 4
-   cases auto-skip -> `{0,0,0,4,...}` vs `{2,2,{0,0}}`. `dreamvm-bif-erlang`
-   (sibling-owned). One BIF-protocol fix between DREAM and the
-   `{2,2,{0,0}}` tally.
+1. **B-CT-IOFMT** -- RESOLVED 2026-06-15 (slot-1). `io:format/{2,3}` +
+   `io:fwrite/{2,3}` to an io-server (pid) device now send OTP's
+   function-form io_request `{put_chars, unicode, io_lib, format|fwrite,
+   [Fmt, Args]}` (formatting deferred to the io server) instead of
+   rendering locally. The deep-iolist `["$tc_html", Fmt0]` Format reaches
+   the server unevaluated (no BIF-side badarg). `dreamvm-bif-erlang`. The
+   CT-side end-to-end re-verification of the `{2,2,{0,0}}` tally is owned
+   by the CT lane (this fix removes the BIF-protocol blocker; CT run is
+   not reachable from this crate's worktree).
 2. **B-CT-APPEND** -- RESOLVED + verified (`erlang:append_element/2`;
    CT now reaches `init_per_suite` execution). `dreamvm-bif-erlang`.
 3. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no

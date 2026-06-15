@@ -340,12 +340,31 @@ summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-3) -- B-CT-APPEND
 RESOLVED + verified; CT now reaches `init_per_suite` AND its body, but the
 FIRST `ct_logs:tc_io_format/3` `io:format(GL, ...)` raises `badarg`, so
 `init_per_suite` fails and all 4 cases auto-skip -> DREAM `{0,0,0,4,...}`
-vs C BEAM `{2,2,{0,0}}`. NEW SOLE blocker: B-CT-IOFMT (`io:format/3` to an
-io-server device must send OTP's function-form io request and defer
-formatting to the io server). See `backlog.md` §10.]**
+vs C BEAM `{2,2,{0,0}}`. B-CT-IOFMT RESOLVED 2026-06-15 (slot-1):
+`io:format/{2,3}` to an io-server device now sends OTP's function-form io
+request and defers formatting to the io server, so the deep-iolist Format
+no longer badargs BIF-side. The end-to-end CT-tally re-run is owned by the
+CT lane. See `backlog.md` §10.]**
 
-**RE-VERIFIED 2026-06-15 (slot-3) -- B-CT-APPEND CLOSED, B-CT-IOFMT IS THE
-NEW GATE.** With `erlang:append_element/2` landed, a real
+**B-CT-IOFMT RESOLVED 2026-06-15 (slot-1).** `dreamvm-bif-erlang`'s
+`io:format/{2,3}` + `io:fwrite/{2,3}` now forward the OTP function-form
+io_request `{put_chars, unicode, io_lib, format|fwrite, [Format, Args]}`
+with `Format`/`Args` UNEVALUATED to an io-server (pid) device, routed
+through `io_format.rs::format_to_io_pid`; local rendering is kept only for
+the `Stdout`/`Stderr`/`PrimFileFd` fast paths. The deep-iolist
+`["$tc_html", Format0]` Format reaches `test_server_gl:io_req/3` intact
+(no BIF-side `badarg`), where it strips `"$tc_html"` and applies
+`io_lib:format` itself. OTP refs verified against source: io.erl:1752-1755
+(format/fwrite -> function form), io.erl:1734-1738 (modern-io_server
+`bc_req` returns the request unchanged), test_server_gl.erl:307. Proven
+failing-first + green both flip states in `dreamvm-bif-erlang`. The
+end-to-end `{2,2,{0,0}}` CT-tally re-verification is owned by the CT lane
+(not reachable from the `dreamvm-bif-erlang` worktree); this fix removes
+the last BIF-protocol blocker between `dream ct_run` and that tally. The
+historical analysis follows.
+
+**RE-VERIFIED 2026-06-15 (slot-3) -- B-CT-APPEND CLOSED, B-CT-IOFMT WAS THE
+GATE (now RESOLVED, above).** With `erlang:append_element/2` landed, a real
 `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
 (the 2-pass/2-fail suite, OTP 29.0.1) now boots dist, writes the full log
 tree, AND reaches `test_server:run_test_case_apply/1` + `init_per_suite`.

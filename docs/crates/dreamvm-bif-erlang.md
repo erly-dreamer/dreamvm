@@ -906,6 +906,66 @@ the surface without grepping the registry.
   io_request-shape coverage in `io_format.rs`'s `pid_device_routing_tests`.
   Source: `src/io_format.rs`, `src/process.rs`.
 
+  **Superseded for `io:format`/`io:fwrite` by B-CT-IOFMT (below):** the
+  format/fwrite pid-device path now forwards the OTP **function form**
+  `{put_chars, unicode, io_lib, format|fwrite, [Format, Args]}` with
+  `Format`/`Args` UNEVALUATED -- it no longer renders BIF-side. The
+  `io:put_chars/{2,3}` and `io:write/2` paths still send the rendered
+  `{put_chars, unicode, Binary}` form (they carry literal chardata, no
+  format string).
+
+### B-CT-IOFMT: `io:format/2,3` to an io-server sends the unevaluated function form
+
+`io:format/2,3` and `io:fwrite/2,3` to an io-server device (a pid: a
+`file_io_server`, a custom group leader, or any io_protocol process) now
+forward the format string and args **unevaluated** as OTP's function-form
+io_request
+
+```
+{io_request, From, ReplyAs, {put_chars, unicode, io_lib, format, [Format, Args]}}
+```
+
+(`fwrite` forwards the `fwrite` function atom). The io-server applies
+`io_lib:Func(Format, Args)` itself. Previously DREAM rendered the format
+string LOCALLY via `format_to_string` for every device -- including
+io-server pids -- and sent the rendered `{put_chars, unicode, Binary}`.
+Two divergences from C BEAM:
+
+1. **Function form lost.** A custom io-server that pattern-matches the
+   5-tuple function form never saw the shape it relies on. CT's
+   `test_server_gl:io_req({put_chars,Enc,Mod,Func,[Format,Args]}, _, _)`
+   (`lib/common_test/src/test_server_gl.erl:307`) matches the unevaluated
+   `Format` to strip a magic `["$tc_html", Fmt]` sentinel and run
+   `io_lib:format` itself; the rendered binary never matched.
+2. **Deep-iolist Format badarg'd before the send.** `format_to_string`
+   walks the format as a flat charlist and rejects a deep iolist
+   (`["$tc_html", "x ~p~n"]`) with `badarg` -- so the request never went
+   out. This is exactly `ct_logs:tc_io_format/3`'s call shape: it badarg'd,
+   `init_per_suite` failed, and all CT cases auto-skipped
+   (`{0,0,0,4}` vs C BEAM `{2,2,{0,0}}`).
+
+The fix routes the IoServer / explicit-pid case through `format_to_io_pid`,
+which builds the function-form request and sends it via
+`send_io_request_to_pid` (unchanged reply/trap round-trip). The LOCAL
+render path is kept ONLY for the non-io-server devices DREAM
+short-circuits: `Stdout`, `Stderr`, and `PrimFileFd`. OTP source:
+`lib/stdlib/src/io.erl::io_request(Pid, {format,F,A}) ->
+bc_req(Pid, {put_chars,unicode,io_lib,format,[F,A]}, false)` (io.erl:1752)
+-- and the modern-io_server `bc_req/3` returns the request unchanged
+(io.erl:1738). The receiving `file_io_server.erl::io_request(
+{put_chars,Enc,Mod,Func,Args}, _)` (io.erl-side mirror at
+`lib/kernel/src/file_io_server.erl:352`) `apply`s `Mod:Func(Args)` to
+render. Failing-first proof: the deep-iolist test badarg'd and the
+function-form tests saw the rendered 3-tuple under the old code. Coverage:
+`io_format.rs` `pid_device_routing_tests`
+(`io_format_3_to_pid_device_sends_function_form_unevaluated`,
+`io_format_3_to_pid_device_deep_iolist_format_does_not_badarg`,
+`io_fwrite_3_to_pid_device_sends_fwrite_function_form`) and the updated
+`gl_routing_tests` (local + remote GL assert the 5-tuple); end-to-end
+through a real `file_io_server` by
+`crates/dreamvm/tests/io_format_to_file_device_probe.rs`. Source:
+`src/io_format.rs`.
+
 ### Audit round 2: per-suspender suspend-count semantics
 
 `erlang:suspend_process/1`, `erlang:resume_process/1`, and

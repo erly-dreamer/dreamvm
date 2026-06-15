@@ -281,31 +281,48 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
 
 /// Format and write to the given device.
 ///
-/// - Fast paths (`Stdout`, `Stderr`): write directly and return
-///   `Ok(BifReturn::Term(ok))`.
+/// - Fast paths (`Stdout`, `Stderr`, `PrimFileFd`): DREAM short-circuits the
+///   io_protocol and renders the format string LOCALLY via erly-io-lib, then
+///   writes the rendered bytes directly. These devices are not io_server pids;
+///   there is no process to forward an unevaluated request to.
 ///
-/// - GL path (`IoServer`): generate a unique ref, send the io_request to the
-///   GL with the ref as ReplyAs, register a reply-slot in the caller's process
-///   table entry, and return `Ok(BifReturn::Trap(future))`. The scheduler
-///   polls the future on every slot; it resolves once the GL sends
-///   `{io_reply, Ref, ok}` back to the caller, which fires the reply-slot via
-///   `ProcessTable::send_with_token`.
+/// - GL path (`IoServer`): an io_server process. The format string + args are
+///   forwarded **UNEVALUATED** as the OTP function-form io_request
+///   `{put_chars, unicode, io_lib, Func, [Format, Args]}` (see
+///   [`format_to_io_pid`]); the io_server renders. For a **local** GL the BIF
+///   traps for `{io_reply, Ref, ok}`; for a **remote** GL it is best-effort
+///   fire-and-forget. `Func` is `format` for `io:format`, `fwrite` for
+///   `io:fwrite`.
 ///
-///   For **remote** GLs: fall back to best-effort fire-and-forget (no trap),
-///   because the reply will arrive via the distribution layer on a different
-///   code path that cannot fire the local reply-slot.
-///
-/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- sends
-/// `{io_request, self(), MRef, Converted}` to the io_server then blocks in
-/// `receive {io_reply, MRef, Reply} -> Reply end`. DREAM replaces the
-/// `receive` with a `BifReturn::Trap` future polled by the scheduler
-/// (`Scheduler::resume_completed_traps`) using a noop waker.
+/// OTP source: `lib/stdlib/src/io.erl::request/3` (`is_pid` clause) ->
+/// `io_request(Pid, {format,F,A}) -> bc_req(Pid, {put_chars,unicode,io_lib,
+/// format,[F,A]}, false)` (io.erl:1752) -> `execute_request/3` sends
+/// `{io_request, self(), MRef, Req}` and blocks on `{io_reply, MRef, Reply}`.
+/// DREAM replaces the blocking `receive` with a `BifReturn::Trap` future polled
+/// by `Scheduler::resume_completed_traps` using a noop waker.
 fn format_and_write(
     device: Device,
+    func: &str,
     format: &Term,
     args: &Term,
     caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
 ) -> Result<BifReturn, Exception> {
+    // The IoServer path forwards Format/Args UNEVALUATED -- it must NOT render
+    // locally (rendering badargs on a deep-iolist Format and hides the function
+    // form a custom io_server pattern-matches). Handle it before the local
+    // render so a deep-iolist Format reaches the server intact.
+    if let Device::IoServer(gl_pid) = device {
+        let Some((caller, table)) = caller_pid_for_gl else {
+            // No table context -- should not occur in production (IoServer is
+            // only produced by resolve_gl_device which requires a table).
+            return Ok(BifReturn::Term(atom_ok()));
+        };
+        let gl_term = Term::pid(Pid::new(gl_pid));
+        return format_to_io_pid(caller, &gl_term, func, format, args, table);
+    }
+
+    // Non-io_server devices: DREAM short-circuits the protocol and renders
+    // locally.
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
@@ -328,122 +345,8 @@ fn format_and_write(
             dreamvm_bif_file::write_prim_file_fd(&fd_term, s.as_bytes())?;
             Ok(BifReturn::Term(atom_ok()))
         }
-        Device::IoServer(gl_pid) => {
-            let Some((caller, table)) = caller_pid_for_gl else {
-                // No table context -- should not occur in production (IoServer
-                // is only produced by resolve_gl_device which requires a table).
-                // Fall through to ok as a safe default.
-                return Ok(BifReturn::Term(atom_ok()));
-            };
-
-            let is_local_gl = gl_pid.node() == table.local_node();
-
-            if is_local_gl {
-                // Synchronous round-trip: generate a unique ref used as the
-                // ReplyAs tag. Register a reply-slot on the caller's process
-                // entry. The GL sends {io_reply, Ref, ok} which fires the slot
-                // via ProcessTable::send_with_token. The trap future resolves
-                // once the slot is filled.
-                //
-                // OTP: io.erl::execute_request/3 sends {io_request, self(),
-                // MRef, Converted} and waits for {io_reply, MRef, Reply}.
-                let (erl_ref, reply_as_term) = fresh_reply_ref(table);
-
-                let from_term = Term::pid(caller.clone());
-                let chars_term = Term::binary(s.into_bytes());
-                let inner = Term::tuple(vec![
-                    term_atom("put_chars"),
-                    term_atom("unicode"),
-                    chars_term,
-                ]);
-                let msg = Term::tuple(vec![
-                    term_atom("io_request"),
-                    from_term,
-                    reply_as_term,
-                    inner,
-                ]);
-
-                // Keep a clone for monitor registration; gl_pid is moved into
-                // gl_term below.
-                let gl_erl_pid = gl_pid.clone();
-
-                // Deliver to the local GL.
-                let gl_term = Term::pid(Pid::new(gl_pid));
-                let delivered = table
-                    .deliver_send(caller.inner(), &gl_term, msg, true)
-                    .ok()
-                    .and_then(|opt| opt)
-                    .is_some();
-
-                if !delivered {
-                    // GL is dead or unknown: no reply will ever arrive.
-                    // Return ok immediately (OTP's execute_request sends a DOWN
-                    // monitor and returns {error, terminated} in this case;
-                    // DREAM's resilience posture for a dead GL is to treat the
-                    // output as silently dropped and keep the caller unblocked).
-                    return Ok(BifReturn::Term(atom_ok()));
-                }
-
-                // Register the reply-slot keyed by the ref so that
-                // send_with_token can fire it when the reply arrives.
-                let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
-                if let Some(proc) = table.get_mut(caller.inner()) {
-                    proc.io_reply_waiters
-                        .insert(erl_ref.clone(), Arc::clone(&slot));
-                }
-
-                // Register a monitor on the GL using the same ref. When the GL
-                // dies before replying, drain_signals delivers Signal::Down with
-                // this ref_id. The Down arm detects the ref in io_reply_waiters,
-                // fills the slot with {error, terminated}, and resolves the trap
-                // future immediately -- preventing an unbounded accumulation of
-                // dead-GL slots on long-running callers.
-                //
-                // OTP source: lib/stdlib/src/io.erl::execute_request/3 --
-                // `Mref = erlang:monitor(process, Pid)` before the send, then
-                // `{'DOWN', Mref, _, _, _} -> {ErrorTag, terminated}` in the
-                // receive.
-                table.monitor(caller.inner(), &gl_erl_pid, erl_ref);
-
-                // Build the trap future. It polls the slot on each
-                // resume_completed_traps pass (noop-waker path). No tokio
-                // spawn is needed: the slot is filled by the scheduler's own
-                // message-delivery path, not by an async I/O driver.
-                let fut: Pin<
-                    Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-                > = Box::pin(IoReplyFuture { slot });
-
-                Ok(BifReturn::Trap(fut))
-            } else {
-                // Remote GL: best-effort fire-and-forget. The reply will
-                // arrive over the distribution channel and cannot fire a local
-                // reply-slot. OTP's execute_request/3 uses a fresh monitor ref
-                // as ReplyAs (`Mref = erlang:monitor(process, Pid);
-                // Pid ! {io_request, self(), Mref, Req}`). Generate a fresh ref
-                // here so a C BEAM peer that pattern-matches {io_reply, MRef, _}
-                // receives a correctly-tagged reply rather than one carrying the
-                // caller pid as the reply tag (which it cannot match).
-                //
-                // OTP source: lib/stdlib/src/io.erl::execute_request/3.
-                let (_erl_ref, reply_as_term) = fresh_reply_ref(table);
-                let from_term = Term::pid(caller.clone());
-                let chars_term = Term::binary(s.into_bytes());
-                let inner = Term::tuple(vec![
-                    term_atom("put_chars"),
-                    term_atom("unicode"),
-                    chars_term,
-                ]);
-                let msg = Term::tuple(vec![
-                    term_atom("io_request"),
-                    from_term,
-                    reply_as_term,
-                    inner,
-                ]);
-                let gl_term = Term::pid(Pid::new(gl_pid));
-                let _ = table.deliver_send(caller.inner(), &gl_term, msg, true);
-                Ok(BifReturn::Term(atom_ok()))
-            }
-        }
+        // Unreachable: IoServer handled above.
+        Device::IoServer(_) => unreachable!("IoServer handled before local render"),
     }
 }
 
@@ -633,36 +536,69 @@ fn send_io_request_to_pid(
     Ok(BifReturn::Trap(fut))
 }
 
-/// Render `Format`/`Args` to a string and forward it to an io_server `Pid`
-/// device as a `{put_chars, unicode, Binary}` io_request, trapping for the
-/// reply.
+/// Forward `Format`/`Args` to an io_server `Pid` device as the OTP
+/// function-form io_request `{put_chars, unicode, io_lib, Func, [Format, Args]}`,
+/// trapping for the reply.
+///
+/// `Func` is `format` for `io:format/{2,3}` and `fwrite` for `io:fwrite/{2,3}`,
+/// mirroring OTP's two `io_request/2` clauses. `io_lib:format/2` and
+/// `io_lib:fwrite/2` are identical, but DREAM forwards the exact function atom
+/// OTP would so a C BEAM peer (or a process pattern-matching the request) sees
+/// the byte-identical envelope.
 ///
 /// This is the path for a non-raw `file:open(File, [write])` device pid (a
 /// `file_io_server`), and for any other process that speaks the io_protocol.
 /// Without this routing the device pid fell into `Device::Stdout`, so
 /// `io:format/3` to an open file wrote to stdout and left the file empty.
 ///
+/// **Critical correctness point (B-CT-IOFMT):** `Format` and `Args` are
+/// forwarded **UNEVALUATED** -- DREAM does NOT render them locally. OTP's
+/// io_server applies `io_lib:Func(Format, Args)` itself. Rendering BIF-side
+/// (the prior behaviour) diverged from C BEAM in two ways:
+///   1. A custom io_server that pattern-matches the function form (e.g. CT's
+///      `test_server_gl:io_req/3` stripping a `["$tc_html", Fmt]` sentinel from
+///      the unevaluated `Format`) never saw the shape it relies on.
+///   2. `format_to_string` raised `badarg` on any deep-iolist `Format`
+///      (`["$tc_html", "x ~p~n"]`) BEFORE the send, so the request never went
+///      out at all -- `ct_logs:tc_io_format/3` badarg'd and aborted CT.
+///
+/// Forwarding unevaluated defers the deep-iolist flattening + formatting to the
+/// io_server, exactly as OTP does.
+///
 /// OTP source: `lib/stdlib/src/io.erl` --
 ///   `format(Io, Format, Args) -> o_request(format, [Io, Format, Args])`
 ///   `request(Pid, Request, ErrorTag) when is_pid(Pid) ->
 ///        execute_request(Pid, io_request(Pid, Request), ErrorTag)`
-///   `io_request(Pid, {format,Format,Args}) ->
+///   `io_request(Pid, {format,Format,Args}) ->                        (io.erl:1752)
 ///        bc_req(Pid, {put_chars,unicode,io_lib,format,[Format,Args]}, false)`
-/// For a new (non-bc) io_server, `io_request(Pid, {put_chars,Enc,Chars})`
-/// converts the rendered chardata to a binary and sends `{put_chars, Enc,
-/// Binary}`. DREAM renders `Format`/`Args` here (the format-string
-/// interpreter lives BIF-side), so it sends the already-rendered binary
-/// form directly. `file_io_server.erl::io_request({put_chars,Enc,Chars}, _)`
-/// (`lib/kernel/src/file_io_server.erl:341`) serves it against the open handle.
+///   `io_request(Pid, {fwrite,Format,Args}) ->                        (io.erl:1754)
+///        bc_req(Pid, {put_chars,unicode,io_lib,fwrite,[Format,Args]}, false)`
+/// For a modern io_server (`net_kernel:dflag_unicode_io(Pid)` true -- the common
+/// case), `bc_req/3` returns the request unchanged (`io.erl:1734-1738`), so the
+/// envelope sent is the 5-tuple function form verbatim. The CT consumer
+/// `test_server_gl:io_req({put_chars,Encoding,Mod,Func,[Format,Args]}, _, _)`
+/// (`lib/common_test/src/test_server_gl.erl:307`) matches exactly this shape.
 fn format_to_io_pid(
     caller: &Pid,
     io_pid_term: &Term,
+    func: &str,
     format: &Term,
     args: &Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    let s = format_to_string(format, args)?;
-    put_chars_to_io_pid(caller, io_pid_term, s.into_bytes(), table)
+    // Function-form io_request: {put_chars, unicode, io_lib, Func, [Format, Args]}.
+    // Format and Args are forwarded unevaluated -- the io_server renders them.
+    let format_args = Term::cons(format.clone(), Term::cons(args.clone(), Term::nil()));
+    let request = Term::tuple(vec![
+        term_atom("put_chars"),
+        term_atom("unicode"),
+        term_atom("io_lib"),
+        term_atom(func),
+        format_args,
+    ]);
+    // format/fwrite always return ok regardless of the io_server reply body,
+    // so use the discard-reply future (passthrough_reply = false).
+    send_io_request_to_pid(caller, io_pid_term, request, false, table)
 }
 
 /// Forward already-rendered IoData `bytes` to an io_server `Pid` device as a
@@ -721,7 +657,7 @@ pub fn bif_io_format_1(
     } else {
         None
     };
-    format_and_write(device, &format, &empty, caller_ctx)
+    format_and_write(device, "format", &format, &empty, caller_ctx)
 }
 
 /// `io:format/2` -- write Format with Args to the calling process's group
@@ -749,7 +685,7 @@ pub fn bif_io_format_2(
     } else {
         None
     };
-    format_and_write(device, &format, &args, caller_ctx)
+    format_and_write(device, "format", &format, &args, caller_ctx)
 }
 
 /// `io:format/3` -- write Format with Args to Device.
@@ -774,12 +710,14 @@ pub fn bif_io_format_3(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     // An explicit Pid device (e.g. a file_io_server returned by a non-raw
-    // file:open/2) speaks the io_protocol: forward the rendered output as an
-    // {io_request, From, ReplyAs, {put_chars, unicode, Binary}} and trap for
-    // the reply. Without this the device pid fell into Device::Stdout and the
-    // bytes went to stdout instead of the file.
+    // file:open/2) speaks the io_protocol: forward Format/Args UNEVALUATED as
+    // the function-form io_request {io_request, From, ReplyAs, {put_chars,
+    // unicode, io_lib, format, [Format, Args]}} and trap for the reply. The
+    // io_server renders -- matching OTP io.erl:1752 -- so a custom server (CT's
+    // test_server_gl) can pattern-match the unevaluated Format, and a
+    // deep-iolist Format never badargs BIF-side.
     if matches!(device.view(), ReprView::Pid(_)) {
-        return format_to_io_pid(caller, &device, &format, &args, table);
+        return format_to_io_pid(caller, &device, "format", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
@@ -788,7 +726,7 @@ pub fn bif_io_format_3(
     } else {
         None
     };
-    format_and_write(dev, &format, &args, caller_ctx)
+    format_and_write(dev, "format", &format, &args, caller_ctx)
 }
 
 /// `io:fwrite/1` -- alias for `io:format/1`.
@@ -814,7 +752,7 @@ pub fn bif_io_fwrite_1(
     } else {
         None
     };
-    format_and_write(device, &format, &empty, caller_ctx)
+    format_and_write(device, "fwrite", &format, &empty, caller_ctx)
 }
 
 /// `io:fwrite/2` -- alias for `io:format/2`.
@@ -838,7 +776,7 @@ pub fn bif_io_fwrite_2(
     } else {
         None
     };
-    format_and_write(device, &format, &args, caller_ctx)
+    format_and_write(device, "fwrite", &format, &args, caller_ctx)
 }
 
 /// `io:fwrite/3` -- alias for `io:format/3`.
@@ -856,9 +794,10 @@ pub fn bif_io_fwrite_3(
     args: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    // Pid device -> io_protocol round-trip (see bif_io_format_3).
+    // Pid device -> function-form io_protocol round-trip (see bif_io_format_3).
+    // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
     if matches!(device.view(), ReprView::Pid(_)) {
-        return format_to_io_pid(caller, &device, &format, &args, table);
+        return format_to_io_pid(caller, &device, "fwrite", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
@@ -867,7 +806,7 @@ pub fn bif_io_fwrite_3(
     } else {
         None
     };
-    format_and_write(dev, &format, &args, caller_ctx)
+    format_and_write(dev, "fwrite", &format, &args, caller_ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2495,7 +2434,9 @@ mod gl_routing_tests {
     #[test]
     fn format_1_custom_gl_sends_io_request_to_gl() {
         // Set a different process as the group leader. io:format/1 should:
-        // 1. Send {io_request, From, ReplyAs, {put_chars, unicode, Chars}} to GL.
+        // 1. Send the function-form io_request {io_request, From, ReplyAs,
+        //    {put_chars, unicode, io_lib, format, [Format, Args]}} to GL --
+        //    Format/Args forwarded UNEVALUATED (B-CT-IOFMT; io.erl:1752).
         // 2. Return BifReturn::Trap (parked waiting for {io_reply, ReplyAs, _}).
         //
         // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends
@@ -2524,7 +2465,9 @@ mod gl_routing_tests {
         let messages = peek_mailbox(&table, &gl);
         assert_eq!(messages.len(), 1, "GL should receive exactly one message");
 
-        // Verify shape: {io_request, CallerPid, ReplyAsRef, {put_chars, unicode, <<"hi">>}}.
+        // Verify shape: {io_request, CallerPid, ReplyAsRef,
+        //   {put_chars, unicode, io_lib, format, ["hi", []]}} -- function form,
+        //   Format/Args UNEVALUATED.
         // Phase B: ReplyAs is a unique Ref (not the caller pid) so it is
         // unambiguous across concurrent io_requests.
         let msg = &messages[0];
@@ -2544,10 +2487,13 @@ mod gl_routing_tests {
         let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
+        assert_eq!(inner.len(), 5, "function-form 5-tuple: {inner:?}");
         assert_eq!(inner[0], atom("put_chars"));
         assert_eq!(inner[1], atom("unicode"));
-        // The rendered string "hi" should be in the binary payload.
-        assert_eq!(inner[2], Term::binary(b"hi".to_vec()));
+        assert_eq!(inner[2], atom("io_lib"));
+        assert_eq!(inner[3], atom("format"));
+        // inner[4] is the unevaluated [Format, Args] = ["hi", []].
+        assert_eq!(inner[4], elist(vec![estr("hi"), elist(vec![])]));
     }
 
     #[test]
@@ -2588,11 +2534,19 @@ mod gl_routing_tests {
             matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref"
         );
-        // Payload is the rendered "99".
+        // Payload is the function form with Format/Args unevaluated:
+        // {put_chars, unicode, io_lib, format, ["~w", [99]]}.
         let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
-        assert_eq!(inner[2], Term::binary(b"99".to_vec()));
+        assert_eq!(inner.len(), 5, "function-form 5-tuple: {inner:?}");
+        assert_eq!(inner[0], atom("put_chars"));
+        assert_eq!(inner[2], atom("io_lib"));
+        assert_eq!(inner[3], atom("format"));
+        assert_eq!(
+            inner[4],
+            elist(vec![estr("~w"), elist(vec![Term::from(99i64)])])
+        );
     }
 
     #[test]
@@ -2720,8 +2674,10 @@ mod gl_routing_tests {
             other => panic!("expected Pid dist target, got {other:?}"),
         }
 
-        // Message shape: {io_request, CallerPid, FreshRef, {put_chars, unicode, <<"hello">>}}.
-        // F10 fix: ReplyAs is now a fresh ref (not the caller pid), matching
+        // Message shape: {io_request, CallerPid, FreshRef,
+        //   {put_chars, unicode, io_lib, format, ["hello", []]}} -- function
+        //   form, Format/Args unevaluated (B-CT-IOFMT; io.erl:1752).
+        // F10 fix: ReplyAs is a fresh ref (not the caller pid), matching
         // OTP's execute_request/3 which uses `Mref = erlang:monitor(process, Pid)`.
         let ReprView::Tuple(fields) = pending[0].msg.view() else {
             panic!("expected tuple io_request, got {:?}", pending[0].msg);
@@ -2738,9 +2694,12 @@ mod gl_routing_tests {
         let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner put_chars tuple");
         };
+        assert_eq!(inner.len(), 5, "function-form 5-tuple: {inner:?}");
         assert_eq!(inner[0], atom("put_chars"));
         assert_eq!(inner[1], atom("unicode"));
-        assert_eq!(inner[2], Term::binary(b"hello".to_vec()));
+        assert_eq!(inner[2], atom("io_lib"));
+        assert_eq!(inner[3], atom("format"));
+        assert_eq!(inner[4], elist(vec![estr("hello"), elist(vec![])]));
     }
 
     // --- Phase B: synchronous io_request round-trip test ---------------------
@@ -3677,27 +3636,191 @@ mod pid_device_routing_tests {
         }
     }
 
+    /// Assert `msg` is the OTP function-form io_request
+    /// `{io_request, FromPid, _ReplyAsRef, {put_chars, unicode, io_lib, Func,
+    /// [Format, Args]}}` and return `(format_term, args_term)` so the caller can
+    /// assert Format/Args were forwarded UNEVALUATED (structurally identical to
+    /// the originals, not a rendered binary).
+    ///
+    /// OTP source: `lib/stdlib/src/io.erl::io_request(Pid, {format,F,A}) ->
+    /// bc_req(Pid, {put_chars,unicode,io_lib,format,[F,A]}, false)` (io.erl:1752);
+    /// the modern-io_server `bc_req` returns it unchanged (io.erl:1738). The CT
+    /// consumer `test_server_gl:io_req({put_chars,Enc,Mod,Func,[Format,Args]},...)`
+    /// (test_server_gl.erl:307) matches exactly this shape.
+    fn assert_format_function_form(msg: &Term, from: &Pid, func: &str) -> (Term, Term) {
+        let ReprView::Tuple(t) = msg.view() else {
+            panic!("io_request must be a 4-tuple, got {msg:?}");
+        };
+        assert_eq!(t.len(), 4, "io_request arity: {t:?}");
+        assert!(
+            matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
+            "tag must be io_request: {:?}",
+            t[0]
+        );
+        match t[1].view() {
+            ReprView::Pid(p) => assert_eq!(p.inner(), from.inner(), "From must be the caller pid"),
+            other => panic!("From must be a pid, got {other:?}"),
+        }
+        assert!(
+            matches!(t[2].view(), ReprView::Ref(_)),
+            "ReplyAs must be a fresh ref, got {:?}",
+            t[2]
+        );
+        let ReprView::Tuple(inner) = t[3].view() else {
+            panic!("request must be a tuple, got {:?}", t[3]);
+        };
+        assert_eq!(
+            inner.len(),
+            5,
+            "function-form put_chars request must be a 5-tuple: {inner:?}"
+        );
+        assert!(
+            matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
+            "request tag must be put_chars: {:?}",
+            inner[0]
+        );
+        assert!(
+            matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "unicode"),
+            "encoding must be unicode: {:?}",
+            inner[1]
+        );
+        assert!(
+            matches!(inner[2].view(), ReprView::Atom(a) if a.atom().as_str() == "io_lib"),
+            "module must be io_lib: {:?}",
+            inner[2]
+        );
+        assert!(
+            matches!(inner[3].view(), ReprView::Atom(a) if a.atom().as_str() == func),
+            "function must be {func:?}: {:?}",
+            inner[3]
+        );
+        // inner[4] is the [Format, Args] cons list.
+        let ReprView::Cons(fmt, rest) = inner[4].view() else {
+            panic!(
+                "function args must be a [Format, Args] list, got {:?}",
+                inner[4]
+            );
+        };
+        let ReprView::Cons(args, tail) = rest.view() else {
+            panic!("function args must have an Args element, got {rest:?}");
+        };
+        assert!(
+            matches!(tail.view(), ReprView::Nil),
+            "function args list must be exactly [Format, Args], got extra tail {tail:?}"
+        );
+        ((*fmt).clone(), (*args).clone())
+    }
+
+    /// Structural equality of two terms by deep view comparison -- enough to
+    /// assert a forwarded Format/Args is the SAME term that went in (unevaluated,
+    /// not rendered).
+    fn terms_equal(a: &Term, b: &Term) -> bool {
+        match (a.view(), b.view()) {
+            (ReprView::Nil, ReprView::Nil) => true,
+            (ReprView::Int(x), ReprView::Int(y)) => x == y,
+            (ReprView::Atom(x), ReprView::Atom(y)) => x.atom().as_str() == y.atom().as_str(),
+            (ReprView::Binary(x), ReprView::Binary(y)) => x == y,
+            (ReprView::Cons(xh, xt), ReprView::Cons(yh, yt)) => {
+                terms_equal(xh, yh) && terms_equal(xt, yt)
+            }
+            (ReprView::Tuple(xs), ReprView::Tuple(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| terms_equal(p, q))
+            }
+            _ => false,
+        }
+    }
+
     #[test]
-    fn io_format_3_to_pid_device_sends_put_chars_io_request() {
+    fn io_format_3_to_pid_device_sends_function_form_unevaluated() {
+        // OTP forwards Format/Args UNEVALUATED to the io_server as
+        // {put_chars, unicode, io_lib, format, [Format, Args]} (io.erl:1752).
+        // DREAM previously rendered locally and sent {put_chars, unicode, Binary}
+        // -- this asserts the function form with the originals intact.
         let (mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
-        // io:format(DevicePid, "~p~n", [{tag, 1}]) -> "{tag,1}\n"
-        let ret = bif_io_format_3_inner(
-            &caller,
-            device_term,
-            estr("~p~n"),
-            elist(vec![Term::tuple(vec![atom("tag"), Term::int(1)])]),
-            &mut table,
-        )
-        .expect("format to a live device pid must not error");
+        let fmt = estr("~p~n");
+        let args = elist(vec![Term::tuple(vec![atom("tag"), Term::int(1)])]);
+
+        let ret =
+            bif_io_format_3_inner(&caller, device_term, fmt.clone(), args.clone(), &mut table)
+                .expect("format to a live device pid must not error");
 
         assert!(
             matches!(ret, BifReturn::Trap(_)),
             "a live local device pid must produce a Trap (awaiting io_reply)"
         );
         let msg = take_device_msg(&mut table, &device);
-        assert_put_chars_io_request(&msg, &caller, b"{tag,1}\n");
+        let (sent_fmt, sent_args) = assert_format_function_form(&msg, &caller, "format");
+        assert!(
+            terms_equal(&sent_fmt, &fmt),
+            "Format must be forwarded unevaluated (not rendered): sent {sent_fmt:?}"
+        );
+        assert!(
+            terms_equal(&sent_args, &args),
+            "Args must be forwarded unevaluated: sent {sent_args:?}"
+        );
+    }
+
+    #[test]
+    fn io_format_3_to_pid_device_deep_iolist_format_does_not_badarg() {
+        // B-CT-IOFMT regression: a deep-iolist Format -- ["$tc_html", "x ~p~n"] --
+        // is exactly what ct_logs:tc_io_format/3 passes. The OLD local-render path
+        // raised badarg in format_to_string BEFORE any send (format_string only
+        // walks a FLAT charlist). The function-form path forwards it unevaluated,
+        // so the BIF must NOT raise and the io_server receives the deep iolist
+        // verbatim -- where test_server_gl:io_req strips the "$tc_html" sentinel
+        // (test_server_gl.erl:309) and runs io_lib:format itself.
+        let (mut table, caller, device) = make_table_caller_and_device();
+        let device_term = Term::pid(device.clone());
+
+        // Deep iolist: ["$tc_html", "x ~p~n"] as a list of two charlists.
+        let deep_fmt = elist(vec![estr("$tc_html"), estr("x ~p~n")]);
+        let args = elist(vec![atom("world")]);
+
+        let ret = bif_io_format_3_inner(
+            &caller,
+            device_term,
+            deep_fmt.clone(),
+            args.clone(),
+            &mut table,
+        )
+        .expect("deep-iolist Format to a pid device must NOT badarg (the bug)");
+
+        assert!(
+            matches!(ret, BifReturn::Trap(_)),
+            "live device pid -> Trap even with a deep-iolist Format"
+        );
+        let msg = take_device_msg(&mut table, &device);
+        let (sent_fmt, sent_args) = assert_format_function_form(&msg, &caller, "format");
+        assert!(
+            terms_equal(&sent_fmt, &deep_fmt),
+            "deep-iolist Format must be forwarded unevaluated and intact: sent {sent_fmt:?}"
+        );
+        assert!(
+            terms_equal(&sent_args, &args),
+            "Args must be forwarded unevaluated: sent {sent_args:?}"
+        );
+    }
+
+    #[test]
+    fn io_fwrite_3_to_pid_device_sends_fwrite_function_form() {
+        // io:fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
+        let (mut table, caller, device) = make_table_caller_and_device();
+        let device_term = Term::pid(device.clone());
+
+        let fmt = estr("~w");
+        let args = elist(vec![Term::int(7)]);
+
+        let ret =
+            bif_io_fwrite_3_inner(&caller, device_term, fmt.clone(), args.clone(), &mut table)
+                .expect("fwrite to a live device pid must not error");
+
+        assert!(matches!(ret, BifReturn::Trap(_)), "live device pid -> Trap");
+        let msg = take_device_msg(&mut table, &device);
+        let (sent_fmt, sent_args) = assert_format_function_form(&msg, &caller, "fwrite");
+        assert!(terms_equal(&sent_fmt, &fmt), "Format unevaluated");
+        assert!(terms_equal(&sent_args, &args), "Args unevaluated");
     }
 
     #[test]
