@@ -17,21 +17,31 @@
 //!
 //! # Current convergence status (the honest gate)
 //!
-//! Full `global` registry convergence (`register_name` on n1 -> `whereis_name`
-//! resolves it on n2) does NOT yet converge on DREAM: `global:register_name/2`
-//! runs `global:trans` -> `trans_all_known`, whose lock-node set is `[node() |
-//! get_known()]`, and global's `known`/`synced` sets stay EMPTY on both nodes
-//! after nodeup + `global:sync()` (both return `ok`, both `get_known` ->
-//! `[]`). The nodeup-driven `init_connect` / resolver-locker exchange that
-//! populates `known` never completes, so `register_name` blocks in the
-//! `set_lock_known` retry loop. This is a `dreamvm-distribution` / `dreamvm-sched`
-//! runtime gap (the locker PID-to-PID exchange), DISTINCT from the now-fixed
-//! wedge/segfault and the fixed nodeup map-shape -- filed in backlog §7.
+//! The nodeup-driven `global` resolver/locker exchange now COMPLETES end to end
+//! and cross-node `whereis_name` RESOLVES. On a live 2-daemon cluster the full
+//! OTP protocol runs on both nodes (`init_connect` -> `init_connect_ack` ->
+//! `lock_set` -> `exchange` -> `resolved`), `known`/`synced` populate, and
+//! `global:register_name/2` returns `yes` then `global:whereis_name/1` on n2
+//! resolves to the n1 pid. Two `dreamvm-process`/`dreamvm-sched` defects that
+//! previously stalled it are fixed (backlog §7): (1) `node(RemotePid)` produced
+//! an UNTABLED node atom whose index the daemon's outbound dist flush dropped,
+//! so the locker's `gen_server:cast({global_name_server, node(HisTheLocker)},
+//! {lock_set, ...})` never reached the peer; (2) the locker's `select_node` runs
+//! off a ~200ms `receive ... after` timer that the daemon's idle park did not
+//! wake for, so the whole exchange crawled at the multi-second backstop cadence.
 //!
-//! When that gap closes, flip `EXPECT_CONVERGENCE` to `true`: the probe already
-//! asserts full register/sync/whereis/registered_names convergence and exits 0
-//! on `converged`. The C BEAM differential reference (OTP 29 2-node `peer`
-//! cluster) converges -- captured in the same probe shape -- so DREAM must too.
+//! `EXPECT_CONVERGENCE` stays `false` for ONE residual, now narrowed to a
+//! NON-dist concern: `global:registered_names/0` (an `ets:select` over
+//! `global_names`) returns `[]` on the registering node even though the row was
+//! inserted and `ets:lookup`/cross-node `whereis_name` find it, with NO ETS
+//! delete in between. That is a `dreamvm-ets` table-visibility defect
+//! (`ets:select`/`tab2list` reads an empty `global_names` while `lookup` by key
+//! resolves the row), independent of the dist convergence path -- filed in
+//! backlog §7. When THAT closes, flip `EXPECT_CONVERGENCE` to `true`: the probe
+//! already asserts full register/sync/whereis/registered_names convergence and
+//! exits 0 on `converged`. The C BEAM differential reference (OTP 29 2-node
+//! `peer` cluster) converges -- captured in the same probe shape -- so DREAM
+//! must too.
 //!
 //! # Self-skip convention
 //!

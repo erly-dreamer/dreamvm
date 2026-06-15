@@ -2139,68 +2139,84 @@ if either daemon dies during the churn. The earlier "filed not fixed"
 gap (wedge masked by the debug-only `check_wedge_invariant` sentinel +
 the unsafe-arena UAF segfault) is closed.
 
-GAP FILED (NEW -- the residual gate on convergence; runtime crates,
-not acceptance-harness-owned, so filed not fixed) -- **OTP `global`
-never completes the nodeup-driven `init_connect` / resolver-locker
-exchange, so `known`/`synced` stay EMPTY and `global:register_name/2`
-hangs.** With the wedge + segfault gone I drove the full
-register/sync/whereis sequence on the live cluster and pinpointed why
-the registry does not converge:
-  - Repro (deterministic): boot 2 DREAM daemons (OTP ebins,
-    `start_apps=["kernel","stdlib"]`, embedded EPMD), then
-    `dreamvm-cli cluster global-converge gn1 gn2 --epmd-address ...`.
-    `erlang:whereis(global_name_server)` -> a live pid on n1 (OK), then
-    `global:register_name(myglobal, Pid)` HANGS (probe times out;
-    daemons stay alive -- a clean hang, NOT a crash).
-  - Localised via the DREAM-native RPC probe (NOT an OTP escript -- an
-    OTP hidden control node's `net_adm:ping` into DREAM hangs
-    separately; the DREAM prober's own dist path is the authoritative
-    driver here):
-    * `global:info/0` (local `gen_server:call`) on n1 -> OK.
-    * n1-originated cross-node `gen_server:call({global_name_server,
-      n2}, info)` -> OK. So name-addressed cross-node delivery (the
-      `gen_server:multi_call` shape `set_lock` uses) WORKS.
-    * `gen_server:call(global_name_server, get_known)` and
-      `get_synced` -> **`[]` (empty) on BOTH n1 AND n2.**
-    * `global:sync()` on both nodes -> returns `ok`, but `get_known` /
-      `get_synced` are STILL `[]` afterwards. sync is a no-op because
-      global considers itself connected to zero global peers.
-  - Root cause: `global:register_name/2` (`global.erl:452-466`) does
-    `gen_server:call(global_name_server, {registrar, Fun})`; the
-    registrar runs `trans_all_known(Fun)` (`global.erl:1728`) whose
-    lock-node set is `[node() | get_known()]`. With `get_known() = []`
-    the lock loop (`set_lock_known`, `global.erl:1737`) never settles
-    and `register` blocks. `known` is populated by `handle_nodeup`
-    (`global.erl:2981`), which on a map-shaped `{nodeup, Node,
-    #{connection_id := CId}}` does `gen_server:cast({global_name_server,
-    Node}, {init_connect, ...})` + spawns a resolver; the resolver +
-    the_locker then exchange `{lock,...}` / `{exchange,...}` messages
-    **PID-to-PID** (direct `Pid ! Msg` between the two nodes' locker
-    processes, plus `gns_volatile_send`). That exchange never
-    completes on DREAM, so `known` never gets the peer. The nodeup
-    map-shape itself is correct (global accepts it, 0 unexpected-msg
-    warnings -- validated separately); the breakdown is the
-    subsequent resolver/locker exchange.
-  - Likely suspects (for the fix lane): (1) the cross-node
-    `gen_server:cast` to a remote registered name (`reg_send` of the
-    `init_connect` message) on nodeup, or (2) the PID-to-PID
-    `the_locker`/resolver message exchange across dist (the
-    `monitor`/`{lock,...}` round-trip), or (3) `insert_lock`'s
-    `erlang:monitor(process, Pid, [priority])` (`global.erl:2109` --
-    the `[priority]` monitor option). Owners: `dreamvm-distribution`
-    (reg_send-cast + PID-to-PID dist delivery on nodeup) /
-    `dreamvm-sched`. Also still needs `erlang:system_info(creation)`
-    (filed separately) for full global parity.
+RESOLVED (the nodeup resolver/locker exchange) + GAP FILED (a
+narrowed, NON-dist residual) -- **OTP `global` now completes the
+nodeup-driven `init_connect` / resolver-locker exchange end to end;
+cross-node `whereis_name` RESOLVES. Two `dreamvm-process` /
+`dreamvm-sched` defects that stalled it are FIXED.** The exchange that
+previously died at `init_connect_ack` (the locker never sent `lock_set`)
+now runs to completion on a live 2-daemon cluster -- both nodes log
+`init_connect -> init_connect_ack -> lock_set -> exchange -> resolved`,
+`known`/`synced` populate, `register_name` returns `yes`, and
+`whereis_name` on n2 resolves to the n1 pid. Root cause + fix:
+  - **Untabled node atom dropped at the dist flush (the lock_set drop).**
+    The locker's `gen_server:cast({global_name_server,
+    node(HisTheLocker)}, {lock_set, ...})` builds its target node atom
+    from `node(RemotePid)`. `erlang:node/1` returns `Term::atom(...)`
+    which packs an UNTABLED `AtomIndex` (`(atom, 0, UNTABLED_GEN)`: the
+    canonical identity is intact but the index/generation bits are valid
+    for no scheduler table). The daemon's outbound dist flush
+    (`flush_pending_dist_sends`) resolves the queued `{Name, Node}`
+    target with `AtomTable::by_index` (an index-bit lookup), which
+    silently drops an untabled atom -- so the `lock_set` cast never left
+    the node. Trace evidence: every locker send logged `dist_send node
+    atom not interned, drop`. Fix: re-intern the queued name + node
+    atoms through the shared table at the dist-routing chokepoint --
+    `ProcessTable::deliver_send`'s `{Name, Node}` arm calls a new
+    `intern_for_dist` (insert-or-return yields the tabled index for the
+    same canonical atom), and the host-runtime `apply_host_send`
+    `RemoteName` arm calls the sibling `intern_atom_for_dist`. Cites
+    `global.erl:2543` (`send_lock_set` cast for vsn >= 6) + the
+    `node(HisTheLocker)` shape in `init_connect` (`global.erl:1843`).
+  - **The locker's `receive ... after` timer was not woken on time.**
+    `loop_the_locker`'s `select_node` runs off a ~200ms `after` timeout
+    (`known =:= [] -> 200`). The daemon's idle run-loop parks on a flat
+    multi-second backstop that does NOT consult `next_timer_deadline`,
+    so a parked `receive ... after T` -- the only runnable-blocker -- was
+    not re-driven (and `expire_timers` not run) until the backstop fired.
+    The whole exchange crawled at backstop cadence (~5s per step). Fix:
+    `Scheduler::schedule_receive_timer_wake` spawns a tokio task that
+    fires the existing idle-wake `Notify` (`dist_inbox_notify`) at the
+    receive-timer deadline, so the daemon re-enters `run_one` /
+    `expire_timers` on time. No-op without an active tokio runtime
+    (bare-unit schedulers have no idle select). After the fix the
+    exchange completes in ~5ms (was ~3-5s/step). Cites
+    `global.erl:2376` (`loop_the_locker` after-timeout) +
+    `global.erl:2511` (`select_node`).
+  - Diagnostic added (kept, gated off): `dreamvm_distribution::
+    global_payload` trace (`router.rs::trace_global_payload`) decodes
+    inbound `global_name_server` REG_SEND tags (init_connect, lock_set,
+    exchange, resolved, ...), mirroring the existing `trace_pg_payload`.
+    It localised the exact stall point.
+  - **NARROWED RESIDUAL (filed, NON-dist): `global:registered_names/0`
+    returns `[]` on the registering node.** With the exchange fixed, the
+    probe now passes register -> sync -> cross-node whereis and fails
+    ONLY at `registered_names/0` (an `ets:select(global_names, [{{'$1',
+    '$2','$3','$4'}, [], ['$1']}])`). On the registering node (n1) the
+    register's `ets:insert(global_names, {Name,Pid,Method,Ref})` lands
+    (confirmed: an immediate `ets:lookup` by key returns the row,
+    `is_empty=false`), NO `ets:delete`/`delete_object`/`select_delete`/
+    `match_delete`/`delete_all_objects` runs afterward, yet a later
+    `ets:select` reads a `global_names` whose `tab2list()` is EMPTY
+    (`tab2list_len=0`). `ets:select` + `tab2list` work in isolation on
+    the exact 4-tuple row shape (real Pid/Method-tuple/Ref) and a
+    non-owner reader, so this is a LIVE table-visibility defect in
+    `dreamvm-ets` -- `lookup`-by-key resolves the row while
+    `select`/`tab2list` reads an empty table for the same named
+    `global_names` -- NOT the dist convergence path. Owner:
+    `dreamvm-ets`. This is the sole remaining blocker on
+    `EXPECT_CONVERGENCE = true`.
   - Differential reference (OTP 29 2-node `peer` cluster, captured
-    live 2026-06-15): `register_name(myglobal, Pid1)` -> `yes`,
+    live): `register_name(myglobal, Pid1)` -> `yes`,
     `whereis_name(myglobal)` on n2 -> the n1 pid, `registered_names()`
-    -> `[myglobal]` on both, `CONVERGED: true`. DREAM must match.
-  - The `global_converge` acceptance test carries an
-    `EXPECT_CONVERGENCE` flag (currently `false`): it asserts the
-    churn-survival invariant today and, when this gap closes, the
-    probe's full register/sync/whereis convergence assertion flips on
-    (the test PANICS if convergence lands while the flag is still
-    `false`, forcing the flag + this entry to be updated).
+    -> `[myglobal]` on both, `CONVERGED: true`. DREAM matches all but
+    `registered_names()` (the ETS residual).
+  - The `global_converge` acceptance test keeps `EXPECT_CONVERGENCE =
+    false` (the probe still fails at registered_names): it asserts the
+    churn-survival invariant today. When the ETS residual closes, the
+    probe's full register/sync/whereis/registered_names convergence
+    assertion flips on (the test PANICS if convergence lands while the
+    flag is still `false`, forcing the flag + this entry to update).
 
 GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
 ping|nodes|status` ignore the EPMD address.** Only `cluster

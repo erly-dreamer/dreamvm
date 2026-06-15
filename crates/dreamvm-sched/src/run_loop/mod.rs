@@ -2239,6 +2239,18 @@ impl Scheduler {
                 let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
                 self.table.arm_receive_timer(&erl_pid, deadline, timeout_ip);
                 self.pool.park(&erl_pid);
+                // Wake the daemon's idle select at the timer deadline. The
+                // daemon parks an idle scheduler on a flat backstop timeout that
+                // does NOT consult `next_timer_deadline`; without this, a parked
+                // `receive ... after T` (the only runnable-blocker) is not
+                // re-driven until the multi-second backstop fires. That stalled
+                // OTP `global`'s locker, whose `select_node` runs off a ~200ms
+                // `after` timeout -- the whole resolver exchange crawled at the
+                // backstop cadence. Firing the existing idle-wake `Notify` at the
+                // deadline lets the daemon re-run `run_one` (and `expire_timers`)
+                // on time. Only when a tokio runtime is active (daemon /
+                // acceptance); bare-unit schedulers have no idle select to wake.
+                self.schedule_receive_timer_wake(timeout_ms);
                 // Same signal-arrived-while-running race as the `WaitingForMessage`
                 // arm: a signal enqueued during this slot's tail drain must un-park
                 // the process. The armed receive timer stays live -- it is
@@ -2732,6 +2744,33 @@ impl Scheduler {
             );
         }
         parked
+    }
+
+    /// Arm a tokio task that fires the daemon's idle-wake `Notify` after
+    /// `timeout_ms`, so a parked `receive ... after T` is re-driven on time.
+    ///
+    /// The daemon's run loop parks an idle scheduler on a flat backstop timeout
+    /// (it does not consult `next_timer_deadline`). The idle select also wakes
+    /// on `dist_inbox_notify`; firing that at the receive-timer deadline makes
+    /// the loop re-enter `run_one` (and `expire_timers`) promptly instead of
+    /// waiting the multi-second backstop. This is the OTP `global` locker fix:
+    /// its `select_node` runs off a ~200ms `after` timeout, and at the backstop
+    /// cadence the whole nodeup resolver exchange crawled.
+    ///
+    /// No-op without an active tokio runtime (bare-unit schedulers have no idle
+    /// select). Spawning a short sleeper per arm is cheap relative to a parked
+    /// process; `Notify` coalesces (a stored permit), so overlapping wakes are
+    /// harmless. Cancellation is unnecessary -- a spurious wake just costs one
+    /// idle `run_one` trip that finds nothing due and re-parks.
+    fn schedule_receive_timer_wake(&self, timeout_ms: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let notify = Arc::clone(&self.io.dist_inbox_notify);
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+            notify.notify_one();
+        });
     }
 
     /// The actual park body for [`park_until_next_timer`]: sleep until

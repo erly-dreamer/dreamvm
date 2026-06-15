@@ -361,6 +361,71 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
     out
 }
 
+/// Diagnostic trace for inbound OTP `global` protocol messages (the
+/// nodeup-driven `init_connect` / resolver-locker exchange). Enable with:
+///   DREAM_LOG=dreamvm_distribution::global_payload=trace
+///
+/// Unwraps the `$gen_cast` wrapper (`gen_server:cast` -> `{'$gen_cast', Inner}`)
+/// so the inner protocol tag surfaces, then logs the tag (`init_connect`,
+/// `lock_set`, `exchange`, `resolved`, `lock_is_set`, `exchange_ops`,
+/// `new_nodes`, `in_sync`, ...). The tag set is from `global.erl` handle_cast /
+/// handle_info clauses (kernel 11.0.1).
+pub(crate) fn trace_global_payload(msg: &erly_etf::Term, to_name: &str) {
+    use erly_etf::Term as EtfTerm;
+    if to_name != "global_name_server" {
+        return;
+    }
+    if !tracing::enabled!(target: "dreamvm_distribution::global_payload", tracing::Level::TRACE) {
+        return;
+    }
+    let EtfTerm::Tuple(fields) = msg else {
+        tracing::trace!(
+            target: "dreamvm_distribution::global_payload",
+            shape = "non-tuple",
+            "global_payload",
+        );
+        return;
+    };
+    let Some(EtfTerm::Atom(tag)) = fields.first() else {
+        return;
+    };
+    let tag_str = tag.as_str();
+    // Unwrap gen_server:cast wrapper.
+    let (effective_tag, payload) = if tag_str == "$gen_cast" && fields.len() >= 2 {
+        if let EtfTerm::Tuple(inner) = &fields[1] {
+            match inner.first() {
+                Some(EtfTerm::Atom(inner_tag)) => (inner_tag.as_str().to_owned(), inner.as_slice()),
+                _ => ("$gen_cast(?)".to_owned(), fields.as_slice()),
+            }
+        } else {
+            ("$gen_cast(?)".to_owned(), fields.as_slice())
+        }
+    } else {
+        (tag_str.to_owned(), fields.as_slice())
+    };
+    // Summarise the second element (usually the sending Node atom or a pid).
+    let arg1 = payload.get(1).map(summarize_global_arg).unwrap_or_default();
+    tracing::trace!(
+        target: "dreamvm_distribution::global_payload",
+        tag = effective_tag.as_str(),
+        arg1 = %arg1,
+        arity = payload.len(),
+        "global_payload",
+    );
+}
+
+fn summarize_global_arg(t: &erly_etf::Term) -> String {
+    use erly_etf::Term as EtfTerm;
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        EtfTerm::Pid(p) => format!("pid({}@{})", p.id(), p.node().as_str()),
+        EtfTerm::Tuple(fields) => format!("tuple/{}", fields.len()),
+        EtfTerm::List { .. } => "list".to_owned(),
+        EtfTerm::Nil => "[]".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // collect_dist_events -- push DistEvents without touching ProcessTable
 // ---------------------------------------------------------------------------
@@ -571,6 +636,7 @@ pub fn collect_dist_events(
                 return Ok(false);
             }
             trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
+            trace_global_payload(message, to_name.as_str());
             // Decode the trace token when the wire opcode was `DOP_REG_SEND_TT`
             // (op 16, `trace_token` is `Some`).  Mirrors the `DOP_SEND_TT` path.
             //

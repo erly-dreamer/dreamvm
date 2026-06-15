@@ -1376,6 +1376,38 @@ impl ProcessTable {
         &self.atom_table
     }
 
+    /// Re-intern an atom through this table so its packed index resolves via
+    /// [`AtomTable::by_index`].
+    ///
+    /// An `AtomIndex` reaching the dist-send queue can be UNTABLED (index /
+    /// generation bits not valid for any scheduler table) while its canonical
+    /// `erly_symbols::Atom` identity is intact -- e.g. `node(RemotePid)` builds
+    /// its node atom via `Term::atom`, which packs `(atom, 0, UNTABLED_GEN)`.
+    /// The daemon's outbound dist flush resolves queued atoms with `by_index`,
+    /// so an untabled atom silently drops. Interning by the canonical atom's
+    /// name (insert-or-return) yields the tabled index for the same identity.
+    ///
+    /// On the (practically unreachable) intern failure -- the atom table is at
+    /// its hard cap -- the original `AtomIndex` is returned unchanged; the
+    /// caller's send then drops at flush exactly as it did before, which is the
+    /// correct degrade (a full atom table is a separate, louder failure).
+    pub fn intern_for_dist(&self, idx: &AtomIndex) -> AtomIndex {
+        self.atom_table
+            .intern(idx.atom().as_str())
+            .unwrap_or_else(|_| idx.clone())
+    }
+
+    /// Intern a raw node/name atom (e.g. an `erly_symbols::Atom` carried by a
+    /// host-runtime `SendDest::RemoteName`) through this table, returning a
+    /// table-resolvable [`AtomIndex`]. The host path holds only the canonical
+    /// `Atom`, so it cannot pre-pack a valid index; this resolves it once at
+    /// the dist-routing chokepoint. Same rationale as [`Self::intern_for_dist`].
+    pub fn intern_atom_for_dist(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.atom_table
+            .intern(atom.as_str())
+            .unwrap_or_else(|_| AtomIndex::pack(atom.clone(), 0, 0))
+    }
+
     /// Resolve a send target and route the message.
     ///
     /// Single source of truth for the `erlang:send/{2,3}` BIFs and the
@@ -1489,11 +1521,28 @@ impl ProcessTable {
                         return Ok(Some(target_pid));
                     }
                 } else {
+                    // Re-intern both atoms through this table so the queued
+                    // `DistSendTarget::RegName` carries table-resolvable indexes.
+                    //
+                    // A `{Name, Node}` target atom can reach here with an
+                    // UNTABLED `AtomIndex` (index/generation bits not valid for
+                    // any scheduler table) -- e.g. `node(RemotePid)` produces its
+                    // node atom via `Term::atom`, which packs `(atom, 0,
+                    // UNTABLED_GEN)`. The canonical `erly_symbols::Atom` identity
+                    // is intact (routing + equality above are correct), but the
+                    // daemon's outbound flush resolves the queued atoms with
+                    // `AtomTable::by_index` (an index-bit lookup), which silently
+                    // drops an untabled atom. Re-interning by name yields the
+                    // tabled index for the same canonical atom (intern is
+                    // insert-or-return). This is the exact break that prevented
+                    // OTP `global`'s nodeup locker exchange from completing: the
+                    // locker's `gen_server:cast({global_name_server,
+                    // node(HisTheLocker)}, {lock_set, ...})` dropped at flush
+                    // because `node(HisTheLocker)`'s node atom was untabled.
+                    let name = self.intern_for_dist(name_idx);
+                    let node = self.intern_for_dist(node_idx);
                     self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::RegName {
-                            name: name_idx.clone(),
-                            node: node_idx.clone(),
-                        },
+                        target: DistSendTarget::RegName { name, node },
                         from: caller.clone(),
                         msg: detach_remote_msg(msg),
                         trace_token: sender_token,

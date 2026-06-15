@@ -1306,14 +1306,15 @@ impl Scheduler {
                 self.queue_host_dist_send(from, DistSendTarget::Pid(pid), msg);
             }
             SendDest::RemoteName { node, name } => {
-                self.queue_host_dist_send(
-                    from,
-                    DistSendTarget::RegName {
-                        name: AtomIndex::pack(name, 0, 0),
-                        node: AtomIndex::pack(node, 0, 0),
-                    },
-                    msg,
-                );
+                // Intern through the shared table so the queued indexes resolve
+                // via `AtomTable::by_index` at flush. `AtomIndex::pack(_, 0, 0)`
+                // produces an UNTABLED index the daemon's outbound flush drops
+                // (the same defect that broke the BEAM `{Name, Node}` send path
+                // for OTP `global`'s locker exchange). The host path holds only
+                // the canonical `Atom`, so it resolves the tabled index here.
+                let name = self.table.intern_atom_for_dist(&name);
+                let node = self.table.intern_atom_for_dist(&node);
+                self.queue_host_dist_send(from, DistSendTarget::RegName { name, node }, msg);
             }
             SendDest::AliasRef { alias_ref, .. } => {
                 self.queue_host_dist_send(from, DistSendTarget::AliasRef { alias: alias_ref }, msg);

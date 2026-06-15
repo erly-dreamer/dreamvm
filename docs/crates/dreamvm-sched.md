@@ -140,6 +140,20 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   debug-only as defense-in-depth; the real fix is not losing the wakeup. At N=1
   with no inbound traffic the second drain is a `take` of an empty Vec --
   byte-identical.
+- Receive-after timer idle-wake (`schedule_receive_timer_wake`, the OTP `global`
+  locker latency fix, backlog §7). The daemon's idle run-loop parks on a flat
+  multi-second backstop that does NOT consult `next_timer_deadline`; the idle
+  select also wakes on `dist_inbox_notify`. When `run_one` parks a process on a
+  finite `receive ... after T` (the `WaitingForTimeout` arm), the scheduler now
+  spawns a tokio task that fires `dist_inbox_notify` at the deadline, so the
+  daemon re-enters `run_one` (and `expire_timers`) on time instead of waiting
+  the backstop. Without it, a parked `receive ... after T` that is the only
+  runnable-blocker was not re-driven until the backstop fired -- OTP `global`'s
+  locker runs `select_node` off a ~200ms `after` timeout, so the whole nodeup
+  resolver/locker exchange crawled at backstop cadence (~5s/step; ~5ms/step
+  after). No-op without an active tokio runtime (bare-unit schedulers have no
+  idle select). `Notify` coalesces, so overlapping wakes are harmless; a
+  spurious wake costs one idle `run_one` trip that finds nothing due and re-parks.
 - Slot-boundary GC roots the table-global outbound-dist queues (the dist-churn
   SIGSEGV fix, backlog §7). The rootset folds in
   `ProcessTable::pending_dist_term_roots_mut()` (the `msg` / `reason` / `args`

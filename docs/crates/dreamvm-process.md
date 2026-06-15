@@ -304,6 +304,23 @@ Exit signal semantics cited from OTP source:
     and never takes that branch). `LOCAL_REF_NODE_SENTINEL` must stay in
     lock-step with `dreamvm-bif-erlang::process::nonode_atom` and
     `dreamvm-distribution::local_identity::LOCAL_NODE_SENTINEL`.
+  - **`{Name, Node}` remote send re-interns its atoms (`deliver_send` Tuple
+    arm, `intern_for_dist`).** A `{Name, Node} ! Msg` whose `Node` atom is
+    UNTABLED -- e.g. `node(RemotePid)`, which `erlang:node/1` builds via
+    `Term::atom(...)` packing `(atom, 0, UNTABLED_GEN)`: the canonical identity
+    is intact but the index/generation bits are valid for no scheduler table --
+    would route correctly here (equality is by canonical atom) but the daemon's
+    outbound dist flush resolves the queued target with `AtomTable::by_index`
+    (an index-bit lookup) and SILENTLY DROPS the untabled atom. `deliver_send`'s
+    `{Name, Node}` arm now re-interns both name + node through the shared table
+    (`intern_for_dist`, insert-or-return) so the queued `DistSendTarget::RegName`
+    carries table-resolvable indexes; the host-runtime `apply_host_send`
+    `RemoteName` arm in `dreamvm-sched` does the same via `intern_atom_for_dist`.
+    This was the exact break that stalled OTP `global`'s nodeup locker exchange:
+    the locker's `gen_server:cast({global_name_server, node(HisTheLocker)},
+    {lock_set, ...})` dropped at flush because the node atom was untabled, so the
+    resolver/locker exchange never advanced past `init_connect_ack`. Cite
+    `global.erl:2543` (`send_lock_set`) + `dist.c case DOP_REG_SEND`.
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.
