@@ -266,6 +266,13 @@ fn maybe_emit_call_trace(
 pub struct InitArgs {
     /// Flag name (without leading `-`/`+`) -> per-occurrence value lists.
     pub flags: HashMap<String, Vec<Vec<String>>>,
+    /// Flag occurrences in source order.
+    ///
+    /// OTP's `init:get_arguments/0` preserves command-line order, and callers
+    /// such as `user_sup:check_flags/3` use that order to decide which shell
+    /// or user-process flag wins. The map above serves direct
+    /// `init:get_argument/1` lookups; this vector serves full-list walkers.
+    pub ordered_flags: Vec<(String, Vec<String>)>,
     /// Plain arguments from `-extra` on the command line.
     ///
     /// OTP: everything after `-extra` is plain args; multiple `-extra`
@@ -309,6 +316,7 @@ impl InitArgs {
         S: AsRef<str>,
     {
         let mut flags: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        let mut ordered_flags: Vec<(String, Vec<String>)> = Vec::new();
         for (name, args) in pairs {
             let key = name.as_ref();
             let key = key
@@ -316,10 +324,12 @@ impl InitArgs {
                 .or_else(|| key.strip_prefix('+'))
                 .unwrap_or(key)
                 .to_owned();
-            flags.entry(key).or_default().push(args);
+            flags.entry(key.clone()).or_default().push(args.clone());
+            ordered_flags.push((key, args));
         }
         Self {
             flags,
+            ordered_flags,
             plain_arguments: Vec::new(),
             interactive_shell: false,
         }
@@ -3166,7 +3176,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // A caller walking `init:get_arguments/0` must see the same keys as
     // `init:get_argument/1`, or pattern-match shape diverges.
     //
-    // `user -> ["dreamvm_user_io"]` -- OTP's user_sup:check_flags/3 sees
+    // `user -> ["dreamvm_user_io"]`. OTP's user_sup:check_flags/3 sees
     // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`,
     // which registers itself as `user` and enters the io_server receive
     // loop. This replaces the previous `{nouser, []}` synthesis that made
@@ -3194,7 +3204,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // init_args in the loop below, which already wins by position in
     // check_flags/3's left-to-right scan), AND only when we are NOT booting
     // as an interactive shell. Interactive-shell mode drops the entry so
-    // `user_sup:check_flags/3` falls through to `{user_drv, start, []}` --
+    // `user_sup:check_flags/3` falls through to `{user_drv, start, []}`,
     // the real OTP shell stack on top of `prim_tty`. See Phase 2 of
     // `docs/design/interactive-erl-shell.md`.
     let explicit_user = init_args
@@ -3211,23 +3221,24 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
 
     // Append every command-line flag the operator passed. OTP's
     // `init:get_arguments/0` flattens multi-occurrence flags into the
-    // same shape `{Flag, [Value]}` per occurrence -- one tuple per
-    // command-line appearance, so a caller walking the list sees each
-    // -pa entry as its own `{pa, [Dir]}`. We skip `root`, `mode`, and
-    // `user` since those are already in the synthesised entries above.
+    // same shape `{Flag, [Value]}` per occurrence. Each command-line
+    // appearance gets one tuple, so a caller walking the list sees each
+    // -pa entry as its own `{pa, [Dir]}`. Preserve source order because
+    // `user_sup:check_flags/3` is order-sensitive. We skip `root` and
+    // `mode` since those are already represented by the substrate entries.
+    // `user` is skipped only when it was not explicitly supplied; explicit
+    // `-user <mod>` belongs in this ordered stream.
     if let Some(args) = init_args {
-        for (name, occurrences) in &args.flags {
-            if matches!(name.as_str(), "root" | "mode" | "user") {
+        for (name, values) in &args.ordered_flags {
+            if matches!(name.as_str(), "root" | "mode") {
                 continue;
             }
             let flag_atom = atom(name);
-            for values in occurrences {
-                let mut value_list = Term::nil();
-                for v in values.iter().rev() {
-                    value_list = Term::cons(charlist(v), value_list);
-                }
-                entries.push(Term::tuple(vec![flag_atom.clone(), value_list]));
+            let mut value_list = Term::nil();
+            for v in values.iter().rev() {
+                value_list = Term::cons(charlist(v), value_list);
             }
+            entries.push(Term::tuple(vec![flag_atom, value_list]));
         }
     }
 
@@ -19995,23 +20006,53 @@ mod tests {
     }
 
     #[test]
-    fn init_get_arguments_omits_user_entry_when_explicit_user_in_interactive_shell_mode() {
-        // The gate only suppresses the *synthesised* user entry. An explicit
-        // `-user <mod>` flag still suppresses the synthesised entry (no
-        // duplicate), AND the flag-walk loop below the synthesis block also
-        // skips `user` (it is already represented by the synthesised arm). So
-        // the existing contract is: an explicit `-user` flag is observable
-        // only through `init:get_argument(user)`, not through
-        // `init:get_arguments/0`. That contract is unchanged by the
-        // interactive-shell gate -- we just verify it here.
+    fn init_get_arguments_includes_explicit_user_in_interactive_shell_mode() {
+        // The gate only suppresses the synthesised user entry. An explicit
+        // `-user <mod>` flag still belongs in `init:get_arguments/0`, because
+        // OTP's user_sup walks that list and expects command-line order to
+        // decide whether `-noshell` or `-user` wins.
         let init_args = InitArgs::from_pairs(vec![("-user".to_string(), vec!["peer".to_string()])])
             .with_interactive_shell(true);
         let answer = init_get_arguments_answer(None, Some(&init_args));
         assert!(
-            !get_arguments_contains_key(answer, "user"),
-            "init:get_arguments/0 must not contain a {{user, _}} entry when interactive_shell \
-             is on and an explicit -user flag is set (the explicit flag wins through \
-             init:get_argument(user) instead)"
+            get_arguments_contains_key(answer, "user"),
+            "init:get_arguments/0 must contain an explicit {{user, _}} entry when \
+             interactive_shell is on and an explicit -user flag is set"
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_preserves_user_sup_relevant_cli_order() {
+        let init_args = InitArgs::from_pairs(vec![
+            ("-noshell".to_string(), Vec::<String>::new()),
+            ("-user".to_string(), vec!["elixir".to_string()]),
+        ])
+        .with_interactive_shell(true);
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        assert_eq!(
+            get_arguments_keys(answer),
+            vec![
+                "mode".to_string(),
+                "noshell".to_string(),
+                "user".to_string()
+            ],
+            "init:get_arguments/0 must keep -noshell before -user for IEx-style argv"
+        );
+
+        let reverse_init_args = InitArgs::from_pairs(vec![
+            ("-user".to_string(), vec!["elixir".to_string()]),
+            ("-noshell".to_string(), Vec::<String>::new()),
+        ])
+        .with_interactive_shell(true);
+        let answer = init_get_arguments_answer(None, Some(&reverse_init_args));
+        assert_eq!(
+            get_arguments_keys(answer),
+            vec![
+                "mode".to_string(),
+                "user".to_string(),
+                "noshell".to_string()
+            ],
+            "init:get_arguments/0 must keep -user before -noshell when argv has that order"
         );
     }
 
@@ -20661,6 +20702,27 @@ mod tests {
                         && a.atom().as_str() == key
                     {
                         return true;
+                    }
+                    cur = tail;
+                }
+                other => panic!("get_arguments must be a proper list, got {other:?}"),
+            }
+        }
+    }
+
+    fn get_arguments_keys(answer: Term) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut cur = answer;
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => return keys,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Tuple(elems) = head.view()
+                        && elems.len() == 2
+                        && let ReprView::Atom(a) = elems[0].view()
+                    {
+                        keys.push(a.atom().as_str().to_string());
                     }
                     cur = tail;
                 }

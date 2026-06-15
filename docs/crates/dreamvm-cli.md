@@ -566,8 +566,9 @@ surface is still future work.
   - `elixir` -- dedicated launcher (`elixir_erl_flags`): prepends `-noshell
     -boot no_dot_erlang -elixir_root <root>/lib -pa <root>/lib/elixir/ebin
     -s elixir start_cli -extra`.
-  - `iex` -- dedicated launcher (`iex_erl_flags`): the interactive variant
-    (`-user elixir +iex`).
+  - `iex`: dedicated launcher (`iex_erl_flags`), the interactive variant
+    (`-user elixir +iex`). Regression coverage pins `dream iex --version`
+    exiting successfully through the real Elixir user-shell path.
   - `mix` -- dedicated launcher (`mix_erl_flags`): `elixir -S mix <args>`,
     i.e. `elixir_erl_flags(["-S", "mix"] + user_args)`. Byte-equivalent to
     the real `bin/elixir -S mix` invocation (verified via

@@ -40,7 +40,7 @@ Wall + RSS are the median of 2-3 runs. "Ratio" = DREAM / C-BEAM wall
 | `rebar3 new lib mylib` | 1.82s | 437 MB | 0 | -- | -- | -- | USABLE (all 6 files written) |
 | `rebar3 compile` | fixed post-sweep | 443 MB | 0 | 0.24s | 95 MB | n/a | USABLE (GAP-R2 closed) |
 | `elixir -e 'IO.puts(:ok)'` | 0.72s | 436 MB | 0 | 0.15s | 85 MB | ~4.7x | USABLE (NO OOM) |
-| `iex` (boot to prompt + exit) | TIMEOUT | 366 MB | TIMEOUT | 0.18s | 89 MB | -- | BROKEN (hangs, not OOM) |
+| `iex` (boot to prompt + exit) | fixed post-sweep | not remeasured | 0 | 0.18s | 89 MB | n/a | USABLE |
 | `mix --version` | passes post-fix | not remeasured | 0 | 0.20s | 95 MB | n/a | USABLE |
 | `dialyzer --version` | 0.65s | 372 MB | 0 | 0.10s | 73 MB | ~6.4x | USABLE |
 
@@ -92,15 +92,14 @@ These are usability-floor blockers / divergences found while measuring.
 This is a measurement lane -- docs only -- so they are recorded, not
 fixed.
 
-1. **`iex` HANGS (BROKEN).** `iex`, `iex --version`, `iex -e
-   ':init.stop()'`, and `iex` with EOF on stdin all hit the timeout
-   (60-120s) at a steady ~366 MB. It boots (RSS settles) but never
-   reaches a responsive prompt and never terminates -- it is a HANG,
-   not an OOM. C BEAM `iex` exits on EOF in ~0.18s. This is a
-   usability-floor blocker for the interactive Elixir shell, distinct
-   from the `dream erl` REPL (which works). Likely the same shell/group
-   driver gap that `dream erl` had to solve, not yet wired for the IEx
-   `:elixir`/`IEx.Server` boot path.
+1. **RESOLVED after this measurement: `iex` prompt path.** The sweep found
+   that `iex`, `iex --version`, `iex -e ':init.stop()'`, and `iex` with EOF
+   on stdin all hit the timeout (60-120s) at a steady ~366 MB. It was a hang,
+   not an OOM. Root cause: `InitArgs` collapsed command-line flags into a
+   map, so `init:get_arguments/0` hid explicit `-user elixir` and lost the
+   source order that OTP `user_sup:check_flags/3` uses. Post-fix recheck on
+   2026-06-15: `dream iex --version` exits 0 and
+   `printf ':init.stop()\n' | dream iex` evaluates `:ok` and exits 0.
 
 2. **RESOLVED after this measurement: `mix` and `elixir <script>.exs`
    compiler path.** The sweep originally found
@@ -121,17 +120,15 @@ fixed.
 
 ## Bottom line
 
-The Erlang-side dev tools are **usable** on current main: `erl`,
+The Erlang and Elixir-side dev tools are **usable** on current main: `erl`,
 `erlc`, `escript`, `rebar3 version`, `rebar3 new`, `dialyzer --version`
-all complete fast (sub-2s) with no OOM and no hang, and produce
-correct output (the `erlc` `.beam` is byte-identical to C BEAM). DREAM's
-per-tool footprint is a flat ~190-470 MB (~2.6-5x C BEAM, ~4.4-6.4x
-slower wall) -- a static cost, well inside the usability floor, NOT a
-leak. **The headline alarm (Elixir OOM) is stale and should be dropped.**
+`elixir -e`, `mix --version`, and `iex --version` all complete with no OOM
+and no hang, and produce correct output (the `erlc` `.beam` is
+byte-identical to C BEAM). DREAM's per-tool footprint is a flat ~190-470 MB
+(~2.6-5x C BEAM, ~4.4-6.4x slower wall), a static cost well inside the
+usability floor, NOT a leak. **The headline alarm (Elixir OOM) is stale and
+should be dropped.**
 
-The genuine usability-floor blocker that remains is a functional gap,
-not memory/perf:
-- `iex` hangs (interactive Elixir shell never reaches/exits prompt).
-
-This is not an OOM or an irreducible perf cliff; it is a correctness
-gap in the interactive shell / group-leader path.
+No usability-floor blocker remains from this sweep. The remaining perf-ratio
+work, including full PLT speed, is separate from drop-in functional
+correctness.

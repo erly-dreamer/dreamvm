@@ -1334,7 +1334,10 @@ ETS / port / code-server / higher-order-BIF surfaces landed. Current fields:
   loaded-module map for cross-module dispatch (G1b).
 - `code_server: Option<&'a mut CodeServer>` + `code_path:
   Option<&'a mut CodePath>` -- the `code:*` intercept + auto-load surface.
-- `init_args: Option<&'a InitArgs>` -- boot/`init:get_argument` arguments.
+- `init_args: Option<&'a InitArgs>`: boot `init:get_argument/1` and
+  `init:get_arguments/0` arguments. Direct lookups use a per-flag map;
+  full-list walkers use ordered flag occurrences so OTP code such as
+  `user_sup:check_flags/3` sees `-noshell` / `-user` in source order.
 - `loaded_modules: Vec<Arc<DreamModule>>` -- modules auto-loaded this slot,
   drained back to the scheduler.
 - `halt_request: Option<&'a mut Option<i32>>` -- `erlang:halt/{0,1}` exit code.

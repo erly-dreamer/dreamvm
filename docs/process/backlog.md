@@ -90,26 +90,31 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   of C BEAM) is deferred polish; the *usability floor* (boot completes
 >   in tolerable time + memory) is a functional prerequisite of the
 >   drop-in goal and is NOT deferred.
->   **RE-MEASURED 2026-06-15 on current main (flip-ON default) -- full
+>   **RE-MEASURED 2026-06-15 on current main (flip-ON default). Full
 >   table + method in `docs/process/devtool-usability-2026-06-15.md`.**
 >   The stale alarms are resolved:
 >   - **Elixir OOM is STALE -- DROP THE ALARM.** `elixir -e
 >     'IO.puts(:ok)'` completes in ~0.72s at ~436 MB RSS, exit 0. No
 >     OOM, no blowup. The old "OOM under a 3 GB cap" was a stale
 >     `ulimit`/cgroup cap, NOT a memory bug. There is no leak /
->     non-reclamation signal anywhere in the sweep -- DREAM's footprint
+>     non-reclamation signal anywhere in the sweep. DREAM's footprint
 >     is a flat ~190-470 MB/tool (~2.6-5x C BEAM), steady across repeats,
 >     a static cost well inside the floor.
 >   - **`rebar3 version` is now ~0.80s (was ~12s, ~15x faster), exit 0,
 >     byte-identical output.** Non-issue.
+>   - **`iex` now reaches and exits the IEx prompt path.** The hang was
+>     an ordered-init-argument bug: `init:get_arguments/0` hid explicit
+>     `-user elixir` and lost the source order that OTP `user_sup` uses
+>     to decide whether `-noshell` or `-user` wins. `dream iex --version`
+>     and `printf ':init.stop()\n' | dream iex` now exit 0.
 >   USABLE today (fast, no OOM/hang, correct): `erl` boot (~0.49s),
 >   `erlc` (~0.72s, `.beam` byte-identical), `escript` (~0.70s), `rebar3
 >   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `rebar3
->   compile` on the generated lib, `dialyzer --version` (~0.65s).
->   The remaining usability-floor blocker is a FUNCTIONAL gap, not
->   OOM/perf (tracked below / in the usability doc):
->   - `iex` HANGS -- boots (~366 MB) but never reaches/exits a responsive
->     prompt; times out. NOT an OOM. (interactive Elixir shell gap.)
+>   compile` on the generated lib, `elixir -e`, `iex --version`, and
+>   `dialyzer --version` (~0.65s).
+>   No CB-4u usability-floor blocker is currently open from the latest
+>   sweep. Newly surfaced compat-tool functional gaps still ride this
+>   lane until the drop-in PATH story is ready.
 >   dialyzer's erts-PLT full build remains the genuine per-instruction
 >   cliff (known-glacial; a SUBSTRATE/ratio concern, not a usability-floor
 >   question for `--version`, which passes). The irreducible "slower than
@@ -2039,14 +2044,13 @@ design doc.) Remaining forward work:
   compile (shares the `compile:file` source prereq with typer DT-5 /
   dialyzer DT-2), **DT-CT-5** realistic single-node suite; DT-CT-6
   distributed CT / hooks / cover deferred.
-- **`iex` hangs (open; `dreamvm-cli`/interp interactive Elixir shell).**
-  Re-measure 2026-06-15: `iex` boots (~366 MB steady, no OOM) but never
-  reaches/exits a responsive prompt -- it TIMES OUT even on `--version`
-  and on an `:init.stop()`-via-stdin attempt. NOT an OOM, NOT a perf-floor
-  issue. This is the interactive read-eval loop / IEx user-shell I/O path.
-  Needs a repro: drive `iex` with input + EOF, find where the shell loop
-  wedges (the IEx server's `receive` / group-leader I/O path on the
-  interactive `-user elixir +iex` launch). Blocks `iex` + `iex -S mix`.
+- **`iex` prompt hang resolved (`dreamvm-cli`/interp interactive Elixir
+  shell).** Root cause: `InitArgs` collapsed CLI flags into a map, so
+  `init:get_arguments/0` hid explicit `-user elixir` and lost the source
+  order OTP `user_sup:check_flags/3` uses. The fix preserves ordered flag
+  occurrences for full-list walkers while keeping map lookup for
+  `init:get_argument/1`. Recheck 2026-06-15: `dream iex --version` and
+  `printf ':init.stop()\n' | dream iex` exit 0.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

@@ -271,8 +271,8 @@ The *Now*-adjacent slice is the drop-in compat-binary path; full detail in
 `backlog.md`, `docs/design/compat-binary-install-and-arity.md`, and the
 dev-tool usability floor note.
 
-1. **CB-4u functional tool blockers.** Work the current usability-floor gap:
-   IEx prompt hang, plus any newly surfaced compat-tool functional gaps.
+1. **CB-4u functional tool blockers.** Keep sweeping for newly surfaced
+   compat-tool functional gaps now that the IEx prompt hang is closed.
 2. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
    is no longer hiding missing surfaces.
 3. **Push both mains** (DREAM + erly), respecting the erly/DREAM
@@ -280,11 +280,12 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u Elixir compiler path.** `erlang:'/'/2` is registered as the floating
-division BIF, returning floats and raising `badarith` for zero, non-numeric
-operands, or out-of-range bignum coercion. This lets `elixir_compiler.beam`
-lower and closes the misleading `Module.ParallelChecker.verify/1` wall.
-`dream elixir hello.exs` and `dream mix --version` now exit successfully.
+**CB-4u IEx prompt path.** `InitArgs` now preserves command-line flag
+occurrences in source order for `init:get_arguments/0`, while keeping the map
+lookup shape for `init:get_argument/1`. OTP `user_sup:check_flags/3` depends
+on that order, so explicit `-user elixir` is now visible after `-noshell` in
+the IEx launcher. `dream iex --version` and
+`printf ':init.stop()\n' | dream iex` now exit successfully.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
