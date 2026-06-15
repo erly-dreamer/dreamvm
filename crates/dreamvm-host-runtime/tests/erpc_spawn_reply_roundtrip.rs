@@ -73,6 +73,9 @@ fn erpc_spawn_request(requester: &ErlPid, request_ref: &ErlRef, call_ref: &ErlRe
     SpawnRequest {
         from: requester.clone(),
         ref_: request_ref.clone(),
+        // OTP carries the group leader in a dedicated SPAWN_REQUEST control
+        // field, not the opts list; the requester is its own GL for this test.
+        group_leader: requester.clone(),
         mfa: SpawnMfa {
             module: atom("erpc"),
             function: atom("execute_call"),
@@ -82,8 +85,7 @@ fn erpc_spawn_request(requester: &ErlPid, request_ref: &ErlRef, call_ref: &ErlRe
         opts: ErpcSpawnOpts {
             link: false,
             monitor: true,
-            group_leader: None,
-            other: vec![],
+            ..Default::default()
         },
         trace_token: None,
     }

@@ -243,7 +243,7 @@ async fn drive(
                 // { requester } -> C2's drain (PendingDistSpawnReply with the real
                 // requester `to`). An Err is a closed HostOp channel (scheduler
                 // gone); the next recv() then also ends the loop.
-                if host.handle_event(&mut tx, SubstrateEvent::SpawnRequest { request }).is_err() {
+                if host.handle_event(&mut tx, SubstrateEvent::SpawnRequest { request: Box::new(request) }).is_err() {
                     break;
                 }
                 // Eagerly drain in case a handler already completed.

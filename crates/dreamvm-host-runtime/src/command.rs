@@ -76,7 +76,7 @@ pub enum HostCommand {
         /// The DREAM pid that receives `{Ref, join|leave, Group, Pids}`.
         subscriber: ErlPid,
         /// Reply with `(Ref, [(Group, [Pid])])`.
-        reply: oneshot::Sender<(ErlRef, ScopeSnapshot)>,
+        reply: oneshot::Sender<Result<(ErlRef, ScopeSnapshot), HostRuntimeError>>,
     },
     /// `pg:monitor(Scope, Group)` -- subscribe `subscriber` to one group.
     ///
@@ -87,7 +87,7 @@ pub enum HostCommand {
         /// The DREAM pid that receives notifications for that group.
         subscriber: ErlPid,
         /// Reply with `(Ref, [Pid])`.
-        reply: oneshot::Sender<(ErlRef, Vec<ErlPid>)>,
+        reply: oneshot::Sender<Result<(ErlRef, Vec<ErlPid>), HostRuntimeError>>,
     },
     /// `pg:demonitor(Scope, Ref)` -- stop the subscription identified by `ref_`.
     ///

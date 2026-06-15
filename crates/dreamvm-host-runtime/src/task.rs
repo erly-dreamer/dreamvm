@@ -211,9 +211,14 @@ async fn service_command(
             // Subscribe the sink, not the DREAM pid: notifications land in the
             // sink mailbox and the Ref maps them back to `subscriber`.
             let mut sub = node.substrate().await;
-            let (ref_, snapshot) = pg.monitor_scope(&mut sub, sink_pid.clone());
-            subscribers.insert(ref_.clone(), subscriber);
-            let _ = reply.send((ref_, snapshot));
+            let result = match pg.monitor_scope(&mut sub, sink_pid.clone()) {
+                Ok((ref_, snapshot)) => {
+                    subscribers.insert(ref_.clone(), subscriber);
+                    Ok((ref_, snapshot))
+                }
+                Err(e) => Err(map_host_error(e, &sub, &[])),
+            };
+            let _ = reply.send(result);
         }
         HostCommand::Monitor {
             group,
@@ -221,12 +226,18 @@ async fn service_command(
             reply,
         } => {
             let mut sub = node.substrate().await;
-            let (ref_, members) = pg.monitor(&mut sub, group, sink_pid.clone());
-            subscribers.insert(ref_.clone(), subscriber);
-            let _ = reply.send((ref_, members));
+            let result = match pg.monitor(&mut sub, group, sink_pid.clone()) {
+                Ok((ref_, members)) => {
+                    subscribers.insert(ref_.clone(), subscriber);
+                    Ok((ref_, members))
+                }
+                Err(e) => Err(map_host_error(e, &sub, &[])),
+            };
+            let _ = reply.send(result);
         }
         HostCommand::Demonitor { ref_, reply } => {
-            let removed = pg.demonitor(ref_.clone());
+            let mut sub = node.substrate().await;
+            let removed = pg.demonitor(&mut sub, ref_.clone());
             subscribers.remove(&ref_);
             let _ = reply.send(removed);
         }

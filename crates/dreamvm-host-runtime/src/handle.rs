@@ -170,7 +170,7 @@ impl PgHostHandle {
     ) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
         self.send(HostCommand::MonitorScope { subscriber, reply })?;
-        self.recv(rx)
+        self.recv(rx)?
     }
 
     /// `pg:monitor(Scope, Group)` -- subscribe `subscriber` to one group.
@@ -187,7 +187,7 @@ impl PgHostHandle {
             subscriber,
             reply,
         })?;
-        self.recv(rx)
+        self.recv(rx)?
     }
 
     /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_`.
