@@ -698,17 +698,22 @@ byte-identical values.
     passes WITHOUT the host (its stale `#[ignore]` was removed).
 - **`global` module** auto-loads and runs through interp unchanged;
   single-node `register_name`/`whereis_name` round-trips (see
-  `dreamvm-sched/tests/global_smoke.rs`). Remaining blockers for full
-  single-node smoke: Chain A AC proper boot needed for auto-start
-  through kernel supervisor. **Multi-node convergence is BROKEN by the
-  nodeup Info-shape mismatch** -- DREAM emits the legacy proplist
-  `{nodeup, Node, [{node_type, visible}]}` but OTP 29's
-  `global_name_server` requires the map Info `#{connection_id := CId}`,
-  so global rejects every nodeup as "unexpected" and the cross-node
-  registry never syncs. Full root cause, deterministic repro, OTP
-  differential, and fix location filed under §7 *Cluster ops smoke ->
-  Sweep results*. Also needs `erlang:system_info(creation)` system_info
-  key (backlogged separately under BIF surface gap-fill).
+  `dreamvm-sched/tests/global_smoke.rs`). On a live 2-daemon cluster
+  (kernel app boots the global supervisor tree through interp; Chain A
+  AC is NOT a blocker here) `global_name_server` IS running on both
+  nodes and -- after the map-shaped-nodeup fix -- accepts the nodeup
+  (0 "unexpected message" warnings, validated 2026-06-15). The
+  nodeup-Info-shape blocker is RESOLVED (was: DREAM emitted the legacy
+  proplist; OTP 29's `global_name_server` requires the map Info
+  `#{connection_id := CId}`). **Multi-node registry CONVERGENCE is not
+  yet PROVEN end-to-end on DREAM**, blocked by two dist+sched runtime
+  defects -- repeated inbound dist RPC wedges the kernel processes
+  (wakeup-loss the debug-only wedge-sentinel masks) and SEGFAULTS the
+  daemon under connection churn. Full validation, OTP convergence
+  differential, deterministic repro, and the two filed runtime gaps
+  are under §7 *Cluster ops smoke -> Sweep results*. Also needs
+  `erlang:system_info(creation)` system_info key (backlogged
+  separately under BIF surface gap-fill).
 - **`global_group` module**: cluster partitioning. Same status as
   `global`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
@@ -2078,48 +2083,85 @@ WORKING (validated live against real daemons):
   on a remote node via RPC, distributed-app placement / failover /
   takeover. GREEN (R5b/R6).
 
-GAP FILED -- **OTP `global` multi-node registry never converges
-(nodeup Info-shape mismatch).** OTP's `global_name_server` (kernel
-11.0.1, `global.erl:800`) subscribes with
+RESOLVED -- **the `global` nodeup Info-shape mismatch is FIXED and
+validated end-to-end on a live 2-daemon cluster.** OTP's
+`global_name_server` (kernel 11.0.1) subscribes with
 `net_kernel:monitor_nodes(true, #{connection_id => true})` and its
-`handle_info` nodeup clauses (`global.erl:1427,1433`) require EITHER
-`Node =:= node()` OR a **map** Info `#{connection_id := CId}`. DREAM's
-scheduler nodeup-drain emits the legacy **proplist** Info
-`{nodeup, Node, [{node_type, visible}]}`
-(`crates/dreamvm-sched/src/run_loop/helpers.rs:581-597`,
-`apply_nodeup_to_subscribers`), which matches NONE of global's clauses
--> falls to the catch-all "received an unexpected message" warning
-(`global.erl:1660`) -> global never records `{connection_id, Node}` ->
-`handle_nodeup` never runs -> the cross-node name registry never syncs.
-The `dreamvm-bif-erlang` comment at `process.rs:3791-3795` asserting
-`[{node_type, visible}]` "is enough for global / global_group's
-pattern-matched `handle_info({nodeup, _Node, _Info}, ...)` clauses"
-is FACTUALLY WRONG for OTP 29 -- global has no such proplist-accepting
-wildcard clause.
-  - Repro (deterministic): boot 2 DREAM daemons with the OTP ebins on
-    `[code] paths` + `start_apps = ["kernel","stdlib"]`; each daemon's
-    `n*.log` shows `handle_info({nodeup,'nN@127.0.0.1',[{node_type,
-    visible}]}, _)` rejected 2x. Observable in any live-daemon
-    acceptance run (`dist_exit_link_e2e` logs it).
-  - Differential: an OTP 29.0.1 2-node cluster
-    (`global:register_name(myglobal, self())` on n1, `global:sync()`,
-    `rpc:call(n2, global, whereis_name, [myglobal])`) returns the
-    cross-node pid (CONVERGES). DREAM does not.
-  - Fix (runtime crates -- NOT acceptance-harness-owned, so filed not
-    fixed): track which `monitor_nodes` subscriptions requested the
-    map-option shape (`connection_id`/`nodedown_reason`/`node_type`
-    payload, parsed in `dreamvm-bif-erlang/src/stdlib.rs::~966` but
-    currently collapsed to a single `with_info_count` in
-    `dreamvm-process` flags), then have `apply_nodeup_to_subscribers`
-    (+ the nodedown counterpart) emit
-    `#{connection_id => CId, node_type => visible}` map Info for those
-    subscribers instead of the proplist. Needs a real per-peer
-    `connection_id` (the pool already tracks `connection_id` per peer,
-    see `dreamvm-node/src/node.rs`). Pairs with the `system_info(
-    creation)` multi-node note under `global` in the OTP section.
-  - Scope: blocks `global` / `global_group` cluster-wide name
-    registration + `global:trans` serialisation; does NOT affect pg,
-    rpc, spawn/link/monitor, or distributed-app placement (all GREEN).
+nodeup `handle_info` clauses require EITHER `Node =:= node()` OR a
+**map** Info `#{connection_id := CId}` (`global.erl:1433`). The
+map-shaped-nodeup fix ("fix(dist): map-shaped nodeup Info for
+monitor_nodes MAP subscribers") makes
+`apply_nodeup_to_subscribers` (sched
+`run_loop/helpers.rs`) + `deliver_nodeup` (distribution
+`router.rs`) emit `#{connection_id => CId, node_type => visible}` to
+map-info subscribers and keep the proplist for legacy LIST
+subscribers, keyed on `ProcessFlags.monitor_nodes_with_map_info_count`
+(set by `bif_process_flag({monitor_nodes, MapOpts}, _)` when the
+MapOpts has no `list` marker). Verified live (2026-06-15, real
+`dreamvm-cli daemon` 2-node cluster, OTP ebins on `[code] paths`,
+`start_apps = ["kernel","stdlib"]`):
+  - `global_name_server` IS running on both DREAM nodes
+    (`rpc:call(N, erlang, whereis, [global_name_server])` ->
+    `<X.17.0>` on each). The earlier "gated on Chain A AC
+    auto-starting the global supervisor tree" note is OBSOLETE -- the
+    kernel app's boot starts global's server through interp unchanged.
+  - **ZERO** `global_name_server received an unexpected message`
+    warnings on either node's log (was 2x per node before the fix).
+    Instrumented `bif_process_flag`: global (pid 17) subscribes via
+    the tuple MAP form (`opts={connection_id => true}`,
+    `wants_map_info=true`); the nodeup-drain delivers it
+    `with_info=1 with_map=1` -> the map-shaped nodeup. Global accepts
+    it. The proplist failures seen on first boot were a STALE
+    pre-fix binary; a clean rebuild on the fix branch shows 0.
+  - OTP differential (the convergence reference, captured live this
+    session): an OTP 29.0.1 2-node `peer` cluster
+    (`global:register_name(myglobal, Pid1)` on n1 -> `yes`,
+    `global:sync()` both, `global:whereis_name(myglobal)` on n2 ->
+    the n1 pid, `global:registered_names()` -> `[myglobal]`,
+    `converged=true`). DREAM must match this.
+
+GAP FILED (BLOCKS the convergence PROOF -- runtime crates, not
+acceptance-harness-owned, so filed not fixed) -- **repeated inbound
+dist RPC wedges the kernel processes and SEGFAULTS the daemon.** With
+the nodeup fix in place I could NOT drive `register_name`/`sync`/
+`whereis_name` across the live cluster to prove registry convergence,
+because the dist request/reply path on the daemon is unstable under
+repeated short-lived inbound connections from a hidden control node:
+  - Repro (deterministic): boot 2 DREAM daemons (OTP ebins,
+    `start_apps=["kernel","stdlib"]`, shared embedded EPMD). From an
+    OTP 29 `escript` hidden control node, connect and issue several
+    `rpc:call`/`erpc:call` (or repeated `dreamvm-cli cluster
+    app-status`). The FIRST one or two calls succeed
+    (`erlang:whereis`, one `app-status kernel` -> `running`); then
+    calls start returning `{badrpc,timeout}` / `{erpc,timeout}` /
+    `dist channel went down before ... completed` intermittently, and
+    within a few rounds the EPMD-hosting daemon dies with
+    `Segmentation fault (core dumped)`.
+  - Correlated symptom: a STORM of
+    `dreamvm_sched::wedge: wedge-sentinel: process is Runnable but
+    not in run queue; producer flipped status without enqueueing --
+    auto-recovering` on the kernel pids 15/16/17/20
+    (`global_name_server` is 17) every time a new inbound peer
+    connects -- the wakeup-loss invariant the debug-only
+    `check_wedge_invariant` sentinel
+    (`dreamvm-sched/src/run_loop/drain.rs`,
+    `#[cfg(debug_assertions)]`) masks. In a RELEASE build the
+    sentinel is compiled out, so those wedged kernel procs would be
+    permanently lost (rpc would hang forever, not intermittently).
+  - Two distinct runtime defects, both in the dist+sched seam (NOT
+    `global`, NOT the nodeup fix): (1) the wakeup-loss on kernel
+    procs at each nodeup/inbound-connect (a real bug the sentinel
+    only papers over in debug); (2) the SIGSEGV under inbound-dist
+    churn (no Rust panic / backtrace -- a raw segfault, suspect the
+    accept/handshake path or the unsafe-arena GC under connection
+    churn). Owners: `dreamvm-sched` (wakeup-loss) + `dreamvm-node` /
+    `dreamvm-distribution` (accept/handshake) / `dreamvm` GC.
+  - Scope: this is the residual gate on PROVING `global` cluster-wide
+    name registration end-to-end. The nodeup-shape half (this
+    session's target) is DONE; convergence cannot be asserted on a
+    live cluster until the kernel-proc wedge + the segfault are
+    fixed. Also still needs `erlang:system_info(creation)` (filed
+    separately) for full global parity.
 
 GAP FILED (minor, harness/CLI ergonomics) -- **`dreamvm-cli cluster
 ping|nodes|status` ignore the EPMD address.** Only `cluster

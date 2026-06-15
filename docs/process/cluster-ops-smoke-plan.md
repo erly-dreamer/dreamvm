@@ -100,20 +100,34 @@ works against real daemons EXCEPT OTP `global` multi-node convergence.
 | Cross-node spawn / link / monitor / `exit/2` + DOP_EXIT/DOWN + nodedown | `dist_exit_link_e2e`, `dist_spawn_link_monitor`, `multi_peer_remote_monitor` (live 2-daemon differential) | WORKS |
 | pg join/leave/get_members convergence | `dynamic_member` | WORKS (pg matches bare `{nodeup, Node}`) |
 | Distributed-app placement / failover / takeover | R5b/R6 (differential) | WORKS |
-| **OTP `global` register/whereis/sync cross-node convergence** | live-daemon log + OTP differential | **BROKEN -- nodeup Info-shape mismatch** |
+| OTP `global` nodeup acceptance (`global_name_server` up + accepts map nodeup) | live-daemon log | WORKS -- map-nodeup fix validated 2026-06-15 (0 "unexpected" warnings, both nodes) |
+| **OTP `global` register/whereis/sync cross-node convergence** | live-daemon RPC + OTP differential | **NOT PROVEN -- blocked by a dist+sched RPC wedge/segfault, not by global** |
 
-**The `global` gap (filed in `backlog.md` §7 Sweep results):** OTP 29's
+**The `global` nodeup-shape gap is RESOLVED (2026-06-15).** OTP 29's
 `global_name_server` subscribes `monitor_nodes(true, #{connection_id => true})`
 and its nodeup `handle_info` clauses require a **map** Info
-`#{connection_id := CId}` (`global.erl:1433`).  DREAM's nodeup-drain
-(`dreamvm-sched/src/run_loop/helpers.rs::apply_nodeup_to_subscribers`) emits the
-legacy **proplist** Info `{nodeup, Node, [{node_type, visible}]}`, which matches
-none of global's clauses -> "received an unexpected message" -> the cross-node
-registry never syncs.  Deterministically reproduced (2 daemons + OTP ebins log
-the rejected `handle_info({nodeup,'nN@...',[{node_type,visible}]}, _)`); OTP's
-2-node cluster CONVERGES the same scenario.  Fix is in runtime crates
-(`dreamvm-sched` emit + `dreamvm-bif-erlang`/`dreamvm-process` per-subscription
-option tracking), NOT acceptance-harness-owned.
+`#{connection_id := CId}` (`global.erl:1433`).  The map-shaped-nodeup fix makes
+the nodeup-drain (`dreamvm-sched/src/run_loop/helpers.rs::apply_nodeup_to_subscribers`
++ `dreamvm-distribution/src/router.rs::deliver_nodeup`) emit
+`#{connection_id => CId, node_type => visible}` to MAP subscribers (keyed on
+`ProcessFlags.monitor_nodes_with_map_info_count`) and keep the proplist for
+legacy LIST subscribers.  Validated live on a real 2-daemon DREAM cluster (OTP
+ebins, `start_apps=["kernel","stdlib"]`): `global_name_server` is running on
+both nodes and accepts the nodeup -- **0** "received an unexpected message"
+warnings (was 2x per node).
+
+**Convergence itself is NOT yet provable end-to-end (filed in `backlog.md` §7
+Sweep results).**  Driving `register_name`/`sync`/`whereis_name` over a live
+cluster is blocked by TWO dist+sched runtime defects (NOT `global`, NOT the
+nodeup fix): (1) a wakeup-loss on the kernel processes at every inbound nodeup
+(a storm of `wedge-sentinel: Runnable but not in run queue` -- the debug-only
+`check_wedge_invariant` masks it; release builds would lose those procs); and
+(2) a raw **SIGSEGV** of the daemon under repeated inbound dist RPC churn (no
+Rust panic).  Together they make `rpc:call`/`erpc:call` intermittently time out
+and eventually crash the daemon.  The OTP differential for convergence is
+captured (an OTP 29 2-node `peer` cluster CONVERGES: `whereis_name` on n2 ->
+the n1 pid, `registered_names` -> `[myglobal]`).  Owners: `dreamvm-sched`
+(wakeup-loss) + `dreamvm-node`/`dreamvm-distribution`/`dreamvm` GC (segfault).
 
 ---
 
