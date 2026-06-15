@@ -596,6 +596,22 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// `None` means no halt was requested this slot.
     pub halt_request: Option<&'a mut Option<i32>>,
+    /// Set by [`maybe_arm_halt_drain`] when an `erlang:halt/0,1,2` call on the
+    /// flush=true integer-status path arms the drain: the *calling* process must
+    /// terminate AT the halt site (no bytecode after `halt` runs), matching OTP's
+    /// `halt_2` -> `erts_halt`, which never returns to its caller.
+    ///
+    /// `halt_request` (above) arms the VM-wide drain so *other* processes' pending
+    /// io flushes before the OS exit; this flag is the orthogonal per-caller fate:
+    /// the runtime-BIF intercept sites read it after dispatch and, when set,
+    /// finalize the slot as a process exit (`DispatchStep::Halt`) instead of
+    /// returning the BIF's `ok` and advancing past the call. Reset to `false`
+    /// after each slot build; the intercept consumes it.
+    ///
+    /// Distinct from `halt_request` because `init:stop/{0,1}` and `init:reboot/0`
+    /// also arm `halt_request` but are genuinely async (their caller DOES return
+    /// `ok` and runs on, per OTP `init.erl`); only `erlang:halt` stops the caller.
+    pub halt_caller: bool,
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Option<Arc<PersistentTermTable>>,
     /// Per-VM scheduler configuration (Chain S Phase 1).
@@ -669,6 +685,7 @@ impl<'a> ProcessBifCtx<'a> {
             loaded_modules: Vec::new(),
             init_args: None,
             halt_request: None,
+            halt_caller: false,
             persistent_term_table: None,
             scheduler_info: None,
         }
@@ -4722,9 +4739,12 @@ fn dispatch_erlang_runtime_bif(
 /// exit BIF body (`None`).
 ///
 /// Returns:
-/// - `Some(Ok(ok))` -- flush=true + integer status: the drain is armed via
-///   `ctx.halt_request`; the halt surfaces at run-queue quiescence. The caller
-///   sees `ok` (it is about to be torn down with the VM).
+/// - `Some(Ok(ok))` -- flush=true + integer status: the VM-wide drain is armed
+///   via `ctx.halt_request` (so OTHER processes' pending io flushes before the
+///   OS exit) AND `ctx.halt_caller` is set so the runtime-BIF intercept site
+///   terminates the CALLING process at the halt site (GAP-12). The returned
+///   `ok` is a placeholder the intercept discards: OTP's `halt_2` -> `erts_halt`
+///   never returns to its caller, so no bytecode after `halt` runs.
 /// - `Some(Err(badarg))` -- malformed status or options (OTP `badarg`),
 ///   propagated before any exit so a bad `halt/2` call raises rather than
 ///   killing the VM.
@@ -4767,6 +4787,16 @@ fn maybe_arm_halt_drain(
             if req.is_none() {
                 *req = Some(code);
             }
+            // GAP-12: OTP's `halt_2` -> `erts_halt` never returns to its caller;
+            // the calling process is stopped AT the halt site. Arming the drain
+            // above is the VM-wide "flush other processes' io" half; this flag is
+            // the per-caller half. The runtime-BIF intercept sites read it after
+            // dispatch and finalize the slot as a process exit instead of
+            // returning the `ok` below and advancing past the call. The returned
+            // `ok` is a benign placeholder -- the intercept discards it and exits
+            // the caller, so no bytecode after `halt` runs (no stray
+            // `{badmatch, ok}` from the continuation).
+            ctx.halt_caller = true;
             Some(Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
             )))
@@ -8828,6 +8858,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Finalize a runtime-BIF intercept value, honouring the GAP-12 halt-caller
+    /// signal: when `erlang:halt/0,1,2` (flush=true integer status) armed
+    /// `ProcessBifCtx::halt_caller`, the calling process must terminate AT the
+    /// halt site -- OTP's `halt_2` -> `erts_halt` never returns to its caller.
+    /// Returning `DispatchStep::Halt` finalizes the slot as a normal process
+    /// exit, so no bytecode after `halt` runs (the VM-wide drain, armed
+    /// separately via `halt_request`, still flushes other processes' io before
+    /// the OS exit). The placeholder `value` is discarded (the process is
+    /// exiting; it produces no further result).
+    ///
+    /// For every other runtime BIF (`halt_caller` unset) this is a transparent
+    /// pass-through to [`Self::finish_intercept_value`]. The flag check is a cold
+    /// branch off the dispatch hot loop (`#[cold]` on the halt arm keeps the
+    /// common path lean per the C12-C16 codegen study).
+    fn finish_intercept_value_or_halt(
+        &mut self,
+        value: Term,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        if self.proc_ctx.as_ref().is_some_and(|ctx| ctx.halt_caller) {
+            return self.terminate_caller_at_halt_site();
+        }
+        self.finish_intercept_value(value, is_tail)
+    }
+
+    /// GAP-12 cold arm: terminate the calling process at an `erlang:halt` site.
+    ///
+    /// Split out and `#[cold]`-marked so the rare halt path does not bloat the
+    /// codegen of the inlined runtime-BIF intercept on the hot dispatch loop.
+    #[cold]
+    #[inline(never)]
+    fn terminate_caller_at_halt_site(&mut self) -> Result<DispatchStep, InterpError> {
+        // Consume the one-shot so a later runtime BIF in the (now-dying) slot
+        // cannot re-trigger; the slot ends here regardless.
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            ctx.halt_caller = false;
+        }
+        // `DispatchStep::Halt` finalizes the slot: the scheduler exits the
+        // process Normal. X[0] is irrelevant (the process produces no value).
+        Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))
+    }
+
     /// Try the `code:*` intercept (D1b). Returns `None` when the module isn't
     /// `code` or `dispatch_code_bif` doesn't recognise the function (falls
     /// through to autoload + undef). `is_tail` selects between non-tail
@@ -9694,7 +9766,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(match rt_result {
-            Ok(v) => self.finish_intercept_value(v, is_tail),
+            // GAP-12: `erlang:halt` sets `halt_caller` to stop the caller here.
+            Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
     }
@@ -10406,7 +10479,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::Intercept,
             );
             return Some(match halt_result {
-                Ok(v) => self.finish_intercept_value(v, is_tail),
+                // GAP-12: stop the caller at the halt site (apply path).
+                Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
                 Err(exc) => Err(InterpError::Exception(exc)),
             });
         }
@@ -16220,6 +16294,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             match halt_result {
                 Ok(v) => {
+                    // GAP-12: `erlang:halt` stops the caller at the halt site --
+                    // OTP's `halt_2` never returns to its caller. Finalize the
+                    // slot as a process exit instead of advancing past the apply.
+                    if self.proc_ctx.as_ref().is_some_and(|ctx| ctx.halt_caller) {
+                        return self.terminate_caller_at_halt_site();
+                    }
                     self.process.x_regs[0] = v;
                     self.process.ip += 1;
                 }
@@ -16503,6 +16583,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
                 return match halt_result {
                     Ok(v) => {
+                        // GAP-12: `erlang:halt` stops the caller at the halt
+                        // site -- OTP's `halt_2` never returns to its caller.
+                        if self.proc_ctx.as_ref().is_some_and(|ctx| ctx.halt_caller) {
+                            return self.terminate_caller_at_halt_site();
+                        }
                         self.process.x_regs[0] = v;
                         self.tail_return_step()
                     }

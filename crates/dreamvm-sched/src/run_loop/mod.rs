@@ -706,6 +706,10 @@ impl Scheduler {
                 // port_info/1,2 reach the scheduler's PortTable.
                 port_table: Some(&mut self.io.port_table),
                 halt_request: Some(&mut self.io.pending_halt),
+                // GAP-12: fresh each slot. `maybe_arm_halt_drain` sets this when
+                // an `erlang:halt` flush-drain call must stop its caller at the
+                // halt site; the interp intercept consumes it within the slot.
+                halt_caller: false,
                 persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {
                     // R5: the scheduler count is sourced from the runtime

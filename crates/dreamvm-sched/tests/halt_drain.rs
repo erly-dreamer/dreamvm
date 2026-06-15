@@ -469,3 +469,179 @@ fn erlang_halt_via_dynamic_apply_drains_before_halt_surfaces() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GAP-12: `erlang:halt/0,1` must terminate the *calling* process at the halt
+/// site -- no bytecode after the `halt` call in the caller may run. OTP's
+/// `halt_2` never returns to its caller (`erts_halt` proceeds to the OS exit
+/// after the flush); the calling process is stopped where it called `halt`.
+///
+/// DREAM's flush=true drain (the OTP-faithful "let other processes' pending io
+/// flush before exit" behaviour) used to also return the atom `ok` to the
+/// caller and let it keep executing past its own `halt`. That extra execution
+/// is the bug: `dialyzer --version` does `io:format(...), erlang:halt(0)` and
+/// DREAM ran on, producing a stray `{badmatch, ok}` from code that was never
+/// meant to run.
+///
+/// Failing-first proof: the caller raises `error(after_halt_ran)` AFTER the
+/// `halt`. If the caller runs past the halt site (the bug) the raise surfaces a
+/// `RunResult::Exception` with reason `after_halt_ran`. With the fix the caller
+/// terminates *at* the halt site (a normal process exit), the raise never runs,
+/// and only `HaltRequested(0)` surfaces. The drain still arms, so a process
+/// spawned before the halt still gets its slot.
+///
+/// OTP reference: `erl -noshell -eval 'io:format("x~n"), erlang:halt(0),
+/// io:format("AFTER~n")'` prints only "x" -- the caller stops at `halt`.
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` -> `erts_halt` (no
+/// `BIF_RET` to the caller).
+#[test]
+fn erlang_halt_terminates_caller_at_halt_site() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("haltsite");
+
+    // The `error(after_halt_ran)` is dead code per OTP (halt never returns), so
+    // it must never execute. If it runs, the process exits abnormally and the
+    // run loop sees a `RunResult::Exception` -- the loud failing-first signal.
+    compile(
+        &erlc,
+        &dir,
+        "halt_caller_stop",
+        "-module(halt_caller_stop).\n\
+         -export([run/0, child/0]).\n\
+         run() ->\n\
+             spawn(halt_caller_stop, child, []),\n\
+             erlang:halt(0),\n\
+             error(after_halt_ran).\n\
+         child() ->\n\
+             child_done.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("halt_caller_stop.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut exited = 0usize;
+    let mut halt_code = None;
+    let mut saw_exception = false;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::Exited(..) => exited += 1,
+            RunResult::Exception(..) => saw_exception = true,
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !saw_exception,
+        "the caller must terminate AT the halt site: the `error(after_halt_ran)` \
+         after `erlang:halt(0)` must never run (no RunResult::Exception)"
+    );
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "erlang:halt(0) must still surface HaltRequested(0) via the flush-drain"
+    );
+    assert_eq!(
+        exited, 2,
+        "the caller exits normally at the halt site (1) and the child spawned \
+         before the halt still drains (1): 2 normal exits, no exception"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GAP-12, the precise `dialyzer --version` reproduction: a pattern match on
+/// the result of `erlang:halt(0)` that would fail if the caller ran past the
+/// halt site. With the pre-fix bug, `erlang:halt(0)` returned the atom `ok`, so
+/// `other = erlang:halt(0)` raised `{badmatch, ok}` -- exactly the stray
+/// dialyzer error. With the fix the caller halts before the match runs, so no
+/// `{badmatch, ok}` is ever produced.
+///
+/// Failing-first proof: with the bug a `RunResult::Exception` (reason
+/// `{badmatch, ok}`) surfaces; with the fix only `HaltRequested(0)` surfaces.
+#[test]
+fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("haltbadmatch");
+
+    compile(
+        &erlc,
+        &dir,
+        "halt_badmatch",
+        "-module(halt_badmatch).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             other = erlang:halt(0).\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("halt_badmatch.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut halt_code = None;
+    let mut saw_exception = false;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::Exception(..) => saw_exception = true,
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !saw_exception,
+        "the caller must halt before the `other = ...` match runs: no \
+         {{badmatch, ok}} (the dialyzer --version stray error)"
+    );
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "erlang:halt(0) must surface HaltRequested(0) via the flush-drain"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

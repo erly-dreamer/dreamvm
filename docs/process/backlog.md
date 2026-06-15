@@ -2412,18 +2412,37 @@ faithful):
   and writes a structurally-valid classic PLT (`plt_info` reads it back,
   warnings byte-match OTP). DT-4 write path is unblocked; DT-3 read-path
   regression is resolved (the same `ets_dict_to_dict` conversion).
-- **GAP-12 (NEW 2026-06-15, slot-2; crate `dreamvm-bif-erlang` /
-  `dreamvm-interp`): `erlang:halt/0,1` does not terminate the calling
-  process.** Code after `erlang:halt(N)` still executes; the OS exit code
-  is correct but the synchronous "nothing runs after halt" contract is
-  violated. Repro: `go(_) -> io:format("B~n"), erlang:halt(0),
-  io:format("A~n").` -- DREAM prints B then A; OTP prints only B. This is
-  *why* `dream dialyzer --version` / `--help` crash with `{badmatch,ok}`
-  at `dialyzer_cl_parse.erl:43`: the version/help clauses
-  (`dialyzer_cl_parse.erl:265-273`) do `io:format(...), erlang:halt(0)`;
-  on DREAM the halt returns `ok`, falls through, and the `{Command,Opts}=`
-  match at line 43 fails on `ok`. The version string itself prints
-  byte-exact (`Dialyzer version v6.0`).
+- **GAP-12 (RESOLVED 2026-06-15, slot-3; crate `dreamvm-interp`):
+  `erlang:halt/0,1` does not terminate the calling process.** Code after
+  `erlang:halt(N)` still executed; the OS exit code was correct but the
+  synchronous "nothing runs after halt" contract was violated. Repro:
+  `go(_) -> io:format("B~n"), erlang:halt(0), io:format("A~n").` -- DREAM
+  printed B then A; OTP prints only B. This was *why* `dream dialyzer
+  --version` / `--help` crashed with `{badmatch,ok}` at
+  `dialyzer_cl_parse.erl:43`: the version/help clauses
+  (`dialyzer_cl_parse.erl:265-273`) do `io:format(...), erlang:halt(0)`; on
+  DREAM the halt returned `ok`, fell through, and the `{Command,Opts}=` match
+  at line 43 failed on `ok`. ROOT CAUSE: `maybe_arm_halt_drain` (the flush=true
+  integer-status path) armed the VM-wide drain (`ctx.halt_request`) but then
+  returned `Some(Ok(ok))` to the caller, so the calling process kept executing
+  to run-queue quiescence -- the `ok` was the dialyzer `{badmatch, ok}`. FIX:
+  added `ProcessBifCtx::halt_caller` (per-caller fate, distinct from the VM-wide
+  `halt_request` drain that `init:stop` also arms but which IS async). The
+  flush=true halt path now sets `halt_caller = true`; the four runtime-BIF
+  intercept sites (the two `finish_intercept_value_or_halt` calls + the two
+  apply-path inline checks) read it after dispatch and finalize the slot as a
+  normal process exit (`DispatchStep::Halt`) instead of returning `ok` and
+  advancing past the call -- no bytecode after `halt` runs in the caller, while
+  the drain STILL flushes other processes' io before the OS exit (existing drain
+  tests stay green). Matches OTP `halt_2` -> `erts_halt` (never `BIF_RET`s to
+  its caller; `erts/emulator/beam/bif.c`, `erts/emulator/beam/erl_process.c`).
+  Failing-first proof: two real-fixture differential tests
+  (`erlang_halt_terminates_caller_at_halt_site`,
+  `erlang_halt_no_badmatch_ok_from_caller_continuation` in
+  `dreamvm-sched/tests/halt_drain.rs`) FAIL with the fix reverted (the
+  `error(after_halt_ran)`/`{badmatch, ok}` signatures) and PASS with it. Green
+  both flip states. Verified end-to-end: `dream dialyzer --version` now prints
+  `Dialyzer version v6.0` and exits 0 (no `{badmatch, ok}`).
 - **GAP-13 (FIXED 2026-06-15, slot-4; crate `dreamvm-cli`):
   `erl_prim_loader:get_loader_config/0` -> `badarg` on a relative
   `-pa`/`-pz`.** A relative code-path dir (`-pa .`) made
@@ -2452,10 +2471,10 @@ Next levers: ~~GAP-8~~ DONE; ~~GAP-9 (DT-4 boot UAF)~~ RESOLVED + verified;
 ~~GAP-11/GAP-14 (`ets:foldl/3` tail-call resume accumulator corruption;
 gated DT-4 build AND regressed DT-3 read)~~ **RESOLVED 2026-06-15 (slot-1)
 -- DT-4 `--build_plt --apps erts` now COMPLETES + writes a valid PLT**;
-then GAP-10 (single-beam `calling_self`), GAP-12 (`erlang:halt`
-non-termination, blocks `--version`/`--help`); ~~GAP-13 (relative
-`-pa`)~~ FIXED 2026-06-15 (slot-4); then DT-5 typer source mode. DT-6
-full-PLT perf stays deferred.
+then GAP-10 (single-beam `calling_self`); ~~GAP-12 (`erlang:halt`
+non-termination, blocked `--version`/`--help`)~~ RESOLVED 2026-06-15
+(slot-3); ~~GAP-13 (relative `-pa`)~~ FIXED 2026-06-15 (slot-4); then DT-5
+typer source mode. DT-6 full-PLT perf stays deferred.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
@@ -2794,8 +2813,8 @@ differential: the
 OTP install in this headless env boots an interactive eshell on the
 `ct_run` CLI path and exits 0 without running cases unless driven via
 `ct:run_test/1`; the reliable oracle is the programmatic `{2,2,{0,0}}`.
-GAP-12 `erlang:halt` non-termination also affects the `-s erlang halt`
-CLI terminator -- see §9.)
+GAP-12 `erlang:halt` non-termination (now RESOLVED, slot-3) also affected
+the `-s erlang halt` CLI terminator -- see §9.)
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed

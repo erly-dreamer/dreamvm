@@ -1227,6 +1227,20 @@ ETS / port / code-server / higher-order-BIF surfaces landed. Current fields:
 - `loaded_modules: Vec<Arc<DreamModule>>` -- modules auto-loaded this slot,
   drained back to the scheduler.
 - `halt_request: Option<&'a mut Option<i32>>` -- `erlang:halt/{0,1}` exit code.
+- `halt_caller: bool` -- GAP-12 per-caller fate flag. `maybe_arm_halt_drain`
+  sets it on the `erlang:halt/{0,1,2}` flush=true integer-status path so the
+  runtime-BIF intercept terminates the *calling* process AT the halt site
+  (`DispatchStep::Halt`), matching OTP's `halt_2` -> `erts_halt` which never
+  returns to its caller. Orthogonal to `halt_request`: that arms the VM-wide
+  drain so *other* processes' pending io flushes before the OS exit; this flag
+  is the caller's fate. Distinct because `init:stop/{0,1}` / `init:reboot/0`
+  also arm `halt_request` but ARE async (their caller returns `ok` and runs on,
+  per OTP `init.erl`) -- only `erlang:halt` stops the caller. Reset per slot;
+  the four intercept sites (the two `finish_intercept_value_or_halt` calls plus
+  the two apply-path inline checks) consume it within the slot. Without it, the
+  `ok` placeholder fell through and bytecode after `halt` ran -- the dialyzer
+  `{badmatch, ok}` (`dialyzer --version`/`--help` do
+  `io:format(...), erlang:halt(0)`).
 - `persistent_term_table: Option<Arc<PersistentTermTable>>` -- the
   `persistent_term:*` store.
 - `scheduler_info: Option<SchedulerInfo>` -- scheduler count / id / SMP flag
