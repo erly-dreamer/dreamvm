@@ -2346,6 +2346,22 @@ faithful):
   on DREAM the halt returns `ok`, falls through, and the `{Command,Opts}=`
   match at line 43 fails on `ok`. The version string itself prints
   byte-exact (`Dialyzer version v6.0`).
+  ROOT CAUSE CONFIRMED (slot-2, 2026-06-15): this is an `dreamvm-interp`
+  concern, NOT `dreamvm-bif-erlang`. The bif-erlang `halt/{0,1,2}` bodies
+  (`lifecycle.rs`) correctly call `std::process::exit()` and never return.
+  The divergence is `maybe_arm_halt_drain` in `dreamvm-interp/src/lib.rs`:
+  for the flush=true integer-status path it ARMS the scheduler halt-drain
+  (`ctx.halt_request = Some(code)`) and returns `Some(Ok(ok))` to the
+  caller, so the calling process keeps running until run-queue quiescence
+  instead of terminating at the halt site. This is the same deliberate
+  "run-past-halt" drain-design tradeoff already noted under *escript
+  run-past-halt* above and in `docs/process/escript-verify-investigation.md`
+  (chosen so pending io flushes to the tty before exit). The fix lives in
+  interp/sched (terminate the calling process at the halt site while still
+  draining other runnable io processes); it is out of `dreamvm-bif-erlang`
+  scope and is FILED here for the interp owner rather than worked around in
+  the BIF layer. The flush=false / abort / slogan paths already fall through
+  to the immediate-exit BIF body and are unaffected.
 - **GAP-13 (NEW 2026-06-15, slot-2; crate `dreamvm`
   `erl_prim_loader` BIF surface): `erl_prim_loader:get_loader_config/0`
   -> `badarg` on a relative `-pa`/`-pz`.** A relative code-path dir
@@ -2565,8 +2581,17 @@ C BEAM and run both ways:
   / `trap_terminating_top_level` / `trap_terminating_sentinel` and the
   `op_return` / `tail_return_step` / `op_call_ext` / `op_call_ext_only`
   terminal arms.
-- **B-CT-APPEND (NEW 2026-06-15, slot-2 -- the SOLE remaining CT gate;
-  crate: `dreamvm-bif-erlang`).** `erlang:append_element/2` is undefined
+- **B-CT-APPEND (RESOLVED 2026-06-15, slot-2; crate: `dreamvm-bif-erlang`).**
+  `erlang:append_element/2` implemented in `stdlib.rs` (mirrors the sibling
+  `insert_element/3` / `delete_element/2`; cites `bif.c append_element_2`):
+  copies the tuple's elements and appends the term; `badarg` if arg1 is not
+  a tuple. Differential vs OTP 29.0.1 confirmed byte-for-byte
+  (`{a,b},c -> {a,b,c}`; `{},x -> {x}`; `notatuple,x -> badarg`). Three unit
+  tests added (`append_element_*`); `cargo test -p dreamvm-bif-erlang` green
+  under default and `dreamvm-term/unsafe-arena`. CT should now progress past
+  the `ct_framework:init_tc` `append_element` EXIT to actual testcase
+  execution. Original report retained below.
+  `erlang:append_element/2` was undefined
   on DREAM. `test_server:run_test_case_apply/1` (`test_server.erl:413`)
   builds every testcase apply-tuple with `erlang:append_element(Args,
   Extra)`, so each CT testcase fails `ct_framework:init_tc` with
@@ -2598,10 +2623,10 @@ run as live host pids), so the log-write substrate is **verified ready**
 by a real DREAM `ct_run`). B-CT-GL and B-CT-TRAP are RESOLVED.
 
 **Gap roadmap (current, ordered):**
-1. **B-CT-APPEND** (DOMINANT, the SOLE remaining CT blocker) --
-   `erlang:append_element/2` is undefined; `test_server` builds every
-   testcase apply-tuple with it, so all cases fail. `dreamvm-bif-erlang`.
-   One missing BIF between DREAM and the `{2,2,{0,0}}` tally.
+1. **B-CT-APPEND** -- RESOLVED (2026-06-15, slot-2). `erlang:append_element/2`
+   implemented in `dreamvm-bif-erlang/src/stdlib.rs`, differential vs OTP
+   29.0.1 confirmed. The CT-blocking `init_tc` apply-tuple build now succeeds;
+   CT should reach actual testcase execution (next: DT-CT-2 below).
 2. **B-CT-GL** -- RESOLVED + verified (boot-MFA GL is `user`; CT no
    longer deadlocks, the log tree is produced). `dreamvm-sched`/`-process`.
 3. **B-CT-TRAP** -- RESOLVED (top-level / HO-callback tail-call BIF traps

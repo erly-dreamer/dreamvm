@@ -661,6 +661,22 @@ float_fmt is a separate sweep that needs the Display impl moved up the
 layer stack first. Logged as a follow-up; `io:format` (the boot-path consumer)
 already uses the erly renderer, which is what Phase 1's DoD calls for.
 
+## v0.6 CT-unblock: `erlang:append_element/2` (in `src/stdlib.rs`)
+
+`erlang:append_element(Tuple, Term)` returns a new tuple with `Term`
+appended as the last element (`append_element({a,b}, c) -> {a,b,c}`;
+`append_element({}, x) -> {x}`); `badarg` if arg1 is not a tuple, with no
+constraint on arg2. Mirrors the sibling `insert_element/3` /
+`delete_element/2` bodies. OTP source: `erts/emulator/beam/bif.c`
+`append_element_2` (copies the arity, walks the elements, writes
+`BIF_ARG_2` last). Differential vs OTP 29.0.1 confirmed byte-for-byte.
+
+This was the SOLE remaining Common Test gate (backlog B-CT-APPEND):
+`test_server:run_test_case_apply/1` builds every testcase apply-tuple
+with `erlang:append_element/2`, so without it every CT case failed
+`ct_framework:init_tc`. With the BIF in place CT progresses to real
+testcase execution.
+
 ## Dependencies
 
 - `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` used in

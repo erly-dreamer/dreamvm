@@ -262,6 +262,32 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
 }
 
 // ---------------------------------------------------------------------------
+// erlang:append_element/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:append_element/2` -- return a new tuple with `Term` appended as the
+/// last element.
+///
+/// `append_element({a, b}, c)` returns `{a, b, c}`; `append_element({}, x)`
+/// returns `{x}`. Raises `error:badarg` if the first argument is not a tuple.
+/// There is no constraint on the appended term.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `append_element_2` (line 3073):
+/// `if (is_not_tuple(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then copies the
+/// tuple's elements and writes `BIF_ARG_2` as the final element.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "append_element", arity = 2, cost = 1)]
+pub fn bif_append_element(tuple: Term, term: Term) -> Result<Term, Exception> {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
+            let mut new_elems = elems.to_vec();
+            new_elems.push(term);
+            Ok(Term::tuple(new_elems))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:setelement/3
 // ---------------------------------------------------------------------------
 
@@ -7264,6 +7290,36 @@ mod phase4_iter_tests {
     #[test]
     fn insert_element_non_tuple_second_arg_is_badarg() {
         assert!(bif_insert_element_inner(Term::int(1), Term::int(42), Term::int(0)).is_err());
+    }
+
+    // ---- erlang:append_element/2 ----
+
+    #[test]
+    fn append_element_appends_to_pair() {
+        // append_element({a, b}, c) -> {a, b, c}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
+        let t = tuple(vec![atom_a.clone(), atom_b.clone()]);
+        let r = bif_append_element_inner(t, atom_c.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
+    }
+
+    #[test]
+    fn append_element_onto_empty_tuple() {
+        // append_element({}, x) -> {x}
+        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
+        let t = tuple(vec![]);
+        let r = bif_append_element_inner(t, atom_x.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_x]));
+    }
+
+    #[test]
+    fn append_element_non_tuple_first_arg_is_badarg() {
+        // append_element(notatuple, x) -> badarg
+        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
+        let notatuple = Term::atom(erly_symbols::Atom::from_utf8(b"notatuple").unwrap());
+        assert!(bif_append_element_inner(notatuple, atom_x).is_err());
     }
 
     // ---- binary_to_float/1 ----
