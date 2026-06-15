@@ -2431,6 +2431,103 @@ fn dream_erl_noshell_eval_halt_exits_0() {
     );
 }
 
+/// `-eval` must preserve Erlang string literals exactly as the user's argv
+/// supplied them. The argv-to-vm.args bridge used to treat embedded double
+/// quotes as vm.args quoting syntax and stripped them before `erl_eval` saw the
+/// expression.
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_preserves_string_literals() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skip: dream_erl_eval_preserves_string_literals requires mise-pinned OTP 29.0.1");
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    let expr = r#"io:format("ok~n"), halt()."#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl string-literal eval",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl string-literal eval",
+    );
+
+    assert_eq!(dream.status.code(), c_erl.status.code());
+    assert_eq!(dream.stdout, c_erl.stdout);
+    assert_eq!(dream.stderr, c_erl.stderr);
+    assert_eq!(dream.stdout, "ok\n");
+}
+
+/// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
+/// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
+#[cfg(unix)]
+#[test]
+fn dream_elixir_e_preserves_string_literals() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
+        eprintln!(
+            "skip: dream_elixir_e_preserves_string_literals requires mise OTP 29.0.1 \
+             and Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+    let real_elixir = elixir_root.join("bin/elixir");
+    if !real_elixir.is_file() {
+        eprintln!(
+            "skip: pinned Elixir frontend missing at {}",
+            real_elixir.display()
+        );
+        return;
+    }
+
+    let expr = r#"IO.puts("ok")"#;
+    let mut c_elixir = std::process::Command::new(&real_elixir);
+    c_elixir.args(["-e", expr]);
+    let c_elixir = command_output_with_timeout(
+        c_elixir,
+        std::time::Duration::from_secs(30),
+        "C BEAM elixir string-literal eval",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream
+        .args(["elixir", "-e", expr])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(45),
+        "DREAM elixir string-literal eval",
+    );
+
+    assert_eq!(dream.status.code(), c_elixir.status.code());
+    assert_eq!(dream.stdout, c_elixir.stdout);
+    assert_eq!(dream.stderr, c_elixir.stderr);
+    assert_eq!(dream.stdout, "ok\n");
+}
+
 // ---------------------------------------------------------------------------
 // -args_file expansion: inline command-line and nested chaining
 //

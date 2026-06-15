@@ -118,24 +118,17 @@ fixed.
    module through Elixir's `ParallelChecker` -- mix, `.exs` scripts --
    trips this. This is the Elixir compiler-path gap that gates the whole
    `mix` toolchain. NB: `elixir -e 'IO.puts(:ok)'` (atom arg) works;
-   the **`-e` string-literal quoting bug** (below) is a separate issue
-   that ALSO breaks `IO.puts("ok")`.
+   the resolved `-e` string-literal forwarding bug below used to break
+   `IO.puts("ok")` separately.
 
-3. **`erl -eval` / `elixir -e` argument string-mangling (BROKEN for
-   string literals).** `dream erl -noshell -eval 'io:format("ok~n"),
-   halt().'` fails with an `erl_scan` `{illegal,string}` error: the
-   `-eval` payload is mangled before it reaches `erl_eval` -- the
-   scanner stops right after `io:format("ok~n"` and the residual
-   `"), halt().\n"` is rejected. `io:format("done\n")` fails with
-   `syntax error before: '\\'` (backslash double-escaped). The same
-   class hits `elixir -e 'IO.puts("ok")'` (the `"ok"` string literal is
-   stripped -> `undefined variable "ok"`). The bare/atom forms
-   (`halt(0).`, `erlang:display(ok),halt().`, `IO.puts(:ok)`) work, so
-   the boot path is fine -- the bug is in how `dreamvm_boot_driver`
-   forwards/escapes the `-eval` / `-e` string argument. This is a real
-   BEAM-compat divergence in the command-line `-eval`/`-e` plumbing.
-   (The measured `erl` boot number above uses a working eval form so the
-   boot cost is real; the `-eval` string bug is independent of boot.)
+3. **RESOLVED after this measurement: `erl -eval` / `elixir -e`
+   string-literal argument forwarding.** The 2026-06-15 sweep found that
+   `dream erl -noshell -eval 'io:format("ok~n"), halt().'` failed with an
+   `erl_scan` `{illegal,string}` error and `elixir -e 'IO.puts("ok")'`
+   reached Elixir as `IO.puts(ok)`. The root cause was the inline argv to
+   vm.args bridge treating embedded quotes as vm.args source quoting. The
+   bridge now backslash-escapes argument tokens before reparsing; focused
+   regressions compare both commands against pinned OTP / Elixir output.
 
 ## Bottom line
 
@@ -153,7 +146,6 @@ not memory/perf:
 - `iex` hangs (interactive Elixir shell never reaches/exits prompt).
 - `mix` + `.exs` compilation -> `ParallelChecker.verify/1 undefined`
   (the Elixir build-tool wall).
-- `-eval` / `-e` string-literal argument mangling (cmdline plumbing).
 
 None of these is an OOM or an irreducible perf cliff; they are
-correctness gaps in the interp/boot-driver/Elixir-compiler paths.
+correctness gaps in the interp / Elixir-compiler paths.

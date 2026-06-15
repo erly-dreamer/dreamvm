@@ -398,10 +398,12 @@ surface is still future work.
     args as individual binary strings (`bs2ss` convention). Multiple `-s`/
     `-run` flags are executed in source order. Requires the `otp-interp-boot`
     feature; warn-and-skip without it.
-  - **`-eval <Expr>`** -- accepted, stored in `init_args` (so
-    `init:get_argument(eval)` works), and `tracing::warn!`ed. The dispatch
-    half (calling `erl_eval:exprs/2` inside the running VM) is a v0.6 gap;
-    see *Deferred* below.
+  - **`-eval <Expr>`** - accepted, stored in `init_args` (so
+    `init:get_argument(eval)` works), and dispatched after boot through
+    `BootExecutor::run` as `erl_eval:eval_str/1` when stdlib is on the
+    auto-load path. Inline argv expression tokens are escaped before the
+    vm.args bridge reparses them, so string literals, backslashes, intra-line
+    whitespace, and `#` survive command-line forwarding.
 
   **VM-capacity flags (`+` prefix, Chain C, v0.6).** Parsed via
   `dreamvm_config::parse_vm_flags` (in `dreamvm-config`); stored as
@@ -603,9 +605,9 @@ surface is still future work.
     (run phase)
 
   Both forms now route through the OTP-compat path.  The remaining
-  blockers for a full `gleam run` (escript module loading, `-eval`
-  dispatch, `-boot` script with OTP lib paths) are the pre-existing
-  deferred items listed below.
+  blockers for a full `gleam run` (escript module loading and `-boot`
+  script with OTP lib paths) are the pre-existing deferred items listed
+  below.
 
 - **erl-mode native distribution (B-DIST, v0.6).** Any `erl`-mode boot
   with `-sname`/`-name` (a bare `dream -sname x`, `dream ct_run`, or any
@@ -825,15 +827,7 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   heart/systemd can restart it. An in-process restart loop (re-running
   `run_node` without a process restart) is explicitly OUT per ADR 0012;
   systemd/Docker restart policies are the intended mechanism.
-- **`-eval <Expr>` dispatch (Chain C second half)** -- the flag is parsed,
-  stored in `init_args`, and `tracing::warn!`ed. The dispatch half requires
-  calling `erl_scan:string/1` + `erl_parse:parse_exprs/1` + `erl_eval:
-  exprs/2` inside the running scheduler, which needs a `BootInstruction`-
-  level shim or a native BIF bridge. Engineering reason: OTP's expression
-  evaluator is deep Erlang infrastructure; a BEAM-faithful `-eval` needs the
-  full `erl_eval` + `erl_parse` + `erl_scan` module chain loaded and the
-  scheduler running. Tracked as Chain C second half in the backlog.
-- **`.erlang` startup file (task #101, Chain C)** -- OTP reads
+- **`.erlang` startup file (task #101, Chain C)** - OTP reads
   `$HOME/.erlang` after boot via `c:erlangrc/0` -> `file:path_eval/2`
   -> `erl_eval:exprs/2`. The `.boot` script path already works: a
   standard OTP `.boot` file ends with `{apply, {c, erlangrc, []}}` and
@@ -844,7 +838,8 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   hook is wired in `run_node` as `read_erlang_startup_file()`; it logs
   at WARN when `$HOME/.erlang` exists but cannot be evaluated, and is
   silent when the file is absent (matching OTP's enoent behaviour).
-  Unblocks when Chain C (eval substrate) lands.
+  Unblocks when the lazy-load path can load stdlib's c/file/eval chain
+  before the startup hook.
 - **`+P`/`+Q`/`+S`/`+A`/`+t`/`+zdbbl`/`+Bd`/`+W` full wiring (Chain C
   second half)** -- flags are parsed and logged; subsystem APIs (process-table
   cap, port-table cap, multi-scheduler pool, atom-table cap, tokio blocking

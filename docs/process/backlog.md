@@ -115,10 +115,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
 >   - `mix --version` + `elixir <file>.exs` -> `Module.ParallelChecker.
 >     verify/1 is undefined` (the Elixir compiler-path / build-tool wall;
 >     `elixir -e` with an atom arg works because it bypasses the checker).
->   - `erl -eval` / `elixir -e` mangle string *literals* (`io:format("ok~n")`
->     -> `erl_scan {illegal,string}`; `IO.puts("ok")` -> `undefined
->     variable "ok"`). Bare/atom forms work, so it is the boot-driver
->     `-eval`/`-e` argument-forwarding plumbing, not boot.
 >   dialyzer's erts-PLT full build remains the genuine per-instruction
 >   cliff (known-glacial; a SUBSTRATE/ratio concern, not a usability-floor
 >   question for `--version`, which passes). The irreducible "slower than
@@ -2069,23 +2065,6 @@ design doc.) Remaining forward work:
   compile (shares the `compile:file` source prereq with typer DT-5 /
   dialyzer DT-2), **DT-CT-5** realistic single-node suite; DT-CT-6
   distributed CT / hooks / cover deferred.
-- **`-eval`/`-e` STRING-LITERAL mangling (open, HIGH; `dreamvm-cli`
-  boot-driver arg-forwarding; was filed narrow as "B-EVAL-SCAN").**
-  Re-measure 2026-06-15 (`devtool-usability-2026-06-15.md`) showed this is
-  far broader + more severe than the original CT-specific filing: DREAM's
-  boot-driver mangles plain STRING LITERALS in both `erl -eval` and
-  `elixir -e`. `erl -noshell -eval 'io:format("ok~n"), halt().'` ->
-  `erl_scan {illegal,string}`; `elixir -e 'IO.puts("ok")'` -> `undefined
-  variable "ok"`. Bare/atom forms work (`erlang:display(ok)` /
-  `IO.puts(:ok)`), so it is the `-eval`/`-e` argument-forwarding plumbing
-  in `dreamvm_boot_driver`, NOT boot or the scanner per se -- a quoting/
-  escaping mishandling of the passed expression string. **This breaks
-  `erl -eval 'io:format(...)'`, THE canonical erl invocation, so it is a
-  top compat-binary functional bug (CB-4-adjacent), not minor.** The
-  original CT case (a `-eval` mixing single-quoted atoms + nested parens,
-  worked around with a compiled driver + `-run`) is the same bug. Fix the
-  arg-forwarding/quoting; differential `erl -eval`/`elixir -e` over
-  string-literal + quoted-atom + nested-paren expressions vs C BEAM.
 - **`iex` hangs (open; `dreamvm-cli`/interp interactive Elixir shell).**
   Re-measure 2026-06-15: `iex` boots (~366 MB steady, no OOM) but never
   reaches/exits a responsive prompt -- it TIMES OUT even on `--version`

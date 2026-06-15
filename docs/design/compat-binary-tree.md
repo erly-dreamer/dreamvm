@@ -79,7 +79,7 @@ below is cited to the actual `dreamvm-cli` source.
 | Item | State | Evidence |
 |------|-------|----------|
 | `erl` (interactive) | **DONE** | `main.rs:180` `Command::Erl`; `daemon_cmd.rs:run` with `--shell`; raw-mode pty REPL verified green (recent commits). |
-| `erl` (non-interactive `-noshell -eval/-s/-run`) | **DONE** | `run_erl_shim_inner` (`daemon_cmd.rs:2369`) dispatches `-eval` as `Apply(erl_eval, eval_str, [Bin])`, `-s`/`-run` as `Apply` (2386-2453). Halt propagation wired (2470-2485). **NOTE: the doc-comment at 2280-2295 calls `-eval` a "Gap" -- that comment is STALE; the code below it implements it.** |
+| `erl` (non-interactive `-noshell -eval/-s/-run`) | **DONE** | `run_erl_shim_inner` dispatches `-eval` as `Apply(erl_eval, eval_str, [Bin])`, `-s`/`-run` as `Apply`, and propagates `erlang:halt/0,1,2` to the process exit code. Inline argv tokens are escaped before the vm.args bridge reparses them, so `-eval` string literals survive command-line forwarding. |
 | argv[0] shim dispatch | **PARTIAL** | `OTP_SHIM_NAMES = ["erl","iex","elixir","mix"]` (`main.rs:38`). Missing: `erlc`, `escript`, `gleam`. No per-flag erlexec-arity table -- `erl_shim_wants_shell` (`daemon_cmd.rs:439`) uses a fixed-arity match (zero-value `-noshell`/`-noinput`/`-nouser`); the documented `-env FOO -noshell` divergence stands. |
 | `-args_file` expansion | **DONE** | `run_as_erl` expands `-args_file` before the shell decision (`daemon_cmd.rs:316-343`). |
 | `-config` (sys.config) multi-file last-wins | **DONE** | `daemon_cmd.rs:1796-1818`. |

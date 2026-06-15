@@ -318,10 +318,11 @@ Backlog: "asdf / mise / kerl plugin" in Compat-binary tree.
 
 **PARTIAL: `erl` compat wrapper.**
 The `erl` binary in the compat tree accepts `-name`, `-sname`,
-`-setcookie`, `-config`, `-pa`, `-pz`. The following flags are
-accepted-and-ignored: `-boot` (when using the bare-erl path without
-`dreamvm daemon`), `+K`, `+M*` flags, nested `-args_file` chaining,
-the `.erlang` startup file, and `-eval` full dispatch.
+`-setcookie`, `-config`, `-pa`, `-pz`, expands `-args_file` chains,
+resolves named `-boot` values through the pinned OTP root, and dispatches
+`-eval` through stdlib's `erl_eval:eval_str/1` when the stdlib code path is
+available. Remaining partial pieces include stubbed `+K` / `+M*` VM flags
+and the lazy-load `.erlang` startup-file hook.
 Backlog: "`erl` remaining gaps" in the Compat-binary tree cluster.
 
 ---

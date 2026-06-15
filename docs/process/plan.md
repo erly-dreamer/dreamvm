@@ -273,8 +273,8 @@ dev-tool usability floor note.
 
 1. **CB-4u functional tool blockers.** Work the current usability-floor gaps:
    `rebar3 compile` GAP-R2 `{badfun}`, IEx prompt hang, Elixir
-   `Module.ParallelChecker.verify/1`, and string-literal forwarding for
-   `erl -eval` / `elixir -e`.
+   `Module.ParallelChecker.verify/1`, and any newly surfaced compat-tool
+   functional gaps.
 2. **Drain the v0.6-IN BIF/OTP-surface backlog** after the drop-in tool path
    is no longer hiding missing surfaces.
 3. **Push both mains** (DREAM + erly), respecting the erly/DREAM
@@ -282,13 +282,11 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4c basename symlink PATH harness.** The integration suite now creates a
-temp dir containing `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix`
-symlinks to `dreamvm-cli`, prepends it to PATH, verifies shell resolution,
-and runs OTP-matched smoke probes through those basenames. OTP and Elixir
-discovery now scan past DREAM's own compat symlinks, so drop-in PATH layouts
-can still find the backing pinned installs. The escript launcher also mirrors
-OTP's pre-script option split and missing-filename error.
+**CB-4u string-literal eval forwarding.** Inline compat argv tokens are now
+escaped when reshaped into vm.args text, preserving literal quotes,
+backslashes, intra-line whitespace, and `#` through the existing parser. The
+`erl -eval 'io:format("ok~n"), halt().'` and `elixir -e 'IO.puts("ok")'`
+probes now match the pinned OTP / Elixir outputs.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

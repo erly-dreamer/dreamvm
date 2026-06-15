@@ -1368,13 +1368,31 @@ fn erl_flags_to_vm_args_text(tokens: &[String]) -> String {
             lines.push(tok.clone());
         } else if let Some(last) = lines.last_mut() {
             last.push(' ');
-            last.push_str(tok);
+            last.push_str(&vm_args_escape_arg(tok));
         }
         // A leading value with no preceding flag is ignored (malformed input).
     }
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+fn vm_args_escape_arg(tok: &str) -> String {
+    if tok.is_empty() {
+        return "''".to_string();
+    }
+
+    let mut escaped = String::with_capacity(tok.len());
+    for c in tok.chars() {
+        match c {
+            ' ' | '\t' | '\x0c' | '\x0b' | '#' | '"' | '\'' | '\\' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Build a [`DistTlsConfig`] from B2's parsed [`DistTlsParams`].
@@ -2020,8 +2038,11 @@ async fn run_node(
     //
     // `erl_eval:exprs/2` requires erl_eval.beam, erl_parse.beam,
     // erl_scan.beam, epp.beam, and file.beam to all be loaded and callable
-    // from inside a running Erlang scheduler. This is the same gap that
-    // blocks `-eval` dispatch (see `run_erl_shim_inner`).
+    // from inside a running Erlang scheduler. This is not the daemon `-eval`
+    // path: `run_erl_shim_inner` dispatches `-eval` through
+    // `erl_eval:eval_str/1` when stdlib is on the auto-load path. The
+    // remaining blocker here is the lazy-load `.erlang` hook's need to load
+    // and run the stdlib c/file/eval chain after normal boot.
     //
     // Two paths exist:
     //
@@ -3386,12 +3407,13 @@ fn run_flag_to_mfa(
 /// ## Current status: stub (blocked on eval substrate)
 ///
 /// The full implementation requires dispatching `c:erlangrc/0` through the
-/// running Erlang scheduler with stdlib loaded -- the same eval-substrate
-/// requirement that blocks `-eval` dispatch. This function is a no-op stub
-/// that logs a debug trace so the call-site clearly names the hook in the boot
-/// sequence. See the call-site comment in `run_node` for the full analysis and
-/// the exact code shape to use once the eval substrate is ready (task #101,
-/// Chain C).
+/// running Erlang scheduler with the stdlib c/file/eval chain loaded on the
+/// lazy-load path. The normal `-eval` shim already runs through
+/// `erl_eval:eval_str/1`; this hook remains separate because `c:erlangrc/0`
+/// also depends on the startup-file path and file server pieces. This function
+/// is a no-op stub that logs when the hook is observable. See the call-site
+/// comment in `run_node` for the full analysis and the code shape to use once
+/// the lazy-load startup hook is ready (task #101, Chain C).
 ///
 /// ## `.boot` script path: already works
 ///
@@ -7176,6 +7198,28 @@ mod tests {
         ];
         let text = erl_flags_to_vm_args_text(&tokens);
         assert_eq!(text, "-noshell\n-pa a/ebin b/ebin\n");
+    }
+
+    #[test]
+    fn erl_flags_reshape_preserves_eval_string_literals() {
+        let expr = r#"io:format("ok~n"), halt()."#.to_string();
+        let tokens = vec!["-eval".to_string(), expr.clone()];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        let parsed = erly_config::parse_vm_args(text.as_bytes()).expect("reshaped args parse");
+
+        assert_eq!(parsed.flags[0].name, "-eval");
+        assert_eq!(parsed.flags[0].args, vec![expr]);
+    }
+
+    #[test]
+    fn erl_flags_reshape_preserves_spaces_hash_quotes_and_backslash() {
+        let value = r#"one two#three'four"five\six"#.to_string();
+        let tokens = vec!["-extra".to_string(), value.clone(), "".to_string()];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        let parsed = erly_config::parse_vm_args(text.as_bytes()).expect("reshaped args parse");
+
+        assert_eq!(parsed.flags[0].name, "-extra");
+        assert_eq!(parsed.flags[0].args, vec![value, String::new()]);
     }
 
     #[test]
