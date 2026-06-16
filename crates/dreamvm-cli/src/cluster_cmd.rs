@@ -11,20 +11,23 @@
 //! genuine cluster probe (it exercises EPMD lookup + the real dist handshake),
 //! not a claim about a daemon's internal state.
 //!
-//! - `cluster ping <peer> --name <self> --cookie <c>` -- dial `<peer>` and
-//!   report `pong` (connected) or `pang` (unreachable), mirroring
-//!   `net_adm:ping/1`.
-//! - `cluster nodes <peer> --name <self> --cookie <c>` -- dial `<peer>` and
-//!   print the node names the connection enumerates (`nodes/0` semantics from
-//!   the prober's vantage: the peer it just connected to).
-//! - `cluster status <peer> --name <self> --cookie <c>` -- dial `<peer>` and
-//!   query it via OTP `rpc:call` for connected nodes, hidden nodes, and uptime.
+//! - `cluster ping <peer> --name <self> --cookie <c> [--epmd-address A]`
+//!   dials `<peer>` and reports `pong` (connected) or `pang` (unreachable),
+//!   mirroring `net_adm:ping/1`.
+//! - `cluster nodes <peer> --name <self> --cookie <c> [--epmd-address A]`
+//!   dials `<peer>` and prints the node names the connection enumerates
+//!   (`nodes/0` semantics from the prober's vantage: the peer it just
+//!   connected to).
+//! - `cluster status <peer> --name <self> --cookie <c> [--epmd-address A]`
+//!   dials `<peer>` and queries it via OTP `rpc:call` for connected nodes, hidden
+//!   nodes, and uptime.
 //!   Uses `erly-rpc-tokio`'s `AsyncClient` to drive the dist connection directly
 //!   without a running DREAM scheduler, matching the `erly-code-tokio` pattern.
 //!
 //! Attaching to a live daemon to read its full pool (a control-plane RPC) is a
 //! deferred follow-on; it needs an IPC surface the daemon does not expose yet.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
@@ -122,7 +125,7 @@ pub struct AppStatusArgs {
     pub cookie: String,
     /// The EPMD address to resolve the peer's dist port through (`host:port`).
     /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
-    /// against a private / embedded EPMD on a non-standard port (CB-5).
+    /// against a private or embedded EPMD on a non-standard port (CB-5).
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 }
@@ -143,6 +146,11 @@ pub struct ProbeArgs {
     /// The shared distribution cookie. Must match the peer's cookie.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
+    /// The EPMD address to resolve the peer's dist port through (`host:port`).
+    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
+    /// against a private or embedded EPMD on a non-standard port (CB-5).
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
 }
 
 /// Run `cluster`. Returns the process exit code.
@@ -169,6 +177,23 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
     std::process::ExitCode::from(code)
 }
 
+fn parse_epmd_address(epmd_address: Option<&str>) -> Result<SocketAddr, u8> {
+    match epmd_address {
+        Some(addr) => addr.parse().map_err(|e| {
+            eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
+            EXIT_USAGE
+        }),
+        None => Ok(SocketAddr::from(([127, 0, 0, 1], 4369))),
+    }
+}
+
+fn connect_options(epmd_address: Option<&str>) -> Result<ConnectOptions, u8> {
+    Ok(ConnectOptions {
+        epmd_address: parse_epmd_address(epmd_address)?,
+        ..Default::default()
+    })
+}
+
 /// Build a transient hidden prober node and dial the peer. Returns the
 /// connected `DreamNode` + its `ProcessTable` on success, or an exit code on a
 /// usage / connect failure.
@@ -177,7 +202,8 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
     // never shared with the daemon scheduler. No need to thread the canonical table.
     let atoms = Arc::new(AtomTable::default());
     let proc_table = ProcessTable::new(Arc::clone(&atoms));
-    let mut node = match DreamNode::start(&args.name, &args.cookie, atoms) {
+    let epmd_addr = parse_epmd_address(args.epmd_address.as_deref())?;
+    let mut node = match DreamNode::with_epmd(&args.name, &args.cookie, atoms, epmd_addr) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("error: invalid prober node name {:?}: {e}", args.name);
@@ -316,13 +342,7 @@ async fn connect_rpc_client(
 
     let dflags = DFlags::default();
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
-    let mut opts = ConnectOptions::default();
-    if let Some(addr) = epmd_address {
-        opts.epmd_address = addr.parse().map_err(|e| {
-            eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
-            EXIT_USAGE
-        })?;
-    }
+    let opts = connect_options(epmd_address)?;
 
     let conn = erly_erldist_tokio::connect(&identity, &peer_name, cookie, &opts)
         .await
@@ -442,7 +462,10 @@ async fn probe_status(args: ProbeArgs) -> u8 {
     let dflags = DFlags::default();
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
 
-    let opts = ConnectOptions::default();
+    let opts = match connect_options(args.epmd_address.as_deref()) {
+        Ok(opts) => opts,
+        Err(code) => return code,
+    };
 
     // --- Phase 2: connect via erly-erldist-tokio directly (bypassing DreamNode
     //     so we can drive the connection with the erly-rpc-tokio AsyncClient). ---
@@ -639,16 +662,10 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
 
     let dflags = DFlags::default();
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
-    let mut opts = ConnectOptions::default();
-    if let Some(addr) = &args.epmd_address {
-        match addr.parse() {
-            Ok(sock) => opts.epmd_address = sock,
-            Err(e) => {
-                eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
-                return EXIT_USAGE;
-            }
-        }
-    }
+    let opts = match connect_options(args.epmd_address.as_deref()) {
+        Ok(opts) => opts,
+        Err(code) => return code,
+    };
 
     let conn = match erly_erldist_tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
         Ok(c) => c,

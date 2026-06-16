@@ -1892,6 +1892,58 @@ mod unit_tests {
         assert!(!OTP_SHIM_NAMES.contains(&"erlc"));
     }
 
+    // Cluster probe parser.
+
+    fn parsed_cluster_probe_epmd(subcommand: &str) -> Option<String> {
+        let cli = Cli::try_parse_from([
+            "dream",
+            "cluster",
+            subcommand,
+            "peer@127.0.0.1",
+            "--name",
+            "probe@127.0.0.1",
+            "--cookie",
+            "cookie",
+            "--epmd-address",
+            "127.0.0.1:54321",
+        ])
+        .expect("cluster probe args must parse");
+
+        let Command::Cluster(args) = cli.command else {
+            panic!("expected cluster command");
+        };
+        match args.what {
+            cluster_cmd::ClusterWhat::Ping(p)
+            | cluster_cmd::ClusterWhat::Nodes(p)
+            | cluster_cmd::ClusterWhat::Status(p) => p.epmd_address,
+            other => panic!("expected probe subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cluster_ping_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("ping").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
+    #[test]
+    fn cluster_nodes_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("nodes").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
+    #[test]
+    fn cluster_status_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("status").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
     // -- CB-1: erlc launcher flag assembly --
 
     #[test]

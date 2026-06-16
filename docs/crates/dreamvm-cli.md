@@ -661,15 +661,17 @@ surface is still future work.
   exercises the real EPMD lookup + dist handshake. For `status`, uses
   `erly-erldist-tokio` + `erly-rpc-tokio::AsyncClient` directly to issue real
   OTP `rpc:call` requests without a local DREAM scheduler (mirrors `erly-code-tokio`).
-  - `cluster ping <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`,
-    print `pong` (connected, exit 0) or `pang` (unreachable, exit 1).
-  - `cluster nodes <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`
-    and print the node names the connection enumerates.
-  - `cluster status <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>` and
-    query via `rpc:call`: `erlang:nodes(connected)`, `erlang:nodes(hidden)`,
-    `erlang:statistics(uptime)`. Displays visible/hidden nodes, mesh counts,
-    uptime. OTP references: `net_kernel.erl nodes/1` (node enumeration),
-    `erl_bif_info.c statistics(uptime)` (returns `{WallClockMs, _}`).
+  - `cluster ping <PEER> [--name <SELF>] [--cookie <C>] [--epmd-address <ADDR>]`
+    dials `<PEER>`, then prints `pong` (connected, exit 0) or `pang`
+    (unreachable, exit 1).
+  - `cluster nodes <PEER> [--name <SELF>] [--cookie <C>] [--epmd-address <ADDR>]`
+    dials `<PEER>` and prints the node names the connection enumerates.
+  - `cluster status <PEER> [--name <SELF>] [--cookie <C>] [--epmd-address <ADDR>]`
+    dials `<PEER>` and queries via `rpc:call`: `erlang:nodes(connected)`,
+    `erlang:nodes(hidden)`, `erlang:statistics(uptime)`. Displays
+    visible/hidden nodes, mesh counts, uptime. OTP references:
+    `net_kernel.erl nodes/1` for node enumeration and `erl_bif_info.c` for
+    `statistics(uptime)` (returns `{WallClockMs, _}`).
 
 - **`dreamvm-cli doctor` (v0.6 #cc-3).** Local health-check battery for DREAM
   node prerequisites. Prints `PASS`/`FAIL` + one-line reason for each check;
@@ -987,8 +989,10 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   `dreamvm_distribution::DistTlsConfig` and threads into `DreamNode::with_tls`
   (the C5 seam). Mapping unit-tested; half-specified TLS is a loud config
   error (B2).
-- `cluster ping <peer>` reports `pang` + exit 1 for an unreachable peer
-  (no panic); `cluster nodes` lists the connection's enumerated nodes.
+- `cluster ping`/`nodes`/`status` accept `--epmd-address` and validate
+  malformed addresses; `cluster ping <peer>` reports `pang` + exit 1 for an
+  unreachable peer (no panic); `cluster nodes` lists the connection's
+  enumerated nodes.
 - `#![forbid(unsafe_code)]` holds; `cargo xtask check-layers` clean (the
   cli->node edge is a same-layer L9 DAG; sched/application/ets/distribution
   are downward).

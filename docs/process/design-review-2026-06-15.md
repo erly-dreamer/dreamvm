@@ -136,8 +136,9 @@ one buffer / one module / one iteration is a "passes while broken" trap.
 - **`erlang:system_info(creation)`** -- flips `global_converge.rs`
   `EXPECT_CONVERGENCE` to true (global cross-node already resolves
   `whereis_name`; this is the last probe assertion). BIF surface gap-fill.
-- **CLI `--epmd-address` parity** -- `cluster ping`/`nodes`/`status` lack the
-  flag `cluster global-converge` has; can't probe an embedded-EPMD cluster.
+- **CLI `--epmd-address` parity**: closed 2026-06-16. `cluster ping`,
+  `cluster nodes`, and `cluster status` now share the EPMD address flag with
+  `app-status` and `global-converge`.
 
 ## Routing
 The actionable design items (#1 escape-audit + choke-point convergence +

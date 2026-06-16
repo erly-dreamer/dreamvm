@@ -1070,18 +1070,6 @@ across other clusters. This section names them as a coherent set.
   harness sharing VmRegistries across tests. Workaround:
   `cargo test ... -- --test-threads=1` for trace tests, or serialize
   via `serial_test` per-binary mutex.
-- **`cluster ping`/`nodes`/`status` lack `--epmd-address`.** Only
-  `cluster global-converge` (GlobalConvergeArgs) carries the
-  `--epmd-address` flag; the `ProbeArgs`-based probes resolve a peer
-  through the default EPMD / `ERL_EPMD_PORT` only, which does not
-  reliably reach a peer registered with an EMBEDDED EPMD on a
-  non-standard port (`epmd_mode=auto`). Surfaced by `scripts/soak-dist.sh`:
-  its supplementary `cluster ping` liveness probe reports `pang` against a
-  healthy embedded-EPMD cluster (the load-bearing `global-converge` probe,
-  which has the flag, drives the real churn fine). Add `--epmd-address` to
-  `ProbeArgs` for probe/CLI parity. `crates/dreamvm-cli/src/cluster_cmd.rs`
-  (`ProbeArgs`). Display/probe parity, not a runtime fault.
-
 # Erly consumption
 
 Net-new erly crates DREAM should consume for v0.6. Each names a
@@ -1938,18 +1926,6 @@ The pre-fix `global` nodeup-shape / wedge-sentinel / inbound-churn-SIGSEGV
 defects and the resolver/locker `lock_set`-drop + receive-timer-wake stalls
 are closed (the live churn-survival + cross-node-whereis proofs are in git +
 the `global_converge` acceptance test).
-
-**Open (dreamvm-cli, harness/CLI ergonomics): `dreamvm-cli cluster
-ping|nodes|status` ignore the EPMD address.** Only `cluster
-app-status` exposes `--epmd-address`; the other three subcommands
-hardcode `127.0.0.1:4369` (`ProbeArgs` has no flag; `DreamNode::start`
-+ `probe_status`'s `ConnectOptions::default()` both default to 4369)
-and do not honour `ERL_EPMD_PORT`, so they cannot probe a cluster
-running on a private/embedded EPMD on an ephemeral port (the CB-5
-embedded-EPMD shape the acceptance harness + R5b/R6 use). Fix
-(`dreamvm-cli` crate): add `--epmd-address` to `ProbeArgs` and thread
-it into `DreamNode::with_epmd` / `ConnectOptions.epmd_address`, exactly
-as `AppStatusArgs` already does. Low risk; operator-ergonomics only.
 
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3

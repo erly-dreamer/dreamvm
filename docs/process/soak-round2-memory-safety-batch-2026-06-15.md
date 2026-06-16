@@ -144,19 +144,17 @@ All harness comparisons canonicalise the print framing before diffing:
 `io:format("~p")` on `erl` PRETTY-PRINTS (line-wraps large terms). That
 is a display difference, not a value difference -- see findings below.
 
-## Findings (filed as open backlog entries, NOT runtime defects this round)
+## Findings (filed as backlog entries, NOT runtime defects this round)
 
 No correctness, stability, or leak defect surfaced under any workload.
-Two harness-adjacent observations filed as forward-looking backlog items:
+Two harness-adjacent observations were filed as forward-looking backlog items;
+current disposition:
 
-1. **`cluster ping`/`nodes`/`status` lack `--epmd-address`.** Only
-   `cluster global-converge` takes it; the `ProbeArgs` probes resolve the
-   peer through the default EPMD / `ERL_EPMD_PORT` only, which does not
-   reliably reach a peer registered with an EMBEDDED EPMD on a
-   non-standard port. So `soak-dist.sh`'s extra `ping` liveness probe
-   reports `pang` even on a healthy cluster (the load-bearing
-   `global-converge` probe, which has the flag, drives the real churn).
-   A CLI/probe parity gap, not a runtime fault.
+1. **`cluster ping`/`nodes`/`status` EPMD address parity.** This was closed
+   on 2026-06-16. The `ProbeArgs` probes now accept the same
+   `--epmd-address` flag as `cluster global-converge`, so `soak-dist.sh` can
+   point its supplementary `ping` liveness probe at an embedded EPMD on a
+   non-standard port.
 
 2. **`dream run` term printer does not pretty-print.** It emits a term
    flat on one line; OTP's `io:format("~p")` line-wraps large
