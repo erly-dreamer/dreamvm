@@ -2936,6 +2936,70 @@ fn pdict_via_higher_order_bif_apply_fun() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Non-runtime intercept families must also be visible from the ordinary
+/// dynamic-apply sites, not only from direct `CallExt` and native HO callback
+/// application.
+///
+/// `code:is_loaded/1` is a synchronous `code:*` intercept. If a dynamic site
+/// misses that intercept, DREAM autoloads `code.beam` and runs its
+/// `nif_error` stub instead of returning `false` for an unknown module.
+///
+/// The fixture drives every dynamic shape with the module atom passed as a
+/// runtime value:
+/// - `M:is_loaded/1` in non-tail position -> `Apply`
+/// - `tail(M) -> M:is_loaded/1` -> `ApplyLast`
+/// - `fun M:is_loaded/1` called directly -> `CallFun2`
+/// - `erlang:apply(F, Args)` -> `erlang:apply/2` intercept
+/// - `erlang:apply(M, is_loaded, Args)` -> `erlang:apply/3` intercept
+#[test]
+fn code_intercept_reaches_dynamic_apply_sites() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("dynamic-code-intercepts");
+    compile(
+        &erlc,
+        &dir,
+        "dyn_code_intercepts",
+        "-module(dyn_code_intercepts).\n\
+         -export([run/3]).\n\
+         run(M, Args2, Args3) ->\n\
+             Apply = M:is_loaded(no_such_mod_apply),\n\
+             Tail = tail(M),\n\
+             F = fun M:is_loaded/1,\n\
+             CallFun = F(no_such_mod_callfun),\n\
+             Apply2 = erlang:apply(F, Args2),\n\
+             Apply3 = erlang:apply(M, is_loaded, Args3),\n\
+             {Apply, Tail, CallFun, Apply2, Apply3}.\n\
+         tail(M) -> M:is_loaded(no_such_mod_tail).\n",
+    );
+    let value = drive_caller_with_args(
+        &dir,
+        "dyn_code_intercepts",
+        vec![
+            atom("code"),
+            list1(atom("no_such_mod_apply2")),
+            list1(atom("no_such_mod_apply3")),
+        ],
+    );
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected 5-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 5, "result must be a 5-tuple, got {value:?}");
+    for (idx, elem) in elems.iter().enumerate() {
+        match elem.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "false",
+                "dynamic code intercept element {idx} must be false"
+            ),
+            other => panic!("dynamic code intercept element {idx} must be false, got {other:?}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // process_limit / port_limit -- OTP-default reporting + `system_limit` cap
 // ---------------------------------------------------------------------------

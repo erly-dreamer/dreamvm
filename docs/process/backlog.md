@@ -1240,17 +1240,20 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply intercept gaps -- the non-runtime families remain (Gate-1).**
-  The runtime-state arm is wired (`apply_fun_inner`'s external-fun arm threads
-  the `ProcessBifCtx` through the pdict + runtime-state intercepts + the
-  `ProcessBifTable`, so `fun erlang:get/1` etc. handed to a native HO BIF
-  dispatches like a direct call; `interp_intercepts_via_higher_order_bif_apply_fun`).
-  REMAINING: the non-runtime intercept families (code / init / file / port /
-  persistent_term CallExt intercepts) are still unreachable via dynamic apply
-  -- e.g. `apply(persistent_term, get, [K])` from erl_eval. Sweep the same way
-  (add the intercept arms to the apply/2,3 + Apply-opcode + call_fun +
-  apply_fun_inner sites). Pinned by the `#[ignore]`'d
-  `pdict_via_higher_order_bif_apply_fun` / `erlang_runtime_bifs.rs`.
+- **Dynamic-apply intercept residuals (Gate-1).** The runtime-state, pdict,
+  ProcessBifTable, and synchronous non-runtime families now reach the ordinary
+  dynamic sites (`Apply`, `ApplyLast`, `call_fun`, and `erlang:apply/2,3`), so
+  `code:is_loaded/1` through each shape dispatches like direct `CallExt`
+  (`code_intercept_reaches_dynamic_apply_sites`). `apply_fun_inner` also
+  threads pdict, runtime-state, ProcessBifTable, `persistent_term`, sync
+  `file:*`, and sync `code:*` for native HO callbacks
+  (`interp_intercepts_via_higher_order_bif_apply_fun`,
+  `pdict_via_higher_order_bif_apply_fun`). REMAINING: trapping or otherwise
+  step-shaped intercepts are still not uniformly modeled through every dynamic
+  site, especially port/send, `code:{purge,soft_purge}`, async
+  `file:{pread,pwrite}`, hibernate, and cross-process `process_info` /
+  `check_process_code`. Finish those as a trap-capable dynamic-intercept helper
+  instead of adding more term-only one-offs.
 - **Match-spec `IsFunctionArity` requires a literal N at compile time.**
   OTP compiles guard-BIF args as general expressions, so
   `{is_function, '$1', '$2'}` is plausibly legal but a DREAM compile

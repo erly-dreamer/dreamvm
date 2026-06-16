@@ -9871,6 +9871,164 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    fn install_dynamic_apply_args(&mut self, args: &[Term]) -> Vec<Term> {
+        let saved_len = args.len().min(self.process.x_regs.len());
+        let saved = self.process.x_regs[..saved_len].to_vec();
+        if let Some(last) = args.len().checked_sub(1) {
+            self.process.ensure_x(last);
+        }
+        for (i, arg) in args.iter().enumerate() {
+            self.process.x_regs[i] = arg.clone();
+        }
+        saved
+    }
+
+    fn restore_dynamic_apply_args(&mut self, saved: Vec<Term>) {
+        for (i, term) in saved.into_iter().enumerate() {
+            self.process.x_regs[i] = term;
+        }
+    }
+
+    fn sync_bif_return_to_term(
+        result: Result<BifReturn, Exception>,
+        family: &str,
+    ) -> Result<Term, Exception> {
+        match result {
+            Ok(BifReturn::Term(value)) => Ok(value),
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("{family} BIF returned Trap on a synchronous apply path")
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                unreachable!("{family} BIF returned ApplyFunCall on a synchronous apply path")
+            }
+            Err(exc) => Err(exc),
+        }
+    }
+
+    /// Synchronous CallExt-style intercepts for dynamic apply dispatch sites.
+    ///
+    /// `Apply`, `ApplyLast`, `call_fun`, and `erlang:apply/2,3` build the MFA
+    /// at runtime. They still need to see the same synchronous module-level
+    /// intercepts as direct `CallExt` before static BIF, process-BIF, module,
+    /// or autoload fallback. Trapping families stay on their existing direct
+    /// opcode paths unless their helper already returns a plain `Term` here.
+    fn dispatch_sync_intercept_for_apply(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        args: &[Term],
+    ) -> Option<Result<Term, Exception>> {
+        match module_name {
+            "code" => {
+                let saved = self.install_dynamic_apply_args(args);
+                let result = self.proc_ctx.as_mut().and_then(|ctx| {
+                    dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
+                });
+                if result.is_none() {
+                    self.restore_dynamic_apply_args(saved);
+                }
+                result
+            }
+            "init" => {
+                let saved = self.install_dynamic_apply_args(args);
+                let result = self
+                    .proc_ctx
+                    .as_mut()
+                    .and_then(|ctx| dispatch_init(self.process, ctx, func_name, arity));
+                if result.is_none() {
+                    self.restore_dynamic_apply_args(saved);
+                }
+                result
+            }
+            "net_kernel" => {
+                let init_args = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.init_args.as_deref());
+                dispatch_net_kernel(func_name, arity, init_args).map(Ok)
+            }
+            "erl_prim_loader" => self.proc_ctx.as_mut().and_then(|ctx| {
+                dispatch_erl_prim_loader(args, ctx, self.bif_table, func_name, arity).map(Ok)
+            }),
+            "file" => {
+                if func_name == "consult" && arity == 1 {
+                    let ctx = self.proc_ctx.as_ref()?;
+                    return Some(dispatch_file_consult(
+                        &args[0],
+                        self.bif_table,
+                        ctx.atom_table,
+                    ));
+                }
+                dispatch_file_bif(args, self.bif_table, func_name, arity)
+            }
+            "persistent_term" => {
+                let table = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.persistent_term_table.clone())?;
+                let result = dreamvm_persistent_term::dispatch::dispatch(
+                    module_name,
+                    func_name,
+                    arity,
+                    args,
+                    &table,
+                )?;
+                Some(Self::sync_bif_return_to_term(result, "persistent_term"))
+            }
+            "application_controller" => {
+                let ac_tab_absent = self
+                    .proc_ctx
+                    .as_ref()
+                    .map(|ctx| {
+                        ctx.ets_registry.as_ref().is_none_or(|ets| {
+                            ets.read()
+                                .expect("ets registry lock poisoned")
+                                .get_by_name("ac_tab")
+                                .is_none()
+                        })
+                    })
+                    .unwrap_or(true);
+                if !ac_tab_absent {
+                    return None;
+                }
+                let atom = |s: &str| {
+                    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+                };
+                match (func_name, arity) {
+                    ("get_env", 2) => Some(Ok(atom("undefined"))),
+                    ("get_env", 3) => Some(Ok(args[2].clone())),
+                    _ => None,
+                }
+            }
+            "standard_error" if func_name == "start_link" && arity == 0 => Some(Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ignore").expect("atom"),
+            ))),
+            _ if dreamvm_bif_password::PASSWORD_NIF_MODULES.contains(&module_name) => {
+                if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, arity) {
+                    Some(Self::sync_bif_return_to_term(
+                        self.bif_table.dispatch(bif_ref, args),
+                        "password-NIF",
+                    ))
+                } else {
+                    Some(Err(password_nif_unsupported_error(
+                        module_name,
+                        func_name,
+                        arity,
+                    )))
+                }
+            }
+            _ if dreamvm_bif_os_mon::OS_MON_MODULES.contains(&module_name) => {
+                let bif_ref = self.bif_table.lookup(module_name, func_name, arity)?;
+                Some(Self::sync_bif_return_to_term(
+                    self.bif_table.dispatch(bif_ref, args),
+                    "os_mon",
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// `erlang:halt` flush-drain intercept for the dynamic-apply sites.
     ///
     /// The `apply/3`, `Apply`, and `ApplyLast` paths resolve a registered
@@ -10495,6 +10653,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(exc) => Err(InterpError::Exception(exc)),
             });
         }
+        if let Some(sync_result) = self.dispatch_sync_intercept_for_apply(
+            &target_mod_name,
+            &target_fun_name,
+            eff_arity,
+            &expanded,
+        ) {
+            trace_dispatch(
+                trace_label,
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match sync_result {
+                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
         // `init:*` module-level intercept (stop/0, stop/1, reboot/0, ...).
         //
         // `try_dispatch_init` reads args from `self.process.x_regs`, so the
@@ -10918,6 +11094,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         DispatchOutcome::Intercept,
                     );
                     return Some(self.finish_intercept_value(value, is_tail));
+                }
+                if let Some(sync_result) = self.dispatch_sync_intercept_for_apply(
+                    &mod_name,
+                    &fun_name,
+                    closure.arity,
+                    &args,
+                ) {
+                    trace_dispatch(
+                        trace_label,
+                        &mod_name,
+                        &fun_name,
+                        closure.arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    return Some(match sync_result {
+                        Ok(v) => self.finish_intercept_value(v, is_tail),
+                        Err(exc) => Err(InterpError::Exception(exc)),
+                    });
                 }
                 if let Some(rt_result) =
                     self.dispatch_runtime_bif_for_apply(&mod_name, &fun_name, closure.arity, &args)
@@ -15983,6 +16177,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 self.process.x_regs[0] = value;
                 self.process.ip += 1;
+            } else if let Some(sync_result) = {
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                self.dispatch_sync_intercept_for_apply(&mod_name, &fun_name, arity, &args)
+            } {
+                trace_dispatch(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                    DispatchOutcome::Intercept,
+                );
+                match sync_result {
+                    Ok(v) => {
+                        self.process.x_regs[0] = v;
+                        self.process.ip += 1;
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
             } else if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, arity) {
                 trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Bif);
                 let args: Vec<Term> = (0..arity_usize)
@@ -16335,6 +16549,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
+        } else if let Some(sync_result) =
+            self.dispatch_sync_intercept_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+        {
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Intercept,
+            );
+            match sync_result {
+                Ok(v) => {
+                    self.process.x_regs[0] = v;
+                    self.process.ip += 1;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
         } else if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
             trace_dispatch(
                 "Apply",
@@ -16672,6 +16903,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
                 self.process.x_regs[0] = value;
                 return self.tail_return_step();
+            }
+        }
+        {
+            let args: Vec<Term> = (0..arity_usize)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            if let Some(sync_result) =
+                self.dispatch_sync_intercept_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+            {
+                trace_dispatch(
+                    "ApplyLast",
+                    &mod_name_str,
+                    &fun_name_str,
+                    *arity,
+                    DispatchOutcome::Intercept,
+                );
+                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                return match sync_result {
+                    Ok(v) => {
+                        self.process.x_regs[0] = v;
+                        self.tail_return_step()
+                    }
+                    Err(exc) => Err(InterpError::Exception(exc)),
+                };
             }
         }
         // Runtime-state intercept (system_info, memory, statistics, ...):
