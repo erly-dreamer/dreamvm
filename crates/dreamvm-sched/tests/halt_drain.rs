@@ -645,3 +645,91 @@ fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GAP-12 regression for native higher-order BIFs: an external
+/// `fun erlang:halt/1` called from a native loop such as `lists:filtermap/2`
+/// must stop the calling process at the callback site. The outer BIF still
+/// returns a placeholder value internally so the scheduler can arm the
+/// flush-drain, but the native loop must not continue to the next element.
+///
+/// Failing-first proof: before the fix, `lists:filtermap/2` treats the internal
+/// `ok` placeholder from the halt intercept as a real callback result, or keeps
+/// iterating and passes the invalid atom `bad` to `erlang:halt/1`. Either way
+/// the test sees `RunResult::Exception`. With the fix, the caller exits normally
+/// at the first callback's halt site, and the child still drains before
+/// `HaltRequested(0)` surfaces.
+#[test]
+fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("hohalt");
+
+    compile(
+        &erlc,
+        &dir,
+        "ho_halt_caller",
+        "-module(ho_halt_caller).\n\
+         -export([run/0, child/0]).\n\
+         run() ->\n\
+             spawn(ho_halt_caller, child, []),\n\
+             lists:filtermap(fun erlang:halt/1, [0, bad]),\n\
+             error(after_halt_ran).\n\
+         child() ->\n\
+             child_done.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("ho_halt_caller.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut exited = 0usize;
+    let mut halt_code = None;
+    let mut saw_exception = false;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::Exited(..) => exited += 1,
+            RunResult::Exception(..) => saw_exception = true,
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !saw_exception,
+        "the native HO BIF must stop after the callback requests halt, without \
+         scrutinizing the placeholder result or reaching the invalid second element"
+    );
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "erlang:halt(0) inside lists:filtermap/2 must still surface HaltRequested(0)"
+    );
+    assert_eq!(
+        exited, 2,
+        "the caller exits normally at the HO halt site and the child spawned \
+         before the halt still drains"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

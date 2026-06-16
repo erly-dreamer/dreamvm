@@ -32,6 +32,7 @@
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
 use dreamvm_term::Term;
+use erly_symbols::Atom;
 
 use crate::helpers::{
     as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put, map_repr,
@@ -42,6 +43,18 @@ use crate::helpers::{
 #[inline]
 fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C> {
     ctx.as_deref_mut()
+}
+
+fn ok_term() -> Term {
+    Term::atom(Atom::from_utf8(b"ok").expect("ok atom"))
+}
+
+#[inline]
+fn callback_requested_halt<P: BifProcess + ?Sized>(
+    process: &P,
+    ctx: &Option<&mut P::Ctx<'_>>,
+) -> bool {
+    process.apply_fun_requested_halt(ctx.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +166,9 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
 
     // Synchronous fallback (stub processes, external funs).
     let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+    if callback_requested_halt(process, &ctx) {
+        return Ok(BifReturn::Term(ok_term()));
+    }
     let new_pairs = map_put(pairs_owned, key.clone(), new_value);
     Ok(BifReturn::Term(make_map_sorted(new_pairs)))
 }
@@ -233,6 +249,9 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
             }
 
             let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             let new_pairs = map_put(pairs_owned, key.clone(), new_value);
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
@@ -377,6 +396,9 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
         for (idx, k, v1, v2) in collisions {
             process.charge_reductions(1);
             let combined = process.apply_fun(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             result[idx].1 = combined;
         }
         Ok(BifReturn::Term(make_map_sorted(result)))
@@ -418,6 +440,9 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
         for (idx, k, v1, v2) in collisions.into_iter().skip(next_idx) {
             process.charge_reductions(1);
             let combined = process.apply_fun(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             result[idx].1 = combined;
         }
         Ok(BifReturn::Term(make_map_sorted(result)))
@@ -497,6 +522,9 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
             process.charge_reductions(1);
             let combined =
                 process.apply_fun(combiner, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             result.push((k, combined));
         }
         Ok(BifReturn::Term(make_map_sorted(result)))
@@ -538,6 +566,9 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
             process.charge_reductions(1);
             let combined =
                 process.apply_fun(&fun_term, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             result.push((k, combined));
         }
         Ok(BifReturn::Term(make_map_sorted(result)))

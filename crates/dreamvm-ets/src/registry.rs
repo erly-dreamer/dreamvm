@@ -33,6 +33,14 @@ use crate::table::{
     AccessMode, CounterOp, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term,
 };
 
+#[inline]
+fn callback_requested_halt<P: BifProcess + ?Sized>(
+    proc: &P,
+    ctx: &Option<&mut P::Ctx<'_>>,
+) -> bool {
+    proc.apply_fun_requested_halt(ctx.as_deref())
+}
+
 /// Structured table metadata for `ets:tab2file`, collected under a single read
 /// lock by [`EtsRegistry::tab2file_meta`].
 ///
@@ -2165,9 +2173,13 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
         proc.charge_reductions(1);
         let args = [obj, acc];
         let ctx_ref: Option<&mut P::Ctx<'_>> = ctx.as_deref_mut();
-        acc = proc
+        let result = proc
             .apply_fun(fun_term, &args, ctx_ref)
             .map_err(|_| EtsError::BadArg)?;
+        if callback_requested_halt(proc, &ctx) {
+            return Ok(BifReturn::Term(atom_term("ok")));
+        }
+        acc = result;
     }
     Ok(BifReturn::Term(acc))
 }

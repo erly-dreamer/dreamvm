@@ -39,6 +39,7 @@ use dreamvm_error::{
     SortPost,
 };
 use dreamvm_term::{ReprView, Term};
+use erly_symbols::Atom;
 
 use crate::construction::{term_to_vec, vec_to_list};
 use crate::ho_drivers::{SortStep, sort_start, sort_step};
@@ -50,6 +51,18 @@ use crate::ho_drivers::{SortStep, sort_start, sort_step};
 #[inline]
 fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C> {
     ctx.as_deref_mut()
+}
+
+fn ok_term() -> Term {
+    Term::atom(Atom::from_utf8(b"ok").expect("ok atom"))
+}
+
+#[inline]
+fn callback_requested_halt<P: BifProcess + ?Sized>(
+    process: &P,
+    ctx: &Option<&mut P::Ctx<'_>>,
+) -> bool {
+    process.apply_fun_requested_halt(ctx.as_deref())
 }
 
 /// Convert a list argument to a `Vec`, raising `function_clause` on non-lists.
@@ -83,10 +96,13 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
     fun: &Term,
     a: &Term,
     b: &Term,
-) -> Result<bool, Exception> {
+) -> Result<Option<bool>, Exception> {
     process.charge_reductions(1);
     let result = process.apply_fun(fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
-    scrutinize_ord(result)
+    if callback_requested_halt(process, ctx) {
+        return Ok(None);
+    }
+    scrutinize_ord(result).map(Some)
 }
 
 /// Interpret an ordering-fun return value as a boolean, raising
@@ -194,13 +210,9 @@ pub fn start_resumable_sort<P: BifProcess + ?Sized>(
                 let mut cur_a = a;
                 let mut cur_b = b;
                 loop {
-                    process.charge_reductions(1);
-                    let r = process.apply_fun(
-                        fun,
-                        &[cur_a.clone(), cur_b.clone()],
-                        reborrow_ctx(ctx),
-                    )?;
-                    let take_left = scrutinize_ord(r)?;
+                    let Some(take_left) = call_ord_fun(process, ctx, fun, &cur_a, &cur_b)? else {
+                        return Ok(BifReturn::Term(ok_term()));
+                    };
                     match sort_step(&mut state, take_left) {
                         SortStep::Done(sorted) => {
                             return finish_sort(process, ctx, fun, sorted, post);
@@ -234,6 +246,7 @@ fn finish_sort<P: BifProcess + ?Sized>(
             // Begin the dedup pass over the sorted Vec; the continuation keeps
             // the `ListsSort` variant with `post = Usort(Some(dedup))`.
             match start_dedup(process, ctx, fun, &sorted)? {
+                DedupStep::Halted => Ok(BifReturn::Term(ok_term())),
                 DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
                 DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
@@ -254,6 +267,8 @@ fn finish_sort<P: BifProcess + ?Sized>(
 
 /// Outcome of initialising or advancing the dedup pass.
 enum DedupStep {
+    /// The comparator requested halt through `apply_fun`; the caller must stop.
+    Halted,
     /// More comparator calls needed; the closure entry is already set up and
     /// `DedupState` carries the resume position.
     Trapped(DedupState),
@@ -306,8 +321,10 @@ fn start_dedup<P: BifProcess + ?Sized>(
         Ok(DedupStep::Trapped(dedup))
     } else {
         // Synchronous fallback: run the whole dedup inline.
-        let survivors = run_dedup_sync(process, ctx, fun, source, dedup)?;
-        Ok(DedupStep::Done(survivors))
+        match run_dedup_sync(process, ctx, fun, source, dedup)? {
+            Some(survivors) => Ok(DedupStep::Done(survivors)),
+            None => Ok(DedupStep::Halted),
+        }
     }
 }
 
@@ -319,7 +336,7 @@ fn run_dedup_sync<P: BifProcess + ?Sized>(
     fun: &Term,
     source: &[Term],
     mut dedup: DedupState,
-) -> Result<Vec<Term>, Exception> {
+) -> Result<Option<Vec<Term>>, Exception> {
     loop {
         let last = dedup
             .result
@@ -331,11 +348,11 @@ fn run_dedup_sync<P: BifProcess + ?Sized>(
             DedupSub::AwaitLe => (last, elem),
             DedupSub::AwaitGe { .. } => (elem, last),
         };
-        process.charge_reductions(1);
-        let r = process.apply_fun(fun, &[a, b], reborrow_ctx(ctx))?;
-        let cmp = scrutinize_ord(r)?;
+        let Some(cmp) = call_ord_fun(process, ctx, fun, &a, &b)? else {
+            return Ok(None);
+        };
         if let Some(survivors) = advance_dedup(&mut dedup, source, cmp) {
-            return Ok(survivors);
+            return Ok(Some(survivors));
         }
     }
 }
@@ -531,6 +548,7 @@ impl MergeWork {
         }
         // umerge: dedup the merged Vec.
         match start_dedup(process, ctx, fun, &self.out)? {
+            DedupStep::Halted => Ok(BifReturn::Term(ok_term())),
             DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
             DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
                 cont: ApplyFunContinuation::ListsMerge {
@@ -555,7 +573,10 @@ impl MergeWork {
         fun: &Term,
     ) -> Result<BifReturn, Exception> {
         while self.ai < self.a.len() && self.bi < self.b.len() {
-            let take_a = call_ord_fun(process, ctx, fun, &self.a[self.ai], &self.b[self.bi])?;
+            let Some(take_a) = call_ord_fun(process, ctx, fun, &self.a[self.ai], &self.b[self.bi])?
+            else {
+                return Ok(BifReturn::Term(ok_term()));
+            };
             if take_a {
                 self.out.push(self.a[self.ai].clone());
                 self.ai += 1;
@@ -660,6 +681,9 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
     for elem in elems {
         process.charge_reductions(1);
         let result = process.apply_fun(fun, std::slice::from_ref(&elem), reborrow_ctx(&mut ctx))?;
+        if callback_requested_halt(process, &ctx) {
+            return Ok(ok_term());
+        }
         // OTP's `filtermap_1` scrutinises the callback result with
         // `case F(Hd) of true -> ...; {true,Val} -> ...; false -> ... end`,
         // so any other value raises `error:{case_clause, Value}`.
@@ -754,6 +778,9 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
     for (x, y) in xs.into_iter().zip(ys) {
         process.charge_reductions(1);
         let result = process.apply_fun(fun, &[x, y], reborrow_ctx(&mut ctx))?;
+        if callback_requested_halt(process, &ctx) {
+            return Ok(ok_term());
+        }
         out.push(result);
     }
 
@@ -836,6 +863,9 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
     for ((x, y), z) in xs.into_iter().zip(ys).zip(zs) {
         process.charge_reductions(1);
         let result = process.apply_fun(fun, &[x, y, z], reborrow_ctx(&mut ctx))?;
+        if callback_requested_halt(process, &ctx) {
+            return Ok(ok_term());
+        }
         out.push(result);
     }
 
@@ -895,6 +925,9 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
                 std::slice::from_ref(&elem),
                 reborrow_ctx(&mut ctx),
             )?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             if let Some(value) = scrutinize_filtermap(r, &elem)? {
                 acc.push(value);
             }
@@ -949,6 +982,9 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
                 &[xs[idx].clone(), ys[idx].clone()],
                 reborrow_ctx(&mut ctx),
             )?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             acc.push(r);
             idx += 1;
             if idx >= xs.len() {
@@ -1006,6 +1042,9 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
                 &[xs[idx].clone(), ys[idx].clone(), zs[idx].clone()],
                 reborrow_ctx(&mut ctx),
             )?;
+            if callback_requested_halt(process, &ctx) {
+                return Ok(BifReturn::Term(ok_term()));
+            }
             acc.push(r);
             idx += 1;
             if idx >= xs.len() {
@@ -1084,8 +1123,10 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
                     },
                 })
             } else {
-                let survivors = run_dedup_sync(process, &mut ctx, &fun_term, &out, dedup_state)?;
-                Ok(BifReturn::Term(vec_to_list(survivors)))
+                match run_dedup_sync(process, &mut ctx, &fun_term, &out, dedup_state)? {
+                    Some(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
+                    None => Ok(BifReturn::Term(ok_term())),
+                }
             }
         }
     }
@@ -1118,8 +1159,10 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
                 },
             });
         }
-        let survivors = run_dedup_sync(process, &mut ctx, &fun_term, &source, dedup)?;
-        return Ok(BifReturn::Term(vec_to_list(survivors)));
+        return match run_dedup_sync(process, &mut ctx, &fun_term, &source, dedup)? {
+            Some(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
+            None => Ok(BifReturn::Term(ok_term())),
+        };
     }
 
     // Sort phase: apply the comparator result and advance.
@@ -1140,13 +1183,10 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
                 let mut cur_a = a;
                 let mut cur_b = b;
                 loop {
-                    process.charge_reductions(1);
-                    let r = process.apply_fun(
-                        &fun_term,
-                        &[cur_a.clone(), cur_b.clone()],
-                        reborrow_ctx(&mut ctx),
-                    )?;
-                    let tl = scrutinize_ord(r)?;
+                    let Some(tl) = call_ord_fun(process, &mut ctx, &fun_term, &cur_a, &cur_b)?
+                    else {
+                        return Ok(BifReturn::Term(ok_term()));
+                    };
                     match sort_step(&mut state, tl) {
                         SortStep::Done(sorted) => {
                             return finish_sort(process, &mut ctx, &fun_term, sorted, post);

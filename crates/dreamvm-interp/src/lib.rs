@@ -5434,6 +5434,10 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         result
     }
 
+    fn apply_fun_requested_halt(&self, ctx: Option<&ProcessBifCtx<'_>>) -> bool {
+        ctx.is_some_and(|ctx| ctx.halt_caller)
+    }
+
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
@@ -12211,11 +12215,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(BifReturn::Term(result)) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     self.process.x_regs[0] = result;
                                     self.process.ip = outer_resume_ip;
                                 }
@@ -12254,11 +12264,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(BifReturn::Term(result)) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     self.process.x_regs[0] = result;
                                     self.process.ip = outer_resume_ip;
                                 }
@@ -12297,11 +12313,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(result) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     self.process.x_regs[0] = result;
                                     self.process.ip += 1;
                                 }
@@ -12432,7 +12454,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     let result = match snapshot {
                                         Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
                                             self.process,
-                                            Some(ctx),
+                                            Some(&mut *ctx),
                                             &args,
                                             objects,
                                             fold_kind,
@@ -12441,6 +12463,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     };
                                     match result {
                                         Ok(BifReturn::Term(result)) => {
+                                            if ctx.halt_caller {
+                                                ctx.halt_caller = false;
+                                                return Ok(DispatchStep::Halt(
+                                                    self.process.x_regs[0].clone(),
+                                                ));
+                                            }
                                             self.process.x_regs[0] = result;
                                             self.process.ip = outer_resume_ip;
                                         }
@@ -13242,11 +13270,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(BifReturn::Term(result)) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     // Synchronous fallback: no sentinel was pushed,
                                     // so the standard tail return is correct.
                                     self.process.x_regs[0] = result;
@@ -13277,11 +13311,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(BifReturn::Term(result)) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     self.process.x_regs[0] = result;
                                     return self.tail_return_step();
                                 }
@@ -13309,11 +13349,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let result = table.dispatch::<ProcessImpl<P>>(
                                 idx,
                                 self.process,
-                                Some(ctx),
+                                Some(&mut *ctx),
                                 &args,
                             );
                             match result {
                                 Ok(result) => {
+                                    if ctx.halt_caller {
+                                        ctx.halt_caller = false;
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
                                     self.process.x_regs[0] = result;
                                     return self.tail_return_step();
                                 }
@@ -13411,7 +13457,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     let result = match snapshot {
                                         Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
                                             self.process,
-                                            Some(ctx),
+                                            Some(&mut *ctx),
                                             &args,
                                             objects,
                                             fold_kind,
@@ -13420,6 +13466,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     };
                                     match result {
                                         Ok(BifReturn::Term(result)) => {
+                                            if ctx.halt_caller {
+                                                ctx.halt_caller = false;
+                                                return Ok(DispatchStep::Halt(
+                                                    self.process.x_regs[0].clone(),
+                                                ));
+                                            }
                                             self.process.x_regs[0] = result;
                                             // Tail: pop same as Return.
                                             // Sentinel-aware (see the

@@ -98,6 +98,18 @@ pub trait BifProcess {
         ctx: Option<&mut Self::Ctx<'_>>,
     ) -> Result<Term, Exception>;
 
+    /// Return true when the last [`Self::apply_fun`] call used this context to
+    /// request that the owning process stop at the callback site.
+    ///
+    /// The default is false for unit-test stubs and non-interpreter hosts.
+    /// The interpreter uses this for `erlang:halt` invoked from native
+    /// higher-order BIFs: the callback result is only an internal placeholder,
+    /// so the native loop must stop before scrutinising it or invoking another
+    /// callback.
+    fn apply_fun_requested_halt(&self, _ctx: Option<&Self::Ctx<'_>>) -> bool {
+        false
+    }
+
     /// Set up a closure for asynchronous trap+resume dispatch (#54 chunks 4-5).
     ///
     /// Called by higher-order BIF bodies that want to park the current process

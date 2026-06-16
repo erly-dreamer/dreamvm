@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
+use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_process::ProcessTable;
@@ -147,6 +148,18 @@ fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSoc
 /// Build `{ok, Term}`.
 fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_ok()), inner])
+}
+
+fn ok_term() -> Term {
+    Term::atom(atom_ok())
+}
+
+#[inline]
+fn callback_requested_halt<P: BifProcess + ?Sized>(
+    process: &P,
+    ctx: &Option<&mut P::Ctx<'_>>,
+) -> bool {
+    process.apply_fun_requested_halt(ctx.as_deref())
 }
 
 /// Build `{error, Atom}`.
@@ -3029,7 +3042,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suites/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suite/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:all_filters/1`.
-pub fn ssl_filter_cipher_suites_2_ho<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
@@ -3061,8 +3074,10 @@ pub fn ssl_filter_cipher_suites_2_ho<P: dreamvm_bif_traits::BifProcess + ?Sized>
     // `&mut Option<&mut P::Ctx<'_>>` without consuming the caller's ctx.
     let mut ctx_opt = ctx;
     for suite in suites_vec.drain(..) {
-        if apply_all_filters(process, &mut ctx_opt, &suite, &filter_funs)? {
-            kept.push(suite);
+        match apply_all_filters(process, &mut ctx_opt, &suite, &filter_funs)? {
+            Some(true) => kept.push(suite),
+            Some(false) => {}
+            None => return Ok(ok_term()),
         }
     }
 
@@ -3170,12 +3185,12 @@ fn term_to_list_vec(list: &Term) -> Result<Vec<Term>, Exception> {
 /// any other return propagates as a case_clause exception in the pure-Erlang
 /// path, but at the BIF level we fail honest: the suite is dropped and a
 /// `badarg` is returned because the user-supplied fun violated its contract).
-fn apply_all_filters<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+fn apply_all_filters<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
     suite: &Term,
     funs: &FilterFuns,
-) -> Result<bool, Exception> {
+) -> Result<Option<bool>, Exception> {
     // Extract suite map fields. If the suite is not the right map shape,
     // OTP's ssl_cipher:filter_suite/2 would raise a function_clause (the
     // map pattern wouldn't match). We return badarg which is close enough.
@@ -3186,26 +3201,42 @@ fn apply_all_filters<P: dreamvm_bif_traits::BifProcess + ?Sized>(
 
     // Apply each present filter fun. Short-circuit on false.
     if let Some(fun) = &funs.key_exchange
-        && !call_filter_fun(process, ctx, fun, &kex)?
+        && let Some(passed) = call_filter_fun(process, ctx, fun, &kex)?
     {
-        return Ok(false);
+        if !passed {
+            return Ok(Some(false));
+        }
+    } else if funs.key_exchange.is_some() {
+        return Ok(None);
     }
     if let Some(fun) = &funs.cipher
-        && !call_filter_fun(process, ctx, fun, &cipher)?
+        && let Some(passed) = call_filter_fun(process, ctx, fun, &cipher)?
     {
-        return Ok(false);
+        if !passed {
+            return Ok(Some(false));
+        }
+    } else if funs.cipher.is_some() {
+        return Ok(None);
     }
     if let Some(fun) = &funs.mac
-        && !call_filter_fun(process, ctx, fun, &mac)?
+        && let Some(passed) = call_filter_fun(process, ctx, fun, &mac)?
     {
-        return Ok(false);
+        if !passed {
+            return Ok(Some(false));
+        }
+    } else if funs.mac.is_some() {
+        return Ok(None);
     }
     if let Some(fun) = &funs.prf
-        && !call_filter_fun(process, ctx, fun, &prf)?
+        && let Some(passed) = call_filter_fun(process, ctx, fun, &prf)?
     {
-        return Ok(false);
+        if !passed {
+            return Ok(Some(false));
+        }
+    } else if funs.prf.is_some() {
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// Call `Fun(Value)` and interpret the result as a boolean.
@@ -3217,17 +3248,20 @@ fn apply_all_filters<P: dreamvm_bif_traits::BifProcess + ?Sized>(
 ///
 /// OTP source: `ssl_cipher.erl:all_filters/1` calls
 /// `lists:all(fun(FilterFn) -> FilterFn(Value) end, Filters)`.
-fn call_filter_fun<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+fn call_filter_fun<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
     fun: &Term,
     value: &Term,
-) -> Result<bool, Exception> {
+) -> Result<Option<bool>, Exception> {
     process.charge_reductions(1);
     let result = process.apply_fun(fun, std::slice::from_ref(value), ctx.as_deref_mut())?;
+    if callback_requested_halt(process, ctx) {
+        return Ok(None);
+    }
     match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
-        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(Some(true)),
+        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(Some(false)),
         // Non-boolean return: the filter fun violated its contract.
         // Return badarg so the caller gets a clear error rather than a
         // silently wrong result.
