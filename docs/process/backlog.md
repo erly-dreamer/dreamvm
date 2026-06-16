@@ -475,20 +475,8 @@ remaining work items.
     connects back, `Node.list()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- `xmerl` auto-load verification (rebar3 hex.pm manifest parsing).
-  Pure Erlang but uses binary pattern matching; `xmerl_scan` calls
-  `file:get_cwd/0` which requires `file_server_2` (Chain F +
-  Chain A). Re-test once Chain A AC lands.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
   ERLY-OWNED cluster).
-- **escript run-past-halt (drain-design divergence).** A script `main` that
-  prints *after* `erlang:halt(N)` emits that output under DREAM where OTP
-  (immediate halt) would not -- DREAM's flush-drain lets the calling process
-  run to quiescence. CB-2 made the *exit code* faithful (first-writer-wins on
-  the halt arming); the stdout-after-halt gap remains. Closing it means
-  terminating the calling process at the halt site, which touches the shell
-  `q().` path and `init:stop` -- a bounded but cross-cutting scheduler change.
-  See `docs/process/escript-verify-investigation.md` (residual section).
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in

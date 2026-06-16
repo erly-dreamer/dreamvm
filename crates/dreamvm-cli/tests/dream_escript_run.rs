@@ -208,6 +208,30 @@ fn dream_escript_propagates_halt_exit_code_like_otp() {
     );
 }
 
+/// `erlang:halt/N` inside a script stops the calling process at the halt site.
+/// Code after the halt must not emit extra stdout.
+#[test]
+fn dream_escript_halt_stops_before_later_output_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_halt_stops_before_later_output_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("halt_at_site.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20io:format(\"before~n\"),\n\
+         \x20\x20\x20\x20halt(7),\n\
+         \x20\x20\x20\x20io:format(\"after~n\").\n",
+    )
+    .expect("write halt-at-site escript");
+    assert_escript_matches(&otp_root, "halt-at-site", &script, &[]);
+}
+
 /// (b) A precompiled-`.beam` escript (`escript:create/2` `{beam, Bin}`),
 /// loaded via `code:load_binary/3`.
 #[test]
