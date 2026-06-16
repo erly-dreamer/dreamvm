@@ -1,4 +1,4 @@
-# Design review -- 2026-06-15 (end of the empirical-loop / erly-bump session)
+# Design review - 2026-06-15 (end of the empirical-loop / erly-bump session)
 
 Reflective pass over the design issues + latent bugs surfaced across the
 session, with the actionable items routed to the backlog. Written so a
@@ -28,8 +28,9 @@ symptom before being recognized:
 - ETS read copy-out: `select`/`tab2list`/`match`/`foldl` returned table
   objects via plain `clone`, sharing the table's off-heap cells into the
   reader -> the reader's GC reclaimed them -> `select` read empty while
-  `lookup` (which copied out) found the row. (the `global:registered_names`
-  symptom)
+  `lookup` (which copied out) found the row. This was an earlier table-boundary
+  symptom; the later live `global:registered_names` convergence residual was
+  process monitor pid identity, not ETS.
 - `bs_get_tail`: the match-context clone shared + was mutated in place,
   leaking an advanced binary offset into the next function clause (the
   HPACK/HTTP-2 P0).
@@ -128,14 +129,14 @@ one buffer / one module / one iteration is a "passes while broken" trap.
   for correctness (GAP-9), costing the ~19% sieve lever; a *sound* exact-live-X
   source (interp lowering) would reclaim it. Backlog perf item.
 
-## 5. Concrete OPEN bugs already filed in the backlog (for the next session)
+## 5. Concrete bugs routed during the session
 - **B-CT-TSSPIN** -- test_server timetrap busy-spin (CT MVP gate). interp/sched.
 - **GAP-R4**: closed 2026-06-15 by the port list-mode delivery fix. DREAM now
   delivers `{spawn,Cmd}` default-mode data as a charlist and keeps binary-mode
   ports as binaries.
-- **`erlang:system_info(creation)`** -- flips `global_converge.rs`
-  `EXPECT_CONVERGENCE` to true (global cross-node already resolves
-  `whereis_name`; this is the last probe assertion). BIF surface gap-fill.
+- **OTP `global` convergence residual**: closed 2026-06-16 by local pid
+  normalization in `ProcessTable::monitor`; `global_converge.rs` now keeps
+  `EXPECT_CONVERGENCE` true.
 - **CLI `--epmd-address` parity**: closed 2026-06-16. `cluster ping`,
   `cluster nodes`, and `cluster status` now share the EPMD address flag with
   `app-status` and `global-converge`.

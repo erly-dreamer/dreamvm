@@ -76,10 +76,13 @@ VERDICT -- CLEAN.
 - NO LEAK: end RSS within 1.01-1.02x baseline; the ~1.8 MB n1 drift over
   40 rounds plateaus (flat from round ~28), well under the 2.0x ceiling.
 - `divergent` (not `converged`) is the KNOWN, filed `global_names`
-  `ets:select` visibility gap (backlog section 7) -- a non-dist concern;
+  `ets:select` visibility gap (backlog section 7), a non-dist concern;
   it means "cluster up + answered the churn", which is the survival
   signal this soak wants. Convergence tracking is the acceptance test's
   job.
+
+Historical note: this run predates the 2026-06-16 monitor pid-normalization
+fix. The `global_converge` acceptance gate now requires `converged`.
 
 The committed `dreamvm-acceptance` `global_converge` survival test also
 PASSED this round (6 rounds, both daemons survived, 41.18s).

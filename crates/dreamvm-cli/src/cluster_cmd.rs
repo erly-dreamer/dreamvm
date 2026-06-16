@@ -322,6 +322,21 @@ fn arg_list(elements: Vec<Term>) -> Term {
     }
 }
 
+fn global_registered_names_match_spec() -> Term {
+    let var = |name: &str| Term::Atom(Atom::from_utf8(name.as_bytes()).expect("ASCII var atom"));
+    Term::List {
+        elements: vec![Term::Tuple(vec![
+            Term::Tuple(vec![var("$1"), var("$2"), var("$3"), var("$4")]),
+            Term::Nil,
+            Term::List {
+                elements: vec![var("$1")],
+                tail: Box::new(Term::Nil),
+            },
+        ])],
+        tail: Box::new(Term::Nil),
+    }
+}
+
 /// Connect to `peer` as a transient hidden node and spawn an `AsyncClient` that
 /// drives `rpc:call` over the dist connection (no local DREAM scheduler). The
 /// shared phase-1/2 path used by `status`, `app-status`, and `global-converge`.
@@ -756,6 +771,8 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
 ///      pid, resolved cross-node).
 ///   5. `rpc(n1|n2, global, registered_names, [])` -> must contain `Name` on
 ///      both nodes.
+///   6. `rpc(n1, global, unregister_name, [Name])` + sync both nodes so
+///      repeated probes do not leave `Pid1` registered under several names.
 ///
 /// Prints `converged` on success. On a reachable-but-divergent result prints a
 /// `divergent: ...` diagnostic and exits non-zero. This is the live differential
@@ -799,7 +816,7 @@ async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
         Ok(pid_repr) => {
             println!("converged");
             eprintln!(
-                "global converged: {} on {} resolves on {} to {pid_repr}",
+                "global converged: {} on {} resolved on {} to {pid_repr}",
                 args.global_name, args.n1, args.n2
             );
             EXIT_SUCCESS
@@ -910,12 +927,124 @@ async fn global_converge_seq(
             _ => false,
         };
         if !has {
+            let diag1 = global_names_diagnostic(c1, &name_atom).await;
+            let diag2 = global_names_diagnostic(c2, &name_atom).await;
             return Err(format!(
-                "global:registered_names() on {node} = {names:?} does not contain {}",
-                args.global_name
+                "global:registered_names() on {node} = {names:?} does not contain {}; \
+                 {}: {diag1}; {}: {diag2}",
+                args.global_name, args.n1, args.n2
             ));
         }
     }
 
-    Ok(format!("{resolved:?}"))
+    let pid_repr = format!("{resolved:?}");
+
+    // 6. Leave the daemon cluster reusable for repeated churn rounds. OTP
+    // `global` rejects registering the same pid under several global names.
+    let unregister = rpc_call(
+        c1,
+        "global",
+        "unregister_name",
+        arg_list(vec![Term::Atom(name_atom.clone())]),
+        "global:unregister_name/1",
+    )
+    .await
+    .map_err(|e| format!("global:unregister_name on {} failed: {e}", args.n1))?;
+    if !matches!(&unregister, Term::Atom(a) if a.as_str() == "ok") {
+        return Err(format!(
+            "global:unregister_name({}) on {} returned {unregister:?}, expected `ok`",
+            args.global_name, args.n1
+        ));
+    }
+    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
+        let sync = rpc_call(c, "global", "sync", Term::Nil, "global:sync/0")
+            .await
+            .map_err(|e| format!("global:sync after unregister on {node} failed: {e}"))?;
+        if !matches!(&sync, Term::Atom(a) if a.as_str() == "ok") {
+            return Err(format!(
+                "global:sync after unregister on {node} returned {sync:?}, expected `ok`"
+            ));
+        }
+    }
+
+    Ok(pid_repr)
+}
+
+async fn global_names_diagnostic(
+    c: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    name_atom: &Atom,
+) -> String {
+    let table = Term::Atom(Atom::from_utf8(b"global_names").expect("global_names is ASCII"));
+    let name = Term::Atom(name_atom.clone());
+    let lookup = rpc_call(
+        c,
+        "ets",
+        "lookup",
+        arg_list(vec![table.clone(), name]),
+        "ets:lookup(global_names, Name)",
+    )
+    .await;
+    let tab2list = rpc_call(
+        c,
+        "ets",
+        "tab2list",
+        arg_list(vec![table.clone()]),
+        "ets:tab2list(global_names)",
+    )
+    .await;
+    let select = rpc_call(
+        c,
+        "ets",
+        "select",
+        arg_list(vec![table.clone(), global_registered_names_match_spec()]),
+        "ets:select(global_names, registered_names_ms)",
+    )
+    .await;
+    let size = rpc_call(
+        c,
+        "ets",
+        "info",
+        arg_list(vec![
+            table,
+            Term::Atom(Atom::from_utf8(b"size").expect("size is ASCII")),
+        ]),
+        "ets:info(global_names, size)",
+    )
+    .await;
+    let global_locks = rpc_call(
+        c,
+        "ets",
+        "tab2list",
+        arg_list(vec![Term::Atom(
+            Atom::from_utf8(b"global_locks").expect("global_locks is ASCII"),
+        )]),
+        "ets:tab2list(global_locks)",
+    )
+    .await;
+    let global_pid_names = rpc_call(
+        c,
+        "ets",
+        "tab2list",
+        arg_list(vec![Term::Atom(
+            Atom::from_utf8(b"global_pid_names").expect("global_pid_names is ASCII"),
+        )]),
+        "ets:tab2list(global_pid_names)",
+    )
+    .await;
+    let global_pid_ids = rpc_call(
+        c,
+        "ets",
+        "tab2list",
+        arg_list(vec![Term::Atom(
+            Atom::from_utf8(b"global_pid_ids").expect("global_pid_ids is ASCII"),
+        )]),
+        "ets:tab2list(global_pid_ids)",
+    )
+    .await;
+
+    format!(
+        "ets diagnostics: lookup={lookup:?}, tab2list={tab2list:?}, \
+         select={select:?}, size={size:?}, global_locks={global_locks:?}, \
+         global_pid_names={global_pid_names:?}, global_pid_ids={global_pid_ids:?}"
+    )
 }

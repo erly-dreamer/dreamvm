@@ -77,9 +77,11 @@ table's off-heap cells (cons word verbatim, tuple `Arc` strong-count bumped)
 into the reader; the reader's GC would then relocate or reclaim those cells out
 from under the table, and a later in-place table mutation (`ets:update_element`)
 would be observed through the shared reference. The historical defect: `lookup`
-copied out but `select`/`tab2list`/`slot`/`foldr` plain-cloned, so on a NAMED
-protected table a `lookup`-by-key found a row while a later `select`/`tab2list`
-read EMPTY (the `global:registered_names/0` -> `global_names` visibility bug).
+copied out but `select`/`tab2list`/`slot`/`foldr` plain-cloned, so a named
+protected table could expose table-owned cells through one read path while a
+key lookup copied them out correctly. A later live `global:registered_names/0`
+convergence residual was reclassified as process monitor pid identity, not ETS
+table visibility.
 Tests `named_protected_table_lookup_select_tab2list_match_all_see_the_row` and
 `ets_reads_are_independent_copies_not_shares_of_table_storage` pin the invariant.
 Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.

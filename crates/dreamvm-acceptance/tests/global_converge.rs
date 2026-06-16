@@ -7,47 +7,37 @@
 //! on their code path and `[boot] start_apps = ["kernel", "stdlib"]`, so the
 //! kernel app's `global_name_server` runs on both nodes. The test then drives
 //! SUSTAINED inbound distributed RPC churn against the cluster via the
-//! `dreamvm-cli cluster global-converge` probe -- the exact shape that, before
+//! `dreamvm-cli cluster global-converge` probe, the exact shape that, before
 //! the dist-load wakeup-wedge + the inbound-churn SIGSEGV fixes landed,
 //! WEDGED the kernel processes and SEGFAULTED the EPMD-hosting daemon (backlog
-//! §7). The hard invariant asserted here is **both daemons SURVIVE every round
+//! section 7). The hard invariant asserted here is **both daemons SURVIVE every round
 //! of churn** (alive at the end, having answered the probe's `erlang:whereis` +
 //! `global:sync` + read-only `global` calls repeatedly). That locks in the
 //! wedge + SIGSEGV fixes end-to-end on a real cluster.
 //!
-//! # Current convergence status (the honest gate)
+//! # Current convergence status
 //!
-//! The nodeup-driven `global` resolver/locker exchange now COMPLETES end to end
-//! and cross-node `whereis_name` RESOLVES. On a live 2-daemon cluster the full
-//! OTP protocol runs on both nodes (`init_connect` -> `init_connect_ack` ->
-//! `lock_set` -> `exchange` -> `resolved`), `known`/`synced` populate, and
-//! `global:register_name/2` returns `yes` then `global:whereis_name/1` on n2
-//! resolves to the n1 pid. Two `dreamvm-process`/`dreamvm-sched` defects that
-//! previously stalled it are fixed (backlog §7): (1) `node(RemotePid)` produced
-//! an UNTABLED node atom whose index the daemon's outbound dist flush dropped,
-//! so the locker's `gen_server:cast({global_name_server, node(HisTheLocker)},
-//! {lock_set, ...})` never reached the peer; (2) the locker's `select_node` runs
-//! off a ~200ms `receive ... after` timer that the daemon's idle park did not
-//! wake for, so the whole exchange crawled at the multi-second backstop cadence.
+//! Full OTP `global` convergence is now expected. The live probe registers the
+//! n1 `global_name_server` pid, syncs both nodes, verifies that n2
+//! `whereis_name` returns the n1 pid, and checks `registered_names` on both
+//! nodes.
 //!
-//! `EXPECT_CONVERGENCE` stays `false` for ONE residual, now narrowed to a
-//! NON-dist concern: `global:registered_names/0` (an `ets:select` over
-//! `global_names`) returns `[]` on the registering node even though the row was
-//! inserted and `ets:lookup`/cross-node `whereis_name` find it, with NO ETS
-//! delete in between. That is a `dreamvm-ets` table-visibility defect
-//! (`ets:select`/`tab2list` reads an empty `global_names` while `lookup` by key
-//! resolves the row), independent of the dist convergence path -- filed in
-//! backlog §7. When THAT closes, flip `EXPECT_CONVERGENCE` to `true`: the probe
-//! already asserts full register/sync/whereis/registered_names convergence and
-//! exits 0 on `converged`. The C BEAM differential reference (OTP 29 2-node
-//! `peer` cluster) converges -- captured in the same probe shape -- so DREAM
-//! must too.
+//! The final blocker was process monitor identity, not ETS table visibility.
+//! Enhanced diagnostics showed n1's `global_names` and companion
+//! `global_locks`/`global_pid_*` tables were genuinely empty while n2's
+//! `ets:select(global_names, ...)` returned `[myglobal]`. `ProcessTable::monitor`
+//! was the outlier among local pid lookups: it used raw pid keys, so a same-node
+//! pid carrying the live dist creation missed the creation-zero process-table
+//! key. That made `gen_server:multi_call` treat the local
+//! `{global_name_server, node()}` monitor as absent and allowed OTP `global` to
+//! delete the registering node's local row. Monitor lookup now normalizes
+//! same-node pids before recording either monitor half.
 //!
 //! # Self-skip convention
 //!
 //! Returns green (with a printed reason) when the mise OTP 29.0.1 install or the
 //! `dreamvm-cli` binary is unavailable, or when neither daemon forms a cluster
-//! (a sandboxed-loopback box) -- a headless box without the toolchain must not
+//! (a sandboxed-loopback box). A headless box without the toolchain must not
 //! fail the suite. A reachable-but-CRASHED daemon DOES fail.
 
 use std::io::Write as _;
@@ -58,12 +48,9 @@ use std::time::{Duration, Instant};
 
 const COOKIE: &str = "gconvergecookie";
 
-/// Flip to `true` once the `global` resolver-exchange gap (backlog §7) closes:
-/// the probe then asserts full register/sync/whereis convergence (exit 0).
-/// While `false`, the test asserts the dist-churn SURVIVAL invariant only (the
-/// wedge + SIGSEGV fixes), and treats a `divergent` probe result as the known,
-/// filed gap rather than a failure.
-const EXPECT_CONVERGENCE: bool = false;
+/// Full register/sync/whereis/registered_names convergence is required. A
+/// divergent probe is now a regression in the live OTP `global` path.
+const EXPECT_CONVERGENCE: bool = true;
 
 // ---------------------------------------------------------------------------
 // Toolchain + binary discovery (self-skip)
@@ -259,8 +246,8 @@ fn spawn_daemon(bin: &Path, toml: &Path) -> std::io::Result<DaemonGuard> {
 enum ProbeOutcome {
     /// Probe printed `converged` (exit 0): full registry convergence.
     Converged,
-    /// Probe printed `divergent` (exit non-zero): cluster up + answered the
-    /// RPC churn, but registry did not converge (the known/filed §7 gap).
+    /// Probe printed `divergent` (exit non-zero): cluster up and answered the
+    /// RPC churn, but registry did not converge.
     Divergent,
     /// The probe could not reach the cluster at all (no usable stdout). Distinct
     /// from `Divergent`: the cluster never formed (sandboxed loopback).
@@ -268,7 +255,13 @@ enum ProbeOutcome {
 }
 
 /// Run `dreamvm-cli cluster global-converge n1 n2` once. Classifies the result.
-fn run_global_converge(bin: &Path, n1: &str, n2: &str, epmd_addr: &str) -> ProbeOutcome {
+fn run_global_converge(
+    bin: &Path,
+    n1: &str,
+    n2: &str,
+    epmd_addr: &str,
+    global_name: &str,
+) -> ProbeOutcome {
     let out = match Command::new(bin)
         .arg("cluster")
         .arg("global-converge")
@@ -282,6 +275,8 @@ fn run_global_converge(bin: &Path, n1: &str, n2: &str, epmd_addr: &str) -> Probe
         .arg(epmd_addr)
         .arg("--timeout-ms")
         .arg("8000")
+        .arg("--global-name")
+        .arg(global_name)
         .output()
     {
         Ok(o) => o,
@@ -360,11 +355,11 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
 
     if !d1.is_alive() || !d2.is_alive() {
         // A daemon died during plain boot (no churn yet). On a sandboxed box
-        // this is an environment gap, not the fix regressing -- skip. The churn
+        // this is an environment gap, not the fix regressing. The churn
         // loop below is where the survival invariant is actually asserted.
         eprintln!(
             "SKIP global_converge: a daemon exited during boot (n1 alive={}, \
-             n2 alive={}) -- likely a sandboxed-loopback environment.",
+             n2 alive={}), likely a sandboxed-loopback environment.",
             d1.is_alive(),
             d2.is_alive()
         );
@@ -372,22 +367,26 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
     }
 
     // Drive SUSTAINED inbound RPC churn: repeated short-lived hidden-node
-    // connections each issuing erlang:whereis + global:sync + read-only global
-    // calls. This is the exact shape that previously wedged + segfaulted.
+    // connections each issuing erlang:whereis + global:register_name on a fresh
+    // name + global:sync + read-only global calls. This is the exact shape that
+    // previously wedged + segfaulted.
     const ROUNDS: usize = 6;
-    let mut converged_any = false;
+    let mut converged_rounds = 0usize;
+    let mut divergent_rounds = Vec::new();
     let mut reachable_any = false;
     for round in 0..ROUNDS {
-        let outcome = run_global_converge(&bin, n1, n2, &epmd_addr);
+        let global_name = format!("myglobal_{round}");
+        let outcome = run_global_converge(&bin, n1, n2, &epmd_addr, &global_name);
         match outcome {
             ProbeOutcome::Converged => {
-                converged_any = true;
+                converged_rounds += 1;
                 reachable_any = true;
                 println!("global_converge round {round}: CONVERGED");
             }
             ProbeOutcome::Divergent => {
                 reachable_any = true;
-                println!("global_converge round {round}: cluster up, divergent (filed §7 gap)");
+                divergent_rounds.push(round);
+                println!("global_converge round {round}: cluster up, divergent");
             }
             ProbeOutcome::Unreachable => {
                 println!("global_converge round {round}: unreachable");
@@ -395,18 +394,18 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
         }
 
         // The HARD invariant: each round of churn must leave BOTH daemons
-        // alive. A crash here is the wedge/SIGSEGV regressing -- fail loud with
+        // alive. A crash here is the wedge/SIGSEGV regressing. Fail loud with
         // the OS exit status (a SIGSEGV shows as a signal-terminated status).
         assert!(
             d1.is_alive(),
-            "n1 daemon DIED during dist-churn round {round} (status {:?}) -- the \
-             inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog §7)",
+            "n1 daemon DIED during dist-churn round {round} (status {:?}), the \
+             inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog section 7)",
             d1.exit_status()
         );
         assert!(
             d2.is_alive(),
-            "n2 daemon DIED during dist-churn round {round} (status {:?}) -- the \
-             inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog §7)",
+            "n2 daemon DIED during dist-churn round {round} (status {:?}), the \
+             inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog section 7)",
             d2.exit_status()
         );
     }
@@ -421,7 +420,7 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
         return;
     }
 
-    // Both daemons survived all ROUNDS of inbound RPC churn -- the wedge +
+    // Both daemons survived all ROUNDS of inbound RPC churn. The wedge +
     // SIGSEGV fixes hold end-to-end on a real cluster.
     println!(
         "global_converge: both daemons survived {ROUNDS} rounds of inbound dist \
@@ -430,20 +429,25 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
 
     if EXPECT_CONVERGENCE {
         assert!(
-            converged_any,
-            "EXPECT_CONVERGENCE is set but `global` did not converge across the \
-             cluster in {ROUNDS} rounds -- register_name/sync/whereis_name did \
-             not agree. Flip EXPECT_CONVERGENCE back to false only if the §7 \
-             resolver-exchange gap has reopened."
+            divergent_rounds.is_empty(),
+            "EXPECT_CONVERGENCE is set but `global` diverged in reachable \
+             rounds {divergent_rounds:?}; register_name/sync/whereis_name did \
+             not agree."
         );
-        println!("global_converge: OTP `global` registry CONVERGED across the cluster.");
-    } else if converged_any {
+        assert!(
+            converged_rounds > 0,
+            "EXPECT_CONVERGENCE is set but no reachable round converged"
+        );
+        println!(
+            "global_converge: OTP `global` registry CONVERGED across \
+             {converged_rounds} reachable round(s)."
+        );
+    } else if converged_rounds > 0 {
         // Convergence landed while the flag still says we don't expect it:
-        // surface it loudly so the flag (and backlog §7) get updated.
+        // surface it loudly so the flag and backlog get updated.
         panic!(
-            "global CONVERGED but EXPECT_CONVERGENCE is false -- the §7 \
-             resolver-exchange gap appears CLOSED. Flip EXPECT_CONVERGENCE to \
-             true and update backlog §7."
+            "global CONVERGED but EXPECT_CONVERGENCE is false, update the \
+             live convergence gate and backlog."
         );
     }
 }

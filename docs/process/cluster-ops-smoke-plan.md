@@ -90,8 +90,9 @@ just-landed dist reply-routing fix (`gen_server:call`/RPC replies were being
 lost on distributed nodes) end to end, and find any remaining gap.
 
 **Verdict: the distributed-operations surface is SOLID after the reply-routing
-fix.** Every operation a clustered Erlang/Elixir app + an operator rely on
-works against real daemons EXCEPT OTP `global` multi-node convergence.
+and monitor-identity fixes.** Every operation a clustered Erlang/Elixir app
+and an operator rely on works against real daemons, including OTP `global`
+multi-node convergence.
 
 | Op | Lever | Result |
 |----|-------|--------|
@@ -102,7 +103,7 @@ works against real daemons EXCEPT OTP `global` multi-node convergence.
 | Distributed-app placement / failover / takeover | R5b/R6 (differential) | WORKS |
 | OTP `global` nodeup acceptance (`global_name_server` up + accepts map nodeup) | live-daemon log | WORKS -- map-nodeup fix validated 2026-06-15 (0 "unexpected" warnings, both nodes) |
 | Daemon survival under sustained inbound dist RPC churn (the wedge/SIGSEGV shape) | `global_converge` acceptance test (6 churn rounds, live 2-daemon) | WORKS -- wedge + SIGSEGV fixes hold (0 wedges/segfaults/panics, both alive) |
-| **OTP `global` register/whereis/sync cross-node convergence** | `cluster global-converge` + OTP differential | **MOSTLY PROVEN -- nodeup resolver/locker exchange now COMPLETES (init_connect -> ack -> lock_set -> exchange -> resolved on both nodes), `known`/`synced` populate, `register_name` -> `yes`, cross-node `whereis_name` RESOLVES. Sole residual is `registered_names/0`: an `ets:select` reads an empty `global_names` while `lookup`-by-key finds the row -- a `dreamvm-ets` table-visibility defect, NOT the dist path (backlog §7).** |
+| **OTP `global` register/whereis/sync cross-node convergence** | `cluster global-converge` + OTP differential | **WORKS. Full register/sync/whereis/registered_names convergence is required by the live 2-daemon gate and matches the OTP 29 differential.** |
 
 **The `global` nodeup-shape gap is RESOLVED (2026-06-15).** OTP 29's
 `global_name_server` subscribes `monitor_nodes(true, #{connection_id => true})`
@@ -130,11 +131,12 @@ segfaults, 0 panics.  Committed as the survival invariant of the
 `global_converge` acceptance test (`crates/dreamvm-acceptance/tests/
 global_converge.rs`).
 
-**The nodeup resolver/locker exchange is now FIXED; cross-node `whereis_name`
-RESOLVES (backlog §7 Sweep results).**  On a live 2-daemon cluster the full OTP
-protocol completes on both nodes (`init_connect -> init_connect_ack -> lock_set
--> exchange -> resolved`), `known`/`synced` populate, `register_name` returns
-`yes`, and `whereis_name` on n2 resolves to the n1 pid.  Two
+**The nodeup resolver/locker exchange is now FIXED; `whereis_name` and
+`registered_names` converge.**  On a live 2-daemon cluster the full OTP
+protocol completes on both nodes (`init_connect -> init_connect_ack ->
+lock_set -> exchange -> resolved`), `known`/`synced` populate,
+`register_name` returns `yes`, `whereis_name` on n2 resolves to the n1 pid,
+and `registered_names` returns `[myglobal]` on both nodes.  Two
 `dreamvm-process`/`dreamvm-sched` defects that previously stalled it at
 `init_connect_ack` (the locker never sent `lock_set`) are fixed:
 1. **Untabled node atom dropped at the dist flush.**  The locker's
@@ -156,16 +158,15 @@ protocol completes on both nodes (`init_connect -> init_connect_ack -> lock_set
 A gated diagnostic was added (`dreamvm_distribution::global_payload`) that
 decodes inbound `global_name_server` protocol tags; it localised the stall.
 
-**Sole residual (NON-dist, filed): `global:registered_names/0`.**  The
-`register_name` insert into `global_names` lands (an immediate `ets:lookup` by
-key finds it) and cross-node `whereis_name` resolves, but a later
-`ets:select(global_names, ...)` reads an empty table (`tab2list_len=0`) with no
-intervening ETS delete.  `ets:select`/`tab2list` work in isolation on the exact
-row shape, so this is a `dreamvm-ets` live table-visibility defect, independent
-of the dist convergence path.  Owner: `dreamvm-ets`.  The OTP differential is
-captured (OTP 29 2-node `peer`: `whereis_name` on n2 -> the n1 pid,
-`registered_names` -> `[myglobal]`, `CONVERGED: true`); DREAM matches all but
-`registered_names`.
+**The final `registered_names` residual was monitor identity, not ETS.**
+Enhanced probe diagnostics showed the registering node's `global_names`,
+`global_locks`, and `global_pid_*` tables were genuinely empty while the peer's
+`ets:select(global_names, ...)` returned `[myglobal]`.  `ProcessTable::monitor`
+was bypassing the same-node pid normalization used by `get`, `send`, and
+`is_alive`; a pid carrying the live dist creation missed the creation-zero
+process-table key, causing `gen_server:multi_call`'s local
+`{global_name_server, node()}` monitor to misfire.  The monitor path now
+normalizes both endpoints and handles self-monitor directly.
 
 ---
 

@@ -10173,14 +10173,52 @@ mod tests {
     }
 
     #[test]
+    fn monitor_2_self_is_live_monitor_not_immediate_down() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let target_term = Term::pid(Pid::new(caller_erl.clone()));
+
+        let result = bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
+        let ref_id = match result.view() {
+            ReprView::Ref(r) => r.inner().clone(),
+            other => panic!("monitor/2 must return a ref, got {other:?}"),
+        };
+
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            0,
+            "monitor(process, self()) must not deliver an immediate DOWN"
+        );
+        assert_eq!(
+            caller_proc.monitors_out.get(&ref_id),
+            Some(&caller_erl),
+            "self-monitor must record the outgoing half"
+        );
+        assert_eq!(
+            caller_proc.monitors_in.get(&ref_id),
+            Some(&caller_erl),
+            "self-monitor must record the incoming half"
+        );
+    }
+
+    #[test]
     fn monitor_2_dead_target_delivers_immediate_down() {
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        // Dead PID: never registered.
-        let dead_erl = PidGenerator::local().next();
+        // Dead PID: same local node, but with an id never registered in the table.
+        let dead_erl = ErlPid::new(
+            caller_erl.node().clone(),
+            caller_erl.id() + 10_000,
+            caller_erl.serial(),
+            caller_erl.creation(),
+        );
         let dead_term = Term::pid(Pid::new(dead_erl));
 
         bif_monitor_2_inner(&caller, process_atom, dead_term, &mut pt).unwrap();

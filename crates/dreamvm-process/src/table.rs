@@ -2796,11 +2796,20 @@ impl ProcessTable {
         target_pid: &ErlPid,
         monitor_ref: ErlRef,
     ) -> Option<MonitorRef> {
-        if !self.processes.contains_key(observer_pid) || !self.processes.contains_key(target_pid) {
+        let obs_pid = self.localize_pid_for_lookup(observer_pid).into_owned();
+        let tgt_pid = self.localize_pid_for_lookup(target_pid).into_owned();
+        if !self.processes.contains_key(&obs_pid) || !self.processes.contains_key(&tgt_pid) {
             return None;
         }
-        let obs_pid = observer_pid.clone();
-        let tgt_pid = target_pid.clone();
+
+        if obs_pid == tgt_pid {
+            let proc = self.processes.get_mut(&obs_pid)?;
+            let proc_pid = proc.canonical_pid().clone();
+            proc.monitors_out
+                .insert(monitor_ref.clone(), proc_pid.clone());
+            proc.monitors_in.insert(monitor_ref.clone(), proc_pid);
+            return Some(MonitorRef(monitor_ref));
+        }
         let mref = monitor_ref.clone();
 
         if let Some(mut observer) = self.processes.remove(&obs_pid) {
@@ -4542,6 +4551,50 @@ mod tests {
         );
         // monitors_in is keyed by ref; verify the ref is recorded.
         assert!(t.get(&target).unwrap().monitors_in.contains_key(&r));
+    }
+
+    #[test]
+    fn table_monitor_self_records_in_both_tables() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        let r = make_ref(2);
+        let mref = t.monitor(&pid, &pid, r.clone()).unwrap();
+
+        let proc = t.get(&pid).unwrap();
+        assert_eq!(
+            proc.monitors_out.get(mref.inner()),
+            Some(&pid),
+            "self-monitor must record the outgoing half"
+        );
+        assert_eq!(
+            proc.monitors_in.get(&r),
+            Some(&pid),
+            "self-monitor must record the incoming half"
+        );
+    }
+
+    #[test]
+    fn table_monitor_local_pid_ignores_creation_for_lookup() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        let stamped = ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 123);
+        let r = make_ref(3);
+
+        let mref = t
+            .monitor(&stamped, &stamped, r.clone())
+            .expect("same-node pid with a divergent creation is still local");
+
+        let proc = t.get(&pid).unwrap();
+        assert_eq!(
+            proc.monitors_out.get(mref.inner()),
+            Some(&pid),
+            "monitor lookup must normalize the observer pid"
+        );
+        assert_eq!(
+            proc.monitors_in.get(&r),
+            Some(&pid),
+            "monitor lookup must normalize the target pid"
+        );
     }
 
     #[test]
