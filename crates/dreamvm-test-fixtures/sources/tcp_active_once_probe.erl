@@ -35,19 +35,26 @@ run() ->
     %% Step 4: arm with {active, once}.
     ok = inet:setopts(Accepted, [{active, once}]),
 
-    %% Step 5: wait for the data.
-    receive
+    %% Step 5: wait for the data. writer_done is a confirmation from a
+    %% separate process and is not ordered relative to the active socket
+    %% message, so tolerate it before the TCP data arrives.
+    WaitForTcp = fun Loop() ->
+        receive
         {tcp, Accepted, <<"hello">>} ->
             ok;
         {tcp, Accepted, Other} ->
             error({unexpected_data, Other});
         {tcp_closed, Accepted} ->
             error(tcp_closed_before_data);
+        writer_done ->
+            Loop();
         Other ->
             error({unexpected_message, Other})
-    after 5000 ->
-        error(timeout_waiting_for_tcp_data)
+        after 5000 ->
+            error(timeout_waiting_for_tcp_data)
+        end
     end,
+    ok = WaitForTcp(),
 
     %% Step 6: wait for writer confirmation.
     receive
