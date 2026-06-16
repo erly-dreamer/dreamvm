@@ -1927,14 +1927,20 @@ design doc.) Remaining forward work:
   `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
   reaches `TEST COMPLETE, 2 ok, 2 failed of 4 test cases` and no longer hits the
   boot apply slot budget.
-- **DT-CT-2 MVP differential** (next automation step): check in the prebuilt
-  `trivial_SUITE` acceptance so the 2 pass / 2 fail summary, exit status, and
-  timestamped logdir tree are asserted against the captured C BEAM oracle.
-- **DT-CT-3** log/HTML sanity (largely met -- the tree is produced; remaining
-  is per-case pass/fail HTML once cases run), **DT-CT-4** runtime suite
-  compile (shares the `compile:file` source prereq with typer DT-5 /
-  dialyzer DT-2), **DT-CT-5** realistic single-node suite; DT-CT-6
-  distributed CT / hooks / cover deferred.
+- **DT-CT-2 MVP differential RESOLVED 2026-06-16 (`dreamvm-cli`
+  acceptance).** The committed `trivial_SUITE` fixture has two passing and two
+  failing cases. `ct_run_prebuilt_trivial_suite_matches_c_beam_oracle` copies
+  the prebuilt BEAM into a temp suite dir, runs
+  `dream ct_run -no_auto_compile -dir <suite> -suite trivial_SUITE -logdir <d>`,
+  asserts exit status 1, the `TEST COMPLETE, 2 ok, 2 failed of 4 test cases`
+  summary, the absence of the boot-driver slot-budget spin, and the timestamped
+  CT log tree (`index.html`, `all_runs.html`, `totals.info`, per-suite
+  `suite.log`) against the captured C BEAM oracle.
+- **DT-CT-3** log/HTML sanity (partly covered by the DT-CT-2 acceptance; next
+  step is per-case HTML/content sanity for pass/fail pages and captured
+  testcase IO), **DT-CT-4** runtime suite compile (shares the `compile:file`
+  source prereq with typer DT-5 / dialyzer DT-2), **DT-CT-5** realistic
+  single-node suite; DT-CT-6 distributed CT / hooks / cover deferred.
 - **`iex` prompt hang resolved (`dreamvm-cli`/interp interactive Elixir
   shell).** Root cause: `InitArgs` collapsed CLI flags into a map, so
   `init:get_arguments/0` hid explicit `-user elixir` and lost the source

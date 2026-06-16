@@ -765,6 +765,7 @@ static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 // Compiled against OTP 29.0.1 (mise-pinned).
 // ---------------------------------------------------------------------------
 static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.beam");
+static TRIVIAL_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/trivial_SUITE.beam");
 
 // ---------------------------------------------------------------------------
 // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
@@ -1309,6 +1310,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "os_mon_callback_probe" => OS_MON_CALLBACK_PROBE_BEAM,
         // ct_util startup probe (v0.6 re-investigation after B1-B4 fixes).
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
+        // Common Test MVP suite: two passing and two failing cases.
+        "trivial_SUITE" => TRIVIAL_SUITE_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // dets readiness probe (v0.6 investigation).
@@ -1641,6 +1644,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_sol_events",
         "trace_sos_events",
         "trim_test",
+        "trivial_SUITE",
         "try_catch_test",
         "unlink_ack_protocol",
         "unlink_kill_sever",

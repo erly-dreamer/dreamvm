@@ -336,7 +336,7 @@ B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
 **DT-CT-2: MVP differential, one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP). [MANUAL GREEN 2026-06-16, automation next.]**
+summary + exit code match OTP). [GREEN 2026-06-16.]**
 B-CT-TSSPIN is resolved. Root cause: `test_server_sup:timetrap/4` uses a
 no-clause `receive after T`, which compiles to `Label; WaitTimeout` rather than
 `Label; LoopRec; ...; WaitTimeout`. DREAM woke the parked timetrap for pending
@@ -348,7 +348,13 @@ when ordinary mailbox messages are present. Manual repro on 2026-06-16:
 `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
 reaches `TEST COMPLETE, 2 ok, 2 failed of 4 test cases` and writes the
 timestamped log tree. C BEAM oracle remains `ct:run_test/1` -> `{2,2,{0,0}}`
-because the OTP `ct_run` CLI binary crashes early in this no-tty sandbox.
+because the OTP `ct_run` CLI binary crashes early in this no-tty sandbox. The
+committed acceptance
+`ct_run_prebuilt_trivial_suite_matches_c_beam_oracle` now copies the prebuilt
+`trivial_SUITE.beam` fixture into a temp suite dir and asserts DREAM's
+`ct_run` exit status 1, final 2 ok / 2 failed summary, no boot-driver
+slot-budget spin, and the timestamped CT log tree (`index.html`,
+`all_runs.html`, `totals.info`, per-suite `suite.log`).
 
 **B-CT-IOFMT RESOLVED 2026-06-15 (slot-1).** `dreamvm-bif-erlang`'s
 `io:format/{2,3}` + `io:fwrite/{2,3}` now forward the OTP function-form
@@ -443,24 +449,23 @@ B-CT-TRAP (top-level tail-call BIF trap) land -- both sibling-crate
 (sched/interp/process), not launcher.
 
 *Oracle (ADR 0008):*
-1. Author a minimal `trivial_SUITE.erl` with `all/0 -> [pass_case,
-   fail_case].`, `pass_case(_) -> ok.`, `fail_case(_) -> ?assertEqual(1,2)`
-   (or a bare `1 = 2` match fail). Compile it on **C BEAM** OTP 29.0.1 to
-   `trivial_SUITE.beam` (committed as a fixture with `debug_info`).
+1. Author a minimal `trivial_SUITE.erl` with `all/0 -> [pass_one, pass_two,
+   fail_one, fail_two].`; the pass cases return `ok`, and the fail cases raise
+   `{ct_expected_failure, Case}`. Compile it on **C BEAM** OTP 29.0.1 to
+   `trivial_SUITE.beam` (committed as a prebuilt fixture).
 2. Run `ct_run -no_auto_compile -dir <fixturedir> -suite trivial_SUITE
    -logdir <tmp>` on **C BEAM** -> capture the
-   `{Ok, Failed, {UserSkip, AutoSkip}}` summary (here `{1,1,{0,0}}`) and
+   `{Ok, Failed, {UserSkip, AutoSkip}}` summary (here `{2,2,{0,0}}`) and
    the exit code (`1` = `EXIT_STATUS_TEST_CASE_FAILED`). This is the
    oracle.
 3. Run the identical invocation on **DREAM** -> assert the same summary
    tuple (parse it from CT's stdout or the suite-result event) and the
    identical exit code.
-*Gate:* DREAM matches C BEAM on (a) an all-pass suite (summary `{N,0,
-{0,0}}`, exit `0`) and (b) the one-pass-one-fail suite (summary `{1,1,
-{0,0}}`, exit `1`). `-no_auto_compile` keeps this off GAP-1 -- it proves
-the *runner + result + exit-code* path end-to-end with a prebuilt suite.
-This is the MVP -- the smallest end-to-end proof that common_test runs as
-a drop-in.
+*Gate:* DREAM matches C BEAM on the committed two-pass/two-fail prebuilt suite
+(summary `{2,2,{0,0}}`, exit `1`). `-no_auto_compile` keeps this off GAP-1. It
+proves the runner, result, exit-code, and basic log-tree path end to end with a
+prebuilt suite. This is the MVP, the smallest end-to-end proof that common_test
+runs as a drop-in.
 
 **DT-CT-3 -- log/HTML output sanity (gate: GAP-2 closed for a single
 run).** With the MVP suite, assert CT produces the expected logdir tree

@@ -79,6 +79,74 @@ fn command_output_with_timeout(
 }
 
 #[cfg(unix)]
+fn command_output_with_timeout_drained(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    context: &str,
+) -> CapturedOutput {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {context}: {e}"));
+    let stdout = child
+        .stdout
+        .take()
+        .expect("Stdio::piped() must provide stdout");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("Stdio::piped() must provide stderr");
+
+    let stdout_drain = std::thread::spawn(move || {
+        let mut pipe = stdout;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read stdout");
+        bytes
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        let mut pipe = stderr;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read stderr");
+        bytes
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().expect("wait after kill");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let stdout =
+        String::from_utf8_lossy(&stdout_drain.join().expect("join stdout drain")).into_owned();
+    let stderr =
+        String::from_utf8_lossy(&stderr_drain.join().expect("join stderr drain")).into_owned();
+
+    if timed_out {
+        panic!(
+            "{context} did not exit within {timeout:?}\nstatus: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    CapturedOutput {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(unix)]
 fn compat_path_symlink_dir() -> tempfile::TempDir {
     use std::os::unix::fs::symlink;
 
@@ -1673,6 +1741,165 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
     assert!(
         dream_out.join("cb4c_path_probe.beam").is_file(),
         "DREAM erlc through PATH must write the compiled beam"
+    );
+}
+
+#[cfg(unix)]
+fn find_file_named(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    find_path_named(root, name, false)
+}
+
+#[cfg(unix)]
+fn find_dir_ending_with(root: &std::path::Path, suffix: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(suffix))
+            {
+                return Some(path);
+            }
+            stack.push(path);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn find_path_named(
+    root: &std::path::Path,
+    name: &str,
+    want_dir: bool,
+) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            if path.file_name().and_then(|n| n.to_str()) == Some(name) && is_dir == want_dir {
+                return Some(path);
+            }
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    None
+}
+
+/// DT-CT-2: run OTP's Common Test runner against a prebuilt suite through
+/// DREAM and assert the captured C BEAM oracle shape: two passing cases, two
+/// failing cases, no skips, and ct_run's failed-testcase exit status.
+#[cfg(unix)]
+#[test]
+fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+
+    let suite_dir = tempfile::TempDir::new().expect("create CT suite tempdir");
+    let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
+    std::fs::write(
+        suite_dir.path().join("trivial_SUITE.beam"),
+        dreamvm_test_fixtures::fixture_bytes("trivial_SUITE"),
+    )
+    .expect("write prebuilt trivial_SUITE.beam");
+
+    let node = format!(
+        "ctdt2{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut command = std::process::Command::new(&bin);
+    command
+        .arg("ct_run")
+        .arg("-sname")
+        .arg(&node)
+        .arg("-no_auto_compile")
+        .arg("-dir")
+        .arg(suite_dir.path())
+        .arg("-suite")
+        .arg("trivial_SUITE")
+        .arg("-logdir")
+        .arg(log_dir.path())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_LOG", "warn")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR");
+
+    let out = command_output_with_timeout_drained(
+        command,
+        std::time::Duration::from_secs(240),
+        "DREAM ct_run DT-CT-2 trivial_SUITE",
+    );
+    let combined = format!("{}{}", out.stdout, out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ct_run must use EXIT_STATUS_TEST_CASE_FAILED for failed cases\n\
+         stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        combined.contains("TEST COMPLETE"),
+        "ct_run must reach the final Common Test summary\n{combined}"
+    );
+    assert!(
+        combined.contains("2 ok, 2 failed of 4 test cases"),
+        "ct_run summary must match the captured C BEAM oracle\n{combined}"
+    );
+    assert!(
+        !combined.contains("exceeded slot budget"),
+        "ct_run must not regress to the boot-driver budget spin\n{combined}"
+    );
+
+    assert!(
+        log_dir.path().join("index.html").is_file(),
+        "CT logdir must contain index.html under {}",
+        log_dir.path().display()
+    );
+    assert!(
+        log_dir.path().join("all_runs.html").is_file(),
+        "CT logdir must contain all_runs.html under {}",
+        log_dir.path().display()
+    );
+    assert!(
+        find_file_named(log_dir.path(), "totals.info").is_some(),
+        "CT logdir must contain a timestamped run totals.info under {}",
+        log_dir.path().display()
+    );
+    assert!(
+        find_dir_ending_with(log_dir.path(), "trivial_SUITE.logs").is_some(),
+        "CT logdir must contain a per-suite trivial_SUITE.logs tree under {}",
+        log_dir.path().display()
+    );
+    let suite_log = find_file_named(log_dir.path(), "suite.log")
+        .expect("CT logdir must contain a per-suite suite.log");
+    let suite_log_text = std::fs::read_to_string(&suite_log)
+        .unwrap_or_else(|e| panic!("read {}: {e}", suite_log.display()));
+    assert!(
+        suite_log_text.contains("fail_one") && suite_log_text.contains("fail_two"),
+        "suite.log must record the failing testcase names. suite.log:\n{suite_log_text}"
     );
 }
 
