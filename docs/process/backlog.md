@@ -1254,10 +1254,6 @@ direction already settled.
   `file:{pread,pwrite}`, hibernate, and cross-process `process_info` /
   `check_process_code`. Finish those as a trap-capable dynamic-intercept helper
   instead of adding more term-only one-offs.
-- **Match-spec `IsFunctionArity` requires a literal N at compile time.**
-  OTP compiles guard-BIF args as general expressions, so
-  `{is_function, '$1', '$2'}` is plausibly legal but a DREAM compile
-  error. Unverified -- probe first.
 - **Match-spec `ets:match_spec_run/2` caller-pid residual.** The
   do_catch body model + guard_tab + arithmetic comparators landed; the
   registry path (`EtsRegistry::match_spec_run`, no caller pid)

@@ -51,8 +51,9 @@
 //!   `{'is_binary', Expr}`, `{'is_bitstring', Expr}` (binary superset; agrees
 //!   with `is_binary` while `Repr::Binary` is byte-granular),
 //!   `{'is_pid', Expr}`, `{'is_number', Expr}`, `{'is_reference', Expr}`,
-//!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_function', Expr, N}`,
-//!   `{'is_map', Expr}`, `{'is_map_key', Key, MapExpr}`,
+//!   `{'is_port', Expr}`, `{'is_function', Expr}`,
+//!   `{'is_function', Expr, ArityExpr}`, `{'is_map', Expr}`,
+//!   `{'is_map_key', Key, MapExpr}`,
 //!   `{'is_boolean', Expr}`.
 //! - `{'is_record', Expr, Tag, Size}` -- tuple-record test (exact arity +
 //!   first-element tag), delegating to `dreamvm_bif_erlang::bif_is_record_3`.
@@ -286,15 +287,16 @@ pub enum Guard {
     IsFunction(Expr),
     /// `{'is_function', E, N}` -- arity-2 form.
     ///
-    /// True iff `E` evaluates to a fun with exactly `N` arguments. `N` must be
-    /// a non-negative integer literal at compile time (OTP rejects a runtime
-    /// arity expression with `badarg`). Runtime: non-fun `E` -> `false` (not
-    /// guard-fail). `N` cannot match if it exceeds `u32::MAX` (OTP: positive
-    /// bignum is ok as a literal but can never match, so false).
+    /// True iff `E` evaluates to a fun with exactly the arity produced by
+    /// `N`. `N` is a full runtime expression. A negative, non-integer, or
+    /// otherwise invalid arity raises `badarg` in OTP and therefore
+    /// guard-fails in match-spec evaluation. Runtime: non-fun `E` with a
+    /// valid arity -> `false` (not guard-fail). Positive bignum arities are
+    /// valid but can never match any DREAM fun arity, so they return false.
     ///
     /// OTP source: `erl_bif_op.c::erl_is_function` (line 238); guard_tab[]
     /// `am_is_function` / `is_function_2`.
-    IsFunctionArity(Expr, u32),
+    IsFunctionArity(Expr, Expr),
     /// `{'is_record', E, Tag, Size}` -- the ONLY is_record form in
     /// `guard_tab[]` (the arity-3 entry; there is no arity-2 entry, so
     /// `{is_record, E, Tag}` is a compile-time badarg even though the call
@@ -1250,46 +1252,16 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsPort(compile_expr(&elems[1])?))
         }
-        "is_function" => {
-            match elems.len() {
-                2 => Ok(Guard::IsFunction(compile_expr(&elems[1])?)),
-                3 => {
-                    // Arity-2 form: {is_function, E, N}.
-                    // N must be a non-negative integer literal at compile time.
-                    // OTP: `erl_is_function` validates N is non-negative small
-                    // or positive bignum; a negative N is badarg.
-                    let n = match elems[2].view() {
-                        ReprView::Int(n) if n >= 0 => n as u32,
-                        ReprView::Int(n) => {
-                            return Err(format!(
-                                "is_function/2: arity argument must be non-negative, got {n}"
-                            ));
-                        }
-                        ReprView::BigInt(n) => {
-                            // Positive bignum: too large to match any fun arity,
-                            // but OTP treats it as a valid literal (returns false).
-                            if n.sign() == num_bigint::Sign::Minus {
-                                return Err("is_function/2: arity argument must be non-negative"
-                                    .to_string());
-                            }
-                            // Any fun arity fits in u32; bignum arity never matches.
-                            u32::MAX
-                        }
-                        other => {
-                            return Err(format!(
-                                "is_function/2: arity argument must be a non-negative integer \
-                                 literal, got {:?}",
-                                other
-                            ));
-                        }
-                    };
-                    Ok(Guard::IsFunctionArity(compile_expr(&elems[1])?, n))
-                }
-                other => Err(format!(
-                    "'is_function' requires 2 or 3 elements but got {other}"
-                )),
-            }
-        }
+        "is_function" => match elems.len() {
+            2 => Ok(Guard::IsFunction(compile_expr(&elems[1])?)),
+            3 => Ok(Guard::IsFunctionArity(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            )),
+            other => Err(format!(
+                "'is_function' requires 2 or 3 elements but got {other}"
+            )),
+        },
         "is_record" => {
             // ONLY the 4-element form {is_record, E, Tag, Size} is legal:
             // guard_tab[] carries the arity-3 entry alone (erl_db_util.c
@@ -1947,6 +1919,10 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
             check_expr_vars(lo, bound)?;
             check_expr_vars(hi, bound)
         }
+        Guard::IsFunctionArity(e, arity) => {
+            check_expr_vars(e, bound)?;
+            check_expr_vars(arity, bound)
+        }
         Guard::IsInteger(e)
         | Guard::IsAtom(e)
         | Guard::IsBitstring(e)
@@ -1959,7 +1935,6 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
         | Guard::IsReference(e)
         | Guard::IsPort(e)
         | Guard::IsFunction(e)
-        | Guard::IsFunctionArity(e, _)
         | Guard::IsMap(e)
         | Guard::IsBoolean(e) => check_expr_vars(e, bound),
         Guard::Not(e) => check_expr_vars(e, bound),
@@ -2007,6 +1982,28 @@ fn arith_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
         std::cmp::Ordering::Equal
     } else {
         a.cmp(b)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionArityArg {
+    Exact(u32),
+    TooLarge,
+}
+
+fn function_arity_arg(term: &Term) -> Option<FunctionArityArg> {
+    match term.view() {
+        ReprView::Int(n) if n < 0 => None,
+        ReprView::Int(n) => match u32::try_from(n) {
+            Ok(n) => Some(FunctionArityArg::Exact(n)),
+            Err(_) => Some(FunctionArityArg::TooLarge),
+        },
+        ReprView::BigInt(n) if n.sign() == num_bigint::Sign::Minus => None,
+        ReprView::BigInt(n) => match n.to_u32() {
+            Some(n) => Some(FunctionArityArg::Exact(n)),
+            None => Some(FunctionArityArg::TooLarge),
+        },
+        _ => None,
     }
 }
 
@@ -2116,14 +2113,20 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
         Guard::IsReference(e) => Some(eval_expr(e, obj, bindings, env)?.is_reference()),
         Guard::IsPort(e) => Some(eval_expr(e, obj, bindings, env)?.is_port()),
         Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings, env)?.is_function()),
-        Guard::IsFunctionArity(e, expected_arity) => {
+        Guard::IsFunctionArity(e, arity_expr) => {
             // `{is_function, E, N}` -- true iff E is a fun with arity N.
-            // OTP: `erl_bif_op.c::erl_is_function` (line 238).
-            // A non-fun E returns `false` (not guard-fail): type mismatch is a
-            // valid `false` answer here, not an exception.
+            // OTP: `erl_bif_op.c::erl_is_function` (line 238). The arity
+            // operand is a normal runtime expression. Negative or non-integer
+            // arities raise badarg in the BIF and therefore guard-fail under
+            // match-spec evaluation; a valid but non-matching arity returns
+            // false.
             let v = eval_expr(e, obj, bindings, env)?;
+            let expected_arity = function_arity_arg(&eval_expr(arity_expr, obj, bindings, env)?)?;
             Some(match v.view() {
-                ReprView::Fun(closure) => closure.arity == *expected_arity,
+                ReprView::Fun(closure) => match expected_arity {
+                    FunctionArityArg::Exact(n) => closure.arity == n,
+                    FunctionArityArg::TooLarge => false,
+                },
                 _ => false,
             })
         }
@@ -4943,15 +4946,62 @@ mod tests {
     }
 
     #[test]
-    fn guard_is_function_arity2_negative_arity_compile_error() {
-        // OTP: a negative arity is badarg at compile time.
+    fn guard_is_function_arity2_accepts_runtime_arity_expr() {
+        // OTP 29.0.1:
+        //   F2 = fun(A, B) -> {A, B} end,
+        //   MS = [{{'$1','$2'}, [{is_function,'$1','$2'}], ['$2']}],
+        //   ets:match_spec_run([{F2,2},{F2,1},{foo,2},{F2,-1},{F2,a}],
+        //                      ets:match_spec_compile(MS)).
+        // returns [2]. The arity operand is a normal runtime expression:
+        // non-matching, negative, and non-integer values guard-fail per row.
+        let closure_arity2 = make_fun(2);
+
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let guard = tuple(vec![atom("is_function"), atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, vec![guard], atom("$2"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert_eq!(
+            spec.run(&tuple(vec![closure_arity2.clone(), int(2)])),
+            Some(int(2))
+        );
+        assert_eq!(spec.run(&tuple(vec![closure_arity2.clone(), int(1)])), None);
+        assert_eq!(spec.run(&tuple(vec![atom("foo"), int(2)])), None);
+        assert_eq!(
+            spec.run(&tuple(vec![closure_arity2.clone(), int(-1)])),
+            None
+        );
+        assert_eq!(spec.run(&tuple(vec![closure_arity2, atom("a")])), None);
+    }
+
+    #[test]
+    fn guard_is_function_arity2_negative_arity_guard_fails() {
+        // OTP 29.0.1: a negative arity expression compiles, then the
+        // `is_function/2` BIF raises badarg during evaluation. Match-spec
+        // catches that as guard-fail, so the row is excluded.
+        let closure = make_fun(2);
         let head = tuple(vec![atom("$1")]);
         let guard = tuple(vec![atom("is_function"), atom("$1"), int(-1)]);
         let spec_term = build_spec(head, vec![guard], atom("$_"));
-        assert!(
-            compile_match_spec(&spec_term).is_err(),
-            "is_function/2 with negative arity must error at compile time"
-        );
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert_eq!(spec.run(&tuple(vec![closure])), None);
+    }
+
+    #[test]
+    fn guard_is_function_arity2_invalid_arity_is_not_false() {
+        // OTP 29.0.1: [{'==',{is_function,'$1',a},false}] selects nothing.
+        // The invalid arity guard-fails; it does not produce the boolean
+        // `false` that the outer equality could match.
+        let closure = make_fun(2);
+        let head = tuple(vec![atom("$1")]);
+        let is_function = tuple(vec![atom("is_function"), atom("$1"), atom("a")]);
+        let guard = tuple(vec![atom("=="), is_function, atom("false")]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert_eq!(spec.run(&tuple(vec![closure])), None);
+        assert_eq!(spec.run(&tuple(vec![atom("foo")])), None);
     }
 
     #[test]
