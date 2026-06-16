@@ -2374,6 +2374,76 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     );
 }
 
+/// `init:stop/1` badarg from `-eval` must report `init:stop/1` as the top
+/// stack frame.
+///
+/// OTP-confirmed: `catch init:stop(not_integer)` returns
+/// `{'EXIT',{badarg,[{init,stop,1,[]} | _]}}`.
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_init_stop_badarg_reports_init_frame requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    let expr = r#"io:format("~p~n", [catch init:stop(not_integer)]), halt(0)."#;
+    let needle = "{'EXIT',{badarg,[{init,stop,1,[]}";
+
+    let eval_args: Vec<std::ffi::OsString> = vec!["-noshell".into(), "-eval".into(), expr.into()];
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl init stop badarg eval",
+    );
+    assert!(
+        c_erl.stdout.contains(needle),
+        "C BEAM oracle did not expose the expected top frame. stdout:\n{}",
+        c_erl.stdout
+    );
+
+    let mut dream_args: Vec<std::ffi::OsString> = vec!["erl".into(), "--".into()];
+    dream_args.extend(eval_args);
+    for ebin in collect_ebins_from_root(&otp_root) {
+        dream_args.push("-pa".into());
+        dream_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.args(&dream_args).env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl init stop badarg eval",
+    );
+
+    assert_eq!(dream.status.code(), c_erl.status.code());
+    assert!(
+        dream.stdout.contains(needle),
+        "expected DREAM stacktrace to expose init:stop/1 first. stdout:\n{}\nstderr:\n{}",
+        dream.stdout,
+        dream.stderr
+    );
+    assert!(
+        !dream.stdout.contains("{erl_eval,do_eval_str,1"),
+        "synthetic init frame should cap the internal eval frame out of the \
+         default-depth stacktrace. stdout:\n{}",
+        dream.stdout
+    );
+}
+
 /// `dream erl -- -noshell -eval 'halt().'` must exit 0.
 ///
 /// OTP-confirmed: `erl -noshell -eval 'halt().'` exits 0.

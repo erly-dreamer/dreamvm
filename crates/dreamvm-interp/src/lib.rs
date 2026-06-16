@@ -1957,6 +1957,17 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
+fn with_synthetic_mfa_top_frame(
+    exc: Exception,
+    module_name: &str,
+    func_name: &str,
+    arity: u32,
+) -> Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    exc.with_synthetic_top_frame(atom(module_name), atom(func_name), Term::int(arity as i64))
+}
+
 /// Build the clear load-failure error for an UNRECOGNISED password-NIF MFA.
 ///
 /// Shape: `error:{password_nif_not_loaded, {Module, Function, Arity},
@@ -8228,12 +8239,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 "funcinfo",
             );
         }
-        let mut exc = dreamvm_error::Exception::function_clause_no_interner();
-        exc.synthetic_top_frame = Some(Box::new((
+        let exc = dreamvm_error::Exception::function_clause_no_interner().with_synthetic_top_frame(
             Term::atom_indexed(fi_module.clone()),
             Term::atom_indexed(fi_function.clone()),
             args_list,
-        )));
+        );
         Err(InterpError::Exception(exc))
     }
 
@@ -9269,7 +9279,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
         Some(match init_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
-            Err(exc) => Err(InterpError::Exception(exc)),
+            Err(exc) => Err(InterpError::Exception(with_synthetic_mfa_top_frame(
+                exc,
+                module_name,
+                func_name,
+                arity,
+            ))),
         })
     }
 
@@ -9939,7 +9954,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if result.is_none() {
                     self.restore_dynamic_apply_args(saved);
                 }
-                result
+                result.map(|r| {
+                    r.map_err(|exc| {
+                        with_synthetic_mfa_top_frame(exc, module_name, func_name, arity)
+                    })
+                })
             }
             "net_kernel" => {
                 let init_args = self
@@ -19048,15 +19067,12 @@ fn build_stacktrace_term(
         None
     };
 
-    // Synthesised top frame: only set for `error:undef` raised from a
-    // missing-dispatch path. OTP's `call_error_handler` routes such a
-    // dispatch through `error_handler:undefined_function/3`, whose
-    // stacktrace starts with `{M, F, Args, []}` for the MFA the runtime
-    // failed to resolve. DREAM raises undef directly, so the synthesised
-    // frame is carried on the exception (`synthetic_top_frame`) and
-    // prepended here. Callers like `logger_server:call_h` match on
-    // `[{Mod, Fun, Args, _} | _]` to detect "callback isn't exported"
-    // versus "callback genuinely crashed".
+    // Synthesised top frame: set when runtime dispatch already knows the MFA
+    // OTP would report as the innermost frame, but DREAM raises outside a
+    // normal interpreted callee frame. Missing dispatch is the common case:
+    // OTP routes it through `error_handler:undefined_function/3`, whose
+    // stacktrace starts with `{M, F, Args, []}` for the unresolved MFA. Direct
+    // intercepts such as `init:stop/1` use the same mechanism for badarg.
     if let Some((m, f, args_or_arity)) = synthetic_top_frame {
         frames.push(Term::tuple(vec![
             m.clone(),

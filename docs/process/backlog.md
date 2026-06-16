@@ -674,8 +674,6 @@ remaining residual is the `+pc unicode` `~p` follow-up above.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
   `format_status/2` callback edge cases.
-- **`init:stop/1` non-integer fall-through** -- verify the
-  `init.beam` stop pathway against Chain A AC boot.
 - **`mix release` embedded mode** -- `VmConfig::boot.boot_mode`
   stored + `Scheduler::run_one` autoload gate wired per integration
   tests. Verify with a real `mix release --mode embedded` flow once

@@ -89,18 +89,19 @@ pub struct Exception {
     /// rare arglist path.
     pub top_frame_args: Option<Box<Term>>,
     /// A synthesised top stack frame to prepend BEFORE the raise-site frame
-    /// when materialising the stacktrace, used for `error:undef` raised
-    /// from a missing-dispatch path.
+    /// when materialising the stacktrace.
     ///
-    /// OTP's `call_error_handler` (`beam_emu.c`) routes a missing
-    /// `call_ext`/`apply` through `error_handler:undefined_function/3`,
-    /// whose stacktrace starts with `{Module, Function, Args, []}` for the
-    /// MFA the runtime failed to resolve. The standard pattern-match on
-    /// undef stacks (`{error, undef, [{Mod, Fun, Args, _} | _]}` in
-    /// `logger_server:call_h`, `gen_server` terminate paths, etc.)
-    /// depends on that synthesised top frame existing.
+    /// Used when DREAM raises from a runtime path that bypasses the BEAM
+    /// callee frame OTP would normally report. Missing dispatch routes are
+    /// the main case: OTP's `call_error_handler` (`beam_emu.c`) routes a
+    /// missing `call_ext`/`apply` through
+    /// `error_handler:undefined_function/3`, whose stacktrace starts with
+    /// `{Module, Function, Args, []}` for the MFA the runtime failed to
+    /// resolve. Intercepts such as `init:stop/1` use the same slot for
+    /// badarg raised outside the callee bytecode.
     ///
-    /// `None` for every exception class except undef-from-dispatch.
+    /// `None` for ordinary exceptions whose top frame is recovered from the
+    /// live instruction pointer.
     ///
     /// The tuple is `(Module, Function, ArgsOrArity)`; the location slot is
     /// always `[]` (DREAM has no source location at v0.4-v0.5, matching
@@ -496,9 +497,23 @@ impl Exception {
         f: dreamvm_term::Term,
         args_or_arity: dreamvm_term::Term,
     ) -> Self {
-        let mut exc = Self::undef_no_interner();
-        exc.synthetic_top_frame = Some(Box::new((m, f, args_or_arity)));
-        exc
+        Self::undef_no_interner().with_synthetic_top_frame(m, f, args_or_arity)
+    }
+
+    /// Attach a caller-supplied innermost stack frame.
+    ///
+    /// `m`/`f`/`args_or_arity` become `{m, f, args_or_arity, []}` before the
+    /// raise-site frame when the stacktrace is materialised. Runtime
+    /// dispatch paths use this when they raise before an interpreted callee
+    /// frame exists.
+    pub fn with_synthetic_top_frame(
+        mut self,
+        m: dreamvm_term::Term,
+        f: dreamvm_term::Term,
+        args_or_arity: dreamvm_term::Term,
+    ) -> Self {
+        self.synthetic_top_frame = Some(Box::new((m, f, args_or_arity)));
+        self
     }
 
     /// `error:timeout_value` -- a `receive ... after T` had an invalid `T`.
