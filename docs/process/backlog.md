@@ -1329,11 +1329,6 @@ direction already settled.
   is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
   DREAM does not yet surface; tied to the `list_dir/1` undecodable-name
   SkipInvalid residual in `docs/crates/dreamvm-bif-file.md`.)
-- **`binary_to_term` compressed-payload atom interning** (narrow residual): the
-  new `etf::intern_atoms` (shipped this session) skips `COMPRESSED_EXT`, so a
-  compressed non-safe payload's novel atoms still don't reach the node table.
-  Needs the erly-etf decompress-then-walk helper (see ERLY-OWNED).
-
 ### Resilience / infra
 
 - **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
@@ -1387,12 +1382,6 @@ direction already settled.
 - **Loader accepts the OTP-20 legacy `Atom` chunk that C BEAM rejects.**
   `erly-beam-format::iff.rs::select_atom_chunk` falls back to the latin-1 `Atom`
   chunk; C BEAM rejects with `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`.
-- **`[safe]` must decompress `COMPRESSED_EXT` before the safe atom check.**
-  OTP decompresses first (`external.c:1744/1758`) then applies the safe check on
-  the inflated stream. erly owns the zlib framing; needs an erly-etf decompress
-  helper the dreamvm-etf prescan/intern can call (unblocks the compressed
-  `binary_to_term` residual above).
-
 # Cross-cutting design observations
 
 - **Opcode coverage at 91.7% (132 active; 11 unsupported).** The

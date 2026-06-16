@@ -162,10 +162,10 @@ like a duplication of erly-etf internals but is not a policy violation:
   (`erts/emulator/beam/external.h`), not copied from erly-etf internals (they
   are `pub(crate)` constants in erly-etf's `decode.rs` / `encode.rs` anyway).
   Using the same spec values is not forking.
-- The scope doc for `dreamvm-etf` (`docs/crates/dreamvm-etf.md`) notes that
-  the `[safe] + COMPRESSED_EXT` gap is a tracked residual that *would* need an
-  `erly-etf` decompress helper to close -- that is an active recognition that
-  erly-etf should own the COMPRESSED framing and DREAM should not duplicate it.
+- `dreamvm-etf` locally inflates `COMPRESSED_EXT` only so its safe-atom prescan
+  and non-safe atom interning can inspect the same raw term bytes that erly-etf
+  decodes. That keeps the DREAM-specific atom-table policy in DREAM while
+  leaving canonical ETF term decoding in erly-etf.
 
 ---
 
@@ -218,29 +218,19 @@ No API freeze concerns beyond the two `Truncated` call sites above.
 
 `codec.rs` contains a `term_byte_width` function and a `walk_atoms` function
 that navigate raw ETF bytes. A reader could ask: "should erly-etf expose a byte
-walker?" The answer documented in `docs/crates/dreamvm-etf.md` (Out of scope,
-`[safe] + COMPRESSED` residual) is: for the COMPRESSED path, yes -- DREAM's
-prescan conservatively rejects COMPRESSED payloads because it cannot decompress
-them internally. Closing that gap needs an `erly-etf` decompress helper.
+walker?" For the COMPRESSED path, `dreamvm-etf` now inflates locally before the
+atom walk because the operation is tied to DREAM's node atom table, not to
+general ETF decoding.
 
-That is a backlog-tracked improvement, not a current violation. The current
-conservative reject-COMPRESSED behaviour is BEAM-compatible for the typical
-`[safe]` callers (real-world `[safe]` decoders do not send compressed payloads).
+That is still not a policy violation. The duplicated surface is limited to
+zlib framing needed to visit atoms for BIF `[safe]` and non-safe interning;
+erly-etf remains the authority for the final decoded term.
 
 ---
 
 ## Follow-up refactor warranted?
 
 No immediate refactor needed. The crate is already a clean justified bridge.
-
-One small follow-up is worth noting when someone is already in this area:
-
-- The `COMPRESSED_EXT` gap in the [safe] prescan. When it matters enough to
-  close, the fix is to add a `decompress_etf_payload(&[u8]) -> Result<Vec<u8>,
-  DecodeError>` helper in erly-etf (or expose the existing `flate2` inflate
-  path) and call it from `dreamvm-etf`'s prescan before scanning the inflated
-  bytes. Estimated size: 10-20 lines in erly-etf + 5-10 lines in `codec.rs`.
-  Already tracked in the project backlog.
 
 No ADR is needed; no crate boundary changes are needed; no symbols move.
 

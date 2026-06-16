@@ -117,8 +117,8 @@ set, `erly-crashdump-encode` (the `emit_text` swap, BLOCKED on an erly
 public `CrashDump` builder), the cross-node introspection client set,
 `erly-net-kernel-tokio`, `erly-code-host-core`, the dist small-msg RTT
 lever, the `.boot` `$ROOT` resolver, the legacy-`Atom`-chunk loader
-rejection, the `[safe]` COMPRESSED_EXT decompress helper, and the erly
-`file_io_server` `get_until` device (the Chain-A remainder chunk 1). These
+rejection, and the erly `file_io_server` `get_until` device (the Chain-A
+remainder chunk 1). These
 are correctly out of DREAM's home crate per the erly-boundary doctrine.
 
 ### 2-daemon-harness-gated (need a second live daemon in the acceptance harness)

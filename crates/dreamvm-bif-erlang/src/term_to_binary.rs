@@ -471,9 +471,9 @@ pub fn bif_binary_to_term_1(
     // Intern atoms into the node table before the decode (OTP's non-safe
     // `erts_atom_put`). The walker scans the raw ETF payload, so strip the 131
     // version byte first (same offset the safe prescan uses). Best-effort:
-    // payload shapes the byte-walk cannot reach (COMPRESSED_EXT, legacy
-    // FUN_EXT) are left to the full decode, which is the authority for badarg
-    // -- interning failure here must not reject an otherwise-valid payload.
+    // payload shapes the byte-walk cannot reach are left to the full decode,
+    // which is the authority for badarg. Interning failure here must not reject
+    // an otherwise-valid payload.
     if bytes.len() > 1 {
         let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
     }
@@ -850,6 +850,43 @@ mod tests {
         assert!(
             bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok(),
             "after a non-safe decode interns the atom, a [safe] decode must succeed"
+        );
+    }
+
+    #[test]
+    fn non_safe_decode_interns_atom_from_compressed_payload() {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        let name = "compressed_novel_then_safe_xyzzy";
+        let mut elems = Vec::new();
+        for _ in 0..256 {
+            elems.push(atom(name));
+        }
+        let term = list(elems);
+        let bin = bif_term_to_binary_2_inner(
+            term,
+            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
+        )
+        .unwrap();
+        let ReprView::Binary(bytes) = bin.view() else {
+            panic!("expected binary");
+        };
+        assert_eq!(bytes[1], 80, "test payload must use COMPRESSED_EXT");
+
+        assert!(
+            bif_binary_to_term_2_inner(&pid, bin.clone(), list(vec![atom("safe")]), &mut pt)
+                .is_err(),
+            "precondition: [safe] must reject before non-safe decode interns the atom"
+        );
+
+        super::bif_binary_to_term_1_inner(&pid, bin.clone(), &mut pt).unwrap();
+        assert!(
+            pt.atom_table().by_name(name).is_some(),
+            "non-safe decode must intern atoms from compressed payloads"
+        );
+        assert!(
+            bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok(),
+            "after non-safe decode, [safe] must accept the compressed payload"
         );
     }
 

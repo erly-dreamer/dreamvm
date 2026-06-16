@@ -1584,6 +1584,7 @@ dependencies = [
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
+ "flate2",
  "num-bigint",
  "thiserror",
 ]

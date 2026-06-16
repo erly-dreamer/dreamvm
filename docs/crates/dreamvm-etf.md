@@ -145,25 +145,12 @@ The four BIFs are thin option-parsers over this crate's `term_to_binary` /
 - `binary_to_term/2` -> accepts `[safe]`, `{max_term_depth, N}`, and
   `{max_term_size, M}` (`[]` / no options behaves like `binary_to_term/1`); any
   other option is `badarg`. `safe` is **enforced**: a prescan over the raw ETF
-  bytes rejects (`SafeAtomRejected`) any atom -- including atoms inside funs and
-  reference / pid / port node names -- that is not already in the node atom
-  table, mirroring OTP's `erts_atom_get` (lookup-only) under
+  bytes rejects (`SafeAtomRejected`) any atom, including atoms inside compressed
+  payloads, funs, and reference / pid / port node names, that is not already in
+  the node atom table, mirroring OTP's `erts_atom_get` (lookup-only) under
   `ERTS_DIST_EXT_BTT_SAFE`. The depth and size caps are DREAM-specific knobs
   (OTP's analogues are the implicit C-stack bound and the 32 MB COMPRESSED_EXT
   guard).
-
-Two BEAM-compat residuals on the BIF path need cross-crate coordination and are
-tracked in the project backlog rather than worked around here:
-
-- `binary_to_term/1` does not intern decoded atoms into the node atom table
-  (it runs table-free), so OTP's "decode a novel atom non-safe, then accept it
-  under `[safe]`" sequence diverges. Closing it means making the arity-1 BIF
-  `wants_process` and threading the process atom table -- a `dreamvm-bif-erlang`
-  change.
-- `[safe]` rejects `COMPRESSED_EXT` payloads before decompression; OTP
-  decompresses first, then applies the safe checks. Closing it needs an
-  `erly-etf` decompress helper so the prescan can run on the inflated bytes
-  (`erly-etf` owns the COMPRESSED framing; this crate must not duplicate it).
 
 OTP source of truth: `erts/emulator/beam/external.c` `term_to_binary_1` /
 `term_to_binary_2` (option loop) and `binary_to_term_1` / `binary_to_term_2`
@@ -217,17 +204,6 @@ round-trip are wired and tested.
   erly Native<->Native extension DREAM does not consume), the internal
   sentinels `NonValue` / `MatchContext` (never serialisable), and `Resource`
   (OTP: not distributable).
-
-### Deferred (BEAM-compat residuals needing cross-crate coordination)
-
-- `binary_to_term/1` does not intern decoded atoms into the node atom table
-  (table-free path). Closing the "non-safe decode then `[safe]` accept" OTP
-  parity needs a `dreamvm-bif-erlang` change (make arity-1 `wants_process` and
-  thread the process atom table). Tracked in the backlog.
-- `[safe]` rejects `COMPRESSED_EXT` before decompression; OTP decompresses
-  first, then applies the safe checks. Closing it needs an `erly-etf` decompress
-  helper so the prescan runs on the inflated bytes (erly owns the COMPRESSED
-  framing). Tracked in the backlog.
 
 ## Definition of done
 

@@ -11,6 +11,7 @@ dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-etf           = { workspace = true }
 erly-symbols       = { workspace = true }
+flate2             = { workspace = true }
 num-bigint         = { workspace = true }
 thiserror          = { workspace = true }
 

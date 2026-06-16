@@ -17,6 +17,8 @@
 //! `binary_to_term_1`. The leading `131` byte is `VERSION_MAGIC`
 //! (`erts/emulator/beam/external.h`).
 
+use std::io::Read as _;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
 use erly_etf::{decode_term, encode_with_prefix};
@@ -131,9 +133,17 @@ const TAG_LOCAL_EXT: u8 = 121;
 /// deeply-nested inputs.  Skipped terms follow the same width rules as the
 /// `erly_etf` decoder.
 pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
+    prescan_atoms_safe_with_limits(payload, atom_table, DecodeLimits::default())
+}
+
+fn prescan_atoms_safe_with_limits(
+    payload: &[u8],
+    atom_table: &AtomTable,
+    limits: DecodeLimits,
+) -> Result<(), EtfError> {
     // Lookup-only visitor: reject the payload the moment an atom name is not
     // already present in the node table (OTP `erts_atom_get`).
-    walk_atoms(payload, &mut |name: String| {
+    walk_atoms(payload, limits, &mut |name: String| {
         if atom_table.by_name(&name).is_none() {
             Err(EtfError::SafeAtomRejected { name })
         } else {
@@ -167,7 +177,7 @@ pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfErr
     // Put visitor: intern each decoded atom name into the node table. A cap
     // overflow (255-char names, table-cap exceeded) surfaces as a decode error
     // so the BIF reports badarg, mirroring OTP's `is_non_value` -> error path.
-    walk_atoms(payload, &mut |name: String| {
+    walk_atoms(payload, DecodeLimits::default(), &mut |name: String| {
         atom_table
             .intern(&name)
             .map(|_| ())
@@ -186,6 +196,7 @@ pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfErr
 /// `erly_etf` decoder.
 fn walk_atoms(
     payload: &[u8],
+    limits: DecodeLimits,
     on_atom: &mut dyn FnMut(String) -> Result<(), EtfError>,
 ) -> Result<(), EtfError> {
     // Work queue: indices into `payload` that need to be decoded.
@@ -234,21 +245,21 @@ fn walk_atoms(
             // Container types: push child-term offsets onto the stack.
             TAG_SMALL_TUPLE_EXT => {
                 let arity = read_u8(payload, rest)? as usize;
-                push_sequential(&mut stack, rest + 1, arity, payload)?;
+                push_sequential(&mut stack, rest + 1, arity, payload, limits)?;
             }
             TAG_LARGE_TUPLE_EXT => {
                 let arity = read_u32(payload, rest)? as usize;
-                push_sequential(&mut stack, rest + 4, arity, payload)?;
+                push_sequential(&mut stack, rest + 4, arity, payload, limits)?;
             }
             TAG_MAP_EXT => {
                 // Pairs: 2 * arity children.
                 let arity = read_u32(payload, rest)? as usize;
-                push_sequential(&mut stack, rest + 4, arity * 2, payload)?;
+                push_sequential(&mut stack, rest + 4, arity * 2, payload, limits)?;
             }
             TAG_LIST_EXT => {
                 // `len` elements + tail term.
                 let len = read_u32(payload, rest)? as usize;
-                push_sequential(&mut stack, rest + 4, len + 1, payload)?;
+                push_sequential(&mut stack, rest + 4, len + 1, payload, limits)?;
             }
             TAG_STRING_EXT => {
                 // Inline Latin-1 char list -- no atom children.
@@ -306,7 +317,7 @@ fn walk_atoms(
             TAG_EXPORT_EXT => {
                 // Module atom + function atom + arity (SMALL_INTEGER_EXT).
                 // Three children.
-                push_sequential(&mut stack, rest, 3, payload)?;
+                push_sequential(&mut stack, rest, 3, payload, limits)?;
             }
             TAG_FUN_EXT => {
                 // Legacy FUN_EXT (tag 117). DREAM's decoder (erly-etf) does not
@@ -331,22 +342,17 @@ fn walk_atoms(
                 stack.push(module_at);
                 // old_index, old_uniq, then the creator pid (whose node atom is
                 // checked under [safe] too), then num_free free-var terms.
-                let mut p = term_byte_width(payload, module_at)?; // past module atom
-                p = term_byte_width(payload, p)?; // past old_index
-                p = term_byte_width(payload, p)?; // past old_uniq
+                let mut p = term_byte_width_with_limits(payload, module_at, limits)?; // past module atom
+                p = term_byte_width_with_limits(payload, p, limits)?; // past old_index
+                p = term_byte_width_with_limits(payload, p, limits)?; // past old_uniq
                 stack.push(p); // creator pid -- node atom must pass [safe]
-                p = term_byte_width(payload, p)?; // past pid
-                push_sequential(&mut stack, p, num_free, payload)?;
+                p = term_byte_width_with_limits(payload, p, limits)?; // past pid
+                push_sequential(&mut stack, p, num_free, payload, limits)?;
             }
             TAG_LOCAL_EXT => { /* extension; no known child terms */ }
             TAG_COMPRESSED => {
-                // The erly-etf decoder handles COMPRESSED_EXT by decompressing
-                // and re-parsing. We cannot prescan through the compressed bytes,
-                // so we bail: the safe-prescan path rejects COMPRESSED payloads
-                // conservatively. Real-world [safe] callers don't compress.
-                return Err(EtfError::UnsupportedTermShape {
-                    reason: "binary_to_term [safe]: COMPRESSED_EXT not supported in safe prescan",
-                });
+                let (inflated, _end) = inflate_compressed_payload(payload, rest, limits)?;
+                walk_atoms(&inflated, limits, on_atom)?;
             }
             _other => {
                 // Unknown tag: treat as a decode error.
@@ -421,6 +427,7 @@ fn push_sequential(
     start: usize,
     count: usize,
     payload: &[u8],
+    limits: DecodeLimits,
 ) -> Result<(), EtfError> {
     if count == 0 {
         return Ok(());
@@ -431,7 +438,7 @@ fn push_sequential(
             return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
         }
         stack.push(pos);
-        pos = term_byte_width(payload, pos)?;
+        pos = term_byte_width_with_limits(payload, pos, limits)?;
     }
     Ok(())
 }
@@ -441,7 +448,11 @@ fn push_sequential(
 ///
 /// This is a byte-level width calculator for ETF terms.  It does not validate
 /// the contents deeply -- just enough to know how many bytes to skip.
-fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
+fn term_byte_width_with_limits(
+    payload: &[u8],
+    pos: usize,
+    limits: DecodeLimits,
+) -> Result<usize, EtfError> {
     if pos >= payload.len() {
         return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
     }
@@ -494,7 +505,7 @@ fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
             let arity = read_u8(payload, rest)? as usize;
             let mut p = rest + 1;
             for _ in 0..arity {
-                p = term_byte_width(payload, p)?;
+                p = term_byte_width_with_limits(payload, p, limits)?;
             }
             Ok(p)
         }
@@ -502,7 +513,7 @@ fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity {
-                p = term_byte_width(payload, p)?;
+                p = term_byte_width_with_limits(payload, p, limits)?;
             }
             Ok(p)
         }
@@ -510,7 +521,7 @@ fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
             let len = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..len + 1 {
-                p = term_byte_width(payload, p)?;
+                p = term_byte_width_with_limits(payload, p, limits)?;
             }
             Ok(p)
         }
@@ -518,57 +529,57 @@ fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity * 2 {
-                p = term_byte_width(payload, p)?;
+                p = term_byte_width_with_limits(payload, p, limits)?;
             }
             Ok(p)
         }
         TAG_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 1-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 4 + 4 + 1)
         }
         TAG_NEW_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 4-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 4 + 4 + 4)
         }
         TAG_PORT_EXT => {
             // node atom + 4-byte id + 1-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 4 + 1)
         }
         TAG_NEW_PORT_EXT => {
             // node atom + 4-byte id + 4-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 4 + 4)
         }
         TAG_V4_PORT_EXT => {
             // node atom + 8-byte id + 4-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 8 + 4)
         }
         TAG_REFERENCE_EXT => {
             // node atom + 2-byte id + 1-byte creation
-            let node_end = term_byte_width(payload, rest)?;
+            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
             Ok(node_end + 2 + 1)
         }
         TAG_NEW_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 1-byte creation + id_len*4 ids
-            let node_end = term_byte_width(payload, rest + 2)?;
+            let node_end = term_byte_width_with_limits(payload, rest + 2, limits)?;
             Ok(node_end + 1 + id_len * 4)
         }
         TAG_NEWER_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 4-byte creation + id_len*4 ids
-            let node_end = term_byte_width(payload, rest + 2)?;
+            let node_end = term_byte_width_with_limits(payload, rest + 2, limits)?;
             Ok(node_end + 4 + id_len * 4)
         }
         TAG_EXPORT_EXT => {
             // module atom + function atom + arity (SMALL_INTEGER_EXT = 2 bytes)
-            let p1 = term_byte_width(payload, rest)?;
-            let p2 = term_byte_width(payload, p1)?;
-            let p3 = term_byte_width(payload, p2)?;
+            let p1 = term_byte_width_with_limits(payload, rest, limits)?;
+            let p2 = term_byte_width_with_limits(payload, p1, limits)?;
+            let p3 = term_byte_width_with_limits(payload, p2, limits)?;
             Ok(p3)
         }
         TAG_FUN_EXT => {
@@ -586,14 +597,50 @@ fn term_byte_width(payload: &[u8], pos: usize) -> Result<usize, EtfError> {
             let sz = read_u32(payload, rest)? as usize;
             Ok(rest + 4 + sz)
         }
-        TAG_LOCAL_EXT | TAG_COMPRESSED => {
-            // Cannot compute width; bail.
-            Err(EtfError::UnsupportedTermShape {
-                reason: "unscannable tag in safe prescan",
-            })
+        TAG_LOCAL_EXT => Err(EtfError::UnsupportedTermShape {
+            reason: "unscannable tag in safe prescan",
+        }),
+        TAG_COMPRESSED => {
+            let (_inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
+            Ok(end)
         }
         _other => Err(EtfError::Decode(erly_etf::DecodeError::Truncated)),
     }
+}
+
+fn inflate_compressed_payload(
+    payload: &[u8],
+    rest: usize,
+    limits: DecodeLimits,
+) -> Result<(Vec<u8>, usize), EtfError> {
+    let uncompressed_size = read_u32(payload, rest)? as usize;
+    if uncompressed_size > limits.max_size_bytes {
+        return Err(EtfError::SizeLimitExceeded {
+            size: uncompressed_size,
+            max: limits.max_size_bytes,
+        });
+    }
+
+    let compressed_at = rest
+        .checked_add(4)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    let compressed = payload
+        .get(compressed_at..)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    let mut inflated = Vec::with_capacity(uncompressed_size);
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    {
+        let limit = (uncompressed_size as u64).saturating_add(1);
+        let mut limited = (&mut decoder).take(limit);
+        limited
+            .read_to_end(&mut inflated)
+            .map_err(|err| EtfError::Decode(erly_etf::DecodeError::Decompress(err.to_string())))?;
+    }
+    let consumed = decoder.total_in() as usize;
+    if inflated.len() != uncompressed_size {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    Ok((inflated, compressed_at + consumed))
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +753,7 @@ pub fn binary_to_term_with_opts(
     // payload for the depth heuristic starts at bytes[1].
     if limits.max_depth < 1024 {
         let payload = if bytes.len() > 1 { &bytes[1..] } else { &[] };
-        check_depth(payload, limits.max_depth)?;
+        check_depth(payload, limits)?;
     }
 
     // Safe-mode atom prescan: must run BEFORE the full decode so that no new
@@ -719,7 +766,7 @@ pub fn binary_to_term_with_opts(
     // `ERTS_DIST_EXT_BTT_SAFE` set.
     if safe {
         let payload = if bytes.len() > 1 { &bytes[1..] } else { &[] };
-        prescan_atoms_safe(payload, atom_table)?;
+        prescan_atoms_safe_with_limits(payload, atom_table, limits)?;
     }
 
     // Full decode. Trailing bytes are silently ignored (OTP semantics -- see
@@ -737,7 +784,7 @@ pub fn binary_to_term_with_opts(
 /// within the limit when the payload has many wide containers at the same level.
 /// In practice this is fine: real payloads that would stack-overflow are
 /// uniformly deep, not wide-at-one-level.
-fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
+fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
     // Stack of (remaining_children_at_this_level).
     // We push when entering a container, pop when a container is exhausted.
     let mut depth_stack: Vec<usize> = Vec::new();
@@ -766,10 +813,10 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
                 pos = rest + 1;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
-                    if new_depth > max_depth {
+                    if new_depth > limits.max_depth {
                         return Err(EtfError::DepthLimitExceeded {
                             depth: new_depth,
-                            max: max_depth,
+                            max: limits.max_depth,
                         });
                     }
                     depth_stack.push(remaining);
@@ -782,10 +829,10 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
                 pos = rest + 4;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
-                    if new_depth > max_depth {
+                    if new_depth > limits.max_depth {
                         return Err(EtfError::DepthLimitExceeded {
                             depth: new_depth,
-                            max: max_depth,
+                            max: limits.max_depth,
                         });
                     }
                     depth_stack.push(remaining);
@@ -798,10 +845,10 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
                 pos = rest + 4;
                 if len > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
-                    if new_depth > max_depth {
+                    if new_depth > limits.max_depth {
                         return Err(EtfError::DepthLimitExceeded {
                             depth: new_depth,
-                            max: max_depth,
+                            max: limits.max_depth,
                         });
                     }
                     depth_stack.push(remaining);
@@ -814,10 +861,10 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
                 pos = rest + 4;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
-                    if new_depth > max_depth {
+                    if new_depth > limits.max_depth {
                         return Err(EtfError::DepthLimitExceeded {
                             depth: new_depth,
-                            max: max_depth,
+                            max: limits.max_depth,
                         });
                     }
                     depth_stack.push(remaining);
@@ -825,11 +872,17 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
                 }
                 continue;
             }
+            TAG_COMPRESSED => {
+                let (inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
+                check_depth(&inflated, limits)?;
+                pos = end;
+                continue;
+            }
             _ => {}
         }
 
         // Leaf or complex term: advance position by byte width.
-        pos = match term_byte_width(payload, pos) {
+        pos = match term_byte_width_with_limits(payload, pos, limits) {
             Ok(p) => p,
             Err(_) => break, // truncated; let the real decoder catch it
         };
@@ -849,6 +902,24 @@ mod tests {
 
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    fn compressed_binary(term: &Term) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let bytes = term_to_binary(term).unwrap();
+        let raw = &bytes[1..];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut out = Vec::with_capacity(6 + compressed.len());
+        out.push(131);
+        out.push(TAG_COMPRESSED);
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(&compressed);
+        out
     }
 
     /// The encoded form must carry the OTP version magic byte (131).
@@ -1176,6 +1247,34 @@ mod tests {
         assert!(
             binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default()).is_ok(),
             "after non-safe interning, a [safe] decode of the same atom must succeed"
+        );
+    }
+
+    /// Compressed ETF payloads are inflated before the atom walk, so non-safe
+    /// interning and later safe lookup see the same atoms OTP would visit.
+    #[test]
+    fn intern_atoms_reaches_compressed_payload_atoms() {
+        let at = make_atom_table();
+        let name = "compressed_novel_via_intern_xyzzy";
+        let term = atom(name);
+        let bytes = compressed_binary(&term);
+        assert_eq!(bytes[1], TAG_COMPRESSED, "test payload must be compressed");
+        assert_eq!(binary_to_term(&bytes).unwrap(), term);
+
+        let rejected = binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default());
+        assert!(
+            matches!(rejected, Err(EtfError::SafeAtomRejected { name: ref rejected }) if rejected == name),
+            "safe must reject the novel atom inside compressed bytes, got: {rejected:?}"
+        );
+
+        intern_atoms(&bytes[1..], &at).unwrap();
+        assert!(
+            at.by_name(name).is_some(),
+            "intern_atoms must visit atoms inside compressed payloads"
+        );
+        assert!(
+            binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default()).is_ok(),
+            "safe decode must succeed once the compressed atom is interned"
         );
     }
 
