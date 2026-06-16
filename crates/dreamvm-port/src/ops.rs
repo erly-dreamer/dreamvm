@@ -54,16 +54,30 @@ fn system_limit() -> Exception {
 // Message-shape builders
 // ---------------------------------------------------------------------------
 
-/// Build `{Port, {data, Bin}}` -- the standard port data message.
+/// Build the standard `{Port, {data, Data}}` port data message.
 ///
 /// OTP: `erts/emulator/beam/io.c` `deliver_read_message`:
-/// `TUPLE2(hp, port_term, TUPLE2(hp2, am_data, bin_term))`.
-pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>) -> Term {
+/// `TUPLE2(hp, port_term, TUPLE2(hp2, am_data, data_term))`.
+pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>, binary_mode: bool) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let data_atom = atom_term("data");
-    let bin_term = Term::binary(data);
-    let inner = Term::tuple(vec![data_atom, bin_term]);
+    let data_term = port_data_payload(data, binary_mode);
+    let inner = Term::tuple(vec![data_atom, data_term]);
     Term::tuple(vec![port_term, inner])
+}
+
+/// Build the `Data` payload for a port data message.
+///
+/// OTP default port mode is list mode, so bytes are delivered as a proper
+/// list of integers unless the caller passed `binary` (or `{mode,binary}`).
+pub fn port_data_payload(data: Vec<u8>, binary_mode: bool) -> Term {
+    if binary_mode {
+        Term::binary(data)
+    } else {
+        data.into_iter().rev().fold(Term::nil(), |acc, byte| {
+            Term::cons(Term::from(byte as i64), acc)
+        })
+    }
 }
 
 /// Build `{Port, eof}`.
@@ -1246,6 +1260,11 @@ mod tests {
         ErlPid::new(node, 1, 0, 0)
     }
 
+    fn test_port_id(n: u64) -> ErlPort {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        ErlPort::new(node, n, 0)
+    }
+
     fn make_cat_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
@@ -2276,9 +2295,9 @@ mod tests {
         let (erl_port, _owner, PortMessage::Data(bytes)) = data_entry.unwrap() else {
             panic!("expected Data");
         };
-        // The PortMessage::Data delivers raw bytes -- caller builds the term.
-        let term = port_data_message(erl_port, bytes.clone());
-        // Shape: {Port, {data, Binary}}.
+        // The PortMessage::Data delivers raw bytes; caller builds the term.
+        let term = port_data_message(erl_port, bytes.clone(), false);
+        // Shape: {Port, {data, ByteList}}.
         let ReprOwned::Tuple(outer) = term.into_repr_owned() else {
             panic!("outer must be tuple");
         };
@@ -2292,6 +2311,36 @@ mod tests {
         assert_eq!(bytes.as_slice(), b"hello\n");
 
         table.close_port(port_id_val, &handle);
+    }
+
+    #[test]
+    fn port_data_message_honours_default_list_mode() {
+        let erl_port = test_port_id(42);
+        let term = port_data_message(&erl_port, b"hi\n".to_vec(), false);
+
+        let ReprOwned::Tuple(outer) = term.into_repr_owned() else {
+            panic!("outer must be tuple");
+        };
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("inner must be tuple");
+        };
+        let payload = inner[1].clone();
+        let mut got = Vec::new();
+        let mut cur = payload;
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(head, tail) => {
+                    let ReprOwned::Int(byte) = head.into_repr_owned() else {
+                        panic!("payload element must be an integer byte");
+                    };
+                    got.push(byte as u8);
+                    cur = tail;
+                }
+                other => panic!("payload must be a proper byte list, got {other:?}"),
+            }
+        }
+        assert_eq!(got, b"hi\n");
     }
 
     // ------------------------------------------------------------------

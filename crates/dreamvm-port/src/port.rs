@@ -119,8 +119,9 @@ pub struct PortConfig {
     pub cd: Option<String>,
 
     /// `true` when the `binary` option was passed (`{mode, binary}`).
-    /// At v0.3 all data is delivered as `Repr::Binary`; this flag is
-    /// recorded for future line-mode deferral.
+    ///
+    /// When `false`, stdout/stderr data is delivered as a proper byte list.
+    /// When `true`, data is delivered as a binary.
     pub binary_mode: bool,
 
     /// `true` when the `eof` option was passed.
@@ -237,6 +238,9 @@ pub struct Port {
 
     /// The OS PID of the child process (for `port_info(os_pid)`).
     pub os_pid: Option<u32>,
+
+    /// Whether `{Port, {data, Data}}` payloads are binaries or byte lists.
+    pub binary_mode: bool,
 
     /// Stdin write handle, shared with the async write future.
     ///
@@ -452,6 +456,7 @@ impl Port {
                 owner_pid,
                 name: config.program.clone(),
                 os_pid,
+                binary_mode: config.binary_mode,
                 stdin: Arc::new(AsyncMutex::new(stdin)),
                 messages: rx,
                 child: None, // child moved into reader task
@@ -464,6 +469,7 @@ impl Port {
             owner_pid,
             name: config.program.clone(),
             os_pid,
+            binary_mode: config.binary_mode,
             stdin: Arc::new(AsyncMutex::new(stdin)),
             messages: rx,
             child: Some(child),

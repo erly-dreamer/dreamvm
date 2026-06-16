@@ -24,7 +24,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register}
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -88,6 +88,28 @@ fn scheduler() -> Scheduler {
 
 fn term_pid(owner: &erly_symbols::Pid) -> dreamvm_term::Pid {
     dreamvm_term::Pid::new(owner.clone())
+}
+
+fn byte_list_to_vec(term: &Term) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cur = term.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return out,
+            ReprOwned::Cons(head, tail) => {
+                let ReprOwned::Int(byte) = head.into_repr_owned() else {
+                    panic!("payload element must be an integer byte");
+                };
+                assert!(
+                    (0..=255).contains(&byte),
+                    "payload byte out of range: {byte}"
+                );
+                out.push(byte as u8);
+                cur = tail;
+            }
+            other => panic!("payload must be a proper byte list, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -338,7 +360,7 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
 
 /// A real `/bin/echo` port: opening it through the scheduler's `PortTable` and
 /// driving slots must deliver `{Port, {data, <<"pong\n">>}}` into the owner's
-/// mailbox -- proving the previously-uncalled `drain_port_messages` is wired.
+/// mailbox, proving the previously-uncalled `drain_port_messages` is wired.
 #[test]
 fn port_stdout_delivered_to_owner_mailbox() {
     use dreamvm_port::PortConfig;
@@ -413,6 +435,84 @@ fn port_stdout_delivered_to_owner_mailbox() {
     }
 
     // Stop the spinner so the process exits cleanly.
+    sched
+        .process_table_mut()
+        .exit_process(&spinner, ExitReason::Normal);
+}
+
+/// A real `/bin/echo` port in the default non-binary mode delivers a byte list.
+#[test]
+fn port_stdout_default_mode_delivered_as_byte_list() {
+    use dreamvm_port::PortConfig;
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&owner)
+            .expect("owner live");
+        proc.flags.trap_exit = true;
+        proc.status = ProcessStatus::Waiting;
+    }
+
+    let cfg = PortConfig {
+        program: "/bin/echo".to_string(),
+        args: vec!["pong".to_string()],
+        exit_status: true,
+        ..Default::default()
+    };
+    let handle = tokio::runtime::Handle::current();
+    sched
+        .port_table_mut()
+        .open_port(&cfg, owner.clone(), &handle)
+        .expect("open /bin/echo port");
+
+    let atom_table = AtomTable::default();
+    let (module, func) = spinner_module(&atom_table, "spinner_list_mode");
+    let spinner = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for _ in 0..50 {
+        sched.run_one();
+        let got = sched
+            .process_table()
+            .get(&owner)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if got {
+            break;
+        }
+    }
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
+        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
+    });
+    let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
+    if let ReprView::Tuple(e) = data_msg.view() {
+        assert!(
+            matches!(e[0].view(), ReprView::Port(_)),
+            "element 0 must be the Port"
+        );
+        if let ReprView::Tuple(inner) = e[1].view() {
+            assert_eq!(byte_list_to_vec(&inner[1]), b"pong\n");
+        }
+    }
+
     sched
         .process_table_mut()
         .exit_process(&spinner, ExitReason::Normal);

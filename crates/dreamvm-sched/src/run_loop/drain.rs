@@ -2052,8 +2052,8 @@ impl Scheduler {
     ///   `{tcp|ssl_closed, Socket}` / `{tcp|ssl_error, Socket, Reason}`, with a
     ///   trailing `{tcp|ssl_passive, Socket}` when active:N reaches zero.
     /// - **Ports**: `PortTable::drain_port_messages` was implemented but never
-    ///   called -- so even port stdout never reached a mailbox. It is wired here
-    ///   alongside sockets. Each `PortMessage` becomes `{Port, {data, Bytes}}` /
+    ///   called, so even port stdout never reached a mailbox. It is wired here
+    ///   alongside sockets. Each `PortMessage` becomes `{Port, {data, Data}}` /
     ///   `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
     ///
     /// Delivery uses `ProcessTable::send`, which appends to the mailbox without
@@ -2171,8 +2171,14 @@ impl Scheduler {
                     self.io.port_table.remove_port(port.id());
                 }
                 other => {
+                    let binary_mode = self
+                        .io
+                        .port_table
+                        .get(port.id())
+                        .map(|p| p.binary_mode)
+                        .unwrap_or(false);
                     let port_term = Term::port(dreamvm_term::Port::new(port));
-                    let msg_term = self.port_message_term(&port_term, &other);
+                    let msg_term = self.port_message_term(&port_term, &other, binary_mode);
                     self.deliver_to_mailbox(&owner_pid, msg_term);
                 }
             }
@@ -2379,15 +2385,18 @@ impl Scheduler {
     /// Convert a [`PortMessage`] into its BEAM mailbox term.
     ///
     /// OTP shapes (`erts/emulator/beam/io.c` `deliver_read_message`):
-    /// - `Data`       -> `{Port, {data, <<Bytes>>}}`
+    /// - `Data`       -> `{Port, {data, Data}}`
     /// - `Eof`        -> `{Port, eof}`
     /// - `ExitStatus` -> `{Port, {exit_status, N}}`
     /// - `Closed`     -> `{Port, closed}`
-    fn port_message_term(&self, port_term: &Term, msg: &PortMessage) -> Term {
+    fn port_message_term(&self, port_term: &Term, msg: &PortMessage, binary_mode: bool) -> Term {
         match msg {
             PortMessage::Data(bytes) => Term::tuple(vec![
                 port_term.clone(),
-                Term::tuple(vec![self.intern_atom("data"), Term::binary(bytes.clone())]),
+                Term::tuple(vec![
+                    self.intern_atom("data"),
+                    dreamvm_port::ops::port_data_payload(bytes.clone(), binary_mode),
+                ]),
             ]),
             PortMessage::Eof => Term::tuple(vec![port_term.clone(), self.intern_atom("eof")]),
             PortMessage::ExitStatus(code) => Term::tuple(vec![

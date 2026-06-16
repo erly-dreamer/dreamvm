@@ -46,8 +46,10 @@ equality rather than a raw numeric `u64`.
 Stdout reading: a tokio task per port reads stdout in a loop and sends
 `PortMessage::Data` / `Eof` through an `mpsc::channel`. The scheduler drains the
 channel each slot via `PortTable::drain_port_messages` and converts each message
-to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
+to its BEAM mailbox term (`{Port, {data, Data}}` / `{Port, eof}` /
 `{Port, {exit_status, N}}` / `{Port, closed}`), delivering it to the owner.
+`Data` is a proper byte list by default and a binary when the port is opened
+with the `binary` option.
 
 > Wiring note: the scheduler calls `drain_port_messages` each slot, and the
 > *idle-poll* gap is closed. `PortTable` exposes a shared `tokio::sync::Notify`
@@ -107,6 +109,14 @@ env model and the documented `std::env` boundary. The crate depends on
   `locking` keys (some stubbed -- see BEAM-compat deviations).
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
+- **Port data list/binary mode (GAP-R4 closed)**: live ports retain
+  `PortConfig::binary_mode`, and scheduler delivery uses it when converting
+  `PortMessage::Data` into `{Port, {data, Data}}`. Default-mode ports deliver a
+  proper byte list, matching OTP's charlist payload for
+  `open_port({spawn, Cmd}, [exit_status])`; ports opened with `binary` keep
+  delivering binaries. Pinned by `dreamvm-port`'
+  `port_data_message_honours_default_list_mode` and `dreamvm-sched`'
+  `port_stdout_default_mode_delivered_as_byte_list`.
 - **Natural-child-EOF port-exit signal (v0.6-IN closed)**: a plain port (no
   `eof`, no `exit_status`) delivers the OTP-default port-exit signal to its
   owner on child EOF -- `{'EXIT', Port, normal}` to a trapping owner, silent

@@ -27,10 +27,10 @@ The `dream escript` launcher itself is faithful.
 | Command | C BEAM | DREAM | Gap |
 | ------- | ------ | ----- | --- |
 | `rebar3 version` | `rebar 3.25.1 ...` exit 0 | identical, exit 0, ~2.7s | none (perf cliff much improved: ~90s->~12s->~2.7s as dispatch work landed) |
-| `rebar3 new lib mylib` | 6 files, exit 0 | **6 files, exit 0** (offline AND online) -- WORKING DROP-IN as of 2026-06-15 (slot-3) | GAP-R1 + GAP-R3 RESOLVED; the boot-driver-drain blocker CLOSED by the spawn-port drain fix (see below). Residual: GAP-R4 (LICENSE author empty -- port list-mode encoding) |
+| `rebar3 new lib mylib` | 6 files, exit 0 | **6 files, exit 0** (offline AND online; working drop-in as of 2026-06-15 slot-3) | GAP-R1 + GAP-R3 RESOLVED; the boot-driver-drain blocker CLOSED by the spawn-port drain fix (see below). GAP-R4's code path is fixed as of 2026-06-15; full artifact diff rerun pending. |
 | `rebar3 compile` (generated `mylib`) | 3 artifacts, exit 0 | verifies dependencies, analyzes applications, compiles `mylib`, exit 0 | none (GAP-R2 closed 2026-06-15) |
 
-### `rebar3 new` UNBLOCKED 2026-06-15 (slot-3): spawn-port drain + GAP-R4
+### `rebar3 new` UNBLOCKED 2026-06-15 (slot-3): spawn-port drain
 
 The "run queue drained while boot driver still alive" blocker (the previous
 `rebar3 new` failure) was **the spawn-port message-delivery gap in
@@ -38,7 +38,7 @@ The "run queue drained while boot driver still alive" blocker (the previous
 `BootExecutor::drive_until_exit` (the `-s`/`-eval`/`-run` boot path that runs
 rebar3's escript) drains port messages at the top of each `run_one`, but its
 `RunResult::Drained` arm only retried for `TrapWaiting` processes, far-off
-`receive...after` timers, and in-flight socket deliveries -- NOT for a process
+`receive...after` timers, and in-flight socket deliveries, not for a process
 parked on a `{spawn,Cmd}` port `receive`. So when rebar3's `rebar_utils:sh/2`
 (`open_port({spawn,Cmd},[...use_stdio...])` + blocking receive) parked and the
 run queue drained, the executor declared the run wedged before the tokio port
@@ -46,7 +46,7 @@ reader thread ever got a slot to deliver `{data,_}`/`{exit_status,_}`.
 
 **Fix (`dreamvm-sched/src/controllers/boot_executor.rs`):** the `Drained` arm
 now also retries (1 ms sleep, bounded by the 30s `RETRY_SLEEP_BUDGET_MS`) when
-`!port_table.is_empty()` -- an open port + a drained queue means an in-flight
+`!port_table.is_empty()`. An open port plus a drained queue means an in-flight
 delivery, so re-drain rather than wedge. Mirrors the existing trap-waiting and
 socket-delivery retries; the main `Scheduler::run` loop already had this via its
 `data_notify`-driven idle park. Differential repro (red-before-green): a real
@@ -55,13 +55,15 @@ socket-delivery retries; the main `Scheduler::run` loop already had this via its
 `exit(port_wedged)` at the 10s receive timeout, post-fix returns `ok`
 (`dreamvm-sched` test `boot_process_blocking_on_spawn_port_is_woken_not_wedged`).
 
-With the fix, `dream escript rebar3 new lib mylib` produces all 6 files (exit 0)
-both offline and online; 5/6 byte-match C BEAM. The 1 diff is **GAP-R4** (open):
-the LICENSE author line is empty (`Copyright 2026, <>`) where C BEAM has the
-git-config author, because rebar3 string-matches `os:cmd` output and DREAM's
-`{spawn,Cmd}` port delivers data as a binary even in list mode (minimal repro:
-`open_port({spawn,"echo hi"},[exit_status])` -> DREAM `{P,{data,<<"hi\n">>}}`
-vs C BEAM `{P,{data,"hi\n"}}`). Non-blocking for `new`; filed in backlog.md §8.
+With the boot-executor fix, `dream escript rebar3 new lib mylib` produces all
+6 files (exit 0) both offline and online; 5/6 byte-match C BEAM in the slot-3
+artifact run. The recorded diff was **GAP-R4**: the LICENSE author line was
+empty (`Copyright 2026, <>`) where C BEAM had the git-config author, because
+rebar3 string-matches `os:cmd` output and DREAM's `{spawn,Cmd}` port delivered
+data as a binary even in list mode. The code path is now fixed by retaining
+the port's `binary` option and encoding default-mode data as a byte list in
+scheduler delivery. A fresh `rebar3 new` artifact diff should be recorded
+before deleting the historical residual.
 
 ## Re-validation 2026-06-15 (post-GAP-R1 fix; slot-4)
 
@@ -218,16 +220,18 @@ blocker is a separate GAP to be filed for the interp/sched owner.
 GAP-R1, GAP-R2, and GAP-R3 are RESOLVED. Re-validated 2026-06-15:
 `rebar3 new` emits all 6 files, and `rebar3 compile` on the generated library
 verifies dependencies, analyzes applications, compiles `mylib`, and exits 0.
-The remaining documented rebar divergence is GAP-R4, the `{spawn, Cmd}` port
-list-mode encoding gap that leaves the generated LICENSE author blank.
+The previously documented rebar divergence was GAP-R4, the `{spawn, Cmd}` port
+list-mode encoding gap that left the generated LICENSE author blank. Its code
+path is now fixed; a fresh `rebar3 new` artifact diff should confirm the
+LICENSE byte-match before the historical residual is removed.
 
 
 Five of nine cliff items are confirmed closed (see [CLOSED] tags in the
 "Cliff summary" table). The `{ok, rebar3_loaded}` live probe is green.
-The open items -- `open_port use_stdio`, `inets/httpc` online fetch,
-interactive `rebar3 shell` REPL, `zip` compressed mode -- remain accurate
-forward-looking work. The io_server Phase C input BIFs (io:get_line etc.)
-have landed, which may have partially closed cliff 7; a fresh `rebar3
+The open items are `open_port use_stdio`, `inets/httpc` online fetch,
+interactive `rebar3 shell` REPL, and `zip` compressed mode. They remain
+accurate forward-looking work. The io_server Phase C input BIFs (io:get_line
+etc.) have landed, which may have partially closed cliff 7; a fresh `rebar3
 shell` probe would confirm. Use this doc as the current rebar3 cliff map.
 
 **CB-2 live re-probe (2026-06-13).** `dream escript ~/.local/bin/rebar3

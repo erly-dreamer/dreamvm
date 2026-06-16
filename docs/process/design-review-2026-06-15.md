@@ -130,8 +130,9 @@ one buffer / one module / one iteration is a "passes while broken" trap.
 
 ## 5. Concrete OPEN bugs already filed in the backlog (for the next session)
 - **B-CT-TSSPIN** -- test_server timetrap busy-spin (CT MVP gate). interp/sched.
-- **GAP-R4** -- `{spawn,Cmd}` port data is always a binary even in list mode
-  (OTP gives a charlist); rebar3 LICENSE-author comes back empty. Non-blocking.
+- **GAP-R4**: closed 2026-06-15 by the port list-mode delivery fix. DREAM now
+  delivers `{spawn,Cmd}` default-mode data as a charlist and keeps binary-mode
+  ports as binaries.
 - **`erlang:system_info(creation)`** -- flips `global_converge.rs`
   `EXPECT_CONVERGENCE` to true (global cross-node already resolves
   `whereis_name`; this is the last probe assertion). BIF surface gap-fill.

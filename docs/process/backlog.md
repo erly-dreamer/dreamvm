@@ -1966,19 +1966,20 @@ a process parked on a `{spawn,Cmd}` port `receive` is woken by the tokio reader
 delivery instead of wedging. The same gap affected `os:cmd/1`,
 `rebar_utils:sh/2`, and CT's `test_server` port watchdog.
 Open blockers:
-- **GAP-R4 (open; `dreamvm-port`): `{spawn, Cmd}` port data ignores list
-  (non-binary) mode.** `open_port({spawn, "echo hi"}, [exit_status])` (no
-  `binary` opt) delivers `{P, {data, <<"hi\n">>}}` on DREAM where C BEAM 29.0.1
-  delivers `{P, {data, "hi\n"}}` (a charlist). DREAM always hands port output
-  back as a binary regardless of the port's list/binary mode. Minimal repro:
-  `P = open_port({spawn, "echo hi"}, [exit_status]), receive {P,{data,D}} -> D
-  end` -> C BEAM `"hi\n"` (list), DREAM `<<"hi\n">>`. Downstream effect:
-  `rebar3 new`'s LICENSE author line comes back empty (`Copyright 2026, <>`)
-  vs C BEAM's git-config author, because rebar3 string-matches `os:cmd` output
-  (`os:cmd` is a `{spawn}` port). Non-blocking for `new` (6 files still
-  produced) but a real BEAM-compat divergence. Fix: honour the port's
-  `binary`/list opt in the data-message encoding (OTP `io.c` `deliver_read_message`
-  builds a list when the port is not in binary mode).
+- None currently documented for `rebar3 new` or `rebar3 compile`.
+
+Closed compatibility gaps:
+- **GAP-R4 (closed 2026-06-15; `dreamvm-port` + `dreamvm-sched`): `{spawn,
+  Cmd}` port data now honours list (non-binary) mode.**
+  `open_port({spawn, "echo hi"}, [exit_status])` without the `binary` option
+  should deliver `{P, {data, "hi\n"}}`, matching C BEAM 29.0.1's charlist
+  payload. DREAM previously delivered `{P, {data, <<"hi\n">>}}` for every port
+  data message, which left `rebar3 new`'s generated LICENSE author line empty
+  because rebar3 string-matches `os:cmd` output. The fix records
+  `PortConfig::binary_mode` on the live port and has scheduler delivery encode
+  data as a proper byte list unless the port was opened in binary mode. Pinned
+  by `dreamvm-port`'s `port_data_message_honours_default_list_mode` and
+  `dreamvm-sched`'s `port_stdout_default_mode_delivered_as_byte_list`.
 
 Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff (not required
 since the drain fix -- `rebar3 new` boots the inets tree cleanly now -- but

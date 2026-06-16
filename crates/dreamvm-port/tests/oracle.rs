@@ -78,14 +78,14 @@ fn dispatch_tag(tag: &str) -> String {
     match tag {
         // --- data message shape ---
         "data_msg_outer_arity" => {
-            let msg = port_data_message(&erl_port, b"hi\n".to_vec());
+            let msg = port_data_message(&erl_port, b"hi\n".to_vec(), true);
             match msg.view() {
                 ReprView::Tuple(elems) => elems.len().to_string(),
                 _ => panic!("data message must be a tuple"),
             }
         }
         "data_msg_inner_arity" => {
-            let msg = port_data_message(&erl_port, b"hi\n".to_vec());
+            let msg = port_data_message(&erl_port, b"hi\n".to_vec(), true);
             let ReprView::Tuple(outer) = msg.view() else {
                 panic!("must be tuple");
             };
@@ -95,7 +95,7 @@ fn dispatch_tag(tag: &str) -> String {
             }
         }
         "data_msg_inner_tag" => {
-            let msg = port_data_message(&erl_port, b"hi\n".to_vec());
+            let msg = port_data_message(&erl_port, b"hi\n".to_vec(), true);
             let ReprView::Tuple(outer) = msg.view() else {
                 panic!("must be tuple");
             };
