@@ -3331,6 +3331,7 @@ fn oracle_match_spec_run_applies_compiled_ms() {
     //   CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
     //   [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
     let reg = EtsRegistry::new();
+    let caller = make_pid(1);
     // Build spec: [{{'$1','_'},[],[{{'$1',found}}]}]
     // Body {{...}} ctor: arity-1 tuple wrapping the inner tuple.
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
@@ -3340,7 +3341,7 @@ fn oracle_match_spec_run_applies_compiled_ms() {
     let cms = reg.match_spec_compile(&spec).unwrap();
 
     let input_list = list(vec![tuple(vec![atom_term("foo"), atom_term("bar")])]);
-    let result = reg.match_spec_run(&input_list, &cms).unwrap();
+    let result = reg.match_spec_run(&input_list, &caller, &cms).unwrap();
     let results = term_to_list_vec(&result);
     assert_eq!(results.len(), 1);
     assert_eq!(
@@ -3356,6 +3357,7 @@ fn oracle_match_spec_run_filters_non_matching() {
     // CMS = ets:match_spec_compile([{{a,'_'},[],[matched]}]),
     // [matched] = ets:match_spec_run([{a,1},{b,2}], CMS).
     let reg = EtsRegistry::new();
+    let caller = make_pid(1);
     let head = tuple(vec![atom_term("a"), atom_term("_")]);
     let spec = list(vec![tuple(vec![
         head,
@@ -3368,7 +3370,7 @@ fn oracle_match_spec_run_filters_non_matching() {
         tuple(vec![atom_term("a"), int(1)]),
         tuple(vec![atom_term("b"), int(2)]),
     ]);
-    let result = reg.match_spec_run(&items, &cms).unwrap();
+    let result = reg.match_spec_run(&items, &caller, &cms).unwrap();
     assert_eq!(term_to_list_vec(&result), vec![atom_term("matched")]);
 }
 
@@ -3376,7 +3378,11 @@ fn oracle_match_spec_run_filters_non_matching() {
 fn oracle_match_spec_run_invalid_cms_raises_badarg() {
     // ets:match_spec_run([], not_a_compiled_ms) -> error:badarg.
     let reg = EtsRegistry::new();
-    assert!(reg.match_spec_run(&nil(), &atom_term("not_a_cms")).is_err());
+    let caller = make_pid(1);
+    assert!(
+        reg.match_spec_run(&nil(), &caller, &atom_term("not_a_cms"))
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

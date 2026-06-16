@@ -933,14 +933,14 @@ fn shim_is_compiled_ms_1(
 }
 
 fn shim_match_spec_run_2(
-    _caller: &ErlPid,
+    caller: &ErlPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     ets.read()
         .expect("ets registry lock poisoned")
-        .match_spec_run(&args[0], &args[1])
+        .match_spec_run(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
@@ -2473,6 +2473,36 @@ mod tests {
             vec![Term::int(1), Term::int(2)],
             "compiled MS must still run after the is_compiled_ms check",
         );
+    }
+
+    #[test]
+    fn match_spec_run_dispatch_threads_caller_pid_to_self() {
+        // `ets:match_spec_run/2` is a BIF and must run under the calling
+        // process context. This pins the registered `ets:*` dispatch path, not
+        // only the direct `EtsRegistry` method.
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let caller = caller_pid();
+        let caller_term = Term::pid(dreamvm_term::Pid::new(caller));
+
+        let head = atom_arg("$1");
+        let guard = Term::tuple(vec![
+            atom_arg("=="),
+            Term::tuple(vec![atom_arg("self")]),
+            atom_arg("$1"),
+        ]);
+        let body = Term::cons(atom_arg("$1"), Term::nil());
+        let spec = Term::cons(
+            Term::tuple(vec![head, Term::cons(guard, Term::nil()), body]),
+            Term::nil(),
+        );
+        let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[spec]);
+        let list = Term::cons(caller_term.clone(), Term::cons(Term::int(99), Term::nil()));
+
+        let out = dispatch_ets(&table, &ets, "match_spec_run", &[list, compiled]);
+        let items = crate::match_spec::term_to_list(&out).expect("result must be a proper list");
+
+        assert_eq!(items, vec![caller_term]);
     }
 
     // -----------------------------------------------------------------------

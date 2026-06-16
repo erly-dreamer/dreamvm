@@ -2005,21 +2005,33 @@ impl EtsRegistry {
     // -----------------------------------------------------------------------
 
     /// Apply a compiled match-spec to each element of `list`, collecting the
-    /// results for elements whose spec body evaluates to a non-`false` value.
+    /// result for each matching element.
     ///
     /// `compiled_ms` must be the result of a previous `match_spec_compile/1`
     /// call.  Raises `error:badarg` if `compiled_ms` is not a valid compiled
     /// form or if `list` is not a proper list.
     ///
+    /// `caller` supplies the process context for `self/0` and `node/0`,
+    /// matching OTP's `match_spec_run/2` execution in the calling process.
+    ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_spec_run/2` (line 2296):
     /// `match_spec_run(List, CompiledMS) -> lists:reverse(match_spec_run_r(List, CompiledMS, []))`.
     /// `match_spec_run_r/3` is a BIF (`erts/emulator/beam/erl_db_util.c`);
-    /// DREAM re-uses the existing `MatchSpec::run` engine.
-    pub fn match_spec_run(&self, list_term: &Term, compiled_ms: &Term) -> Result<Term, EtsError> {
+    /// DREAM re-uses the existing match-spec engine with caller context.
+    pub fn match_spec_run(
+        &self,
+        list_term: &Term,
+        caller: &ErlPid,
+        compiled_ms: &Term,
+    ) -> Result<Term, EtsError> {
         let spec_source = decode_compiled_ms(compiled_ms).ok_or(EtsError::BadArg)?;
         let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
         let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
-        let results: Vec<Term> = items.iter().filter_map(|item| ms.run(item)).collect();
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let results: Vec<Term> = items
+            .iter()
+            .filter_map(|item| ms.run_with_env(item, &env))
+            .collect();
         Ok(vec_to_list(results))
     }
 
@@ -4846,6 +4858,7 @@ mod tests {
     #[test]
     fn match_spec_run_filters_and_returns_body_values() {
         let reg = EtsRegistry::new();
+        let caller = make_pid(1);
         // Spec: [{{'$1', _}, [], ['$1']}] -- extract first element of 2-tuples.
         let head = tuple(vec![atom("$1"), atom("_")]);
         let body = list_term(vec![atom("$1")]);
@@ -4858,7 +4871,7 @@ mod tests {
             tuple(vec![int(2), atom("b")]),
             atom("not_a_tuple"),
         ]);
-        let result = reg.match_spec_run(&items, &compiled).unwrap();
+        let result = reg.match_spec_run(&items, &caller, &compiled).unwrap();
         let list = term_to_list(&result).unwrap();
         // Only the 2-tuples match; we get [1, 2].
         assert_eq!(list.len(), 2, "must return 2 results, got {result:?}");
@@ -4874,14 +4887,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn match_spec_run_self_guard_sees_caller_pid() {
+        let reg = EtsRegistry::new();
+        let caller = make_pid(7);
+        let other = make_pid(8);
+        let caller_term = pid_term(caller.clone());
+
+        // OTP 29.0.1:
+        //   P = self(),
+        //   MS = [{'$1', [{'==',{self},'$1'}], ['$1']}],
+        //   ets:match_spec_run([P, OtherPid], ets:match_spec_compile(MS)).
+        // returns [P]. `match_spec_run/2` executes in the calling process, so
+        // `self/0` is meaningful just like it is for select-family BIFs.
+        let head = atom("$1");
+        let self_expr = tuple(vec![atom("self")]);
+        let guard = tuple(vec![atom("=="), self_expr, atom("$1")]);
+        let body = list_term(vec![atom("$1")]);
+        let spec = list_term(vec![tuple(vec![head, list_term(vec![guard]), body])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        let input = list_term(vec![caller_term.clone(), pid_term(other)]);
+
+        let result = reg.match_spec_run(&input, &caller, &compiled).unwrap();
+
+        assert_eq!(term_to_list(&result).unwrap(), vec![caller_term]);
+    }
+
+    #[test]
+    fn match_spec_run_node_body_sees_caller_node() {
+        let reg = EtsRegistry::new();
+        let caller = make_pid(7);
+
+        // OTP 29.0.1:
+        //   MS = [{'$1', [], [{node}]}],
+        //   ets:match_spec_run([anything], ets:match_spec_compile(MS)).
+        // returns [nonode@nohost] in a non-distributed shell.
+        let head = atom("$1");
+        let body = list_term(vec![tuple(vec![atom("node")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), body])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        let input = list_term(vec![atom("anything")]);
+
+        let result = reg.match_spec_run(&input, &caller, &compiled).unwrap();
+
+        assert_eq!(term_to_list(&result).unwrap(), vec![atom("nonode@nohost")]);
+    }
+
     /// `match_spec_run/2` on an empty list returns an empty list.
     #[test]
     fn match_spec_run_empty_list_returns_empty() {
         let reg = EtsRegistry::new();
+        let caller = make_pid(1);
         let head = tuple(vec![atom("_")]);
         let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
-        let result = reg.match_spec_run(&Term::nil(), &compiled).unwrap();
+        let result = reg
+            .match_spec_run(&Term::nil(), &caller, &compiled)
+            .unwrap();
         assert!(
             matches!(result.view(), ReprView::Nil),
             "empty list input must return [], got {result:?}"
@@ -4892,7 +4954,8 @@ mod tests {
     #[test]
     fn match_spec_run_invalid_compiled_ms_raises_badarg() {
         let reg = EtsRegistry::new();
-        let result = reg.match_spec_run(&Term::nil(), &atom("not_a_compiled_ms"));
+        let caller = make_pid(1);
+        let result = reg.match_spec_run(&Term::nil(), &caller, &atom("not_a_compiled_ms"));
         assert_eq!(result, Err(EtsError::BadArg));
     }
 
