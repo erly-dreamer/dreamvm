@@ -342,15 +342,10 @@ pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
 pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
-    use dreamvm_term::ReprView;
     if !tag.is_atom() {
         return Err(Exception::badarg_no_interner());
     }
-    let matches = match term.view() {
-        ReprView::Tuple(elems) => elems.first().is_some_and(|first| *first == tag),
-        _ => false,
-    };
-    Ok(bool_term(matches))
+    Ok(bool_term(term.is_tuple_record(&tag)))
 }
 
 // ---------------------------------------------------------------------------
@@ -385,16 +380,7 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
         // Native-record arm: DREAM has no native records, so no term ever
         // matches a (Module, Name) native-record definition.
         ReprView::Atom(_) => Ok(bool_term(false)),
-        ReprView::Int(size) => {
-            let matches = match term.view() {
-                ReprView::Tuple(elems) => {
-                    i64::try_from(elems.len()).is_ok_and(|len| len == size)
-                        && elems.first().is_some_and(|first| *first == tag)
-                }
-                _ => false,
-            };
-            Ok(bool_term(matches))
-        }
+        ReprView::Int(size) => Ok(bool_term(term.is_tuple_record_with_arity(&tag, size))),
         // OTP's `is_small` rejects bignums (and everything else) with badarg.
         _ => Err(Exception::badarg_no_interner()),
     }

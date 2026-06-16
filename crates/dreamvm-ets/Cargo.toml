@@ -8,10 +8,6 @@ description = "ETS: four table types over Hash + AVL backends with table-level r
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
-# Match-spec guard {is_record, E, Tag, Size} delegates to the call-form BIF
-# bif_is_record_3 (single home for the tuple-record predicate; mirrors OTP's
-# guard_tab[] pointing at is_record_3). Layer-legal: bif-erlang is L6, ets L7.
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

@@ -56,7 +56,8 @@
 //!   `{'is_map_key', Key, MapExpr}`,
 //!   `{'is_boolean', Expr}`.
 //! - `{'is_record', Expr, Tag, Size}` -- tuple-record test (exact arity +
-//!   first-element tag), delegating to `dreamvm_bif_erlang::bif_is_record_3`.
+//!   first-element tag), using `Term::is_tuple_record_with_arity` after
+//!   OTP's argument-class checks.
 //!   The ONLY is_record form in `guard_tab[]`; `{'is_record', Expr, Tag}` is
 //!   a compile-time badarg even though `erlang:is_record/2` exists as a call.
 //!   OTP: `erl_db_util.c` line 671; `erl_bif_op.c::is_record_3` line 325.
@@ -302,12 +303,12 @@ pub enum Guard {
     /// `{is_record, E, Tag}` is a compile-time badarg even though the call
     /// form `erlang:is_record/2` exists).
     ///
-    /// All three arguments are runtime expressions. Evaluation delegates to
-    /// the call-form BIF `dreamvm_bif_erlang::bif_is_record_3` -- the single
-    /// home of the tuple-record predicate -- exactly as OTP's `guard_tab[]`
-    /// points at `is_record_3` itself. A runtime `badarg` (non-atom Tag, or
-    /// a Size that is neither a small int nor an atom) is guard-fail, not an
-    /// error from `select`. Verified live against OTP 29.0.1.
+    /// All three arguments are runtime expressions. Evaluation shares the
+    /// `Term` tuple-record predicate with `erlang:is_record/3`, matching
+    /// OTP's `guard_tab[]` entry that points at `is_record_3` itself. A
+    /// runtime `badarg` (non-atom Tag, or a Size that is neither a small int
+    /// nor an atom) is guard-fail, not an error from `select`. Verified live
+    /// against OTP 29.0.1.
     ///
     /// OTP source: `erl_db_util.c` `guard_tab[]` line 671
     /// (`am_is_record` / `is_record_3`); `erl_bif_op.c::is_record_3`
@@ -2131,20 +2132,23 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             })
         }
         Guard::IsRecord(e, tag_expr, size_expr) => {
-            // `{is_record, E, Tag, Size}` -- all three args are runtime
-            // expressions. Delegate to the call-form BIF: the single home of
-            // the tuple-record predicate, exactly as OTP's guard_tab[] points
-            // at is_record_3 itself (erl_db_util.c line 671). A runtime
-            // badarg (non-atom Tag; Size neither small int nor atom) is
-            // guard-fail per matchCatch semantics, not an error from select.
+            // `{is_record, E, Tag, Size}`. All three args are runtime
+            // expressions. Share the Term-level tuple-record predicate with
+            // erlang:is_record/3, while keeping match-spec guard-fail
+            // handling for runtime badarg cases.
             // Verified live against OTP 29.0.1:
             //   {is_record,'$1',42,3} -> [] ; {is_record,'$1',foo,3.0} -> [].
             let term = eval_expr(e, obj, bindings, env)?;
             let tag = eval_expr(tag_expr, obj, bindings, env)?;
             let size = eval_expr(size_expr, obj, bindings, env)?;
-            match dreamvm_bif_erlang::bif_is_record_3(term, tag, size) {
-                Ok(v) => Some(matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "true")),
-                Err(_) => None, // badarg -> guard-fail
+            if !tag.is_atom() {
+                None
+            } else {
+                match size.view() {
+                    ReprView::Atom(_) => Some(false),
+                    ReprView::Int(arity) => Some(term.is_tuple_record_with_arity(&tag, arity)),
+                    _ => None,
+                }
             }
         }
         Guard::IsMap(e) => Some(eval_expr(e, obj, bindings, env)?.is_map()),

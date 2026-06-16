@@ -786,6 +786,42 @@ impl Term {
         matches!(self.view(), ReprView::Tuple(_))
     }
 
+    /// Returns `true` iff this term is a tuple whose first element is `tag`.
+    ///
+    /// This is the tuple-record predicate used by `erlang:is_record/2` after
+    /// its caller has performed the OTP-mandated tag validation. The empty
+    /// tuple never matches because it has no tag element.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_2`.
+    #[inline]
+    pub fn is_tuple_record(&self, tag: &Term) -> bool {
+        match self.view() {
+            ReprView::Tuple(elems) => elems.first().is_some_and(|first| first == tag),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` iff this term is a tuple record with exact `arity`.
+    ///
+    /// This is the tuple-record arm of `erlang:is_record/3`, shared by the
+    /// `erlang` BIF surface and ETS match-spec guard evaluation. The caller is
+    /// responsible for OTP's argument-class rules: tag must be an atom, and
+    /// the third argument must have selected the small-integer arity arm.
+    /// Negative arities return `false`, matching OTP because no tuple can have
+    /// negative size.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_3`.
+    #[inline]
+    pub fn is_tuple_record_with_arity(&self, tag: &Term, arity: i64) -> bool {
+        match self.view() {
+            ReprView::Tuple(elems) => {
+                i64::try_from(elems.len()).is_ok_and(|len| len == arity)
+                    && elems.first().is_some_and(|first| first == tag)
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` iff this term is a map (`Repr::Map`).
     ///
     /// Matches BEAM's `is_map/1` BIF semantics. The empty map `#{}` qualifies.
@@ -4327,6 +4363,32 @@ mod tests {
         let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
         let inner = erly_symbols::Port::new(node_atom, id, creation);
         Term::from(crate::Port::new(inner))
+    }
+
+    #[test]
+    fn is_tuple_record_matches_first_element_tag() {
+        let rec = tuple(vec![atom("foo"), int(1), int(2)]);
+
+        assert!(rec.is_tuple_record(&atom("foo")));
+        assert!(!rec.is_tuple_record(&atom("bar")));
+        assert!(!tuple(vec![]).is_tuple_record(&atom("foo")));
+        assert!(!atom("foo").is_tuple_record(&atom("foo")));
+    }
+
+    #[test]
+    fn is_tuple_record_with_arity_requires_exact_size() {
+        let rec = tuple(vec![atom("foo"), int(1), int(2)]);
+
+        assert!(rec.is_tuple_record_with_arity(&atom("foo"), 3));
+        assert!(!rec.is_tuple_record_with_arity(&atom("foo"), 2));
+        assert!(!rec.is_tuple_record_with_arity(&atom("bar"), 3));
+    }
+
+    #[test]
+    fn is_tuple_record_with_arity_rejects_negative_size() {
+        let rec = tuple(vec![atom("foo")]);
+
+        assert!(!rec.is_tuple_record_with_arity(&atom("foo"), -1));
     }
 
     // ------------------------------------------------------------------

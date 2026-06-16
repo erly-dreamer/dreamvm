@@ -1254,13 +1254,6 @@ direction already settled.
   `file:{pread,pwrite}`, hibernate, and cross-process `process_info` /
   `check_process_code`. Finish those as a trap-capable dynamic-intercept helper
   instead of adding more term-only one-offs.
-- **Hoist a `Term`-level tuple-record predicate.** The is_record
-  guard arm added a layer-legal but heavy `dreamvm-ets` ->
-  `dreamvm-bif-erlang` dep edge (pulls loader/flate2/chrono into
-  ets's build closure). The established sharing pattern for type
-  tests is a `Term::is_*` helper in `dreamvm-term`; moving the
-  tuple-record predicate there and pointing both consumers at it
-  drops the edge. Three-crate refactor; deliberately deferred.
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
