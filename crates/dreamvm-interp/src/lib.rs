@@ -15249,11 +15249,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            drain_signals(ctx, &caller_erl_pid)?;
+        }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
         // if it was parked inside a cross-module callee.
         self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
         Ok(DispatchStep::Wait { resume_ip })
+    }
+
+    /// Return true when a receive start label leads to a `LoopRec` scanner.
+    ///
+    /// A receive with no clauses, such as `receive after T -> ... end`, points
+    /// the wait start label back at marker opcodes immediately before
+    /// `WaitTimeout`, not at a `LoopRec`. In that shape a pending mailbox
+    /// message cannot match anything, so `WaitTimeout` must keep parking rather
+    /// than jumping back to the start label forever.
+    fn receive_start_scans_mailbox(&self, start: Label) -> Result<bool, InterpError> {
+        let mut ip = resolve_label(&self.cur_module, start)?;
+        loop {
+            let Some(instr) = self.cur_module.instructions.get(ip) else {
+                return Err(InterpError::InstructionPointerOutOfRange {
+                    ip,
+                    module: self.cur_module.name.atom().as_str().to_owned(),
+                });
+            };
+            match instr {
+                Instruction::Label { .. } | Instruction::Line { .. } => ip += 1,
+                Instruction::LoopRec { .. } => return Ok(true),
+                _ => return Ok(false),
+            }
+        }
     }
 
     /// ==================================================================
@@ -15604,15 +15632,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
+        let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
+        if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
-            ctx.table
-                .get_mut(&caller_erl_pid)
-                .map(|p| p.mailbox.peek_current().is_some())
-                .unwrap_or(false)
-        } else {
-            false
-        };
+            drain_signals(ctx, &caller_erl_pid)?;
+        }
+        let has_msg = start_scans_mailbox
+            && if let Some(ctx) = self.proc_ctx.as_mut() {
+                let caller_erl_pid = self.process.pid.inner().clone();
+                ctx.table
+                    .get_mut(&caller_erl_pid)
+                    .map(|p| p.mailbox.peek_current().is_some())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
 
         if has_msg {
             // A message is waiting: retry the receive match at LoopRec.
@@ -26768,11 +26802,11 @@ mod tests {
     //   - other             -> error:timeout_value (EXC_TIMEOUT_VALUE).
     // -----------------------------------------------------------------------
 
-    /// A `wait_timeout {start, <timeout operand>}` module. ip layout:
-    ///   ip 0  Label(1)                       -- LoopRec head (resume on msg)
-    ///   ip 1  WaitTimeout { start, timeout }  -- the opcode under test
-    ///   ip 2  Timeout                         -- the `after` resume point
-    ///   ip 3  Move ok -> X0 ; Return          -- after-clause body
+    /// A no-clause `wait_timeout {start, <timeout operand>}` module. ip layout:
+    ///   ip 0  Label(1)                        start marker, not a LoopRec
+    ///   ip 1  WaitTimeout { start, timeout }  the opcode under test
+    ///   ip 2  Timeout                         the `after` resume point
+    ///   ip 3  Move ok -> X0 ; Return          after-clause body
     fn wait_timeout_module(atom_table: &AtomTable, timeout: Operand) -> DreamModule {
         use dreamvm_ir::FunctionIr;
         let name = atom_table.intern("wt_test").unwrap();
@@ -26821,6 +26855,39 @@ mod tests {
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
 
+    fn run_wait_timeout_with_setup<F>(
+        timeout: Operand,
+        setup: F,
+    ) -> (
+        Result<Term, InterpError>,
+        dreamvm_process::ProcessTable,
+        erly_symbols::Pid,
+    )
+    where
+        F: FnOnce(&mut dreamvm_process::ProcessTable, &erly_symbols::Pid),
+    {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = wait_timeout_module(&atom_table, timeout);
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        setup(&mut process_table, &caller_erl_pid);
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+        let result = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run()
+        };
+        (result, process_table, caller_erl_pid)
+    }
+
     #[test]
     fn wait_timeout_infinity_parks_without_timer() {
         let atom_table = make_atom_table();
@@ -26841,7 +26908,7 @@ mod tests {
                 timeout_ip,
                 timeout_ms,
             }) => {
-                assert_eq!(resume_ip, 0, "message wakeup resumes at LoopRec (ip 0)");
+                assert_eq!(resume_ip, 0, "message wakeup resumes at the start label");
                 assert_eq!(
                     timeout_ip, 2,
                     "timeout wakeup resumes at the `timeout` opcode (ip 2)"
@@ -26850,6 +26917,80 @@ mod tests {
             }
             other => panic!("`after 50` must arm a timer (WaitingForTimeout), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wait_timeout_no_clause_ignores_queued_message() {
+        let (result, mut process_table, caller_erl_pid) =
+            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+                table
+                    .get_mut(caller)
+                    .expect("caller process exists")
+                    .push_with_token(Term::from(123i64), None);
+            });
+
+        match result {
+            Err(InterpError::WaitingForTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            }) => {
+                assert_eq!(resume_ip, 0);
+                assert_eq!(timeout_ip, 2);
+                assert_eq!(timeout_ms, 50);
+            }
+            other => panic!("no-clause receive-after must keep waiting, got {other:?}"),
+        }
+
+        let proc = process_table
+            .get_mut(&caller_erl_pid)
+            .expect("caller process remains live");
+        assert!(
+            proc.mailbox.peek_current().is_some(),
+            "no-clause receive-after must not consume queued messages"
+        );
+    }
+
+    #[test]
+    fn wait_timeout_no_clause_drains_signal_before_parking() {
+        use dreamvm_process::signal_queue::Signal;
+
+        let sender = make_signal_sender_pid();
+        let sender_for_signal = sender.clone();
+        let (result, process_table, caller_erl_pid) =
+            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+                table
+                    .get_mut(caller)
+                    .expect("caller process exists")
+                    .push_signal(Signal::Link {
+                        from: sender_for_signal,
+                    });
+            });
+
+        match result {
+            Err(InterpError::WaitingForTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            }) => {
+                assert_eq!(resume_ip, 0);
+                assert_eq!(timeout_ip, 2);
+                assert_eq!(timeout_ms, 50);
+            }
+            other => panic!("pending signal must drain before receive-after parks, got {other:?}"),
+        }
+
+        let proc = process_table
+            .get(&caller_erl_pid)
+            .expect("caller process remains live");
+        assert!(
+            !proc.has_pending_signals(),
+            "signal queue must be drained before parking"
+        );
+        assert!(
+            proc.links.contains(sender.inner()),
+            "Link signal must be applied during the drain"
+        );
     }
 
     #[test]

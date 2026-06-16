@@ -335,23 +335,20 @@ That is a `dreamvm-bif-inet` / dist-boot-wiring gap, not a launcher gap.
 B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
-**DT-CT-2 -- MVP differential: one prebuilt suite, pass + fail (gate:
-summary + exit code match OTP). [IN PROGRESS 2026-06-15 (slot-3) -- B-CT-IOFMT
-RE-VERIFIED end-to-end: it cleared the io:format gate. CT now boots dist, writes
-the full HTML log tree, AND runs all 4 testcase processes (they spawn + exit
-`normal`; their `{'DOWN',...,normal}` lands). It does NOT yet reach
-`{2,2,{0,0}}`: the run wedges in `init_per_suite` result-collection. The
-boot-driver snapshot at the wedge shows two `test_server_sup` timetrap watchdog
-processes stuck `Runnable` with EMPTY mailboxes (ip=171 / ip=42) -- a CPU
-busy-spin, not a parked `receive` -- burning the 1M slot budget (`apply
-dreamvm_boot_driver:run/1 exceeded slot budget`). Raising the budget to 50M did
-NOT complete (timed out at 400s): a true infinite spin. This is the new gate,
-**B-CT-TSSPIN** (interp/sched: a `receive...after` timetrap that fails to park,
-or a gen_server re-queuing without consuming -- three kernel `*_sup` gen_servers
-also sit `Runnable mbox=1`). C BEAM oracle re-captured this session via
-`ct:run_test/1` -> `{2,2,{0,0}}` (the OTP `ct_run` CLI binary crashes early in
-this sandbox -- no-tty `-s` shell artifact -- so the programmatic API is the
-authoritative oracle). See `backlog.md` §10 B-CT-TSSPIN.]**
+**DT-CT-2: MVP differential, one prebuilt suite, pass + fail (gate:
+summary + exit code match OTP). [MANUAL GREEN 2026-06-16, automation next.]**
+B-CT-TSSPIN is resolved. Root cause: `test_server_sup:timetrap/4` uses a
+no-clause `receive after T`, which compiles to `Label; WaitTimeout` rather than
+`Label; LoopRec; ...; WaitTimeout`. DREAM woke the parked timetrap for pending
+signals, but the resumed code never crossed `LoopRec`, so the signal stayed
+queued and `unpark_if_pending_signals` re-enqueued the process forever.
+`WaitTimeout` now drains signals itself and only jumps back to the start label
+when that label leads to a `LoopRec` scanner; no-clause receives keep waiting
+when ordinary mailbox messages are present. Manual repro on 2026-06-16:
+`dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
+reaches `TEST COMPLETE, 2 ok, 2 failed of 4 test cases` and writes the
+timestamped log tree. C BEAM oracle remains `ct:run_test/1` -> `{2,2,{0,0}}`
+because the OTP `ct_run` CLI binary crashes early in this no-tty sandbox.
 
 **B-CT-IOFMT RESOLVED 2026-06-15 (slot-1).** `dreamvm-bif-erlang`'s
 `io:format/{2,3}` + `io:fwrite/{2,3}` now forward the OTP function-form

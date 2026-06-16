@@ -1916,26 +1916,20 @@ Terminating erlang` right after "Common Test starting", a no-tty `-s` shell
 artifact -- so `ct:run_test/1` is the authoritative C BEAM oracle per the
 design doc.) Remaining forward work:
 
-- **B-CT-TSSPIN (open, the DT-CT-2 gate; `dreamvm-interp`/`dreamvm-sched`,
-  test_server watchdog spin).** After B-CT-IOFMT, CT runs all 4 testcases but
-  does NOT reach the `{2,2,{0,0}}` tally: it wedges in `init_per_suite`
-  result-collection. The boot-driver snapshot at the wedge shows two
-  `test_server_sup` processes (the per-testcase timetrap watchdogs) stuck
-  `Runnable` with empty mailboxes (ip=171 / ip=42) -- a genuine CPU busy-loop,
-  not a parked `receive` -- which burns the 1M slot budget (`apply
-  dreamvm_boot_driver:run/1 exceeded slot budget`). Raising the budget to 50M
-  did NOT complete (timed out at 400s wall): a true infinite spin, not slow
-  progress. `test_server_sup:timetrap/*` should park in `receive...after Time`
-  (`Waiting`), not spin. Three kernel `*_sup` gen_servers also show `Runnable`
-  with `mbox=1` (a message they never consume). This is the next-and-final CT
-  blocker before the MVP differential. Repro: build the 2-pass/2-fail
-  `trivial_SUITE`, `dream ct_run -no_auto_compile -dir suites -suite
-  trivial_SUITE -logdir <d>` -> BudgetExceeded at the `test_server_sup` spin.
-  Sibling-owned (interp/sched: a `receive...after` timetrap that fails to park,
-  or a gen_server that re-queues without consuming its message).
-- **DT-CT-2 MVP differential** (gated on B-CT-TSSPIN): a prebuilt
-  `trivial_SUITE` (2 pass / 2 fail) must produce `{2,2,{0,0}}` + the
-  timestamped logdir tree, matching the captured C BEAM oracle.
+- **B-CT-TSSPIN RESOLVED 2026-06-16 (`dreamvm-interp`).** Root cause: a
+  no-clause `receive after T` compiles to `Label; WaitTimeout`, not to a
+  `LoopRec` scanner. The scheduler correctly woke the timetrap process for a
+  pending signal, but the interpreter resumed at the marker label, never drained
+  the signal, parked, and was immediately re-enqueued again. `WaitTimeout` now
+  drains signals before parking and only jumps back to the start label when that
+  label leads to `LoopRec`; no-clause receives keep parked even when mailbox
+  messages are present. Manual repro on 2026-06-16:
+  `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
+  reaches `TEST COMPLETE, 2 ok, 2 failed of 4 test cases` and no longer hits the
+  boot apply slot budget.
+- **DT-CT-2 MVP differential** (next automation step): check in the prebuilt
+  `trivial_SUITE` acceptance so the 2 pass / 2 fail summary, exit status, and
+  timestamped logdir tree are asserted against the captured C BEAM oracle.
 - **DT-CT-3** log/HTML sanity (largely met -- the tree is produced; remaining
   is per-case pass/fail HTML once cases run), **DT-CT-4** runtime suite
   compile (shares the `compile:file` source prereq with typer DT-5 /

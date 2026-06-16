@@ -92,12 +92,11 @@ question is answered by an enumerated retry list that grows with each new
 parked-on-external shape. A unified predicate ("any process is parked on an
 unresolved external condition -> not done") would close the class.
 
-Related OPEN bug **B-CT-TSSPIN** (filed): `test_server`'s timetrap watchdog
-**busy-spins** (Runnable with an empty mailbox, burning the slot budget)
-instead of parking on its `receive...after` -- a true infinite spin, the sole
-remaining Common Test MVP gate. This is the inverse failure (a process that
-should park but doesn't) and likely shares root cause with the receive-timer
-handling. interp/sched.
+Related bug **B-CT-TSSPIN** is resolved as of 2026-06-16. The timetrap watchdog
+busy-spun because a no-clause `receive after T` resumed at `Label; WaitTimeout`,
+not at a `LoopRec` scanner, so pending signals were never drained. `WaitTimeout`
+now drains signals before parking and only treats mailbox presence as progress
+when the start label leads to `LoopRec`.
 
 ## 3. Test-fixture boundary-coverage discipline
 
@@ -130,7 +129,8 @@ one buffer / one module / one iteration is a "passes while broken" trap.
   source (interp lowering) would reclaim it. Backlog perf item.
 
 ## 5. Concrete bugs routed during the session
-- **B-CT-TSSPIN** -- test_server timetrap busy-spin (CT MVP gate). interp/sched.
+- **B-CT-TSSPIN**: closed 2026-06-16 by the no-clause `receive after`
+  `WaitTimeout` signal-drain fix in `dreamvm-interp`.
 - **GAP-R4**: closed 2026-06-15 by the port list-mode delivery fix. DREAM now
   delivers `{spawn,Cmd}` default-mode data as a charlist and keeps binary-mode
   ports as binaries.
