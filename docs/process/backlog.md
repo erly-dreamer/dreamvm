@@ -449,15 +449,6 @@ remaining work items.
 
 ## Stdlib BIFs
 
-- **`io_lib:format/2` with `~F.P.PadModC` based-integer control raises
-  `bad argument` (`dreamvm-bif-erlang` / io_lib, found 2026-06-14).**
-  `io_lib:format("~2.16.0b", [130])` -> OTP 29.0.1 returns `"82"`;
-  DREAM raises `bad argument` in `io_lib:format/2`. The field-width +
-  precision + pad-char form of the `b`/`B` (based-integer) control is
-  unsupported. Differential repro (escript / `dream escript`):
-  `io_lib:format("~2.16.0b", [130])`. Common in hex-dump / encoding
-  helpers; surfaced while building an HPACK differential. Plain
-  `~.16b` works; only the padded field-width form fails.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -1847,9 +1838,8 @@ differential vs OTP 29.0.1, real app + real `curl` clients, no mocks:
 - **Crash / 500 path**: a deliberately-crashing controller action
   yields HTTP 500 and the listener survives subsequent requests --
   matches C BEAM (same test).
-Surfaced gaps: the P0 interp bit-match bug (above), `io_lib:format`
-`~F.P.PadModC` based-integer control, and `dream elixir <script>`
-on-the-fly compile (both under `## Stdlib BIFs`).
+Surfaced gaps: the P0 interp bit-match bug (above) and
+`dream elixir <script>` on-the-fly compile (under `## Stdlib BIFs`).
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every

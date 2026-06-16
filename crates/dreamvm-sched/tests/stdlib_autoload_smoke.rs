@@ -9,7 +9,7 @@
 //!
 //! **Part A** -- basic data-structure + utility modules:
 //!   `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
-//!   `filename`, `base64`, `uri_string`, `sets`, `xmerl`.
+//!   `io_lib`, `filename`, `base64`, `uri_string`, `sets`, `xmerl`.
 //!
 //! **Part B** -- OTP 27+/29 new modules:
 //!   `stdlib:json` (OTP 27+), `stdlib:graph` (OTP 29+).
@@ -376,6 +376,40 @@ fn queue_smoke() {
     );
     let outcome = drive_smoke(&dir, "queue_smoke", &[], 1000);
     assert_ok(outcome, "queue");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ===========================================================================
+// Part A: io_lib
+// ===========================================================================
+
+/// `io_lib` smoke: padded explicit-base integer formatting.
+///
+/// This pins the v0.6 parity repro from the backlog:
+/// `io_lib:format("~2.16.0b", [130])` must return `"82"`. OTP routes that
+/// control through `io_lib_format:unprefixed_integer/6` and then
+/// `erlang:integer_to_list/2`, so this test exercises the real OTP
+/// `io_lib.beam` autoload path plus DREAM's arity-2 integer conversion BIF.
+#[test]
+fn io_lib_based_integer_format_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("io-lib-based-integer-format");
+    compile(
+        &erlc,
+        &dir,
+        "io_lib_based_integer_format_smoke",
+        "-module(io_lib_based_integer_format_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             \"82\" = lists:flatten(io_lib:format(\"~2.16.0b\", [130])),\n\
+             \"00FF\" = lists:flatten(io_lib:format(\"~4.16.0B\", [255])),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "io_lib_based_integer_format_smoke", &[], 2000);
+    assert_ok(outcome, "io_lib_based_integer_format");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
