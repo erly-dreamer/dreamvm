@@ -113,6 +113,11 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 - **`prim_file:write_file/2`** -> `ok | {error, Posix}`. Whole-file write.
 - **`prim_file:write_file/3`** -> `ok | {error, Posix}`. Whole-file write
   with mode list (`append`, `exclusive` honoured; others inert).
+- **`prim_file:write_file_info/{2,3}`** -> `ok | {error, Posix | badarg}`.
+  Sets the writable `#file_info{}` fields OTP consumes: `mode`, `uid`,
+  `gid`, `atime`, and `mtime` (with `ctime` parsed for badarg parity).
+  `{time, posix | local | universal}` is supported; `File.touch/1` and
+  `File.write_stat/3` now route through this surface.
 - **`prim_file:delete/1`** -> `ok | {error, Posix}`. Remove file.
 - **`prim_file:rename/2`** -> `ok | {error, Posix}`. Rename / move.
 - **`prim_file:make_dir/1`** -> `ok | {error, Posix}`. Create directory
@@ -404,8 +409,6 @@ amendment in ADR 0012.
   `datasync/1`, `sync/1`, `position/2`, `truncate/1`, `pread/{2,3}`,
   `pwrite/{2,3}`, `read/2`, `copy/3`, `ipread_s32bu_p32bu/3` are NO LONGER
   deferred -- they ship in Chain F; see `BIF_REGISTRY` in `dispatch.rs`.)
-- **`prim_file:write_file_info/{2,3}`.** Write stat metadata (mtime, mode,
-  etc.). Not on any current boot path; deferred until a consumer surfaces.
 - **`list_dir/1` undecodable-name skip (`+fnuw` SkipInvalid=true).**
   ERLY-OWNED. OTP's `list_dir/1` (`list_dir_1(Name, true)`) *drops* entries
   whose raw names cannot be decoded under the active `+fn{u|a}{i|e|w}` flag;

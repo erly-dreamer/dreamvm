@@ -74,6 +74,32 @@ fn write_fixture(dir: &TempDir, name: &str, body: &[u8]) -> std::path::PathBuf {
     path
 }
 
+fn file_info_record(
+    atime: Term,
+    mtime: Term,
+    ctime: Term,
+    mode: Term,
+    uid: Term,
+    gid: Term,
+) -> Term {
+    tuple([
+        atom_term("file_info"),
+        Term::from(0i64),
+        atom_term("regular"),
+        atom_term("read_write"),
+        atime,
+        mtime,
+        ctime,
+        mode,
+        Term::from(1i64),
+        Term::from(0i64),
+        Term::from(0i64),
+        Term::from(0i64),
+        uid,
+        gid,
+    ])
+}
+
 /// Build a charlist Term from a Rust string (each char is a code-point Int).
 fn charlist(s: &str) -> Term {
     let mut acc = Term::nil();
@@ -665,6 +691,16 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     // raised exception (`erts/preloaded/src/prim_file.erl:564-846`). This pins
     // the contract for the write-side and link-side BIFs in one place.
     let bad = || Term::from(42i64);
+    let valid_file_info = || {
+        file_info_record(
+            Term::from(1i64),
+            Term::from(1i64),
+            Term::from(1i64),
+            atom_term("undefined"),
+            atom_term("undefined"),
+            atom_term("undefined"),
+        )
+    };
     let want = tuple([atom_term("error"), atom_term("badarg")]);
 
     for (module, function, arity, args) in [
@@ -690,6 +726,22 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
             "write_file",
             3,
             vec![bad(), binary_term(b"x"), list([])],
+        ),
+        (
+            "prim_file",
+            "write_file_info",
+            2,
+            vec![bad(), valid_file_info()],
+        ),
+        (
+            "prim_file",
+            "write_file_info",
+            3,
+            vec![
+                bad(),
+                valid_file_info(),
+                list([tuple([atom_term("time"), atom_term("posix")])]),
+            ],
         ),
     ] {
         let bif = lookup(module, function, arity);
@@ -982,6 +1034,132 @@ fn prim_file_write_file_3_empty_modes_overwrites() {
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file_info/{2,3}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_write_file_info_3_sets_posix_mtime() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "touch.txt", b"x");
+    let atime = 1_600_000_001i64;
+    let mtime = 1_600_000_123i64;
+    let info = file_info_record(
+        Term::from(atime),
+        Term::from(mtime),
+        Term::from(mtime),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+    );
+    let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
+
+    let bif = lookup("prim_file", "write_file_info", 3);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
+            .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    let modified = fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(modified, mtime as u64);
+}
+
+#[cfg(unix)]
+#[test]
+fn prim_file_write_file_info_2_sets_mode_with_local_default() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "mode.txt", b"x");
+    let info = file_info_record(
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        Term::from(0o600i64),
+        atom_term("undefined"),
+        atom_term("undefined"),
+    );
+
+    let bif = lookup("prim_file", "write_file_info", 2);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn prim_file_write_file_info_3_invalid_time_field_is_badarg_tuple() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bad-time.txt", b"x");
+    let info = file_info_record(
+        atom_term("not_a_time"),
+        Term::from(1i64),
+        Term::from(1i64),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+    );
+    let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
+
+    let bif = lookup("prim_file", "write_file_info", 3);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
+            .expect("invalid field returns a tuple"),
+    );
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+#[test]
+fn prim_file_write_file_info_3_malformed_record_raises_badmatch() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bad-record.txt", b"x");
+    let info = atom_term("not_file_info");
+    let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
+
+    let bif = lookup("prim_file", "write_file_info", 3);
+    let exc = (bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        info.clone(),
+        opts,
+    ])
+    .expect_err("malformed #file_info{} must raise like OTP prim_file");
+    assert_eq!(exc.value, tuple([atom_term("badmatch"), info]));
+}
+
+#[test]
+fn prim_file_write_file_info_3_missing_path_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("missing.txt");
+    let info = file_info_record(
+        Term::from(1i64),
+        Term::from(1i64),
+        Term::from(1i64),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+    );
+    let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
+
+    let bif = lookup("prim_file", "write_file_info", 3);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
+            .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
 
 // ---------------------------------------------------------------------------

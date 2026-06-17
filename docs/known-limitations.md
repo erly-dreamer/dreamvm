@@ -133,8 +133,10 @@ code backed by DREAM's `prim_file` BIFs. The `file_server_2`
 registered process and `file_io_server` (Pid-based IoDevice) are
 not yet running.
 Workaround: `file:write_file/2` and `file:read_file/1` work for
-simple I/O. Streaming reads (`file:open/2` + `file:read_line/1`
-loop) will fail (depends on `prim_buffer` NIF surface).
+simple I/O; `File.touch/1` and `File.write_stat/3` work through
+`file:write_file_info/{2,3}`. Streaming reads (`file:open/2` +
+`file:read_line/1` loop) will fail (depends on `prim_buffer` NIF
+surface).
 Backlog: "file_server_2 registered process" and "file_io_server" in
 File I/O.
 
@@ -274,9 +276,13 @@ here for completeness.
 ## Packaging / tooling
 
 **MISSING: `mix test` against DREAM.**
-Distinct blockers: `apply_fun` trap+resume for ExUnit async tests;
-`telemetry` for instrumented test assertions; `code:load_binary/3`
-for `meck`-based mocking.
+Current probe (2026-06-17): `File.touch/1` and direct
+`mix compile.elixir` are green, but `mix compile` fails under
+`mix compile.all` after compiling the first `.ex` file with
+`FunctionClauseError` in `Mix.Task.run_task/5`. The older expected
+blockers remain behind that point: `apply_fun` trap+resume for ExUnit
+async tests, `telemetry` for instrumented test assertions, and
+`code:load_binary/3` for `meck`-based mocking.
 Workaround: run unit tests in C BEAM; use DREAM for integration and
 acceptance workloads where the blockers don't apply.
 Backlog: "`mix test` against DREAM" in Migration documentation.

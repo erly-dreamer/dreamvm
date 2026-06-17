@@ -34,8 +34,8 @@
 //!   `list_dir/1`, `list_dir_all/1`, `get_cwd/0`, `set_cwd/1`,
 //!   `erl_prim_loader:read_file/1`, `file:native_name_encoding/0`.
 //! - Write side: `write_file/{2,3}`, `open/2`, `write/2`, `close/1`,
-//!   `delete/1`, `rename/2`, `make_dir/1`, `del_dir/1`, `make_link/2`,
-//!   `make_symlink/2`.
+//!   `write_file_info/{2,3}`, `delete/1`, `rename/2`, `make_dir/1`,
+//!   `del_dir/1`, `make_link/2`, `make_symlink/2`.
 //! - Positioned / streaming I/O: `read/2`, `position/2`, `truncate/1`,
 //!   `pread/{2,3}`, `pwrite/{2,3}`, `ipread_s32bu_p32bu/3`, `sync/1`,
 //!   `datasync/1`, `copy/3`, `sendfile/8`.

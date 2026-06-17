@@ -2885,6 +2885,46 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
 
 #[cfg(unix)]
 #[test]
+fn dream_elixir_file_touch_creates_file() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
+        eprintln!(
+            "skip: dream_elixir_file_touch_creates_file requires mise OTP 29.0.1 \
+             and Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let tmp = tempfile::TempDir::new().expect("create Elixir touch tempdir");
+    let path = tmp.path().join("touch-target");
+    let path_literal = format!("{:?}", path.to_str().unwrap());
+    let expr = format!("File.touch!({path_literal}); IO.puts(File.exists?({path_literal}))");
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream
+        .args(["elixir", "-e", &expr])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(45),
+        "DREAM elixir File.touch eval",
+    );
+
+    assert!(
+        dream.status.success(),
+        "DREAM elixir File.touch must exit 0\nstdout:\n{}\nstderr:\n{}",
+        dream.stdout,
+        dream.stderr
+    );
+    assert_eq!(dream.stdout, "true\n");
+    assert_eq!(dream.stderr, "");
+    assert!(path.is_file(), "File.touch must create the target path");
+}
+
+#[cfg(unix)]
+#[test]
 fn dream_iex_version_exits_and_prints_banner() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(

@@ -1415,8 +1415,12 @@ User-facing documentation gaps. These do not gate the v0.6 code
 work but block external evaluators and BEAM-user migration.
 
 - **`mix test` against DREAM** explicit empirical scenario entry.
-  Distinct blockers: `apply_fun` for ExUnit, `telemetry` for
-  instrumented tests, `code:load_binary/3` for `meck`.
+  Fresh 2026-06-17 probe: `File.touch/1` and direct `mix compile.elixir`
+  are green, but `mix compile` fails under `mix compile.all` after the
+  first `.ex` file compiles with `FunctionClauseError` in
+  `Mix.Task.run_task/5`. Older downstream blockers still apply after that
+  point: `apply_fun` for ExUnit, `telemetry` for instrumented tests, and
+  `code:load_binary/3` for `meck`.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 

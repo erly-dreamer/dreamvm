@@ -27,7 +27,8 @@ use crate::ops::{
     bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim,
     bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim, bif_prim_file_sync_1_shim,
     bif_prim_file_truncate_1_shim, bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim,
-    bif_prim_file_write_file_3_shim,
+    bif_prim_file_write_file_3_shim, bif_prim_file_write_file_info_2_shim,
+    bif_prim_file_write_file_info_3_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -140,6 +141,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 10,
         func: bif_prim_file_write_file_3_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "write_file_info",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_write_file_info_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "write_file_info",
+        arity: 3,
+        cost: 5,
+        func: bif_prim_file_write_file_info_3_shim,
     },
     BifEntry {
         module: "prim_file",

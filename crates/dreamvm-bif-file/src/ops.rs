@@ -40,12 +40,16 @@
 //! - `prim_file:open/2` -- `{ok, #file_descriptor{}} | {error, Posix}`. Open for write/append.
 //! - `prim_file:write/2` -- `ok | {error, Posix}`. Write to open handle.
 //! - `prim_file:close/1` -- `ok | {error, Posix}`. Close open handle.
+//! - `prim_file:write_file_info/{2,3}` -- `ok | {error, Posix | badarg}`.
 
 use std::env;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::TimeZone as _;
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{ReprView, Term};
-use erly_file::FileTimeFormat;
+use erly_file::{FileTimeFormat, PosixError};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
 use crate::handles;
@@ -475,6 +479,281 @@ fn parse_write_modes(modes: &Term) -> Result<(bool, bool), Exception> {
         }
     }
     Ok((append, exclusive))
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file_info/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:write_file_info(Filename, Info) -> ok | {error, Posix | badarg}`.
+///
+/// OTP defaults to `{time, local}` for the `#file_info{}` time fields.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file_info", arity = 2, cost = 5)]
+pub fn bif_prim_file_write_file_info_2(filename: Term, info: Term) -> Result<Term, Exception> {
+    write_file_info_with_time_opt(&filename, &info, TimeOpt::Known(FileTimeFormat::Local))
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file_info/3
+// ---------------------------------------------------------------------------
+
+/// `prim_file:write_file_info(Filename, Info, Opts) -> ok | {error, Posix | badarg}`.
+///
+/// `Opts` carries `{time, posix | local | universal}` and defaults to `local`.
+/// A non-list `Opts` raises `function_clause`, matching the call-argument
+/// `proplist_get_value/3` evaluation in `prim_file.erl`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file_info", arity = 3, cost = 5)]
+pub fn bif_prim_file_write_file_info_3(
+    filename: Term,
+    info: Term,
+    opts: Term,
+) -> Result<Term, Exception> {
+    write_file_info_with_time_opt(&filename, &info, time_opt_from_opts(&opts)?)
+}
+
+/// Apply the writable pieces of `#file_info{}` to an existing path.
+///
+/// OTP `prim_file.erl` uses only `mode`, `uid`, `gid`, `atime`, `mtime`, and
+/// `ctime` from the record. DREAM follows the same conversion order, then
+/// applies owner, permissions, and timestamps in that order.
+fn write_file_info_with_time_opt(
+    filename: &Term,
+    info: &Term,
+    time_opt: TimeOpt,
+) -> Result<Term, Exception> {
+    let fields = parse_write_file_info_record(info)?;
+
+    let fmt = match time_opt {
+        TimeOpt::Known(fmt) => fmt,
+        TimeOpt::Badarg => return Ok(error_named_reason("badarg")),
+    };
+
+    let update = match parse_write_file_info_fields(fields, fmt) {
+        Some(update) => update,
+        None => return Ok(error_named_reason("badarg")),
+    };
+
+    let Ok(path) = extract_path(filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
+
+    match apply_write_file_info(&path, update) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+struct FileInfoFields<'a> {
+    atime: &'a Term,
+    mtime: &'a Term,
+    ctime: &'a Term,
+    mode: &'a Term,
+    uid: &'a Term,
+    gid: &'a Term,
+}
+
+struct FileInfoUpdate {
+    atime: i64,
+    mtime: i64,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+fn parse_write_file_info_record(info: &Term) -> Result<FileInfoFields<'_>, Exception> {
+    let ReprView::Tuple(elems) = info.view() else {
+        return Err(Exception::badmatch_no_interner(info.clone()));
+    };
+    if elems.len() != 14 {
+        return Err(Exception::badmatch_no_interner(info.clone()));
+    }
+    let ReprView::Atom(tag) = elems[0].view() else {
+        return Err(Exception::badmatch_no_interner(info.clone()));
+    };
+    if tag.atom().as_str() != "file_info" {
+        return Err(Exception::badmatch_no_interner(info.clone()));
+    }
+    Ok(FileInfoFields {
+        atime: &elems[4],
+        mtime: &elems[5],
+        ctime: &elems[6],
+        mode: &elems[7],
+        uid: &elems[12],
+        gid: &elems[13],
+    })
+}
+
+fn parse_write_file_info_fields(
+    fields: FileInfoFields<'_>,
+    fmt: FileTimeFormat,
+) -> Option<FileInfoUpdate> {
+    let atime = file_info_convert_atime(fields.atime, fmt)?;
+    let mtime = file_info_convert_mtime(fields.mtime, atime, fmt)?;
+    let _ctime = file_info_convert_ctime(fields.ctime, mtime, fmt)?;
+    Some(FileInfoUpdate {
+        atime,
+        mtime,
+        mode: optional_u32_field(fields.mode)?,
+        uid: optional_owner_field(fields.uid)?,
+        gid: optional_owner_field(fields.gid)?,
+    })
+}
+
+fn file_info_convert_atime(t: &Term, fmt: FileTimeFormat) -> Option<i64> {
+    if is_undefined_atom(t) {
+        return Some(current_posix_seconds());
+    }
+    time_field_to_posix_seconds(t, fmt)
+}
+
+fn file_info_convert_mtime(t: &Term, atime: i64, fmt: FileTimeFormat) -> Option<i64> {
+    if is_undefined_atom(t) {
+        return Some(atime);
+    }
+    time_field_to_posix_seconds(t, fmt)
+}
+
+fn file_info_convert_ctime(t: &Term, mtime: i64, fmt: FileTimeFormat) -> Option<i64> {
+    if is_undefined_atom(t) {
+        return Some(mtime);
+    }
+    time_field_to_posix_seconds(t, fmt)
+}
+
+fn time_field_to_posix_seconds(t: &Term, fmt: FileTimeFormat) -> Option<i64> {
+    match fmt {
+        FileTimeFormat::Posix => crate::signed_offset_arg(t),
+        FileTimeFormat::Universal => {
+            let (year, month, day, hour, minute, second) = calendar_tuple(t)?;
+            chrono::Utc
+                .with_ymd_and_hms(year, month, day, hour, minute, second)
+                .single()
+                .map(|dt| dt.timestamp())
+        }
+        FileTimeFormat::Local => {
+            let (year, month, day, hour, minute, second) = calendar_tuple(t)?;
+            chrono::Local
+                .with_ymd_and_hms(year, month, day, hour, minute, second)
+                .single()
+                .map(|dt| dt.timestamp())
+        }
+    }
+}
+
+fn calendar_tuple(t: &Term) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let ReprView::Tuple(datetime) = t.view() else {
+        return None;
+    };
+    if datetime.len() != 2 {
+        return None;
+    }
+    let ReprView::Tuple(date) = datetime[0].view() else {
+        return None;
+    };
+    let ReprView::Tuple(time) = datetime[1].view() else {
+        return None;
+    };
+    if date.len() != 3 || time.len() != 3 {
+        return None;
+    }
+    Some((
+        i32::try_from(integer_field(&date[0])?).ok()?,
+        u32::try_from(integer_field(&date[1])?).ok()?,
+        u32::try_from(integer_field(&date[2])?).ok()?,
+        u32::try_from(integer_field(&time[0])?).ok()?,
+        u32::try_from(integer_field(&time[1])?).ok()?,
+        u32::try_from(integer_field(&time[2])?).ok()?,
+    ))
+}
+
+fn optional_u32_field(t: &Term) -> Option<Option<u32>> {
+    if is_undefined_atom(t) {
+        return Some(None);
+    }
+    let n = integer_field(t)?;
+    if n < 0 {
+        return None;
+    }
+    Some(Some(u32::try_from(n).ok()?))
+}
+
+fn optional_owner_field(t: &Term) -> Option<Option<u32>> {
+    if is_undefined_atom(t) {
+        return Some(None);
+    }
+    let n = integer_field(t)?;
+    if n == -1 {
+        return Some(None);
+    }
+    if n < 0 {
+        return None;
+    }
+    Some(Some(u32::try_from(n).ok()?))
+}
+
+fn integer_field(t: &Term) -> Option<i64> {
+    crate::signed_offset_arg(t)
+}
+
+fn is_undefined_atom(t: &Term) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined")
+}
+
+fn current_posix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+fn apply_write_file_info(path: &Path, update: FileInfoUpdate) -> Result<(), PosixError> {
+    if update.uid.is_some() || update.gid.is_some() {
+        let owner = update.uid.map(rustix::fs::Uid::from_raw);
+        let group = update.gid.map(rustix::fs::Gid::from_raw);
+        ignore_enotsup(rustix::fs::chown(path, owner, group).map_err(rustix_errno_to_posix))?;
+    }
+
+    if let Some(mode) = update.mode {
+        ignore_enotsup(
+            rustix::fs::chmod(path, rustix::fs::Mode::from_raw_mode(mode))
+                .map_err(rustix_errno_to_posix),
+        )?;
+    }
+
+    let timestamps = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: update.atime,
+            tv_nsec: 0,
+        },
+        last_modification: rustix::fs::Timespec {
+            tv_sec: update.mtime,
+            tv_nsec: 0,
+        },
+    };
+    ignore_enotsup(
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &timestamps,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(rustix_errno_to_posix),
+    )?;
+    Ok(())
+}
+
+fn ignore_enotsup(result: Result<(), PosixError>) -> Result<(), PosixError> {
+    match result {
+        Ok(()) | Err(PosixError::Enotsup) => Ok(()),
+        Err(posix) => Err(posix),
+    }
+}
+
+fn rustix_errno_to_posix(errno: rustix::io::Errno) -> PosixError {
+    match errno.raw_os_error() {
+        95 => PosixError::Enotsup,
+        code => io_error_to_posix(&std::io::Error::from_raw_os_error(code)),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -3066,6 +3066,10 @@ fn dispatch_file_bif(
         ("write_file", 2) => delegate(bif_table, "write_file", args),
         // file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}
         ("write_file", 3) => delegate(bif_table, "write_file", args),
+        // file:write_file_info(Filename, Info) -> ok | {error, Posix | badarg}
+        ("write_file_info", 2) => delegate(bif_table, "write_file_info", args),
+        // file:write_file_info(Filename, Info, Opts) -> ok | {error, Posix | badarg}
+        ("write_file_info", 3) => delegate(bif_table, "write_file_info", args),
         // file:delete(Filename) -> ok | {error, Posix}
         ("delete", 1) => delegate(bif_table, "delete", args),
         // file:rename(Source, Destination) -> ok | {error, Posix}
