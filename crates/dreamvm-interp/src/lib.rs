@@ -3629,6 +3629,41 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Some(Ok(atom("false")))
             }
         }
+        // code:get_object_code(Module) -> {Module, Binary, Filename} | error
+        //
+        // OTP: `lib/kernel/src/code.erl:get_object_code/1` returns the raw BEAM
+        // object for the loaded or code-path-resolvable module. Elixir
+        // `Code.fetch_docs/1` uses this before reading the Docs chunk for
+        // doctests.
+        ("get_object_code", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::function_clause_no_interner()));
+            };
+            let source_path = {
+                let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                server_guard
+                    .as_deref()
+                    .and_then(|s| s.source_path(&m).cloned())
+            };
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
+            let filename = source_path.or_else(|| path.which(&m));
+            let Some(filename) = filename else {
+                return Some(Ok(atom("error")));
+            };
+            let bytes = std::fs::read(&filename)
+                .ok()
+                .or_else(|| path.read_module_bytes(&m));
+            let Some(bytes) = bytes else {
+                return Some(Ok(atom("error")));
+            };
+            Some(Ok(tuple(vec![
+                Term::atom(m),
+                Term::binary(bytes),
+                charlist_from_str(&filename.to_string_lossy()),
+            ])))
+        }
         // code:get_path() -> [Dir]
         ("get_path", 0) => {
             let path_arc = ctx.code_path.clone();
@@ -3645,9 +3680,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             Some(Ok(acc))
         }
-        // code:add_path/1 / add_patha/1 (prepend); add_pathz/1 (append).
-        // OTP: code.erl add_path/1 == add_pathz/1; all return `true | {error,_}`.
-        ("add_path", 1) | ("add_pathz", 1) | ("add_patha", 1) => {
+        // code:add_path/1,2 / add_patha/1,2 (prepend); add_pathz/1,2
+        // (append). The 2-arity forms add OTP 26's cache flag, which does not
+        // change DREAM's path list.
+        // OTP: code.erl add_path/1,2 == add_pathz/1,2; all return
+        // `true | {error,_}`.
+        ("add_path", 1)
+        | ("add_path", 2)
+        | ("add_pathz", 1)
+        | ("add_pathz", 2)
+        | ("add_patha", 1)
+        | ("add_patha", 2) => {
             let Some(dir) = term_to_path_string(&args[0]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             };
@@ -3661,9 +3704,14 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             Some(Ok(atom("true")))
         }
-        // code:add_paths/1 / add_pathsz/1 / add_pathsa/1 -> ok
-        // code:add_pathsa/2 (OTP 27+: second arg is `cache` flag, ignored here)
-        ("add_paths", 1) | ("add_pathsz", 1) | ("add_pathsa", 1) | ("add_pathsa", 2) => {
+        // code:add_paths/1,2 / add_pathsz/1,2 / add_pathsa/1,2 -> ok.
+        // The 2-arity forms carry OTP 26's cache flag, ignored here.
+        ("add_paths", 1)
+        | ("add_paths", 2)
+        | ("add_pathsz", 1)
+        | ("add_pathsz", 2)
+        | ("add_pathsa", 1)
+        | ("add_pathsa", 2) => {
             let dirs: Vec<std::path::PathBuf> = proper_list_iter(&args[0])
                 .filter_map(|d| term_to_path_string(&d))
                 .map(std::path::PathBuf::from)
@@ -19568,7 +19616,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
 /// not raw code pointers, so it holds no CP into the old instance to clear.
 ///
 /// Returns `true` the moment a live old-instance frame is found.
-fn process_has_live_frame_in_old<P: SchedulingPolicy>(
+pub fn process_has_live_frame_in_old<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
     cur_module: &Arc<DreamModule>,
     old: &Arc<DreamModule>,
@@ -29002,6 +29050,72 @@ mod tests {
             s, ".beam",
             "code:objfile_extension/0 must return charlist \".beam\""
         );
+    }
+
+    // code:add_patha/2, OTP 26 cache flag form.
+    //
+    // Elixir `Code.prepend_path(path, cache: true)` calls this arity when it
+    // exists. Mix uses that path for builtin apps and dependency load paths, so
+    // the cache form must mutate DREAM's scheduler-owned code path just like
+    // `code:add_patha/1`.
+    //
+    // OTP source: lib/kernel/src/code.erl:add_patha/2.
+    #[test]
+    fn dispatch_code_bif_add_patha_2_updates_code_path() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dreamvm-interp-add-patha-{}-{unique}",
+            std::process::id()
+        ));
+        let dir = root.join("ebin");
+        std::fs::create_dir_all(&dir).expect("create ebin dir");
+        let dir_string = dir.to_string_lossy().into_owned();
+
+        process.x_regs[0] = charlist_from_str(&dir_string);
+        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"cache").unwrap());
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+        ctx.init_args = Some(Arc::new(init_args));
+
+        let result = dispatch_code_bif(&mut process, &mut ctx, "add_patha", 2, &bif_resolver);
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept add_patha/2, got {result:?}");
+        };
+        assert!(
+            matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "add_patha/2 must return true, got {term:?}"
+        );
+
+        let guard = code_path.read().unwrap();
+        assert_eq!(
+            guard.get_path().first(),
+            Some(&dir),
+            "add_patha/2 must prepend the requested directory"
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // -----------------------------------------------------------------------

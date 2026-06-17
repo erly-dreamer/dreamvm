@@ -246,6 +246,11 @@ impl Scheduler {
         // before the Drained check (same contract as the wakeup drains above).
         self.deliver_async_io_messages();
 
+        // Serve purge live-frame scans for tasks parked in a trapping BIF before
+        // polling trap completions. Ordinary cross-process introspection still
+        // runs in the target's interpreter slot.
+        self.serve_parked_check_process_code_requests();
+
         // Resume any process whose blocking-I/O BIF trap (K1) has completed: its
         // driver task pushed the result, so write it into X[0] and unpark the
         // process. Same contract as the drains above -- runs before pool.dequeue

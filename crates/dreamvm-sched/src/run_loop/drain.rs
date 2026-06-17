@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use dreamvm_interp::{LatencyPolicy, ProcessImpl};
+use dreamvm_interp::{LatencyPolicy, ProcessImpl, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
@@ -17,7 +17,7 @@ use dreamvm_process::{
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
@@ -381,6 +381,88 @@ impl Scheduler {
                 true // leave non-purge introspect requests parked (inert)
             }
         });
+    }
+
+    /// Serve parked `check_process_code` requests from scheduler-owned task
+    /// state.
+    ///
+    /// A process blocked in a trapping BIF cannot run the normal interpreter
+    /// serve point until that trap completes. Purge fan-out still needs its
+    /// frame scan, because the blocked task may hold continuations into an old
+    /// module. The scheduler owns the parked [`Task`] and can read its saved
+    /// [`ProcessImpl`] at the slot boundary, so it answers only
+    /// `CheckProcessCode` requests here and leaves ordinary `process_info`
+    /// introspection on the target-slot path.
+    pub(super) fn serve_parked_check_process_code_requests(&mut self) {
+        use dreamvm_resources::cross_sched::IntrospectItems;
+
+        let pids: Vec<ErlPid> = self.table.iter_pids().collect();
+        for pid in pids {
+            let parked = {
+                let Some(proc) = self.table.get_mut(&pid) else {
+                    continue;
+                };
+                if proc.pending_introspect.is_empty() {
+                    continue;
+                }
+
+                let mut parked = Vec::new();
+                let mut retained = Vec::new();
+                for req in proc.pending_introspect.drain(..) {
+                    if matches!(req.items, IntrospectItems::CheckProcessCode(_)) {
+                        parked.push(req);
+                    } else {
+                        retained.push(req);
+                    }
+                }
+                proc.pending_introspect = retained;
+                parked
+            };
+
+            for req in parked {
+                let IntrospectItems::CheckProcessCode(module) = &req.items else {
+                    unreachable!("only check_process_code requests are parked here");
+                };
+                let result = self.check_process_code_from_task(&pid, module);
+                req.reply.deliver(result);
+            }
+        }
+    }
+
+    fn check_process_code_from_task(&self, pid: &ErlPid, module: &Term) -> Term {
+        let false_atom = || {
+            Term::atom(
+                erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
+            )
+        };
+        let true_atom = || {
+            Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true is a valid ASCII atom"))
+        };
+
+        let ReprView::Atom(name_idx) = module.view() else {
+            return false_atom();
+        };
+        let old = {
+            let guard = self.env.code_server.lock().expect("code_server lock");
+            guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
+        };
+        let Some(old) = old else {
+            return false_atom();
+        };
+        let Some(task) = self.pool.get_task(pid) else {
+            return false_atom();
+        };
+        let cur_module = task
+            .interp
+            .dispatch_module
+            .as_ref()
+            .or(task.interp.module.as_ref())
+            .unwrap_or(&task.module);
+        if process_has_live_frame_in_old(&task.interp, cur_module, &old) {
+            true_atom()
+        } else {
+            false_atom()
+        }
     }
 
     /// Apply a single [`CrossSchedSignal`] under `&mut ProcessTable`.
