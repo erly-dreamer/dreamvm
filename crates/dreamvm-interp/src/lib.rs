@@ -1968,6 +1968,19 @@ fn with_synthetic_mfa_top_frame(
     exc.with_synthetic_top_frame(atom(module_name), atom(func_name), Term::int(arity as i64))
 }
 
+fn with_dynamic_apply_top_frame(
+    exc: Exception,
+    module: &AtomIndex,
+    function: &AtomIndex,
+    args: &[Term],
+) -> Exception {
+    exc.with_synthetic_top_frame(
+        Term::atom_indexed(module.clone()),
+        Term::atom_indexed(function.clone()),
+        args_list_from_slice(args),
+    )
+}
+
 /// Build the clear load-failure error for an UNRECOGNISED password-NIF MFA.
 ///
 /// Shape: `error:{password_nif_not_loaded, {Module, Function, Arity},
@@ -6658,7 +6671,9 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             eff_arity,
         )
     {
-        let value = bif_table.dispatch(bif_ref, &expanded);
+        let value = bif_table.dispatch(bif_ref, &expanded).map_err(|exc| {
+            with_dynamic_apply_top_frame(exc, &closure.module, &closure.function, &expanded)
+        });
         process.charge_reductions(APPLY2_COST);
         // Trace only when a subscriber has enabled the target+level; the
         // `as_str()` borrows are free but we gate them here to make the
@@ -10920,7 +10935,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         name: "apply_fun_call_from_tail_bif",
                     }))
                 }
-                Err(exc) => Some(Err(InterpError::Exception(exc))),
+                Err(exc) => Some(Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                    exc,
+                    &m_idx,
+                    &f_idx,
+                    &expanded_args,
+                )))),
             }
         } else if let Some(idx) = process_bif_ref {
             trace_dispatch(
@@ -10990,7 +11010,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(exc) => {
                     discard_pending_pdict_writes(self.process, ctx);
-                    Some(Err(InterpError::Exception(exc)))
+                    Some(Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                        exc,
+                        &m_idx,
+                        &f_idx,
+                        &expanded_args,
+                    ))))
                 }
             }
         } else if let Some((ets_idx, _is_ho)) = ets_bif_ref {
@@ -11008,29 +11033,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let ets = ctx.ets_registry.as_ref();
             let caller_erl = self.process.pid.inner().clone();
             match ets {
-                Some(ets) => match ctx
-                    .ets_bif_table
-                    .expect("ets_bif_ref found above")
-                    .dispatch(ets_idx, &caller_erl, &expanded_args, ets)
-                {
-                    Ok(result) => {
-                        // `ets:give_away/3` must deliver the transfer message
-                        // and return `true` (the shim returns the message).
-                        let result = if target_fun_name == "give_away" {
-                            self.deliver_ets_give_away_transfer(&expanded_args, result)
-                        } else {
-                            result
-                        };
-                        self.process.x_regs[0] = result;
-                        if is_tail {
-                            Some(self.tail_return_step())
-                        } else {
-                            self.process.ip += 1;
-                            Some(Ok(DispatchStep::Continue))
+                Some(ets) => {
+                    match ctx
+                        .ets_bif_table
+                        .expect("ets_bif_ref found above")
+                        .dispatch(ets_idx, &caller_erl, &expanded_args, ets)
+                    {
+                        Ok(result) => {
+                            // `ets:give_away/3` must deliver the transfer message
+                            // and return `true` (the shim returns the message).
+                            let result = if target_fun_name == "give_away" {
+                                self.deliver_ets_give_away_transfer(&expanded_args, result)
+                            } else {
+                                result
+                            };
+                            self.process.x_regs[0] = result;
+                            if is_tail {
+                                Some(self.tail_return_step())
+                            } else {
+                                self.process.ip += 1;
+                                Some(Ok(DispatchStep::Continue))
+                            }
                         }
+                        Err(exc) => Some(Err(InterpError::Exception(
+                            with_dynamic_apply_top_frame(exc, &m_idx, &f_idx, &expanded_args),
+                        ))),
                     }
-                    Err(exc) => Some(Err(InterpError::Exception(exc))),
-                },
+                }
                 None => Some(Err(InterpError::Exception(Exception::badarg_no_interner()))),
             }
         } else {
@@ -16749,7 +16778,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         cont: Box::new(cont),
                     });
                 }
-                Err(exc) => return Err(InterpError::Exception(exc)),
+                Err(exc) => {
+                    return Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                        exc, &mod_idx, &fun_idx, &args,
+                    )));
+                }
             }
         } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
             ctx.process_bif_table
@@ -16797,7 +16830,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(exc) => {
                     discard_pending_pdict_writes(self.process, ctx);
-                    return Err(InterpError::Exception(exc));
+                    return Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                        exc, &mod_idx, &fun_idx, &args,
+                    )));
                 }
             }
             ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
@@ -17204,7 +17239,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         cont: Box::new(cont),
                     });
                 }
-                Err(exc) => return Err(InterpError::Exception(exc)),
+                Err(exc) => {
+                    return Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                        exc, &mod_idx, &fun_idx, &args,
+                    )));
+                }
             }
         } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
             ctx.process_bif_table
@@ -17273,7 +17312,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(exc) => {
                     discard_pending_pdict_writes(self.process, ctx);
-                    return Err(InterpError::Exception(exc));
+                    return Err(InterpError::Exception(with_dynamic_apply_top_frame(
+                        exc, &mod_idx, &fun_idx, &args,
+                    )));
                 }
             }
         } else if in_module_table {
@@ -19205,6 +19246,9 @@ fn build_stacktrace_term(
         None
     };
 
+    let top_extra_targets_synthetic =
+        synthetic_top_frame.is_some() && top_frame_error_info.is_some();
+
     // Synthesised top frame: set when runtime dispatch already knows the MFA
     // OTP would report as the innermost frame, but DREAM raises outside a
     // normal interpreted callee frame. Missing dispatch is the common case:
@@ -19212,18 +19256,34 @@ fn build_stacktrace_term(
     // stacktrace starts with `{M, F, Args, []}` for the unresolved MFA. Direct
     // intercepts such as `init:stop/1` use the same mechanism for badarg.
     if let Some((m, f, args_or_arity)) = synthetic_top_frame {
+        let loc = if top_extra_targets_synthetic {
+            top_extra.clone().unwrap_or_else(Term::nil)
+        } else {
+            Term::nil()
+        };
         frames.push(Term::tuple(vec![
             m.clone(),
             f.clone(),
             args_or_arity.clone(),
-            Term::nil(),
+            loc,
         ]));
     }
 
     // Raise-site frame. error/2 supplies the arglist here. When a
     // `synthetic_top_frame` is present, this is the SECOND frame (the
     // actual code that triggered the failed dispatch).
-    push_frame(cur_module, cur_ip, top_frame_args, top_extra, &mut frames);
+    let (raise_site_args, raise_site_extra) = if top_extra_targets_synthetic {
+        (None, None)
+    } else {
+        (top_frame_args, top_extra)
+    };
+    push_frame(
+        cur_module,
+        cur_ip,
+        raise_site_args,
+        raise_site_extra,
+        &mut frames,
+    );
 
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
@@ -23480,6 +23540,408 @@ mod tests {
             }
             other => panic!("expected 4-tuple; got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_stacktrace_term_attaches_error_info_to_synthetic_top_frame() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("synthetic_eep54_mod").unwrap();
+        let fn_name = atom_table.intern("run").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        );
+
+        let args = Term::cons(atom(b"foo"), Term::cons(atom(b"bar"), Term::nil()));
+        let synthetic = (atom(b"erlang"), atom(b"term_to_binary"), args.clone());
+        let map = Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]);
+        let error_info_loc = Term::cons(
+            Term::tuple(vec![atom(b"error_info"), map.clone()]),
+            Term::nil(),
+        );
+
+        let trace = build_stacktrace_term(
+            &module,
+            0,
+            &[],
+            Some(&args),
+            Some(&synthetic),
+            false,
+            Some(&map),
+        );
+
+        let ReprView::Cons(head, tail) = trace.view() else {
+            panic!("expected non-empty stacktrace, got {trace:?}");
+        };
+        let ReprView::Tuple(frame) = head.view() else {
+            panic!("expected synthetic top frame tuple, got {head:?}");
+        };
+        assert_eq!(frame[0], synthetic.0);
+        assert_eq!(frame[1], synthetic.1);
+        assert_eq!(frame[2], args);
+        assert_eq!(frame[3], error_info_loc);
+
+        let ReprView::Cons(second, _) = tail.view() else {
+            panic!("expected raise-site frame after synthetic top, got {tail:?}");
+        };
+        let ReprView::Tuple(second_frame) = second.view() else {
+            panic!("expected raise-site frame tuple, got {second:?}");
+        };
+        assert_eq!(
+            second_frame[2],
+            Term::int(0),
+            "synthetic top frame consumes the target args list"
+        );
+        assert_eq!(
+            second_frame[3],
+            Term::nil(),
+            "error_info must stay on the synthetic top frame only"
+        );
+    }
+
+    #[test]
+    fn nif_start_bif_badarg_attaches_error_info_to_caught_stacktrace() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("eep54_bif_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let term_to_binary_name = atom_table.intern("term_to_binary").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+        let foo = atom(b"foo");
+        let bar = atom(b"bar");
+        let bif = bif_table
+            .lookup("erlang", "term_to_binary", 2)
+            .expect("term_to_binary/2 must be registered");
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(30),
+            },
+            Instruction::Move {
+                src: Operand::Literal(foo),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(bar),
+                dst: Register::X(1),
+            },
+            Instruction::Call {
+                arity: 2,
+                label: Label(20),
+            },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::NifStartBifIntercept { bif, arity: 2 },
+            Instruction::Return,
+            Instruction::Label { n: 30 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![
+                FunctionIr {
+                    name: run_name,
+                    arity: 0,
+                    entry: Label(10),
+                },
+                FunctionIr {
+                    name: term_to_binary_name,
+                    arity: 2,
+                    entry: Label(20),
+                },
+            ],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        let ReprView::Tuple(exit) = result.view() else {
+            panic!("expected {{'EXIT', {{badarg, Stack}}}}, got {result:?}");
+        };
+        let ReprView::Tuple(inner) = exit[1].view() else {
+            panic!("expected {{badarg, Stack}}, got {:?}", exit[1]);
+        };
+        let stack = &inner[1];
+        let ReprView::Cons(frame, _) = stack.view() else {
+            panic!("expected non-empty stacktrace, got {stack:?}");
+        };
+        let ReprView::Tuple(frame_elems) = frame.view() else {
+            panic!("expected stack frame tuple, got {frame:?}");
+        };
+        let ReprView::Cons(extra_head, extra_tail) = frame_elems[3].view() else {
+            panic!(
+                "top frame Extra must carry error_info, got {:?}",
+                frame_elems[3]
+            );
+        };
+        assert_eq!(*extra_tail, Term::nil());
+        let ReprView::Tuple(extra) = extra_head.view() else {
+            panic!("expected {{error_info, Map}}, got {extra_head:?}");
+        };
+        assert_eq!(extra.len(), 2);
+        match extra[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error_info"),
+            other => panic!("expected error_info atom, got {other:?}"),
+        }
+        let expected_info = Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]);
+        assert_eq!(extra[1], expected_info);
+    }
+
+    #[test]
+    fn apply3_bif_badarg_attaches_error_info_to_caught_stacktrace() {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("eep54_apply_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let erlang_index = atom_table.intern("erlang").unwrap();
+        let apply_index = atom_table.intern("apply").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+        let args = Term::cons(atom(b"foo"), Term::cons(atom(b"bar"), Term::nil()));
+        let apply_dest = ExtFunc {
+            module: erlang_index,
+            function: apply_index,
+            arity: 3,
+        };
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(20),
+            },
+            Instruction::Move {
+                src: Operand::Literal(atom(b"erlang")),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(atom(b"term_to_binary")),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(args.clone()),
+                dst: Register::X(2),
+            },
+            Instruction::CallExt {
+                arity: 3,
+                dest: apply_dest,
+            },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: run_name,
+                arity: 0,
+                entry: Label(10),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        let ReprView::Tuple(exit) = result.view() else {
+            panic!("expected {{'EXIT', {{badarg, Stack}}}}, got {result:?}");
+        };
+        let ReprView::Tuple(inner) = exit[1].view() else {
+            panic!("expected {{badarg, Stack}}, got {:?}", exit[1]);
+        };
+        let stack = &inner[1];
+        let ReprView::Cons(frame, _) = stack.view() else {
+            panic!("expected non-empty stacktrace, got {stack:?}");
+        };
+        let ReprView::Tuple(frame_elems) = frame.view() else {
+            panic!("expected stack frame tuple, got {frame:?}");
+        };
+        assert!(
+            matches!(frame_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
+            "top frame module must be erlang, got {:?}",
+            frame_elems[0]
+        );
+        assert!(
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "term_to_binary"),
+            "top frame function must be term_to_binary, got {:?}",
+            frame_elems[1]
+        );
+        assert_eq!(frame_elems[2], args);
+        let ReprView::Cons(extra_head, extra_tail) = frame_elems[3].view() else {
+            panic!(
+                "top frame Extra must carry error_info, got {:?}",
+                frame_elems[3]
+            );
+        };
+        assert_eq!(*extra_tail, Term::nil());
+        let ReprView::Tuple(extra) = extra_head.view() else {
+            panic!("expected {{error_info, Map}}, got {extra_head:?}");
+        };
+        assert_eq!(extra.len(), 2);
+        match extra[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error_info"),
+            other => panic!("expected error_info atom, got {other:?}"),
+        }
+        let expected_info = Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]);
+        assert_eq!(extra[1], expected_info);
+    }
+
+    #[test]
+    fn apply_opcode_bif_badarg_attaches_target_frame_error_info() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("eep54_apply_opcode_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+        let foo = atom(b"foo");
+        let bar = atom(b"bar");
+        let args = Term::cons(foo.clone(), Term::cons(bar.clone(), Term::nil()));
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(20),
+            },
+            Instruction::Move {
+                src: Operand::Literal(foo),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(bar),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(atom(b"erlang")),
+                dst: Register::X(2),
+            },
+            Instruction::Move {
+                src: Operand::Literal(atom(b"term_to_binary")),
+                dst: Register::X(3),
+            },
+            Instruction::Apply { arity: 2 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: run_name,
+                arity: 0,
+                entry: Label(10),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        let ReprView::Tuple(exit) = result.view() else {
+            panic!("expected {{'EXIT', {{badarg, Stack}}}}, got {result:?}");
+        };
+        let ReprView::Tuple(inner) = exit[1].view() else {
+            panic!("expected {{badarg, Stack}}, got {:?}", exit[1]);
+        };
+        let stack = &inner[1];
+        let ReprView::Cons(frame, _) = stack.view() else {
+            panic!("expected non-empty stacktrace, got {stack:?}");
+        };
+        let ReprView::Tuple(frame_elems) = frame.view() else {
+            panic!("expected stack frame tuple, got {frame:?}");
+        };
+        assert!(
+            matches!(frame_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
+            "top frame module must be erlang, got {:?}",
+            frame_elems[0]
+        );
+        assert!(
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "term_to_binary"),
+            "top frame function must be term_to_binary, got {:?}",
+            frame_elems[1]
+        );
+        assert_eq!(frame_elems[2], args);
+        let ReprView::Cons(extra_head, extra_tail) = frame_elems[3].view() else {
+            panic!(
+                "top frame Extra must carry error_info, got {:?}",
+                frame_elems[3]
+            );
+        };
+        assert_eq!(*extra_tail, Term::nil());
+        let ReprView::Tuple(extra) = extra_head.view() else {
+            panic!("expected {{error_info, Map}}, got {extra_head:?}");
+        };
+        assert_eq!(extra.len(), 2);
+        match extra[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error_info"),
+            other => panic!("expected error_info atom, got {other:?}"),
+        }
+        let expected_info = Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]);
+        assert_eq!(extra[1], expected_info);
     }
 
     /// Without error_info (None), the top frame's Extra is `[]`.

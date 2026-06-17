@@ -82,6 +82,33 @@ fn atom_is(term: &Term, name: &str) -> bool {
     matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
+fn ascii_atom(name: &'static [u8]) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+}
+
+fn proper_list_from_vec(elems: Vec<Term>) -> Term {
+    let mut acc = Term::nil();
+    for elem in elems.into_iter().rev() {
+        acc = Term::cons(elem, acc);
+    }
+    acc
+}
+
+fn erl_erts_errors_info_map() -> Term {
+    Term::map_from_pairs(vec![(
+        ascii_atom(b"module"),
+        ascii_atom(b"erl_erts_errors"),
+    )])
+}
+
+fn term_to_binary_2_badarg(term: &Term, opts: &Term) -> Exception {
+    Exception::error_3(
+        ascii_atom(b"badarg"),
+        proper_list_from_vec(vec![term.clone(), opts.clone()]),
+        erl_erts_errors_info_map(),
+    )
+}
+
 /// Extract a small integer from a term, if it is one.
 fn as_int(term: &Term) -> Option<i64> {
     match term.view() {
@@ -328,13 +355,13 @@ pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
 /// Compression uses real zlib deflate (flate2) when Level > 0.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 2, cost = 1)]
 pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
-    let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
+    let options = proper_list(&opts).ok_or_else(|| term_to_binary_2_badarg(&term, &opts))?;
     let mut parsed = T2bOptions::default();
     for opt in &options {
-        parse_t2b_option(opt, &mut parsed)?;
+        parse_t2b_option(opt, &mut parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
     }
-    check_t2b_option_combo(&parsed)?;
-    let bytes = encode_term(&term, &parsed)?;
+    check_t2b_option_combo(&parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
+    let bytes = encode_term(&term, &parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
     Ok(Term::binary(bytes))
 }
 
@@ -731,6 +758,41 @@ mod tests {
                 "bad option list accepted"
             );
         }
+    }
+
+    #[test]
+    fn term_to_binary_2_badarg_carries_erl_erts_error_info() {
+        let term = atom("foo");
+        let opts = atom("bar");
+        let expected_args = list(vec![term.clone(), opts.clone()]);
+        let expected_info = Term::map_from_pairs(vec![(atom("module"), atom("erl_erts_errors"))]);
+
+        let err = bif_term_to_binary_2_inner(term, opts)
+            .expect_err("bad second argument must raise badarg");
+
+        assert_eq!(err.value, atom("badarg"));
+        assert_eq!(err.top_frame_args.as_deref(), Some(&expected_args));
+        assert_eq!(err.top_frame_error_info.as_deref(), Some(&expected_info));
+    }
+
+    #[test]
+    fn term_to_binary_2_dispatch_badarg_carries_erl_erts_error_info() {
+        let table = crate::BifTable::new();
+        let bif = table
+            .lookup("erlang", "term_to_binary", 2)
+            .expect("term_to_binary/2 must be registered");
+        let term = atom("foo");
+        let opts = atom("bar");
+        let expected_args = list(vec![term.clone(), opts.clone()]);
+        let expected_info = Term::map_from_pairs(vec![(atom("module"), atom("erl_erts_errors"))]);
+
+        let err = table
+            .dispatch(bif, &[term, opts])
+            .expect_err("bad second argument must raise badarg");
+
+        assert_eq!(err.value, atom("badarg"));
+        assert_eq!(err.top_frame_args.as_deref(), Some(&expected_args));
+        assert_eq!(err.top_frame_error_info.as_deref(), Some(&expected_info));
     }
 
     #[test]
