@@ -767,6 +767,21 @@ pub fn socket_close(inner: &SocketInner) {
     // the resource table entry is removed by the caller.
 }
 
+/// Half-close a socket via the duplicated fd kept for socket options.
+///
+/// OTP: `prim_inet:shutdown/2` maps `read`, `write`, and `read_write` to the
+/// platform `shutdown(2)` operation. We keep the Tokio halves in place so
+/// later reads or writes observe the OS-level half-close result.
+pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io::Result<()> {
+    let result = socket2::SockRef::from(&*inner.socket_fd).shutdown(how);
+
+    if matches!(how, std::net::Shutdown::Read | std::net::Shutdown::Both) {
+        inner.shutdown.notify_one();
+    }
+
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Socket-option helpers via socket2
 // ---------------------------------------------------------------------------

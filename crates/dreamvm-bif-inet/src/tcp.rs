@@ -31,6 +31,7 @@
 //! - `gen_tcp:connect/3,4`: `lib/kernel/src/gen_tcp.erl:connect/3,4`
 //! - `gen_tcp:send/2`:      `lib/kernel/src/gen_tcp.erl:send/2`
 //! - `gen_tcp:recv/2,3`:    `lib/kernel/src/gen_tcp.erl:recv/2,3`
+//! - `gen_tcp:shutdown/2`:  `lib/kernel/src/gen_tcp.erl:shutdown/2`
 //! - `gen_tcp:close/1`:     `lib/kernel/src/gen_tcp.erl:close/1`
 //! - `inet:setopts/2`:      `lib/kernel/src/inet.erl:setopts/2`
 //! - `inet:getopts/2`:      `lib/kernel/src/inet.erl:getopts/2`
@@ -61,7 +62,7 @@ use crate::resource::{
     ListenerCell, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
     socket_close, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
     socket_local_addr, socket_peer_addr, socket_recv, socket_send, socket_set_keepalive,
-    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_socket_reader,
+    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1346,6 +1347,55 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
 
     // OTP always returns ok, even for unknown/already-closed handles.
     Ok(Term::atom(atom_ok()))
+}
+
+// gen_tcp:shutdown/2
+
+/// `gen_tcp:shutdown(Socket, How) -> ok | {error, Reason}`
+///
+/// Half-close a connected TCP socket. `How` accepts `read`, `write`, or
+/// `read_write`, matching `prim_inet:shutdown/2`.
+///
+/// OTP source:
+/// - `lib/kernel/src/gen_tcp.erl:shutdown/2`
+/// - `erts/preloaded/src/prim_inet.erl:shutdown/2`
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "shutdown", arity = 2, cost = 5)]
+pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+
+    let how = match how_term.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "read" => std::net::Shutdown::Read,
+        ReprView::Atom(a) if a.atom().as_str() == "write" => std::net::Shutdown::Write,
+        ReprView::Atom(a) if a.atom().as_str() == "read_write" => std::net::Shutdown::Both,
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+
+    let key = rref.as_ptr() as usize;
+
+    if listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .contains_key(&key)
+    {
+        return Ok(error_tuple(Term::atom(atom_enotconn())));
+    }
+
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => return Ok(error_tuple(Term::atom(atom_closed()))),
+    };
+
+    let inner = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+
+    match socket_shutdown(&inner, how) {
+        Ok(()) => Ok(Term::atom(atom_ok())),
+        Err(_) => Ok(error_tuple(Term::atom(atom_closed()))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5546,6 +5596,98 @@ mod tests {
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "gen_tcp:close/1 must return the bare atom ok (not a tuple), got {result:?}"
         );
+    }
+
+    /// `gen_tcp:shutdown/2` returns the bare atom `ok` for a live socket.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:shutdown(S, write) -> ok`
+    /// OTP source: `lib/kernel/src/gen_tcp.erl` `shutdown/2` ->
+    ///   `prim_inet:shutdown(S, write)`.
+    #[test]
+    fn shape_shutdown_returns_bare_ok_atom() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let server_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&server_result);
+
+        let result = bif_shutdown_2_inner(client_rref.clone(), atom_term("write"))
+            .expect("shutdown/2 must not raise");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "gen_tcp:shutdown/2 must return the bare atom ok, got {result:?}"
+        );
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `gen_tcp:shutdown/2` on a listening socket returns `{error, enotconn}`.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:shutdown(L, write) -> {error,enotconn}`.
+    #[test]
+    fn shutdown_listener_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        let result = bif_shutdown_2_inner(lrref.clone(), atom_term("write"))
+            .expect("shutdown/2 on listener returns an error tuple");
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                    "first element must be error, got {result:?}"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "enotconn"),
+                    "listener shutdown reason must be enotconn, got {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, enotconn}}, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// Invalid shutdown mode matches no OTP `prim_inet:shutdown/2` clause.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:shutdown(S, bogus)` raises
+    /// `error:function_clause`.
+    #[test]
+    fn shutdown_invalid_how_raises_function_clause() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let server_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&server_result);
+
+        let err = bif_shutdown_2_inner(client_rref.clone(), atom_term("bogus"))
+            .expect_err("invalid shutdown mode raises function_clause");
+        assert_eq!(
+            err.value,
+            atom_term("function_clause"),
+            "invalid shutdown mode must raise error:function_clause"
+        );
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
     }
 
     /// `gen_tcp:send/2` returns the bare atom `ok`, not `{ok, N}`.

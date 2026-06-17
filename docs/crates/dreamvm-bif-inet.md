@@ -35,6 +35,7 @@ BIF list:
 - `gen_tcp:connect/3,4` -- outbound TCP connect.
 - `gen_tcp:send/2` -- send bytes on a connected socket.
 - `gen_tcp:recv/2,3` -- receive bytes from a connected socket.
+- `gen_tcp:shutdown/2`, half-close read, write, or both directions.
 - `gen_tcp:close/1` -- close a socket.
 - `gen_tcp:controlling_process/2` -- transfer the controlling process (records
   the new owner pid on the socket; see the A6 follow-up section).
@@ -496,6 +497,7 @@ independent, both start at 0), and `async_accept_delivery_carries_per_listener_r
 | `gen_tcp:connect/3,4` | `{ok, #Port} \| {error, Reason}` | `{ok, Resource} \| {error, Reason}` | correct |
 | `gen_tcp:send/2` | `ok` (bare atom) | `ok` | correct |
 | `gen_tcp:recv/2,3` | `{ok, Binary} \| {error, Reason}` | `{ok, Binary} \| {error, Reason}` | correct |
+| `gen_tcp:shutdown/2` | `ok \| {error, Reason}` | `ok \| {error, Reason}` | correct |
 | `gen_tcp:close/1` | `ok` (bare atom) | `ok` | correct |
 | `inet:setopts/2` | `ok \| {error, einval}` | `ok \| {error, einval}` | correct |
 | `inet:getopts/2` | `{ok, [{Name,Val},...]} \| {error, Reason}` | same | correct |

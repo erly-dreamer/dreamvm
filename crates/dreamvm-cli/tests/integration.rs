@@ -2925,6 +2925,86 @@ fn dream_elixir_file_touch_creates_file() {
 
 #[cfg(unix)]
 #[test]
+fn dream_mix_compile_fresh_project_succeeds() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
+        eprintln!(
+            "skip: dream_mix_compile_fresh_project_succeeds requires mise OTP 29.0.1 \
+             and Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+    let real_mix = elixir_root.join("bin/mix");
+    if !real_mix.is_file() {
+        eprintln!(
+            "skip: pinned Mix frontend missing at {}",
+            real_mix.display()
+        );
+        return;
+    }
+
+    let tmp = tempfile::TempDir::new().expect("create Mix compile tempdir");
+    let project_dir = tmp.path().join("sample");
+
+    let mut mix_new = std::process::Command::new(&real_mix);
+    mix_new.arg("new").arg(project_dir.as_os_str());
+    let mix_new = command_output_with_timeout(
+        mix_new,
+        std::time::Duration::from_secs(30),
+        "C BEAM mix new sample",
+    );
+    assert!(
+        mix_new.status.success(),
+        "system mix new must succeed\nstdout:\n{}\nstderr:\n{}",
+        mix_new.stdout,
+        mix_new.stderr
+    );
+
+    let mix_exs = project_dir.join("mix.exs");
+    let contents = std::fs::read_to_string(&mix_exs).expect("read generated mix.exs");
+    let contents = contents.replace("elixir: \"~> 1.20\"", "elixir: \">= 1.20.0-rc.0\"");
+    std::fs::write(&mix_exs, contents).expect("write generated mix.exs");
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream
+        .arg("mix")
+        .arg("compile")
+        .current_dir(&project_dir)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(60),
+        "DREAM mix compile fresh project",
+    );
+
+    assert!(
+        dream.status.success(),
+        "DREAM mix compile must exit 0\nstdout:\n{}\nstderr:\n{}",
+        dream.stdout,
+        dream.stderr
+    );
+    assert!(
+        dream.stdout.contains("Compiling 1 file (.ex)"),
+        "DREAM mix compile must compile the fresh project\nstdout:\n{}",
+        dream.stdout
+    );
+    assert!(
+        dream.stdout.contains("Generated sample app"),
+        "DREAM mix compile must generate the app file\nstdout:\n{}",
+        dream.stdout
+    );
+    assert_eq!(dream.stderr, "");
+    assert!(
+        project_dir
+            .join("_build/dev/lib/sample/ebin/Elixir.Sample.beam")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn dream_iex_version_exits_and_prints_banner() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(

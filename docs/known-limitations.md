@@ -276,12 +276,13 @@ here for completeness.
 ## Packaging / tooling
 
 **MISSING: `mix test` against DREAM.**
-Current probe (2026-06-17): `File.touch/1` and direct
-`mix compile.elixir` are green, but `mix compile` fails under
-`mix compile.all` after compiling the first `.ex` file with
-`FunctionClauseError` in `Mix.Task.run_task/5`. The older expected
-blockers remain behind that point: `apply_fun` trap+resume for ExUnit
-async tests, `telemetry` for instrumented test assertions, and
+Current probe (2026-06-17): `File.touch/1`, direct
+`mix compile.elixir`, and a fresh `mix compile` project are green. A
+fresh `mix test` project compiles the app and starts ExUnit, then test
+compilation fails at `doctest Sample` because module `Sample` is not
+loaded or found; ExUnit then reports `ExUnit.Server` shutdown. The older
+expected blockers may still remain downstream: `apply_fun` trap+resume
+for ExUnit async tests, `telemetry` for instrumented test assertions, and
 `code:load_binary/3` for `meck`-based mocking.
 Workaround: run unit tests in C BEAM; use DREAM for integration and
 acceptance workloads where the blockers don't apply.

@@ -17,7 +17,7 @@ use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
     bif_peername_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
-    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
+    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_udp_close_1_shim,
@@ -118,6 +118,7 @@ pub struct BifEntry {
 /// - `gen_tcp:connect/3,4` -- outbound connect (4-arg form adds a timeout).
 /// - `gen_tcp:send/2`     -- send iodata.
 /// - `gen_tcp:recv/2,3`   -- receive bytes (3-arg form adds a timeout).
+/// - `gen_tcp:shutdown/2`, half-close read, write, or both directions.
 /// - `gen_tcp:close/1`    -- close socket or listener.
 /// - `gen_tcp:controlling_process/2` -- record the new controlling pid on the
 ///   socket (active-message re-target half; see scope-doc caller-pid deferral).
@@ -202,6 +203,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_close_1_shim,
+    },
+    BifEntry {
+        module: "gen_tcp",
+        function: "shutdown",
+        arity: 2,
+        cost: 5,
+        func: bif_shutdown_2_shim,
     },
     BifEntry {
         module: "gen_tcp",
