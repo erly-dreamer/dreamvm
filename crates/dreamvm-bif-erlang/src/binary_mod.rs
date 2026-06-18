@@ -393,23 +393,30 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool), Exception> {
 /// `binary:match(Subject, Pattern) -> {Start, Length} | nomatch`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 2, cost = 1)]
 pub fn bif_binary_match_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
-    match_inner(&subject, &pattern)
+    match_inner(&subject, &pattern, &Term::nil())
 }
 
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
-pub fn bif_binary_match_3(subject: Term, pattern: Term, _options: Term) -> Result<Term, Exception> {
-    match_inner(&subject, &pattern)
+pub fn bif_binary_match_3(subject: Term, pattern: Term, options: Term) -> Result<Term, Exception> {
+    match_inner(&subject, &pattern, &options)
 }
 
-fn match_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
+fn match_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    match find_matches(&bytes, &arg, false).first() {
-        Some(&(s, l)) => Ok(Term::tuple(vec![Term::int(s as i64), Term::int(l as i64)])),
+    let (lo, hi) = match parse_match_scope(options)? {
+        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
+        None => (0, bytes.len()),
+    };
+    match find_matches(&bytes[lo..hi], &arg, false).first() {
+        Some(&(s, l)) => Ok(Term::tuple(vec![
+            Term::int((s + lo) as i64),
+            Term::int(l as i64),
+        ])),
         None => Ok(atom_named("nomatch")),
     }
 }
@@ -421,30 +428,70 @@ fn match_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
 /// `binary:matches(Subject, Pattern) -> [{Start, Length}]`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 2, cost = 1)]
 pub fn bif_binary_matches_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
-    matches_inner(&subject, &pattern)
+    matches_inner(&subject, &pattern, &Term::nil())
 }
 
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 3, cost = 1)]
 pub fn bif_binary_matches_3(
     subject: Term,
     pattern: Term,
-    _options: Term,
+    options: Term,
 ) -> Result<Term, Exception> {
-    matches_inner(&subject, &pattern)
+    matches_inner(&subject, &pattern, &options)
 }
 
-fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
+fn matches_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    let items: Vec<Term> = find_matches(&bytes, &arg, true)
+    let (lo, hi) = match parse_match_scope(options)? {
+        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
+        None => (0, bytes.len()),
+    };
+    let items: Vec<Term> = find_matches(&bytes[lo..hi], &arg, true)
         .into_iter()
-        .map(|(s, l)| Term::tuple(vec![Term::int(s as i64), Term::int(l as i64)]))
+        .map(|(s, l)| Term::tuple(vec![Term::int((s + lo) as i64), Term::int(l as i64)]))
         .collect();
     Ok(build_list(items))
+}
+
+/// Parse the option list for `binary:match`/`matches`: only `{scope, {Pos,
+/// Len}}` is accepted (any other option is `badarg`). Returns the raw
+/// `{Pos, Len}` for [`resolve_scope`].
+fn parse_match_scope(options: &Term) -> Result<Option<(i64, i64)>, Exception> {
+    let mut scope = None;
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(scope),
+            ReprOwned::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Tuple(elems)
+                        if elems.len() == 2
+                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
+                    {
+                        let ReprView::Tuple(sc) = elems[1].view() else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        if sc.len() != 2 {
+                            return Err(Exception::badarg_no_interner());
+                        }
+                        let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
+                        else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        scope = Some((pos, len));
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
