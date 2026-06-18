@@ -397,6 +397,24 @@ remaining work items.
 
 ## Process model + signals
 
+- **`spawn/3` (MFA form) from the `erl_eval` / `-eval` / shell path: the
+  spawned process never runs.** `dream erl -noshell -eval 'spawn(sp3, relay,
+  [self(), hi]), receive M -> M end'` hangs: the MFA-spawned process is created
+  but never executes its entry (a `spawn(erlang, display, [x])` from `-eval`
+  prints nothing). This is SPECIFIC to spawn-with-an-MFA dispatched through the
+  interpreter's `apply/3` interceptor (how erl_eval lowers a call). Proven NOT
+  a general spawn bug: (a) the identical `spawn(sp3, relay, [self(), hi])` in a
+  COMPILED module (`sp3:go()`) works and receives `hi`; (b) `spawn/1` of a fun
+  from `-eval` works (`spawn(fun () -> Self ! pong end)` -> `pong` received,
+  after the `erlang:'!'/2` fix). So the gap is the `spawn/{1,2,3,4}` MFA family
+  reaching the run queue / being scheduled when invoked via `try_intercept_apply3`
+  rather than `op_call_ext` / the compiled spawn path. `bif_spawn` ->
+  `spawn_mfa` creates the process record directly (no special `BifReturn`), so
+  the likely culprit is a post-spawn run-queue enqueue / spawn-intent drain that
+  the compiled path performs but the `apply/3` BIF-return path does not. Narrow
+  (shell/`-eval` MFA-spawn only; compiled apps and fun-spawn unaffected) but a
+  real drop-in/shell functional gap. Found 2026-06-18 alongside the
+  `erlang:'!'/2` fix.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live
