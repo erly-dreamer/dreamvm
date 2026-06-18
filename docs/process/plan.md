@@ -280,12 +280,17 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u IEx prompt path.** `InitArgs` now preserves command-line flag
-occurrences in source order for `init:get_arguments/0`, while keeping the map
-lookup shape for `init:get_argument/1`. OTP `user_sup:check_flags/3` depends
-on that order, so explicit `-user elixir` is now visible after `-noshell` in
-the IEx launcher. `dream iex --version` and
-`printf ':init.stop()\n' | dream iex` now exit successfully.
+**CB-4u `erl -eval` optional terminator.** A period-less `-eval` expression
+(`erl -noshell -eval 'io:format("ok~n"), halt(0)'`, no trailing `.`) crashed
+DREAM with `*** Incomplete form (missing .<cr>?)` while C BEAM ran it and
+exited 0. DREAM dispatches `-eval` through `erl_eval:eval_str/1`, which
+requires a complete form; OTP's `init:start_it({eval,Bin})` appends a `dot`
+token when the scanned stream lacks one. The shim now mirrors that: it appends
+a `.` terminator when the trimmed expression does not already end in one (then
+the trailing newline the scanner needs). Differential test
+`dream_erl_eval_without_trailing_period_matches_c_beam` pins it; the existing
+period-terminated, string-literal, halt, and badarg-frame eval tests stay
+green.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

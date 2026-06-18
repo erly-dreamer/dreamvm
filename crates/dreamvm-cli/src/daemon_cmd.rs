@@ -3253,15 +3253,30 @@ fn run_erl_shim_inner(
                 // one expression; the parser has already done this for us via
                 // the vm_args/erl_flags parse above, so each entry here carries
                 // the full expression for one -eval flag).
-                // `erl_eval:eval_str/1` uses `erl_scan:tokens/3` internally,
-                // which requires the form to end with `.<whitespace>`. OTP's
-                // `init.erl::start_it({eval, Bin})` uses `erl_scan:string/1`
-                // which is more permissive (it appends a dot if none is found).
-                // To bridge the gap, ensure the expression ends with a newline
-                // so `erl_scan:tokens` can complete the form scan cleanly.
-                // A trailing '\n' is always safe: if the expression already ends
-                // with `. ` or `.\n`, the extra newline is all-white and ignored.
+                //
+                // The trailing terminator is OPTIONAL in OTP: a period-less
+                // `-eval 'io:format("ok~n"), halt(0)'` runs and exits 0.
+                // `init.erl::start_it({eval, Bin})` scans the expression and,
+                // when the token stream does not already end in a `dot` token,
+                // appends one (`[{dot,_}|_] -> Ts; TsR -> reverse([{dot,..}|TsR])`)
+                // before `erl_parse:parse_exprs`. `erl_eval:eval_str/1` does NOT
+                // do this -- it requires the form to already terminate in a dot
+                // and otherwise raises `*** Incomplete form (missing .<cr>?)`.
+                // Bridge the gap exactly the way OTP does: append a `.`
+                // terminator when the expression does not already end in one.
+                // Trim trailing whitespace first so an already-terminated
+                // `expr. ` is not turned into `expr. .` (two dot tokens, which
+                // `parse_exprs` rejects); for a real expression a trimmed string
+                // ending in `.` is always the end-of-form dot token.
+                //
+                // The dot must be followed by whitespace (or EOF) for the
+                // scanner to close the form, so a trailing newline is appended
+                // after it -- harmless when the expression already ended in
+                // `. ` / `.\n`.
                 let mut expr = raw_args.join(" ");
+                if !expr.trim_end().ends_with('.') {
+                    expr.push('.');
+                }
                 if !expr.ends_with('\n') {
                     expr.push('\n');
                 }

@@ -2795,6 +2795,76 @@ fn dream_erl_eval_preserves_string_literals() {
     assert_eq!(dream.stdout, "ok\n");
 }
 
+/// `-eval Expr` must accept an expression sequence with NO trailing period,
+/// matching OTP. `erl -noshell -eval 'io:format("ok~n"), halt(0)'` (note: no
+/// `.` after `halt(0)`) prints `ok` and exits 0 on C BEAM.
+///
+/// OTP's `init:start_it({eval,Bin})` scans the expression and appends a `dot`
+/// token when the token stream does not already end in one (init.erl
+/// `start_it/1`), so a complete-form terminator is optional. DREAM dispatched
+/// `-eval` straight through `erl_eval:eval_str/1`, which requires the form to
+/// already terminate in a dot and otherwise raises `*** Incomplete form
+/// (missing .<cr>?)`. This pins the OTP-faithful optional-terminator contract.
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_without_trailing_period_matches_c_beam() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_without_trailing_period_matches_c_beam requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // No `.` after `halt(0)`: a period-less expression sequence.
+    let expr = r#"io:format("ok~n"), halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl period-less eval",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl period-less eval",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "ok\n",
+        "C BEAM oracle for the period-less expr should print `ok`"
+    );
+    assert_eq!(
+        dream.status.code(),
+        c_erl.status.code(),
+        "exit code differs from C BEAM. DREAM stderr:\n{}",
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "period-less `-eval` must evaluate (no `*** Incomplete form`). \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
 /// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
 #[cfg(unix)]
