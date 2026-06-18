@@ -2841,19 +2841,23 @@ pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
 /// checks whether the name was previously interned (by any module or BIF).
 /// If not, it raises `badarg`. This guards against atom exhaustion attacks.
 ///
-/// ## DREAM semantics (additive extension)
+/// ## DREAM semantics -- KNOWN BEAM-compat divergence (not additive)
 ///
-/// DREAM has no single global atom table with an "existing" predicate.
-/// Atoms in DREAM are `erly_symbols::Atom` values (Arc-interned strings),
-/// created on demand everywhere; there is no way to check "was this string
-/// previously seen as an atom?".
+/// DREAM has no single authoritative atom registry to answer "was this string
+/// previously seen as an atom?". Atoms are `erly_symbols::Atom` values (bare
+/// `Arc<str>`, no global table, no atom GC); the per-scheduler
+/// `dreamvm-atom-table`s are not authoritative (atoms exist as terms via
+/// throwaway-table interning + content-based `AtomIndex` equality). So this
+/// BIF succeeds for every valid charlist input and never raises `badarg`.
 ///
-/// DREAM's implementation succeeds for every valid charlist input -- it does
-/// not raise `badarg` for atoms that OTP might consider "not existing". This
-/// is an additive extension: DREAM is strictly more permissive. Code that
-/// relies on `list_to_existing_atom` failing for unknown atoms (e.g. to
-/// validate user input) will behave differently under DREAM, but that usage
-/// pattern is an anti-pattern in production OTP code.
+/// This IS a real divergence on pure-BEAM input -- C BEAM raises
+/// `error:badarg` for an absent atom. It is NOT an additive extension:
+/// `list_to_existing_atom` is the idiomatic safe converter for untrusted
+/// strings (the reason it exists vs `list_to_atom`), so code that catches the
+/// `badarg` is correct OTP, not an anti-pattern. A faithful fix needs a
+/// node-global observed-atom registry -- identity-architecture territory
+/// (`erly-symbols`, ADR 0004), erly-first. See `docs/process/backlog.md`
+/// "BEAM-compat divergences (v0.6-IN)".
 ///
 /// The primary boot-path caller is `proc_lib:dict_find_info/3`, which strips
 /// the leading `$` from a process dictionary key atom name (e.g.
@@ -5242,13 +5246,14 @@ pub fn bif_binary_to_atom_1(binary: Term) -> Result<Term, Exception> {
 
 /// `erlang:binary_to_existing_atom(Binary, Encoding) -> atom()`.
 ///
-/// Same as `binary_to_atom/2` except raises `error:badarg` if the atom does
-/// not already exist in the atom table. DREAM uses a global symbol table
-/// (`erly-symbols`) where atoms are never garbage-collected; the "exists"
-/// check would require tracking which atoms have been observed. For now,
-/// this BIF delegates to `binary_to_atom/2` (atoms are always creatable).
-/// Documented in `backlog.md` *Known bugs (latent)* if the divergence
-/// surfaces.
+/// Same as `binary_to_atom/2` except OTP raises `error:badarg` if the atom
+/// does not already exist. KNOWN BEAM-compat divergence: DREAM has no
+/// authoritative atom registry to check existence (`erly_symbols::Atom` is
+/// bare `Arc<str>`, no global table), so this BIF delegates to
+/// `binary_to_atom/2` and never raises for an absent atom. A faithful fix is
+/// identity-architecture territory (`erly-symbols`, ADR 0004), erly-first.
+/// See the `list_to_existing_atom/1` doc above and `docs/process/backlog.md`
+/// "BEAM-compat divergences (v0.6-IN)".
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",

@@ -1371,6 +1371,30 @@ direction already settled.
   unblocker is in place; what remains is adding a `halt` flush-drain
   pre-check to the external-fun arm (mirror `try_arm_halt_via_apply`).
   Unusual path; low priority.
+- **`list_to_existing_atom/1` + `binary_to_existing_atom/{1,2}` never
+  raise `badarg` for absent atoms.** Both BIFs
+  (`dreamvm-bif-erlang/src/stdlib.rs`) delegate to the always-create path,
+  so `list_to_existing_atom("never_seen")` returns the atom where C BEAM
+  raises `error:badarg` (byte-confirmed against OTP 29.0.1). This is a
+  REAL BEAM-compat divergence on pure-BEAM input, NOT an additive
+  extension: `*_existing_atom` is the idiomatic safe way to convert
+  untrusted strings to atoms (the whole reason it exists vs
+  `list_to_atom`), so `try ... catch error:badarg -> reject end` is
+  correct OTP code, not an anti-pattern -- the in-code doc framing
+  ("additive extension / anti-pattern") is wrong and should be corrected
+  to point here. **Why it is not a quick fix:** a faithful "exists"
+  predicate needs a single authoritative registry of every atom the node
+  has ever observed (loaded module atoms + runtime `list_to_atom` +
+  dist-received + register/whereis). DREAM has none: `erly_symbols::Atom`
+  is bare `Arc<str>` with no global table (deliberate -- cheap clone, no
+  atom GC), and the per-scheduler `dreamvm-atom-table`s are not
+  authoritative (atoms exist as terms via throwaway-table interning +
+  content-based `AtomIndex` equality, so `by_name` on any one table gives
+  false `badarg`s). A fix is identity-architecture territory
+  (`erly-symbols`, ADR 0004 -- DREAM wraps, does not fork) and would add a
+  node-global observed-atom set that every atom-creation path feeds.
+  Erly-first. Low frequency in practice (most calls target atoms that do
+  exist), but a strict compat item.
 - **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
   thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
   should be gated on shell mode.
