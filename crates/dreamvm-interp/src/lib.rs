@@ -10700,20 +10700,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // it is not found by `static_bif_ref`. Without this check, `apply(ets,
         // insert, [...])` falls through to autoload (fails: no `ets.beam` on
         // disk) and returns `undef`. Checked BEFORE the autoload signal.
-        let ets_bif_ref = if static_bif_ref.is_none() && process_bif_ref.is_none() {
-            self.proc_ctx.as_ref().and_then(|ctx| {
-                ctx.ets_bif_table
-                    .and_then(|t| t.lookup(&target_fun_name, eff_arity))
-                    .map(|idx| (idx, false))
-                    .or_else(|| {
-                        ctx.ets_ho_bif_table
-                            .and_then(|t| t.lookup(&target_fun_name, eff_arity))
-                            .map(|idx| (idx, true))
-                    })
-            })
-        } else {
-            None
-        };
+        // ETS BIF table dispatch only applies to the `ets` module.
+        // `EtsBifTable::lookup` keys on `(function, arity)` and its contract
+        // REQUIRES callers to confirm `module == "ets"` first. Without that
+        // guard, `apply(lists, foldl, [Fun, Acc, List])` -- how `erl_eval`
+        // lowers a remote call in the shell / `-eval` path -- collides with
+        // `ets:foldl/3` (and any other module fn sharing an ETS BIF's name +
+        // arity) and is mis-dispatched into the ETS table, which panics. The
+        // HO ETS BIFs (`foldl/3`, `foldr/3`) are intentionally NOT routed on
+        // the `apply/3` path: they require the fold-fun re-entry machinery the
+        // `op_call_ext` ETS branch provides, and via `apply/3` they instead
+        // fall through to autoload from `ets.beam` (pure-Erlang, BEAM-correct).
+        let ets_bif_ref =
+            if target_mod_name == "ets" && static_bif_ref.is_none() && process_bif_ref.is_none() {
+                self.proc_ctx.as_ref().and_then(|ctx| {
+                    ctx.ets_bif_table
+                        .and_then(|t| t.lookup(&target_fun_name, eff_arity))
+                        .map(|idx| (idx, false))
+                })
+            } else {
+                None
+            };
         // `erlang:halt` flush-drain must win over its static BIF body on the
         // `apply/3` path (erl_eval routes shell calls through apply); see
         // `try_arm_halt_via_apply`. Unlike the runtime-state intercepts

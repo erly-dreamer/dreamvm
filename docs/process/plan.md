@@ -280,17 +280,21 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u `erl -eval` optional terminator.** A period-less `-eval` expression
-(`erl -noshell -eval 'io:format("ok~n"), halt(0)'`, no trailing `.`) crashed
-DREAM with `*** Incomplete form (missing .<cr>?)` while C BEAM ran it and
-exited 0. DREAM dispatches `-eval` through `erl_eval:eval_str/1`, which
-requires a complete form; OTP's `init:start_it({eval,Bin})` appends a `dot`
-token when the scanned stream lacks one. The shim now mirrors that: it appends
-a `.` terminator when the trimmed expression does not already end in one (then
-the trailing newline the scanner needs). Differential test
-`dream_erl_eval_without_trailing_period_matches_c_beam` pins it; the existing
-period-terminated, string-literal, halt, and badarg-frame eval tests stay
-green.
+**`apply/3` ETS-BIF module-guard (VM-panic / BEAM-compat fix).** A
+function whose name+arity collides with an ETS BIF, evaluated via the
+shell / `-eval` path, was mis-dispatched into the ETS table and panicked
+the VM. `erl_eval` lowers a remote call `lists:foldl(Fun,Acc,List)` to
+`apply(lists, foldl, [...])`; `try_intercept_apply3` looked up the ETS BIF
+table by `(function, arity)` WITHOUT the `module == "ets"` guard the
+`EtsBifTable::lookup` contract requires, so `foldl/3` collided with
+`ets:foldl/3` (HO registry) and the dispatch -- ignoring `is_ho` -- fed the
+HO index into the non-HO table as `ets:new` (`shim_new_2` asserts 2 args,
+got 3 -> panic). Added the `module == "ets"` guard and dropped the
+unhandled HO `.or_else` arm so HO ETS BIFs (`foldl/3`, `foldr/3`) via
+`apply/3` fall through to autoload from `ets.beam` (BEAM-correct; the
+`op_call_ext` path keeps the native HO route). Differential test
+`dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif` pins
+`lists:foldl`/`foldr` (and the no-panic contract) against C BEAM.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

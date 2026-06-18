@@ -2865,6 +2865,80 @@ fn dream_erl_eval_without_trailing_period_matches_c_beam() {
     );
 }
 
+/// `lists:foldl/3` (and any module fn whose name+arity collides with an ETS
+/// BIF) evaluated via the shell / `-eval` path must NOT be mis-dispatched into
+/// the ETS table. `erl_eval` lowers `lists:foldl(Fun, Acc, List)` to
+/// `apply(lists, foldl, [Fun, Acc, List])`; the `apply/3` interceptor looked up
+/// the ETS BIF table by `(function, arity)` WITHOUT first confirming the module
+/// was `ets`, so `foldl/3` collided with `ets:foldl/3` (HO registry) and was
+/// dispatched through the non-HO ETS table as `ets:new` -- a VM panic
+/// (`shim_new_2` asserts 2 args, got 3). This pins the OTP result and, more
+/// importantly, that the VM does not crash.
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // foldl AND foldr both collide with the ETS HO BIFs of the same name/arity.
+    let expr = r#"io:format("~p ~p~n", [lists:foldl(fun(X,A)->X+A end,0,lists:seq(1,10)), lists:foldr(fun(X,A)->[X|A] end,[],[1,2,3])]), halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl foldl/ets collision",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl foldl/ets collision",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "55 [1,2,3]\n",
+        "C BEAM oracle for the foldl/foldr expr"
+    );
+    assert!(
+        !dream.stderr.contains("PANIC"),
+        "lists:foldl via apply/3 must not panic the VM. DREAM stderr:\n{}",
+        dream.stderr
+    );
+    assert_eq!(
+        dream.status.code(),
+        c_erl.status.code(),
+        "exit code differs from C BEAM. DREAM stderr:\n{}",
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "lists:foldl/foldr via apply/3 must match C BEAM, not the ETS table. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
 /// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
 #[cfg(unix)]
