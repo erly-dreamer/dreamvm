@@ -1443,9 +1443,16 @@ fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
         status.success(),
         "erl +B -noshell must exit 0 on SIGTERM, got {status:?}.\nstdout: {stdout}"
     );
+    // OTP-faithful contract: a compat-tool launcher (`erl`/`escript`/...) is a
+    // QUIET_LAUNCHER -- its stdout belongs to the program, so the daemon's
+    // `dreamvm daemon: ...` progress/shutdown notes must NOT leak there (OTP's
+    // own `erl` emits none of them). The clean exit-0 above already proves the
+    // orderly shutdown; this asserts the boot did not pollute stdout. (The
+    // notes remain recoverable on the operator's terms via `DREAM_LOG=info`.)
     assert!(
-        stdout.contains("shutdown complete"),
-        "expected orderly shutdown banner in stdout.\nstdout: {stdout}"
+        !stdout.contains("dreamvm daemon"),
+        "erl +B -noshell stdout must carry no daemon chatter (OTP-faithful \
+         quiet launcher).\nstdout: {stdout}"
     );
 }
 
@@ -3000,6 +3007,55 @@ fn dream_elixir_e_preserves_string_literals() {
         strip_encoding_warning(&c_elixir.stderr)
     );
     assert_eq!(dream.stdout, "ok\n");
+}
+
+/// A compat-tool launcher (`elixir`/`iex`/`mix`/`escript`) must keep stdout
+/// pristine BY DEFAULT -- without a `DREAM_LOG` override. `dream elixir -e
+/// 'IO.puts(:ok)'` must print exactly `ok\n` on stdout, never the daemon's
+/// `INFO dreamvm_cli::daemon_cmd: ...` boot lines.
+///
+/// Regression: the daemon's operator notes demote to `tracing::info!` in
+/// launcher mode (`QUIET_LAUNCHER`), but the default tracing level was raised
+/// to `warn` ONLY for the interactive shell (`args.shell`); launchers fell
+/// through to the config default (`info`), so the demoted notes were emitted
+/// -- onto stdout, the program's output contract. The other elixir `-e` tests
+/// set `DREAM_LOG=warn`, which masked this; this test deliberately does NOT.
+#[cfg(unix)]
+#[test]
+fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
+        eprintln!(
+            "skip: dream_elixir_launcher_keeps_stdout_clean_without_dream_log requires \
+             mise OTP 29.0.1 and Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    // Deliberately NO `DREAM_LOG` env: this pins the default launcher contract.
+    dream
+        .args(["elixir", "-e", "IO.puts(:ok)"])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env_remove("DREAM_LOG");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(45),
+        "DREAM elixir default-launcher stdout cleanliness",
+    );
+
+    assert_eq!(
+        dream.stdout, "ok\n",
+        "default `dream elixir -e` stdout must be exactly the program output, \
+         with no daemon log lines. Got stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+    assert!(
+        !dream.stdout.contains("dreamvm_cli::daemon_cmd"),
+        "daemon tracing lines must never reach a launcher's stdout. stdout:\n{}",
+        dream.stdout
+    );
 }
 
 #[cfg(unix)]

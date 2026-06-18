@@ -850,7 +850,18 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         } else {
             dreamvm_logging::Format::Text
         };
-        let default_directive = if args.shell {
+        // Quiet contexts -- the interactive shell AND the OTP-tool launchers
+        // (`escript`/`erlc`/`elixir`/`iex`/`mix`) -- default to `warn`, not the
+        // config level (`info`/`notice`). In these contexts the daemon's
+        // operator notes are routed through `tracing::info!` (`daemon_note!`
+        // demotion via `notes_quiet()`); leaving the default at `info` would
+        // emit them, and the launcher fmt layer writes to the process stdout
+        // the program owns. OTP's `erl`/`elixir` print none of those lines.
+        // `notes_quiet()` is the exact predicate (`SHELL_MODE` set above |
+        // `QUIET_LAUNCHER` set by `run_as_erl_tool`); keying only on
+        // `args.shell` missed every launcher. `DREAM_LOG=info` still recovers
+        // the stream (`build_filter` checks the env before this default).
+        let default_directive = if notes_quiet() {
             "warn"
         } else {
             &config.logging.level

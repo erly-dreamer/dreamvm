@@ -870,6 +870,20 @@ Items the design deliberately does NOT own (kept here):
   lock-free topology has no OTP-shaped locks to count). Verification
   probes already exist (`dbg_tracer_probe`, `recon_probe`,
   `tprof_probe`, `observer_cli_bif_surface`).
+- **DREAM tracing layer writes to stdout, not stderr (latent drop-in wart).**
+  `dreamvm-logging::subscriber` defaults the fmt-layer writer to
+  `std::io::stdout` when no `DREAM_LOG_FILE` target is resolved
+  (`subscriber.rs` `None => BoxMakeWriter::new(std::io::stdout)`). OTP writes
+  all VM/error logs to stderr; stdout is the program's output contract. The
+  default-quiet launcher fix (quiet launchers default to `warn`) keeps the
+  noise off stdout in the common case, but the moment an operator recovers the
+  stream with `DREAM_LOG=info`/`warn` during an `elixir`/`escript`/`mix` run,
+  the recovered lines land on the program's stdout and corrupt captured output.
+  The robust fix is to default the writer to **stderr** (the file-target and
+  JSON arms already exist). Deferred only because it touches a foundational
+  crate consumed workspace-wide (the daemon's own `println!` operator notes are
+  separate and stay on stdout where the integration tests scrape them); validate
+  the test surface before flipping. See `docs/process/design-review-2026-06-15.md`.
 - **SASL error reports + legacy `error_logger` shape.** Routes
   through OTP's gen_event mechanism; full path needs Chain A
   kernel boot (event manager). Not a BIF surface gap.

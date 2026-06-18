@@ -712,11 +712,14 @@ fn erl_symlink_bare_invocation_opens_shell() {
 ///
 /// ## What this asserts
 ///
-/// 1. CB-0 -- the combined output contains `.boot script complete`: the
-///    resolver found the named boot file and the `BootExecutor` walked all 21
-///    instructions (prim_load + kernelProcess + apply), including starting
-///    `code_server` / `kernel_sup`, without wedging. Two faithful fixes made
-///    this reachable:
+/// 1. CB-0 -- the resolver found the named boot file and the `BootExecutor`
+///    walked all 21 instructions (prim_load + kernelProcess + apply), including
+///    starting `code_server` / `kernel_sup`, without wedging. This is proven by
+///    the CB-1 outcome below (a `.beam` cannot be produced unless the named
+///    boot resolved and ran to completion), NOT by grepping for the
+///    `.boot script complete` daemon note -- `erlc` is a QUIET_LAUNCHER, so
+///    that note is suppressed by default the same way OTP's `erlc` emits none.
+///    Two faithful fixes made this reachable:
 ///      - the boot driver treats a kernelProcess returning `ignore` as a
 ///        benign skip (OTP `init.erl::new_kernelpid/3` matches `{_Name,ignore}`;
 ///        `heart:start/0` returns `ignore` when `-heart` is unset);
@@ -787,16 +790,14 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // CB-0 proof: the named boot resolved and the boot script ran to the end.
-    assert!(
-        combined.contains(".boot script complete"),
-        "expected the no_dot_erlang boot script to complete (CB-0); got:\n{combined}"
-    );
-
-    // CB-1 proof: the compile actually ran. Assert the outcome -- exit 0 and a
-    // `.beam` next to the source -- rather than grepping the log stream for an
-    // `erl_compile` substring (which is incidental, log-level-dependent output
-    // and made this test flaky in isolation while green under --workspace).
+    // CB-0 + CB-1 proof: the named boot resolved, the boot script ran to the
+    // end, and the compile actually ran -- proven by the OUTCOME (exit 0 and a
+    // `.beam` next to the source), NOT by grepping the daemon log stream. The
+    // old `.boot script complete` grep is incidental, log-level-dependent
+    // output: `erlc` is a QUIET_LAUNCHER (stdout/stderr belong to the program,
+    // OTP's own `erlc` prints no such line), so the note is suppressed by
+    // default -- and the compile producing a loadable `.beam` already requires
+    // the named boot to have resolved and run to completion.
     assert!(
         out.status.success(),
         "dream erlc exited non-zero ({:?}); got:\n{combined}",

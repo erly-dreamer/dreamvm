@@ -280,21 +280,19 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**`apply/3` ETS-BIF module-guard (VM-panic / BEAM-compat fix).** A
-function whose name+arity collides with an ETS BIF, evaluated via the
-shell / `-eval` path, was mis-dispatched into the ETS table and panicked
-the VM. `erl_eval` lowers a remote call `lists:foldl(Fun,Acc,List)` to
-`apply(lists, foldl, [...])`; `try_intercept_apply3` looked up the ETS BIF
-table by `(function, arity)` WITHOUT the `module == "ets"` guard the
-`EtsBifTable::lookup` contract requires, so `foldl/3` collided with
-`ets:foldl/3` (HO registry) and the dispatch -- ignoring `is_ho` -- fed the
-HO index into the non-HO table as `ets:new` (`shim_new_2` asserts 2 args,
-got 3 -> panic). Added the `module == "ets"` guard and dropped the
-unhandled HO `.or_else` arm so HO ETS BIFs (`foldl/3`, `foldr/3`) via
-`apply/3` fall through to autoload from `ets.beam` (BEAM-correct; the
-`op_call_ext` path keeps the native HO route). Differential test
-`dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif` pins
-`lists:foldl`/`foldr` (and the no-panic contract) against C BEAM.
+**CB-4u launcher default-quiet (drop-in stdout-pollution fix).** `dream
+elixir -e 'IO.puts(:ok)'` (and `escript`/`mix`/`iex`) printed the daemon's
+`INFO dreamvm_cli::daemon_cmd: ...` boot lines onto the program's STDOUT by
+default, breaking `OUTPUT=$(elixir -e ...)`. The daemon notes correctly demote
+to `tracing::info!` in launcher mode (`QUIET_LAUNCHER`), but the default
+tracing level was raised to `warn` only for the interactive shell
+(`args.shell`); every OTP-tool launcher fell through to the config default
+(`info`), emitting the demoted notes. Fixed by keying the default level on
+`notes_quiet()` (shell OR launcher) -- the exact predicate the demotion already
+uses. New test `dream_elixir_launcher_keeps_stdout_clean_without_dream_log`
+pins it (no `DREAM_LOG` override); two stale tests that asserted daemon chatter
+on launcher stdout were corrected to the OTP-faithful quiet contract. The
+deeper writer-to-stdout-not-stderr wart is filed under Observability.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
