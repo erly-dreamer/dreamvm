@@ -362,15 +362,21 @@ remaining work items.
   - **Monitor custom-tag -- NO escape, but a FUNCTIONAL gap.** `monitor/3
     {tag, T}` is silently ignored (DREAM always emits `'DOWN'`), so nothing is
     stored (no memory-safety issue). Implementing the OTP 24+ custom DOWN tag
-    (`{T, Ref, process, Pid, Reason}` instead of `'DOWN'`) is a STRUCTURAL change,
-    not a one-liner: `monitors_in` (`dreamvm-process::signals`) maps
-    `MonitorRef -> observer_pid`, with no slot for a per-monitor tag, so it must
-    become `MonitorRef -> (observer_pid, Option<Term>)` and that ripples through
-    every record/flush/demonitor site (`flush_down_message` reads `down_atom_index()`
-    -> read the tag instead; the tag is retained until exit so it needs off-heap
-    detach). Additive (defaults to `'DOWN'`) but touches the monitor/signal core;
-    scoped here for a focused session. Uncommon feature (gen_statem typed
-    monitors); de-prioritised behind functional-parity items with real consumers.
+    (`{T, Ref, process, Pid, Reason}` instead of `'DOWN'`). LOWER-RIPPLE PLAN
+    (refined 2026-06-18): do NOT change the `monitors_in` value type -- it has 68
+    references across 5 crates (process/dist/node/sched/bif). Instead add an
+    ADDITIVE observer-side `monitor_tags: HashMap<ErlRef, OffHeapTerm>` on
+    `Process`, populated only when `monitor/3` carries `{tag, T}` (the tag is
+    retained until the monitor fires, so it needs off-heap detach -- reuse the
+    `Stored`/`OffHeap` pattern). Touch points: (1) `bif_monitor_3` parses `{tag,
+    T}` (currently dropped) and records it; (2) the DOWN-message BUILDER at the
+    monitor-fire/exit path (where `{'DOWN', Ref, process, Pid, Reason}` is
+    constructed -- NOT `flush_down_message`, which only removes DOWNs) reads the
+    observer's tag for `Ref`, substituting it for the `'DOWN'` atom; (3)
+    `demonitor` removes the tag entry. ~5-8 sites, additive (defaults to
+    `'DOWN'`), but spans the monitor lifecycle across the signal core. Uncommon
+    feature (gen_statem typed monitors); de-prioritised behind functional-parity
+    items with real consumers, scoped for a focused session.
   - **Lower-risk same-process boundaries (not the retained/cross-process
     class):** the process dictionary, a caught exception's reason, and HO-BIF/
     apply-fun continuation snapshots are all retained WITHIN the producing
