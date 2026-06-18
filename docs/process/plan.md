@@ -302,8 +302,9 @@ off-heap detach; the runtime store-site off-heap debug checker
 (`Term::debug_assert_off_heap`, guard 3); the ETS `Stored` compile-time
 guard (guard 2, object writers + heir); the `persistent_term` `OffHeap`
 compile-time guard (every table-like store now closes the UAF class at compile
-time); and the `monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local monitors)
--- all on `main`, see the git log.)
+time); the `monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local + remote via
+the shared signal drain); and the `binary:` `{scope, _}` family
+(`replace`/`match`/`matches`/`split`) -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

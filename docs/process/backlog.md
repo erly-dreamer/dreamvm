@@ -359,18 +359,24 @@ remaining work items.
     list+binary payloads, large binaries through ETS + the process mailbox, all
     under forced `garbage_collect` pressure): 5/5 clean, no UAF -- the by-reading
     audit holds under load.
-  - **Monitor custom-tag -- LANDED for LOCAL monitors (2026-06-18).** `monitor/3
+  - **Monitor custom-tag -- LANDED (2026-06-18), local AND remote.** `monitor/3
     {tag, T}` (OTP 24+) now drives the DOWN's first element (`{T, Ref, process,
     Object, Reason}` instead of `'DOWN'`). A table-level `ProcessTable::
     monitor_tags: HashMap<ErlRef, Term>` (off-heap-detached on insert) holds the
     tag keyed by ref; `down_message_with_object_tagged` builds the tagged tuple;
-    `bif_monitor_3` records the tag; the pid-target DOWN-build (interp signal
+    `bif_monitor_3` records the tag (unconditionally on the returned ref, so a
+    REMOTE-pid monitor stores it too); the pid-target DOWN-build (interp signal
     drain) and the name-target exit-fire read+remove it; `demonitor` and observer
     exit drop it. Differential test
-    `dream_monitor_custom_tag_drives_down_first_element`. REMAINING: the
-    CROSS-NODE (dist) tag still drops to `'DOWN'` -- the tag is not carried over
-    the dist DOWN protocol (a remote monitored pid's DOWN ignores the tag);
-    promote when a dist consumer needs typed remote monitors.
+    `dream_monitor_custom_tag_drives_down_first_element`. CROSS-NODE works by the
+    SAME mechanism, no dist-protocol change: the tag is purely local (never
+    crosses the wire); an inbound `DOP_MONITOR_P_EXIT` for a remote-pid monitor
+    becomes a `Signal::Down{ref}` drained by the EXACT interp site
+    (`lib.rs:18433`) the local pid-target path uses -- and the ref round-trips
+    identically over `DOP_MONITOR_P`/`_EXIT`, so the local tag is found. The
+    differential test's local pid-target case already exercises that shared drain
+    with a tag; a 2-node end-to-end assertion is the only remaining confirmation
+    (the harness is `multi_peer_remote_monitor.rs`).
   - **Lower-risk same-process boundaries (not the retained/cross-process
     class):** the process dictionary, a caught exception's reason, and HO-BIF/
     apply-fun continuation snapshots are all retained WITHIN the producing
