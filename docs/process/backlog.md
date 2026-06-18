@@ -557,7 +557,13 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - **`+pc unicode` runtime flag** -- the `~p` printable-list heuristic
   splits latin1-vs-unicode predicates correctly (default `latin1` per
   OTP's `printable_range`); a runtime `+pc unicode` flag to widen the
-  predicate is the remaining follow-up.
+  predicate is the remaining follow-up. **Erly-first blocker:** wiring
+  the flag through DREAM's `io_format` needs `erly-io-lib` to first
+  expose a printable-range-aware format entry point (a
+  `format_with_printable_range` + `PrintableRange` surface). An earlier
+  DREAM-side attempt referenced that erly API before it existed and was
+  dropped; do the erly side first, then DREAM consumes it (erly-first
+  per `docs/stewardship/erly-boundary.md`).
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
