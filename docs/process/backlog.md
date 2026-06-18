@@ -1464,13 +1464,18 @@ User-facing documentation gaps. These do not gate the v0.6 code
 work but block external evaluators and BEAM-user migration.
 
 - **`mix test` against DREAM** explicit empirical scenario entry.
-  Fresh 2026-06-17 probe: `File.touch/1`, direct `mix compile.elixir`,
-  and fresh-project `mix compile` are green. `mix test` now compiles the
-  app and starts ExUnit, then test compilation fails at `doctest Sample`
-  because module `Sample` is not loaded or found; ExUnit then reports
-  `ExUnit.Server` shutdown. Older downstream blockers may still apply:
-  `apply_fun` for ExUnit, `telemetry` for instrumented tests, and
-  `code:load_binary/3` for `meck`.
+  **2026-06-18: the full first-day flow is GREEN end-to-end.** `mix new
+  myapp` -> `mix compile` -> `mix test` all succeed and match the C BEAM
+  oracle: `mix new` writes the full file set; `mix compile` emits
+  "Compiling 1 file (.ex)" + "Generated myapp app" and produces
+  `Elixir.Myapp.beam`; `mix test` runs ExUnit to `2 passed (1 doctest, 1
+  test)`, exit 0 (DREAM reports `max_cases: 2` = `schedulers_online * 2`
+  vs C BEAM's 64 -- single-scheduler, informational only). The
+  2026-06-17 `doctest`-not-loaded failure is RESOLVED (the spawn-autoload
+  / module-loading + `erlang:'!'/2` + apply/3 fixes landed 2026-06-18
+  closed it). Remaining UNVERIFIED for more complex suites (own follow-on
+  probes, not this base flow): `meck`/`code:load_binary/3` mocking,
+  `telemetry`-instrumented tests, and large multi-module ExUnit suites.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 
