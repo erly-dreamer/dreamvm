@@ -626,9 +626,20 @@ fn replace_inner(
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    let global = parse_replace_opts(options)?;
+    let (global, scope) = parse_replace_opts(options)?;
 
-    let ms = find_matches(&bytes, &arg, global);
+    // `{scope, {Pos, Len}}` restricts matching to a sub-range of the subject
+    // (OTP `binary:part` semantics, Len may be negative). Matches are found in
+    // that window and offset back into the full subject; bytes outside it are
+    // copied through unchanged.
+    let (lo, hi) = match scope {
+        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
+        None => (0, bytes.len()),
+    };
+    let ms: Vec<(usize, usize)> = find_matches(&bytes[lo..hi], &arg, global)
+        .into_iter()
+        .map(|(s, l)| (s + lo, l))
+        .collect();
     if ms.is_empty() {
         return Ok(Term::binary(bytes));
     }
@@ -644,12 +655,16 @@ fn replace_inner(
     Ok(Term::binary(out))
 }
 
-fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
+/// Parse `binary:replace/4` options. Returns `(global, scope)` where `scope` is
+/// the raw `{Pos, Len}` of a `{scope, {Pos, Len}}` option (resolved against the
+/// subject size by [`resolve_scope`]). Unknown options are `badarg`.
+fn parse_replace_opts(options: &Term) -> Result<(bool, Option<(i64, i64)>), Exception> {
     let mut global = false;
+    let mut scope: Option<(i64, i64)> = None;
     let mut cur = options.clone();
     loop {
         match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok(global),
+            ReprOwned::Nil => return Ok((global, scope)),
             ReprOwned::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
                 match head.view() {
@@ -657,6 +672,23 @@ fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
                         "global" => global = true,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
+                    // {scope, {Pos, Len}}: restrict the match window.
+                    ReprView::Tuple(elems)
+                        if elems.len() == 2
+                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
+                    {
+                        let ReprView::Tuple(sc) = elems[1].view() else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        if sc.len() != 2 {
+                            return Err(Exception::badarg_no_interner());
+                        }
+                        let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
+                        else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        scope = Some((pos, len));
+                    }
                     ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
@@ -665,6 +697,28 @@ fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
+}
+
+/// Resolve a `{scope, {Pos, Len}}` against the subject `size` to a byte range
+/// `[lo, hi)`, mirroring OTP `binary:part` semantics: a NEGATIVE `Len` counts
+/// backwards (the part is `[Pos+Len, Pos)`). Out-of-range -> `badarg`.
+fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exception> {
+    let (start, length) = if len < 0 {
+        (pos + len, -len)
+    } else {
+        (pos, len)
+    };
+    if start < 0 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let lo = start as usize;
+    let hi = lo
+        .checked_add(length as usize)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    if hi > size {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok((lo, hi))
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1267,34 @@ mod tests {
         let result =
             bif_binary_replace_4_inner(bin(b"ababab"), bin(b"a"), bin(b"X"), global_opt()).unwrap();
         assert_eq!(result, bin(b"XbXbXb"));
+    }
+
+    /// `{scope, {Pos, Len}}` option (OTP 24+): restrict matching to a window.
+    /// Positive len, negative len (counts backwards), and an out-of-range scope
+    /// (badarg), matching `binary:part` semantics.
+    #[test]
+    fn replace_4_scope() {
+        let scope = |pos: i64, len: i64| {
+            Term::cons(
+                Term::tuple(vec![
+                    atom_named("scope"),
+                    Term::tuple(vec![Term::int(pos), Term::int(len)]),
+                ]),
+                Term::nil(),
+            )
+        };
+        // Replace the first `a` within bytes [0,2): "aaa" -> "baa".
+        assert_eq!(
+            bif_binary_replace_4_inner(bin(b"aaa"), bin(b"a"), bin(b"b"), scope(0, 2)).unwrap(),
+            bin(b"baa")
+        );
+        // Negative len: scope {2,-2} == bytes [0,2) = "he"; no "l" there.
+        assert_eq!(
+            bif_binary_replace_4_inner(bin(b"hello"), bin(b"l"), bin(b"L"), scope(2, -2)).unwrap(),
+            bin(b"hello")
+        );
+        // Out-of-range scope -> badarg.
+        assert!(bif_binary_replace_4_inner(bin(b"ab"), bin(b"a"), bin(b"x"), scope(0, 5)).is_err());
     }
 
     /// No match: subject returned unchanged.

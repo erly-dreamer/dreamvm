@@ -280,20 +280,16 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**`monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local monitors).** A
-`monitor/3` with `{tag, T}` now delivers `{T, Ref, process, Object, Reason}`
-instead of the default `{'DOWN', ...}` -- previously the tag was silently
-dropped. Implemented additively via a table-level `ProcessTable::monitor_tags:
-HashMap<ErlRef, Term>` (the tag is off-heap-detached on insert, retained until
-the monitor fires/demonitors): `bif_monitor_3` records it; the new
-`signal_queue::down_message_with_object_tagged` builds the tagged tuple; the
-pid-target DOWN-build (interp signal drain) and the name-target exit-fire
-read+remove it; `demonitor` and observer-exit clean it up. Any term is a valid
-tag; absent -> `'DOWN'` (existing behaviour unchanged). Differential test
-`dream_monitor_custom_tag_drives_down_first_element` (custom atom, custom tuple,
-and bare-`monitor/2` default) matches C BEAM; 135 process + interp tests + gate
-green. Cross-node (dist) tags still drop to `'DOWN'` (not carried over the dist
-DOWN protocol) -- filed.
+**`binary:replace/4` `{scope, {Pos, Len}}` option.** `binary:replace` raised
+`badarg` on the `{scope, _}` option (only `global` was accepted); it now
+restricts matching to the byte window, mirroring OTP `binary:part` semantics
+(negative `Len` counts backwards; out-of-range -> `badarg`), then offsets the
+matches back into the full subject. `parse_replace_opts` returns
+`(global, Option<(Pos, Len)>)` and a new `resolve_scope` normalizes the range.
+Differential-verified vs C BEAM (positive/negative scope, out-of-range badarg,
+`global` unchanged); unit test `replace_4_scope`; 1122 bif-erlang tests + gate
+green. (`binary:match`/`matches`/`split` `{scope, _}` remain a separate
+follow-on, same helper applies.)
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
@@ -304,9 +300,10 @@ object-writer use-after-free; the full ownership-boundary escape-audit pass
 (persistent_term/timers/mailbox/signals verified-safe); the ETS heir-`Data`
 off-heap detach; the runtime store-site off-heap debug checker
 (`Term::debug_assert_off_heap`, guard 3); the ETS `Stored` compile-time
-guard (guard 2, object writers + heir); and the `persistent_term` `OffHeap`
+guard (guard 2, object writers + heir); the `persistent_term` `OffHeap`
 compile-time guard (every table-like store now closes the UAF class at compile
-time) -- all on `main`, see the git log.)
+time); and the `monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local monitors)
+-- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
