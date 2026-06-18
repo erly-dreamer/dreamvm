@@ -300,17 +300,68 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
 /// `{io_request, self(), MRef, Req}` and blocks on `{io_reply, MRef, Reply}`.
 /// DREAM replaces the blocking `receive` with a `BifReturn::Trap` future polled
 /// by `Scheduler::resume_completed_traps` using a noop waker.
+/// The output encoding of a `standard_io` / `standard_error` device, read
+/// from the caller's per-process `io_opts`. Mirrors OTP's io_server
+/// `#state.encoding`: `latin1` is the `-noshell` default that
+/// `io:getopts(standard_io)` reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OutputEncoding {
+    Latin1,
+    Unicode,
+}
+
+/// Read the caller's standard_io output encoding from its `io_opts`
+/// (set via `io:setopts`). Defaults to `latin1` to match OTP's standard_io
+/// default in the non-interactive / `-noshell` path that DREAM's compat
+/// binaries run under.
+fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding {
+    let enc = table
+        .get(caller.inner())
+        .and_then(|p| p.io_opts.get(&atom_index("encoding")).cloned());
+    match enc.as_ref().map(|t| t.view()) {
+        Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "unicode" | "utf8") => {
+            OutputEncoding::Unicode
+        }
+        _ => OutputEncoding::Latin1,
+    }
+}
+
+/// Encode a rendered codepoint string to device bytes per the device
+/// encoding, mirroring OTP's io_server. On a `latin1` device, codepoints
+/// 0-255 are written as single bytes and codepoints >255 are escaped as
+/// `\x{HEX}` (uppercase hex, no padding) -- exactly what OTP's standard_io
+/// emits for `~ts`/`~tp` output to a latin1 device. `unicode` writes UTF-8.
+fn encode_for_device(s: &str, enc: OutputEncoding) -> Vec<u8> {
+    match enc {
+        OutputEncoding::Unicode => s.as_bytes().to_vec(),
+        OutputEncoding::Latin1 => {
+            let mut out = Vec::with_capacity(s.len());
+            for c in s.chars() {
+                let cp = c as u32;
+                if cp <= 0xFF {
+                    out.push(cp as u8);
+                } else {
+                    out.extend_from_slice(format!("\\x{{{cp:X}}}").as_bytes());
+                }
+            }
+            out
+        }
+    }
+}
+
 fn format_and_write(
     device: Device,
     func: &str,
     format: &Term,
     args: &Term,
+    enc: OutputEncoding,
     caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
 ) -> Result<BifReturn, Exception> {
     // The IoServer path forwards Format/Args UNEVALUATED -- it must NOT render
     // locally (rendering badargs on a deep-iolist Format and hides the function
     // form a custom io_server pattern-matches). Handle it before the local
-    // render so a deep-iolist Format reaches the server intact.
+    // render so a deep-iolist Format reaches the server intact. The io_server
+    // applies its own device encoding, so `enc` is irrelevant here.
     if let Device::IoServer(gl_pid) = device {
         let Some((caller, table)) = caller_pid_for_gl else {
             // No table context -- should not occur in production (IoServer is
@@ -322,15 +373,16 @@ fn format_and_write(
     }
 
     // Non-io_server devices: DREAM short-circuits the protocol and renders
-    // locally.
+    // locally, then encodes to the device's byte encoding (latin1 by default,
+    // matching OTP's standard_io / standard_error).
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
-            let _ = std::io::stdout().write_all(s.as_bytes());
+            let _ = std::io::stdout().write_all(&encode_for_device(&s, enc));
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::Stderr => {
-            let _ = std::io::stderr().write_all(s.as_bytes());
+            let _ = std::io::stderr().write_all(&encode_for_device(&s, enc));
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::PrimFileFd(fd_term) => {
@@ -342,7 +394,7 @@ fn format_and_write(
             // {error, Posix} terms -- we discard them and return ok, matching
             // OTP's io:format semantics: the function always returns ok and does
             // not propagate I/O errors via its return value.
-            dreamvm_bif_file::write_prim_file_fd(&fd_term, s.as_bytes())?;
+            dreamvm_bif_file::write_prim_file_fd(&fd_term, &encode_for_device(&s, enc))?;
             Ok(BifReturn::Term(atom_ok()))
         }
         // Unreachable: IoServer handled above.
@@ -650,6 +702,7 @@ pub fn bif_io_format_1(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
     let caller_ctx = if is_io_server {
@@ -657,7 +710,7 @@ pub fn bif_io_format_1(
     } else {
         None
     };
-    format_and_write(device, "format", &format, &empty, caller_ctx)
+    format_and_write(device, "format", &format, &empty, enc, caller_ctx)
 }
 
 /// `io:format/2` -- write Format with Args to the calling process's group
@@ -679,13 +732,14 @@ pub fn bif_io_format_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
         Some((caller, table as &mut ProcessTable))
     } else {
         None
     };
-    format_and_write(device, "format", &format, &args, caller_ctx)
+    format_and_write(device, "format", &format, &args, enc, caller_ctx)
 }
 
 /// `io:format/3` -- write Format with Args to Device.
@@ -720,13 +774,14 @@ pub fn bif_io_format_3(
         return format_to_io_pid(caller, &device, "format", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
         Some((caller, table as &mut ProcessTable))
     } else {
         None
     };
-    format_and_write(dev, "format", &format, &args, caller_ctx)
+    format_and_write(dev, "format", &format, &args, enc, caller_ctx)
 }
 
 /// `io:fwrite/1` -- alias for `io:format/1`.
@@ -745,6 +800,7 @@ pub fn bif_io_fwrite_1(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
     let caller_ctx = if is_io_server {
@@ -752,7 +808,7 @@ pub fn bif_io_fwrite_1(
     } else {
         None
     };
-    format_and_write(device, "fwrite", &format, &empty, caller_ctx)
+    format_and_write(device, "fwrite", &format, &empty, enc, caller_ctx)
 }
 
 /// `io:fwrite/2` -- alias for `io:format/2`.
@@ -770,13 +826,14 @@ pub fn bif_io_fwrite_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
         Some((caller, table as &mut ProcessTable))
     } else {
         None
     };
-    format_and_write(device, "fwrite", &format, &args, caller_ctx)
+    format_and_write(device, "fwrite", &format, &args, enc, caller_ctx)
 }
 
 /// `io:fwrite/3` -- alias for `io:format/3`.
@@ -800,13 +857,14 @@ pub fn bif_io_fwrite_3(
         return format_to_io_pid(caller, &device, "fwrite", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
+    let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
         Some((caller, table as &mut ProcessTable))
     } else {
         None
     };
-    format_and_write(dev, "fwrite", &format, &args, caller_ctx)
+    format_and_write(dev, "fwrite", &format, &args, enc, caller_ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -1734,6 +1792,37 @@ mod tests {
     use dreamvm_term::Term;
 
     use super::*;
+
+    // --- device-encoding helper -------------------------------------------
+
+    #[test]
+    fn encode_latin1_downcodes_and_escapes() {
+        // ASCII unchanged.
+        assert_eq!(encode_for_device("ok", OutputEncoding::Latin1), b"ok");
+        // Codepoint 233 (e-acute) -> single latin1 byte 0xE9, NOT UTF-8.
+        assert_eq!(
+            encode_for_device("h\u{00e9}llo", OutputEncoding::Latin1),
+            vec![b'h', 0xE9, b'l', b'l', b'o']
+        );
+        // Codepoint > 255 -> `\x{HEX}` escape (uppercase, no padding), as OTP
+        // emits for `~ts` of the Euro sign to a latin1 device.
+        assert_eq!(
+            encode_for_device("h\u{20ac}l", OutputEncoding::Latin1),
+            b"h\\x{20AC}l".to_vec()
+        );
+    }
+
+    #[test]
+    fn encode_unicode_is_utf8() {
+        assert_eq!(
+            encode_for_device("h\u{00e9}llo", OutputEncoding::Unicode),
+            "h\u{00e9}llo".as_bytes().to_vec()
+        );
+        assert_eq!(
+            encode_for_device("h\u{20ac}l", OutputEncoding::Unicode),
+            "h\u{20ac}l".as_bytes().to_vec()
+        );
+    }
 
     // --- list / string builders -------------------------------------------
 

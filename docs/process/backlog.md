@@ -680,6 +680,34 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   DREAM-side attempt referenced that erly API before it existed and was
   dropped; do the erly side first, then DREAM consumes it (erly-first
   per `docs/stewardship/erly-boundary.md`).
+- **`~ts`/`~tp` device-encoding down-coding on the io_server path
+  (erly-first).** `io:format("~ts", [[233]])` to standard_io must emit
+  the latin1 byte `0xE9` (and escape codepoints >255 as `\x{HEX}`),
+  because standard_io's default encoding is `latin1` in the `-noshell`
+  path -- exactly what `io:getopts(standard_io)` already reports
+  (`{encoding,latin1}`, byte-confirmed identical between DREAM and C BEAM
+  on OTP 29.0.1). C BEAM down-codes; DREAM emits UTF-8 (`0xC3 0xA9`).
+  **DONE (DREAM-side, local-shortcut path):** `dreamvm-bif-erlang`'s
+  `io_format::format_and_write` now reads the caller's `io_opts`
+  encoding and applies `encode_for_device` (latin1 down-code + `\x{HEX}`
+  escape, or UTF-8 for `unicode`) on the `Device::Stdout`/`Stderr`/
+  `PrimFileFd` local path. This covers any process whose group leader is
+  itself/unset. **REMAINING (erly-first, the user-visible `dream erl`
+  daemon path):** the daemon's standard_io GL is the `SupervisedIoHost`
+  (`dreamvm-host-runtime::io_host`) backed by `erly-io-host-core`, which
+  renders chardata to a `String` and hands it to the consumer-provided
+  `IoSink` (production sink writes the String as UTF-8). The down-coding
+  must happen at the sink-write boundary, gated on the device's encoding
+  state. Two sub-parts: (1) the io_server must TRACK its device encoding
+  (default latin1, mutated by `{setopts,[{encoding,...}]}` io_requests)
+  -- today DREAM intercepts `io:setopts` into per-process `io_opts` at
+  the BIF layer, which is split-brain from the daemon GL's actual
+  encoding; (2) `erly-io-host-core` (or the DREAM sink) must apply the
+  tracked encoding to `IoRequest::PutChars { text, .. }` at write time,
+  reusing the same down-code/escape rule. Do the erly side first per
+  `docs/stewardship/erly-boundary.md`. Data is correct on both paths;
+  only the output byte-encoding differs. Low frequency (non-ASCII
+  console output); not a boot/usability blocker.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
@@ -689,8 +717,10 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `erl` / acceptance paths resolve it; only the bare `run` convenience
   default is affected. Low priority CLI default-codepath polish.
 
-The collection/data-structure stdlib surface is OTP-faithful; the only
-remaining residual is the `+pc unicode` `~p` follow-up above.
+The collection/data-structure stdlib surface is OTP-faithful; the
+remaining residuals are the two erly-first io-encoding follow-ups above
+(`+pc unicode` `~p` printable-range, and `~ts`/`~tp` latin1 device
+down-coding on the io_server path).
 
 ## Network / TLS
 
