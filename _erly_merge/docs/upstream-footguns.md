@@ -717,6 +717,62 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## `ei_format` term scanner (`erl_call -a`)
+
+### Whitespace before `|` silently turns an improper list into a proper one
+
+- **Audit:** Are you parsing the `ei_format` dialect (the `erl_call
+  -a 'Mod Fun Args'` Args grammar) and treating `[H|T]` and
+  `[H | T]` as the same term?
+- **What bit us:** `ei`'s `plist`
+  (`lib/erl_interface/src/misc/ei_format.c`) detects an improper
+  tail only when the `|` is the byte immediately after the previous
+  element (`after == '|'`). A space before `|` is consumed as the
+  next recursion's `after` byte, defeating the check: `[1 | 2]`
+  parses as the PROPER list `[1, 2]` (header + nil tail), while
+  `[1|2]` (eager `|`) emits a DEGENERATE headerless byte stream
+  (`int(1) ++ int(2)`, no `LIST_EXT` wrapper, no nil terminator)
+  that is not a single decodable ETF term. Neither form produces a
+  real improper-list term -- `ei_format` literally cannot encode
+  one. This is genuinely surprising; the two visually-equivalent
+  inputs diverge completely.
+- **Mitigation:** `crates/erly-ei-term/src/scan.rs::plist` ports the
+  `after`-tracking control flow arm-for-arm. The spaced form yields
+  the proper-list `Term`; the eager form yields the semantically-
+  correct improper cons `Term` (and is excluded from the
+  differential oracle, since `ei`'s degenerate bytes are not a
+  single term). Pinned by `crates/erly-ei-term/tests/unit.rs`
+  (`list_spaced_bar_folds_to_proper`, `list_eager_bar_is_improper_cons`).
+- **Filed upstream?** No -- `erl_call` users do not write improper
+  lists in practice; the behaviour is an artifact of a hand-rolled
+  scanner and erl_call's "one term, rest ignored" contract.
+
+### `>=128`-character atoms pick a different ETF tag than OTP's term encoder
+
+- **Audit:** Are you reproducing `ei_x_encode_atom_len`'s atom-tag
+  selection for atom names of 128 or more source characters?
+- **What bit us:** `ei_encode_atom_len_as`
+  (`lib/erl_interface/src/encode/encode_atom.c`) picks
+  `ATOM_UTF8_EXT` (118, 2-byte length) over `SMALL_ATOM_UTF8_EXT`
+  (119, 1-byte length) when the PRE-latin1-to-utf8 character count
+  is `>= 128` (`if (len >= 256/2) offs++`), whereas OTP's own term
+  encoder (and `erly-etf`'s) picks the tag by the POST-conversion
+  byte length (`<= 255` -> 119). For atom names of 128..=255
+  characters the two encoders pick different tags for the same atom
+  value -- the wire bytes differ even though the decoded term is
+  identical.
+- **Mitigation:** N/A: documented only.
+  `crates/erly-ei-term` produces the correct `Term::Atom` value
+  (built via `Atom::from_latin1`, matching `ei`'s `ERLANG_LATIN1`
+  reading and 255-byte input truncation); the byte-level tag-quirk
+  for the 128+ band is documented as a deferred divergence in
+  `docs/crates/erly-ei-term.md` (the value is correct; only `ei`'s
+  tag choice differs, and `erl_call` atoms are short).
+- **Filed upstream?** No -- a pre-existing `ei` quirk; harmless at
+  the term level (both tags decode to the same atom).
+
+---
+
 ## Type-system shapes for OTP-derived values
 
 ### Use `NonZeroU32` for OTP `pos_integer()` flag arguments

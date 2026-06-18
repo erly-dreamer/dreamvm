@@ -1,0 +1,342 @@
+# inputs.toml -- curated erly-ei-term differential oracle inputs.
+#
+# Each entry is a text snippet fed to the REAL ei_x_format_wo_ver (the
+# function erl_call uses to parse `-a 'Mod Fun Args'` Args). The probe
+# (probe.c) emits the resulting ei_x_buff bytes as hex, or "ERR" on a
+# scanner rejection.
+#
+# The oracle test (crates/erly-ei-term/tests/oracle.rs) re-parses each
+# `source` and compares STRUCTURALLY: it decodes ei's bytes to a Term
+# (via erly-etf) and asserts equality with the parser's Term. Structural
+# (not byte-for-byte) is the right discipline here because ei encodes an
+# integer list as LIST_EXT while erly-etf's encoder uses the term-
+# equivalent STRING_EXT; both decode to the identical Erlang term. For
+# rejected inputs the probe emits "ERR" and the parser must return Err.
+#
+# Eager-`|` improper lists (`[1|2]`) are NOT in this corpus: ei emits a
+# degenerate headerless byte stream that is not a single decodable term
+# (it is two terms concatenated). Those are covered in the crate's unit
+# tests as documented value-divergences. See docs/crates/erly-ei-term.md.
+#
+# Adding an input here, then running `cargo xtask gen-ei-term-oracle`,
+# is the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# Integers: the three ei encoder bands + the i64 saturation boundary
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "int: zero"
+source = "0"
+
+[[input]]
+description = "int: small band upper (255)"
+source = "255"
+
+[[input]]
+description = "int: just past small band (256, INTEGER_EXT)"
+source = "256"
+
+[[input]]
+description = "int: negative one (INTEGER_EXT)"
+source = "-1"
+
+[[input]]
+description = "int: explicit plus sign"
+source = "+42"
+
+[[input]]
+description = "int: negative"
+source = "-42"
+
+[[input]]
+description = "int: ERL_MAX (2^27-1, still INTEGER_EXT)"
+source = "134217727"
+
+[[input]]
+description = "int: ERL_MAX+1 (2^27, SMALL_BIG_EXT)"
+source = "134217728"
+
+[[input]]
+description = "int: ERL_MIN (-2^27, INTEGER_EXT)"
+source = "-134217728"
+
+[[input]]
+description = "int: ERL_MIN-1 (SMALL_BIG_EXT)"
+source = "-134217729"
+
+[[input]]
+description = "int: i32::MAX (exceeds ERL_MAX, SMALL_BIG_EXT)"
+source = "2147483647"
+
+[[input]]
+description = "int: i32::MAX+1 (SMALL_BIG_EXT)"
+source = "2147483648"
+
+[[input]]
+description = "int: negative i32::MIN"
+source = "-2147483648"
+
+[[input]]
+description = "int: i64::MAX (SMALL_BIG_EXT 8 bytes)"
+source = "9223372036854775807"
+
+[[input]]
+description = "int: above i64::MAX (sscanf saturates to i64::MAX)"
+source = "99999999999999999999"
+
+# ---------------------------------------------------------------------------
+# Floats: with and without exponent (sscanf %lf consumes the exponent)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "float: one point zero"
+source = "1.0"
+
+[[input]]
+description = "float: negative"
+source = "-1.5"
+
+[[input]]
+description = "float: pi-ish"
+source = "3.14159"
+
+[[input]]
+description = "float: trailing dot only"
+source = "1."
+
+[[input]]
+description = "float: positive exponent (1.0e5 -> 100000.0)"
+source = "1.0e5"
+
+[[input]]
+description = "float: negative exponent"
+source = "2.5e-3"
+
+[[input]]
+description = "float: capital E exponent"
+source = "1.5E2"
+
+# ---------------------------------------------------------------------------
+# Atoms: bare and quoted
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "atom: bare foo"
+source = "foo"
+
+[[input]]
+description = "atom: with underscore and at-sign"
+source = "foo_bar@baz"
+
+[[input]]
+description = "atom: mixed case after lowercase start"
+source = "fooBAR123"
+
+[[input]]
+description = "atom: ok"
+source = "ok"
+
+[[input]]
+description = "quoted atom: with space"
+source = "'Hello World'"
+
+[[input]]
+description = "quoted atom: with at-sign (node name shape)"
+source = "'node@host'"
+
+[[input]]
+description = "quoted atom: escaped quote keeps backslash literal"
+source = "'it\\'s'"
+
+[[input]]
+description = "quoted atom: multibyte utf8 read as latin1"
+source = "'café'"
+
+# ---------------------------------------------------------------------------
+# Strings: charlist shape; ei does not process escapes; byte length
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "string: hello"
+source = "\"hello\""
+
+[[input]]
+description = "string: empty (-> NIL)"
+source = "\"\""
+
+[[input]]
+description = "string: backslash-n stays literal (no escape decode)"
+source = "\"line1\\nline2\""
+
+[[input]]
+description = "string: escaped quote keeps going"
+source = "\"a\\\"b\""
+
+[[input]]
+description = "string: multibyte utf8 byte length"
+source = "\"héllo\""
+
+# ---------------------------------------------------------------------------
+# Lists: proper, nested, empty; spaced-| folds to a proper list
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "list: empty"
+source = "[]"
+
+[[input]]
+description = "list: single small int"
+source = "[1]"
+
+[[input]]
+description = "list: three small ints"
+source = "[1,2,3]"
+
+[[input]]
+description = "list: of atoms"
+source = "[foo,bar,baz]"
+
+[[input]]
+description = "list: nested"
+source = "[[1,2]]"
+
+[[input]]
+description = "list: nested empty"
+source = "[[]]"
+
+[[input]]
+description = "list: mixed element types"
+source = "[1,foo,\"str\"]"
+
+[[input]]
+description = "list: spaced bar folds to proper [1,2]"
+source = "[1 | 2]"
+
+[[input]]
+description = "list: spaced bar multi folds to proper [1,2,3]"
+source = "[1, 2 | 3]"
+
+[[input]]
+description = "list: spaced bar with list tail folds proper"
+source = "[1 | [2,3]]"
+
+# ---------------------------------------------------------------------------
+# Tuples
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "tuple: empty"
+source = "{}"
+
+[[input]]
+description = "tuple: pair"
+source = "{1,2}"
+
+[[input]]
+description = "tuple: nested"
+source = "{a,{b,c}}"
+
+[[input]]
+description = "tuple: with list element"
+source = "{[1,2],x}"
+
+[[input]]
+description = "tuple: erl_call mfa-args shape"
+source = "[{1,2},ok]"
+
+# ---------------------------------------------------------------------------
+# Maps
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "map: single pair"
+source = "#{a => 1}"
+
+[[input]]
+description = "map: two pairs"
+source = "#{a => 1, b => 2}"
+
+[[input]]
+description = "map: empty"
+source = "#{}"
+
+[[input]]
+description = "map: list key"
+source = "#{[1,2] => 3}"
+
+[[input]]
+description = "map: spaced"
+source = "#{ a => b }"
+
+# ---------------------------------------------------------------------------
+# Trailing bytes: ei parses the first term and ignores the rest
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "trailing: list then garbage"
+source = "[1,2]garbage"
+
+[[input]]
+description = "trailing: int then second token"
+source = "42 43"
+
+[[input]]
+description = "trailing: leading whitespace skipped"
+source = "  [1,2]  "
+
+# ---------------------------------------------------------------------------
+# Rejections: ei returns -1 (probe emits ERR); parser returns Err
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "reject: binary literal (no << case in eiformat)"
+source = "<<1,2,3>>"
+
+[[input]]
+description = "reject: binary string"
+source = "<<\"x\">>"
+
+[[input]]
+description = "reject: uppercase atom start (variable)"
+source = "Var"
+
+[[input]]
+description = "reject: underscore variable"
+source = "_X"
+
+[[input]]
+description = "reject: empty input"
+source = ""
+
+[[input]]
+description = "reject: list trailing comma"
+source = "[1,]"
+
+[[input]]
+description = "reject: tuple trailing comma"
+source = "{1,}"
+
+[[input]]
+description = "reject: tuple leading comma"
+source = "{,}"
+
+[[input]]
+description = "reject: map missing value"
+source = "#{a => }"
+
+[[input]]
+description = "reject: map trailing comma"
+source = "#{a => 1,}"
+
+[[input]]
+description = "reject: bar with comma tail"
+source = "[1|2,3]"
+
+[[input]]
+description = "reject: leading dot"
+source = ".5"
+
+[[input]]
+description = "reject: dollar char literal (not ei dialect)"
+source = "$a"

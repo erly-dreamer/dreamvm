@@ -1,0 +1,448 @@
+// Unit tests for erly-ei-term, as documentation of the ei_format
+// dialect's quirks. The differential oracle (tests/oracle.rs) is the
+// authority on byte/term parity against real libei; these tests pin the
+// behaviours that make this dialect notably different from standard
+// Erlang term syntax, plus every reachable ParseErrorKind.
+
+use erly_ei_term::{ParseErrorKind, Term, parse_term, parse_term_only};
+use erly_etf::{BigInt, EtfFloat, Sign};
+use erly_symbols::Atom;
+
+fn term(src: &str) -> Term {
+    parse_term_only(src.as_bytes()).expect("source parses")
+}
+
+fn err(src: &str) -> ParseErrorKind {
+    parse_term_only(src.as_bytes())
+        .expect_err("source rejected")
+        .kind
+}
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::known(s))
+}
+
+fn small_list(bytes: &[u8]) -> Term {
+    Term::List {
+        elements: bytes.iter().map(|&b| Term::SmallInteger(b)).collect(),
+        tail: Box::new(Term::Nil),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integers: the three ei encoder bands
+// ---------------------------------------------------------------------------
+
+#[test]
+fn int_small_band() {
+    assert_eq!(term("0"), Term::SmallInteger(0));
+    assert_eq!(term("255"), Term::SmallInteger(255));
+    assert_eq!(term("42"), Term::SmallInteger(42));
+    assert_eq!(term("+42"), Term::SmallInteger(42));
+}
+
+#[test]
+fn int_integer_band() {
+    assert_eq!(term("256"), Term::Integer(256));
+    assert_eq!(term("-1"), Term::Integer(-1));
+    assert_eq!(term("-42"), Term::Integer(-42));
+    // ERL_MAX = 2^27 - 1 is still INTEGER_EXT.
+    assert_eq!(term("134217727"), Term::Integer(134_217_727));
+    assert_eq!(term("-134217728"), Term::Integer(-134_217_728));
+}
+
+#[test]
+fn int_smallbig_band() {
+    // ERL_MAX + 1 crosses into SMALL_BIG even though it fits i32.
+    assert_eq!(
+        term("134217728"),
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0x00, 0x00, 0x00, 0x08], // LE 0x08000000
+        })
+    );
+    // i32::MAX exceeds ERL_MAX, so it is a bignum here (not Integer).
+    assert_eq!(
+        term("2147483647"),
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xFF, 0xFF, 0xFF, 0x7F],
+        })
+    );
+    assert_eq!(
+        term("-134217729"),
+        Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0x01, 0x00, 0x00, 0x08],
+        })
+    );
+}
+
+#[test]
+fn int_sscanf_saturates_above_i64() {
+    // ei's pdigit uses sscanf("%ld"), which saturates at LONG_MAX.
+    assert_eq!(
+        term("99999999999999999999"),
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // i64::MAX
+        })
+    );
+    assert_eq!(term("9223372036854775807"), term("99999999999999999999"));
+}
+
+// ---------------------------------------------------------------------------
+// Floats: the no-`e`-in-the-scan-loop-but-sscanf-reads-the-exponent quirk
+// ---------------------------------------------------------------------------
+
+#[test]
+fn float_basic() {
+    assert_eq!(term("1.0"), Term::Float(EtfFloat::try_from(1.0).unwrap()));
+    assert_eq!(term("-1.5"), Term::Float(EtfFloat::try_from(-1.5).unwrap()));
+    // A trailing dot is a valid float (sscanf "%lf" reads "1.").
+    assert_eq!(term("1."), Term::Float(EtfFloat::try_from(1.0).unwrap()));
+}
+
+#[test]
+fn float_exponent_is_read_by_sscanf() {
+    // The scan loop stops at `e`, but sscanf("%lf", start) reads the
+    // exponent: 1.0e5 -> 100000.0 (NOT 1.0 with e5 dangling).
+    assert_eq!(
+        term("1.0e5"),
+        Term::Float(EtfFloat::try_from(100000.0).unwrap())
+    );
+    assert_eq!(
+        term("2.5e-3"),
+        Term::Float(EtfFloat::try_from(0.0025).unwrap())
+    );
+    assert_eq!(
+        term("1.5E2"),
+        Term::Float(EtfFloat::try_from(150.0).unwrap())
+    );
+}
+
+#[test]
+fn float_exponent_cursor_stays_at_e() {
+    // Because the scan loop stops at `e`, the cursor stays there and
+    // the exponent bytes are TRAILING (the value is still 100000.0).
+    let p = parse_term(b"1.0e5").unwrap();
+    assert_eq!(p.term, Term::Float(EtfFloat::try_from(100000.0).unwrap()));
+    assert_eq!(p.consumed, 3); // "1.0"
+    assert_eq!(p.trailing, 2); // "e5"
+}
+
+#[test]
+fn float_followed_by_multibyte_utf8_does_not_panic() {
+    // strtod_value must slice on ASCII char boundaries: a multibyte
+    // UTF-8 byte right after the number must not split mid-char.
+    let p = parse_term("1.0é".as_bytes()).unwrap();
+    assert_eq!(p.term, Term::Float(EtfFloat::try_from(1.0).unwrap()));
+    assert_eq!(p.consumed, 3); // "1.0"; the é bytes are trailing
+}
+
+#[test]
+fn bare_exponent_int_is_integer_then_trailing() {
+    // No `.`, so pdigit takes the integer path: "1e10" -> int 1, then
+    // "e10" trailing.
+    let p = parse_term(b"1e10").unwrap();
+    assert_eq!(p.term, Term::SmallInteger(1));
+    assert_eq!(p.consumed, 1);
+    assert_eq!(p.trailing, 3);
+}
+
+// ---------------------------------------------------------------------------
+// Atoms: truncation, latin-1 reading, no escape processing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atom_bare() {
+    assert_eq!(term("foo"), atom("foo"));
+    assert_eq!(term("foo_bar@baz"), atom("foo_bar@baz"));
+    assert_eq!(term("fooBAR123"), atom("fooBAR123"));
+}
+
+#[test]
+fn atom_truncates_at_255_input_bytes() {
+    // ei TRUNCATES (does not fail) at MAXATOMLEN-1 = 255.
+    let long = "a".repeat(300);
+    let t = term(&long);
+    match t {
+        Term::Atom(a) => assert_eq!(a.as_str().len(), 255),
+        other => panic!("expected truncated atom, got {other:?}"),
+    }
+}
+
+#[test]
+fn atom_quoted() {
+    assert_eq!(term("'Hello World'"), atom("Hello World"));
+    assert_eq!(term("'node@host'"), atom("node@host"));
+}
+
+#[test]
+fn atom_quoted_escape_keeps_backslash_literal() {
+    // ei does NOT decode escapes: a `\'` keeps the atom going but the
+    // backslash stays a literal byte. `'it\'s'` -> the atom `it\` (the
+    // closing quote after `s` is the real terminator only because the
+    // `'` after `it\` is escaped; ei's pquotedatom checks the byte
+    // before the quote). Empirically this yields the 3-byte atom
+    // `it\` (verified by the oracle).
+    assert_eq!(term(r"'it\'s'"), atom(r"it\"));
+}
+
+#[test]
+fn atom_quoted_latin1_multibyte() {
+    // ei reads the source bytes as latin-1 and re-encodes to utf-8.
+    // The source `café` is utf-8 bytes [c3 a9] for é; ei reads each
+    // byte as a latin-1 codepoint (Ã, ©), so the atom is "cafÃ©".
+    assert_eq!(term("'café'"), atom("cafÃ©"));
+}
+
+// ---------------------------------------------------------------------------
+// Strings: charlist shape, byte length, no escape processing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_charlist() {
+    assert_eq!(term("\"hello\""), small_list(b"hello"));
+}
+
+#[test]
+fn string_empty_is_nil() {
+    // ei encodes a zero-length string as NIL_EXT (the empty list).
+    assert_eq!(term("\"\""), Term::Nil);
+}
+
+#[test]
+fn string_no_escape_decode() {
+    // `\n` stays as the two literal bytes `\` `n`.
+    assert_eq!(term("\"a\\nb\""), small_list(b"a\\nb"));
+}
+
+#[test]
+fn string_byte_length_not_codepoints() {
+    // Multibyte utf-8 counts as bytes: "héllo" is 6 bytes.
+    assert_eq!(term("\"héllo\""), small_list("héllo".as_bytes()));
+}
+
+// ---------------------------------------------------------------------------
+// Lists, tuples, maps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_proper() {
+    assert_eq!(term("[]"), Term::Nil);
+    assert_eq!(
+        term("[1,2,3]"),
+        Term::List {
+            elements: vec![
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+                Term::SmallInteger(3)
+            ],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    assert_eq!(
+        term("[[]]"),
+        Term::List {
+            elements: vec![Term::Nil],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+#[test]
+fn list_spaced_bar_folds_to_proper() {
+    // The whitespace-sensitive quirk: a space before `|` is consumed as
+    // plist's `after`, defeating the improper-tail detection. `[1 | 2]`
+    // therefore parses as the PROPER list `[1, 2]`, not improper.
+    assert_eq!(
+        term("[1 | 2]"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    assert_eq!(
+        term("[1, 2 | 3]"),
+        Term::List {
+            elements: vec![
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+                Term::SmallInteger(3)
+            ],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+#[test]
+fn list_eager_bar_is_improper_cons() {
+    // `[1|2]` (no space before `|`) is the eager-improper form. ei
+    // emits degenerate headerless bytes (int(1) ++ int(2)); the
+    // semantically-correct Term is the improper cons `[1 | 2]`. The
+    // parser produces that correct value; the oracle excludes these
+    // (ei's bytes are not a single decodable term). See the scope doc.
+    assert_eq!(
+        term("[1|2]"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::SmallInteger(2)),
+        }
+    );
+    assert_eq!(
+        term("[1,2|3]"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::SmallInteger(3)),
+        }
+    );
+    assert_eq!(
+        term("[a|b]"),
+        Term::List {
+            elements: vec![atom("a")],
+            tail: Box::new(atom("b")),
+        }
+    );
+}
+
+#[test]
+fn tuple() {
+    assert_eq!(term("{}"), Term::Tuple(vec![]));
+    assert_eq!(
+        term("{1,2}"),
+        Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)])
+    );
+    assert_eq!(
+        term("{a,{b,c}}"),
+        Term::Tuple(vec![atom("a"), Term::Tuple(vec![atom("b"), atom("c")])])
+    );
+}
+
+#[test]
+fn map() {
+    assert_eq!(term("#{}"), Term::Map(vec![]));
+    assert_eq!(
+        term("#{a => 1}"),
+        Term::Map(vec![(atom("a"), Term::SmallInteger(1))])
+    );
+    assert_eq!(
+        term("#{a => 1, b => 2}"),
+        Term::Map(vec![
+            (atom("a"), Term::SmallInteger(1)),
+            (atom("b"), Term::SmallInteger(2)),
+        ])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Trailing bytes: ei parses one term and ignores the rest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trailing_bytes_after_first_term() {
+    let p = parse_term(b"[1,2]garbage").unwrap();
+    assert_eq!(
+        p.term,
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    assert_eq!(p.consumed, 5); // "[1,2]"
+    assert_eq!(p.trailing, 7); // "garbage"
+}
+
+#[test]
+fn trailing_second_token_ignored() {
+    let p = parse_term(b"42 43").unwrap();
+    assert_eq!(p.term, Term::SmallInteger(42));
+    assert_eq!(p.trailing, 3); // " 43"
+}
+
+#[test]
+fn leading_whitespace_skipped() {
+    let p = parse_term(b"  [1,2]  ").unwrap();
+    assert_eq!(
+        p.term,
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    // consumed counts leading skipped whitespace + the term; the two
+    // trailing spaces are unconsumed.
+    assert_eq!(p.trailing, 2);
+}
+
+// ---------------------------------------------------------------------------
+// ParseErrorKind: every variant reachable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_empty() {
+    assert_eq!(err(""), ParseErrorKind::Empty);
+    assert_eq!(err("   "), ParseErrorKind::Empty);
+}
+
+#[test]
+fn err_unexpected_byte() {
+    // Binaries are rejected (no << case).
+    assert_eq!(err("<<1,2,3>>"), ParseErrorKind::UnexpectedByte);
+    // Uppercase atom start (a variable).
+    assert_eq!(err("Var"), ParseErrorKind::UnexpectedByte);
+    // Underscore start (a variable).
+    assert_eq!(err("_X"), ParseErrorKind::UnexpectedByte);
+    // The `~` vararg format path is unusable; rejected.
+    assert_eq!(err("~a"), ParseErrorKind::UnexpectedByte);
+    // A bare leading dot.
+    assert_eq!(err(".5"), ParseErrorKind::UnexpectedByte);
+    // `$a` char literal is not the ei dialect.
+    assert_eq!(err("$a"), ParseErrorKind::UnexpectedByte);
+}
+
+#[test]
+fn err_unterminated_string() {
+    assert_eq!(err("\"unclosed"), ParseErrorKind::UnterminatedString);
+}
+
+#[test]
+fn err_unterminated_quoted_atom() {
+    assert_eq!(err("'unclosed"), ParseErrorKind::UnterminatedQuotedAtom);
+}
+
+#[test]
+fn err_bad_list() {
+    assert_eq!(err("[1,]"), ParseErrorKind::BadList);
+    assert_eq!(err("[1|2,3]"), ParseErrorKind::BadList);
+}
+
+#[test]
+fn err_bad_tuple() {
+    assert_eq!(err("{1,}"), ParseErrorKind::BadTuple);
+    assert_eq!(err("{,}"), ParseErrorKind::BadTuple);
+}
+
+#[test]
+fn err_bad_map() {
+    // BadMap is the map's own structural failure: a missing `=>` or a
+    // missing pair separator.
+    assert_eq!(err("#{a 1}"), ParseErrorKind::BadMap);
+    assert_eq!(err("#{a => 1 b => 2}"), ParseErrorKind::BadMap);
+}
+
+#[test]
+fn err_bad_map_element_propagates_inner_kind() {
+    // A malformed map *value* / *key* surfaces the inner element's
+    // error kind (more precise than a blanket BadMap): `#{a => }` fails
+    // parsing the value `}` as a term; `#{a => 1,}` fails parsing the
+    // next key `}`.
+    assert_eq!(err("#{a => }"), ParseErrorKind::UnexpectedByte);
+    assert_eq!(err("#{a => 1,}"), ParseErrorKind::UnexpectedByte);
+}
+
+#[test]
+fn err_carries_offset() {
+    let e = parse_term_only(b"<<1>>").expect_err("rejected");
+    assert_eq!(e.offset, 0);
+}

@@ -1,0 +1,20 @@
+[package]
+name = "erly-ei-term"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Parser for the ei_format text-term dialect (erl_call -a arguments) into erly_etf::Term values."
+
+# Layer 2: format reader (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
+# erly-etf (Term). Public surface declared in docs/crates/erly-ei-term.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

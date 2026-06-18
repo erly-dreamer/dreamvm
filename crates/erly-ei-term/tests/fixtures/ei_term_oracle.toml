@@ -1,0 +1,376 @@
+# ei_term_oracle.toml -- committed differential oracle for erly-ei-term
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-ei-term-oracle
+#
+# OTP release: 29
+# Probe:       crates/xtask/oracles/ei-term/probe.c (real libei)
+# Inputs:      crates/xtask/oracles/ei-term/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- human-readable label for the input case
+#   source       -- text fed to ei_x_format_wo_ver (erl_call's parser)
+#   result       -- hex of the ei_x_buff bytes (no version prefix),
+#                    or "ERR" when the ei scanner rejected the input
+#
+# The oracle test decodes the hex to a Term (erly-etf) and compares
+# STRUCTURALLY with the parser's Term: ei encodes an integer list as
+# LIST_EXT while erly-etf uses the term-equivalent STRING_EXT, and
+# both decode to the identical Erlang term. ERR entries assert the
+# parser returns Err.
+
+[[entry]]
+description = "int: zero"
+source = "0"
+result = "6100"
+
+[[entry]]
+description = "int: small band upper (255)"
+source = "255"
+result = "61FF"
+
+[[entry]]
+description = "int: just past small band (256, INTEGER_EXT)"
+source = "256"
+result = "6200000100"
+
+[[entry]]
+description = "int: negative one (INTEGER_EXT)"
+source = "-1"
+result = "62FFFFFFFF"
+
+[[entry]]
+description = "int: explicit plus sign"
+source = "+42"
+result = "612A"
+
+[[entry]]
+description = "int: negative"
+source = "-42"
+result = "62FFFFFFD6"
+
+[[entry]]
+description = "int: ERL_MAX (2^27-1, still INTEGER_EXT)"
+source = "134217727"
+result = "6207FFFFFF"
+
+[[entry]]
+description = "int: ERL_MAX+1 (2^27, SMALL_BIG_EXT)"
+source = "134217728"
+result = "6E040000000008"
+
+[[entry]]
+description = "int: ERL_MIN (-2^27, INTEGER_EXT)"
+source = "-134217728"
+result = "62F8000000"
+
+[[entry]]
+description = "int: ERL_MIN-1 (SMALL_BIG_EXT)"
+source = "-134217729"
+result = "6E040101000008"
+
+[[entry]]
+description = "int: i32::MAX (exceeds ERL_MAX, SMALL_BIG_EXT)"
+source = "2147483647"
+result = "6E0400FFFFFF7F"
+
+[[entry]]
+description = "int: i32::MAX+1 (SMALL_BIG_EXT)"
+source = "2147483648"
+result = "6E040000000080"
+
+[[entry]]
+description = "int: negative i32::MIN"
+source = "-2147483648"
+result = "6E040100000080"
+
+[[entry]]
+description = "int: i64::MAX (SMALL_BIG_EXT 8 bytes)"
+source = "9223372036854775807"
+result = "6E0800FFFFFFFFFFFFFF7F"
+
+[[entry]]
+description = "int: above i64::MAX (sscanf saturates to i64::MAX)"
+source = "99999999999999999999"
+result = "6E0800FFFFFFFFFFFFFF7F"
+
+[[entry]]
+description = "float: one point zero"
+source = "1.0"
+result = "463FF0000000000000"
+
+[[entry]]
+description = "float: negative"
+source = "-1.5"
+result = "46BFF8000000000000"
+
+[[entry]]
+description = "float: pi-ish"
+source = "3.14159"
+result = "46400921F9F01B866E"
+
+[[entry]]
+description = "float: trailing dot only"
+source = "1."
+result = "463FF0000000000000"
+
+[[entry]]
+description = "float: positive exponent (1.0e5 -> 100000.0)"
+source = "1.0e5"
+result = "4640F86A0000000000"
+
+[[entry]]
+description = "float: negative exponent"
+source = "2.5e-3"
+result = "463F647AE147AE147B"
+
+[[entry]]
+description = "float: capital E exponent"
+source = "1.5E2"
+result = "464062C00000000000"
+
+[[entry]]
+description = "atom: bare foo"
+source = "foo"
+result = "7703666F6F"
+
+[[entry]]
+description = "atom: with underscore and at-sign"
+source = "foo_bar@baz"
+result = "770B666F6F5F6261724062617A"
+
+[[entry]]
+description = "atom: mixed case after lowercase start"
+source = "fooBAR123"
+result = "7709666F6F424152313233"
+
+[[entry]]
+description = "atom: ok"
+source = "ok"
+result = "77026F6B"
+
+[[entry]]
+description = "quoted atom: with space"
+source = "'Hello World'"
+result = "770B48656C6C6F20576F726C64"
+
+[[entry]]
+description = "quoted atom: with at-sign (node name shape)"
+source = "'node@host'"
+result = "77096E6F646540686F7374"
+
+[[entry]]
+description = "quoted atom: escaped quote keeps backslash literal"
+source = ''''it\'s''''
+result = "770369745C"
+
+[[entry]]
+description = "quoted atom: multibyte utf8 read as latin1"
+source = "'café'"
+result = "7707636166C383C2A9"
+
+[[entry]]
+description = "string: hello"
+source = '"hello"'
+result = "6B000568656C6C6F"
+
+[[entry]]
+description = "string: empty (-> NIL)"
+source = '""'
+result = "6A"
+
+[[entry]]
+description = "string: backslash-n stays literal (no escape decode)"
+source = '"line1\nline2"'
+result = "6B000C6C696E65315C6E6C696E6532"
+
+[[entry]]
+description = "string: escaped quote keeps going"
+source = '"a\"b"'
+result = "6B0002615C"
+
+[[entry]]
+description = "string: multibyte utf8 byte length"
+source = '"héllo"'
+result = "6B000668C3A96C6C6F"
+
+[[entry]]
+description = "list: empty"
+source = "[]"
+result = "6A"
+
+[[entry]]
+description = "list: single small int"
+source = "[1]"
+result = "6C0000000161016A"
+
+[[entry]]
+description = "list: three small ints"
+source = "[1,2,3]"
+result = "6C000000036101610261036A"
+
+[[entry]]
+description = "list: of atoms"
+source = "[foo,bar,baz]"
+result = "6C000000037703666F6F7703626172770362617A6A"
+
+[[entry]]
+description = "list: nested"
+source = "[[1,2]]"
+result = "6C000000016C00000002610161026A6A"
+
+[[entry]]
+description = "list: nested empty"
+source = "[[]]"
+result = "6C000000016A6A"
+
+[[entry]]
+description = "list: mixed element types"
+source = '[1,foo,"str"]'
+result = "6C0000000361017703666F6F6B00037374726A"
+
+[[entry]]
+description = "list: spaced bar folds to proper [1,2]"
+source = "[1 | 2]"
+result = "6C00000002610161026A"
+
+[[entry]]
+description = "list: spaced bar multi folds to proper [1,2,3]"
+source = "[1, 2 | 3]"
+result = "6C000000036101610261036A"
+
+[[entry]]
+description = "list: spaced bar with list tail folds proper"
+source = "[1 | [2,3]]"
+result = "6C0000000261016C00000002610261036A6A"
+
+[[entry]]
+description = "tuple: empty"
+source = "{}"
+result = "6800"
+
+[[entry]]
+description = "tuple: pair"
+source = "{1,2}"
+result = "680261016102"
+
+[[entry]]
+description = "tuple: nested"
+source = "{a,{b,c}}"
+result = "68027701616802770162770163"
+
+[[entry]]
+description = "tuple: with list element"
+source = "{[1,2],x}"
+result = "68026C00000002610161026A770178"
+
+[[entry]]
+description = "tuple: erl_call mfa-args shape"
+source = "[{1,2},ok]"
+result = "6C0000000268026101610277026F6B6A"
+
+[[entry]]
+description = "map: single pair"
+source = "#{a => 1}"
+result = "74000000017701616101"
+
+[[entry]]
+description = "map: two pairs"
+source = "#{a => 1, b => 2}"
+result = "740000000277016161017701626102"
+
+[[entry]]
+description = "map: empty"
+source = "#{}"
+result = "7400000000"
+
+[[entry]]
+description = "map: list key"
+source = "#{[1,2] => 3}"
+result = "74000000016C00000002610161026A6103"
+
+[[entry]]
+description = "map: spaced"
+source = "#{ a => b }"
+result = "7400000001770161770162"
+
+[[entry]]
+description = "trailing: list then garbage"
+source = "[1,2]garbage"
+result = "6C00000002610161026A"
+
+[[entry]]
+description = "trailing: int then second token"
+source = "42 43"
+result = "612A"
+
+[[entry]]
+description = "trailing: leading whitespace skipped"
+source = "  [1,2]  "
+result = "6C00000002610161026A"
+
+[[entry]]
+description = "reject: binary literal (no << case in eiformat)"
+source = "<<1,2,3>>"
+result = "ERR"
+
+[[entry]]
+description = "reject: binary string"
+source = '<<"x">>'
+result = "ERR"
+
+[[entry]]
+description = "reject: uppercase atom start (variable)"
+source = "Var"
+result = "ERR"
+
+[[entry]]
+description = "reject: underscore variable"
+source = "_X"
+result = "ERR"
+
+[[entry]]
+description = "reject: empty input"
+source = ""
+result = "ERR"
+
+[[entry]]
+description = "reject: list trailing comma"
+source = "[1,]"
+result = "ERR"
+
+[[entry]]
+description = "reject: tuple trailing comma"
+source = "{1,}"
+result = "ERR"
+
+[[entry]]
+description = "reject: tuple leading comma"
+source = "{,}"
+result = "ERR"
+
+[[entry]]
+description = "reject: map missing value"
+source = "#{a => }"
+result = "ERR"
+
+[[entry]]
+description = "reject: map trailing comma"
+source = "#{a => 1,}"
+result = "ERR"
+
+[[entry]]
+description = "reject: bar with comma tail"
+source = "[1|2,3]"
+result = "ERR"
+
+[[entry]]
+description = "reject: leading dot"
+source = ".5"
+result = "ERR"
+
+[[entry]]
+description = "reject: dollar char literal (not ei dialect)"
+source = "$a"
+result = "ERR"

@@ -174,6 +174,15 @@ pub(super) fn otp_release() -> Result<String, String> {
     otp_release_for(&matrix.canonical.erlang)
 }
 
+/// Build a `Command` that runs `program` under the canonical mise-
+/// pinned Erlang version (`mise exec erlang@<canonical> -- <program>`).
+/// Used by oracle generators that need the pinned OTP toolchain
+/// (e.g. resolving `libei` paths via `code:root_dir()`).
+pub(super) fn mise_exec_for_canonical(program: &str) -> Result<Command, String> {
+    let matrix = crate::otp_matrix::load()?;
+    Ok(mise_exec(&matrix.canonical.erlang, program))
+}
+
 pub(super) fn verify_elixir_version() -> Result<String, String> {
     let matrix = crate::otp_matrix::load()?;
     let elixir_display = matrix

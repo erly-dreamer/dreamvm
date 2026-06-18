@@ -1169,6 +1169,17 @@ name = "erly-edoc"
 version = "0.0.0"
 
 [[package]]
+name = "erly-ei-term"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "erly-elixir-dbgi"
 version = "0.0.0"
 dependencies = [

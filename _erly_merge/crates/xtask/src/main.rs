@@ -203,6 +203,13 @@
 //!                              The probe calls erl_parse:parse_term/1 on each snippet
 //!                              and emits term_to_binary/1 as ETF hex. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-ei-term-oracle         Regenerate the erly-ei-term differential oracle by
+//!                              compiling `oracles/ei-term/probe.c` against the pinned
+//!                              OTP libei and driving the real ei_x_format_wo_ver (the
+//!                              erl_call -a parser) over `oracles/ei-term/inputs.toml`.
+//!                              Emits the ei_x_buff bytes as hex (or ERR on rejection).
+//!                              Requires the pinned OTP (libei) and a C compiler (`cc`).
+//!                              See ADR 0008.
 //!   sync-fixture-cache         Populate or update the project-local OTP source cache
 //!                              at `target/fixture-cache/otp/`. Clones the repo on first
 //!                              use (full clone); runs `git pull --ff-only` on subsequent
@@ -646,6 +653,7 @@ fn main() {
         Some("check-types-stdlib-coverage") => exit_on_err(oracle::check_types_stdlib_coverage()),
         Some("gen-elixir-spec-oracle") => exit_on_err(oracle::gen_elixir_spec_oracle()),
         Some("gen-erl-term-oracle") => exit_on_err(oracle::gen_erl_term_oracle()),
+        Some("gen-ei-term-oracle") => exit_on_err(oracle::gen_ei_term_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
@@ -734,6 +742,7 @@ fn usage() {
          gen-system-info-oracle, \
          gen-types-stdlib, check-types-stdlib, check-types-stdlib-coverage, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
+         gen-ei-term-oracle, \
          gen-boot-script-fixtures, \
          gen-app-resource-fixtures, gen-crashdump-fixtures, \
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
@@ -2504,6 +2513,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-erl-ast", 2),
         ("erly-elixir-dbgi", 2),
         ("erly-erl-term", 2),
+        ("erly-ei-term", 2),
         ("erly-etf", 2),
         // Sans-io io_lib output-formatting port (format / write / print).
         // Same-layer DAG above erly-etf per ADR 0009 (consumes Term and
