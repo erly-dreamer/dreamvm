@@ -20,8 +20,15 @@
 //!   loose equality (coerces numerics). `seqeq_2` (line 118): calls
 //!   `CMP_EQ(BIF_ARG_1, BIF_ARG_2)`, which is exact equality.
 //! - Ordering BIFs use `CMP_GT`, `CMP_GE`, `CMP_LT`, `CMP_LE` which
-//!   delegate to `erts_cmp` -- BEAM's total term ordering.
+//!   delegate to `erts_cmp(a, b, 0, 0)` -- ARITHMETIC comparison
+//!   (`exact == 0`), NOT the exact total term order. The difference is
+//!   observable only on numerically-equal integer/float pairs: `1 < 1.0`
+//!   is `false` because they compare equal arithmetically, whereas the
+//!   exact order (`erts_cmp_compound(.., 1, ..)`, used by maps /
+//!   `term_to_binary` / sort keys) applies an integer-before-float
+//!   tie-break. DREAM routes these BIFs through `Term::cmp_arith`.
 
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
@@ -145,46 +152,52 @@ pub fn bif_exact_ne(a: Term, b: Term) -> Result<Term, Exception> {
 // erlang:</2
 // ---------------------------------------------------------------------------
 
-/// `erlang:</2` -- less-than under BEAM total term ordering.
+/// `erlang:</2` -- less-than under arithmetic comparison (`exact == 0`).
 ///
-/// OTP source: `erl_bif_op.c` line 103 (`slt_2` calls `CMP_LT`).
+/// `1 < 1.0` is `false` (numerically equal). OTP source: `erl_bif_op.c`
+/// `slt_2` calls `CMP_LT` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "<", arity = 2, cost = 1)]
 pub fn bif_lt(a: Term, b: Term) -> Result<Term, Exception> {
-    Ok(bool_term(a < b))
+    Ok(bool_term(a.cmp_arith(&b) == Ordering::Less))
 }
 
 // ---------------------------------------------------------------------------
 // erlang:>/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:>/2` -- greater-than under BEAM total term ordering.
+/// `erlang:>/2` -- greater-than under arithmetic comparison (`exact == 0`).
 ///
-/// OTP source: `erl_bif_op.c` line 93 (`sgt_2` calls `CMP_GT`).
+/// `1 > 1.0` is `false` (numerically equal). OTP source: `erl_bif_op.c`
+/// `sgt_2` calls `CMP_GT` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = ">", arity = 2, cost = 1)]
 pub fn bif_gt(a: Term, b: Term) -> Result<Term, Exception> {
-    Ok(bool_term(a > b))
+    Ok(bool_term(a.cmp_arith(&b) == Ordering::Greater))
 }
 
 // ---------------------------------------------------------------------------
 // erlang:=</2
 // ---------------------------------------------------------------------------
 
-/// `erlang:=</2` -- less-than-or-equal under BEAM total term ordering.
+/// `erlang:=</2` -- less-than-or-equal under arithmetic comparison
+/// (`exact == 0`).
 ///
-/// OTP source: `erl_bif_op.c` line 108 (`sle_2` calls `CMP_LE`).
+/// `1 =< 1.0` and `1.0 =< 1` are both `true` (numerically equal). OTP
+/// source: `erl_bif_op.c` `sle_2` calls `CMP_LE` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=<", arity = 2, cost = 1)]
 pub fn bif_lte(a: Term, b: Term) -> Result<Term, Exception> {
-    Ok(bool_term(a <= b))
+    Ok(bool_term(a.cmp_arith(&b) != Ordering::Greater))
 }
 
 // ---------------------------------------------------------------------------
 // erlang:>=/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:>=/2` -- greater-than-or-equal under BEAM total term ordering.
+/// `erlang:>=/2` -- greater-than-or-equal under arithmetic comparison
+/// (`exact == 0`).
 ///
-/// OTP source: `erl_bif_op.c` line 98 (`sge_2` calls `CMP_GE`).
+/// `1 >= 1.0` is `true` (numerically equal). OTP source: `erl_bif_op.c`
+/// `sge_2` calls `CMP_GE` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = ">=", arity = 2, cost = 1)]
 pub fn bif_gte(a: Term, b: Term) -> Result<Term, Exception> {
-    Ok(bool_term(a >= b))
+    Ok(bool_term(a.cmp_arith(&b) != Ordering::Less))
 }

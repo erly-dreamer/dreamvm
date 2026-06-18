@@ -578,28 +578,38 @@ pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
 // erlang:max/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:max/2` -- return the larger of two terms (uses BEAM term order).
+/// `erlang:max/2` -- return the larger of two terms.
 ///
-/// Always succeeds; uses the same ordering as `>`.
-///
-/// OTP source: `bif.c` `max_2`.
+/// Always succeeds; uses the same arithmetic comparison as `<` (`exact == 0`),
+/// so `max(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
+/// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `max_2`:
+/// `CMP_LT(A, B) ? B : A`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "max", arity = 2, cost = 1)]
 pub fn bif_max(a: Term, b: Term) -> Result<Term, Exception> {
-    if a >= b { Ok(a) } else { Ok(b) }
+    if a.cmp_arith(&b) == std::cmp::Ordering::Less {
+        Ok(b)
+    } else {
+        Ok(a)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // erlang:min/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:min/2` -- return the smaller of two terms (uses BEAM term order).
+/// `erlang:min/2` -- return the smaller of two terms.
 ///
-/// Always succeeds.
-///
-/// OTP source: `bif.c` `min_2`.
+/// Always succeeds; uses the same arithmetic comparison as `<` (`exact == 0`),
+/// so `min(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
+/// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `min_2`:
+/// `CMP_GT(A, B) ? B : A`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "min", arity = 2, cost = 1)]
 pub fn bif_min(a: Term, b: Term) -> Result<Term, Exception> {
-    if a <= b { Ok(a) } else { Ok(b) }
+    if a.cmp_arith(&b) == std::cmp::Ordering::Greater {
+        Ok(b)
+    } else {
+        Ok(a)
+    }
 }
 
 // ---------------------------------------------------------------------------

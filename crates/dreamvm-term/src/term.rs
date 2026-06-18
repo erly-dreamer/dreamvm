@@ -1443,6 +1443,33 @@ impl Term {
             _ => self == other,
         }
     }
+
+    /// Comparison for the `<`, `>`, `=<`, `>=` operators (BEAM `is_lt` /
+    /// `is_ge`). Identical to the standard term order ([`Ord::cmp`]) EXCEPT
+    /// that a numerically-equal integer and float compare `Equal`.
+    ///
+    /// The operators use ARITHMETIC comparison for numbers, so `1 < 1.0` is
+    /// `false` and `1 >= 1.0` is `true` (verified against OTP 29.0.1). The
+    /// total term order ([`Ord::cmp`]) instead applies an integer-before-float
+    /// tie-break, which is the correct behaviour for map key ordering and the
+    /// `term_to_binary` canonical form but WRONG for the comparison operators.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_arith.c` `erl_lt`/`erl_ge` route
+    /// numeric operands through `CMP` with `exact==0` (arithmetic), whereas
+    /// `erts_cmp_compound` (sort / maps / term_to_binary) uses `exact==1`
+    /// where the integer-vs-float tie-break applies.
+    #[inline]
+    pub fn cmp_arith(&self, other: &Self) -> Ordering {
+        match (self.view(), other.view()) {
+            (ReprView::Int(a), ReprView::Float(b)) => compare_i64_to_float(a, b),
+            (ReprView::Float(a), ReprView::Int(b)) => compare_i64_to_float(b, a).reverse(),
+            (ReprView::BigInt(a), ReprView::Float(b)) => compare_bigint_to_float(a, b),
+            (ReprView::Float(a), ReprView::BigInt(b)) => compare_bigint_to_float(b, a).reverse(),
+            // Same-type and different-rank pairs have no integer/float
+            // tie-break to suppress; the total order is already correct.
+            _ => self.cmp(other),
+        }
+    }
 }
 
 /// Manual `Drop` for [`Term`] that walks long `Repr::Cons` spines
@@ -2137,6 +2164,25 @@ mod display_tests {
     }
     fn nil() -> Term {
         Term::nil()
+    }
+
+    #[test]
+    fn cmp_arith_treats_equal_int_and_float_as_equal() {
+        // Operators (`<`, `>`, `=<`, `>=`) use arithmetic comparison: a
+        // numerically-equal integer and float are Equal, NO tie-break. OTP
+        // 29.0.1: `1 < 1.0` is false, `1 >= 1.0` is true.
+        assert_eq!(int(1).cmp_arith(&float(1.0)), Ordering::Equal);
+        assert_eq!(float(1.0).cmp_arith(&int(1)), Ordering::Equal);
+        // Different values still order by magnitude.
+        assert_eq!(int(1).cmp_arith(&float(2.0)), Ordering::Less);
+        assert_eq!(float(2.0).cmp_arith(&int(1)), Ordering::Greater);
+        assert_eq!(int(2).cmp_arith(&float(1.0)), Ordering::Greater);
+        // Contrast: the total term order (`Ord::cmp`) DOES apply the
+        // integer-before-float tie-break (correct for maps / term_to_binary).
+        assert_eq!(int(1).cmp(&float(1.0)), Ordering::Less);
+        assert_eq!(float(1.0).cmp(&int(1)), Ordering::Greater);
+        // Cross-rank pairs are unaffected (number < atom in both).
+        assert_eq!(int(1).cmp_arith(&atom("a")), Ordering::Less);
     }
     fn cons(h: Term, t: Term) -> Term {
         Term::cons(h, t)

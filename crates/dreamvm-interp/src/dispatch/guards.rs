@@ -17,6 +17,8 @@
 //! the former can raise `badarg` through `raise_exc!` on a non-integer arity
 //! operand, and the latter has its own multi-way branch shape.
 
+use std::cmp::Ordering;
+
 use dreamvm_ir::{DreamModule, Label, Operand};
 use dreamvm_term::ReprView;
 
@@ -111,7 +113,10 @@ pub(crate) fn is_ge<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let passed = peek_operand(a, process)? >= peek_operand(b, process)?;
+    // `>=` uses arithmetic comparison: a numerically-equal integer and float
+    // are Equal (no integer-before-float tie-break), so `1 >= 1.0` is true.
+    // See `Term::cmp_arith`.
+    let passed = peek_operand(a, process)?.cmp_arith(peek_operand(b, process)?) != Ordering::Less;
     branch_on(process, module, fail, passed)
 }
 
@@ -123,7 +128,9 @@ pub(crate) fn is_lt<P: SchedulingPolicy>(
     a: &Operand,
     b: &Operand,
 ) -> Result<(), InterpError> {
-    let passed = peek_operand(a, process)? < peek_operand(b, process)?;
+    // `<` uses arithmetic comparison (see `is_ge` / `Term::cmp_arith`): `1 <
+    // 1.0` is false because numerically-equal numbers compare Equal.
+    let passed = peek_operand(a, process)?.cmp_arith(peek_operand(b, process)?) == Ordering::Less;
     branch_on(process, module, fail, passed)
 }
 

@@ -462,7 +462,8 @@ mod shims_impl {
         if a == b { 1 } else { 0 }
     }
 
-    /// `is_ge`: returns 1 if a >= b (BEAM term order), 0 if not.
+    /// `is_ge`: returns 1 if a >= b, 0 if not. Uses arithmetic comparison
+    /// (`Term::cmp_arith`, OTP `exact == 0`): `1 >= 1.0` is true.
     pub extern "C" fn shim_is_ge(
         frame: *mut JitFrame,
         _ctx: u64,
@@ -472,10 +473,15 @@ mod shims_impl {
     ) -> u64 {
         let a = unsafe { decode_operand(frame, a_enc) };
         let b = unsafe { decode_operand(frame, b_enc) };
-        if a >= b { 1 } else { 0 }
+        if a.cmp_arith(&b) != std::cmp::Ordering::Less {
+            1
+        } else {
+            0
+        }
     }
 
-    /// `is_lt`: returns 1 if a < b, 0 if not.
+    /// `is_lt`: returns 1 if a < b, 0 if not. Uses arithmetic comparison
+    /// (`Term::cmp_arith`, OTP `exact == 0`): `1 < 1.0` is false.
     pub extern "C" fn shim_is_lt(
         frame: *mut JitFrame,
         _ctx: u64,
@@ -485,7 +491,11 @@ mod shims_impl {
     ) -> u64 {
         let a = unsafe { decode_operand(frame, a_enc) };
         let b = unsafe { decode_operand(frame, b_enc) };
-        if a < b { 1 } else { 0 }
+        if a.cmp_arith(&b) == std::cmp::Ordering::Less {
+            1
+        } else {
+            0
+        }
     }
 
     /// `is_integer`: returns 1 if src is an integer (Int or BigInt), 0 if not.
