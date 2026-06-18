@@ -369,14 +369,19 @@ remaining work items.
     `Process`, populated only when `monitor/3` carries `{tag, T}` (the tag is
     retained until the monitor fires, so it needs off-heap detach -- reuse the
     `Stored`/`OffHeap` pattern). Touch points: (1) `bif_monitor_3` parses `{tag,
-    T}` (currently dropped) and records it; (2) the DOWN-message BUILDER at the
-    monitor-fire/exit path (where `{'DOWN', Ref, process, Pid, Reason}` is
-    constructed -- NOT `flush_down_message`, which only removes DOWNs) reads the
-    observer's tag for `Ref`, substituting it for the `'DOWN'` atom; (3)
-    `demonitor` removes the tag entry. ~5-8 sites, additive (defaults to
-    `'DOWN'`), but spans the monitor lifecycle across the signal core. Uncommon
-    feature (gen_statem typed monitors); de-prioritised behind functional-parity
-    items with real consumers, scoped for a focused session.
+    T}` (currently dropped) and records the tag keyed by ref; (2) the DOWN is
+    built by `signal_queue::down_message{,_with_object}` (the `'DOWN'` atom is
+    interned there) and called from MULTIPLE delivery paths -- `table.rs`
+    `deliver_immediate_named_down` (named-monitor immediate down), the
+    exit-process monitor-fire, and the dist remote-down path -- so each must read
+    the tag for `Ref` and substitute it (NOT `flush_down_message`, which only
+    removes DOWNs); (3) `demonitor` + exit cleanup drop the tag entry; the
+    cross-node (dist) tag would also need protocol plumbing (drop to `'DOWN'` is
+    an acceptable v0.6 limitation). ~8-12 sites across the monitor/signal/exit
+    core, additive (defaults to `'DOWN'`). Uncommon feature (gen_statem typed
+    monitors) with NO current DREAM consumer (workloads use `{alias, _}`, which
+    IS implemented); de-prioritised per `scope-and-completeness.md`'s
+    promote-on-consumer rule, scoped here for a focused session.
   - **Lower-risk same-process boundaries (not the retained/cross-process
     class):** the process dictionary, a caught exception's reason, and HO-BIF/
     apply-fun continuation snapshots are all retained WITHIN the producing
