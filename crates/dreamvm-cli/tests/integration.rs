@@ -2838,9 +2838,23 @@ fn dream_elixir_e_preserves_string_literals() {
         "DREAM elixir string-literal eval",
     );
 
+    // System Elixir emits a locale-dependent latin1 native-encoding warning
+    // to stderr when the shell locale is not UTF-8; DREAM's launcher does not.
+    // That warning is environment noise outside this test's contract (a string
+    // literal in `-e` survives to stdout), so normalize it out before the
+    // stderr differential -- a genuine DREAM error on stderr still fails here.
+    let strip_encoding_warning = |s: &str| {
+        s.lines()
+            .filter(|l| !l.contains("native name encoding of latin1"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     assert_eq!(dream.status.code(), c_elixir.status.code());
     assert_eq!(dream.stdout, c_elixir.stdout);
-    assert_eq!(dream.stderr, c_elixir.stderr);
+    assert_eq!(
+        strip_encoding_warning(&dream.stderr),
+        strip_encoding_warning(&c_elixir.stderr)
+    );
     assert_eq!(dream.stdout, "ok\n");
 }
 
