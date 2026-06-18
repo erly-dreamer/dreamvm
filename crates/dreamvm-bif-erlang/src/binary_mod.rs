@@ -333,9 +333,19 @@ fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, E
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    let (global, trim, trim_all) = parse_split_opts(options)?;
+    let (global, trim, trim_all, scope) = parse_split_opts(options)?;
 
-    let ms = find_matches(&bytes, &arg, global);
+    // `{scope, {Pos, Len}}` restricts where split points are searched; the
+    // surrounding bytes still appear in the output parts (matches are offset
+    // back into the full subject, which is then split).
+    let (lo, hi) = match scope {
+        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
+        None => (0, bytes.len()),
+    };
+    let ms: Vec<(usize, usize)> = find_matches(&bytes[lo..hi], &arg, global)
+        .into_iter()
+        .map(|(s, l)| (s + lo, l))
+        .collect();
     let mut parts: Vec<Term> = Vec::new();
     let mut last = 0usize;
     for (s, l) in &ms {
@@ -359,14 +369,16 @@ fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, E
     Ok(build_list(parts))
 }
 
-fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool), Exception> {
+#[allow(clippy::type_complexity)]
+fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i64)>), Exception> {
     let mut global = false;
     let mut trim = false;
     let mut trim_all = false;
+    let mut scope: Option<(i64, i64)> = None;
     let mut cur = options.clone();
     loop {
         match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok((global, trim, trim_all)),
+            ReprOwned::Nil => return Ok((global, trim, trim_all, scope)),
             ReprOwned::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
                 match head.view() {
@@ -376,6 +388,22 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool), Exception> {
                         "trim_all" => trim_all = true,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
+                    ReprView::Tuple(elems)
+                        if elems.len() == 2
+                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
+                    {
+                        let ReprView::Tuple(sc) = elems[1].view() else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        if sc.len() != 2 {
+                            return Err(Exception::badarg_no_interner());
+                        }
+                        let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
+                        else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        scope = Some((pos, len));
+                    }
                     ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
