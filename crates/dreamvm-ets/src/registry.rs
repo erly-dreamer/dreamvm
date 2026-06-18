@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Arena, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use dreamvm_bif_traits::BifProcess;
@@ -1919,7 +1919,15 @@ impl EtsRegistry {
                         if let ReprView::Pid(p) = elems[1].view() {
                             changes.push(SetOpt::HeirPid {
                                 pid: p.inner().clone(),
-                                data: elems[2].clone(),
+                                // Detach off-heap: the heir data is retained in
+                                // the table config (independent of every
+                                // process's GC) and read into the
+                                // `{'ETS-TRANSFER', ...}` message on owner exit.
+                                // A sharing `clone` under the C4 flip would leave
+                                // it pointing into the setting process's young
+                                // arena, dangling after that process GCs (the
+                                // same write-side UAF as the ETS object writers).
+                                data: elems[2].copy_into(&mut Arena::off_heap()),
                             });
                         } else {
                             return Err(EtsError::BadArg);
@@ -2810,7 +2818,11 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                     if let ReprView::Pid(p) = elems[1].view() {
                         opts.heir = HeirConfig::Pid {
                             pid: p.inner().clone(),
-                            data: elems[2].clone(),
+                            // Detach off-heap (see the `setopts` heir path): the
+                            // data is retained in the table config and read into
+                            // the owner-exit transfer message, so a sharing
+                            // `clone` would dangle after the creating process GCs.
+                            data: elems[2].copy_into(&mut Arena::off_heap()),
                         };
                     } else {
                         return Err(EtsError::BadArg);

@@ -280,20 +280,21 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**ETS write-side off-heap detach (flip-ON use-after-free / `mix test` SIGSEGV).**
-`dream mix test` of a GenServer using `cast` crashed the shipped flip-ON VM
-~5/6 runs (SIGSEGV/SIGILL/panic). AddressSanitizer over `dream mix test`
-root-caused it: `ets:update_element` (and `update_counter`/`select_replace`)
-stored the new field by `val.clone()` -- a flip-ON word-copy that SHARES the
-updating process's young-arena cons cells -- into the off-heap ETS row. The
-process's next minor GC freed those cells (ASan: alloc `op_put_list`->`Term::cons`
-in a young `Region`; freed `gc_minor_arena`), and a later `ets:lookup` `copy_into`
-read the freed cell. `insert_one` already detached via `copy_into(&mut
-Arena::off_heap())`; the three update-family writers were missed. Fixed all three
-to detach off-heap. Differential test `dream_ets_update_element_survives_caller_gc`
-pins it (update + force caller GC + heap churn + read-back; verified to FAIL 3/3
-on the reverted code, pass 3/3 fixed); the `mix test` GenServer-cast fixture is
-now 8/8 clean. ETS (330) + interp suites green; gate green.
+**Ownership-boundary escape audit pass + ETS heir-data off-heap detach.**
+After the ASan-found ETS-write use-after-free, swept every flip-ON term-
+retention boundary (terms kept beyond the producing process's GC). Verified-safe
+by reading each store site: `persistent_term` put/put_new, timers
+(`detach_timer_terms`), the mailbox (`push_with_token` copy_into), and signals
+(`push_signal` detach_terms). Found + fixed one more escape: an ETS table's heir
+`Data` (`ets:new(_, [{heir, Pid, Data}])` / `ets:setopts`) was stored via `clone`
+into the long-lived table config, so on owner exit the `{'ETS-TRANSFER', ...}`
+message read it after the owner GC'd the shared cells. Now `copy_into(off_heap)`
+at both parse sites; differential test `dream_ets_heir_data_survives_owner_gc_and_exit`
+(owner sets fresh-list Data, GCs, exits; heir must get it intact) -- FAILS 3/3
+reverted, passes fixed. `ets:give_away/3` GiftData verified safe (immediate
+mailbox send). Audit not closed: monitor custom-tag, HO/apply-fun continuation
+snapshots, exception-reason retention, the process dictionary, and the still-owed
+debug-build checker remain. ETS (330) + gate green.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the

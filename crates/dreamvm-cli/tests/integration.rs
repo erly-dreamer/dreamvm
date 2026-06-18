@@ -3108,6 +3108,71 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
     );
 }
 
+/// An ETS table's heir `Data` (`ets:new(_, [{heir, Pid, Data}])`) is retained
+/// in the table config and read into the `{'ETS-TRANSFER', Tid, From, Data}`
+/// message on owner exit. It must be detached off-heap, not stored via a
+/// sharing `clone`: under the C4 flip a share would leave it pointing into the
+/// owner's young arena, dangling once the owner GCs -- so the transfer reads
+/// freed memory. This drives the full path: an owner spawns, sets a fresh-list
+/// heir Data, GCs (reclaiming the un-detached cells), then exits; the heir must
+/// receive the Data intact.
+#[cfg(unix)]
+#[test]
+fn dream_ets_heir_data_survives_owner_gc_and_exit() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skip: dream_ets_heir_data_survives_owner_gc_and_exit requires mise OTP 29.0.1");
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    let expr = r#"Parent = self(), Owner = spawn(fun () -> _T = ets:new(t, [public, {heir, Parent, lists:seq(1, 500)}]), erlang:garbage_collect(), Parent ! ready, receive die -> ok end end), receive ready -> ok end, Owner ! die, receive {'ETS-TRANSFER', _Tid, Owner, Data} -> io:format("~p~n", [lists:sum(Data)]) after 3000 -> io:format("timeout~n") end, halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM ets heir transfer",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM ets heir transfer",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "125250\n",
+        "C BEAM oracle: heir receives the intact 1..500 list (sum 125250)"
+    );
+    assert!(
+        dream.status.success(),
+        "ETS heir transfer after owner GC+exit must not crash (off-heap detach). \
+         DREAM exit {:?} stderr:\n{}",
+        dream.status.code(),
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "the heir Data must survive the owner's GC + exit intact. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// `ets:update_element` (and `update_counter`/`select_replace`) must store the
 /// new value DETACHED into the table's off-heap arena, not via a sharing
 /// `clone`. Under the C4 copying collector a shared store leaves the off-heap

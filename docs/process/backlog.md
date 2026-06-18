@@ -339,6 +339,14 @@ remaining work items.
       `update_element`/`update_counter`/`select_replace` all
       `copy_into(off_heap)`; `delete_object` is removal-only (compares, never
       stores).
+    - **ETS heir `Data` -- FIXED 2026-06-18.** `ets:new(_, [{heir, Pid, Data}])`
+      and `ets:setopts(_, {heir, Pid, Data})` stored `Data` via `clone` into the
+      long-lived table config; on owner exit the `{'ETS-TRANSFER', ...}` message
+      read it after the owner's GC freed the shared cells. Now
+      `copy_into(off_heap)` at both parse sites (`registry.rs`); pinned by
+      `dream_ets_heir_data_survives_owner_gc_and_exit` (fails 3/3 reverted).
+      `ets:give_away/3` `GiftData` is SAFE (sent immediately via the mailbox,
+      which `push_with_token`-detaches; not retained in the config).
     - **`persistent_term` put/put_new** -- both `copy_into(off_heap)` key AND
       value before storing (`dreamvm-persistent-term/src/store.rs`).
     - **Timers** (`send_after`/`start_timer`) -- `detach_timer_terms` off-heaps
@@ -346,8 +354,8 @@ remaining work items.
     - **Mailbox message push** (`push_with_token`) -- `copy_into` the receiver's
       arena (or off-heap for an off-heap msgq) by construction.
     - **Signal push** (`push_signal`) -- auto `detach_terms()` by construction.
-  - **STILL UNVERIFIED (next pass):** ETS `give_away`/heir transfer payloads,
-    the monitor custom-tag term (OTP 24+ `monitor(_, _, [{tag, T}])`), the
+  - **STILL UNVERIFIED (next pass):** the monitor custom-tag term
+    (OTP 24+ `monitor(_, _, [{tag, T}])`), the
     HO-BIF/apply-fun continuation snapshots beyond the C11 filtermap fix,
     exception-reason retention into a catcher's stack, and the process-dictionary
     boundary. AND the systematic guards (2)+(3) -- a debug-build assertion at the
