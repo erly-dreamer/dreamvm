@@ -3108,6 +3108,65 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
     );
 }
 
+/// `monitor/3` with the OTP 24+ `{tag, T}` option must deliver the DOWN message
+/// with `T` as its first element (`{T, Ref, process, Pid, Reason}`) instead of
+/// the default `'DOWN'` atom. A bare `monitor/2` still uses `'DOWN'`. This pins
+/// `element(1)` of the DOWN (the ref/pid identity terms differ across VMs, so the
+/// tag element is the stable contract).
+#[cfg(unix)]
+#[test]
+fn dream_monitor_custom_tag_drives_down_first_element() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_monitor_custom_tag_drives_down_first_element requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // Three cases on one line: custom atom tag, custom tuple tag, and the
+    // default (no tag) -> 'DOWN'. Print the first element of each DOWN.
+    let expr = r#"F = fun(Opts) -> P = spawn(fun() -> ok end), _ = monitor(process, P, Opts), receive M -> element(1, M) after 1000 -> timeout end end, G = fun() -> P = spawn(fun() -> ok end), _ = monitor(process, P), receive M -> element(1, M) after 1000 -> timeout end end, io:format("~p ~p ~p~n", [F([{tag, my_tag}]), F([{tag, {c, 1}}]), G()]), halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM monitor custom tag",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM monitor custom tag",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "my_tag {c,1} 'DOWN'\n",
+        "C BEAM oracle: custom tags drive the DOWN first element; bare monitor uses 'DOWN'"
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "monitor/3 {{tag, T}} must drive the DOWN first element. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// An ETS table's heir `Data` (`ets:new(_, [{heir, Pid, Data}])`) is retained
 /// in the table config and read into the `{'ETS-TRANSFER', Tid, From, Data}`
 /// message on owner exit. It must be detached off-heap, not stored via a

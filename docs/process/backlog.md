@@ -359,29 +359,18 @@ remaining work items.
     list+binary payloads, large binaries through ETS + the process mailbox, all
     under forced `garbage_collect` pressure): 5/5 clean, no UAF -- the by-reading
     audit holds under load.
-  - **Monitor custom-tag -- NO escape, but a FUNCTIONAL gap.** `monitor/3
-    {tag, T}` is silently ignored (DREAM always emits `'DOWN'`), so nothing is
-    stored (no memory-safety issue). Implementing the OTP 24+ custom DOWN tag
-    (`{T, Ref, process, Pid, Reason}` instead of `'DOWN'`). LOWER-RIPPLE PLAN
-    (refined 2026-06-18): do NOT change the `monitors_in` value type -- it has 68
-    references across 5 crates (process/dist/node/sched/bif). Instead add an
-    ADDITIVE observer-side `monitor_tags: HashMap<ErlRef, OffHeapTerm>` on
-    `Process`, populated only when `monitor/3` carries `{tag, T}` (the tag is
-    retained until the monitor fires, so it needs off-heap detach -- reuse the
-    `Stored`/`OffHeap` pattern). Touch points: (1) `bif_monitor_3` parses `{tag,
-    T}` (currently dropped) and records the tag keyed by ref; (2) the DOWN is
-    built by `signal_queue::down_message{,_with_object}` (the `'DOWN'` atom is
-    interned there) and called from MULTIPLE delivery paths -- `table.rs`
-    `deliver_immediate_named_down` (named-monitor immediate down), the
-    exit-process monitor-fire, and the dist remote-down path -- so each must read
-    the tag for `Ref` and substitute it (NOT `flush_down_message`, which only
-    removes DOWNs); (3) `demonitor` + exit cleanup drop the tag entry; the
-    cross-node (dist) tag would also need protocol plumbing (drop to `'DOWN'` is
-    an acceptable v0.6 limitation). ~8-12 sites across the monitor/signal/exit
-    core, additive (defaults to `'DOWN'`). Uncommon feature (gen_statem typed
-    monitors) with NO current DREAM consumer (workloads use `{alias, _}`, which
-    IS implemented); de-prioritised per `scope-and-completeness.md`'s
-    promote-on-consumer rule, scoped here for a focused session.
+  - **Monitor custom-tag -- LANDED for LOCAL monitors (2026-06-18).** `monitor/3
+    {tag, T}` (OTP 24+) now drives the DOWN's first element (`{T, Ref, process,
+    Object, Reason}` instead of `'DOWN'`). A table-level `ProcessTable::
+    monitor_tags: HashMap<ErlRef, Term>` (off-heap-detached on insert) holds the
+    tag keyed by ref; `down_message_with_object_tagged` builds the tagged tuple;
+    `bif_monitor_3` records the tag; the pid-target DOWN-build (interp signal
+    drain) and the name-target exit-fire read+remove it; `demonitor` and observer
+    exit drop it. Differential test
+    `dream_monitor_custom_tag_drives_down_first_element`. REMAINING: the
+    CROSS-NODE (dist) tag still drops to `'DOWN'` -- the tag is not carried over
+    the dist DOWN protocol (a remote monitored pid's DOWN ignores the tag);
+    promote when a dist consumer needs typed remote monitors.
   - **Lower-risk same-process boundaries (not the retained/cross-process
     class):** the process dictionary, a caught exception's reason, and HO-BIF/
     apply-fun continuation snapshots are all retained WITHIN the producing

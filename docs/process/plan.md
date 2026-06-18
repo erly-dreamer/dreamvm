@@ -280,18 +280,20 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**`persistent_term` compile-time off-heap guard (`OffHeap` newtype).** The last
-table-like retention store now matches the ETS `Stored` guard: the
-`persistent_term` store holds `HashMap<Term, OffHeap>`, where `OffHeap`
-(`dreamvm-persistent-term::store`) is built only by `OffHeap::detach`
-(`copy_into(off_heap)`) and `Deref<Target = Term>`s for reads. `put`/`put_new`
-therefore cannot store a process-collectable value -- the use-after-free class is
-a type error here too. `read()`/`write()` were made private (the value type is an
-internal detail; external callers only use `put`/`get`/`erase`/`all_pairs`). So
-EVERY table-like store -- ETS objects, ETS heir, and persistent_term -- now closes
-the UAF class at compile time. Validated: 26 persistent_term tests, interp, 84 CLI
-integration tests, a `persistent_term` GC-survival differential (`sum(1..300)`
-intact after `garbage_collect`), and gate all green.
+**`monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local monitors).** A
+`monitor/3` with `{tag, T}` now delivers `{T, Ref, process, Object, Reason}`
+instead of the default `{'DOWN', ...}` -- previously the tag was silently
+dropped. Implemented additively via a table-level `ProcessTable::monitor_tags:
+HashMap<ErlRef, Term>` (the tag is off-heap-detached on insert, retained until
+the monitor fires/demonitors): `bif_monitor_3` records it; the new
+`signal_queue::down_message_with_object_tagged` builds the tagged tuple; the
+pid-target DOWN-build (interp signal drain) and the name-target exit-fire
+read+remove it; `demonitor` and observer-exit clean it up. Any term is a valid
+tag; absent -> `'DOWN'` (existing behaviour unchanged). Differential test
+`dream_monitor_custom_tag_drives_down_first_element` (custom atom, custom tuple,
+and bare-`monitor/2` default) matches C BEAM; 135 process + interp tests + gate
+green. Cross-node (dist) tags still drop to `'DOWN'` (not carried over the dist
+DOWN protocol) -- filed.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
@@ -301,8 +303,10 @@ target module; tracing logs default to stderr not stdout; the validated
 object-writer use-after-free; the full ownership-boundary escape-audit pass
 (persistent_term/timers/mailbox/signals verified-safe); the ETS heir-`Data`
 off-heap detach; the runtime store-site off-heap debug checker
-(`Term::debug_assert_off_heap`, guard 3); and the ETS `Stored` compile-time
-guard (guard 2, object writers + heir) -- all on `main`, see the git log.)
+(`Term::debug_assert_off_heap`, guard 3); the ETS `Stored` compile-time
+guard (guard 2, object writers + heir); and the `persistent_term` `OffHeap`
+compile-time guard (every table-like store now closes the UAF class at compile
+time) -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

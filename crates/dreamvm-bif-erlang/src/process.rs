@@ -3042,6 +3042,18 @@ fn bif_monitor_3(
         }
     }
 
+    // OTP 24+ `{tag, T}`: record the custom DOWN tag keyed by the monitor ref so
+    // the DOWN-build sites use it instead of `'DOWN'`. Detach off-heap -- the tag
+    // is retained until the monitor fires/demonitors, so it must not share the
+    // monitoring process's collectable arena.
+    if let Some(tag) = options.tag
+        && let ReprView::Ref(r) = result.view()
+    {
+        let tag_off = tag.copy_into(&mut Arena::off_heap());
+        tag_off.debug_assert_off_heap("erlang:monitor/3 tag");
+        table.monitor_tags.insert(r.inner().clone(), tag_off);
+    }
+
     Ok(result)
 }
 
@@ -3049,6 +3061,9 @@ fn bif_monitor_3(
 struct MonitorOpts {
     /// `true` if any `{alias, ...}` option was present.
     has_alias: bool,
+    /// The `{tag, T}` custom DOWN tag, if given (OTP 24+). `None` -> default
+    /// `'DOWN'`. Any term is accepted as the tag.
+    tag: Option<Term>,
 }
 
 /// Parse the options list from `erlang:monitor/3`.
@@ -3072,7 +3087,10 @@ struct MonitorOpts {
 ///   OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680
 ///   (`case am_priority`).
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
-    let mut result = MonitorOpts { has_alias: false };
+    let mut result = MonitorOpts {
+        has_alias: false,
+        tag: None,
+    };
     let mut cur = opts;
     loop {
         match cur.view() {
@@ -3089,7 +3107,10 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
                         if is_atom_named(&elems[0], "alias") {
                             result.has_alias = true;
                         } else if is_atom_named(&elems[0], "tag") {
-                            // tag option: accepted (silently ignored; DOWN always uses 'DOWN').
+                            // {tag, T}: customise the monitor's DOWN tag (OTP 24+).
+                            // Any term is a valid tag; the last one wins (OTP keeps
+                            // the final {tag,_} in the option list).
+                            result.tag = Some(elems[1].clone());
                         } else {
                             return Err(Exception::badarg_no_interner());
                         }

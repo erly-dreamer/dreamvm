@@ -911,6 +911,23 @@ pub struct ProcessTable {
     /// (`erlang:unalias/1`) or when the monitor is demonitored with flush.
     pub alias_table: HashMap<ErlRef, ErlPid>,
 
+    /// Custom monitor DOWN tags (OTP 24+ `monitor/3` `{tag, T}` option):
+    /// `monitor_ref -> Tag`. When a monitor fires, its DOWN message uses `Tag`
+    /// as its first element (`{Tag, Ref, process|port, Object, Reason}`) instead
+    /// of the default `'DOWN'` atom. Absent ref -> default `'DOWN'`. The tag is
+    /// retained from `monitor/3` until the monitor fires or is demonitored, so
+    /// it is detached off-heap on insert (it must not share the monitoring
+    /// process's collectable arena -- the ownership-boundary discipline).
+    ///
+    /// Table-level (keyed by ref) rather than a field on `Signal::Down`, because
+    /// the codebase deliberately does not widen the `Down` signal (a cross-crate
+    /// ripple through every producer/consumer); every DOWN-build site has the
+    /// `ProcessTable` and looks the tag up here.
+    ///
+    /// OTP: `erts/emulator/beam/erl_monitor_link.h` `ErtsMonitorDataExtended`
+    /// `u.refc` + the `tag` term; `erts_monitor_opts` `am_tag`.
+    pub monitor_tags: HashMap<ErlRef, Term>,
+
     /// Local name registry: atom name -> pid-or-port.
     ///
     /// Implements `erlang:register/2`, `erlang:whereis/1`,
@@ -1080,6 +1097,7 @@ impl ProcessTable {
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
+            monitor_tags: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
@@ -1125,6 +1143,7 @@ impl ProcessTable {
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
+            monitor_tags: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers,
@@ -2871,6 +2890,8 @@ impl ProcessTable {
             }
         }
         self.processes.insert(obs_pid, observer);
+        // Drop any custom DOWN tag for this monitor (it will never fire now).
+        self.monitor_tags.remove(&mref.0);
         true
     }
 
@@ -2998,6 +3019,9 @@ impl ProcessTable {
             if let Some(target_proc) = self.processes.get_mut(target_pid) {
                 target_proc.monitors_in.remove(ref_id);
             }
+            // Drop any custom DOWN tag for a monitor the exiting observer held
+            // (it can never fire now -- the observer is gone).
+            self.monitor_tags.remove(ref_id);
         }
 
         // Symmetric cleanup of suspend monitors (erlang:suspend_process/1,2):
@@ -3205,12 +3229,23 @@ impl ProcessTable {
             // untouched.
             if let Some(name_idx) = name_monitors_in.get(monitor_ref) {
                 let object = crate::signal_queue::name_node_object(name_idx, &local_node);
-                let down = crate::signal_queue::down_message_with_object(
-                    monitor_ref,
-                    object,
-                    reason_term.clone(),
-                    &self.atom_table,
-                );
+                // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
+                // ref; absent -> default `'DOWN'`.
+                let down = match self.monitor_tags.remove(monitor_ref) {
+                    Some(tag) => crate::signal_queue::down_message_with_object_tagged(
+                        monitor_ref,
+                        tag,
+                        object,
+                        reason_term.clone(),
+                        &self.atom_table,
+                    ),
+                    None => crate::signal_queue::down_message_with_object(
+                        monitor_ref,
+                        object,
+                        reason_term.clone(),
+                        &self.atom_table,
+                    ),
+                };
                 if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                     // Gate on the monitor still being live (the observer may have
                     // demonitored), mirroring the interp B1 `still_subscribed`

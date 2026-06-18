@@ -499,11 +499,35 @@ pub fn down_message_with_object(
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Term {
     let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
+    down_message_with_object_tagged(
+        ref_id,
+        Term::atom_indexed(down_idx),
+        object,
+        reason,
+        atom_table,
+    )
+}
+
+/// Build a DOWN message with an explicit first-element `tag` (OTP 24+
+/// `monitor/3` `{tag, T}`): `{Tag, Ref, process, Object, Reason}`. The
+/// default-`'DOWN'` form is [`down_message_with_object`]; a tagged monitor
+/// passes its stored `Tag` (looked up in `ProcessTable::monitor_tags` by the
+/// DOWN-build site).
+///
+/// OTP: `erl_proc_sig_queue.c` builds `TUPLE5(tag, ...)` where `tag` is the
+/// monitor's `tag` term (`am_DOWN` when none was given).
+pub fn down_message_with_object_tagged(
+    ref_id: &ErlRef,
+    tag: Term,
+    object: Term,
+    reason: Term,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Term {
     let process_idx = atom_table
         .intern("process")
         .expect("atom table cap exceeded");
     Term::tuple(vec![
-        Term::atom_indexed(down_idx),
+        tag,
         Term::reference(Ref::new(ref_id.clone())),
         Term::atom_indexed(process_idx),
         object,

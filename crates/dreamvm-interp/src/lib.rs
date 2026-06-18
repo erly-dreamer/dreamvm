@@ -18430,12 +18430,24 @@ fn drain_signals(
                         *guard = Some(error_term);
                     }
                 }
-                let msg = dreamvm_process::signal_queue::down_message(
-                    &ref_id,
-                    &pid,
-                    reason,
-                    ctx.atom_table,
-                );
+                // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
+                // one-shot, so `remove` both reads it and cleans it up) and use
+                // it as the message's first element; absent -> default `'DOWN'`.
+                let msg = match ctx.table.monitor_tags.remove(&ref_id) {
+                    Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
+                        &ref_id,
+                        tag,
+                        Term::pid(pid.clone()),
+                        reason,
+                        ctx.atom_table,
+                    ),
+                    None => dreamvm_process::signal_queue::down_message(
+                        &ref_id,
+                        &pid,
+                        reason,
+                        ctx.atom_table,
+                    ),
+                };
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     proc.push_with_token(msg, None);
                     // Down is a one-shot; clear monitors_out so a later
