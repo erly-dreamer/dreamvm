@@ -354,13 +354,22 @@ remaining work items.
     - **Mailbox message push** (`push_with_token`) -- `copy_into` the receiver's
       arena (or off-heap for an off-heap msgq) by construction.
     - **Signal push** (`push_signal`) -- auto `detach_terms()` by construction.
-  - **STILL UNVERIFIED (next pass):** the monitor custom-tag term
-    (OTP 24+ `monitor(_, _, [{tag, T}])`), the
-    HO-BIF/apply-fun continuation snapshots beyond the C11 filtermap fix,
-    exception-reason retention into a catcher's stack, and the process-dictionary
-    boundary. AND the systematic guards (2)+(3) -- a debug-build assertion at the
-    table store sites that the stored term carries no young-`Region` pointer
-    would have caught the ETS-write crash before it shipped.
+  - **Monitor custom-tag -- NO escape.** `monitor/3 {tag, T}` is silently
+    ignored (DREAM always emits `'DOWN'`), so nothing is stored. (The
+    tag-ignored behaviour is a separate minor FUNCTIONAL gap -- `process.rs`
+    bif_monitor_3 -- not a memory-safety one.)
+  - **Lower-risk same-process boundaries (not the retained/cross-process
+    class):** the process dictionary, a caught exception's reason, and HO-BIF/
+    apply-fun continuation snapshots are all retained WITHIN the producing
+    process and GC-rooted there (the one cross-slot HO continuation gap was C11's
+    filtermap, fixed). Cross-process escape from these only happens via the
+    signal/mailbox path, which detaches by construction. Spot-check on a future
+    pass; the high-risk retention boundaries above are the swept set.
+  - **STILL OWED -- the systematic guard (3):** a debug-build assertion at the
+    table store sites (ETS insert/update, persistent_term put, heir set) that the
+    stored term carries no young-`Region` pointer. Both shipped ETS-write UAFs
+    (object writers + heir) would have been caught deterministically by it before
+    shipping, instead of by ASan after a crash.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
