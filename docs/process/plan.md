@@ -280,19 +280,21 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**CB-4u launcher default-quiet (drop-in stdout-pollution fix).** `dream
-elixir -e 'IO.puts(:ok)'` (and `escript`/`mix`/`iex`) printed the daemon's
-`INFO dreamvm_cli::daemon_cmd: ...` boot lines onto the program's STDOUT by
-default, breaking `OUTPUT=$(elixir -e ...)`. The daemon notes correctly demote
-to `tracing::info!` in launcher mode (`QUIET_LAUNCHER`), but the default
-tracing level was raised to `warn` only for the interactive shell
-(`args.shell`); every OTP-tool launcher fell through to the config default
-(`info`), emitting the demoted notes. Fixed by keying the default level on
-`notes_quiet()` (shell OR launcher) -- the exact predicate the demotion already
-uses. New test `dream_elixir_launcher_keeps_stdout_clean_without_dream_log`
-pins it (no `DREAM_LOG` override); two stale tests that asserted daemon chatter
-on launcher stdout were corrected to the OTP-faithful quiet contract. The
-deeper writer-to-stdout-not-stderr wart is filed under Observability.
+**`erlang:'!'/2` send operator BIF (shell / `-eval` message passing).**
+Interpreted `A ! B` (`erl_eval`, the shell and `-eval` path) raised
+`*** eval failed: undefined`: `erl_eval` evaluates the `!` operator by applying
+`erlang:'!'/2` (`eval_op/7` -> `do_apply(erlang, '!', [A,B])`), but DREAM only
+registered `erlang:send/2` (used by `Instruction::Send` in compiled code). So
+all interpreted sends broke -- a spawned `fun () -> Pid ! Msg end` crashed on
+`!`, the message never arrived, and the receiver deadlocked. Registered
+`erlang:'!'/2` as a `wants_process` BIF delegating to the same `route_send`
+path as `send/2` (OTP `bif.c::ebif_bang_2`); because the `#[bif]` macro does
+not auto-register `wants_process` BIFs, a manual `PROCESS_BIF_REGISTRY` entry
+was also wired. Differential test `dream_erl_eval_bang_operator_sends_and_receives`
+pins it. (A separate, narrower `spawn/3`-from-`-eval` bug -- the MFA-form
+spawned process does not run, while `spawn/1` of a fun does -- is under
+investigation next; the launcher default-quiet stdout fix and the writer-to-
+stderr follow-up landed earlier this session.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

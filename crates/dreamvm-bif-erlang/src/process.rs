@@ -839,6 +839,32 @@ fn bif_send(
     route_send(caller, to, msg, table)
 }
 
+/// `erlang:'!'/2` -- the send operator in callable-function form.
+///
+/// In compiled module code `A ! B` lowers to `Instruction::Send` (`op_send`),
+/// but `erl_eval` (the shell / `-eval` path) evaluates the `!` operator by
+/// APPLYING `erlang:'!'/2` (`erl_eval.erl::eval_op/7` -> `do_apply(erlang, '!',
+/// [L, R])`). The function form must therefore exist and behave exactly like
+/// `erlang:send/2`. OTP exports it as `bif.c::ebif_bang_2`, which is `erl_send`
+/// -- the same path `send/2` takes. Without this registration every
+/// interpreted `A ! B` raises `undefined`, so shell / `-eval` message passing
+/// (and any spawned `fun () -> Pid ! Msg end`) silently breaks.
+#[bif(
+    module = "erlang",
+    name = "!",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_bang(
+    caller: &Pid,
+    to: Term,
+    msg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    route_send(caller, to, msg, table)
+}
+
 /// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1 + R2).
 ///
 /// Consults the pid-home routing predicate before delivering. A `Pid` target
@@ -7898,6 +7924,19 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: SEND_COST,
         func: bif_send_shim,
+    },
+    // `erlang:'!'/2` -- the send operator in callable form. `erl_eval`
+    // (shell / `-eval`) applies it for `A ! B` (`eval_op/7` ->
+    // `do_apply(erlang, '!', [L,R])`), so it must exist as a BIF or every
+    // interpreted send raises `undefined`. Same behaviour as `send/2`
+    // (OTP `bif.c::ebif_bang_2` -> `erl_send`). `wants_process = true` BIFs
+    // are not auto-registered by the `#[bif]` macro, so it is wired here.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "!",
+        arity: 2,
+        cost: SEND_COST,
+        func: bif_bang_shim,
     },
     ProcessBifEntry {
         module: "erlang",

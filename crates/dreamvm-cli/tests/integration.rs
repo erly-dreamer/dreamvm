@@ -2946,6 +2946,77 @@ fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
     );
 }
 
+/// The `!` send operator must work in interpreted (`erl_eval` / shell / `-eval`)
+/// code. `erl_eval` evaluates `A ! B` by applying `erlang:'!'/2`
+/// (`erl_eval.erl::eval_op/7` -> `do_apply(erlang, '!', [A, B])`), so the
+/// function form of the operator must be a registered BIF. DREAM only
+/// registered `erlang:send/2` (used for `Instruction::Send` in compiled code),
+/// so every interpreted `A ! B` raised `*** eval failed: undefined` -- breaking
+/// shell / `-eval` message passing and any spawned `fun () -> Pid ! Msg end`
+/// (the spawned fun crashed on `!`, so the message never arrived and the
+/// receiver deadlocked).
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_bang_operator_sends_and_receives() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_bang_operator_sends_and_receives requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // A spawned fun sends `pong` back via the `!` operator; the eval process
+    // receives it. Exercises `!` both in the spawned interpreted fun and the
+    // (implicit) self-targeted delivery, plus the interpreted `receive`.
+    let expr = r#"Self = self(), spawn(fun() -> Self ! pong end), receive M -> io:format("~p~n", [M]) end, halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl bang-operator send/receive",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl bang-operator send/receive",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "pong\n",
+        "C BEAM oracle: the spawned fun's `Self ! pong` must be received"
+    );
+    assert!(
+        !dream.stderr.contains("eval failed: undefined"),
+        "the `!` operator must be a registered BIF (erlang:'!'/2). \
+         DREAM stderr:\n{}",
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "interpreted `A ! B` must send + be received like C BEAM. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
 /// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
 #[cfg(unix)]
