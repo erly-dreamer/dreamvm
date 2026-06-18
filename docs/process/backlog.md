@@ -840,6 +840,26 @@ Items the design deliberately does NOT own (kept here):
   stack was unwound before `terminate` ran), so verify against an OTP
   differential before treating it as a DREAM gap rather than the genuine OTP
   shape.
+- **`-eval` stacktrace bottom-frame fidelity (low; `dreamvm-cli` erl shim).**
+  An exception raised + caught inside an `-eval` expression
+  (`erl -noshell -eval 'io:format("~p~n",[catch erlang:error(boom)]), halt()'`)
+  carries `{erl_eval,do_eval_str,1,[{file,"erl_eval.erl"},{line,2462}]}` as the
+  bottom stack frame where C BEAM carries `{init,start_it,1,[]}`. Root cause:
+  DREAM dispatches `-eval` through `erl_eval:eval_str/1` (`do_eval_str`),
+  whereas OTP's `init:start_it({eval,Bin})` scans the form and calls
+  `erl_eval:exprs/2` directly under `init:start_it/1`. The synthetic-init-frame
+  machinery already caps this for the badarg-propagation case
+  (`dream_erl_eval_init_stop_badarg_reports_init_frame`), but not for a
+  user-`catch`'d trace. The faithful fix is to make `-eval` mirror
+  `init:start_it` (scan + `parse_exprs` + `erl_eval:exprs`) instead of
+  `eval_str` -- which would also align eval-error propagation (start_it raises;
+  eval_str catches-and-returns `{error,_}`). Deferred: narrow (bottom frame
+  only, `-eval` only, caught-and-inspected only), no crash, and the fix is a
+  non-trivial boot-instruction refactor. (A separate, even narrower nuance:
+  for a bare `catch erlang:error(X)` evaluated purely in `erl_eval`, DREAM adds
+  a top `{erlang,error,[X],[]}` frame OTP omits; absent once the call sits in a
+  compiled function, so it is an erl_eval-internal apply-frame detail, recorded
+  here for completeness.)
 - **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
   `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
   classified in ADR 0016 / the observability design** (roadmap O1-O8):
