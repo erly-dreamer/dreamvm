@@ -212,6 +212,8 @@ impl PersistentTermTable {
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
         let key = key.copy_into(&mut Arena::off_heap());
         let value = value.copy_into(&mut Arena::off_heap());
+        key.debug_assert_off_heap("persistent_term:put key");
+        value.debug_assert_off_heap("persistent_term:put value");
         self.write().insert(key, value)
     }
 
@@ -234,6 +236,8 @@ impl PersistentTermTable {
         // off-heaping first does not change the present-with-same-value branch.
         let key = key.copy_into(&mut Arena::off_heap());
         let value = value.copy_into(&mut Arena::off_heap());
+        key.debug_assert_off_heap("persistent_term:put_new key");
+        value.debug_assert_off_heap("persistent_term:put_new value");
         let mut guard = self.write();
         match guard.entry(key) {
             Entry::Vacant(e) => {

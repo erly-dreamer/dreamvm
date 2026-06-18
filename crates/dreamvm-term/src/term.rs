@@ -517,6 +517,48 @@ impl Term {
         tagged::first_foreign_cons(self, self_id)
     }
 
+    /// Store-site off-heap invariant checker (the ownership-boundary escape audit's
+    /// debug guard). The address of the first cell in this term's closure that is
+    /// resident in a registered young `Region` (a process-collectable arena cell),
+    /// or `None` when the term is fully off-heap (`Box`-RAII / literal). Every
+    /// ETS / `persistent_term` write must store an off-heap term (via
+    /// `copy_into(Arena::off_heap())`); a `Some` here at a store site names a path
+    /// that shared a collectable cell into long-lived storage -- the
+    /// use-after-free class. Meaningful only under `DREAMVM_GC_LEAK_POISON`
+    /// (callers gate on [`crate::arena::leak_poison_enabled`]).
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    pub fn first_arena_resident(&self) -> Option<usize> {
+        tagged::first_arena_resident(self)
+    }
+
+    /// Debug guard for the ownership-boundary escape audit: panic if this term is
+    /// NOT fully off-heap, but only when `DREAMVM_GC_LEAK_POISON` is enabled.
+    ///
+    /// Call at every ETS / `persistent_term` write on the term being stored. A
+    /// table / persistent store must hold off-heap (`Box`-RAII) cells only; a
+    /// write that shared a process-collectable young-`Region` cell dangles after
+    /// that process GCs (the use-after-free class the ETS object-writer and
+    /// heir-data bugs were). This turns a forgotten `copy_into(Arena::off_heap())`
+    /// into a deterministic, pinpointed failure AT THE STORE -- instead of a later
+    /// use-after-free far from the cause -- under the same diagnostic flag the
+    /// poison tooling already uses. A no-op when the flag is off or under flip-OFF
+    /// (`copy_into == clone`, no collectable arena), so zero hot-path cost.
+    #[inline]
+    pub fn debug_assert_off_heap(&self, ctx: &str) {
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        if crate::arena::leak_poison_enabled()
+            && let Some(addr) = self.first_arena_resident()
+        {
+            panic!(
+                "off-heap store invariant violated at {ctx}: stored term shares a \
+                 collectable young-Region cell at {addr:#x} -- a write path skipped \
+                 copy_into(Arena::off_heap()) (the ETS / persistent_term UAF class)"
+            );
+        }
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+        let _ = ctx;
+    }
+
     /// The number of `Term` references that share this term's boxed heap cell --
     /// the count of outer holders.
     ///

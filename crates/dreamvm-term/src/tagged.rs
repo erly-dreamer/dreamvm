@@ -1056,6 +1056,63 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
     None
 }
 
+/// Store-site off-heap invariant checker: walk a term's transitive cons+boxed
+/// closure and return the address of the first cell that is resident in a
+/// registered young `Region` (live or freed) -- i.e. a process-collectable arena
+/// cell that has NO business in a table / persistent_term store. `None` when the
+/// term is fully off-heap (`Box`-RAII / literal), which is the invariant every
+/// ETS / `persistent_term` write must uphold (via `copy_into(off_heap)`).
+///
+/// Meaningful only when the owner ranges are populated (`DREAMVM_GC_LEAK_POISON`);
+/// callers gate on [`crate::arena::leak_poison_enabled`] so this never walks on
+/// the hot path when the diagnostic is off.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut work: Vec<u64> = vec![t.raw_word()];
+    while let Some(w) = work.pop() {
+        match w & TAG_MASK {
+            TAG_CONS => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if crate::arena::addr_in_registered_region(addr) {
+                    return Some(addr);
+                }
+                // SAFETY: `w` is a cons-tagged word; borrow its cell read-only.
+                let cell = unsafe { cons_ref(w) };
+                work.push(cell.head.raw_word());
+                work.push(cell.tail.raw_word());
+            }
+            TAG_BOXED => {
+                let addr = (w & PTR_MASK) as usize;
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if crate::arena::addr_in_registered_region(addr) {
+                    return Some(addr);
+                }
+                // SAFETY: `w` is a boxed-tagged word; borrow its payload.
+                match unsafe { boxed_ref(w) } {
+                    Boxed::Tuple(elems) => work.extend(elems.iter().map(Term::raw_word)),
+                    Boxed::Map(sm) => {
+                        for (k, v) in sm.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
+                    Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    // HamtMap interiors are off-heap Box-RAII; never arena-resident.
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Project a mutably-borrowed `Term` word as a [`ReprViewMut`]. SAFE: the
 /// unsafe deref is internal; the unique borrow is tied to `t`.
 pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
@@ -1131,6 +1188,37 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store-site off-heap checker walks a term and reports the first cell
+    /// resident in a registered young `Region`. An off-heap (`Box`-RAII) term has
+    /// none; once a range covering one of its cells is registered (as the
+    /// scheduler does per-process under the leak-poison diagnostic), the walker
+    /// finds it -- this is what fires the `debug_assert_off_heap` store guard.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn first_arena_resident_flags_a_registered_cell() {
+        use crate::Term;
+        // A `[1, 2]` list built outside any process slot -> off-heap Box cons.
+        let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        // Off-heap, no registered ranges: the invariant holds.
+        crate::arena::record_owner_ranges(99, &[]);
+        assert!(
+            list.first_arena_resident().is_none(),
+            "an off-heap list must satisfy the store invariant"
+        );
+        // Register a range covering the head cons cell -> now it reads as a
+        // collectable arena cell (simulating a process's young region owning it).
+        let addr = (list.raw_word() & PTR_MASK) as usize;
+        crate::arena::record_owner_ranges(99, &[(addr, addr + 16)]);
+        assert_eq!(
+            list.first_arena_resident(),
+            Some(addr),
+            "a cell inside a registered region must be flagged at the store site"
+        );
+        // Clear the range so the global registry does not leak into other tests.
+        crate::arena::record_owner_ranges(99, &[]);
+        assert!(list.first_arena_resident().is_none());
+    }
 
     #[test]
     fn small_int_round_trips_across_the_i61_boundary() {

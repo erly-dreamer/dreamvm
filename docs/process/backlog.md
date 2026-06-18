@@ -365,11 +365,20 @@ remaining work items.
     filtermap, fixed). Cross-process escape from these only happens via the
     signal/mailbox path, which detaches by construction. Spot-check on a future
     pass; the high-risk retention boundaries above are the swept set.
-  - **STILL OWED -- the systematic guard (3):** a debug-build assertion at the
-    table store sites (ETS insert/update, persistent_term put, heir set) that the
-    stored term carries no young-`Region` pointer. Both shipped ETS-write UAFs
-    (object writers + heir) would have been caught deterministically by it before
-    shipping, instead of by ASan after a crash.
+  - **Systematic guard (3) -- BUILT 2026-06-18.** `Term::debug_assert_off_heap`
+    (`dreamvm-term`) walks a term and panics if any cell is resident in a
+    registered young `Region` (`first_arena_resident` + `addr_in_registered_region`
+    over the C9 owner registry). Wired into every ETS write (insert, the three
+    update writers, both heir parse sites) and `persistent_term` put/put_new, on
+    the term being stored. Gated on `DREAMVM_GC_LEAK_POISON` (cached) so it is a
+    no-op on the hot path otherwise, and `#[cfg]`-inert under flip-OFF. Verified:
+    reverting the `update_element` fix and running under
+    `DREAMVM_GC_LEAK_POISON` now PANICS deterministically AT THE STORE naming
+    `ets:update_element` (instead of a later ASan-only UAF), and the walker has a
+    unit test (`first_arena_resident_flags_a_registered_cell`). Both shipped
+    ETS-write UAFs would have been caught by this before shipping. (Guard (2) --
+    converging onto a type-level choke-point so a store CANNOT skip the detach --
+    is the stronger remaining step.)
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

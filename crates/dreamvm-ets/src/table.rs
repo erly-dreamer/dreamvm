@@ -575,6 +575,7 @@ impl Table {
         // the C4 flip lands this becomes the table-owned `Box`-RAII copy. See
         // `docs/design/c4-copying-collector.md` section 3.3.
         let obj = obj.copy_into(&mut Arena::off_heap());
+        obj.debug_assert_off_heap("ets:insert");
         let key = self.extract_key(&obj)?.clone();
         let ttype = self.options.table_type;
         let mut guard = self.inner.write().unwrap();
@@ -1076,7 +1077,9 @@ impl Table {
                     // the running process's collectable arena, so storing it via
                     // a sharing `clone`/move would leave the off-heap row
                     // pointing into that heap and dangling after the process GCs.
-                    *obj = new_obj.copy_into(&mut Arena::off_heap());
+                    let stored = new_obj.copy_into(&mut Arena::off_heap());
+                    stored.debug_assert_off_heap("ets:select_replace");
+                    *obj = stored;
                     replaced += 1;
                 }
             }
@@ -1186,7 +1189,9 @@ impl Table {
             return Err(EtsError::BadArg);
         };
         for (pos, val) in updates {
-            elems[pos - 1] = val.copy_into(&mut Arena::off_heap());
+            let stored = val.copy_into(&mut Arena::off_heap());
+            stored.debug_assert_off_heap("ets:update_element");
+            elems[pos - 1] = stored;
         }
         Ok(true)
     }
@@ -1300,7 +1305,9 @@ impl Table {
             // same write-side ownership discipline so no stored field can ever
             // share the caller's collectable arena. `copy_into` borrows, leaving
             // `new_val` to return to the caller.
-            elems[op.pos - 1] = new_val.copy_into(&mut Arena::off_heap());
+            let stored = new_val.copy_into(&mut Arena::off_heap());
+            stored.debug_assert_off_heap("ets:update_counter");
+            elems[op.pos - 1] = stored;
             results.push(new_val);
         }
         Ok(Some(results))

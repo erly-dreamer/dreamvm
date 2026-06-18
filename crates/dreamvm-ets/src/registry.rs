@@ -1917,17 +1917,18 @@ impl EtsRegistry {
                     let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
                     if key == "heir" {
                         if let ReprView::Pid(p) = elems[1].view() {
+                            // Detach off-heap: the heir data is retained in the
+                            // table config (independent of every process's GC) and
+                            // read into the `{'ETS-TRANSFER', ...}` message on owner
+                            // exit. A sharing `clone` under the C4 flip would leave
+                            // it pointing into the setting process's young arena,
+                            // dangling after that process GCs (the same write-side
+                            // UAF as the ETS object writers).
+                            let data = elems[2].copy_into(&mut Arena::off_heap());
+                            data.debug_assert_off_heap("ets:setopts heir");
                             changes.push(SetOpt::HeirPid {
                                 pid: p.inner().clone(),
-                                // Detach off-heap: the heir data is retained in
-                                // the table config (independent of every
-                                // process's GC) and read into the
-                                // `{'ETS-TRANSFER', ...}` message on owner exit.
-                                // A sharing `clone` under the C4 flip would leave
-                                // it pointing into the setting process's young
-                                // arena, dangling after that process GCs (the
-                                // same write-side UAF as the ETS object writers).
-                                data: elems[2].copy_into(&mut Arena::off_heap()),
+                                data,
                             });
                         } else {
                             return Err(EtsError::BadArg);
@@ -2816,13 +2817,15 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                 };
                 if key_name == "heir" {
                     if let ReprView::Pid(p) = elems[1].view() {
+                        // Detach off-heap (see the `setopts` heir path): the data
+                        // is retained in the table config and read into the
+                        // owner-exit transfer message, so a sharing `clone` would
+                        // dangle after the creating process GCs.
+                        let data = elems[2].copy_into(&mut Arena::off_heap());
+                        data.debug_assert_off_heap("ets:new heir");
                         opts.heir = HeirConfig::Pid {
                             pid: p.inner().clone(),
-                            // Detach off-heap (see the `setopts` heir path): the
-                            // data is retained in the table config and read into
-                            // the owner-exit transfer message, so a sharing
-                            // `clone` would dangle after the creating process GCs.
-                            data: elems[2].copy_into(&mut Arena::off_heap()),
+                            data,
                         };
                     } else {
                         return Err(EtsError::BadArg);

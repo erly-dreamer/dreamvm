@@ -413,6 +413,35 @@ pub fn addr_foreign_owner(addr: usize, self_id: u64) -> Option<(u64, bool)> {
     }
 }
 
+/// `true` if `addr` falls in ANY registered young `Region` (live or freed),
+/// regardless of owner -- i.e. the address is a process-collectable arena cell,
+/// NOT an off-heap `Box`-RAII / literal cell.
+///
+/// This differs from [`addr_foreign_owner`], which excludes self-owned cells:
+/// here even a self-owned arena cell counts, because the store-site off-heap
+/// invariant ([`Term::first_arena_resident`]) forbids a TABLE / persistent_term
+/// from holding ANY collectable arena cell, including the storing process's own.
+///
+/// Like the rest of the C9 registry it is meaningful only when the owner ranges
+/// are populated, i.e. under `DREAMVM_GC_LEAK_POISON`; otherwise the registry is
+/// empty and this is always `false`.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn addr_in_registered_region(addr: usize) -> bool {
+    foreign_registry::owner_of(addr).is_some()
+}
+
+/// Cached `DREAMVM_GC_LEAK_POISON` gate. The store-site off-heap checker
+/// ([`Term::first_arena_resident`] callers) reads this once so it is a single
+/// relaxed load on the hot path when the diagnostic is off -- the registry it
+/// consults is only populated under the same flag, so the walk is pure overhead
+/// otherwise.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn leak_poison_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some())
+}
+
 /// RAII guard that forces every `Term::cons` on the calling thread into the
 /// heap-independent off-heap `Box`-RAII (immortal) form for the guard's scope,
 /// restoring the prior arena on drop.

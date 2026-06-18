@@ -280,27 +280,28 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**Ownership-boundary escape audit pass + ETS heir-data off-heap detach.**
-After the ASan-found ETS-write use-after-free, swept every flip-ON term-
-retention boundary (terms kept beyond the producing process's GC). Verified-safe
-by reading each store site: `persistent_term` put/put_new, timers
-(`detach_timer_terms`), the mailbox (`push_with_token` copy_into), and signals
-(`push_signal` detach_terms). Found + fixed one more escape: an ETS table's heir
-`Data` (`ets:new(_, [{heir, Pid, Data}])` / `ets:setopts`) was stored via `clone`
-into the long-lived table config, so on owner exit the `{'ETS-TRANSFER', ...}`
-message read it after the owner GC'd the shared cells. Now `copy_into(off_heap)`
-at both parse sites; differential test `dream_ets_heir_data_survives_owner_gc_and_exit`
-(owner sets fresh-list Data, GCs, exits; heir must get it intact) -- FAILS 3/3
-reverted, passes fixed. `ets:give_away/3` GiftData verified safe (immediate
-mailbox send). Audit not closed: monitor custom-tag, HO/apply-fun continuation
-snapshots, exception-reason retention, the process dictionary, and the still-owed
-debug-build checker remain. ETS (330) + gate green.
+**Store-site off-heap debug checker (escape-audit systematic guard).**
+Built the debug-build guard the audit owed: `Term::debug_assert_off_heap`
+(`dreamvm-term`) walks a stored term and panics if any cell is resident in a
+registered young `Region` (a process-collectable arena cell), naming the store
+site. Wired into every ETS write (insert + the three update writers + both heir
+parse sites) and `persistent_term` put/put_new, on the term being stored. Gated
+on a cached `DREAMVM_GC_LEAK_POISON` check (no-op on the hot path otherwise) and
+`#[cfg]`-inert under flip-OFF. Turns a forgotten `copy_into(Arena::off_heap())`
+into a DETERMINISTIC, pinpointed failure AT THE STORE instead of a later
+ASan-only use-after-free -- both this session's shipped ETS-write UAFs would have
+been caught by it before shipping. Verified: reverting the `update_element` fix
++ running under `DREAMVM_GC_LEAK_POISON` panics at `ets:update_element`; walker
+has a unit test; ETS (330) + persistent_term + gate green.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
 `erlang:'!'/2` send-operator BIF; `spawn(M, F, A)` autoloading an unloaded
-target module; tracing logs default to stderr not stdout; and the validated
-`mix new`/`compile`/`test` first-day flow -- all on `main`, see the git log.)
+target module; tracing logs default to stderr not stdout; the validated
+`mix new`/`compile`/`test` first-day flow; the ASan-root-caused ETS
+object-writer use-after-free; the full ownership-boundary escape-audit pass
+(persistent_term/timers/mailbox/signals verified-safe); and the ETS heir-`Data`
+off-heap detach -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
