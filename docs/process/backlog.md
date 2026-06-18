@@ -354,6 +354,11 @@ remaining work items.
     - **Mailbox message push** (`push_with_token`) -- `copy_into` the receiver's
       arena (or off-heap for an off-heap msgq) by construction.
     - **Signal push** (`push_signal`) -- auto `detach_terms()` by construction.
+    These read-verified boundaries were ALSO stress-validated 2026-06-18 under a
+    realistic `mix test` load (100 `Process.send_after` timers carrying
+    list+binary payloads, large binaries through ETS + the process mailbox, all
+    under forced `garbage_collect` pressure): 5/5 clean, no UAF -- the by-reading
+    audit holds under load.
   - **Monitor custom-tag -- NO escape.** `monitor/3 {tag, T}` is silently
     ignored (DREAM always emits `'DOWN'`), so nothing is stored. (The
     tag-ignored behaviour is a separate minor FUNCTIONAL gap -- `process.rs`
