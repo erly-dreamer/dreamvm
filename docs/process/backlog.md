@@ -359,10 +359,18 @@ remaining work items.
     list+binary payloads, large binaries through ETS + the process mailbox, all
     under forced `garbage_collect` pressure): 5/5 clean, no UAF -- the by-reading
     audit holds under load.
-  - **Monitor custom-tag -- NO escape.** `monitor/3 {tag, T}` is silently
-    ignored (DREAM always emits `'DOWN'`), so nothing is stored. (The
-    tag-ignored behaviour is a separate minor FUNCTIONAL gap -- `process.rs`
-    bif_monitor_3 -- not a memory-safety one.)
+  - **Monitor custom-tag -- NO escape, but a FUNCTIONAL gap.** `monitor/3
+    {tag, T}` is silently ignored (DREAM always emits `'DOWN'`), so nothing is
+    stored (no memory-safety issue). Implementing the OTP 24+ custom DOWN tag
+    (`{T, Ref, process, Pid, Reason}` instead of `'DOWN'`) is a STRUCTURAL change,
+    not a one-liner: `monitors_in` (`dreamvm-process::signals`) maps
+    `MonitorRef -> observer_pid`, with no slot for a per-monitor tag, so it must
+    become `MonitorRef -> (observer_pid, Option<Term>)` and that ripples through
+    every record/flush/demonitor site (`flush_down_message` reads `down_atom_index()`
+    -> read the tag instead; the tag is retained until exit so it needs off-heap
+    detach). Additive (defaults to `'DOWN'`) but touches the monitor/signal core;
+    scoped here for a focused session. Uncommon feature (gen_statem typed
+    monitors); de-prioritised behind functional-parity items with real consumers.
   - **Lower-risk same-process boundaries (not the retained/cross-process
     class):** the process dictionary, a caught exception's reason, and HO-BIF/
     apply-fun continuation snapshots are all retained WITHIN the producing
