@@ -449,6 +449,19 @@ remaining work items.
 
 ## Stdlib BIFs
 
+- **Map iteration order in `~p` / `maps:to_list` / `maps:keys` is NOT a
+  BEAM-compat bug (do not chase).** DREAM iterates maps in stable term-sorted
+  order; C BEAM iterates atom-keyed flatmaps in an internal order that is
+  *non-deterministic across VM runs* (it depends on per-run atom-table
+  hashing: `#{a=>1,b=>2,c=>3}` printed `c,b,a` in one run and `c,a,b` in
+  another; within a run it is stable regardless of how the map was built).
+  Erlang documents map iteration order as undefined, so no correct program
+  may depend on it and there is no deterministic oracle to match -- DREAM's
+  stable order is acceptable and arguably preferable. The only consequence is
+  that exact-`~p`-byte differential comparisons of atom-keyed maps must
+  normalise key order (or compare `maps:to_list` after a sort), which is a
+  test-oracle-curation point, not a runtime fix. Verified against pinned OTP
+  29.0.1, 2026-06-18.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
