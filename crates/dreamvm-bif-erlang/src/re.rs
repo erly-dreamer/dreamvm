@@ -585,14 +585,79 @@ fn translate_pcre_quirks(pat: &str) -> String {
     out
 }
 
-/// Build a compiled `Regex` from a raw pattern string, applying the PCRE
-/// quirks translation. Used by `re:run/2`, `re:replace/{3,4}`, and
-/// `re:split/{2,3}` for the Path-B (raw-pattern) shape; `re:compile/{1,2}`
-/// uses the same translator inline so that the resulting MP behaves
-/// identically when it is later passed to those functions as a compiled
-/// resource.
-fn build_regex_translated(pattern_str: &str) -> Result<Regex, fancy_regex::Error> {
-    Regex::new(&translate_pcre_quirks(pattern_str))
+/// Apply the [`CompileFlags`] pattern rewrites + `RegexBuilder` setters and
+/// build the regex. Shared by `re:compile/{1,2}` and the Path-B raw-pattern
+/// shape of `re:run/3`, `re:replace/4`, and `re:split/3` so that an inline
+/// string pattern carrying compile options (`caseless`, `multiline`, ...)
+/// behaves identically to a pre-compiled MP built from the same options.
+///
+/// OTP compiles a string pattern inside `re:run/replace/split` with the
+/// compile options present in the same options list (erl_bif_re.c run path),
+/// so the run-side Path B must honour them rather than compiling flag-free.
+fn build_regex_with_flags(
+    pattern_str: &str,
+    flags: &CompileFlags,
+) -> Result<Regex, fancy_regex::Error> {
+    // Pattern rewrites are applied in order: no_auto_capture first (on the
+    // original source), then anchoring prefixes, then ungreedy, then
+    // PCRE-quirks translation last -- matching `compile_inner`'s ordering so
+    // inline and pre-compiled patterns are byte-for-byte equivalent.
+    let mut pat = if flags.no_auto_capture {
+        rewrite_no_auto_capture(pattern_str)
+    } else {
+        pattern_str.to_string()
+    };
+    if flags.anchored {
+        pat = format!("\\A{pat}");
+    } else if flags.firstline {
+        pat = format!("(?m)\\A{pat}");
+    }
+    if flags.swap_greed {
+        pat = format!("(?U){pat}");
+    }
+    let pat = translate_pcre_quirks(&pat);
+    let mut builder = fancy_regex::RegexBuilder::new(&pat);
+    builder.case_insensitive(flags.case_insensitive);
+    builder.multi_line(flags.multi_line);
+    builder.dot_matches_new_line(flags.dot_matches_new_line);
+    builder.ignore_whitespace(flags.ignore_whitespace);
+    // `unicode` is the default and a no-op (see `compile_inner`).
+    let _ = flags.unicode;
+    builder.build()
+}
+
+/// Extract compile-time flags from a `re:run/3` (or replace/split) options
+/// list. Unlike [`parse_compile_options`] -- which rejects unknown options
+/// for `re:compile/2` -- this skips anything it does not recognise, because
+/// the run options list legitimately also carries run-only options
+/// (`global`, `{capture, ...}`) parsed separately by the run-side option
+/// parsers. OTP compiles a string pattern in `re:run/3` with the compile
+/// options present in the same list (erl_bif_re.c run path).
+fn extract_compile_flags(options: &Term) -> CompileFlags {
+    let mut f = CompileFlags::default();
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Cons(head, tail) => {
+                if let ReprView::Atom(a) = head.view() {
+                    match a.atom().as_str() {
+                        "caseless" => f.case_insensitive = true,
+                        "multiline" => f.multi_line = true,
+                        "dotall" => f.dot_matches_new_line = true,
+                        "extended" => f.ignore_whitespace = true,
+                        "unicode" => f.unicode = true,
+                        "ungreedy" => f.swap_greed = true,
+                        "anchored" => f.anchored = true,
+                        "no_auto_capture" => f.no_auto_capture = true,
+                        "firstline" => f.firstline = true,
+                        _ => {}
+                    }
+                }
+                cur = tail;
+            }
+            _ => return f,
+        }
+    }
 }
 
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
@@ -607,50 +672,12 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
         None => return Ok(error_tuple(atom_named("badopt"))),
     };
 
-    // Pattern rewrites are applied in order: no_auto_capture first (on the
-    // original source), then anchoring prefixes on top, then PCRE-quirks
-    // translation last (so prefixes inserted above do not introduce new
-    // class-content to translate).
-    let mut pat = if flags.no_auto_capture {
-        rewrite_no_auto_capture(&pattern_str)
-    } else {
-        pattern_str
-    };
-
-    // `anchored` forces a start-of-string match (`\A`).
-    // `firstline` restricts the match to the first line (`(?m)\A`).
-    // Both can be set simultaneously; `firstline` alone already anchors.
-    // OTP erl_bif_re.c line 447: `po->compile |= PCRE2_ANCHORED` (both
-    // compile and match); line 487: `po->compile |= PCRE2_FIRSTLINE`.
-    if flags.anchored {
-        pat = format!("\\A{pat}");
-    } else if flags.firstline {
-        // (?m) makes ^ / $ per-line; \A is start-of-string (first line only).
-        pat = format!("(?m)\\A{pat}");
-    }
-
-    // `ungreedy` flips the greediness of quantifiers (OTP erl_bif_re.c
-    // line 503: `po->compile |= PCRE2_UNGREEDY`). `fancy-regex` has no
-    // `RegexBuilder` setter for it, so inject the inline `(?U)` flag
-    // prefix -- consistent with the `\A` / `(?m)\A` prefixes above.
-    if flags.swap_greed {
-        pat = format!("(?U){pat}");
-    }
-
-    let pat = translate_pcre_quirks(&pat);
-    let mut builder = fancy_regex::RegexBuilder::new(&pat);
-    builder.case_insensitive(flags.case_insensitive);
-    builder.multi_line(flags.multi_line);
-    builder.dot_matches_new_line(flags.dot_matches_new_line);
-    builder.ignore_whitespace(flags.ignore_whitespace);
-    // `fancy-regex` is Unicode-by-default and cannot disable Unicode mode
-    // (`unicode_mode(false)` is an unsupported configuration). DREAM
-    // decodes subjects as UTF-8, so codepoint-oriented matching is the
-    // consistent and faithful choice; the `unicode` compile option is
-    // therefore the default and a no-op flag here.
-    let _ = flags.unicode;
-
-    match builder.build() {
+    // `anchored` / `firstline` (pattern-prefix anchors), `ungreedy`
+    // (inline `(?U)`), and the `RegexBuilder` setters all live in the
+    // shared builder so an inline pattern compiled at run time matches a
+    // pre-compiled MP. OTP erl_bif_re.c: anchored line 447, firstline 487,
+    // ungreedy 503.
+    match build_regex_with_flags(&pattern_str, &flags) {
         Ok(re) => {
             let mp = Term::resource(CompiledRegex::new(re).into_resource_ref());
             Ok(ok_tuple(mp))
@@ -817,7 +844,10 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let regex = match build_regex_translated(&pattern_str) {
+    // OTP compiles the string pattern with the compile options present in the
+    // run options list (`caseless`, `multiline`, ...), so honour them here.
+    let flags = extract_compile_flags(options);
+    let regex = match build_regex_with_flags(&pattern_str, &flags) {
         Ok(r) => r,
         Err(_) => return Ok(atom_named("nomatch")),
     };
@@ -1316,7 +1346,10 @@ fn replace_inner(
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
-        let regex = match build_regex_translated(&pattern_str) {
+        // OTP compiles the string pattern with the compile options in the
+        // options list (`caseless`, `multiline`, ...); honour them here.
+        let flags = extract_compile_flags(options);
+        let regex = match build_regex_with_flags(&pattern_str, &flags) {
             Ok(r) => r,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
@@ -1523,7 +1556,10 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
-        let regex = match build_regex_translated(&pattern_str) {
+        // OTP compiles the string pattern with the compile options in the
+        // options list (`caseless`, `multiline`, ...); honour them here.
+        let flags = extract_compile_flags(options);
+        let regex = match build_regex_with_flags(&pattern_str, &flags) {
             Ok(r) => r,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
@@ -2101,6 +2137,36 @@ mod tests {
             }
             _ => panic!("expected match, got {:?}", run),
         }
+    }
+
+    #[test]
+    fn run_3_string_pattern_honours_caseless_option() {
+        // OTP: re:run("HELLO", "hello", [caseless]) -> {match, [{0,5}]}.
+        // Before the fix, Path B (raw string pattern) compiled flag-free and
+        // returned `nomatch` -- the compile options in the run list were
+        // dropped. The same options on `re:compile/2` already worked.
+        let r =
+            bif_re_run_3_inner(bin("HELLO"), bin("hello"), list(vec![atom("caseless")])).unwrap();
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!("expected {{match, [...]}}, got {:?}", r);
+        };
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"),
+            "caseless string pattern must match, got {:?}",
+            r
+        );
+    }
+
+    #[test]
+    fn run_3_string_pattern_without_caseless_is_case_sensitive() {
+        // Guard the negative direction: no `caseless` -> case-sensitive ->
+        // nomatch, matching OTP.
+        let r = bif_re_run_3_inner(bin("HELLO"), bin("hello"), Term::nil()).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"),
+            "without caseless the match must be case-sensitive, got {:?}",
+            r
+        );
     }
 
     #[test]
