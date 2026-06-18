@@ -261,7 +261,17 @@ impl Scanner<'_> {
         }
         // `*fmt - start - 1` worth of bytes (exclude the closing quote).
         let end = self.pos - 1;
-        Ok(atom_from_latin1(&self.bytes[start..end]))
+        let span = &self.bytes[start..end];
+        // Quoted atoms REJECT at >= MAXATOMLEN bytes (unlike bare atoms,
+        // which truncate). `pquotedatom` calls `ei_x_encode_atom_len`
+        // without the pre-clamp `patom` applies, so
+        // `ei_encode_atom_len_as` hits `if (len >= MAXATOMLEN && ...)
+        // return -1` (encode_atom.c) for latin-1. MAXATOMLEN = 256, so
+        // the reject boundary is span length > MAX_ATOM_INPUT_BYTES (255).
+        if span.len() > MAX_ATOM_INPUT_BYTES {
+            return Err(ParseError::new(start, ParseErrorKind::AtomTooLong));
+        }
+        Ok(atom_from_latin1(span))
     }
 
     /// The byte just before the cursor (`*((*fmt)-1)` in C).
@@ -378,17 +388,22 @@ impl Scanner<'_> {
             // returns res > 0 via the proper path.)
             debug_assert!(acc.elements.is_empty());
             Ok(Term::Nil)
-        } else {
-            // Eager-`|` improper form. acc.elements holds the leading
-            // elements followed by the improper tail as the last entry.
-            let tail = acc
-                .elements
-                .pop()
-                .expect("eager-improper plist records >= 2 element terms");
+        } else if let Some(tail) = acc.elements.pop() {
+            // Eager-`|` improper form with a body. acc.elements held the
+            // leading elements followed by the improper tail as the last
+            // entry; pop it as the tail.
             Ok(Term::List {
                 elements: acc.elements,
                 tail: Box::new(tail),
             })
+        } else {
+            // Degenerate empty eager-`|` form: `[||]`, `[,|]`. `ei`
+            // accepts these (res == 0, no nil emitted, no bytes appended)
+            // and emits an EMPTY ei_x_buff. There is no single ETF term
+            // for zero bytes; collapse to `Term::Nil` (the natural empty
+            // value). Excluded from the oracle with the other eager-`|`
+            // degenerate forms.
+            Ok(Term::Nil)
         }
     }
 

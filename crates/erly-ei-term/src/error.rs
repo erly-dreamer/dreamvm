@@ -46,6 +46,13 @@ pub enum ParseErrorKind {
     /// input.
     #[error("unterminated quoted atom")]
     UnterminatedQuotedAtom,
+    /// A `'...'` quoted atom whose byte length is `>= MAXATOMLEN`
+    /// (256). `ei` rejects over-long quoted atoms (unlike bare atoms,
+    /// which truncate at 255): `pquotedatom` calls
+    /// `ei_x_encode_atom_len` without the pre-clamp `patom` applies, so
+    /// `ei_encode_atom_len_as`'s `len >= MAXATOMLEN` guard fires.
+    #[error("quoted atom too long")]
+    AtomTooLong,
     /// `plist` returned `-1`: a malformed list such as `[1,]`,
     /// `[,1]`-after-comma, `[1|2,3]`, or a `|` not followed by `]`.
     #[error("malformed list")]

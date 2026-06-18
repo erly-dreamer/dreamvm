@@ -307,6 +307,34 @@ fn list_eager_bar_is_improper_cons() {
 }
 
 #[test]
+fn list_empty_eager_bar_collapses_to_nil() {
+    // ei accepts `[||]` / `[,|]` and emits an EMPTY ei_x_buff (zero
+    // bytes); no single ETF term encodes to zero bytes, so the parser
+    // collapses these degenerate forms to Nil. (Regression: these used
+    // to panic via an over-tight `expect`.)
+    assert_eq!(term("[||]"), Term::Nil);
+    assert_eq!(term("[,|]"), Term::Nil);
+}
+
+#[test]
+fn quoted_atom_too_long_is_rejected() {
+    // Quoted atoms REJECT at >= MAXATOMLEN (256) bytes, unlike bare
+    // atoms which truncate at 255. (Regression: used to panic in
+    // Atom::from_latin1.)
+    let long = format!("'{}'", "a".repeat(300));
+    assert_eq!(err(&long), ParseErrorKind::AtomTooLong);
+    // 256 chars is exactly MAXATOMLEN -> rejected.
+    let at_limit = format!("'{}'", "a".repeat(256));
+    assert_eq!(err(&at_limit), ParseErrorKind::AtomTooLong);
+    // 255 chars is the largest accepted quoted atom.
+    let ok = format!("'{}'", "a".repeat(255));
+    match term(&ok) {
+        Term::Atom(a) => assert_eq!(a.as_str().len(), 255),
+        other => panic!("expected 255-char atom, got {other:?}"),
+    }
+}
+
+#[test]
 fn tuple() {
     assert_eq!(term("{}"), Term::Tuple(vec![]));
     assert_eq!(

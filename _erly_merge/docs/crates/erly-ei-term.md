@@ -139,11 +139,17 @@ not the natural Rust-type boundary. Variants produced:
 - `Term::Atom(Atom)` for bare atoms (`[A-Za-z0-9_@]*` starting
   with an ASCII lowercase letter) and single-quoted atoms.
   Bare-atom bytes are clamped to `MAXATOMLEN-1` (255) on length
-  -- `ei` **truncates**, it does not fail (the C source carries
-  the `/* FIXME why truncate atom name and not fail?! */`
-  comment). The atom name is the raw bytes; `ei` does not
-  process escape sequences inside quoted atoms (a `\'` keeps the
-  string going but the backslash stays a literal byte).
+  -- `ei` **truncates** a bare atom, it does not fail (the C
+  source carries the `/* FIXME why truncate atom name and not
+  fail?! */` comment). **Quoted** atoms behave differently: a
+  `'...'` of `>= MAXATOMLEN` (256) bytes is **rejected**
+  (`AtomTooLong`), because `pquotedatom` calls
+  `ei_x_encode_atom_len` without the pre-clamp `patom` applies, so
+  `ei_encode_atom_len_as`'s `len >= MAXATOMLEN` guard fires
+  (truncate-vs-reject asymmetry, verified against the oracle). The
+  atom name is the raw bytes; `ei` does not process escape
+  sequences inside quoted atoms (a `\'` keeps the string going but
+  the backslash stays a literal byte).
 - `Term::List { elements, tail }` and `Term::Nil` for `[...]`.
   Improper lists and the whitespace-sensitive `|` handling
   follow `plist`'s exact control flow (see *Notes*).
@@ -172,6 +178,7 @@ pub enum ParseErrorKind {
     UnexpectedByte,    // a byte that no eiformat arm accepts here
     UnterminatedString,
     UnterminatedQuotedAtom,
+    AtomTooLong,       // quoted atom >= MAXATOMLEN bytes (ei rejects; bare atoms truncate)
     BadList,           // plist returned -1 (e.g. [1,] or [1|2,3])
     BadTuple,          // ptuple returned -1 (e.g. {1,} or {,})
     BadMap,            // map structural failure (missing =>, bad separator)
@@ -419,8 +426,13 @@ Load-bearing decisions:
   `after == '|'` check and falling through to the proper-list
   path with a `[2]`-style header and nil tail. This is genuinely
   surprising; it is recorded in `docs/upstream-footguns.md`. The
-  parser reproduces both because they are part of the
-  accepted-input output set, and the oracle pins them.
+  empty eager-`|` degenerate forms (`[||]`, `[,|]`) `ei` accepts
+  with an EMPTY `ei_x_buff` (zero bytes); since no single ETF term
+  encodes to zero bytes, the parser collapses these to
+  `Term::Nil`. The eager-`|` forms (with or without a body) are
+  the degenerate class excluded from the differential oracle (`ei`'s
+  bytes are not a single decodable term); they are covered in unit
+  tests. The spaced-`|` proper-list folding IS oracle-pinned.
 
 ## Open questions
 

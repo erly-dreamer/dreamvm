@@ -374,3 +374,8 @@ result = "ERR"
 description = "reject: dollar char literal (not ei dialect)"
 source = "$a"
 result = "ERR"
+
+[[entry]]
+description = "reject: quoted atom too long (>= MAXATOMLEN)"
+source = "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+result = "ERR"
