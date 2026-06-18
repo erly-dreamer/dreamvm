@@ -315,6 +315,10 @@ remaining work items.
   a nondeterministic, ships-by-default, ASan-only UAF. The 2026-06-15 session
   fixed FIVE instances (ETS read copy-out, `bs_get_tail` match-context,
   dist-send remote-arm payloads, spawn-args, the C12 X-reg rootset = GAP-9);
+  2026-06-18 fixed the ETS WRITE-side update family (`ets:update_element` --
+  ASan-confirmed crash -- plus `update_counter` and `select_replace`, which all
+  stored `val.clone()` / the match-spec result by sharing instead of
+  `copy_into(&mut Arena::off_heap())` like `insert_one` does);
   the C4 "long tail CLOSED" claim was over-optimistic. Only the *signal*
   boundary is guarded by construction (`push_signal` auto-`detach_terms`);
   every other boundary is per-call-site `copy_into` that regresses silently.
@@ -325,28 +329,11 @@ remaining work items.
   the mailbox push); (3) add a debug-build invariant checker (like
   `check_wedge_invariant` / `DREAMVM_GC_VERIFY`) that flags a cross-boundary
   shared-arena pointer, turning the next regression deterministic. See
-  `docs/process/design-review-2026-06-15.md` #1.
-  - **CONCRETE REPRO (HIGH, found 2026-06-18): `mix test` of a GenServer that
-    uses `cast`/`handle_cast` intermittently CRASHES the shipped (flip-ON
-    default) VM.** Repro: `dream mix new kv`; add a `KV.Store` GenServer with a
-    `put/2` -> `GenServer.cast` -> `handle_cast({:put,k,v}, s) -> {:noreply,
-    Map.put(s,k,v)}` and a test that `start_link`s it, `put`s, then `get`s
-    (`call`); `dream mix test` crashes ~5/6 runs with SIGSEGV (139) / SIGILL
-    (132) / a Rust panic (101). The panic that caught the corruption:
-    `dreamvm-term/src/tagged.rs:211 Term word has a reserved/unclaimed primary
-    tag 0b101: 0x55626c6a3515` -- a Term slot holding a stale heap-pointer-like
-    word (not 8-aligned), i.e. a freed/dangling cell read as a Term. The simple
-    single-`call`-only GenServer test passes; adding the `cast` path triggers it,
-    which points the audit at the `handle_cast` -> `{:noreply, NewState}` return
-    / the cast message delivery boundary (the new `Map.put` state crossing the
-    GenServer mailbox/heap boundary under ExUnit's allocation+GC pressure).
-    Confirmed under the default flip-ON build; `--no-default-features` does NOT
-    disable `unsafe-arena` (a dep re-enables it, `cargo tree -e features` shows
-    it 19x either way), so a true flip-OFF A/B needs the whole-graph feature
-    cut. A standalone Erlang `gen_server` cast+GC stress loop did NOT repro in
-    isolation -- it needs the heavier ExUnit/`Task.Supervised`/async-module load.
-    Next: ASan build over `dream mix test` on this fixture to name the escaping
-    term + its un-`copy_into`'d boundary (the C15 method).
+  `docs/process/design-review-2026-06-15.md` #1. **The systematic guard (2) +
+  the debug checker (3) are STILL OWED** -- the 2026-06-18 ETS-write fix was
+  found by ASan after it shipped a crash, exactly the silent-regression mode (3)
+  would have caught. Audit not closed: the remaining boundaries in the (1) list
+  are unverified.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
@@ -1494,12 +1481,12 @@ work but block external evaluators and BEAM-user migration.
   vs C BEAM's 64 -- single-scheduler, informational only). The
   2026-06-17 `doctest`-not-loaded failure is RESOLVED (the spawn-autoload
   / module-loading + `erlang:'!'/2` + apply/3 fixes landed 2026-06-18
-  closed it). **CAVEAT (found same day): this base flow is the default
-  `mix new` project, which has no GenServer. A `mix test` whose test starts
-  a GenServer that uses `cast`/`handle_cast` CRASHES the VM intermittently
-  (SIGSEGV) -- a flip-ON arena ownership-boundary escape, filed under
-  `## Arena` with the concrete repro.** Remaining UNVERIFIED for more
-  complex suites: `meck`/`code:load_binary/3` mocking,
+  closed it). A multi-module project whose test starts a GenServer using
+  `cast`/`handle_cast` (the realistic app shape) ALSO passes now: it
+  previously crashed the VM intermittently (SIGSEGV), root-caused by ASan to
+  the ETS write-side ownership-boundary escape (`ets:update_element` storing a
+  shared `clone`) and fixed 2026-06-18 (see `## Arena`). Remaining UNVERIFIED
+  for more complex suites: `meck`/`code:load_binary/3` mocking,
   `telemetry`-instrumented tests, and large multi-module ExUnit suites.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.

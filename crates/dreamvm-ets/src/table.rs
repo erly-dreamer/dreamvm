@@ -1071,7 +1071,12 @@ impl Table {
                     if !key_ok {
                         return Err(EtsError::BadArg);
                     }
-                    *obj = new_obj;
+                    // Detach into the table-owned off-heap arena (see
+                    // `update_element`): the match-spec body builds `new_obj` in
+                    // the running process's collectable arena, so storing it via
+                    // a sharing `clone`/move would leave the off-heap row
+                    // pointing into that heap and dangling after the process GCs.
+                    *obj = new_obj.copy_into(&mut Arena::off_heap());
                     replaced += 1;
                 }
             }
@@ -1167,12 +1172,21 @@ impl Table {
             }
         }
 
-        // Apply updates: mutate the tuple in place.
+        // Apply updates: mutate the tuple in place. The new value MUST be
+        // detached into the table-owned off-heap arena, not `clone`d: under the
+        // C4 flip `Term::clone` is a word copy that SHARES the caller's
+        // collectable young-arena cells, so a `clone` here would leave the
+        // off-heap ETS row pointing into the updating process's heap -- when
+        // that process's next minor GC reaps those cells the row dangles and a
+        // later `ets:lookup` reads freed memory (an ASan-confirmed UAF, the
+        // same off-heap detach `insert_one` already performs on the write side;
+        // `update_element` / `update_counter` / `select_replace` were missed).
+        // Under flip-OFF `copy_into` == `clone`, so this is byte-identical.
         let ReprViewMut::Tuple(elems) = obj.view_mut() else {
             return Err(EtsError::BadArg);
         };
         for (pos, val) in updates {
-            elems[pos - 1] = val.clone();
+            elems[pos - 1] = val.copy_into(&mut Arena::off_heap());
         }
         Ok(true)
     }
@@ -1280,7 +1294,13 @@ impl Table {
             } else {
                 new_val
             };
-            elems[op.pos - 1] = new_val.clone();
+            // Detach into the table-owned off-heap arena (see `update_element`):
+            // a counter value is normally an immediate/Arc-bignum (heap-
+            // independent), but route it through `copy_into(off_heap)` for the
+            // same write-side ownership discipline so no stored field can ever
+            // share the caller's collectable arena. `copy_into` borrows, leaving
+            // `new_val` to return to the caller.
+            elems[op.pos - 1] = new_val.copy_into(&mut Arena::off_heap());
             results.push(new_val);
         }
         Ok(Some(results))

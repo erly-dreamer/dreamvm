@@ -280,25 +280,26 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**Tracing logs default to stderr, not stdout (drop-in correctness).**
-`dreamvm-logging::subscriber` defaulted the fmt-layer writer to `std::io::stdout`
-when no `DREAM_LOG_FILE` was set, so daemon logs could land on the program's
-stdout -- its output contract (an `escript`/`-eval` result, a compat-tool's
-emitted bytes). The launcher default-quiet fix handled the common case, but an
-operator recovering the stream with `DREAM_LOG=info` during an `elixir`/`mix`
-run still corrupted captured stdout. Defaulted the writer (and both
-unwritable-path fallbacks) to `std::io::stderr`, mirroring OTP (which writes
-progress + error logs to stderr / `standard_error`, never the program's stdout);
-the `DREAM_LOG_FILE` / `[logging] file` arms are unchanged, and the daemon's
-operator notes (raw `println!`, scraped by integration tests) stay on stdout.
-The logging crate's unwritable-fallback test was updated to the stderr contract.
-Verified: `DREAM_LOG=info dream erl -eval '...'` now keeps stdout clean with the
-11 INFO lines on stderr; logging + cli + full `dreamvm`-crate suites green.
+**ETS write-side off-heap detach (flip-ON use-after-free / `mix test` SIGSEGV).**
+`dream mix test` of a GenServer using `cast` crashed the shipped flip-ON VM
+~5/6 runs (SIGSEGV/SIGILL/panic). AddressSanitizer over `dream mix test`
+root-caused it: `ets:update_element` (and `update_counter`/`select_replace`)
+stored the new field by `val.clone()` -- a flip-ON word-copy that SHARES the
+updating process's young-arena cons cells -- into the off-heap ETS row. The
+process's next minor GC freed those cells (ASan: alloc `op_put_list`->`Term::cons`
+in a young `Region`; freed `gc_minor_arena`), and a later `ets:lookup` `copy_into`
+read the freed cell. `insert_one` already detached via `copy_into(&mut
+Arena::off_heap())`; the three update-family writers were missed. Fixed all three
+to detach off-heap. Differential test `dream_ets_update_element_survives_caller_gc`
+pins it (update + force caller GC + heap churn + read-back; verified to FAIL 3/3
+on the reverted code, pass 3/3 fixed); the `mix test` GenServer-cast fixture is
+now 8/8 clean. ETS (330) + interp suites green; gate green.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
-`erlang:'!'/2` send-operator BIF; and `spawn(M, F, A)` autoloading an unloaded
-target module -- all on `main`, see the git log.)
+`erlang:'!'/2` send-operator BIF; `spawn(M, F, A)` autoloading an unloaded
+target module; tracing logs default to stderr not stdout; and the validated
+`mix new`/`compile`/`test` first-day flow -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

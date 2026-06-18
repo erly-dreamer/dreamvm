@@ -3108,6 +3108,72 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
     );
 }
 
+/// `ets:update_element` (and `update_counter`/`select_replace`) must store the
+/// new value DETACHED into the table's off-heap arena, not via a sharing
+/// `clone`. Under the C4 copying collector a shared store leaves the off-heap
+/// ETS row pointing into the updating process's young arena; the process's next
+/// GC frees those cells and a later `ets:lookup` reads freed memory (an
+/// ASan-confirmed use-after-free that crashed `mix test` of a GenServer using
+/// `cast`). This pins the scenario: update a row to a freshly-built list, force
+/// the caller's GC, churn the heap to reuse the freed cells, then read it back.
+#[cfg(unix)]
+#[test]
+fn dream_ets_update_element_survives_caller_gc() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skip: dream_ets_update_element_survives_caller_gc requires mise OTP 29.0.1");
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // Insert a row, update_element its 2nd field to a fresh 1..500 list, GC the
+    // caller (reclaiming the young arena the new list was built in), churn the
+    // heap to overwrite any freed cells, then sum the stored list back. A
+    // shared (un-detached) store dangles after the GC -> wrong sum or a crash.
+    let expr = r#"T = ets:new(t, [set]), ets:insert(T, {k, placeholder}), ets:update_element(T, k, {2, lists:seq(1, 500)}), erlang:garbage_collect(), _ = [lists:seq(1, 100) || _ <- lists:seq(1, 50)], erlang:garbage_collect(), [{k, V}] = ets:lookup(T, k), io:format("~p~n", [lists:sum(V)]), halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM ets:update_element + gc",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM ets:update_element + gc",
+    );
+
+    assert_eq!(c_erl.stdout, "125250\n", "C BEAM oracle: sum(1..500)");
+    assert!(
+        dream.status.success(),
+        "ets:update_element + caller GC must not crash the VM (off-heap detach). \
+         DREAM exit {:?} stderr:\n{}",
+        dream.status.code(),
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "the ETS-stored list must survive the caller's GC intact. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
 /// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
 #[cfg(unix)]
