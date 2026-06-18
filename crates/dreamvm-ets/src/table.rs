@@ -243,8 +243,13 @@ pub enum HeirConfig {
     Pid {
         /// The PID of the heir process.
         pid: ErlPid,
-        /// The data term passed to the heir in the transfer message.
-        data: Term,
+        /// The data term passed to the heir in the transfer message. A
+        /// [`Stored`] so it is GUARANTEED off-heap: the heir config is retained
+        /// in the table independent of the setting process's GC and read into
+        /// the `{'ETS-TRANSFER', ...}` message on owner exit, so a collectable
+        /// cell here would dangle (the use-after-free class). The `Stored` type
+        /// makes the off-heap detach unskippable at compile time.
+        data: Stored,
     },
 }
 
@@ -367,8 +372,12 @@ impl Default for TableOptions {
 /// hazard. `Deref<Target = Term>` lets every read site treat a `&Stored` as a
 /// `&Term` unchanged (copy-out, match-spec, comparison); only the few write
 /// sites name `Stored`.
+// `pub` to match `HeirConfig` (which carries a `Stored`); the constructors
+// (`detach` / `set_tuple_element`) stay `pub(crate)`, so an external holder can
+// only `Deref` a `Stored` to `&Term`, never build or mutate one that bypasses
+// the off-heap detach.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Stored(Term);
+pub struct Stored(Term);
 
 impl Stored {
     /// Detach `obj` into the table-owned off-heap arena and wrap it. The ONLY

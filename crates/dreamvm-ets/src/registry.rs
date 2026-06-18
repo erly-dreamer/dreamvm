@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::{Arena, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use dreamvm_bif_traits::BifProcess;
@@ -30,7 +30,7 @@ use crate::error::EtsError;
 use crate::match_spec::{MatchEnv, compile_match_spec, term_to_list, vec_to_list};
 use crate::owner_exit::EtsOwnerExitHook;
 use crate::table::{
-    AccessMode, CounterOp, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term,
+    AccessMode, CounterOp, HeirConfig, Stored, Table, TableOptions, TableType, atom_term, pid_term,
 };
 
 #[inline]
@@ -399,7 +399,7 @@ impl EtsRegistry {
                     }
                     // Build the ETS-TRANSFER message:
                     // {'ETS-TRANSFER', TableId, FromPid, HeirData}
-                    let msg = ets_transfer_msg(id, owner.clone(), data);
+                    let msg = ets_transfer_msg(id, owner.clone(), data.as_term().clone());
                     transfers.push((heir_pid, msg));
                 }
             }
@@ -1870,7 +1870,7 @@ impl EtsRegistry {
         #[derive(Clone)]
         enum SetOpt {
             HeirNone,
-            HeirPid { pid: ErlPid, data: Term },
+            HeirPid { pid: ErlPid, data: Stored },
             Protection(AccessMode),
         }
 
@@ -1894,7 +1894,7 @@ impl EtsRegistry {
                                     if let ReprView::Pid(p) = elems[1].view() {
                                         changes.push(SetOpt::HeirPid {
                                             pid: p.inner().clone(),
-                                            data: atom_term("undefined"),
+                                            data: Stored::detach(&atom_term("undefined")),
                                         });
                                     }
                                 }
@@ -1924,8 +1924,7 @@ impl EtsRegistry {
                             // it pointing into the setting process's young arena,
                             // dangling after that process GCs (the same write-side
                             // UAF as the ETS object writers).
-                            let data = elems[2].copy_into(&mut Arena::off_heap());
-                            data.debug_assert_off_heap("ets:setopts heir");
+                            let data = Stored::detach(&elems[2]);
                             changes.push(SetOpt::HeirPid {
                                 pid: p.inner().clone(),
                                 data,
@@ -2821,8 +2820,7 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         // is retained in the table config and read into the
                         // owner-exit transfer message, so a sharing `clone` would
                         // dangle after the creating process GCs.
-                        let data = elems[2].copy_into(&mut Arena::off_heap());
-                        data.debug_assert_off_heap("ets:new heir");
+                        let data = Stored::detach(&elems[2]);
                         opts.heir = HeirConfig::Pid {
                             pid: p.inner().clone(),
                             data,
@@ -3659,7 +3657,7 @@ mod tests {
         let mut opts = default_opts();
         opts.heir = HeirConfig::Pid {
             pid: heir_pid.clone(),
-            data: atom("my_data"),
+            data: Stored::detach(&atom("my_data")),
         };
         let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
         let transfers = reg.handle_owner_exit(&owner);

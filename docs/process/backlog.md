@@ -385,10 +385,14 @@ remaining work items.
     TYPE ERROR, not a runtime hazard, for every ETS object write (insert / the
     update family / select_replace). `Deref<Target = Term>` keeps all read sites
     (copy-out, match-spec, comparison) unchanged. 330 ETS tests + the GenServer-
-    cast `mix test` + the differential UAF regressions stay green. Remaining: the
-    ETS heir `Data` field and `persistent_term` still use the runtime guard (3)
-    rather than the `Stored` type (a small follow-on to converge them onto the
-    newtype).
+    cast `mix test` + the differential UAF regressions stay green. The ETS heir
+    `Data` field is now a `Stored` too (`HeirConfig::Pid { data: Stored }`), so
+    the entire ETS write surface -- object writers AND heir config -- is
+    compile-time off-heap-guaranteed. Remaining: only `persistent_term`
+    (a separate crate, low-frequency) still uses the runtime guard (3); converging
+    it needs a shared/local `Borrow`-impl newtype -- a small, principled follow-on,
+    de-prioritised since `persistent_term::put` is a rare boot-config path already
+    covered by guard (3) + a test.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
