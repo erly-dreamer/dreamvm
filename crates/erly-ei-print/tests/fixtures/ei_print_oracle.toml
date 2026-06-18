@@ -1,0 +1,350 @@
+# ei_print_oracle.toml -- committed differential oracle for erly-ei-print
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-ei-print-oracle
+#
+# OTP release: 29
+# Probe:       crates/xtask/oracles/ei-print/probe.c (real libei)
+# Corpus:      crates/xtask/src/oracle/ei_print.rs::corpus()
+#
+# Schema:
+#   [[entry]]
+#   description  -- human-readable label for the case
+#   etf_hex      -- version-less ETF encoding of the term fed to
+#                   ei_print_term (the exact bytes erl_call's reply
+#                   buffer holds past the version byte)
+#   result       -- text ei_print_term emitted, or "ERR" on rejection
+#
+# The oracle test decodes etf_hex to a Term (erly-etf), runs
+# erly_ei_print::print_term, and asserts the text matches `result`
+# string-for-string. This pins print_term(t) == ei_print_term(t).
+
+[[entry]]
+description = "int: zero"
+etf_hex = "6100"
+result = "0"
+
+[[entry]]
+description = "int: small 42"
+etf_hex = "612A"
+result = "42"
+
+[[entry]]
+description = "int: small max 255"
+etf_hex = "61FF"
+result = "255"
+
+[[entry]]
+description = "int: integer 256"
+etf_hex = "6200000100"
+result = "256"
+
+[[entry]]
+description = "int: negative one"
+etf_hex = "62FFFFFFFF"
+result = "-1"
+
+[[entry]]
+description = "int: negative"
+etf_hex = "62FFFFCFC7"
+result = "-12345"
+
+[[entry]]
+description = "int: i32 max"
+etf_hex = "627FFFFFFF"
+result = "2147483647"
+
+[[entry]]
+description = "int: i32 min"
+etf_hex = "6280000000"
+result = "-2147483648"
+
+[[entry]]
+description = "bignum: 2^64 (decimal band boundary, just over)"
+etf_hex = "6E0900000000000000000001"
+result = "16#10000000000000000"
+
+[[entry]]
+description = "bignum: 64-bit max (decimal band, fits)"
+etf_hex = "6E0800FFFFFFFFFFFFFFFF"
+result = "18446744073709551615"
+
+[[entry]]
+description = "bignum: negative 64-bit"
+etf_hex = "6E08010100000000000010"
+result = "-1152921504606846977"
+
+[[entry]]
+description = "bignum: large positive (hex band)"
+etf_hex = "6E0900EFCDAB8967452301FF"
+result = "16#FF0123456789ABCDEF"
+
+[[entry]]
+description = "bignum: large negative (hex band)"
+etf_hex = "6E0A01FFFFFFFFFFFFFFFFFFFF"
+result = "-16#FFFFFFFFFFFFFFFFFFFF"
+
+[[entry]]
+description = "float: one point zero"
+etf_hex = "463FF0000000000000"
+result = "1.000000"
+
+[[entry]]
+description = "float: negative"
+etf_hex = "46BFF8000000000000"
+result = "-1.500000"
+
+[[entry]]
+description = "float: many decimals (rounds to 6)"
+etf_hex = "463FF3C0CA2A5B1D5D"
+result = "1.234568"
+
+[[entry]]
+description = "float: large"
+etf_hex = "4640F86A0000000000"
+result = "100000.000000"
+
+[[entry]]
+description = "float: small fraction"
+etf_hex = "463FE0000000000000"
+result = "0.500000"
+
+[[entry]]
+description = "atom: bare foo"
+etf_hex = "7703666F6F"
+result = "foo"
+
+[[entry]]
+description = "atom: with underscore and at"
+etf_hex = "770B666F6F5F6261724062617A"
+result = "foo_bar@baz"
+
+[[entry]]
+description = "atom: mixed case after lowercase start"
+etf_hex = "7709666F6F424152313233"
+result = "fooBAR123"
+
+[[entry]]
+description = "atom: ok"
+etf_hex = "77026F6B"
+result = "ok"
+
+[[entry]]
+description = "atom: quoted space"
+etf_hex = "770B48656C6C6F20576F726C64"
+result = "'Hello World'"
+
+[[entry]]
+description = "atom: quoted uppercase start"
+etf_hex = "7703466F6F"
+result = "'Foo'"
+
+[[entry]]
+description = "atom: quoted with hyphen"
+etf_hex = "7707666F6F2D626172"
+result = "'foo-bar'"
+
+[[entry]]
+description = "atom: quoted empty"
+etf_hex = "7700"
+result = "''"
+
+[[entry]]
+description = "atom: quoted node name"
+etf_hex = "77096E6F646540686F7374"
+result = "node@host"
+
+[[entry]]
+description = "string: hello"
+etf_hex = "6B000568656C6C6F"
+result = '"hello"'
+
+[[entry]]
+description = "string: with newline byte"
+etf_hex = "6B0003680A69"
+result = '"h\ni"'
+
+[[entry]]
+description = "string: with tab and cr"
+etf_hex = "6B0002090D"
+result = '"\t\r"'
+
+[[entry]]
+description = "string: with control byte"
+etf_hex = "6B00020178"
+result = '"\x1x"'
+
+[[entry]]
+description = "string: high byte"
+etf_hex = "6B0002FF61"
+result = '"\xffffffffa"'
+
+[[entry]]
+description = "list: non-string ints (>255 elem forces LIST)"
+etf_hex = "6C00000002610162000001006A"
+result = "[1, 256]"
+
+[[entry]]
+description = "list: of atoms"
+etf_hex = "6C000000027703666F6F77036261726A"
+result = "[foo, bar]"
+
+[[entry]]
+description = "list: empty -> nil"
+etf_hex = "6A"
+result = "[]"
+
+[[entry]]
+description = "list: nested"
+etf_hex = "6C000000016B000201026A"
+result = '["\x1\x2"]'
+
+[[entry]]
+description = "list: improper tail"
+etf_hex = "6C00000002610161026103"
+result = "[1, 2 | 3]"
+
+[[entry]]
+description = "list: improper atom tail"
+etf_hex = "6C00000001770161770162"
+result = "[a | b]"
+
+[[entry]]
+description = "tuple: empty"
+etf_hex = "6800"
+result = "{}"
+
+[[entry]]
+description = "tuple: pair"
+etf_hex = "680261016102"
+result = "{1, 2}"
+
+[[entry]]
+description = "tuple: nested"
+etf_hex = "68027701616802770162770163"
+result = "{a, {b, c}}"
+
+[[entry]]
+description = "tuple: ok-result shape"
+etf_hex = "680277026F6B6B0004646F6E65"
+result = '{ok, "done"}'
+
+[[entry]]
+description = "map: empty"
+etf_hex = "7400000000"
+result = "#{}"
+
+[[entry]]
+description = "map: single pair"
+etf_hex = "74000000017701616101"
+result = "#{a => 1}"
+
+[[entry]]
+description = "map: two pairs"
+etf_hex = "740000000277016161017701626102"
+result = "#{a => 1, b => 2}"
+
+[[entry]]
+description = "map: list key and value"
+etf_hex = "74000000016B000201026103"
+result = '#{"\x1\x2" => 3}'
+
+[[entry]]
+description = "binary: empty"
+etf_hex = "6D00000000"
+result = "#Bin<>"
+
+[[entry]]
+description = "binary: three bytes"
+etf_hex = "6D00000003010203"
+result = "#Bin<1,2,3>"
+
+[[entry]]
+description = "binary: ascii bytes"
+etf_hex = "6D00000003616263"
+result = "#Bin<97,98,99>"
+
+[[entry]]
+description = "binary: exactly 30 bytes"
+etf_hex = "6D0000001E000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D"
+result = "#Bin<0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29>"
+
+[[entry]]
+description = "binary: 31 bytes (truncates)"
+etf_hex = "6D0000001F000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E"
+result = "#Bin<0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,...>"
+
+[[entry]]
+description = "bitstring: 1 full byte + 3 bits"
+etf_hex = "4D0000000203ABA0"
+result = "#Bits<171,5:3>"
+
+[[entry]]
+description = "bitstring: whole bytes only"
+etf_hex = "4D0000000308010203"
+result = "#Bits<1,2,3>"
+
+[[entry]]
+description = "bitstring: single partial byte (5 bits)"
+etf_hex = "4D0000000105D8"
+result = "#Bits<27:5>"
+
+[[entry]]
+description = "pid: local-shape"
+etf_hex = "58770D6E6F6E6F6465406E6F686F73740000007B0000000000000000"
+result = "<nonode@nohost.123.0>"
+
+[[entry]]
+description = "pid: with serial"
+etf_hex = "58770D6E6F6E6F6465406E6F686F73740000002A0000000700000000"
+result = "<nonode@nohost.42.7>"
+
+[[entry]]
+description = "port: local-shape"
+etf_hex = "78770D6E6F6E6F6465406E6F686F7374000000000000006300000000"
+result = "#Port<99.0>"
+
+[[entry]]
+description = "ref: three id words"
+etf_hex = "5A0003770D6E6F6E6F6465406E6F686F737400000000000000010000000200000003"
+result = "#Ref<1.2.3>"
+
+[[entry]]
+description = "ref: single id word"
+etf_hex = "5A0001770D6E6F6E6F6465406E6F686F73740000000000000007"
+result = "#Ref<7>"
+
+[[entry]]
+description = "pid: high-bit num and serial (signed %d)"
+etf_hex = "58770D6E6F6E6F6465406E6F686F737480000001FFFFFFFF00000000"
+result = "<nonode@nohost.-2147483647.-1>"
+
+[[entry]]
+description = "port: 64-bit id truncates to low 32 then signed"
+etf_hex = "78770D6E6F6E6F6465406E6F686F737400000001FFFFFFFF80000000"
+result = "#Port<-1.-2147483648>"
+
+[[entry]]
+description = "ref: high-bit id words (signed %d)"
+etf_hex = "5A0003770D6E6F6E6F6465406E6F686F737400000000C1A2B3D40000004500000000"
+result = "#Ref<-1046301740.69.0>"
+
+[[entry]]
+description = "fun: export M:F/A"
+etf_hex = "7177056C697374737707726576657273656101"
+result = "fun lists:reverse/1"
+
+[[entry]]
+description = "fun: closure #Fun{...}"
+etf_hex = "70000000440100000000000000000000000000000000000000050000000077056D796D6F646105612A58770D6E6F6E6F6465406E6F686F7374000000000000000000000000"
+result = "#Fun{mymod.5.42}"
+
+[[entry]]
+description = 'nested: {ok, [{name, "alice"}, {age, 30}]}'
+etf_hex = "680277026F6B6C00000002680277046E616D656B0005616C69636568027703616765611E6A"
+result = '{ok, [{name, "alice"}, {age, 30}]}'
+
+[[entry]]
+description = "nested: {ok, #{status => running, pids => [...]}}"
+etf_hex = "680277026F6B74000000027706737461747573770772756E6E696E677705636F756E74740000000277066163746976656103770469646C656100"
+result = "{ok, #{status => running, count => #{active => 3, idle => 0}}}"

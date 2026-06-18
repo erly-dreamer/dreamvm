@@ -2208,3 +2208,24 @@ Audit 2026-06-10 (third pass) F-0001 misread the OTP source --
 read the `[] -> ok` clause as a CNT skip rather than an OWN
 skip. Declined after OTP source verification. Recorded here so
 the next auditor's grep hits this rationale before re-filing.
+
+## Why does `erly-ei-print` render `RECORD_EXT` as `#Record{...}` when `ei` has no arm for it?
+
+`ei_print_term` (`lib/erl_interface/src/misc/ei_printterm.c`) predates
+the OTP-29 `RECORD_EXT` (67) native-record tag. Its `print_term` has
+no `case` for it, so a native record falls through to `default:` and
+returns `-1` -- `ei_print_term` would emit NOTHING and report failure.
+
+`erly_etf::Term::NativeRecord` is a constructible variant, so
+`erly-ei-print` must do *something* with it. Two options: mirror `ei`
+(emit nothing, faithful but useless for a value that reached us), or
+render the structural shape. The crate chooses a **documented additive
+rendering** -- `#Record{Module:Name, field => value, ...}` -- because
+the deliverable is useful output for a `Term` the formatter can walk,
+and `erl_call` RPC results do not carry native records in practice
+(this path is unreachable for real `erl_call` replies). This is the
+ONE place `erly-ei-print`'s output is not an `ei` reproduction, and it
+is flagged at the call site (`render.rs::write_native_record`), in the
+scope-doc *Out of scope*, and here. If a consumer ever needs strict
+`ei` `-1`-equivalent behaviour (decline to print) or `ei` itself grows
+a `RECORD_EXT` arm, revisit. See `docs/crates/erly-ei-print.md`.

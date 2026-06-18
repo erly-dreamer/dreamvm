@@ -81,120 +81,48 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**External audit-triage round (2026-06-10, third pass).**
-Processed 21 per-crate findings files (15 wave-1 + 6 wave-2
-that landed mid-session) via parallel sonnet triage and impl
-subagents. Real fixes, mechanical sweeps, doc/code drift
-corrections, and three new typed errors -- the third pass after
-the prior round (refresh commit replaced):
+**`erly-ei-print` -- the `ei_print_term` port (the `erl_call`
+result-print direction).** New layer-2 sans-io crate, sibling to
+`erly-ei-term` (which `erly-ei-term`'s scope doc already named as the
+deferred print-direction sibling, leaning standalone). Faithful Rust
+port of OTP's `ei_print_term` (`lib/erl_interface/src/misc/
+ei_printterm.c`): formats one `erly_etf::Term` into the exact text
+`erl_call` prints for an RPC result. Public surface
+`print_term(&Term) -> String` and `write_term<W: fmt::Write>`.
 
-- **Real correctness fixes.**
-  - `erly-rpc-blocking::drive` lost replies when the deadline
-    expired during the outbound-drain window. Factored a
-    `finalize_on_deadline` helper that does a final non-blocking
-    `adapter.poll(ZERO)` and re-checks pending status before
-    cancelling; applied at both top-of-loop and bottom-of-loop
-    deadline branches. Mirrors `gen.erl::do_call/4`.
-  - `erly-types::bitstring_intersection` returned `None` on
-    LCM-overflow, which the caller (`is_empty`) treated as
-    "intersection empty / line provably empty" -- unsound for
-    two coprime u32 units whose product exceeds u32::MAX with
-    a real common solution beyond u32 range. Widened to a
-    three-state `BitstringInter::{Empty, NonEmpty, Unknown}`
-    so emptiness-checks fall through to "not provably empty"
-    on overflow.
-  - `erly-epmd-tokio` mapped `io::ErrorKind::ConnectionReset` to
-    typed `Closed { stage }` matching the blocking sibling;
-    swept the fabricated-`io::Error` antipattern out of all four
-    timeout sites; added header-first cross-check on `names()`
-    so an `EpmdPortMismatch` surfaces without reading the body.
-  - `erly-fprof::trace_gc_end` empty-stack now mirrors OTP's
-    `undefined -> put(Pid, [])` clause (was collapsed into a
-    single early return, leaving `self.stacks` without the pid
-    key). Observationally identical (`into_analysis` filters
-    empty stacks), but the pid-set divergence violated the
-    "exactly reproduces fprof:analyse/1" DoD.
-  - `erly-cover-tokio` dead `ended: bool` field removed;
-    `close()` / `snapshot()` / `reset()` / `snapshot_and_reset()`
-    / `end()` doc comments rewritten to match the typed-error
-    contract they actually carry; `error::NodeDown` doc rewritten
-    to reflect actual routing (peer-side close only; adapter
-    errors surface as `Adapter`, not `NodeDown`).
-
-- **Workspace-wide sweeps.**
-  - `FprofMfa` alias dropped per ADR 0019 (in-the-same-commit
-    rule); migrated every internal use to `erly_symbols::Mfa`
-    across `erly-fprof`, `erly-fprof-blocking`, `erly-fprof-tokio`.
-    `EprofMfa` / `CprofMfa` are the same shape -- backlog item.
-  - ADR-0024 `with_adapter` framing corrected for
-    `erly-{cprof,eprof,fprof}-tokio` (removed `#[doc(hidden)]`,
-    rewrote the "test-only entry point" doc to lead with the
-    multi-family adapter-sharing production use case; landed
-    sibling-correction across all three tokio capability
-    clients in parallel with the blocking-side correction
-    earlier this month).
-  - `with_adapter` rpc-timeout asymmetry closed for
-    `erly-fprof-tokio` (was inheriting `AsyncClient` default 5s,
-    now matches blocking sibling's `FPROF_RPC_TIMEOUT` 30s);
-    `fprof_sample_sleep_timeout` dead duplicate dropped.
-  - `erly-trace-blocking` redundant iter-level `if self.stopped`
-    guard removed (the load-bearing fusion lives in
-    `next_event`'s short-circuit; the iter-level guard was
-    defensive duplication per the "belt-and-suspenders state
-    without consumer safety arm" pitfall).
-  - `erly-fprof-tokio` gained a `probe()` liveness sentinel
-    mirroring the blocking sibling.
-
-- **New tests.** anchor-tokio CleanupAction variant wire
-  encoding + companion-error reply unwrapping;
-  app-runtime-tokio `get_key` trio (undefined / value / BadRpc);
-  beam-format Docs chunk decode + oracle documentation digest +
-  OTP-29 real-fixture coverage; disk-log per-variant scanner
-  gaps (Etf, truncated MD5, truncated payload, wrong-MD5 at
-  tail, legacy magic); eprof-tokio badrpc + sample-cleanup
-  invariants + close + `_with_timeout` sweep; supervisor-host-
-  tokio shutdown-timeout escalation + mid-drive Killed + intensity-
-  exceeded; pg-host-core v0 peer-protocol state-machine paths
-  (sync-reply on discover, legacy join+leave split on update,
-  v0 sync-inbound snapshot registration).
-
-- **Doc/scope corrections.** edoc `leading_body` description +
-  `TODO:`/@-shorthand split; pg-host-core `handle_peer_message`
-  error trigger sites enumerated; types `pretty::render` framed
-  as lattice-canonical (dialyzer-style) not Erlang-canonical;
-  `TypeCtx::union` widening note added; `improper_list_tail`
-  doc reframed as raw constructor with `# When to use`;
-  global-host-tokio Surface lists `CoreError` and
-  `GlobalHostError` for parity with blocking; trace-blocking
-  test counts synced + recv_flag entry + `dbg:tp(M, '_', '_', Action)`
-  pattern fixed + "Spawns" -> "Allows" on `TraceClient` doc;
-  cprof/eprof/fprof-tokio scope docs reframed for ADR-0024;
-  cover-tokio scope doc reconciled.
-
-- **Audit-side hygiene.** 31 decline stanzas appended to
-  `~/audits/erly/false-positives.md` (765 total, +30 net).
-  All 21 findings files deleted; directory empty. All four
-  needs-guidance items subsequently resolved in the same
-  session: `CompanionError::CompanionNotLoaded` typed variant
-  added (drops the `peer_vsn: 0` fabrication);
-  `MockAsyncAdapter::panic_after_n_replies(n)` consolidates
-  the rpc-tokio one-off and unblocks the anchor-tokio
-  DriverGone test; pg-host-core v0 oracle differential
-  deferred-with-trigger to the workspace multi-toolchain
-  backlog item (state-machine coverage already in place);
-  fprof `trace_call` undefined-CP catch-all now does the
-  rear-to-front ACC unwind via the existing `unwind_to(None)`
-  helper (OTP discards the stack on this branch -- no marker
-  frame, per the agent's re-read of `fprof.erl:2790-2802`).
-
-- **Posture surfaced.** Two prior auditor citations of OTP
-  source were verified WRONG before adjusting design: the
-  fprof CNT-on-empty-stack claim and the
-  `trace_call_push [] -> ok` reading. Per
-  `feedback_verify_reviewer_citations`, OTP source verified
-  against `~/github/erlang/otp/lib/tools/src/fprof.erl` before
-  the audit findings were declined. Surfacing this here so the
-  next round's PM sees the precedent.
+- **Every arm ported** against the C source: atom quoting
+  (`!islower` + `isalnum||_||@`, empty atom `''`); `%ld` integers;
+  `ei_big_to_str` (decimal `<=64-bit` band vs `16#HEX` band with
+  leading-zero suppression and the all-zero fallback); `%f`
+  six-fractional-digit floats; the string-vs-integer-list tag
+  dispatch (reconstructed from `erly-etf`'s own STRING_EXT encoder
+  predicate, so `print_term(t) == ei_print_term(encode_term(t))` by
+  construction); tuples; proper / nested / improper lists; `#{=>}`
+  maps; `#Bin<...>` binaries with BINPRINTSIZE=30 truncation;
+  `#Bits<...>` bitstrings with the trailing `value:bits` partial
+  byte; pids / ports / refs; export + closure funs.
+- **Two load-bearing OTP quirks reproduced** (both caught by the
+  oracle / fresh-eyes review, both verified against live `libei`):
+  `print_string` reads each byte into a SIGNED `int`, so bytes
+  `>= 0x80` sign-extend and render `\xffffffNN`; and pid/port/ref
+  identity words print with SIGNED `%d`, so bit-31-set words render
+  negative (and `port.id` is 64-bit truncated to its low 32 bits
+  first). Both matter for real distributed `erl_call` results
+  (random 32-bit creations / ref words). Recorded in
+  `docs/upstream-footguns.md`.
+- **Differential oracle (ADR 0008).** `gen-ei-print-oracle` compiles
+  `oracles/ei-print/probe.c` against the pinned OTP `libei`, drives
+  the real `ei_print_term` (via `ei_s_print_term`, same `print_term`
+  core) over a 66-case `Term` corpus fed as version-less ETF hex, and
+  captures the text. The oracle test decodes each term and asserts
+  `print_term` matches string-for-string. `NativeRecord` (no `ei`
+  arm) renders as an additive `#Record{...}` -- the one documented
+  non-`ei` output (`docs/by-design.md`).
+- Scope doc `docs/crates/erly-ei-print.md` (Status: ready, v0.1);
+  roadmap row; layer-2 map + workspace-member registration. 34 unit
+  tests + oracle; `just preflight` green. Fresh-eyes review found one
+  Critical (the signed-`%d` identity divergence) -- fixed in-scope
+  with corpus + unit-test coverage before landing.
 
 ## Recent discoveries
 

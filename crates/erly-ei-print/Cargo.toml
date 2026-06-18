@@ -1,0 +1,20 @@
+[package]
+name = "erly-ei-print"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Faithful port of OTP's ei_print_term -- formats an erly_etf::Term to the exact text erl_call prints for an RPC result."
+
+# Layer 2: sans-io formatter (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
+# erly-etf (Term). Sibling to erly-ei-term (the inverse direction).
+# Public surface declared in docs/crates/erly-ei-print.md.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

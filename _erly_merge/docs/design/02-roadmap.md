@@ -498,6 +498,7 @@ when the crate actually lands. Scope docs at
 | `erly-release`                | 3    | 6     | ready (v0.1) |
 | `erly-erl-term`               | 2    | 6.5   | ready (v0.1) |
 | `erly-ei-term`                | 2    | 6.5   | ready (v0.1) |
+| `erly-ei-print`               | 2    | 6.5   | ready (v0.1) |
 | `erly-code-server-model`      | 5    | 7     | ready (v0.1) |
 | `erly-source`                 | 2    | 8     | ready (v0.1) |
 | `erly-project`                | 3    | 8     | ready (v0.1) |

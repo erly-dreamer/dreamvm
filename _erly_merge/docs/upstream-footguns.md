@@ -771,6 +771,30 @@ lives in our code (or "N/A: documented only").
 - **Filed upstream?** No -- a pre-existing `ei` quirk; harmless at
   the term level (both tags decode to the same atom).
 
+### `ei_print_term` renders high bytes in a string as `\xffffffNN`
+
+- **Audit:** Porting `ei_print_term`'s `print_string`? Did you read
+  the byte into a SIGNED `int` before the printable test?
+- **What bit us:** `print_string`
+  (`lib/erl_interface/src/misc/ei_printterm.c`) does `int c = *s;`
+  where `s` is `char*`. On a signed-char platform (the pinned 64-bit
+  reference host -- x86-64 / aarch64 Linux), a string byte `>= 0x80`
+  sign-extends to a NEGATIVE `int`, so the `c >= ' '` printable test
+  fails and it falls into the escape arm. `xprintf("\\x%x", c)` then
+  formats the sign-extended 32-bit two's-complement: byte `0xFF`
+  prints `\xffffffff`, byte `0x80` prints `\xffffff80`. The natural
+  "high byte -> single latin-1 char" port is WRONG and the
+  differential oracle catches it immediately (it did, on the
+  `string: high byte` corpus case during initial buildout).
+- **Mitigation:** `crates/erly-ei-print/src/render.rs::write_string`
+  reproduces the signed read (`b as i8 as i32`); only bytes
+  `0x20..=0x7F` print verbatim, `0x80..=0xFF` print `\xffffffNN`.
+  Pinned by the `string_high_bytes_sign_extend` unit test and the
+  oracle.
+- **Filed upstream?** No -- effectively an `ei` signed-char bug, but
+  `erl_call` fidelity means reproducing it; `erl_call` users seeing a
+  binary-ish charlist result already get this output today.
+
 ---
 
 ## Type-system shapes for OTP-derived values

@@ -36,3 +36,7 @@ erly-spec = { path = "../erly-spec" }
 erly-spec-lower = { path = "../erly-spec-lower" }
 erly-types = { path = "../erly-types" }
 erly-symbols = { path = "../erly-symbols" }
+# The gen-ei-print-oracle generator builds a curated Term corpus and
+# encodes each term to ETF hex (the bytes fed to the real ei_print_term
+# via the C probe). Build-time only.
+erly-etf = { path = "../erly-etf" }

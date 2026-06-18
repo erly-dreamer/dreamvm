@@ -1169,6 +1169,16 @@ name = "erly-edoc"
 version = "0.0.0"
 
 [[package]]
+name = "erly-ei-print"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "erly-ei-term"
 version = "0.0.0"
 dependencies = [
@@ -4838,6 +4848,7 @@ dependencies = [
  "cargo_metadata",
  "erly-beam-format",
  "erly-erl-ast",
+ "erly-etf",
  "erly-spec",
  "erly-spec-lower",
  "erly-symbols",
