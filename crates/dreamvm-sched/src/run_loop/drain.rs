@@ -2598,6 +2598,24 @@ impl Scheduler {
                     // 2. `pool.any_module()` -- single-module-test fallback
                     //    (v0.2 legacy).
                     let arity = intent_args.len() as u32;
+                    // Autoload the target module from the code path if it is not
+                    // yet in the dispatch table. OTP runs the child through
+                    // `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`; an
+                    // unloaded `M` triggers `error_handler:undefined_function/3`
+                    // -> `code:ensure_loaded(M)`, loading it before the call. DREAM
+                    // resolves the entry IP eagerly here, so without this autoload
+                    // `spawn(M, F, A)` of a not-yet-loaded but code-path-present
+                    // module fails `undef` (the child is created then dies) -- the
+                    // common shell / `-eval` case, where the spawned module was
+                    // never referenced and so never lazily loaded. Embedded mode
+                    // keeps the no-autoload semantics (caller must pre-load),
+                    // mirroring `code:ensure_loaded/1` returning `{error, embedded}`
+                    // (same gate as the `ModuleNotLoaded` dispatch handler).
+                    if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+                        && !self.env.modules.read().unwrap().contains(&intent_module)
+                    {
+                        let _ = self.ensure_module_loaded(&intent_module);
+                    }
                     // Read lock: held only for the Arc::clone, released before
                     // any subsequent module-registry access (Chunk 5 snapshot
                     // discipline).

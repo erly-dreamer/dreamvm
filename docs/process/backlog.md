@@ -397,38 +397,16 @@ remaining work items.
 
 ## Process model + signals
 
-- **`spawn/3` (MFA form) from the `erl_eval` / `-eval` / shell path: the
-  spawned process never runs.** `dream erl -noshell -eval 'spawn(sp3, relay,
-  [self(), hi]), receive M -> M end'` hangs: the MFA-spawned process is created
-  but never executes its entry (a `spawn(erlang, display, [x])` from `-eval`
-  prints nothing). This is SPECIFIC to spawn-with-an-MFA dispatched through the
-  interpreter's `apply/3` interceptor (how erl_eval lowers a call). Proven NOT
-  a general spawn bug: (a) the identical `spawn(sp3, relay, [self(), hi])` in a
-  COMPILED module (`sp3:go()`) works and receives `hi`; (b) `spawn/1` of a fun
-  from `-eval` works (`spawn(fun () -> Self ! pong end)` -> `pong` received,
-  after the `erlang:'!'/2` fix). So the gap is the `spawn/{1,2,3,4}` MFA family
-  reaching the run queue / being scheduled when invoked via `try_intercept_apply3`
-  rather than `op_call_ext` / the compiled spawn path. `bif_spawn` ->
-  `spawn_mfa` records `proc.spawn_intent = SpawnIntent::Mfa` (the scheduler's
-  `drain_spawn_intents` materialises it). Further narrowing 2026-06-18:
-  - NOT a single-`Option` `spawn_intent` overwrite: spawning TWO funs in one
-    `-eval` slot runs BOTH.
-  - The child never runs at all (`spawn(erlang, display, [x])` / `spawn(dsp, d,
-    [])` from `-eval` print nothing) regardless of whether the parent then
-    `receive`s or just `timer:sleep`s -- so it is not a receive/prim_eval
-    interaction.
-  - The ONLY failing combination is MFA-from-eval; fun-from-eval, fun-from-
-    compiled, and MFA-from-compiled all work.
-  Probable root cause: `drain_spawn_intents` materialises a `SpawnIntent::Mfa`
-  as a CLOSURE lookup `(function, env.len())` with a `CodeServer` fallback for a
-  genuine exported MFA (`dreamvm-interp::lib.rs` ~3420). The fallback resolves a
-  real `M:F/A` when the intent is recorded via the compiled `op_call_ext` path
-  but appears to lack the code-server context when recorded via
-  `try_intercept_apply3` (erl_eval), so the MFA child is unresolved and silently
-  dropped. A fix wants a focused read of `drain_spawn_intents` + the apply/3
-  process-BIF dispatch's code-server threading. Narrow (shell/`-eval` MFA-spawn
-  only; compiled apps and fun-spawn unaffected) but a real drop-in/shell
-  functional gap. Found 2026-06-18 alongside the `erlang:'!'/2` fix.
+- **`spawn(M, F, A)` into a BIF entry point (residual).** `spawn(erlang, send,
+  [Pid, Msg])` / `spawn(erlang, display, [X])` -- spawning a process whose entry
+  MFA is a BIF rather than a bytecode function -- still does not run the child:
+  `drain_spawn_intents` resolves the entry IP only from a `DreamModule`'s
+  bytecode `functions`, so a BIF entry finds no IP and the child exits `undef`.
+  OTP runs the child through `apply(M, F, A)`, which dispatches the BIF. Narrow
+  (real code spawns into user functions, not BIFs); the common
+  `spawn(M, F, A)` of an unloaded user module now autoloads + runs (fixed
+  2026-06-18, see `drain_spawn_intents`). Fix would route a BIF-entry spawn
+  child through the BIF dispatch on its first slot.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live

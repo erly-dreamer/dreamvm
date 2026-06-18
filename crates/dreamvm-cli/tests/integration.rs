@@ -3017,6 +3017,97 @@ fn dream_erl_eval_bang_operator_sends_and_receives() {
     );
 }
 
+/// `spawn(M, F, A)` of a module that is NOT yet loaded (but present on the code
+/// path) must autoload `M` and run the child -- matching OTP, where the child
+/// runs `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`, and an unloaded
+/// `M` triggers `error_handler:undefined_function/3` -> `code:ensure_loaded(M)`
+/// before the call. DREAM resolves the spawn entry IP eagerly in
+/// `drain_spawn_intents`, which only consulted already-loaded modules, so the
+/// child was created then died `undef`. The bug bit the shell / `-eval` case
+/// (the spawned module was never referenced, so never lazily loaded), but was
+/// general (a compiled `spawn` of an unloaded module failed too).
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_spawn3_autoloads_unloaded_module requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    let real_erlc = otp_root.join("bin/erlc");
+    if !real_erl.is_file() || !real_erlc.is_file() {
+        eprintln!(
+            "skip: pinned OTP erl/erlc missing under {}",
+            otp_root.display()
+        );
+        return;
+    }
+
+    // A tiny module whose `relay/2` sends a message back. It is NEVER called
+    // directly in the expression below -- only used as a `spawn/3` target -- so
+    // it is not loaded until the spawn autoloads it.
+    let scratch = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        scratch.path().join("relaymod.erl"),
+        b"-module(relaymod).\n-export([relay/2]).\nrelay(P, M) -> P ! M.\n",
+    )
+    .unwrap();
+    let compile = std::process::Command::new(&real_erlc)
+        .arg("relaymod.erl")
+        .current_dir(scratch.path())
+        .output()
+        .expect("compile relaymod.erl");
+    assert!(
+        compile.status.success() && scratch.path().join("relaymod.beam").is_file(),
+        "failed to compile relaymod fixture: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let expr = r#"spawn(relaymod, relay, [self(), hi]), receive M -> io:format("~p~n", [M]) after 2000 -> io:format("timedout~n") end, halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> = vec![
+        "-noshell".into(),
+        "-pa".into(),
+        scratch.path().as_os_str().to_owned(),
+        "-eval".into(),
+        expr.into(),
+    ];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl spawn/3 autoload",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl spawn/3 autoload",
+    );
+
+    assert_eq!(
+        c_erl.stdout, "hi\n",
+        "C BEAM oracle: the autoloaded spawn child must relay `hi`"
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "spawn(M,F,A) of an unloaded module must autoload + run the child. \
+         DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// The same argv-preservation bug hit Elixir's post-`-extra` plain arguments:
 /// `IO.puts("ok")` reached Elixir as `IO.puts(ok)`.
 #[cfg(unix)]

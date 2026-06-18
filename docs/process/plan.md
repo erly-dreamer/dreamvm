@@ -280,21 +280,24 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**`erlang:'!'/2` send operator BIF (shell / `-eval` message passing).**
-Interpreted `A ! B` (`erl_eval`, the shell and `-eval` path) raised
-`*** eval failed: undefined`: `erl_eval` evaluates the `!` operator by applying
-`erlang:'!'/2` (`eval_op/7` -> `do_apply(erlang, '!', [A,B])`), but DREAM only
-registered `erlang:send/2` (used by `Instruction::Send` in compiled code). So
-all interpreted sends broke -- a spawned `fun () -> Pid ! Msg end` crashed on
-`!`, the message never arrived, and the receiver deadlocked. Registered
-`erlang:'!'/2` as a `wants_process` BIF delegating to the same `route_send`
-path as `send/2` (OTP `bif.c::ebif_bang_2`); because the `#[bif]` macro does
-not auto-register `wants_process` BIFs, a manual `PROCESS_BIF_REGISTRY` entry
-was also wired. Differential test `dream_erl_eval_bang_operator_sends_and_receives`
-pins it. (A separate, narrower `spawn/3`-from-`-eval` bug -- the MFA-form
-spawned process does not run, while `spawn/1` of a fun does -- is under
-investigation next; the launcher default-quiet stdout fix and the writer-to-
-stderr follow-up landed earlier this session.)
+**`spawn(M, F, A)` autoloads an unloaded target module (general BEAM-compat
+fix).** `spawn(M, F, A)` where `M` was not yet loaded silently failed: the
+child was created then died `undef`. OTP runs the child through
+`erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`, and an unloaded `M`
+triggers `error_handler:undefined_function/3` -> `code:ensure_loaded(M)` before
+the call. DREAM resolves the spawn entry IP eagerly in `drain_spawn_intents`,
+which only consulted already-loaded modules (`env.modules` + an `any_module()`
+fallback), so a code-path-present-but-unloaded `M` never resolved. The bug bit
+the shell / `-eval` case hardest (the spawned module was never referenced, so
+never lazily loaded) but was general -- a compiled `spawn` of an unloaded module
+failed too. Fixed by calling `ensure_module_loaded(&M)` (the existing autoload
+engine) before entry-IP resolution, gated on non-Embedded `boot_mode` (Embedded
+keeps the OTP `{error, embedded}` no-autoload semantics). Differential test
+`dream_erl_eval_spawn3_autoloads_unloaded_module` pins it; genuinely-missing
+modules still raise `{undef, [{M, F, Args, []}]}`. Residual: spawning into a BIF
+entry MFA (`spawn(erlang, send, ...)`) still exits `undef` (filed under Process
+model). The `erlang:'!'/2` operator, launcher default-quiet, ETS-collision, and
+period-less `-eval` fixes also landed this session.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
