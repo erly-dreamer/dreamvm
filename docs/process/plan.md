@@ -280,24 +280,25 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**`spawn(M, F, A)` autoloads an unloaded target module (general BEAM-compat
-fix).** `spawn(M, F, A)` where `M` was not yet loaded silently failed: the
-child was created then died `undef`. OTP runs the child through
-`erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`, and an unloaded `M`
-triggers `error_handler:undefined_function/3` -> `code:ensure_loaded(M)` before
-the call. DREAM resolves the spawn entry IP eagerly in `drain_spawn_intents`,
-which only consulted already-loaded modules (`env.modules` + an `any_module()`
-fallback), so a code-path-present-but-unloaded `M` never resolved. The bug bit
-the shell / `-eval` case hardest (the spawned module was never referenced, so
-never lazily loaded) but was general -- a compiled `spawn` of an unloaded module
-failed too. Fixed by calling `ensure_module_loaded(&M)` (the existing autoload
-engine) before entry-IP resolution, gated on non-Embedded `boot_mode` (Embedded
-keeps the OTP `{error, embedded}` no-autoload semantics). Differential test
-`dream_erl_eval_spawn3_autoloads_unloaded_module` pins it; genuinely-missing
-modules still raise `{undef, [{M, F, Args, []}]}`. Residual: spawning into a BIF
-entry MFA (`spawn(erlang, send, ...)`) still exits `undef` (filed under Process
-model). The `erlang:'!'/2` operator, launcher default-quiet, ETS-collision, and
-period-less `-eval` fixes also landed this session.
+**Tracing logs default to stderr, not stdout (drop-in correctness).**
+`dreamvm-logging::subscriber` defaulted the fmt-layer writer to `std::io::stdout`
+when no `DREAM_LOG_FILE` was set, so daemon logs could land on the program's
+stdout -- its output contract (an `escript`/`-eval` result, a compat-tool's
+emitted bytes). The launcher default-quiet fix handled the common case, but an
+operator recovering the stream with `DREAM_LOG=info` during an `elixir`/`mix`
+run still corrupted captured stdout. Defaulted the writer (and both
+unwritable-path fallbacks) to `std::io::stderr`, mirroring OTP (which writes
+progress + error logs to stderr / `standard_error`, never the program's stdout);
+the `DREAM_LOG_FILE` / `[logging] file` arms are unchanged, and the daemon's
+operator notes (raw `println!`, scraped by integration tests) stay on stdout.
+The logging crate's unwritable-fallback test was updated to the stderr contract.
+Verified: `DREAM_LOG=info dream erl -eval '...'` now keeps stdout clean with the
+11 INFO lines on stderr; logging + cli + full `dreamvm`-crate suites green.
+
+(Earlier this session, in order: period-less `erl -eval`; the `apply/3`
+ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
+`erlang:'!'/2` send-operator BIF; and `spawn(M, F, A)` autoloading an unloaded
+target module -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

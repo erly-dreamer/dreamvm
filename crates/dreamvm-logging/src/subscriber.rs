@@ -10,17 +10,17 @@
 //! an operator can tune VM log verbosity without disturbing an embedding
 //! application's `RUST_LOG`.
 //!
-//! `DREAM_LOG_FILE=<path>` routes the fmt layer to a file instead of stdout
-//! (the file target also disables ANSI escapes). The file is opened
-//! append-or-create -- the same stance as OTP's `logger_std_h` file handler
-//! (default modes `[raw,append,delayed_write]`, see OTP
+//! `DREAM_LOG_FILE=<path>` routes the fmt layer to a file instead of the
+//! default stderr (the file target also disables ANSI escapes). The file is
+//! opened append-or-create -- the same stance as OTP's `logger_std_h` file
+//! handler (default modes `[raw,append,delayed_write]`, see OTP
 //! `lib/kernel/src/logger_std_h.erl`) -- so a VM restart never destroys the
 //! previous run's log. An unwritable path degrades gracefully: warn on stderr
-//! and fall back to stdout, because a bad operator-supplied path must not
-//! crash or mute the VM. Unset (or empty), output goes to stdout as before.
-//! The primary consumer is pty-hosted interactive shells, where trace output
-//! on stdout mixes with shell output and throttles the VM through the pty
-//! line discipline.
+//! and fall back to stderr, because a bad operator-supplied path must not
+//! crash or mute the VM. Unset (or empty), output goes to STDERR -- never the
+//! program's stdout, which is its output contract (an `escript`/`-eval` result,
+//! a compat-tool's emitted bytes). This mirrors OTP, which writes progress +
+//! error logs to stderr / `standard_error`, never the program's stdout.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -85,10 +85,10 @@ pub fn init(format: Format, default_directive: &str) -> bool {
 /// - `default_directive` is the env-filter directive used when neither
 ///   `DREAM_LOG` nor `RUST_LOG` is set (e.g. `"info"`).
 /// - `file` is the resolved file target (built by the CLI from `VmConfig`,
-///   which folds `DREAM_LOG_FILE` > `dream.toml [logging] file` > stdout).
+///   which folds `DREAM_LOG_FILE` > `dream.toml [logging] file` > stderr).
 ///   `None` falls back to reading `DREAM_LOG_FILE` directly so callers without
 ///   a resolved config (and the legacy env-only path) still route to a file.
-///   An unwritable path warns and falls back to stdout (degrade, never crash).
+///   An unwritable path warns and falls back to stderr (degrade, never crash).
 ///   When the target carries a rotation policy, the file is size-rolled.
 ///
 /// Returns `true` if this call installed the subscriber, `false` if a global
@@ -105,7 +105,13 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
     let ansi = target.is_none();
     let writer = match target {
         Some(t) => open_writer(&t),
-        None => BoxMakeWriter::new(std::io::stdout),
+        // Default to STDERR, not stdout: stdout is the running program's output
+        // contract (an `escript`/`-eval` result, a compat-tool's emitted bytes),
+        // and VM/error logs must never pollute it. This mirrors OTP, which sends
+        // its progress + error logs to stderr (the tty / `standard_error`), never
+        // the program's stdout. `DREAM_LOG_FILE` / `[logging] file` still redirect
+        // to a file; only the no-file default moved off stdout.
+        None => BoxMakeWriter::new(std::io::stderr),
     };
 
     let result = match format {
@@ -127,7 +133,7 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
 ///
 /// With a rotation policy, a [`RollingFile`] size-rolls the target; without
 /// one, a plain append `Arc<File>` (the historical unbounded behaviour). An
-/// unwritable path degrades to stdout with a warning -- a bad operator path
+/// unwritable path degrades to stderr with a warning -- a bad operator path
 /// must not crash or mute the VM.
 fn open_writer(target: &FileTarget) -> BoxMakeWriter {
     match target.rotation {
@@ -138,22 +144,22 @@ fn open_writer(target: &FileTarget) -> BoxMakeWriter {
             Ok(roller) => BoxMakeWriter::new(roller),
             Err(e) => {
                 eprintln!(
-                    "dreamvm: log file {} is not writable ({e}); logging to stdout instead",
+                    "dreamvm: log file {} is not writable ({e}); logging to stderr instead",
                     target.path.display()
                 );
-                BoxMakeWriter::new(std::io::stdout)
+                BoxMakeWriter::new(std::io::stderr)
             }
         },
         None => match open_log_file(&target.path) {
             Some(f) => BoxMakeWriter::new(f),
-            None => BoxMakeWriter::new(std::io::stdout),
+            None => BoxMakeWriter::new(std::io::stderr),
         },
     }
 }
 
 /// Resolve `DREAM_LOG_FILE` into an unrotated file target, if configured.
 ///
-/// Unset or empty: `None` (stdout). The env rung never carries rotation
+/// Unset or empty: `None` (stderr default). The env rung never carries rotation
 /// (rotation is a `dream.toml`-only deployment knob), so the legacy
 /// `DREAM_LOG_FILE` quick-knob stays an unbounded single file -- unchanged.
 fn file_target_from_env() -> Option<FileTarget> {

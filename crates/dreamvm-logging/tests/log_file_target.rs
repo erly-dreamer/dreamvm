@@ -165,7 +165,7 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
 }
 
 #[test]
-fn unwritable_dream_log_file_falls_back_to_stdout() {
+fn unwritable_dream_log_file_falls_back_to_stderr() {
     if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {
         child_emit_probe();
         return;
@@ -175,7 +175,7 @@ fn unwritable_dream_log_file_falls_back_to_stdout() {
         .join(format!("dream-log-no-such-dir-{}", std::process::id()))
         .join("vm.log");
 
-    let output = child_command("unwritable_dream_log_file_falls_back_to_stdout")
+    let output = child_command("unwritable_dream_log_file_falls_back_to_stderr")
         .env("DREAM_LOG_FILE_TEST_CHILD", "1")
         .env("DREAM_LOG_FILE", &bad_path)
         .output()
@@ -189,14 +189,19 @@ fn unwritable_dream_log_file_falls_back_to_stdout() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    // The event fell back to stdout...
+    // The event fell back to STDERR (not stdout -- stdout is the program's
+    // output contract; the default + the unwritable-path fallback both target
+    // stderr, matching OTP), and the operator was told why on stderr too.
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(PROBE),
-        "event must fall back to stdout; got: {stdout:?}"
-    );
-    // ...and the operator was told why.
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(PROBE),
+        "event must NOT leak to the program's stdout; got: {stdout:?}"
+    );
+    assert!(
+        stderr.contains(PROBE),
+        "event must fall back to stderr; got: {stderr:?}"
+    );
     assert!(
         stderr.contains("DREAM_LOG_FILE"),
         "fallback must warn the operator on stderr; got: {stderr:?}"
