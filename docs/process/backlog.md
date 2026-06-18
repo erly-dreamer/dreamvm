@@ -401,11 +401,18 @@ remaining work items.
     cast `mix test` + the differential UAF regressions stay green. The ETS heir
     `Data` field is now a `Stored` too (`HeirConfig::Pid { data: Stored }`), so
     the entire ETS write surface -- object writers AND heir config -- is
-    compile-time off-heap-guaranteed. Remaining: only `persistent_term`
-    (a separate crate, low-frequency) still uses the runtime guard (3); converging
-    it needs a shared/local `Borrow`-impl newtype -- a small, principled follow-on,
-    de-prioritised since `persistent_term::put` is a rare boot-config path already
-    covered by guard (3) + a test.
+    compile-time off-heap-guaranteed. **`persistent_term` is now type-guarded too
+    (2026-06-18):** its store holds `HashMap<Term, OffHeap>`
+    (`dreamvm-persistent-term::store::OffHeap`, the same `detach`-only +
+    `Deref<Target = Term>` shape as `Stored`), so `put`/`put_new` cannot store a
+    collectable value. `read()`/`write()` were made private (the `OffHeap` value
+    type is an internal detail; external code only ever used `put`/`get`/`erase`/
+    `all_pairs`). So EVERY table-like retention store -- ETS objects, ETS heir, and
+    persistent_term -- now closes the use-after-free class at compile time.
+    (The `persistent_term` KEY stays `Term`, off-heap via `put`'s `copy_into` +
+    runtime guard, mirroring the ETS key; a key-side newtype would need a
+    `Borrow<Term>` impl for lookups -- deferred as the keys are overwhelmingly
+    immediates/atoms.)
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

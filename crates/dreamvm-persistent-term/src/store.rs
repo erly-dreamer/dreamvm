@@ -171,13 +171,57 @@ pub enum PutNewOutcome {
     AlreadyPresentDifferent,
 }
 
+/// A persistent_term value guaranteed off-heap (table-owned `Box`-RAII cells,
+/// not any process's collectable young `Region`).
+///
+/// The compile-time half of the store's ownership-boundary guard, mirroring
+/// `dreamvm-ets::Stored`: the store holds `HashMap<Term, OffHeap>`, and an
+/// `OffHeap` can ONLY be built by [`OffHeap::detach`] (`copy_into(off_heap)`),
+/// so a value cannot be stored by a sharing `clone` that would dangle after the
+/// putting process GCs. `Deref<Target = Term>` keeps read sites unchanged.
+#[derive(Debug, Clone, PartialEq)]
+struct OffHeap(Term);
+
+impl OffHeap {
+    /// Detach `t` into the table-owned off-heap arena. The only constructor.
+    #[inline]
+    fn detach(t: &Term) -> OffHeap {
+        let off = t.copy_into(&mut Arena::off_heap());
+        off.debug_assert_off_heap("persistent_term store");
+        OffHeap(off)
+    }
+
+    /// Unwrap to the inner off-heap term (e.g. `put`'s returned previous value).
+    #[inline]
+    fn into_term(self) -> Term {
+        self.0
+    }
+}
+
+impl std::ops::Deref for OffHeap {
+    type Target = Term;
+    #[inline]
+    fn deref(&self) -> &Term {
+        &self.0
+    }
+}
+
+impl PartialEq<Term> for OffHeap {
+    #[inline]
+    fn eq(&self, other: &Term) -> bool {
+        &self.0 == other
+    }
+}
+
 /// Per-VM persistent-term store.
 ///
 /// Each `Scheduler` owns one `PersistentTermTable` via `Arc`. All
 /// `persistent_term:*` BIF calls for that VM use this instance, so two VMs
-/// in the same process never share persistent-term state.
+/// in the same process never share persistent-term state. Values are stored as
+/// [`OffHeap`], guaranteeing at compile time that no stored value shares a
+/// process-collectable arena cell.
 pub struct PersistentTermTable {
-    inner: RwLock<HashMap<Term, Term>>,
+    inner: RwLock<HashMap<Term, OffHeap>>,
 }
 
 impl PersistentTermTable {
@@ -189,12 +233,12 @@ impl PersistentTermTable {
     }
 
     /// Acquire a shared (read) lock. Panics on lock poisoning.
-    pub fn read(&self) -> RwLockReadGuard<'_, HashMap<Term, Term>> {
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<Term, OffHeap>> {
         self.inner.read().expect("persistent-term RwLock poisoned")
     }
 
     /// Acquire an exclusive (write) lock. Panics on lock poisoning.
-    pub fn write(&self) -> RwLockWriteGuard<'_, HashMap<Term, Term>> {
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<Term, OffHeap>> {
         self.inner.write().expect("persistent-term RwLock poisoned")
     }
 
@@ -211,10 +255,10 @@ impl PersistentTermTable {
     /// flip-OFF `copy_into` is behaviourally `clone`, so this is inert there.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
         let key = key.copy_into(&mut Arena::off_heap());
-        let value = value.copy_into(&mut Arena::off_heap());
         key.debug_assert_off_heap("persistent_term:put key");
-        value.debug_assert_off_heap("persistent_term:put value");
-        self.write().insert(key, value)
+        self.write()
+            .insert(key, OffHeap::detach(&value))
+            .map(OffHeap::into_term)
     }
 
     /// Atomically insert `key -> value` only if `key` is absent, mirroring
@@ -235,9 +279,8 @@ impl PersistentTermTable {
         // The `=:=` compare against the incoming `value` is value-based, so
         // off-heaping first does not change the present-with-same-value branch.
         let key = key.copy_into(&mut Arena::off_heap());
-        let value = value.copy_into(&mut Arena::off_heap());
         key.debug_assert_off_heap("persistent_term:put_new key");
-        value.debug_assert_off_heap("persistent_term:put_new value");
+        let value = OffHeap::detach(&value);
         let mut guard = self.write();
         match guard.entry(key) {
             Entry::Vacant(e) => {

@@ -280,20 +280,18 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**ETS `Stored` newtype -- compile-time off-heap guard (escape-audit guard 2).**
-The ETS table backend now stores `Vec<Stored>` instead of `Vec<Term>`, where
-`Stored` (`dreamvm-ets::table`) can ONLY be produced by `Stored::detach`
-(`copy_into(Arena::off_heap())`) or mutated by `Stored::set_tuple_element` (which
-detaches the new element). A store therefore CANNOT hold a process-collectable
-young-`Region` cell -- the use-after-free class this session's two ETS-write bugs
-were is now a TYPE ERROR, not a runtime hazard, for every ETS object write
-(insert + update_element/update_counter/select_replace). `Deref<Target = Term>`
-keeps every read site (copy-out, match-spec, equality) unchanged, so the refactor
-was contained (~12 write/closure sites; the ~65 reads auto-coerce). Validated:
-330 ETS tests, the GenServer-cast `mix test` (3/3, the scenario that surfaced the
-UAF), and the differential UAF regressions all green; gate green. Heir `Data` +
-`persistent_term` keep the runtime guard (3) pending a small converge-onto-`Stored`
-follow-on.
+**`persistent_term` compile-time off-heap guard (`OffHeap` newtype).** The last
+table-like retention store now matches the ETS `Stored` guard: the
+`persistent_term` store holds `HashMap<Term, OffHeap>`, where `OffHeap`
+(`dreamvm-persistent-term::store`) is built only by `OffHeap::detach`
+(`copy_into(off_heap)`) and `Deref<Target = Term>`s for reads. `put`/`put_new`
+therefore cannot store a process-collectable value -- the use-after-free class is
+a type error here too. `read()`/`write()` were made private (the value type is an
+internal detail; external callers only use `put`/`get`/`erase`/`all_pairs`). So
+EVERY table-like store -- ETS objects, ETS heir, and persistent_term -- now closes
+the UAF class at compile time. Validated: 26 persistent_term tests, interp, 84 CLI
+integration tests, a `persistent_term` GC-survival differential (`sum(1..300)`
+intact after `garbage_collect`), and gate all green.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
@@ -302,8 +300,9 @@ target module; tracing logs default to stderr not stdout; the validated
 `mix new`/`compile`/`test` first-day flow; the ASan-root-caused ETS
 object-writer use-after-free; the full ownership-boundary escape-audit pass
 (persistent_term/timers/mailbox/signals verified-safe); the ETS heir-`Data`
-off-heap detach; and the runtime store-site off-heap debug checker
-(`Term::debug_assert_off_heap`, guard 3) -- all on `main`, see the git log.)
+off-heap detach; the runtime store-site off-heap debug checker
+(`Term::debug_assert_off_heap`, guard 3); and the ETS `Stored` compile-time
+guard (guard 2, object writers + heir) -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
