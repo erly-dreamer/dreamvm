@@ -376,9 +376,19 @@ remaining work items.
     `DREAMVM_GC_LEAK_POISON` now PANICS deterministically AT THE STORE naming
     `ets:update_element` (instead of a later ASan-only UAF), and the walker has a
     unit test (`first_arena_resident_flags_a_registered_cell`). Both shipped
-    ETS-write UAFs would have been caught by this before shipping. (Guard (2) --
-    converging onto a type-level choke-point so a store CANNOT skip the detach --
-    is the stronger remaining step.)
+    ETS-write UAFs would have been caught by this before shipping.
+  - **Type-level guard (2) -- BUILT 2026-06-18 for the ETS value path.** The ETS
+    backend now stores `Vec<Stored>` (`dreamvm-ets::table::Stored`), a newtype that
+    can ONLY be produced by `Stored::detach` (`copy_into(off_heap)`) or mutated by
+    `Stored::set_tuple_element` (which detaches the new element). A store therefore
+    CANNOT hold a process-collectable cell -- the use-after-free class is now a
+    TYPE ERROR, not a runtime hazard, for every ETS object write (insert / the
+    update family / select_replace). `Deref<Target = Term>` keeps all read sites
+    (copy-out, match-spec, comparison) unchanged. 330 ETS tests + the GenServer-
+    cast `mix test` + the differential UAF regressions stay green. Remaining: the
+    ETS heir `Data` field and `persistent_term` still use the runtime guard (3)
+    rather than the `Stored` type (a small follow-on to converge them onto the
+    newtype).
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.

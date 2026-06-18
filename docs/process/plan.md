@@ -280,19 +280,20 @@ dev-tool usability floor note.
 
 ## Last completed
 
-**Store-site off-heap debug checker (escape-audit systematic guard).**
-Built the debug-build guard the audit owed: `Term::debug_assert_off_heap`
-(`dreamvm-term`) walks a stored term and panics if any cell is resident in a
-registered young `Region` (a process-collectable arena cell), naming the store
-site. Wired into every ETS write (insert + the three update writers + both heir
-parse sites) and `persistent_term` put/put_new, on the term being stored. Gated
-on a cached `DREAMVM_GC_LEAK_POISON` check (no-op on the hot path otherwise) and
-`#[cfg]`-inert under flip-OFF. Turns a forgotten `copy_into(Arena::off_heap())`
-into a DETERMINISTIC, pinpointed failure AT THE STORE instead of a later
-ASan-only use-after-free -- both this session's shipped ETS-write UAFs would have
-been caught by it before shipping. Verified: reverting the `update_element` fix
-+ running under `DREAMVM_GC_LEAK_POISON` panics at `ets:update_element`; walker
-has a unit test; ETS (330) + persistent_term + gate green.
+**ETS `Stored` newtype -- compile-time off-heap guard (escape-audit guard 2).**
+The ETS table backend now stores `Vec<Stored>` instead of `Vec<Term>`, where
+`Stored` (`dreamvm-ets::table`) can ONLY be produced by `Stored::detach`
+(`copy_into(Arena::off_heap())`) or mutated by `Stored::set_tuple_element` (which
+detaches the new element). A store therefore CANNOT hold a process-collectable
+young-`Region` cell -- the use-after-free class this session's two ETS-write bugs
+were is now a TYPE ERROR, not a runtime hazard, for every ETS object write
+(insert + update_element/update_counter/select_replace). `Deref<Target = Term>`
+keeps every read site (copy-out, match-spec, equality) unchanged, so the refactor
+was contained (~12 write/closure sites; the ~65 reads auto-coerce). Validated:
+330 ETS tests, the GenServer-cast `mix test` (3/3, the scenario that surfaced the
+UAF), and the differential UAF regressions all green; gate green. Heir `Data` +
+`persistent_term` keep the runtime guard (3) pending a small converge-onto-`Stored`
+follow-on.
 
 (Earlier this session, in order: period-less `erl -eval`; the `apply/3`
 ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
@@ -300,8 +301,9 @@ ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
 target module; tracing logs default to stderr not stdout; the validated
 `mix new`/`compile`/`test` first-day flow; the ASan-root-caused ETS
 object-writer use-after-free; the full ownership-boundary escape-audit pass
-(persistent_term/timers/mailbox/signals verified-safe); and the ETS heir-`Data`
-off-heap detach -- all on `main`, see the git log.)
+(persistent_term/timers/mailbox/signals verified-safe); the ETS heir-`Data`
+off-heap detach; and the runtime store-site off-heap debug checker
+(`Term::debug_assert_off_heap`, guard 3) -- all on `main`, see the git log.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

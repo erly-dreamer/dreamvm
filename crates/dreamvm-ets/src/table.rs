@@ -352,17 +352,83 @@ impl Default for TableOptions {
 /// `Eq`, and `Hash`, so it can be used directly in both `HashMap` and
 /// `BTreeMap`.
 ///
+/// A table-owned stored object: a [`Term`] that is GUARANTEED off-heap
+/// (table-owned `Box`-RAII / literal cells, not any process's collectable young
+/// `Region`).
+///
+/// This is the compile-time half of the ownership-boundary escape guard (the
+/// audit's guard 2; [`Term::debug_assert_off_heap`] is the runtime half). The
+/// table backend stores `Vec<Stored>`, and a `Stored` can ONLY be produced by
+/// [`Stored::detach`] (which `copy_into`s the off-heap arena) or mutated by
+/// [`Stored::set_tuple_element`] (which detaches the new element) -- there is no
+/// way to put a process-collectable cell into the table without going through a
+/// detach. That makes the use-after-free class (a write storing a shared
+/// `clone` that dangles after the writer GCs) a *type error*, not a runtime
+/// hazard. `Deref<Target = Term>` lets every read site treat a `&Stored` as a
+/// `&Term` unchanged (copy-out, match-spec, comparison); only the few write
+/// sites name `Stored`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Stored(Term);
+
+impl Stored {
+    /// Detach `obj` into the table-owned off-heap arena and wrap it. The ONLY
+    /// constructor: every term entering table storage passes through this
+    /// `copy_into(Arena::off_heap())` (byte-identical to `clone` under flip-OFF).
+    #[inline]
+    pub(crate) fn detach(obj: &Term) -> Stored {
+        let off = obj.copy_into(&mut Arena::off_heap());
+        off.debug_assert_off_heap("ets:Stored::detach");
+        Stored(off)
+    }
+
+    /// Borrow the inner off-heap term (reads: copy-out, key extraction, etc.).
+    #[inline]
+    pub(crate) fn as_term(&self) -> &Term {
+        &self.0
+    }
+
+    /// Replace tuple element `pos` (1-based) with `val`, DETACHING `val` first so
+    /// the stored object stays fully off-heap. The only in-place mutator
+    /// (`update_element` / `update_counter`); there is no `&mut Term` escape.
+    #[inline]
+    pub(crate) fn set_tuple_element(&mut self, pos: usize, val: &Term) {
+        let detached = val.copy_into(&mut Arena::off_heap());
+        detached.debug_assert_off_heap("ets:Stored::set_tuple_element");
+        if let ReprViewMut::Tuple(elems) = self.0.view_mut() {
+            elems[pos - 1] = detached;
+        }
+    }
+}
+
+impl std::ops::Deref for Stored {
+    type Target = Term;
+    #[inline]
+    fn deref(&self) -> &Term {
+        &self.0
+    }
+}
+
+/// `Stored == Term` so backend comparisons (e.g. `delete_object`'s
+/// retain-by-equality) read naturally without unwrapping.
+impl PartialEq<Term> for Stored {
+    #[inline]
+    fn eq(&self, other: &Term) -> bool {
+        &self.0 == other
+    }
+}
+
 /// # Storage shape
 ///
-/// All variants store `Vec<Term>` as the value, even for `set` and
+/// All variants store `Vec<Stored>` as the value, even for `set` and
 /// `ordered_set` where the Vec always has exactly one element. This keeps
 /// the storage enum uniform and avoids a proliferation of enum variants.
-/// Insert logic enforces the single-element invariant.
+/// Insert logic enforces the single-element invariant. The [`Stored`] wrapper
+/// guarantees at compile time that every stored object is off-heap.
 pub(crate) enum TableBackend {
     /// `set` and `bag` / `duplicate_bag` backed by `HashMap`.
     ///
     /// OTP: `DbTableHash` in `erl_db_hash.h`.
-    Hash(HashMap<Term, Vec<Term>>),
+    Hash(HashMap<Term, Vec<Stored>>),
     /// `ordered_set` backed by `BTreeMap`.
     ///
     /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
@@ -375,7 +441,7 @@ pub(crate) enum TableBackend {
     /// ETS term comparison (`==`), not `Term`'s deterministic total order:
     /// numerically equal keys like `1` and `1.0` must alias to the same tree
     /// slot, matching OTP's `erl_db_tree.c::cmp_key_eq`.
-    BTree(BTreeMap<OrderedKey, Vec<Term>>),
+    BTree(BTreeMap<OrderedKey, Vec<Stored>>),
 }
 
 /// ordered_set key wrapper.
@@ -574,9 +640,12 @@ impl Table {
         // thread's one cons pool, so `copy_into` is behaviourally `clone`; when
         // the C4 flip lands this becomes the table-owned `Box`-RAII copy. See
         // `docs/design/c4-copying-collector.md` section 3.3.
-        let obj = obj.copy_into(&mut Arena::off_heap());
-        obj.debug_assert_off_heap("ets:insert");
-        let key = self.extract_key(&obj)?.clone();
+        // `Stored::detach` copies the object into the table-owned off-heap arena
+        // (and asserts the invariant under the diagnostic). The `Stored` type is
+        // the only thing the backend `Vec` accepts, so the off-heap detach cannot
+        // be skipped.
+        let stored = Stored::detach(&obj);
+        let key = self.extract_key(stored.as_term())?.clone();
         let ttype = self.options.table_type;
         let mut guard = self.inner.write().unwrap();
         let delta = match &mut *guard {
@@ -584,21 +653,21 @@ impl Table {
                 match ttype {
                     TableType::Set => {
                         let existed = map.contains_key(&key);
-                        map.insert(key, vec![obj]);
+                        map.insert(key, vec![stored]);
                         if existed { 0 } else { 1 }
                     }
                     TableType::Bag => {
                         let entry = map.entry(key).or_default();
                         // Dedup: do not insert if identical object already present.
-                        if entry.iter().any(|e| e == &obj) {
+                        if entry.contains(&stored) {
                             0
                         } else {
-                            entry.push(obj);
+                            entry.push(stored);
                             1
                         }
                     }
                     TableType::DuplicateBag => {
-                        map.entry(key).or_default().push(obj);
+                        map.entry(key).or_default().push(stored);
                         1
                     }
                     TableType::OrderedSet => unreachable!("BTreeMap backend"),
@@ -613,7 +682,7 @@ impl Table {
                 // remove first to drop the stale key representation, then insert.
                 let okey = OrderedKey(key);
                 let existed = map.remove(&okey).is_some();
-                map.insert(okey, vec![obj]);
+                map.insert(okey, vec![stored]);
                 if existed { 0 } else { 1 }
             }
         };
@@ -641,7 +710,7 @@ impl Table {
         // destination is the calling thread's one cons pool, so `copy_into` is
         // behaviourally `clone`. See `c4-copying-collector.md` section 3.3.
         let mut arena = Arena::current();
-        let copy_out = |objs: &Vec<Term>| objs.iter().map(|o| o.copy_into(&mut arena)).collect();
+        let copy_out = |objs: &Vec<Stored>| objs.iter().map(|o| o.copy_into(&mut arena)).collect();
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => map.get(key).map(copy_out).unwrap_or_default(),
@@ -965,7 +1034,7 @@ impl Table {
     ) -> i64 {
         let mut guard = self.inner.write().unwrap();
         let mut deleted: i64 = 0;
-        let drain = |entries: &mut Vec<Term>, deleted: &mut i64| {
+        let drain = |entries: &mut Vec<Stored>, deleted: &mut i64| {
             entries.retain(|obj| {
                 if ms.run_with_env(obj, env).is_some_and(|r| is_true_atom(&r)) {
                     *deleted += 1;
@@ -1062,7 +1131,7 @@ impl Table {
         // object; the validated key-preservation invariant means its key at
         // `keypos` equals the old object's key, so the bucket/position is
         // unchanged.
-        let mut apply = |entries: &mut Vec<Term>| -> Result<(), EtsError> {
+        let mut apply = |entries: &mut Vec<Stored>| -> Result<(), EtsError> {
             for obj in entries.iter_mut() {
                 if let Some(new_obj) = ms.run_with_env(obj, env) {
                     // Defensive: the new object must carry the key at keypos.
@@ -1072,14 +1141,11 @@ impl Table {
                     if !key_ok {
                         return Err(EtsError::BadArg);
                     }
-                    // Detach into the table-owned off-heap arena (see
-                    // `update_element`): the match-spec body builds `new_obj` in
-                    // the running process's collectable arena, so storing it via
-                    // a sharing `clone`/move would leave the off-heap row
-                    // pointing into that heap and dangling after the process GCs.
-                    let stored = new_obj.copy_into(&mut Arena::off_heap());
-                    stored.debug_assert_off_heap("ets:select_replace");
-                    *obj = stored;
+                    // `Stored::detach` copies the match-spec result (built in the
+                    // running process's collectable arena) into the table-owned
+                    // off-heap arena, so the replaced row never dangles after that
+                    // process GCs. The `Stored` type makes the detach unskippable.
+                    *obj = Stored::detach(&new_obj);
                     replaced += 1;
                 }
             }
@@ -1175,23 +1241,14 @@ impl Table {
             }
         }
 
-        // Apply updates: mutate the tuple in place. The new value MUST be
-        // detached into the table-owned off-heap arena, not `clone`d: under the
-        // C4 flip `Term::clone` is a word copy that SHARES the caller's
-        // collectable young-arena cells, so a `clone` here would leave the
-        // off-heap ETS row pointing into the updating process's heap -- when
-        // that process's next minor GC reaps those cells the row dangles and a
-        // later `ets:lookup` reads freed memory (an ASan-confirmed UAF, the
-        // same off-heap detach `insert_one` already performs on the write side;
-        // `update_element` / `update_counter` / `select_replace` were missed).
-        // Under flip-OFF `copy_into` == `clone`, so this is byte-identical.
-        let ReprViewMut::Tuple(elems) = obj.view_mut() else {
-            return Err(EtsError::BadArg);
-        };
+        // Apply updates in place. `Stored::set_tuple_element` detaches each new
+        // value into the table-owned off-heap arena -- it is the only way to
+        // mutate a `Stored`, so a value cannot be stored by a sharing `clone`
+        // that would leave the off-heap ETS row pointing into the updating
+        // process's heap and dangle after its next GC (the ASan-confirmed UAF
+        // class). Under flip-OFF the detach is `clone`, so this is byte-identical.
         for (pos, val) in updates {
-            let stored = val.copy_into(&mut Arena::off_heap());
-            stored.debug_assert_off_heap("ets:update_element");
-            elems[pos - 1] = stored;
+            obj.set_tuple_element(*pos, val);
         }
         Ok(true)
     }
@@ -1279,11 +1336,14 @@ impl Table {
 
         // Apply ops.
         let mut results = Vec::with_capacity(ops.len());
-        let ReprViewMut::Tuple(elems) = obj.view_mut() else {
-            return Err(EtsError::BadArg);
-        };
         for op in ops {
-            let new_val = counter_add(&elems[op.pos - 1], &op.incr);
+            // Read the current counter field. Cloning the off-heap element is a
+            // read-only borrow for `counter_add`; it is not stored.
+            let cur = match obj.as_term().view() {
+                ReprView::Tuple(elems) => elems[op.pos - 1].clone(),
+                _ => return Err(EtsError::BadArg),
+            };
+            let new_val = counter_add(&cur, &op.incr);
             let new_val = if let Some((ref threshold, ref warp_to)) = op.warp {
                 // Threshold comparison mirrors OTP's CMP macro:
                 // negative incr -> wrap if new < threshold
@@ -1299,15 +1359,9 @@ impl Table {
             } else {
                 new_val
             };
-            // Detach into the table-owned off-heap arena (see `update_element`):
-            // a counter value is normally an immediate/Arc-bignum (heap-
-            // independent), but route it through `copy_into(off_heap)` for the
-            // same write-side ownership discipline so no stored field can ever
-            // share the caller's collectable arena. `copy_into` borrows, leaving
-            // `new_val` to return to the caller.
-            let stored = new_val.copy_into(&mut Arena::off_heap());
-            stored.debug_assert_off_heap("ets:update_counter");
-            elems[op.pos - 1] = stored;
+            // `set_tuple_element` detaches the new counter value off-heap (the
+            // only way to mutate a `Stored`), keeping the row fully off-heap.
+            obj.set_tuple_element(op.pos, &new_val);
             results.push(new_val);
         }
         Ok(Some(results))
@@ -1391,7 +1445,7 @@ impl Table {
         let guard = self.inner.read().unwrap();
         // Pick the slot's stored objects under the read lock, then copy them OUT
         // into the reader's arena (design section 3.3 -- see `tab2list`).
-        let stored: Option<Vec<Term>> = match &*guard {
+        let stored: Option<Vec<Stored>> = match &*guard {
             TableBackend::Hash(map) => {
                 let key_count = map.len() as u64;
                 if slot_idx > key_count {
