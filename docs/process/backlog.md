@@ -332,8 +332,27 @@ remaining work items.
   `docs/process/design-review-2026-06-15.md` #1. **The systematic guard (2) +
   the debug checker (3) are STILL OWED** -- the 2026-06-18 ETS-write fix was
   found by ASan after it shipped a crash, exactly the silent-regression mode (3)
-  would have caught. Audit not closed: the remaining boundaries in the (1) list
-  are unverified.
+  would have caught.
+  - **Audit pass 2026-06-18 (the retention boundaries -- terms kept beyond the
+    producing process's GC).** VERIFIED-SAFE by reading every store site:
+    - **ETS write -- FULLY SWEPT.** `insert_one` + the now-fixed
+      `update_element`/`update_counter`/`select_replace` all
+      `copy_into(off_heap)`; `delete_object` is removal-only (compares, never
+      stores).
+    - **`persistent_term` put/put_new** -- both `copy_into(off_heap)` key AND
+      value before storing (`dreamvm-persistent-term/src/store.rs`).
+    - **Timers** (`send_after`/`start_timer`) -- `detach_timer_terms` off-heaps
+      dest + msg (`dreamvm-bif-erlang/src/process.rs`, has a unit test).
+    - **Mailbox message push** (`push_with_token`) -- `copy_into` the receiver's
+      arena (or off-heap for an off-heap msgq) by construction.
+    - **Signal push** (`push_signal`) -- auto `detach_terms()` by construction.
+  - **STILL UNVERIFIED (next pass):** ETS `give_away`/heir transfer payloads,
+    the monitor custom-tag term (OTP 24+ `monitor(_, _, [{tag, T}])`), the
+    HO-BIF/apply-fun continuation snapshots beyond the C11 filtermap fix,
+    exception-reason retention into a catcher's stack, and the process-dictionary
+    boundary. AND the systematic guards (2)+(3) -- a debug-build assertion at the
+    table store sites that the stored term carries no young-`Region` pointer
+    would have caught the ETS-write crash before it shipped.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
