@@ -80,14 +80,22 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 /// Serialize the socket-bearing probes. Each test builds its own `Scheduler`,
-/// but DREAM's inet layer keeps *process-global* async-completion inboxes
-/// (`dreamvm-resources::inet_async_inbox`, the UDP table, the socket-delivery
-/// registry). Running two socket tests on parallel cargo test threads lets one
-/// scheduler drain or tear down the other's in-flight connect/accept
-/// completions -- surfacing as an intermittent `{error,closed}` on the
-/// responder's listener. This is a harness-level cross-test-isolation hazard,
-/// not an eldap / asn1 / gen_tcp correctness issue (each test passes 100% in
-/// isolation). A process-wide guard makes the socket tests deterministic.
+/// and the pid-keyed async-completion *routing* is now per-VM: the
+/// `inet_async_inbox` (`{inet_async, ...}` accept completions) and the
+/// `socket_delivery` registry both live on `Environment` and route by the
+/// owning VM, so one scheduler can no longer drain the other's completions
+/// (that pid-collision mis-route was the original intermittent `{error,closed}`
+/// -- closed by the per-VM lift; see
+/// `dreamvm-sched::tests::per_vm_socket_isolation`).
+///
+/// The guard stays for the OS-resource axis: DREAM's inet layer still keeps
+/// *process-global* `static` resource tables (`tcp::SOCKET_TABLE` /
+/// `LISTENER_TABLE`, `udp::UDP_TABLE`). They are keyed by globally-unique
+/// resource ids (no cross-VM mis-route), but two full-VM socket probes running
+/// in parallel still contend on real OS sockets and ports. Serialising keeps
+/// the probes deterministic without depending on OS-level timing. This is a
+/// harness concern, not an eldap / asn1 / gen_tcp correctness issue (each test
+/// passes 100% in isolation).
 fn socket_test_guard() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))

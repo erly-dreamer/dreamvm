@@ -570,6 +570,13 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     };
     let tty = tty.clone();
     let reader_ref = reader_ref.clone();
+    // Capture *this VM's* completion inbox on the scheduler thread, before the
+    // spawn. The watcher task runs on a tokio worker thread without the
+    // scheduler's slot-installed `CURRENT_INBOX`; resolving the inbox there
+    // would land in the wrong fallback. Move the per-VM `Arc` into the task and
+    // push to it (same discipline as the async_accept path in
+    // `dreamvm-bif-inet::tcp`).
+    let inbox = dreamvm_resources::inet_async_inbox::current_or_fallback();
     handle.spawn(async move {
         if await_readable(std_borrowed_fd(fd_in_raw)).await {
             let msg = Term::tuple(vec![
@@ -578,7 +585,7 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
                 reader_ref,
                 cached_atom!(READY_INPUT, b"ready_input"),
             ]);
-            dreamvm_resources::inet_async_inbox::push(to, msg);
+            inbox.push(to, msg);
         }
         // Reactor registration failure / shutdown: deliver nothing. The
         // reader stays parked and is reaped at teardown. Pushing here

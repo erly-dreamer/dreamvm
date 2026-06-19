@@ -16,7 +16,7 @@ use dreamvm_process::{
     PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
+use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -2296,7 +2296,10 @@ impl Scheduler {
         // OTP shape: `inet_drv.c` `async_reply` ->
         // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
         let table = &self.table;
-        let completions = inet_async_inbox::drain_where(|to| table.contains(to.inner()));
+        let completions = self
+            .env
+            .inet_async_inbox
+            .drain_where(|to| table.contains(to.inner()));
         for completion in completions {
             let owner: ErlPid = completion.to.into_inner();
             if self.table.get(&owner).is_none() {

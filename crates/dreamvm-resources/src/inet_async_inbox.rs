@@ -1,8 +1,9 @@
-//! Async-accept completion inbox for `prim_inet:async_accept/2`.
+//! Async-completion inbox for `prim_inet:async_accept/2` (and `prim_tty`'s
+//! `enif_select` notifications).
 //!
 //! # What this is
 //!
-//! A process-global MPSC buffer that async accept tasks push
+//! A per-VM MPSC buffer that async accept tasks push
 //! `{inet_async, ListenSocket, Ref, Result}` completions onto, and the
 //! scheduler drains at slot entry to deliver them to the waiting caller's
 //! mailbox.
@@ -13,6 +14,35 @@
 //! `{select, TTY, Ref, ready_input}` notifications -- the `enif_select`
 //! equivalent. If a third non-inet producer appears, rename this module
 //! to reflect the generic task-to-mailbox delivery role.
+//!
+//! # Per-VM ownership (mirrors [`crate::socket_delivery`]'s Phase 2 lift)
+//!
+//! This inbox used to live behind a process-wide `OnceLock<Mutex<Vec>>`
+//! static, making it a single point of cross-VM contamination: two
+//! `Scheduler`s in the same OS process (the cargo-test-parallelism case, and
+//! any multi-VM-per-process scenario) shared one buffer. Because each
+//! `Scheduler::new` mints pids from its *own* `PidGenerator` under the same
+//! `nonode@nohost` node atom, the two VMs' pid namespaces collide on
+//! `(id, serial)`, and `ProcessTable::contains` normalises a pid's creation
+//! away before lookup ([`dreamvm_process::ProcessTable::localize_pid_for_lookup`]).
+//! So scheduler A's `contains` could match a completion addressed to scheduler
+//! B's like-numbered pid, steal it, and deliver it to A's unrelated process --
+//! B's listener then sees `{error, closed}`. That was the intermittent
+//! cross-test failure the eldap / ftp lanes worked around by serialising.
+//!
+//! Lifting the inbox to per-VM closes the seam structurally: each `Scheduler`
+//! carries its own `Arc<InetAsyncInbox>` (shared across the N sibling
+//! schedulers of ONE VM via `Environment`) and installs it into the
+//! slot-scoped thread-local [`CURRENT_INBOX`] around every dispatch step,
+//! mirroring `socket_delivery::CURRENT_REGISTRY`. The push free function
+//! resolves to *this* VM's inbox; off-slot callers fall back to a per-thread
+//! instance so parallel cargo-test threads still isolate.
+//!
+//! Within ONE VM at `+S>1` the routing was already correct (the N siblings
+//! share one `Arc<PidGenerator>`, so every local pid is globally unique and
+//! lives in exactly one sibling's table; [`drain_where`] with
+//! `ProcessTable::contains` routes each completion to its owner). The per-VM
+//! lift is about multi-VM-in-one-process isolation, not `+S>1` correctness.
 //!
 //! # Why it lives here (layer placement)
 //!
@@ -38,8 +68,8 @@
 //! OTP source: `erts/emulator/drivers/common/inet_drv.c` `async_reply`;
 //! `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
 
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Term};
 
@@ -47,36 +77,129 @@ use dreamvm_term::{Pid, Term};
 #[derive(Debug, Clone)]
 pub struct InetAsyncCompletion {
     /// The process that called `prim_inet:async_accept/2` and awaits the
-    /// `{inet_async, ...}` message.
+    /// `{inet_async, ListenSocket, Ref, Result}` message.
     pub to: Pid,
     /// The fully-formed `{inet_async, ListenSocket, Ref, Result}` term ready
     /// for insertion into the caller's mailbox.
     pub msg: Term,
 }
 
-/// Process-global inbox backed by `Arc<Mutex<Vec>>`.
-fn inbox() -> &'static Mutex<Vec<InetAsyncCompletion>> {
-    static INBOX: OnceLock<Mutex<Vec<InetAsyncCompletion>>> = OnceLock::new();
-    INBOX.get_or_init(|| Mutex::new(Vec::new()))
+/// Per-VM async-completion inbox backed by a `Mutex<Vec>`.
+///
+/// Each `Scheduler` owns one inside an `Arc` (shared across the N siblings of
+/// one VM via `Environment`), installs it into [`CURRENT_INBOX`] for the slot,
+/// and drains its own `Arc` directly at slot entry.
+#[derive(Default)]
+pub struct InetAsyncInbox {
+    buf: Mutex<Vec<InetAsyncCompletion>>,
 }
 
-/// Push one completed `async_accept` result.
+impl InetAsyncInbox {
+    /// Create an empty per-VM inbox.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push one completed result.
+    ///
+    /// Called from a tokio worker task after the accept future resolves.
+    /// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
+    pub fn push(&self, to: Pid, msg: Term) {
+        self.buf
+            .lock()
+            .expect("inet_async_inbox poisoned")
+            .push(InetAsyncCompletion { to, msg });
+    }
+
+    /// Drain all pending completions in one lock acquisition.
+    pub fn drain(&self) -> Vec<InetAsyncCompletion> {
+        std::mem::take(&mut self.buf.lock().expect("inet_async_inbox poisoned"))
+    }
+
+    /// Drain only the completions whose destination satisfies `keep`, leaving
+    /// the rest queued for another scheduler's slot. See the [`drain_where`]
+    /// free function for the multi-scheduler rationale.
+    pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
+        let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
+        // Partition in place: matching completions move to `taken`, the rest
+        // stay (order-preserving for both, so per-destination FIFO holds).
+        let mut taken = Vec::new();
+        let mut remain = Vec::with_capacity(buf.len());
+        for c in std::mem::take(&mut *buf) {
+            if keep(&c.to) {
+                taken.push(c);
+            } else {
+                remain.push(c);
+            }
+        }
+        *buf = remain;
+        taken
+    }
+}
+
+thread_local! {
+    /// The per-VM inbox installed by the Scheduler driving the current slot.
+    /// `None` outside a slot (unit tests, daemon pre-slot wiring); the
+    /// free-function shims fall back to [`fallback_inbox`] in that case so
+    /// off-slot callers still see a functioning inbox.
+    static CURRENT_INBOX: RefCell<Option<Arc<InetAsyncInbox>>> = const { RefCell::new(None) };
+}
+
+/// Install `inbox` as the per-VM async-completion inbox for the running
+/// scheduler slot. Paired with [`clear_current_inbox`] at slot end. The `Arc`
+/// is cheap to clone; each Scheduler holds its own and installs the same `Arc`
+/// every slot.
+pub fn set_current_inbox(inbox: Arc<InetAsyncInbox>) {
+    CURRENT_INBOX.with(|c| *c.borrow_mut() = Some(inbox));
+}
+
+/// Remove the per-VM inbox from the slot-scoped thread-local. Paired with
+/// [`set_current_inbox`] at slot start.
+pub fn clear_current_inbox() {
+    CURRENT_INBOX.with(|c| *c.borrow_mut() = None);
+}
+
+/// The slot-scoped per-VM inbox, if a scheduler slot is currently active on
+/// this thread.
+pub fn current_inbox() -> Option<Arc<InetAsyncInbox>> {
+    CURRENT_INBOX.with(|c| c.borrow().clone())
+}
+
+/// Per-thread fallback for off-slot callers (unit tests, daemon pre-slot
+/// wiring).
+///
+/// Cross-VM isolation still holds *between schedulers*: each Scheduler carries
+/// its own `Arc<InetAsyncInbox>` and installs it; only off-slot legacy paths
+/// land here. The fallback is **per OS thread** rather than process-wide so
+/// parallel cargo-test threads don't share completion state -- preserving the
+/// implicit isolation `cargo test` parallelism requires. This mirrors
+/// [`crate::socket_delivery::fallback_registry`].
+pub fn fallback_inbox() -> Arc<InetAsyncInbox> {
+    thread_local! {
+        static THREAD_FALLBACK: Arc<InetAsyncInbox> = Arc::new(InetAsyncInbox::new());
+    }
+    THREAD_FALLBACK.with(Arc::clone)
+}
+
+/// The slot-scoped current inbox, or the per-thread fallback when off-slot.
+pub fn current_or_fallback() -> Arc<InetAsyncInbox> {
+    current_inbox().unwrap_or_else(fallback_inbox)
+}
+
+/// Push one completed `async_accept` result onto the currently-installed
+/// per-VM inbox.
 ///
 /// Called from a tokio worker task after the accept future resolves.
-/// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
+/// See [`InetAsyncInbox::push`].
 pub fn push(to: Pid, msg: Term) {
-    inbox()
-        .lock()
-        .expect("inet_async_inbox poisoned")
-        .push(InetAsyncCompletion { to, msg });
+    current_or_fallback().push(to, msg);
 }
 
-/// Drain all pending completions in one lock acquisition.
+/// Drain all pending completions on the current per-VM inbox.
 ///
-/// Returns the full buffer (empty `Vec` if nothing is queued). Called by
-/// the scheduler at slot entry, never in async context.
+/// See [`InetAsyncInbox::drain`].
 pub fn drain() -> Vec<InetAsyncCompletion> {
-    std::mem::take(&mut inbox().lock().expect("inet_async_inbox poisoned"))
+    current_or_fallback().drain()
 }
 
 /// Drain only the completions whose destination process satisfies `keep`,
@@ -84,30 +207,106 @@ pub fn drain() -> Vec<InetAsyncCompletion> {
 ///
 /// # Why the destination filter exists (multi-scheduler correctness)
 ///
-/// This inbox is process-global (one buffer shared by the `N` scheduler
-/// threads), but the `prim_inet:async_accept/2` caller awaiting an
+/// This inbox is per-VM (one buffer shared by the `N` sibling scheduler
+/// threads of one VM), but the `prim_inet:async_accept/2` caller awaiting an
 /// `{inet_async, ...}` reply lives in exactly one scheduler's process table.
 /// A scheduler that drained a completion for a process it does not own would
 /// find the destination absent from its local table and drop the message --
 /// the accepted connection's reply is lost and the acceptor hangs.
 ///
 /// `keep` lets each scheduler take only its own completions
-/// (`ProcessTable::home_is_local`), leaving every other completion queued for
-/// the owning scheduler. At `N == 1` the call site passes `|_| true`, so the
+/// (`ProcessTable::contains`), leaving every other completion queued for the
+/// owning scheduler. At `N == 1` the call site passes `|_| true`, so the
 /// behaviour is byte-identical to [`drain`].
+///
+/// See [`InetAsyncInbox::drain_where`].
 pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
-    let mut buf = inbox().lock().expect("inet_async_inbox poisoned");
-    // Partition in place: matching completions move to `taken`, the rest stay
-    // (order-preserving for both partitions, so per-destination FIFO holds).
-    let mut taken = Vec::new();
-    let mut remain = Vec::with_capacity(buf.len());
-    for c in std::mem::take(&mut *buf) {
-        if keep(&c.to) {
-            taken.push(c);
-        } else {
-            remain.push(c);
-        }
+    current_or_fallback().drain_where(keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pid(n: u32) -> Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
     }
-    *buf = remain;
-    taken
+
+    fn dummy_msg(tag: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("atom"))
+    }
+
+    #[test]
+    fn push_then_drain_round_trips() {
+        let inbox = InetAsyncInbox::new();
+        inbox.push(test_pid(1), dummy_msg("a"));
+        inbox.push(test_pid(2), dummy_msg("b"));
+        let drained = inbox.drain();
+        assert_eq!(drained.len(), 2);
+        assert!(inbox.drain().is_empty(), "second drain is empty");
+    }
+
+    #[test]
+    fn drain_where_keeps_only_matching_and_requeues_rest() {
+        let inbox = InetAsyncInbox::new();
+        inbox.push(test_pid(1), dummy_msg("mine"));
+        inbox.push(test_pid(2), dummy_msg("theirs"));
+        inbox.push(test_pid(1), dummy_msg("mine2"));
+
+        let mine = inbox.drain_where(|to| to == &test_pid(1));
+        assert_eq!(mine.len(), 2, "only pid-1 completions taken");
+        assert_eq!(mine[0].to, test_pid(1));
+        assert_eq!(mine[1].to, test_pid(1));
+
+        // The foreign completion stays queued for its owner.
+        let theirs = inbox.drain_where(|to| to == &test_pid(2));
+        assert_eq!(theirs.len(), 1, "pid-2's completion was left behind");
+        assert_eq!(theirs[0].to, test_pid(2));
+    }
+
+    #[test]
+    fn two_inboxes_isolate() {
+        // Two independent InetAsyncInbox instances (the per-VM isolation
+        // invariant) must never see each other's completions -- even when the
+        // destination pids collide, which is exactly the multi-VM-in-one-OS-
+        // process case that surfaced as `{error, closed}`.
+        let inbox_a = InetAsyncInbox::new();
+        let inbox_b = InetAsyncInbox::new();
+
+        // Same pid number in both: pre-lift, a shared global + creation-
+        // normalising lookup let one VM steal the other's like-numbered
+        // completion. Per-VM inboxes make the collision irrelevant.
+        inbox_a.push(test_pid(7), dummy_msg("alpha"));
+        inbox_b.push(test_pid(7), dummy_msg("beta"));
+
+        let drained_a = inbox_a.drain_where(|_| true);
+        let drained_b = inbox_b.drain_where(|_| true);
+
+        assert_eq!(drained_a.len(), 1, "VM A drained only its own completion");
+        assert!(
+            matches!(drained_a[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "alpha"),
+            "VM A sees only its own payload"
+        );
+        assert_eq!(drained_b.len(), 1, "VM B drained only its own completion");
+        assert!(
+            matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
+            "VM B sees only its own payload"
+        );
+    }
+
+    #[test]
+    fn slot_install_routes_push_to_installed_inbox() {
+        // With an inbox installed for the slot, the push free function lands
+        // in *that* inbox, not the per-thread fallback. Clearing the slot
+        // reverts free-function pushes to the fallback.
+        let inbox = Arc::new(InetAsyncInbox::new());
+        set_current_inbox(Arc::clone(&inbox));
+        push(test_pid(3), dummy_msg("slotted"));
+        clear_current_inbox();
+
+        let drained = inbox.drain();
+        assert_eq!(drained.len(), 1, "push landed in the installed inbox");
+        assert_eq!(drained[0].to, test_pid(3));
+    }
 }

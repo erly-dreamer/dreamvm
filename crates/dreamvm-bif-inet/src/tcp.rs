@@ -855,6 +855,16 @@ pub fn bif_prim_inet_async_accept_2(
     // exercise the full delivery path drive a live scheduler.
     let caller_pid: Option<dreamvm_term::Pid> = async_bif::owning_pid_attribution();
 
+    // Capture *this VM's* async-completion inbox on the scheduler thread,
+    // BEFORE spawning. The accept task runs on a tokio worker thread, which
+    // does not carry the scheduler's slot-installed `CURRENT_INBOX`
+    // thread-local; resolving the inbox there would land in the wrong
+    // (worker-thread) fallback and the completion would never reach the
+    // scheduler's drain. Moving the `Arc` into the task is the same discipline
+    // `spawn_socket_reader` uses for its `SocketDeliveryWaker` handle: capture
+    // the per-VM handle on-slot, push to it off-slot.
+    let inbox = dreamvm_resources::inet_async_inbox::current_or_fallback();
+
     // The async ref was minted from this listener's own counter above (a u16
     // integer, matching OTP's 2-byte wire encoding in
     // `prim_inet.erl:async_accept/2` -- `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`).
@@ -924,7 +934,7 @@ pub fn bif_prim_inet_async_accept_2(
         ]);
 
         if let Some(to) = caller_pid {
-            dreamvm_resources::inet_async_inbox::push(to, msg);
+            inbox.push(to, msg);
         }
     });
 
@@ -3146,9 +3156,38 @@ mod tests {
     /// Extract the inner `Term` from a `BifReturn::Term` result.
     ///
     /// Shared multi-threaded runtime for all tests.
+    /// One process-wide inbox the off-slot async-accept tests share.
+    ///
+    /// Production routes `inet_async_inbox` per-VM: the async-accept BIF
+    /// captures *this VM's* `Arc<InetAsyncInbox>` on the scheduler thread
+    /// (`current_or_fallback`) and moves it into the accept task, which pushes
+    /// to that captured `Arc`. The scheduler drains the same per-VM `Arc`.
+    ///
+    /// Off-slot unit tests have no scheduler, so `current_or_fallback` resolves
+    /// to the per-thread fallback. The BIF body runs on the test thread (so it
+    /// captures *that* thread's fallback) and `drain_own` drains on the test
+    /// thread too -- but unless we pin one inbox, two tests' captures could
+    /// diverge across cargo-test threads. Installing this single shared `Arc`
+    /// on the test thread (lazily, on first `rt()` use) makes the BIF's capture
+    /// and the test's drain meet in one place. `drain_own` still filters by
+    /// caller pid, so concurrent tests on this shared inbox never steal each
+    /// other's completions -- exactly the isolation `drain_own` was built for.
+    fn shared_test_inbox() -> Arc<dreamvm_resources::InetAsyncInbox> {
+        static INBOX: OnceLock<Arc<dreamvm_resources::InetAsyncInbox>> = OnceLock::new();
+        Arc::clone(INBOX.get_or_init(|| Arc::new(dreamvm_resources::InetAsyncInbox::new())))
+    }
+
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio multi-thread runtime"))
+        let rt = RT.get_or_init(|| {
+            tokio::runtime::Runtime::new().expect("test tokio multi-thread runtime")
+        });
+        // Install the shared inbox on the calling (test body) thread so the
+        // BIF body's on-thread capture and the test's drain resolve to one
+        // inbox. The accept task captures this same `Arc` before spawning, so
+        // the worker thread it later runs on needs no installation.
+        dreamvm_resources::inet_async_inbox::set_current_inbox(shared_test_inbox());
+        rt
     }
 
     fn int(n: i64) -> Term {

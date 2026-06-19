@@ -52,6 +52,7 @@ use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::cross_sched::MigrationOverride;
+use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
@@ -362,6 +363,19 @@ pub struct Environment {
     /// dispatch step, mirroring the `VmRegistries` discipline.
     pub socket_delivery_registry: Arc<SocketDeliveryRegistry>,
 
+    /// Per-VM `prim_inet:async_accept/2` completion inbox.
+    ///
+    /// Holds the `{inet_async, ...}` (and `prim_tty` `enif_select`) completion
+    /// buffer that previously lived as a process-wide `OnceLock<Mutex<Vec>>`
+    /// in `dreamvm_resources::inet_async_inbox`. The Scheduler installs this
+    /// `Arc` into the per-thread `inet_async_inbox::CURRENT_INBOX` slot around
+    /// every dispatch step, mirroring the `socket_delivery_registry`
+    /// discipline. Lifting it per-VM stops two Schedulers sharing one process
+    /// from stealing each other's like-numbered-pid completions (the
+    /// intermittent `{error, closed}` the eldap / ftp lanes hit under parallel
+    /// cargo-test threads).
+    pub inet_async_inbox: Arc<InetAsyncInbox>,
+
     /// Per-VM async-BIF attribution state (task #39e -- Phase 2).
     ///
     /// Holds the current-slot pid used by socket/TLS BIFs (`tcp.rs`,
@@ -561,6 +575,7 @@ impl Environment {
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
+            inet_async_inbox: Arc::new(InetAsyncInbox::new()),
             async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),

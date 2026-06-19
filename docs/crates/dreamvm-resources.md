@@ -110,9 +110,14 @@ becomes a priority.
   loom-buildable). Loom-checked by `tests/loom_introspect_reply.rs` (no-loss +
   exactly-once on the reply cell). See
   `docs/design/observability-o4-introspection.md`.
-- `inet_async_inbox` module (v0.5): a process-global MPSC buffer for
-  `prim_inet:async_accept/2` completions (`{inet_async, ...}` terms), drained
-  by the scheduler at slot entry. See below.
+- `inet_async_inbox` module (v0.5; lifted per-VM in v0.6): a per-VM MPSC buffer
+  for `prim_inet:async_accept/2` completions (`{inet_async, ...}` terms), drained
+  by the scheduler at slot entry. Held on `Environment` and installed into a
+  slot-scoped thread-local (`CURRENT_INBOX`) exactly like `socket_delivery`; the
+  async-accept / `prim_tty` producers capture the per-VM `Arc` on-slot and push
+  to it from their tokio task. The earlier process-global `static` let two
+  in-process Schedulers with colliding pid namespaces drain each other's
+  completions (the eldap / ftp `{error,closed}`); the lift closes that. See below.
 - `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
   events delivered to the signal-handler process. See below.
 - `env_store` module (v0.6): the VM-owned environment-variable table backing
@@ -199,14 +204,32 @@ L5 inbox, neither up to the other. Sans-IO.
 
 ## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
 
-Two narrow process-global MPSC buffers feeding the scheduler at slot entry.
+Two narrow MPSC buffers feeding the scheduler at slot entry.
 `inet_async_inbox` carries `prim_inet:async_accept/2` completions as
 `InetAsyncCompletion { to, msg }` (the `{inet_async, ListenSocket, Ref,
 Result}` term shape `inet_drv.c` posts); `os_signal_inbox` carries
-`OsSignalEvent`s for the OS-signal handler process. Both are
-`OnceLock<Mutex<Vec<T>>>` singletons with a `push` producer side and a `drain`
-consumer side, sans-IO. They are process-global rather than per-VM (unlike
-`socket_delivery` and `async_bif`); see the multi-VM note under Out of scope.
+`OsSignalEvent`s for the OS-signal handler process. Both have a `push` producer
+side and a `drain` consumer side, sans-IO.
+
+`inet_async_inbox` is **per-VM** (v0.6): an `InetAsyncInbox` (`Mutex<Vec<_>>`)
+held on `Environment` and installed into a slot-scoped thread-local
+(`CURRENT_INBOX`) every dispatch step, exactly like `socket_delivery`. Because
+the producer is a tokio task on a worker thread (not the scheduler thread that
+carries the slot thread-local), the async-accept BIF (`dreamvm-bif-inet`) and
+`prim_tty` capture the per-VM `Arc` on-slot via `current_or_fallback()` and move
+it into the task, pushing to that captured handle -- the same producer-captures-
+the-handle discipline `spawn_socket_reader` uses for its `SocketDeliveryWaker`.
+The scheduler drains its own `Arc` (`Environment::inet_async_inbox`) with
+`drain_where(ProcessTable::contains)`, taking only its own completions. This
+closes the multi-VM-in-one-process mis-route (two Schedulers with colliding pid
+namespaces draining each other's completions -- the eldap / ftp `{error,closed}`);
+within one VM at `+S>1` the N siblings share one `Arc<PidGenerator>`, so every
+pid is globally unique and the `contains` filter routes each completion to its
+sole owner.
+
+`os_signal_inbox` remains a process-global `OnceLock<Mutex<Vec<_>>>` singleton:
+it feeds the single named `erl_signal_server` process, an explicitly single-VM
+seam; see the multi-VM note under Out of scope.
 
 ## `socket_delivery` -- active-mode socket message registry (A7)
 
@@ -309,16 +332,26 @@ model-checking harness. No other DREAM-crate dependencies.
 - **NIF ABI.** NIFs as an external C interface are a v0.4+ concern
   per `docs/design/02-roadmap.md`. `dreamvm-resources` serves
   internal Rust BIFs only at v0.2.
-- **Multi-VM isolation of `inet_async_inbox` / `os_signal_inbox`.**
-  These two inboxes are process-global `OnceLock<Mutex<Vec<T>>>`
-  singletons, not per-VM `Arc`-installed registries like
-  `socket_delivery` and `async_bif`. Two Schedulers in the same OS
-  process would share one buffer. DREAM is single-tenant and the
-  single-pool VM owns its OS thread, so there is no cross-VM mixing
-  today; multi-tenant / multi-pool isolation is explicitly v0.6-OUT
-  (`docs/stewardship/trust-model.md`). The per-VM lift for these two
-  inboxes is the same pattern `socket_delivery` already carries and
-  is cheap to apply if a multi-pool scheduler ever lands.
+- **Multi-VM isolation of `os_signal_inbox`.**
+  `os_signal_inbox` is a process-global `OnceLock<Mutex<Vec<T>>>`
+  singleton, not a per-VM `Arc`-installed registry like
+  `socket_delivery`, `async_bif`, and (since v0.6) `inet_async_inbox`.
+  Two Schedulers in the same OS process would share one buffer. It
+  feeds the single named `erl_signal_server` process -- an explicitly
+  single-VM seam -- so there is no cross-VM mis-route today;
+  multi-tenant / multi-pool isolation is explicitly v0.6-OUT
+  (`docs/stewardship/trust-model.md`). The per-VM lift is the same
+  pattern `inet_async_inbox` now carries and is cheap to apply if a
+  multi-pool scheduler ever lands.
+
+  `inet_async_inbox` was lifted per-VM in v0.6 because its mis-route
+  was *observable* (not hypothetical): two in-process Schedulers mint
+  pids from independent generators under the same `nonode@nohost`
+  node, so their pid namespaces collide, and the pid-keyed
+  completion routing let one VM drain the other's completion (the
+  eldap / ftp `{error,closed}`). `os_signal_inbox` is not pid-keyed
+  by colliding namespaces in the same way, so it stays process-global
+  until a real multi-pool trigger.
 
 ### Deferred (with engineering reason)
 

@@ -63,7 +63,7 @@ pub use dist_inbox::{
     DistInboxSender,
 };
 pub use error::ResourceError;
-pub use inet_async_inbox::InetAsyncCompletion;
+pub use inet_async_inbox::{InetAsyncCompletion, InetAsyncInbox};
 pub use resource::{Resource, ResourceState};
 // ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
 // backwards-compat of any code that imports it from dreamvm-resources.

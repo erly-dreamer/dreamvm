@@ -12,6 +12,15 @@
 //!    deliveries when the other Scheduler's registry is drained.
 //! 3. The same property holds for `AsyncBifVmState`: stamping a pid on one
 //!    VM's state does not show up when reading the other's.
+//! 4. The same property holds for the `prim_inet:async_accept/2` completion
+//!    inbox (`InetAsyncInbox`): an async-accept completion pushed for one VM's
+//!    pid is never drained by the other VM -- *even when the two VMs' pids
+//!    collide on `(id, serial)`*, which is the precise condition that surfaced
+//!    as an intermittent `{error, closed}` on the eldap / ftp lanes when the
+//!    inbox was a process-wide `static` (two in-process Schedulers mint pids
+//!    from independent generators under the same `nonode@nohost` node, and
+//!    `ProcessTable::contains` normalises a pid's creation away before lookup,
+//!    so one VM's `contains` matched the other's like-numbered completion).
 
 use std::sync::Arc;
 use std::sync::mpsc::channel;
@@ -88,6 +97,59 @@ fn two_schedulers_have_disjoint_socket_registries() {
     assert!(
         drained_a_again.is_empty(),
         "sched_a's registry holds nothing from sched_b"
+    );
+}
+
+#[test]
+fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
+    // The bug this guards: two Schedulers in one OS process used to share a
+    // process-wide `inet_async_inbox` static. Each mints pids from its own
+    // generator under `nonode@nohost`, so their pid namespaces COLLIDE on
+    // `(id, serial)`. A completion pushed for VM B's `<x.7.0>` could be drained
+    // by VM A (whose `contains` normalises creation away and matches its own
+    // `<x.7.0>`), delivered to A's unrelated process, and lost for B -- the
+    // intermittent `{error, closed}`. Per-VM inboxes make the collision moot.
+    let sched_a = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched_b = Scheduler::new(AtomTable::default(), BifTable::new());
+
+    let inbox_a = sched_a.inet_async_inbox();
+    let inbox_b = sched_b.inet_async_inbox();
+
+    // Structural invariant: distinct allocations.
+    assert!(
+        !Arc::ptr_eq(&inbox_a, &inbox_b),
+        "two Schedulers must hold distinct InetAsyncInbox arcs"
+    );
+
+    // Deliberately COLLIDING destination pid -- same number in both VMs.
+    let colliding = make_pid(7);
+    inbox_a.push(colliding.clone(), dummy_socket_term("alpha"));
+    inbox_b.push(colliding.clone(), dummy_socket_term("beta"));
+
+    // Each VM, draining its own inbox with a "take everything local" filter,
+    // sees ONLY its own completion. (`drain_where(|_| true)` is the N=1 call
+    // shape; the per-VM `Arc` is what isolates, not the filter.)
+    let drained_a = inbox_a.drain_where(|_| true);
+    let drained_b = inbox_b.drain_where(|_| true);
+
+    assert_eq!(drained_a.len(), 1, "VM A drains exactly its own completion");
+    assert_eq!(drained_a[0].to, colliding);
+    assert!(
+        matches!(drained_a[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "alpha"),
+        "VM A sees `alpha`, never `beta`"
+    );
+
+    assert_eq!(drained_b.len(), 1, "VM B drains exactly its own completion");
+    assert_eq!(drained_b[0].to, colliding);
+    assert!(
+        matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
+        "VM B sees `beta`, never `alpha`"
+    );
+
+    // After draining A, A is empty -- B's completion was never in A's inbox.
+    assert!(
+        inbox_a.drain_where(|_| true).is_empty(),
+        "VM A's inbox holds nothing from VM B"
     );
 }
 

@@ -19,7 +19,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
-use dreamvm_resources::{async_bif, socket_delivery};
+use dreamvm_resources::{async_bif, inet_async_inbox, socket_delivery};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -764,6 +764,7 @@ impl Scheduler {
             // same thread sequentially.
             dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
             socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+            inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
             // Pre-seed `dispatch_module` with the task's Arc on the first slot
             // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
             // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
@@ -791,6 +792,7 @@ impl Scheduler {
             )
             .run();
             socket_delivery::clear_current_registry();
+            inet_async_inbox::clear_current_inbox();
             dreamvm_bif_erlang::clear_current_vm();
             async_bif::clear_current_vm_state();
             async_bif::clear_current_pid();

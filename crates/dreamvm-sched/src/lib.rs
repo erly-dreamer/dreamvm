@@ -773,6 +773,17 @@ impl Scheduler {
         Arc::clone(&self.env.socket_delivery_registry)
     }
 
+    /// Per-VM `prim_inet:async_accept/2` completion inbox.
+    ///
+    /// Exposed for tests that assert cross-VM isolation by constructing two
+    /// Schedulers and verifying their inboxes are distinct allocations (so one
+    /// VM's like-numbered-pid completion can never be drained by the other).
+    /// Production callers (the async-accept BIF, `prim_tty`) capture this `Arc`
+    /// on-slot and push to it; the scheduler drains the same `Arc` each slot.
+    pub fn inet_async_inbox(&self) -> Arc<dreamvm_resources::InetAsyncInbox> {
+        Arc::clone(&self.env.inet_async_inbox)
+    }
+
     /// Set the distribution buffer busy limit (from `+zdbbl`).
     ///
     /// The `configure_vm_flags` path calls this before any BEAM code runs.
