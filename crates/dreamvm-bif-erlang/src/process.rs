@@ -1065,10 +1065,15 @@ pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
 // ---------------------------------------------------------------------------
 
 /// Emit `{trace, ParentPid, spawn, ChildPid, {M, F, Args}}` if the parent
-/// has `TRACE_PROCS` set.
+/// has `TRACE_PROCS` set, and -- when `link` -- the paired
+/// `{trace, ParentPid, link, ChildPid}` event right after.
 ///
 /// Called after the child PID has been allocated and recorded in the table.
-/// OTP: `trace_proc_spawn` in `erl_trace.c:1384`.
+///
+/// OTP: `erl_process.c:12885-12887` (the `F_TRACE_PROCS` parent branch of
+/// `erl_create_process`): `trace_proc_spawn(parent, am_spawn, ...)` then, when
+/// `SPO_LINK`, `trace_proc(parent, ..., am_link, child)`. The `spawn` event
+/// precedes the `link` event.
 fn maybe_emit_spawn_trace(
     table: &mut ProcessTable,
     parent: &ErlPid,
@@ -1076,8 +1081,9 @@ fn maybe_emit_spawn_trace(
     module: &Term,
     function: &Term,
     args: Term,
+    link: bool,
 ) {
-    use crate::trace::{emit_spawn_event, process_trace_pair};
+    use crate::trace::{emit_proc_event, emit_spawn_event, process_trace_pair};
     use dreamvm_trace::flags::TRACE_PROCS;
 
     let (tf, tracer) = process_trace_pair(table, parent);
@@ -1103,6 +1109,18 @@ fn maybe_emit_spawn_trace(
         &fun_name,
         args,
     );
+
+    // A linked spawn delivers `link` on the parent, paired right after `spawn`
+    // (OTP `erl_process.c:12887`, the `SPO_LINK` arm).
+    if link {
+        emit_proc_event(
+            table,
+            parent,
+            &tracer_pid,
+            "link",
+            Term::pid(Pid::new(child.clone())),
+        );
+    }
 }
 
 /// Emit the child-side `{trace, ChildPid, spawned, ParentPid, {M, F, Args}}`
@@ -1373,8 +1391,6 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     // with the captured environment as the initial argument set. Arity-N
     // fun: spawn must succeed (parent observes a pid) and the child must
     // crash with `{badarity, {Fun, []}}` on its first slot.
-    let mod_idx_for_trace = mod_idx.clone();
-    let fun_idx_for_trace = fun_idx.clone();
     let intent = if fun_arity == 0 {
         SpawnIntent::mfa(mod_idx, fun_idx, env)
     } else {
@@ -1392,31 +1408,54 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     }
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    //
+    // The fun-form spawn reports `{erlang, apply, [Fun, []]}` -- the ORIGINAL
+    // fun (or `{M, F}`) term, mirroring `spawn(F)`'s `erlang:apply(F, [])`
+    // lowering -- NOT the closure's lowered `{Mod, '-fun-name-', []}`.
+    // OTP: `erts/preloaded/src/erlang.erl` spawn/1.
     {
         let caller_erl = caller.inner().clone();
-        let mod_term = Term::atom_indexed(mod_idx_for_trace);
-        let fun_term_atom = Term::atom_indexed(fun_idx_for_trace);
+        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_or_mf);
         maybe_emit_spawn_trace(
             table,
             &caller_erl,
             &child_erl,
-            &mod_term,
-            &fun_term_atom,
-            Term::nil(),
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args.clone(),
+            false,
         );
         // Child-side `spawned` event when the child inherited TRACE_PROCS.
         maybe_emit_spawned_trace(
             table,
             &caller_erl,
             &child_erl,
-            &mod_term,
-            &fun_term_atom,
-            Term::nil(),
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args,
             false,
         );
     }
 
     Ok(child_pid_term)
+}
+
+/// Build the `(erlang, apply, [Fun, []])` MFA components OTP reports for the
+/// fun-arity spawn forms (`spawn/1`, `spawn_link/1`, `spawn_opt/2`).
+///
+/// `fun_or_mf` is the ORIGINAL fun (or legacy `{M, F}`) term passed to the
+/// spawn BIF; OTP's trace MFA carries it verbatim as the first element of the
+/// apply arg list (`{erlang, apply, [<that term>, []]}`).
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1` /  `spawn/1`,
+/// which lower to `erlang:spawn(erlang, apply, [F, []])`; the trace MFA reflects
+/// that `{erlang, apply, [F, []]}` shape (probed against OTP 29.0.1).
+fn fun_apply_mfa(fun_or_mf: &Term) -> (Term, Term, Term) {
+    let mfa_mod = Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("static atom"));
+    let mfa_fun = Term::atom(erly_symbols::Atom::from_utf8(b"apply").expect("static atom"));
+    // args = [Fun, []]
+    let mfa_args = Term::cons(fun_or_mf.clone(), Term::cons(Term::nil(), Term::nil()));
+    (mfa_mod, mfa_fun, mfa_args)
 }
 
 // ---------------------------------------------------------------------------
@@ -1540,14 +1579,35 @@ fn bif_spawn_link_1(
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
     // spawn links): propagate parent trace flags + tracer to the child.
-    //
-    // NOTE: this path does not emit the parent-side `spawn` / `link` procs
-    // events (a pre-existing gap shared with the other linked spawn paths --
-    // DREAM emits `spawn` but not the paired `link` on a linked spawn). That
-    // parent `link`-on-spawn gap is tracked separately; this lane only adds the
-    // missing child-side `spawned` event, which depends on the parent `spawn`
-    // being emitted, so it is not wired here.
     inherit_spawn_trace(table, &caller_erl, &child_erl, true);
+
+    // Chain B: emit the parent-side `spawn` + `link` pair (a linked spawn) if
+    // the parent has TRACE_PROCS set, plus the child-side `spawned` +
+    // `getting_linked` when the child inherited tracing. The fun-form spawn
+    // reports `{erlang, apply, [Fun, []]}` (the ORIGINAL fun term), matching
+    // `spawn_link(F)`'s `erlang:apply(F, [])` lowering.
+    // OTP: `erl_process.c:12885-12901`; `erlang.erl` spawn_link/1.
+    {
+        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_term);
+        maybe_emit_spawn_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args.clone(),
+            true,
+        );
+        maybe_emit_spawned_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args,
+            true,
+        );
+    }
 
     Ok(child_pid_term)
 }
@@ -1620,8 +1680,8 @@ fn spawn_mfa(
     // child. OTP: `erl_create_process` in erl_process.c:12684.
     inherit_spawn_trace(table, parent_pid, &erl_pid, link);
 
-    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
-    // OTP: `trace_proc_spawn` in erl_trace.c:1384.
+    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
+    // the parent has TRACE_PROCS set. OTP: `erl_process.c:12885-12887`.
     maybe_emit_spawn_trace(
         table,
         parent_pid,
@@ -1629,6 +1689,7 @@ fn spawn_mfa(
         &module,
         &function,
         args_term.clone(),
+        link,
     );
     // Child-side `spawned` (+ `getting_linked` when linked) when the child
     // inherited TRACE_PROCS via set_on_spawn.
@@ -1716,9 +1777,18 @@ fn bif_erts_internal_spawn_system_process(
         proc.spawn_intent = Some(SpawnIntent::mfa(module_idx, func_idx, spawn_args));
     }
 
-    // Chain B: emit spawn trace if the parent has TRACE_PROCS set.
+    // Chain B: emit spawn trace if the parent has TRACE_PROCS set. A system
+    // process is never linked, so no paired parent `link` event.
     let caller_erl = caller.inner().clone();
-    maybe_emit_spawn_trace(table, &caller_erl, &erl_pid, &module, &function, args);
+    maybe_emit_spawn_trace(
+        table,
+        &caller_erl,
+        &erl_pid,
+        &module,
+        &function,
+        args,
+        false,
+    );
 
     Ok(Term::pid(Pid::new(erl_pid)))
 }
@@ -1892,7 +1962,8 @@ fn bif_spawn_opt_4(
     // the `link` option is present): propagate parent trace flags + tracer.
     inherit_spawn_trace(table, &caller_erl, &child_erl, do_link);
 
-    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
+    // the parent has TRACE_PROCS set.
     maybe_emit_spawn_trace(
         table,
         &caller_erl,
@@ -1900,6 +1971,7 @@ fn bif_spawn_opt_4(
         &module,
         &function,
         args_term.clone(),
+        do_link,
     );
     // Child-side `spawned` (+ `getting_linked` when linked) when the child
     // inherited TRACE_PROCS via set_on_spawn.
@@ -2087,8 +2159,6 @@ fn bif_spawn_opt_2(
         None
     };
 
-    let mod_idx_for_trace = mod_idx.clone();
-    let fun_idx_for_trace = fun_idx.clone();
     let intent = if fun_arity == 0 {
         // Direct dispatch into the closure's defining function with the
         // captured environment loaded as initial registers. (Or the
@@ -2113,18 +2183,20 @@ fn bif_spawn_opt_2(
     // the `link` option is present): propagate parent trace flags + tracer.
     inherit_spawn_trace(table, &caller_erl, &child_erl, do_link);
 
-    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
-    // For fun/closure spawns, use the closure atom names; args are the env.
+    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
+    // the parent has TRACE_PROCS set. The fun-form spawn reports
+    // `{erlang, apply, [Fun, []]}` (the ORIGINAL fun / `{M, F}` term), NOT the
+    // closure's lowered `{Mod, '-fun-name-', []}`.
     {
-        let mod_term = Term::atom_indexed(mod_idx_for_trace);
-        let fun_term_atom = Term::atom_indexed(fun_idx_for_trace);
+        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_or_mf);
         maybe_emit_spawn_trace(
             table,
             &caller_erl,
             &child_erl,
-            &mod_term,
-            &fun_term_atom,
-            Term::nil(),
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args.clone(),
+            do_link,
         );
         // Child-side `spawned` (+ `getting_linked` when linked) when the child
         // inherited TRACE_PROCS via set_on_spawn.
@@ -2132,9 +2204,9 @@ fn bif_spawn_opt_2(
             table,
             &caller_erl,
             &child_erl,
-            &mod_term,
-            &fun_term_atom,
-            Term::nil(),
+            &mfa_mod,
+            &mfa_fun,
+            mfa_args,
             do_link,
         );
     }
@@ -6964,6 +7036,7 @@ fn bif_erts_internal_spawn_request_4(
         &module,
         &function,
         args_term.clone(),
+        do_link,
     );
     // Child-side `spawned` (+ `getting_linked` when linked) when the child
     // inherited TRACE_PROCS via set_on_spawn.

@@ -744,6 +744,13 @@ static TRACE_SOL_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_sol_even
 // first child). Driven by the SOS/SOL inheritance oracle.
 static TRACE_SOS_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_sos_events.beam");
 
+// spawn_link parent-side procs events: a `[procs]`-traced parent does a linked
+// spawn in both the MFA form (spawn_link/3) and the fun form (spawn_link/1).
+// Each emits a parent-side `spawn` + `link` pair; the fun-form spawn MFA is
+// `{erlang, apply, [Fun, []]}`. Driven by the spawn_link trace oracle.
+static TRACE_SPAWN_LINK_EVENTS_BEAM: &[u8] =
+    include_bytes!("../fixtures/trace_spawn_link_events.beam");
+
 // seq_trace event surface: a single process with an active token + send/receive/
 // print flags self-sends, receives, and prints, so the node-global system seq
 // tracer collects the `{seq_trace, Label, {send|receive|print, ...}}` events.
@@ -1414,6 +1421,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
         "trace_sol_events" => TRACE_SOL_EVENTS_BEAM,
         "trace_sos_events" => TRACE_SOS_EVENTS_BEAM,
+        "trace_spawn_link_events" => TRACE_SPAWN_LINK_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
