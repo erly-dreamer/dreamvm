@@ -23,7 +23,7 @@ mod iff;
 
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineFile, LineTable, Local};
 pub use error::{BeamError, EncodeError};
-pub use iff::{ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};
+pub use iff::{AtomEncoding, ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};
 
 /// Return `true` if `bytes` looks like a BEAM IFF container.
 ///

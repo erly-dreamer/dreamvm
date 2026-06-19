@@ -84,6 +84,17 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
 - **Structural chunk decoders.** Each takes a borrowed payload
   slice plus the atom table and returns a typed value:
   - `AtU8` / `Atom` -- already pre-decoded (above).
+    `atom_encoding()` reports which variant supplied the table:
+    `AtomEncoding::Utf8` for the modern `AtU8` chunk,
+    `AtomEncoding::Latin1Obsolete` for the legacy latin-1 `Atom`
+    chunk (OTP 20-or-earlier). erly decodes both and stays
+    mechanism-not-policy -- it surfaces the variant as a typed
+    signal; a consumer decides whether to reject. C BEAM rejects
+    an obsolete-`Atom`-only file
+    (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` ->
+    `PLEASE_RECOMPILE` in `erts/emulator/beam/beam_file.c` /
+    `beam_load.c`, confirmed against pinned OTP 29); the DREAM
+    loader matches that by rejecting on `Latin1Obsolete`.
   - `ExpT` -- `Vec<Export { name: Atom, arity: u32, label: u32 }>`.
   - `ImpT` -- `Vec<Import { module: Atom, name: Atom, arity: u32 }>`.
   - `LocT` -- `Vec<Local  { name: Atom, arity: u32, label: u32 }>`.

@@ -26,6 +26,36 @@ use erly_symbols::Atom;
 /// 4-byte ASCII chunk identifier (e.g. `*b"AtU8"`).
 pub type ChunkId = [u8; 4];
 
+/// Which atom-table chunk a BEAM file carried.
+///
+/// Modern toolchains (OTP 20+) emit a UTF-8 `AtU8` chunk. Files compiled
+/// by OTP 20-or-earlier carry the legacy latin-1 `Atom` chunk instead.
+///
+/// erly decodes both transparently, but it reports *which* one was present
+/// so a consumer can apply C BEAM's policy. The C BEAM loader **rejects** a
+/// file that has only the obsolete `Atom` chunk: `beamfile_read` sets
+/// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` when the `AtU8` chunk is absent and
+/// the `Atom` chunk is present, and `beam_load.c` turns that into the load
+/// error `"please re-compile this module with an Erlang/OTP <REL> compiler
+/// or update your Erlang/OTP version"` (`PLEASE_RECOMPILE`).
+/// Reference: `erts/emulator/beam/beam_file.c` (`beamfile_read`,
+/// `UTF8_ATOM_CHUNK` / `OBSOLETE_ATOM_CHUNK`) and
+/// `erts/emulator/beam/beam_load.c` (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE`),
+/// confirmed against the pinned OTP 29.
+///
+/// erly stays mechanism-not-policy: it surfaces the variant as a fact; the
+/// consumer (e.g. the DREAM loader) decides whether to reject. A consumer
+/// matching C BEAM rejects when [`atom_encoding`](ParsedBeam::atom_encoding)
+/// returns [`AtomEncoding::Latin1Obsolete`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomEncoding {
+    /// The modern UTF-8 `AtU8` chunk (OTP 20+). C BEAM accepts these.
+    Utf8,
+    /// The obsolete latin-1 `Atom` chunk (OTP 20-or-earlier). C BEAM
+    /// **rejects** a file whose only atom table is this chunk.
+    Latin1Obsolete,
+}
+
 /// Read a big-endian `u32` at `bytes[offset..offset+4]`.
 ///
 /// Caller must have length-guarded the slice; the helper avoids
@@ -54,6 +84,7 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
 pub struct ParsedBeam<'a> {
     chunks: Vec<RawChunk<'a>>,
     atoms: Vec<Atom>,
+    atom_encoding: AtomEncoding,
 }
 
 /// A single raw chunk: 4-byte id and a borrowed slice of payload
@@ -146,7 +177,7 @@ impl<'a> ParsedBeam<'a> {
         }
 
         // --- 4. Atom table decode ------------------------------------------
-        let atoms = decode_atom_table(&chunks)?;
+        let (atoms, atom_encoding) = decode_atom_table(&chunks)?;
 
         // --- 5. Mandatory-chunk gate ---------------------------------------
         for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
@@ -155,7 +186,11 @@ impl<'a> ParsedBeam<'a> {
             }
         }
 
-        Ok(ParsedBeam { chunks, atoms })
+        Ok(ParsedBeam {
+            chunks,
+            atoms,
+            atom_encoding,
+        })
     }
 
     /// Construct a `ParsedBeam` directly from raw chunks, bypassing all parse
@@ -167,6 +202,7 @@ impl<'a> ParsedBeam<'a> {
         ParsedBeam {
             chunks,
             atoms: Vec::new(),
+            atom_encoding: AtomEncoding::Utf8,
         }
     }
 
@@ -187,6 +223,18 @@ impl<'a> ParsedBeam<'a> {
     /// index `i`).
     pub fn atoms(&self) -> &[Atom] {
         &self.atoms
+    }
+
+    /// Which atom-table chunk variant the file carried.
+    ///
+    /// [`AtomEncoding::Utf8`] for the modern `AtU8` chunk (OTP 20+),
+    /// [`AtomEncoding::Latin1Obsolete`] for the legacy latin-1 `Atom` chunk
+    /// (OTP 20-or-earlier). erly decodes both; this lets a consumer apply
+    /// C BEAM's policy of rejecting obsolete-`Atom`-only files. See
+    /// [`AtomEncoding`] for the OTP citation. A consumer matching C BEAM
+    /// rejects when this returns [`AtomEncoding::Latin1Obsolete`].
+    pub fn atom_encoding(&self) -> AtomEncoding {
+        self.atom_encoding
     }
 
     // -----------------------------------------------------------------------
@@ -513,12 +561,24 @@ fn funt_for_md5(data: &[u8]) -> Vec<u8> {
 /// when interpreted as i32 -- the absolute value is the atom count, and each
 /// atom-name length uses BEAM's variable-length arg encoding rather than a
 /// plain u8. See `decode_arg_val/1` in `lib/stdlib/src/beam_lib.erl`.
-fn decode_atom_table(chunks: &[RawChunk<'_>]) -> Result<Vec<Atom>, BeamError> {
-    // AtU8 preferred; Atom is the legacy latin-1 fallback.
+///
+/// Returns the decoded atoms alongside an [`AtomEncoding`] tag identifying
+/// which chunk supplied them. The tag is the signal a consumer uses to apply
+/// C BEAM's reject-on-obsolete policy: C BEAM accepts `AtU8` and rejects a
+/// file whose only atom table is the legacy `Atom` chunk
+/// (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE` load error).
+/// erly surfaces the fact; it does not enforce the policy.
+fn decode_atom_table(chunks: &[RawChunk<'_>]) -> Result<(Vec<Atom>, AtomEncoding), BeamError> {
+    // AtU8 preferred; Atom is the legacy latin-1 fallback. The preference
+    // order mirrors C BEAM, which consults `UTF8_ATOM_CHUNK` first and only
+    // looks at the obsolete chunk when `AtU8` is absent.
     if let Some(chunk) = chunks.iter().find(|c| &c.id == b"AtU8") {
-        decode_atu8(chunk.data)
+        Ok((decode_atu8(chunk.data)?, AtomEncoding::Utf8))
     } else if let Some(chunk) = chunks.iter().find(|c| &c.id == b"Atom") {
-        decode_atom_latin1(chunk.data)
+        Ok((
+            decode_atom_latin1(chunk.data)?,
+            AtomEncoding::Latin1Obsolete,
+        ))
     } else {
         Err(BeamError::AtomTableMissing)
     }

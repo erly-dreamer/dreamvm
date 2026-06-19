@@ -4,7 +4,7 @@
 //! `build_beam` helper, and asserts the specific error variant via pattern
 //! matching. One per error path; mirrors the erly-etf decode_unit.rs style.
 
-use erly_beam_format::{BeamError, DebugInfo, LineFile, ParsedBeam};
+use erly_beam_format::{AtomEncoding, BeamError, DebugInfo, LineFile, ParsedBeam};
 
 // ---------------------------------------------------------------------------
 // BEAM builder helper
@@ -537,6 +537,67 @@ fn parse_with_legacy_atom_chunk() {
     assert_eq!(atoms.len(), 2);
     assert_eq!(atoms[0].as_str(), "mymod");
     assert_eq!(atoms[1].as_str(), "hello");
+
+    // erly decodes the obsolete chunk, but flags which variant it was so a
+    // consumer can apply C BEAM's reject-on-obsolete policy. C BEAM rejects
+    // an Atom-only file with BEAMFILE_READ_OBSOLETE_ATOM_TABLE ->
+    // PLEASE_RECOMPILE (beam_file.c / beam_load.c, OTP 29).
+    assert_eq!(
+        parsed.atom_encoding(),
+        AtomEncoding::Latin1Obsolete,
+        "a legacy Atom chunk must be flagged Latin1Obsolete"
+    );
+}
+
+#[test]
+fn parse_with_atu8_chunk_is_flagged_utf8() {
+    // A modern AtU8-bearing file decodes and reports Utf8 encoding -- the
+    // accept case that C BEAM loads without complaint.
+    let beam = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam).expect("AtU8 BEAM should parse");
+    assert_eq!(
+        parsed.atom_encoding(),
+        AtomEncoding::Utf8,
+        "an AtU8 chunk must be flagged Utf8"
+    );
+}
+
+#[test]
+fn dream_loader_rejects_obsolete_atom_chunk_via_signal() {
+    // Documents how a C-BEAM-faithful consumer (the DREAM loader) wields the
+    // signal: erly stays mechanism-not-policy and always returns Ok for a
+    // structurally-valid file; the consumer inspects atom_encoding() and
+    // applies the reject decision itself.
+    fn load_like_c_beam(bytes: &[u8]) -> Result<ParsedBeam<'_>, &'static str> {
+        let parsed = ParsedBeam::parse(bytes).map_err(|_| "corrupt")?;
+        if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
+            // Mirrors C BEAM's PLEASE_RECOMPILE rejection.
+            return Err("please re-compile this module with a modern OTP compiler");
+        }
+        Ok(parsed)
+    }
+
+    let atom_payload = build_atom_latin1(&[b"mymod"]);
+    let obsolete = build_beam(&[
+        (b"Atom", &atom_payload),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    assert!(
+        ParsedBeam::parse(&obsolete).is_ok(),
+        "erly itself accepts the obsolete chunk -- it reports, it does not reject"
+    );
+    assert!(
+        load_like_c_beam(&obsolete).is_err(),
+        "a C-BEAM-faithful consumer rejects the obsolete-Atom-only file"
+    );
+    let modern = minimal_valid_beam();
+    assert!(
+        load_like_c_beam(&modern).is_ok(),
+        "the same consumer accepts a modern AtU8 file"
+    );
 }
 
 #[test]
