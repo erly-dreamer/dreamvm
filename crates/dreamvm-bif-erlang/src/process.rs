@@ -4777,6 +4777,29 @@ fn bif_process_info(
     }
 }
 
+/// Serve a SINGLE `process_info/2` key from the layer-6 process table.
+///
+/// Deliberate, narrow seam for the interpreter's `process_info(self(), [...])`
+/// list-form intercept: the interp serves the keys whose values live at layer 7
+/// (`dictionary` + the exec-state keys, read from `ProcessImpl`) and delegates
+/// the remaining keys (registered_name, links, status, heap_size, ...) here.
+/// This exposes the per-key body WITHOUT routing through `BifTable::dispatch`
+/// (no reduction accounting -- the caller already charges the list as one BIF),
+/// while keeping the macro-generated `bif_process_info_inner` module-private per
+/// the `_inner` convention.
+///
+/// `key` must be a single atom or a `{dictionary, K}` tuple (the list-form
+/// caller validates this). Returns the same `{Key, Value}` / bare-sentinel
+/// shape as the single-key BIF.
+pub fn process_info_single_key(
+    caller: &Pid,
+    pid_term: Term,
+    key: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    bif_process_info_inner(caller, pid_term, key, table)
+}
+
 // ---------------------------------------------------------------------------
 // erlang:process_info/1
 // ---------------------------------------------------------------------------

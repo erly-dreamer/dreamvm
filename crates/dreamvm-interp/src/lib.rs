@@ -1854,6 +1854,24 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// the same as OTP's documented behaviour (`erlang.erl`).
     pub caught_stacktrace: Term,
 
+    /// Class of the most-recently-caught exception, mirroring OTP's
+    /// `c_p->freason` as preserved by `handle_error` and re-read by the
+    /// `i_raise` (2-arg `raise`) instruction.
+    ///
+    /// The 2-arg `raise` instruction OTP emits at a `try ... after ... end`
+    /// handler (`{bif,raise,...,[Trace,Value],_}`) does NOT carry the class as
+    /// an operand: `i_raise` recovers it from the in-flight exception via
+    /// `erts_sanitize_freason(c_p, raise_trace)`, which reads the freason
+    /// embedded in the saved stack-trace bignum (`beam_common.c:1089`).  DREAM's
+    /// materialised stacktrace term (`caught_stacktrace`, X[2]) is a plain
+    /// `[{M,F,A,Loc}]` list and carries no embedded freason, so DREAM records
+    /// the class here at unwind time and `op_raise` reads it back when X[0] is
+    /// not a live class atom (i.e. an `after` block has clobbered it).
+    ///
+    /// Initialised to `error`, matching OTP's `erts_sanitize_freason` fallback
+    /// (`s == NULL -> c_p->freason = EXC_ERROR`).
+    pub caught_class: dreamvm_error::Class,
+
     /// Fast-path trace-flag cache, synced from `Process.flags.trace_flags` at slot entry.
     ///
     /// OTP keeps trace flags directly on the PCB so the no-trace check at every
@@ -5504,6 +5522,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
             caught_stacktrace: Term::nil(),
+            caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
@@ -11315,7 +11334,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// keys + cross-process targets return `None` and fall through to the
     /// generic process-BIF dispatch. A.9.
     fn try_process_info_self_intercept(
-        &self,
+        &mut self,
         module_name: &str,
         func_name: &str,
         arity: u32,
@@ -11326,6 +11345,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
             return None;
         }
+        // List-of-keys form: `process_info(self(), [K1, K2, ...])`.
+        //
+        // OTP serves this with the same per-key dispatch as the single-key form
+        // (`erl_bif_info.c` `process_info_bif`), but EVERY entry is wrapped as a
+        // `{Key, Value}` tuple (the `ERTS_PI_FLAG_ALWAYS_WRAP` path taken when
+        // the option argument is a list rather than a bare atom).
+        //
+        // This must be served HERE (not by the layer-6 BIF) because the
+        // `dictionary` key reads the live `ProcessImpl::pdict`, which is not
+        // mirrored on the layer-6 `Process`. The generic BIF's list loop
+        // re-dispatches each key to the layer-6 stub, which returns
+        // `{dictionary, []}` for self -- losing the real dictionary and
+        // breaking `proc_lib:my_info_1/3`'s crash-report pipeline (it pattern-
+        // matches `{dictionary, Dict}` from the list). Per-key, the live
+        // exec-state builder answers the keys it owns (dictionary + the
+        // exec-state keys) and the rest fall through to the generic single-key
+        // BIF, mirroring OTP's fast/slow split.
+        if matches!(
+            self.process.x_regs[0].view(),
+            ReprView::Pid(_) | ReprView::Atom(_)
+        ) {
+            let key_term = self.process.x_regs[1].clone();
+            if matches!(key_term.view(), ReprView::Cons(_, _) | ReprView::Nil) {
+                return self.process_info_self_list(&key_term);
+            }
+        }
+        self.process_info_self_single(&self.process.x_regs[1].clone())
+    }
+
+    /// Serve a SINGLE `process_info(self(), Key)` key from this process's live
+    /// execution state. Returns `Some({Key, Value})` for the keys the live
+    /// exec-state builder owns (the exec-state keys + `dictionary`), or `None`
+    /// for keys served by the layer-6 BIF.
+    ///
+    /// Factored out of [`Self::try_process_info_self_intercept`] so the
+    /// list-of-keys form ([`Self::process_info_self_list`]) can serve each
+    /// element against the same live snapshot.
+    fn process_info_self_single(&self, key: &Term) -> Option<Term> {
         // `garbage_collection_info` needs the layer-6 heap counters; gather them
         // from this process's own `Process` (reachable via `proc_ctx.table`). The
         // other exec-state keys ignore the snapshot. `None` when no proc-ctx is
@@ -11349,7 +11406,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             reds.saturating_add(in_flight)
         });
         process_info_self_exec_state(
-            &self.process.x_regs[1],
+            key,
             &ExecStateSnapshot {
                 cur_module: &self.cur_module,
                 cur_ip: self.process.ip,
@@ -11361,6 +11418,83 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 live_reductions,
             },
         )
+    }
+
+    /// Serve the `process_info(self(), [K1, K2, ...])` list-of-keys form.
+    ///
+    /// Iterates the proper list, serving each key from the live exec-state
+    /// builder first ([`Self::process_info_self_single`], which owns
+    /// `dictionary` + the exec-state keys) and falling back to the layer-6
+    /// `process_info` BIF for the rest (registered_name, links, status, ...).
+    /// Every entry is wrapped as a `{Key, Value}` tuple per OTP's
+    /// `ERTS_PI_FLAG_ALWAYS_WRAP` (set when the option is a list).
+    ///
+    /// Returns `Err(badarg)` via a `[]`-degraded reply for a malformed key
+    /// element, mirroring the layer-6 BIF's `badarg`; an empty list returns
+    /// `[]`. The cross-crate fallback uses `proc_ctx.table`; without a
+    /// proc-ctx (constructed-unit dispatch) the non-live keys degrade to the
+    /// live builder's answer or `[]`.
+    fn process_info_self_list(&mut self, keys: &Term) -> Option<Term> {
+        use dreamvm_bif_erlang::process_info_single_key;
+        let self_pid_term = Term::pid(self.process.pid.clone());
+        let caller = self.process.pid.clone();
+        let mut entries: Vec<Term> = Vec::new();
+        let mut cur = keys.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => {
+                    let inner_key = head.clone();
+                    let next = tail.clone();
+                    // Validate the key shape: a bare atom, or a `{dictionary, K}`
+                    // 2-tuple (OTP's only accepted tuple key). Anything else is
+                    // badarg -- the whole call raises, matching OTP.
+                    let valid = match inner_key.view() {
+                        ReprView::Atom(_) => true,
+                        ReprView::Tuple(elems) if elems.len() == 2 => {
+                            matches!(elems[0].view(), ReprView::Atom(a)
+                                if a.atom().as_str() == "dictionary")
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        // Let the layer-6 BIF produce the canonical badarg by
+                        // falling through (returning None aborts the intercept).
+                        return None;
+                    }
+                    // Live exec-state builder first (owns dictionary + exec keys).
+                    let single = match self.process_info_self_single(&inner_key) {
+                        Some(v) => v,
+                        None => {
+                            // Fall back to the layer-6 BIF for the rest.
+                            let ctx = self.proc_ctx.as_deref_mut()?;
+                            process_info_single_key(
+                                &caller,
+                                self_pid_term.clone(),
+                                inner_key.clone(),
+                                ctx.table,
+                            )
+                            .ok()?
+                        }
+                    };
+                    // ALWAYS_WRAP: list-form entries are always `{Key, Value}`,
+                    // even where the single-key form returns a bare `[]` absence
+                    // sentinel (e.g. registered_name for an unregistered process).
+                    let wrapped = match single.view() {
+                        ReprView::Tuple(_) => single,
+                        _ => Term::tuple(vec![inner_key, single]),
+                    };
+                    entries.push(wrapped);
+                    cur = next;
+                }
+                _ => return None,
+            }
+        }
+        let mut list = Term::nil();
+        for entry in entries.into_iter().rev() {
+            list = Term::cons(entry, list);
+        }
+        Some(list)
     }
 
     /// Serve any parked cross-process introspection requests against THIS
@@ -15704,19 +15838,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// raise/2 -- re-raise an exception using class from X[0].
+    /// raise/2 -- re-raise the in-flight exception (`{bif,raise,...,[Trace,Value]}`).
     ///
-    /// Emitted as opcode 108 (`raise/2`) at the re-raise point in a
-    /// try/catch handler when the exception class does not match the
-    /// catch clause (the "unhandled" branch).
+    /// Opcode 108 (`i_raise`). The compiler emits this at the unhandled
+    /// re-raise point of a `try ... catch ... end` / `try ... after ... end`
+    /// block. `erlang:raise/3` does NOT lower to this opcode -- it lowers to
+    /// `raw_raise` (opcode 161, `op_raw_raise`), which reads the class from a
+    /// live X[0] operand. This handler is therefore exclusively the
+    /// compiler-internal re-raise.
     ///
-    /// OTP source: erts/emulator/beam/emu/instrs.tab i_raise.
-    /// Semantics: raise_trace = x(2); raise_value = x(1);
-    ///            goto find_func_info;
+    /// OTP source: erts/emulator/beam/emu/instrs.tab `i_raise` (line 1236):
+    /// ```c
+    /// raise_trace = x(2); raise_value = x(1);
+    /// c_p->fvalue = raise_value; c_p->ftrace = raise_trace;
+    /// erts_sanitize_freason(c_p, raise_trace);
+    /// ```
+    /// The class is NOT an operand: `erts_sanitize_freason`
+    /// (`beam_common.c:1089`) recovers it from the freason embedded in the
+    /// in-flight exception's saved trace, falling back to `error` if absent.
     ///
-    /// DREAM: reconstruct the Exception from X[0] (class atom), `reason`
-    /// operand (value), `trace` operand (ignored until stack-trace
-    /// machinery lands at G2). Routes through catch_stack if present.
+    /// DREAM's materialised stacktrace (X[2] / `caught_stacktrace`) is a plain
+    /// `[{M,F,A,Loc}]` list with no embedded freason, so the class is read
+    /// from `caught_class` (recorded at the same unwind that populated X[2]),
+    /// mirroring `c_p->freason`. Reading X[0] would be wrong: an `after` block
+    /// runs between `try_case` and this re-raise and routinely clobbers X[0]
+    /// (it is a scratch register for the `after` body), which previously
+    /// mis-classified `exit`/`throw` re-raises as `error` (corrupting e.g.
+    /// `gen_server`'s `{stop, normal, ...}` exit into `{normal, Stacktrace}`).
+    ///
     /// Opcode helper for [`Instruction::Raise`] (extracted iter 42 Stage 2).
     fn op_raise(
         &mut self,
@@ -15725,28 +15874,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let reason_val = eval_operand(reason, self.process)?;
-        // Reconstruct exception class from X[0] (set by try_case).
-        let class_term = self.process.x_regs[0].clone();
-        let exc = match class_term.view() {
-            ReprView::Atom(a) if a.atom().as_str() == "throw" => {
-                dreamvm_error::Exception::throw(reason_val)
-            }
-            ReprView::Atom(a) if a.atom().as_str() == "exit" => {
-                dreamvm_error::Exception::exit(reason_val)
-            }
-            ReprView::Atom(a) if a.atom().as_str() == "error" => {
-                dreamvm_error::Exception::error(reason_val)
-            }
-            // X[0] can hold anything when this opcode is reached via the
-            // `erlang:raise/3` BIF call (the BEAM compiler emits opcode 108
-            // for that BIF; the caller supplies the class as an ordinary
-            // argument and any atom is legal at the source-language level).
-            // OTP's `erts_sanitize_freason` silently coerces an unknown
-            // class to `error`; mirror that. (Previously a `debug_assert!`
-            // here panicked on Phoenix code paths that legitimately reach
-            // raise/2 with a non-class X[0].)
-            _ => dreamvm_error::Exception::error(reason_val),
+        // Recover the class from the in-flight caught exception (OTP's
+        // `erts_sanitize_freason`), NOT from X[0] -- an intervening `after`
+        // block may have overwritten X[0].
+        let mut exc = match self.process.caught_class {
+            dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason_val),
+            dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason_val),
+            dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason_val),
         };
+        // Preserve the caught stacktrace VERBATIM, matching OTP's
+        // `c_p->ftrace = raise_trace`. Without this the re-raise would
+        // synthesise a fresh trace at the `after`-block call site instead of
+        // carrying the original one a catch handler would observe.
+        exc.provided_stacktrace = Some(Box::new(self.process.caught_stacktrace.clone()));
         Err(InterpError::Exception(exc))
     }
 
@@ -18954,6 +19094,12 @@ fn raise_exception<P: SchedulingPolicy>(
         // Also saved to `caught_stacktrace` so the `get_stacktrace/0` intercept
         // can return it even after X[2] is overwritten by BIF argument setup.
         process.caught_stacktrace = stacktrace_term.clone();
+        // Preserve the class alongside the trace, mirroring OTP's
+        // `c_p->freason`.  The 2-arg `raise` instruction (`op_raise`) reads
+        // this back when an `after` block has clobbered the X[0] class atom,
+        // matching `erts_sanitize_freason` recovering the class from the
+        // in-flight exception's saved trace (`beam_common.c:1089`).
+        process.caught_class = exc.class;
         process.x_regs[2] = stacktrace_term;
         // X[3] = class atom.
         let class_str = exc.class.as_str();

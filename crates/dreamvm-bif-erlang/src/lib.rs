@@ -122,5 +122,8 @@ pub use process::{
     WHEREIS_COST,
     // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
     do_exit_2,
+    // Narrow seam for the interp's `process_info(self(), [...])` list-form
+    // intercept (serves layer-6 keys the interp delegates).
+    process_info_single_key,
 };
 pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};

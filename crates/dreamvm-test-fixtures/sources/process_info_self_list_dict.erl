@@ -1,0 +1,38 @@
+%% Differential probe: `process_info(self(), [dictionary | _])` (the LIST
+%% form) must return the LIVE process dictionary, exactly as the single-key
+%% form does.
+%%
+%% The list form is what `proc_lib:my_info_1/3` uses to build a crash report:
+%% it calls `process_info(self(), [registered_name, dictionary, ...])` and
+%% pattern-matches `{dictionary, Dict}` out of the result. The single-key
+%% `process_info(self(), dictionary)` is served by the interp's self-intercept
+%% (live pdict), but the list form previously fell through to the layer-6 BIF,
+%% whose `dictionary` stub returns `{dictionary, []}` for self (the pdict lives
+%% at layer 7). Result: a do-nothing crash report path saw an EMPTY dictionary
+%% and, downstream, the messages key likewise; OTP's `my_info_1` chain broke.
+%%
+%% `list_dict/0` seeds two pdict entries and returns the `dictionary` value
+%% pulled from the list form -- which must equal the live dict.
+%%
+%% OTP 29.0.1 oracle (verified live, `erlc` + `escript`):
+%%   list_dict/0     -> true        (list-form dict == single-key dict)
+%%   list_has_dict/0 -> [{a,1},{b,2}] (sorted; order-independent compare)
+-module(process_info_self_list_dict).
+-export([list_dict/0, list_dict_sorted/0]).
+
+list_dict() ->
+    put(a, 1),
+    put(b, 2),
+    {dictionary, Single} = erlang:process_info(self(), dictionary),
+    [{dictionary, ListVal}] = erlang:process_info(self(), [dictionary]),
+    %% Compare order-independently: pdict order is implementation-defined.
+    lists:sort(Single) =:= lists:sort(ListVal)
+        andalso lists:sort(ListVal) =:= [{a, 1}, {b, 2}].
+
+%% Return the sorted list-form dictionary so the test can assert the exact
+%% contents (not just equality with the single-key form).
+list_dict_sorted() ->
+    put(a, 1),
+    put(b, 2),
+    [{dictionary, ListVal}] = erlang:process_info(self(), [dictionary]),
+    lists:sort(ListVal).

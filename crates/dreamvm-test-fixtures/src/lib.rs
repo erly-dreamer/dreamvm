@@ -669,6 +669,11 @@ static PROCESS_INFO_CROSS_O4B_BEAM: &[u8] =
 /// introspection signal + shared builder.
 static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4c.beam");
+/// `process_info(self(), [dictionary | _])` list-form must return the LIVE
+/// pdict (not the layer-6 stub's `[]`). See
+/// `sources/process_info_self_list_dict.erl`.
+static PROCESS_INFO_SELF_LIST_DICT_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_self_list_dict.beam");
 
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
 /// (observability O4d, ADR 0016): a worker parked WITH a live frame in the OLD
@@ -679,6 +684,11 @@ static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
 /// generations.
 static PURGE_LIVE_FRAME_BEAM: &[u8] = include_bytes!("../fixtures/purge_live_frame.beam");
 static RAISE_RERAISE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/raise_reraise_test.beam");
+/// try/after re-raise class preservation: the 2-arg `raise` instruction must
+/// keep the in-flight exception's class through an `after` block that clobbers
+/// X[0]. See `sources/try_after_reraise_class.erl`.
+static TRY_AFTER_RERAISE_CLASS_BEAM: &[u8] =
+    include_bytes!("../fixtures/try_after_reraise_class.beam");
 
 /// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
@@ -1279,8 +1289,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
+        "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
+        "try_after_reraise_class" => TRY_AFTER_RERAISE_CLASS_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         "max_heap_size_mailbox_flood" => MAX_HEAP_SIZE_MAILBOX_FLOOD_BEAM,
@@ -1660,6 +1672,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",
+        "process_info_self_list_dict",
         "purge_live_frame",
         "put_record_test",
         "r2_sys_chain_driver",
@@ -1704,6 +1717,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_sos_events",
         "trim_test",
         "trivial_SUITE",
+        "try_after_reraise_class",
         "try_catch_test",
         "unlink_ack_protocol",
         "unlink_kill_sever",

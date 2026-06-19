@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T07:56:44Z"
-git_commit   = "1cea7892acf250b97e5d6894a09aa0cfa26674cd"
+generated_at = "2026-06-19T09:04:35Z"
+git_commit   = "230a9d7c9fc61857e7c0fa284bc34d4001f60779"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -132,6 +132,7 @@ ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
 process_info_cross_stacktrace = "3867663dc60be71e48faf8a00b03e27715ee9c7e39bfe4a95f81e1d3d5c98248"
+process_info_self_list_dict = "b434e539bb1424e4b8312a7cbcf5720b9a566fce519d09450be3bba10ace7da5"
 purge_live_frame = "151458ebb897361054bdb1c8e7bbff3db74800fc4159459aff577bd069d145ef"
 put_record_test = "1d2b21fc431805fe07bef1b809de5a90c3074ecd84bab65438a37813e2ac88b1"
 r2_sys_chain_driver = "ef9e27034c88ed558763312516f01f5d6bfb7c3148623d9cde3618448fc50b15"
@@ -183,6 +184,7 @@ trace_sol_events = "a090b2b15aff21a8e62438c5a5a509b3ea6d6def63a9efd4083eff7b0440
 trace_sos_events = "f08701fb3c2ab2efc7aaff09fca54229abb57997051aac650f71d3579e53212a"
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
 trivial_SUITE = "b2275937436fa98545f1792079244aaaadf9691dba06b18cd430735cf646888b"
+try_after_reraise_class = "9321e11690044baf24f8ec526c39b1b543e21a4bfe8ebaca120676c52dcb0235"
 try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
 unlink_ack_protocol = "636d6d7bd5c853f098ff63d4794af7d73707743b7a797e9db03af91bebae8ee7"
 unlink_kill_sever = "ea595c95ea7ed3541ac4da8643ecd431f5f800614b17d523d97e238a0b502b6c"
