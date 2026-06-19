@@ -2888,12 +2888,12 @@ mod tests {
         // Exact OTP cons structure: [<<"aa">>, <<"X">> | <<"cc">>].
         match r.view() {
             ReprView::Cons(h0, t0) => {
-                assert_eq!(bin_content(&h0), b"aa");
+                assert_eq!(bin_content(h0), b"aa");
                 match t0.view() {
                     ReprView::Cons(h1, t1) => {
-                        assert_eq!(bin_content(&h1), b"X");
+                        assert_eq!(bin_content(h1), b"X");
                         // Improper tail: the remaining subject as a bare binary.
-                        assert_eq!(bin_content(&t1), b"cc");
+                        assert_eq!(bin_content(t1), b"cc");
                     }
                     other => panic!("expected [<<X>>|<<cc>>], got {:?}", other),
                 }
@@ -3437,11 +3437,11 @@ mod tests {
         let r = bif_re_replace_3_inner(bin("abc"), bin("b"), bin("X")).unwrap();
         match r.view() {
             ReprView::Cons(h0, t0) => {
-                assert_eq!(bin_content(&h0), b"a");
+                assert_eq!(bin_content(h0), b"a");
                 match t0.view() {
                     ReprView::Cons(h1, t1) => {
-                        assert_eq!(bin_content(&h1), b"X");
-                        assert_eq!(bin_content(&t1), b"c");
+                        assert_eq!(bin_content(h1), b"X");
+                        assert_eq!(bin_content(t1), b"c");
                     }
                     other => panic!("expected [<<X>>|<<c>>], got {:?}", other),
                 }
@@ -3454,8 +3454,8 @@ mod tests {
         let r2 = bif_re_replace_3_inner(bin("abc"), bin("a"), bin("X")).unwrap();
         match r2.view() {
             ReprView::Cons(h0, t0) => {
-                assert_eq!(bin_content(&h0), b"X");
-                assert_eq!(bin_content(&t0), b"bc");
+                assert_eq!(bin_content(h0), b"X");
+                assert_eq!(bin_content(t0), b"bc");
             }
             other => panic!("expected [<<X>>|<<bc>>], got {:?}", other),
         }
