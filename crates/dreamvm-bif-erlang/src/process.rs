@@ -140,8 +140,8 @@ use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
 // so the BIFs are reachable from BEAM bytecode.
 use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
 use dreamvm_process::{
-    ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
-    Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, ProcessPriority, ProcessStatus,
+    ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
@@ -3893,32 +3893,32 @@ fn bif_process_flag(
             cached_atom!("false")
         })
     } else if is_atom_named(&flag, "monitor_nodes") {
-        // Iter 56: real per-process subscription counter. The legacy
-        // node-monitor process flag (superseded by net_kernel:monitor_nodes
-        // public API) lives in the emulator and increments / decrements a
-        // subscription counter per-process. Iter 49 returned a hardcoded
-        // `0`; that closed the integer-vs-atom guard that triggered the
-        // spawn-restart loop (see backlog *Spawn-restart loop class*) but
-        // lied on read-back. A consumer that toggles the flag and reads
-        // the prior to decide between "first subscription" and "already
-        // counted" would have gotten 0 every time. The real counter on
-        // `ProcessFlags.monitor_nodes_count` makes the round-trip honest.
+        // The legacy `process_flag(monitor_nodes, true|false)` form -- the
+        // bare `net_kernel:monitor_nodes/1` surface. It records a subscription
+        // with the BARE option set (no Info), so each matching nodeup/nodedown
+        // delivers the 2-tuple `{nodeup|nodedown, Node}`.
         //
-        // OTP source: `erts/emulator/beam/bif.c` `process_flag_2` --
-        // `am_monitor_nodes` arm; the prior count comes from
-        // `MONITOR_NODES(c_p)`.
-        let prev_count = proc.flags.monitor_nodes_count;
+        // `process_flag` returns the PRIOR subscription count as an integer
+        // (load-bearing for `net_kernel:monitor_nodes/1`'s `is_integer(N)`
+        // guard -- the integer-vs-atom bug behind that guard was the iter-49
+        // spawn-restart loop). The subscription set lives on
+        // `ProcessFlags.monitor_nodes` (one entry per live subscription).
+        //
+        // OTP source: `erts/emulator/beam/bif.c` `process_flag_2`
+        // `am_monitor_nodes` arm -> `erts_monitor_nodes(c_p, on, NIL)` (NIL
+        // options => bare subscription); the prior count is `old_value`.
         let result = match value.view() {
             ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
-                proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
-                Ok(Term::from(prev_count as i64))
+                let prev = proc.flags.monitor_nodes_subscribe(MonitorNodesOpts::BARE);
+                Ok(Term::from(prev as i64))
             }
             ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
-                proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
-                Ok(Term::from(prev_count as i64))
+                let prev = proc.flags.monitor_nodes_unsubscribe(MonitorNodesOpts::BARE);
+                Ok(Term::from(prev as i64))
             }
             _ => Err(Exception::badarg_no_interner()),
         };
+        let count = proc.flags.monitor_nodes.len();
         if result.is_ok()
             && tracing::enabled!(
                 target: "dreamvm_bif_erlang::monitor_nodes",
@@ -3933,7 +3933,7 @@ fn bif_process_flag(
                 target: "dreamvm_bif_erlang::monitor_nodes",
                 pid = caller.inner().id(),
                 name = label,
-                prev_count,
+                count,
                 "monitor_nodes",
             );
         }
@@ -4182,80 +4182,43 @@ fn bif_process_flag(
         // `ERTS_NODES_MON_OPT_DOWN_REASON`); `lib/kernel/src/global.erl:1433`.
         if elems.len() == 2 && is_atom_named(&elems[0], "monitor_nodes") {
             let opts = &elems[1];
-            // The MAP form has no `list` key; the LIST form is marked with
-            // `list => true`. Absence of the marker => map-shaped Info.
-            let wants_map_info = !monitor_nodes_opt_present(opts, "list");
-            let wants_reason = monitor_nodes_opt_present(opts, "nodedown_reason");
-            // OTP includes the `node_type` / `connection_id` Info association
-            // ONLY when the subscriber explicitly requested it. A `node_type`
-            // option (`visible|hidden|all`) sets the type bits; `connection_id
-            // => true` sets `ERTS_NODES_MON_OPT_CONN_ID`. Absent options mean
-            // an Info term WITHOUT those keys -- e.g.
-            // `monitor_nodes(true, #{connection_id => true})` yields
-            // `{nodeup, Node, #{connection_id => CId}}` with no `node_type`.
-            // OTP source: `dist.c::erts_monitor_nodes` + `send_nodes_mon_msgs`.
-            let wants_node_type = monitor_nodes_opt_present(opts, "node_type");
-            let wants_conn_id = monitor_nodes_opt_present(opts, "connection_id");
-            let prev_count = proc.flags.monitor_nodes_count;
+            // Translate the normalised MapOpts (net_kernel:monitor_nodes/2 form)
+            // into the OTP `ERTS_NODES_MON_OPT_*` bitmask:
+            //
+            //   * `info_map`: the MAP form has NO `list` key, so INFO_MAP stays
+            //     set (flat-map Info). The LIST form injects `list => true`,
+            //     which only CLEARS INFO_MAP (the legacy proplist shape) -- it
+            //     is not an opts bit. So `info_map = !list`.
+            //   * `conn_id` / `node_type` / `reason`: included only when the
+            //     subscriber explicitly requested the key.
+            //
+            // OTP gates the 2-tuple vs 3-tuple shape on `!opts`. An empty MAP
+            // (`monitor_nodes(true, #{})`) sets only INFO_MAP, so opts != 0 and
+            // the message is `{nodeup, Node, #{}}`; an empty LIST
+            // (`monitor_nodes(true, [])` => `#{list => true}`) sets no bit, so
+            // opts == 0 and the message collapses to the bare `{nodeup, Node}`.
+            // Verified differentially against OTP 29.0.1 (ADR 0008).
+            //
+            // OTP source: `dist.c::erts_monitor_nodes` (option parse) +
+            // `send_nodes_mon_msgs` (the `!opts` test).
+            let sub = MonitorNodesOpts {
+                info_map: !monitor_nodes_opt_present(opts, "list"),
+                conn_id: monitor_nodes_opt_present(opts, "connection_id"),
+                node_type: monitor_nodes_opt_present(opts, "node_type"),
+                reason: monitor_nodes_opt_present(opts, "nodedown_reason"),
+            };
             let result = match value.view() {
                 ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
-                    proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
-                    proc.flags.monitor_nodes_with_info_count =
-                        proc.flags.monitor_nodes_with_info_count.saturating_add(1);
-                    if wants_map_info {
-                        proc.flags.monitor_nodes_with_map_info_count = proc
-                            .flags
-                            .monitor_nodes_with_map_info_count
-                            .saturating_add(1);
-                    }
-                    if wants_reason {
-                        proc.flags.monitor_nodes_with_reason_count =
-                            proc.flags.monitor_nodes_with_reason_count.saturating_add(1);
-                    }
-                    if wants_node_type {
-                        proc.flags.monitor_nodes_with_node_type_count = proc
-                            .flags
-                            .monitor_nodes_with_node_type_count
-                            .saturating_add(1);
-                    }
-                    if wants_conn_id {
-                        proc.flags.monitor_nodes_with_conn_id_count = proc
-                            .flags
-                            .monitor_nodes_with_conn_id_count
-                            .saturating_add(1);
-                    }
-                    Ok(Term::from(prev_count as i64))
+                    let prev = proc.flags.monitor_nodes_subscribe(sub);
+                    Ok(Term::from(prev as i64))
                 }
                 ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
-                    proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
-                    proc.flags.monitor_nodes_with_info_count =
-                        proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
-                    if wants_map_info {
-                        proc.flags.monitor_nodes_with_map_info_count = proc
-                            .flags
-                            .monitor_nodes_with_map_info_count
-                            .saturating_sub(1);
-                    }
-                    if wants_reason {
-                        proc.flags.monitor_nodes_with_reason_count =
-                            proc.flags.monitor_nodes_with_reason_count.saturating_sub(1);
-                    }
-                    if wants_node_type {
-                        proc.flags.monitor_nodes_with_node_type_count = proc
-                            .flags
-                            .monitor_nodes_with_node_type_count
-                            .saturating_sub(1);
-                    }
-                    if wants_conn_id {
-                        proc.flags.monitor_nodes_with_conn_id_count = proc
-                            .flags
-                            .monitor_nodes_with_conn_id_count
-                            .saturating_sub(1);
-                    }
-                    Ok(Term::from(prev_count as i64))
+                    let prev = proc.flags.monitor_nodes_unsubscribe(sub);
+                    Ok(Term::from(prev as i64))
                 }
                 _ => Err(Exception::badarg_no_interner()),
             };
+            let count = proc.flags.monitor_nodes.len();
             if result.is_ok()
                 && tracing::enabled!(
                     target: "dreamvm_bif_erlang::monitor_nodes",
@@ -4270,7 +4233,7 @@ fn bif_process_flag(
                     target: "dreamvm_bif_erlang::monitor_nodes",
                     pid = caller.inner().id(),
                     name = label,
-                    prev_count,
+                    count,
                     via = "tuple",
                     "monitor_nodes",
                 );
@@ -15626,19 +15589,21 @@ mod tests {
         );
     }
 
-    /// `process_flag({monitor_nodes, MapOpts}, true)` must record the Info
-    /// SHAPE the subscriber asked for. `net_kernel:monitor_nodes/2` normalises
-    /// both option forms into a `MapOpts` map and injects a `list => true`
-    /// marker for the LEGACY list form; the MAP form has no `list` key.
+    /// `process_flag({monitor_nodes, MapOpts}, true)` must record the exact
+    /// option set the subscriber asked for as a distinct `MonitorNodesOpts`
+    /// entry. `net_kernel:monitor_nodes/2` normalises both option forms into a
+    /// `MapOpts` map and injects a `list => true` marker for the LEGACY list
+    /// form (which only clears `info_map`); the MAP form has no `list` key.
     ///
     /// The MAP form (`#{connection_id => true}`, which OTP 29's
-    /// `global_name_server` uses) must bump `monitor_nodes_with_map_info_count`
-    /// so the drain emits the map-shaped nodeup Info global requires; the LIST
-    /// form must NOT, so legacy subscribers keep the proplist shape.
+    /// `global_name_server` uses) records `info_map: true` so the fan-out emits
+    /// the map-shaped nodeup Info global requires; the LIST form records
+    /// `info_map: false` so legacy subscribers keep the proplist shape.
     ///
-    /// OTP: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`.
+    /// OTP: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
+    /// `erts/emulator/beam/dist.c::erts_monitor_nodes`.
     #[test]
-    fn monitor_nodes_tuple_form_tracks_map_vs_list_shape() {
+    fn monitor_nodes_tuple_form_records_exact_opts() {
         let mut table = make_table();
 
         let monitor_nodes = table.atom_table().intern("monitor_nodes").unwrap();
@@ -15657,21 +15622,15 @@ mod tests {
         let res = bif_process_flag_inner(&map_pid, flag, true_atom.clone(), &mut table);
         assert!(res.is_ok(), "map-form monitor_nodes must succeed");
         let flags = &table.get(map_pid.inner()).unwrap().flags;
-        assert_eq!(flags.monitor_nodes_count, 1);
-        assert_eq!(flags.monitor_nodes_with_info_count, 1);
         assert_eq!(
-            flags.monitor_nodes_with_map_info_count, 1,
-            "map-form subscriber must request MAP-shaped Info"
-        );
-        // `#{connection_id => true}` requests the connection_id key but NOT
-        // node_type. OTP delivers `#{connection_id => CId}` with no node_type.
-        assert_eq!(
-            flags.monitor_nodes_with_conn_id_count, 1,
-            "connection_id => true must record a connection_id-key request"
-        );
-        assert_eq!(
-            flags.monitor_nodes_with_node_type_count, 0,
-            "a subscriber that did NOT pass node_type must not record one"
+            flags.monitor_nodes,
+            vec![MonitorNodesOpts {
+                info_map: true,
+                conn_id: true,
+                node_type: false,
+                reason: false,
+            }],
+            "map-form #{{connection_id => true}} -> info_map+conn_id, no node_type"
         );
 
         // --- LIST subscriber: {monitor_nodes, #{list => true,
@@ -15686,57 +15645,82 @@ mod tests {
         let res = bif_process_flag_inner(&list_pid, flag, true_atom.clone(), &mut table);
         assert!(res.is_ok(), "list-form monitor_nodes must succeed");
         let flags = &table.get(list_pid.inner()).unwrap().flags;
-        assert_eq!(flags.monitor_nodes_count, 1);
-        assert_eq!(flags.monitor_nodes_with_info_count, 1);
         assert_eq!(
-            flags.monitor_nodes_with_map_info_count, 0,
-            "list-form subscriber must NOT request MAP-shaped Info"
+            flags.monitor_nodes,
+            vec![MonitorNodesOpts {
+                info_map: false,
+                conn_id: true,
+                node_type: false,
+                reason: false,
+            }],
+            "list-form [connection_id] -> conn_id, info_map cleared (proplist)"
         );
-        assert_eq!(
-            flags.monitor_nodes_with_conn_id_count, 1,
-            "[connection_id] must record a connection_id-key request"
-        );
-        assert_eq!(flags.monitor_nodes_with_node_type_count, 0);
 
-        // --- node_type-only subscriber: {monitor_nodes, #{node_type => all}}.
-        //     OTP records the node_type key request but NOT connection_id;
-        //     the delivered Info is `#{node_type => visible|hidden}` only.
+        // --- A process holding TWO DISTINCT subscriptions: the counter model
+        //     could not represent this, but OTP records each independently and
+        //     delivers a distinct message per nodeup. ---
         let node_type_key = table.atom_table().intern("node_type").unwrap();
         let all_idx = table.atom_table().intern("all").unwrap();
-        let nt_pid = Pid::new(table.spawn(SpawnOpts::default()));
-        let nt_opts = Term::map_from_pairs(vec![(
-            Term::atom_indexed(node_type_key),
-            Term::atom_indexed(all_idx),
+        let multi_pid = Pid::new(table.spawn(SpawnOpts::default()));
+        // 1) #{connection_id => true}
+        let s1 = Term::map_from_pairs(vec![(
+            Term::atom_indexed(connection_id.clone()),
+            true_atom.clone(),
         )]);
-        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), nt_opts]);
-        let res = bif_process_flag_inner(&nt_pid, flag, true_atom.clone(), &mut table);
-        assert!(res.is_ok(), "node_type-form monitor_nodes must succeed");
-        let flags = &table.get(nt_pid.inner()).unwrap().flags;
-        assert_eq!(flags.monitor_nodes_count, 1);
-        assert_eq!(flags.monitor_nodes_with_info_count, 1);
-        assert_eq!(flags.monitor_nodes_with_map_info_count, 1);
+        let flag1 = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), s1]);
+        assert!(bif_process_flag_inner(&multi_pid, flag1, true_atom.clone(), &mut table).is_ok());
+        // 2) #{node_type => all}
+        let s2 = Term::map_from_pairs(vec![(
+            Term::atom_indexed(node_type_key.clone()),
+            Term::atom_indexed(all_idx.clone()),
+        )]);
+        let flag2 = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), s2]);
+        assert!(bif_process_flag_inner(&multi_pid, flag2, true_atom.clone(), &mut table).is_ok());
+        let flags = &table.get(multi_pid.inner()).unwrap().flags;
         assert_eq!(
-            flags.monitor_nodes_with_node_type_count, 1,
-            "node_type => all must record a node_type-key request"
-        );
-        assert_eq!(
-            flags.monitor_nodes_with_conn_id_count, 0,
-            "a subscriber that did NOT pass connection_id must not record one"
+            flags.monitor_nodes,
+            vec![
+                MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: true,
+                    node_type: false,
+                    reason: false,
+                },
+                MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: true,
+                    reason: false,
+                },
+            ],
+            "two distinct subscriptions on one process must coexist as distinct entries"
         );
 
-        // Unsubscribing the node_type subscriber clears its option counters.
+        // Unsubscribing the connection_id subscription removes ONLY that entry,
+        // leaving the node_type subscription intact (OTP keys by exact opts).
         let false_idx = table.atom_table().intern("false").unwrap();
         let false_atom = Term::atom_indexed(false_idx);
-        let nt_opts2 = Term::map_from_pairs(vec![(
-            Term::atom_indexed(table.atom_table().intern("node_type").unwrap()),
-            Term::atom_indexed(table.atom_table().intern("all").unwrap()),
+        let s1_off = Term::map_from_pairs(vec![(
+            Term::atom_indexed(connection_id.clone()),
+            true_atom.clone(),
         )]);
-        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), nt_opts2]);
-        let res = bif_process_flag_inner(&nt_pid, flag, false_atom, &mut table);
-        assert!(res.is_ok(), "node_type unsubscribe must succeed");
-        let flags = &table.get(nt_pid.inner()).unwrap().flags;
-        assert_eq!(flags.monitor_nodes_count, 0);
-        assert_eq!(flags.monitor_nodes_with_node_type_count, 0);
-        assert_eq!(flags.monitor_nodes_with_conn_id_count, 0);
+        let flag1_off = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), s1_off]);
+        let prev = bif_process_flag_inner(&multi_pid, flag1_off, false_atom, &mut table);
+        assert_eq!(
+            prev.unwrap(),
+            Term::from(2_i64),
+            "process_flag returns the prior subscription count"
+        );
+        let flags = &table.get(multi_pid.inner()).unwrap().flags;
+        assert_eq!(
+            flags.monitor_nodes,
+            vec![MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: true,
+                reason: false,
+            }],
+            "unsubscribe removes only the matching opts entry"
+        );
     }
 }

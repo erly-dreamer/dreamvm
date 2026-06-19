@@ -935,17 +935,19 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
         .expect("spawn + register application_controller");
 
     // dist_ac subscribes to monitor_nodes. In the running node this is
-    // `net_kernel:monitor_nodes(true)`; at the seam it is a non-zero
-    // `monitor_nodes_count` on the subscriber, after which `apply_dist_events`
-    // forwards nodeup/nodedown into its mailbox (the C11 seam). Set it directly
-    // on the authoritative table -- the same state the `monitor_nodes` BIF sets.
+    // `net_kernel:monitor_nodes(true)`; at the seam it is one bare
+    // `MonitorNodesOpts` subscription on the subscriber, after which
+    // `apply_dist_events` forwards nodeup/nodedown into its mailbox (the C11
+    // seam). Set it directly on the authoritative table -- the same state the
+    // `monitor_nodes` BIF sets.
     subject
         .sched
         .process_table_mut()
         .get_mut(&dist_ac)
         .expect("dist_ac live")
         .flags
-        .monitor_nodes_count = 1;
+        .monitor_nodes
+        .push(dreamvm_process::MonitorNodesOpts::BARE);
 
     // (2) A peer joins. Drive the REAL scheduler's nodeup forwarding seam.
     let peer = "n2@127.0.0.1";

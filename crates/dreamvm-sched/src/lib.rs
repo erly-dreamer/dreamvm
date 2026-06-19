@@ -4141,20 +4141,20 @@ mod tests {
     /// OTP: `net_kernel.erl::mark_nodeup_send`.
     #[test]
     fn apply_node_up_delivers_to_subscribers() {
-        use dreamvm_process::SpawnOpts;
+        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Spawn a process and subscribe it to monitor_nodes (bare form: count=1,
-        // with_info=0).
+        // Spawn a process and subscribe it to monitor_nodes (bare form).
         let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
         sched
             .process_table_mut()
             .get_mut(&subscriber)
             .unwrap()
             .flags
-            .monitor_nodes_count = 1;
+            .monitor_nodes
+            .push(MonitorNodesOpts::BARE);
 
         // Drain init-time wakeups.
         sched.process_table_mut().take_pending_wakeups();
@@ -4210,7 +4210,7 @@ mod tests {
     /// `lib/kernel/src/global.erl:1433`.
     #[test]
     fn apply_node_up_map_subscriber_gets_map_info() {
-        use dreamvm_process::SpawnOpts;
+        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -4222,47 +4222,66 @@ mod tests {
         // `node_type` option). OTP: `dist.c::send_nodes_mon_msgs`,
         // `net_kernel.erl::monitor_nodes/2`.
         let map_sub = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let flags = &mut sched.process_table_mut().get_mut(&map_sub).unwrap().flags;
-            flags.monitor_nodes_count = 1;
-            flags.monitor_nodes_with_info_count = 1;
-            flags.monitor_nodes_with_map_info_count = 1;
-            flags.monitor_nodes_with_conn_id_count = 1;
-        }
+        sched
+            .process_table_mut()
+            .get_mut(&map_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: true,
+                node_type: false,
+                reason: false,
+            });
 
-        // A `monitor_nodes(true, #{node_type => all})` subscriber: with_map=1,
-        // with_node_type=1, NO connection_id. OTP delivers `#{node_type =>
-        // visible}` with NO `connection_id` key.
+        // A `monitor_nodes(true, #{node_type => all})` subscriber. OTP delivers
+        // `#{node_type => visible}` with NO `connection_id` key.
         let nt_sub = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let flags = &mut sched.process_table_mut().get_mut(&nt_sub).unwrap().flags;
-            flags.monitor_nodes_count = 1;
-            flags.monitor_nodes_with_info_count = 1;
-            flags.monitor_nodes_with_map_info_count = 1;
-            flags.monitor_nodes_with_node_type_count = 1;
-        }
+        sched
+            .process_table_mut()
+            .get_mut(&nt_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: true,
+                reason: false,
+            });
 
-        // A legacy LIST subscriber `monitor_nodes(true, [connection_id])`:
-        // with_info=1, with_map=0, with_conn_id=1. OTP delivers
-        // `[{connection_id, CId}]`.
+        // A legacy LIST subscriber `monitor_nodes(true, [connection_id])`. OTP
+        // delivers the proplist `[{connection_id, CId}]`.
         let list_sub = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let flags = &mut sched.process_table_mut().get_mut(&list_sub).unwrap().flags;
-            flags.monitor_nodes_count = 1;
-            flags.monitor_nodes_with_info_count = 1;
-            flags.monitor_nodes_with_conn_id_count = 1;
-        }
+        sched
+            .process_table_mut()
+            .get_mut(&list_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: false,
+                conn_id: true,
+                node_type: false,
+                reason: false,
+            });
 
-        // An empty-options subscriber `monitor_nodes(true, #{})`: with_info=1,
-        // with_map=1, NO conn_id / node_type. OTP delivers the EMPTY map
-        // `{nodeup, Node, #{}}`.
+        // An empty-options subscriber `monitor_nodes(true, #{})`: info_map set,
+        // no other key. OTP delivers the EMPTY map `{nodeup, Node, #{}}`.
         let empty_sub = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let flags = &mut sched.process_table_mut().get_mut(&empty_sub).unwrap().flags;
-            flags.monitor_nodes_count = 1;
-            flags.monitor_nodes_with_info_count = 1;
-            flags.monitor_nodes_with_map_info_count = 1;
-        }
+        sched
+            .process_table_mut()
+            .get_mut(&empty_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: false,
+                reason: false,
+            });
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -4378,6 +4397,116 @@ mod tests {
         }
     }
 
+    /// A SINGLE process holding TWO DISTINCT `monitor_nodes` subscriptions must
+    /// receive TWO distinct nodeup messages -- one per subscription -- on a
+    /// single nodeup event. This is the case the prior aggregate-counter model
+    /// could not represent: with `#{connection_id => true}` AND
+    /// `#{node_type => all}` live on one process, the counters recorded
+    /// `with_conn_id=1, with_node_type=1, with_map=2` and could not tell that
+    /// from one subscription wanting BOTH keys. It would have mis-delivered
+    /// (e.g. one `#{connection_id, node_type}` + one `#{}`), diverging from OTP.
+    ///
+    /// OTP delivers one message per live nodes-monitor, each carrying ONLY its
+    /// own subscription's keys. Verified differentially against OTP 29.0.1
+    /// (`escript` with two `net_kernel:monitor_nodes/2` subscriptions on `self()`
+    /// plus one node event -> two messages: `#{connection_id => CId}` then
+    /// `#{node_type => visible}`).
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the
+    /// per-monitor `erts_monitor_list_foreach` emit loop).
+    #[test]
+    fn apply_node_up_one_process_two_distinct_subscriptions_gets_two_messages() {
+        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // One process, two DISTINCT map subscriptions: connection_id-only and
+        // node_type-only. Subscription order is conn_id first, then node_type.
+        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let flags = &mut sched.process_table_mut().get_mut(&sub).unwrap().flags;
+            flags.monitor_nodes.push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: true,
+                node_type: false,
+                reason: false,
+            });
+            flags.monitor_nodes.push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: true,
+                reason: false,
+            });
+        }
+
+        sched.process_table_mut().take_pending_wakeups();
+        sched.apply_dist_events(vec![DistEvent::NodeUp {
+            node: "peer@host".to_string(),
+            connection_id: Some(42),
+        }]);
+
+        let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
+        let conn_id_idx = sched.env.atom_table().intern("connection_id").unwrap();
+        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
+        let visible_idx = sched.env.atom_table().intern("visible").unwrap();
+
+        // Read each delivered nodeup as a single-key map info, in order.
+        let map_of = |info: &Term| -> Vec<(Term, Term)> {
+            match info.view() {
+                ReprView::Map(sm) => sm.iter().cloned().collect(),
+                ReprView::HamtMap(hm) => hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                other => panic!("Info must be a MAP; got {other:?}"),
+            }
+        };
+
+        let proc = sched.process_table().get(&sub).unwrap();
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "a process with TWO distinct monitor_nodes subscriptions must get TWO nodeup messages"
+        );
+
+        // Message 1: the connection_id subscription -> #{connection_id => 42}.
+        let m0 = match msgs[0].view() {
+            ReprView::Tuple(e) if e.len() == 3 => {
+                assert!(matches!(e[0].view(), ReprView::Atom(i) if *i == nodeup_idx));
+                map_of(&e[2])
+            }
+            other => panic!("msg 1 must be a 3-tuple nodeup; got {other:?}"),
+        };
+        assert_eq!(m0.len(), 1, "first subscription Info has exactly conn_id");
+        assert!(
+            m0.iter().any(
+                |(k, v)| matches!(k.view(), ReprView::Atom(i) if *i == conn_id_idx)
+                    && matches!(v.view(), ReprView::Int(42))
+            ),
+            "first message must carry #{{connection_id => 42}} only; got {m0:?}"
+        );
+
+        // Message 2: the node_type subscription -> #{node_type => visible}.
+        let m1 = match msgs[1].view() {
+            ReprView::Tuple(e) if e.len() == 3 => {
+                assert!(matches!(e[0].view(), ReprView::Atom(i) if *i == nodeup_idx));
+                map_of(&e[2])
+            }
+            other => panic!("msg 2 must be a 3-tuple nodeup; got {other:?}"),
+        };
+        assert_eq!(
+            m1.len(),
+            1,
+            "second subscription Info has exactly node_type"
+        );
+        assert!(
+            m1.iter().any(
+                |(k, v)| matches!(k.view(), ReprView::Atom(i) if *i == node_type_idx)
+                    && matches!(v.view(), ReprView::Atom(i) if *i == visible_idx)
+            ),
+            "second message must carry #{{node_type => visible}} only; got {m1:?}"
+        );
+    }
+
     /// `apply_dist_events` with `DistEvent::NodeDown` synthesizes EXIT signals
     /// for linked pids, DOWN signals for local-origin monitors, and
     /// `{nodedown, Node}` for monitor_nodes subscribers.
@@ -4390,8 +4519,8 @@ mod tests {
     /// OTP: `erts/emulator/beam/dist.c::erts_do_net_exits`.
     #[test]
     fn apply_node_down_delivers_signals_and_subscriber_messages() {
-        use dreamvm_process::SpawnOpts;
         use dreamvm_process::signal_queue::Signal;
+        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
         use dreamvm_resources::DistInboxNodeDownCause;
         use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView};
 
@@ -4410,7 +4539,8 @@ mod tests {
             .get_mut(&subscriber)
             .unwrap()
             .flags
-            .monitor_nodes_count = 1;
+            .monitor_nodes
+            .push(MonitorNodesOpts::BARE);
 
         let remote = make_erl_pid_remote("gone@host");
         let monitor_ref = make_erl_ref_sched(202);

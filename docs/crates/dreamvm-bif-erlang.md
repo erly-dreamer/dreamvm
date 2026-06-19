@@ -796,23 +796,34 @@ the surface without grepping the registry.
 - `erlang:process_flag(monitor_nodes, Bool)` -- returns the prior
   per-process subscription count as an integer, matching OTP:
   `erts_monitor_nodes` returns `erts_make_integer(old_value, c_p)`
-  (`erts/emulator/beam/dist.c`), i.e. an integer refcount, NOT a
-  boolean. The real counter lives on `ProcessFlags.monitor_nodes_count`.
-  Source: `src/process.rs`.
+  (`erts/emulator/beam/dist.c`), i.e. an integer count, NOT a boolean.
+  Subscriptions live as a per-process ordered multiset of
+  `ProcessFlags.monitor_nodes: Vec<MonitorNodesOpts>` (one entry per
+  live subscription); the prior count is its `len()`. The bare flag form
+  records a `MonitorNodesOpts::BARE` subscription (the 2-tuple
+  `{nodeup, Node}` shape). Source: `src/process.rs`.
 - `erlang:process_flag({monitor_nodes, MapOpts}, Bool)` -- the
   option-bearing subscription surface `net_kernel:monitor_nodes/2`
   calls. `monitor_nodes/2` normalises BOTH the legacy list option form
   and the map option form into a single `MapOpts` map, marking the LIST
   form with a `list => true` key (`net_kernel.erl::monitor_nodes/2`).
-  The bif distinguishes the two: absence of `list` => MAP-shaped Info
-  (bumps `ProcessFlags.monitor_nodes_with_map_info_count`),
-  `nodedown_reason => true` => the reason association on nodedown
-  (bumps `monitor_nodes_with_reason_count`). The shape flags drive the
-  scheduler's nodeup/nodedown drain: MAP subscribers get
+  The bif translates `MapOpts` into a `MonitorNodesOpts` bitmask mirroring
+  OTP's `ERTS_NODES_MON_OPT_*` bits: `info_map` = absence of `list`
+  (MAP-shaped flat-map Info vs legacy proplist), plus `conn_id` /
+  `node_type` / `reason` per the requested keys. Each subscribe pushes
+  one entry; each unsubscribe removes the first matching entry. OTP
+  emits ONE message per live subscription on each nodeup/nodedown
+  (`dist.c::send_nodes_mon_msgs`), so a process holding two distinct
+  subscriptions (e.g. `#{connection_id => true}` AND `#{node_type =>
+  all}`) receives two distinct Info shapes -- this replaced the earlier
+  aggregate-counter model, which could not represent that. The
+  scheduler's nodeup/nodedown drain (`run_loop/helpers.rs`) and the
+  single-peer router (`dreamvm-distribution::router`) both iterate the
+  subscription vec: MAP subscribers get
   `{nodeup, Node, #{connection_id => CId, node_type => visible}}`
   (required by OTP 29's `global_name_server`, `global.erl:1433`),
-  LIST subscribers keep the proplist. Source: `src/process.rs`
-  (`monitor_nodes_opt_present`).
+  LIST subscribers keep the proplist, bare subscribers get the 2-tuple.
+  Source: `src/process.rs` (`monitor_nodes_opt_present`).
 
 ### iter 50
 

@@ -101,7 +101,7 @@ use dreamvm_distribution::{
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
-use dreamvm_process::{ExitReason, ProcessTable};
+use dreamvm_process::{ExitReason, MonitorNodesOpts, ProcessTable};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -2291,22 +2291,15 @@ impl DreamNode {
         let Some(proc) = proc_table.get_mut(pid) else {
             return;
         };
-        proc.flags.monitor_nodes_count = proc.flags.monitor_nodes_count.saturating_add(1);
-        if with_info {
-            proc.flags.monitor_nodes_with_info_count =
-                proc.flags.monitor_nodes_with_info_count.saturating_add(1);
-            if want_reason {
-                proc.flags.monitor_nodes_with_reason_count =
-                    proc.flags.monitor_nodes_with_reason_count.saturating_add(1);
-            }
-        }
+        proc.flags
+            .monitor_nodes_subscribe(Self::monitor_nodes_opts(with_info, want_reason));
     }
 
     /// Cancel a local process's node-event subscription
     /// (`net_kernel:monitor_nodes(false, _)`).
     ///
-    /// Decrements the per-process subscription counters on the ProcessTable.
-    /// No-op if the process has no live subscription or has exited.
+    /// Removes one matching subscription from the ProcessTable. No-op if the
+    /// process has no matching subscription or has exited.
     pub fn demonitor_nodes(
         &self,
         pid: &ErlPid,
@@ -2317,14 +2310,26 @@ impl DreamNode {
         let Some(proc) = proc_table.get_mut(pid) else {
             return;
         };
-        proc.flags.monitor_nodes_count = proc.flags.monitor_nodes_count.saturating_sub(1);
+        proc.flags
+            .monitor_nodes_unsubscribe(Self::monitor_nodes_opts(with_info, want_reason));
+    }
+
+    /// Map this coordinator helper's `(with_info, want_reason)` bools to a
+    /// `MonitorNodesOpts`. `with_info` selects the legacy LIST (proplist) Info
+    /// shape -- the only Info shape this internal subscribe helper produces; the
+    /// BIF path (`process_flag({monitor_nodes, MapOpts}, _)`) is what carries the
+    /// MAP / connection_id / node_type axes. `with_info == false` is the bare
+    /// 2-tuple subscription.
+    fn monitor_nodes_opts(with_info: bool, want_reason: bool) -> MonitorNodesOpts {
         if with_info {
-            proc.flags.monitor_nodes_with_info_count =
-                proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
-            if want_reason {
-                proc.flags.monitor_nodes_with_reason_count =
-                    proc.flags.monitor_nodes_with_reason_count.saturating_sub(1);
+            MonitorNodesOpts {
+                info_map: false,
+                conn_id: false,
+                node_type: false,
+                reason: want_reason,
             }
+        } else {
+            MonitorNodesOpts::BARE
         }
     }
 
@@ -2336,7 +2341,7 @@ impl DreamNode {
             .filter(|pid| {
                 proc_table
                     .get(pid)
-                    .is_some_and(|p| p.flags.monitor_nodes_count > 0)
+                    .is_some_and(|p| !p.flags.monitor_nodes.is_empty())
             })
             .count()
     }
@@ -2815,7 +2820,9 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts, signal_queue::Signal};
+    use dreamvm_process::{
+        ExitReason, MonitorNodesOpts, ProcessTable, SpawnOpts, signal_queue::Signal,
+    };
     use dreamvm_term::{Pid as DreamPid, ReprView};
     use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -3209,13 +3216,12 @@ mod tests {
     // monitor_nodes subscriptions + nodedown fan-out (v0.5 C4)
     // -----------------------------------------------------------------------
 
-    /// `monitor_nodes` increments the per-process subscription counters on
-    /// the ProcessTable (one counter per call, matching OTP's "one message
-    /// per net_kernel:monitor_nodes call" model). `demonitor_nodes` decrements
-    /// the counters back down. The subscriber-count helper reflects the
-    /// `count > 0` predicate.
+    /// `monitor_nodes` records one `MonitorNodesOpts` entry per call (OTP's
+    /// "one message per net_kernel:monitor_nodes call" model). `demonitor_nodes`
+    /// removes one matching entry. The subscriber-count helper reflects the
+    /// "has at least one live subscription" predicate.
     #[test]
-    fn monitor_nodes_subscribe_tracks_counters_per_call() {
+    fn monitor_nodes_subscribe_records_one_entry_per_call() {
         let at = atom_table();
         let node = dream_node(&at);
         let mut pt = process_table(&at);
@@ -3223,32 +3229,32 @@ mod tests {
 
         node.monitor_nodes(&sub, false, false, &mut pt);
         node.monitor_nodes(&sub, false, false, &mut pt); // second call
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 2);
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes.len(), 2);
         assert_eq!(
             node.count_monitor_nodes_subscribers(&pt),
             1,
-            "one pid is subscribed (any count > 0)"
+            "one pid is subscribed (>= 1 live subscription)"
         );
 
-        // A tuple-form subscription bumps with_info_count too; reason bumps
-        // its sub-counter.
+        // An info subscription with reason records a list-form opts entry.
         node.monitor_nodes(&sub, true, true, &mut pt);
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 3);
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_with_info_count, 1);
+        let flags = &pt.get(&sub).unwrap().flags;
+        assert_eq!(flags.monitor_nodes.len(), 3);
         assert_eq!(
-            pt.get(&sub).unwrap().flags.monitor_nodes_with_reason_count,
-            1
+            flags.monitor_nodes[2],
+            MonitorNodesOpts {
+                info_map: false,
+                conn_id: false,
+                node_type: false,
+                reason: true,
+            },
+            "with_info + want_reason -> list-form Info subscription carrying reason"
         );
 
         node.demonitor_nodes(&sub, false, false, &mut pt);
         node.demonitor_nodes(&sub, false, false, &mut pt);
         node.demonitor_nodes(&sub, true, true, &mut pt);
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 0);
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_with_info_count, 0);
-        assert_eq!(
-            pt.get(&sub).unwrap().flags.monitor_nodes_with_reason_count,
-            0
-        );
+        assert!(pt.get(&sub).unwrap().flags.monitor_nodes.is_empty());
         assert_eq!(node.count_monitor_nodes_subscribers(&pt), 0);
     }
 
@@ -3272,8 +3278,16 @@ mod tests {
         let sub_a = spawn_pid(&mut pt);
         let sub_b = spawn_pid(&mut pt);
         let other = spawn_pid(&mut pt);
-        pt.get_mut(&sub_a).unwrap().flags.monitor_nodes_count = 1;
-        pt.get_mut(&sub_b).unwrap().flags.monitor_nodes_count = 1;
+        pt.get_mut(&sub_a)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts::BARE);
+        pt.get_mut(&sub_b)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts::BARE);
 
         let (tx, rx) = DistInbox::new();
         tx.push(DistEvent::NodeUp {

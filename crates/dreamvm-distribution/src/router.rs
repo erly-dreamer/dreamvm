@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnOutcome, ExitReason, ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
+    DistSpawnOutcome, ExitReason, MonitorNodesOpts, ProcessTable, RegName, SeqTraceToken,
+    signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -2024,9 +2025,10 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
 // NodeUp / NodeDown delivery helpers (used by apply_events_to_table chunk 3b)
 // ---------------------------------------------------------------------------
 
-/// Deliver `{nodeup, Node}` / `{nodeup, Node, Info}` to every process with
-/// `monitor_nodes_count > 0`, honouring the three subscriber shapes (bare,
-/// legacy LIST-info, and MAP-info).
+/// Deliver `{nodeup, Node}` / `{nodeup, Node, Info}` to every `monitor_nodes`
+/// subscriber, emitting one message per live subscription (`MonitorNodesOpts`)
+/// in subscription order -- bare, legacy LIST-info, or MAP-info per the
+/// subscription's options.
 ///
 /// Called from [`apply_events_to_table`] for `DistEvent::NodeUp` events.
 /// Mirrors the scheduler's `apply_nodeup_to_subscribers` (kept in sync so the
@@ -2068,102 +2070,79 @@ fn deliver_nodeup(
         None => Term::atom_indexed(undefined_idx.clone()),
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32, u32, u32, u32)> = table
+    // One message per live subscription (`MonitorNodesOpts`), in subscription
+    // order, mirroring OTP's per-monitor `send_nodes_mon_msgs` loop. A process
+    // holding multiple distinct subscriptions receives one distinct Info shape
+    // per subscription. OTP source: `dist.c::send_nodes_mon_msgs`.
+    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
-                let total = p.flags.monitor_nodes_count;
-                let with_info = p.flags.monitor_nodes_with_info_count;
-                let with_map = p.flags.monitor_nodes_with_map_info_count;
-                let with_node_type = p.flags.monitor_nodes_with_node_type_count;
-                let with_conn_id = p.flags.monitor_nodes_with_conn_id_count;
-                if total > 0 {
-                    Some((
-                        pid,
-                        total,
-                        with_info,
-                        with_map,
-                        with_node_type,
-                        with_conn_id,
-                    ))
-                } else {
+                if p.flags.monitor_nodes.is_empty() {
                     None
+                } else {
+                    Some((pid, p.flags.monitor_nodes.clone()))
                 }
             })
         })
         .collect();
 
-    for (pid, total, with_info, with_map, with_node_type, with_conn_id) in subscribers {
-        let bare_count = total.saturating_sub(with_info);
-        let list_info_count = with_info.saturating_sub(with_map);
-
-        // OTP includes the `connection_id` / `node_type` Info key only when the
-        // subscriber requested it. Assign requested-key subscriptions to the
-        // map shape first, then the list shape (exact for the single-info-
-        // subscription-per-process case). OTP: `dist.c::send_nodes_mon_msgs`.
-        let map_node_type = with_node_type.min(with_map);
-        let list_node_type = with_node_type
-            .saturating_sub(map_node_type)
-            .min(list_info_count);
-        let map_conn_id = with_conn_id.min(with_map);
-        let list_conn_id = with_conn_id
-            .saturating_sub(map_conn_id)
-            .min(list_info_count);
-
-        for i in 0..with_map {
-            let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
-            if i < map_conn_id {
-                pairs.push((
-                    Term::atom_indexed(connection_id_idx.clone()),
-                    conn_id_term.clone(),
-                ));
-            }
-            if i < map_node_type {
-                pairs.push((
-                    Term::atom_indexed(node_type_idx.clone()),
-                    Term::atom_indexed(visible_idx.clone()),
-                ));
-            }
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodeup_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-                Term::map_from_pairs(pairs),
-            ]);
-            table.deliver_external(&pid, msg);
-        }
-        for i in 0..list_info_count {
-            // OTP conses node_type innermost then connection_id outermost.
-            let mut info_list = Term::nil();
-            if i < list_node_type {
-                info_list = Term::cons(
-                    Term::tuple(vec![
-                        Term::atom_indexed(node_type_idx.clone()),
-                        Term::atom_indexed(visible_idx.clone()),
-                    ]),
-                    info_list,
-                );
-            }
-            if i < list_conn_id {
-                info_list = Term::cons(
-                    Term::tuple(vec![
+    for (pid, subs) in subscribers {
+        for opts in subs {
+            let msg = if opts.is_bare() {
+                Term::tuple(vec![
+                    Term::atom_indexed(nodeup_idx.clone()),
+                    Term::atom_indexed(node_atom_idx.clone()),
+                ])
+            } else if opts.info_map {
+                // Flat-map Info. Key order matches OTP: connection_id, node_type.
+                let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+                if opts.conn_id {
+                    pairs.push((
                         Term::atom_indexed(connection_id_idx.clone()),
                         conn_id_term.clone(),
-                    ]),
+                    ));
+                }
+                if opts.node_type {
+                    pairs.push((
+                        Term::atom_indexed(node_type_idx.clone()),
+                        Term::atom_indexed(visible_idx.clone()),
+                    ));
+                }
+                Term::tuple(vec![
+                    Term::atom_indexed(nodeup_idx.clone()),
+                    Term::atom_indexed(node_atom_idx.clone()),
+                    Term::map_from_pairs(pairs),
+                ])
+            } else {
+                // Legacy proplist Info. OTP conses node_type innermost then
+                // connection_id outermost, so the list reads
+                // `[{connection_id, CId}, {node_type, visible}]`.
+                let mut info_list = Term::nil();
+                if opts.node_type {
+                    info_list = Term::cons(
+                        Term::tuple(vec![
+                            Term::atom_indexed(node_type_idx.clone()),
+                            Term::atom_indexed(visible_idx.clone()),
+                        ]),
+                        info_list,
+                    );
+                }
+                if opts.conn_id {
+                    info_list = Term::cons(
+                        Term::tuple(vec![
+                            Term::atom_indexed(connection_id_idx.clone()),
+                            conn_id_term.clone(),
+                        ]),
+                        info_list,
+                    );
+                }
+                Term::tuple(vec![
+                    Term::atom_indexed(nodeup_idx.clone()),
+                    Term::atom_indexed(node_atom_idx.clone()),
                     info_list,
-                );
-            }
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodeup_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-                info_list,
-            ]);
-            table.deliver_external(&pid, msg);
-        }
-        for _ in 0..bare_count {
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodeup_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-            ]);
+                ])
+            };
             table.deliver_external(&pid, msg);
         }
     }
@@ -2292,28 +2271,14 @@ fn deliver_nodedown_subscribers(
         return;
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32, u32, u32, u32, u32)> = table
+    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
-                let total = p.flags.monitor_nodes_count;
-                let with_info = p.flags.monitor_nodes_with_info_count;
-                let with_reason = p.flags.monitor_nodes_with_reason_count;
-                let with_map = p.flags.monitor_nodes_with_map_info_count;
-                let with_node_type = p.flags.monitor_nodes_with_node_type_count;
-                let with_conn_id = p.flags.monitor_nodes_with_conn_id_count;
-                if total > 0 {
-                    Some((
-                        pid,
-                        total,
-                        with_info,
-                        with_reason,
-                        with_map,
-                        with_node_type,
-                        with_conn_id,
-                    ))
-                } else {
+                if p.flags.monitor_nodes.is_empty() {
                     None
+                } else {
+                    Some((pid, p.flags.monitor_nodes.clone()))
                 }
             })
         })
@@ -2377,44 +2342,27 @@ fn deliver_nodedown_subscribers(
         Term::map_from_pairs(pairs)
     };
 
-    for (pid, total, with_info, with_reason, with_map, with_node_type, with_conn_id) in subscribers
-    {
-        let bare_count = total.saturating_sub(with_info);
-        let list_count = with_info.saturating_sub(with_map);
-
-        let map_node_type = with_node_type.min(with_map);
-        let list_node_type = with_node_type.saturating_sub(map_node_type).min(list_count);
-        let map_conn_id = with_conn_id.min(with_map);
-        let list_conn_id = with_conn_id.saturating_sub(map_conn_id).min(list_count);
-        let list_reason = with_reason.min(list_count);
-        let map_reason = with_reason.saturating_sub(list_reason).min(with_map);
-
-        let mut emit = |info: Term, pid: &ErlPid| {
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodedown_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-                info,
-            ]);
-            table.deliver_external(pid, msg);
-        };
-
-        for i in 0..with_map {
-            emit(
-                build_map_info(i < map_conn_id, i < map_node_type, i < map_reason),
-                &pid,
-            );
-        }
-        for i in 0..list_count {
-            emit(
-                build_list_info(i < list_conn_id, i < list_node_type, i < list_reason),
-                &pid,
-            );
-        }
-        for _ in 0..bare_count {
-            let msg = Term::tuple(vec![
-                Term::atom_indexed(nodedown_idx.clone()),
-                Term::atom_indexed(node_atom_idx.clone()),
-            ]);
+    // One message per live subscription, in subscription order. OTP source:
+    // `dist.c::send_nodes_mon_msgs`.
+    for (pid, subs) in subscribers {
+        for opts in subs {
+            let msg = if opts.is_bare() {
+                Term::tuple(vec![
+                    Term::atom_indexed(nodedown_idx.clone()),
+                    Term::atom_indexed(node_atom_idx.clone()),
+                ])
+            } else {
+                let info = if opts.info_map {
+                    build_map_info(opts.conn_id, opts.node_type, opts.reason)
+                } else {
+                    build_list_info(opts.conn_id, opts.node_type, opts.reason)
+                };
+                Term::tuple(vec![
+                    Term::atom_indexed(nodedown_idx.clone()),
+                    Term::atom_indexed(node_atom_idx.clone()),
+                    info,
+                ])
+            };
             table.deliver_external(&pid, msg);
         }
     }

@@ -396,6 +396,82 @@ pub struct ExitStatusReason {
 }
 
 // ---------------------------------------------------------------------------
+// MonitorNodesOpts
+// ---------------------------------------------------------------------------
+
+/// The option set of a single `net_kernel:monitor_nodes/{1,2}` subscription.
+///
+/// OTP tracks each `monitor_nodes` subscription independently: every
+/// `process_flag({monitor_nodes, MapOpts}, true)` call inserts a nodes-monitor
+/// keyed by the normalised option bitmask, and `send_nodes_mon_msgs` emits ONE
+/// message per live subscription (`erts/emulator/beam/dist.c`). A process that
+/// holds two subscriptions with different option maps therefore receives two
+/// DISTINCT Info shapes on a single nodeup/nodedown -- the counter model that
+/// preceded this type could not represent that (it only knew aggregate counts,
+/// so it could not tell `#{connection_id => true}` + `#{node_type => all}` apart
+/// from one subscription carrying both keys).
+///
+/// Empirically pinned against OTP 29.0.1 (ADR 0008 differential):
+///   * two subscriptions with the *same* opts -> two messages (one per call);
+///   * `monitor_nodes(false, Opts)` removes exactly one matching subscription;
+///   * delivery order follows subscription order within a process.
+///
+/// This mirrors the emulator's `ERTS_NODES_MON_OPT_*` bitmask exactly. OTP gates
+/// the message shape on `!opts` (`dist.c::send_nodes_mon_msgs`): when the whole
+/// bitmask is zero the message is the bare 2-tuple `{nodeup|nodedown, Node}`;
+/// otherwise it is the 3-tuple `{..., Info}`. Crucially, the `INFO_MAP` bit
+/// counts toward "non-zero", so an EMPTY map subscription
+/// (`monitor_nodes(true, #{})`) yields `{nodeup, Node, #{}}` (3-tuple, empty
+/// map) while an EMPTY list subscription (`monitor_nodes(true, [])`, which
+/// net_kernel normalises to `#{list => true}` -- a marker that only clears
+/// `INFO_MAP` and sets no opts bit) collapses to opts=0 and yields the bare
+/// 2-tuple. This is verified differentially against OTP 29.0.1 (ADR 0008).
+///
+/// `info_map` is the `INFO_MAP` bit (flat-map Info vs legacy proplist Info).
+/// When `info_map` is clear and any other key is set, Info is a proplist.
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_monitor_nodes` (option parse,
+/// the `ERTS_NODES_MON_OPT_*` bits) and `send_nodes_mon_msgs` (per-subscription
+/// emit, the `!opts` 2-tuple test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MonitorNodesOpts {
+    /// `ERTS_NODES_MON_OPT_INFO_MAP`. Set => flat-map Info `#{...}`; clear (with
+    /// some other bit set) => legacy proplist Info `[{...}, ...]`. A subscription
+    /// with `info_map` set but no other bit still emits a 3-tuple with an empty
+    /// map `#{}` -- OTP's `!opts` test treats `INFO_MAP` as non-zero.
+    pub info_map: bool,
+    /// `ERTS_NODES_MON_OPT_CONN_ID` (`connection_id => true`) -- include the
+    /// `connection_id` association.
+    pub conn_id: bool,
+    /// One of `ERTS_NODES_MON_OPT_TYPE_*` (`node_type => visible|hidden|all`) --
+    /// include the `node_type` association.
+    pub node_type: bool,
+    /// `ERTS_NODES_MON_OPT_DOWN_REASON` (`nodedown_reason => true`) -- include
+    /// `{nodedown_reason, Reason}` on nodedown only.
+    pub reason: bool,
+}
+
+impl MonitorNodesOpts {
+    /// The bare `monitor_nodes(true)` / `monitor_nodes(true, [])` subscription:
+    /// the whole opts bitmask is zero, so the message is the 2-tuple
+    /// `{nodeup|nodedown, Node}` with no Info.
+    pub const BARE: Self = Self {
+        info_map: false,
+        conn_id: false,
+        node_type: false,
+        reason: false,
+    };
+
+    /// True when the whole opts bitmask is zero -- OTP's `!opts` test that
+    /// selects the bare 2-tuple `{nodeup|nodedown, Node}` shape.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (`if (!opts)`).
+    pub fn is_bare(&self) -> bool {
+        !self.info_map && !self.conn_id && !self.node_type && !self.reason
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ProcessFlags
 // ---------------------------------------------------------------------------
 
@@ -471,28 +547,34 @@ pub struct ProcessFlags {
     ///
     /// OTP source: `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes`
     /// arm and `erts/emulator/beam/erl_process.h::MONITOR_NODES`.
-    pub monitor_nodes_count: u32,
-
-    /// Subset of `monitor_nodes_count` that subscribed via the tuple form
-    /// (`process_flag({monitor_nodes, MapOpts}, true)`). Each such
-    /// subscription wants the 3-tuple `{nodeup, Node, InfoList}` shape
-    /// rather than the bare 2-tuple `{nodeup, Node}`.
+    /// The live `net_kernel:monitor_nodes/{1,2}` subscriptions held by this
+    /// process, as an ordered multiset of option sets.
     ///
-    /// `global` and `global_group` both subscribe via the tuple form
-    /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`) and
-    /// reject the bare 2-tuple as "unexpected" -- so without honouring
-    /// this distinction, their cross-node-name-registry sync silently
-    /// never fired.
+    /// OTP tracks each `monitor_nodes(true, Opts)` call as an independent
+    /// nodes-monitor and emits ONE message per live subscription on each
+    /// nodeup/nodedown (`erts/emulator/beam/dist.c::send_nodes_mon_msgs`). This
+    /// replaces the earlier aggregate-counter model, which could not represent a
+    /// process holding two subscriptions with *different* option maps: the
+    /// counters knew "1 conn_id, 1 node_type" but not whether that was one
+    /// subscription wanting both keys or two subscriptions wanting one key each.
+    /// OTP delivers two distinct Info shapes in the latter case (verified
+    /// differentially against OTP 29.0.1, ADR 0008).
     ///
-    /// The drain (`DreamNode::drain_pending_nodeups`) emits
-    /// `with_info_count` 3-tuple messages and `count - with_info_count`
-    /// 2-tuple messages per nodeup event. The split is per-subscription,
-    /// matching OTP's "one message per net_kernel:monitor_nodes call"
-    /// model.
+    /// Subscribe (`true`) pushes; unsubscribe (`false`) removes the first
+    /// matching entry. The vec is empty for the overwhelming common case (no
+    /// `monitor_nodes` subscription), so the per-process cost is one empty `Vec`.
+    /// Order is subscription order, which OTP preserves in its per-process
+    /// monitor list and which the nodeup/nodedown fan-out replays.
     ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` and
-    /// `erts/emulator/beam/bif.c::process_flag_2` (the tuple-form arm).
-    pub monitor_nodes_with_info_count: u32,
+    /// `process_flag(monitor_nodes, _)` returns the PRIOR subscription count as
+    /// an integer (load-bearing for `net_kernel:monitor_nodes/1`'s
+    /// `is_integer(N)` guard); that count is `self.monitor_nodes.len()`.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c::erts_monitor_nodes`
+    /// (per-subscription tree) + `send_nodes_mon_msgs` (per-subscription emit);
+    /// `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes` arm
+    /// (prior-count return).
+    pub monitor_nodes: Vec<MonitorNodesOpts>,
 
     /// Per-process trace flags set by `erlang:trace/3`.
     ///
@@ -512,91 +594,6 @@ pub struct ProcessFlags {
     ///
     /// OTP source: `erl_process.h::ErtsTracer` on the process PCB.
     pub tracer: Option<ErlPid>,
-
-    /// Subset of `monitor_nodes_with_info_count` that asked for
-    /// `nodedown_reason` in the InfoList. Each such subscription gets
-    /// `{nodedown_reason, Reason}` included in the `{nodedown, Node, Info}`
-    /// 3-tuple Info proplist; others get an Info list without it.
-    ///
-    /// The BIF entry path (`process_flag({monitor_nodes, MapOpts}, true)`)
-    /// does not yet parse MapOpts payloads, so this counter is only
-    /// incremented by the in-Rust subscribe helper used by
-    /// `DreamNode::monitor_nodes` (today's test surface). Once the BIF
-    /// learns to parse `nodedown_reason => true` from MapOpts, it bumps
-    /// this counter alongside `monitor_nodes_with_info_count`.
-    ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
-    /// (the `nodedown_reason` option arm of `make_monitor_node_msg/2`).
-    pub monitor_nodes_with_reason_count: u32,
-
-    /// Subset of `monitor_nodes_with_info_count` that subscribed via the
-    /// MAP option form (`net_kernel:monitor_nodes(true, #{connection_id =>
-    /// true, ...})`) rather than the legacy LIST form
-    /// (`monitor_nodes(true, [connection_id, ...])`).
-    ///
-    /// OTP normalises both forms into a single `MapOpts` map before calling
-    /// `process_flag({monitor_nodes, MapOpts}, Flag)`; the LIST form is
-    /// distinguished by a `list => true` key the emulator injects
-    /// (`net_kernel.erl::monitor_nodes/2`). The emulator then sets
-    /// `ERTS_NODES_MON_OPT_INFO_MAP` for map subscribers and emits a
-    /// **flat-map** Info term (e.g. `#{connection_id => CId}`) instead of the
-    /// legacy proplist (e.g. `[{connection_id, CId}]`)
-    /// (`dist.c::send_nodes_mon_msgs`). Which keys the Info carries depends on
-    /// the requested options (`monitor_nodes_with_conn_id_count` /
-    /// `monitor_nodes_with_node_type_count`), not on the map-vs-list shape.
-    ///
-    /// This distinction is load-bearing: OTP 29's `global_name_server`
-    /// subscribes with the MAP form and its nodeup `handle_info` clauses
-    /// match `{nodeup, Node, #{connection_id := CId}}`
-    /// (`global.erl:1433`). A proplist Info matches NONE of those clauses,
-    /// so global logs the message as unexpected and its cross-node name
-    /// registry never converges. Tracking the map-form subset lets the
-    /// drain emit the map shape these subscribers require.
-    ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
-    /// (the `MapOpts` normalisation + the `list => true` marker);
-    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
-    /// (`ERTS_NODES_MON_OPT_INFO_MAP`); `lib/kernel/src/global.erl:1433`.
-    pub monitor_nodes_with_map_info_count: u32,
-
-    /// Subset of `monitor_nodes_with_info_count` that requested a `node_type`
-    /// option (`net_kernel:monitor_nodes(true, #{node_type => visible|hidden|
-    /// all})` or the LIST form `{node_type, _}`).
-    ///
-    /// OTP only includes the `node_type` association in the `Info` term when
-    /// the subscriber explicitly passed a `node_type` option. Quoting
-    /// `net_kernel`'s docs: "If no `node_type => NodeType` association is
-    /// included in the `Options` map, the caller will subscribe for status
-    /// change messages for visible nodes only, but _no_ `node_type => visible`
-    /// association will be included in the `Info` map." The emulator implements
-    /// this by including the `am_node_type` key only when
-    /// `opts & (ERTS_NODES_MON_OPT_TYPE_VISIBLE | ERTS_NODES_MON_OPT_TYPE_HIDDEN)`
-    /// is set (`dist.c::send_nodes_mon_msgs` lines 7021-7026 / 7041-7047).
-    ///
-    /// Tracking this subset lets the fan-out include the `node_type` key only
-    /// for subscribers that asked, instead of unconditionally (the prior
-    /// behaviour, which diverged from C BEAM for the common
-    /// `#{connection_id => true}` subscription).
-    ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
-    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
-    /// (`ERTS_NODES_MON_OPT_TYPE_VISIBLE` / `ERTS_NODES_MON_OPT_TYPE_HIDDEN`).
-    pub monitor_nodes_with_node_type_count: u32,
-
-    /// Subset of `monitor_nodes_with_info_count` that requested the
-    /// `connection_id` option (`net_kernel:monitor_nodes(true,
-    /// #{connection_id => true})` or the LIST form `connection_id`).
-    ///
-    /// OTP only includes the `connection_id` association in the `Info` term
-    /// when the subscriber set `connection_id => true`
-    /// (`ERTS_NODES_MON_OPT_CONN_ID`, `dist.c::send_nodes_mon_msgs` lines
-    /// 7005-7020 / 7058-7074). A subscriber that passed only `node_type => all`
-    /// must NOT receive a `connection_id` key.
-    ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
-    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
-    /// (`ERTS_NODES_MON_OPT_CONN_ID`).
-    pub monitor_nodes_with_conn_id_count: u32,
 
     /// `process_flag(error_handler, Module)` -- the module to call when an
     /// undefined function is invoked on this process.
@@ -994,12 +991,7 @@ impl Default for ProcessFlags {
             priority: ProcessPriority::Normal,
             async_dist: false,
             sensitive: false,
-            monitor_nodes_count: 0,
-            monitor_nodes_with_info_count: 0,
-            monitor_nodes_with_reason_count: 0,
-            monitor_nodes_with_map_info_count: 0,
-            monitor_nodes_with_node_type_count: 0,
-            monitor_nodes_with_conn_id_count: 0,
+            monitor_nodes: Vec::new(),
             trace_flags: 0,
             tracer: None,
             error_handler: None,
@@ -1016,6 +1008,36 @@ impl Default for ProcessFlags {
             msgq_mon_high: false,
             msgq_mon_low: false,
         }
+    }
+}
+
+impl ProcessFlags {
+    /// Record a new `net_kernel:monitor_nodes(true, Opts)` subscription and
+    /// return the PRIOR subscription count (the value `process_flag` reports).
+    ///
+    /// OTP appends a nodes-monitor per call; the prior count is what the
+    /// `am_monitor_nodes` arm of `process_flag_2` returns as an integer
+    /// (`net_kernel:monitor_nodes/1` guards on `is_integer(N)`).
+    pub fn monitor_nodes_subscribe(&mut self, opts: MonitorNodesOpts) -> usize {
+        let prev = self.monitor_nodes.len();
+        self.monitor_nodes.push(opts);
+        prev
+    }
+
+    /// Cancel one `net_kernel:monitor_nodes(false, Opts)` subscription and
+    /// return the PRIOR subscription count.
+    ///
+    /// Removes the FIRST entry matching `opts` (subscription order). OTP keys
+    /// the per-process nodes-monitor by the normalised option bitmask, so a
+    /// `false` removes a subscription with the *same* options; a `false` whose
+    /// options match no live subscription is a no-op on the set but still
+    /// returns the prior count (matching OTP's `old_value` read).
+    pub fn monitor_nodes_unsubscribe(&mut self, opts: MonitorNodesOpts) -> usize {
+        let prev = self.monitor_nodes.len();
+        if let Some(idx) = self.monitor_nodes.iter().position(|o| *o == opts) {
+            self.monitor_nodes.remove(idx);
+        }
+        prev
     }
 }
 

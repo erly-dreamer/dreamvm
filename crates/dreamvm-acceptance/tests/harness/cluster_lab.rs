@@ -693,6 +693,53 @@ impl ClusterLab {
             ProbeOutcome::Unreachable
         }
     }
+
+    /// Like [`Self::global_converge`] but returns `(outcome, diagnostic)` where
+    /// `diagnostic` is the probe's stderr (the `global divergent: ...` line for a
+    /// divergent round, or the connect error for an unreachable one), and the
+    /// transient probe node uses `probe_name`. The concurrent-churn gate gives
+    /// each worker a DISTINCT `probe_name`: several hidden nodes sharing one node
+    /// name would collide on the dist nodename and tear each other's connections
+    /// down (correct dist behaviour, but not the churn this gate means to test).
+    pub fn global_converge_diag(
+        &self,
+        n1: &str,
+        n2: &str,
+        global_name: &str,
+        probe_name: &str,
+        timeout_ms: u64,
+    ) -> (ProbeOutcome, String) {
+        let out = match Command::new(&self.bin)
+            .arg("cluster")
+            .arg("global-converge")
+            .arg(n1)
+            .arg(n2)
+            .arg("--name")
+            .arg(probe_name)
+            .arg("--cookie")
+            .arg(COOKIE)
+            .arg("--epmd-address")
+            .arg(&self.epmd_addr)
+            .arg("--timeout-ms")
+            .arg(timeout_ms.to_string())
+            .arg("--global-name")
+            .arg(global_name)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return (ProbeOutcome::Unreachable, format!("spawn failed: {e}")),
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let outcome = if stdout.contains("converged") {
+            ProbeOutcome::Converged
+        } else if stdout.contains("divergent") {
+            ProbeOutcome::Divergent
+        } else {
+            ProbeOutcome::Unreachable
+        };
+        (outcome, stderr)
+    }
 }
 
 /// The outcome of one [`ClusterLab::global_converge`] round.
