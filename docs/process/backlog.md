@@ -1350,14 +1350,16 @@ Items the design deliberately does NOT own (kept here):
 ### `:public_key` surface
 
 - **`public_key` encode-direction residuals (2026-06-19).** `der_encode/2`,
-  `pem_encode/1`, `pem_entry_encode/2`, and `sign/3,4` now land byte-exact vs
+  `pem_encode/1`, `pem_entry_encode/2,3`, and `sign/3,4` now land byte-exact vs
   OTP 29.0.1 for RSA/EC private + public keys and SPKI (see
-  `dreamvm-bif-crypto`). DEFERRED, each raising honest `notsup`/`badarg`:
-  (a) `pem_entry_encode/3` (encrypted PEM -- needs the cipher+KDF envelope);
-  (b) EC-public-key SPKI encode; (c) `'Certificate'`/`'OTPCertificate'`
-  re-encode -- the decode side lossily renders validity times + extension
-  values, so a byte-exact round-trip is impossible without a non-lossy cert
-  decoder first. Promote per consumer.
+  `dreamvm-bif-crypto`). EC-public-key SPKI encode is byte-exact for the three
+  NIST prime curves P-256/P-384/P-521 (differential goldens vs OTP 29.0.1 --
+  `ec_spki_encode_p{256,384,521}_byte_exact_otp`); a non-`namedCurve` ECParam or
+  unmodelled key type raises honest `notsup`. The remaining DEFERRED residual,
+  raising honest `notsup`/`badarg`: `'Certificate'`/`'OTPCertificate'` re-encode
+  -- the decode side lossily renders validity times + extension values, so a
+  byte-exact round-trip is impossible without a non-lossy cert decoder first.
+  Promote per consumer.
 - **`public_key:pkix_path_validation/3` leaf -- residual non-standard
   cert algorithms.** The `crypto:verify/{5,6}` leaf is now correct for
   RSA + ECDSA cert signatures (any digest x any wired curve; the

@@ -843,8 +843,13 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   concrete public-key record into the SPKI envelope -- both RSA
   (`{'RSAPublicKey', N, E}` -> {rsaEncryption, NULL} AlgorithmIdentifier) and EC
   (`{#'ECPoint'{point=Point}, {namedCurve, OID}}` -> {id-ecPublicKey, namedCurve}
-  AlgorithmIdentifier, the uncompressed point as the BIT STRING). For other
-  types it delegates to `der_encode/2`. Byte-exact vs OTP 29.0.1.
+  AlgorithmIdentifier, the uncompressed point as the BIT STRING). The EC path is
+  curve-generic -- it threads the `{namedCurve, OID}` tuple straight into the
+  AlgorithmIdentifier -- and is differential-pinned byte-for-byte vs OTP 29.0.1
+  for the three NIST prime curves **P-256 / P-384 / P-521** (OIDs
+  `{1,2,840,10045,3,1,7}` / `{1,3,132,0,34}` / `{1,3,132,0,35}`). A non-`namedCurve`
+  ECParam (explicit-params or an unmodelled key type) raises honest `notsup`. For
+  other types it delegates to `der_encode/2`. Byte-exact vs OTP 29.0.1.
   OTP reference: `public_key:pem_entry_encode/2`.
 
 - **`public_key:pem_entry_encode/3`**: `pem_entry_encode(Asn1Type, Entity,
@@ -984,6 +989,13 @@ the `:public_key` surface:
   OTP, and `/1 =/= /2` like OTP. Uses a committed RSA SPKI DER generated against
   OTP 29.0.1; failing-first proven by collapsing the two arities through one
   decoder.)
+- `ec_spki_encode_p256_byte_exact_otp` / `_p384_` / `_p521_`
+  (differential: EC-public-key SPKI encode -- `pem_entry_encode/2`, the raw-record
+  `der_encode/2` round-trip, and `pem_encode/1` -- byte-for-byte vs OTP 29.0.1 for
+  P-256/P-384/P-521. Goldens (point + namedCurve OID + SPKI DER + PEM) captured on
+  the mise-pinned OTP via `public_key:pem_entry_encode('SubjectPublicKeyInfo',
+  {#'ECPoint'{point=Pub}, {namedCurve, OID}})`; failing-first proven by forcing the
+  EC arm to `notsup`, the pre-implementation state.)
 
 Test fixtures generated in-process via `rcgen` (PKCS#8 ECDSA key, self-signed cert)
 and `rsa::RsaPrivateKey::new` (RSA-2048 key pair), plus one committed RSA

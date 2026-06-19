@@ -5187,6 +5187,141 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         assert_eq!(bytes_to_hex(b), EC_FIXTURE_SPKI_PEM_HEX);
     }
 
+    // ========================================================================
+    // EC-public SPKI encode -- P-256/P-384/P-521 differential goldens.
+    //
+    // The fixture-key tests above pin P-256 only. These pin all three NIST
+    // prime curves byte-for-byte against OTP 29.0.1, covering the residual (b)
+    // in the `public_key` encode-direction backlog entry (EC-public-key SPKI
+    // encode). The encoder is curve-generic -- it threads the `{namedCurve, OID}`
+    // tuple straight into the AlgorithmIdentifier and emits the raw uncompressed
+    // EC point as the subjectPublicKey BIT STRING -- so these confirm P-384's
+    // 5-byte OID encoding (`06052b81040022`) and P-521's larger point/length
+    // bytes land exactly like OTP.
+    //
+    // Provenance: each (point, OID, SPKI DER, PEM) quad was produced on the
+    // mise-pinned OTP 29.0.1 (`mise exec erlang -- escript`) via
+    //   Priv   = public_key:generate_key({namedCurve, NamedCurveOID}),
+    //   Entity = {#'ECPoint'{point = Pub}, {namedCurve, OID}},
+    //   {_, Der, not_encrypted} =
+    //     public_key:pem_entry_encode('SubjectPublicKeyInfo', Entity),
+    //   Pem = public_key:pem_encode([{'SubjectPublicKeyInfo', Der, not_encrypted}]).
+    // OTP's `der_encode('SubjectPublicKeyInfo', RawRec)` round-trips Der exactly
+    // (verified `ReEnc =:= Der` on the OTP side for all three curves), so the
+    // raw-record round-trip below is a true byte-for-byte OTP equivalence.
+    // ========================================================================
+
+    /// OTP 29.0.1 EC-public-key SPKI golden: the uncompressed point, the
+    /// namedCurve OID arcs, the SPKI DER, and the wrapped PEM, for one curve.
+    struct EcSpkiGolden {
+        oid_arcs: &'static [i64],
+        point_hex: &'static str,
+        spki_der_hex: &'static str,
+        pem_hex: &'static str,
+    }
+
+    const EC_SPKI_GOLDEN_P256: EcSpkiGolden = EcSpkiGolden {
+        oid_arcs: &[1, 2, 840, 10045, 3, 1, 7],
+        point_hex: "04fa8fda73acb57912404989e5be92a77048acce9bcd49a80df8d0e8045432d2df968261e7f45c923ec19e8eb1b3f0884653d6ad22fe6bd7c6d5f7549aa999d377",
+        spki_der_hex: "3059301306072a8648ce3d020106082a8648ce3d03010703420004fa8fda73acb57912404989e5be92a77048acce9bcd49a80df8d0e8045432d2df968261e7f45c923ec19e8eb1b3f0884653d6ad22fe6bd7c6d5f7549aa999d377",
+        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741452b6f2f616336793165524a4153596e6c76704b6e634569737a70764e0a5361674e2b4e446f4246517930742b57676d486e39467953507347656a72477a3849684755396174497635723138625639315361715a6e5464773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
+    };
+
+    const EC_SPKI_GOLDEN_P384: EcSpkiGolden = EcSpkiGolden {
+        oid_arcs: &[1, 3, 132, 0, 34],
+        point_hex: "0471b2f5ef820b96a06002c478aeed6ea3e74f5b6bdd40ef5f4987b5b8b1a24dd38ed51b8190bde269ef4b89d185c5a049b850f4098471581d756e6f7f44bdba3a6131669b15e79955eb5f063cddd36ef161a6cb67b09cbd578d2a928ea5ac0c19",
+        spki_der_hex: "3076301006072a8648ce3d020106052b810400220362000471b2f5ef820b96a06002c478aeed6ea3e74f5b6bdd40ef5f4987b5b8b1a24dd38ed51b8190bde269ef4b89d185c5a049b850f4098471581d756e6f7f44bdba3a6131669b15e79955eb5f063cddd36ef161a6cb67b09cbd578d2a928ea5ac0c19",
+        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d485977454159484b6f5a497a6a3043415159464b344545414349445967414563624c313734494c6c71426741735234727531756f2b645057327664514f39660a53596531754c476954644f4f315275426b4c33696165394c696447467861424a754644304359527857423131626d392f524c32364f6d45785a70735635356c560a36313847504e3354627646687073746e734a7939563430716b6f366c7241775a0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
+    };
+
+    const EC_SPKI_GOLDEN_P521: EcSpkiGolden = EcSpkiGolden {
+        oid_arcs: &[1, 3, 132, 0, 35],
+        point_hex: "04007f823ad10fc4f841319c0f29e24127a91b449cb0e2de390e65c2e5c4b6fbe5f895971aee323ba5383f7b253712181e1590484f9d5c318d1d57f9fbe023b59b8ec500755d2296f0a13773150e7d745481d1b9e2471aecc4b287b3a00143fc4d8d1cd4fed43c0e4640e7c0853973e4931074e34fa93b43f314886ab6d7f04c4081ae2c08",
+        spki_der_hex: "30819b301006072a8648ce3d020106052b810400230381860004007f823ad10fc4f841319c0f29e24127a91b449cb0e2de390e65c2e5c4b6fbe5f895971aee323ba5383f7b253712181e1590484f9d5c318d1d57f9fbe023b59b8ec500755d2296f0a13773150e7d745481d1b9e2471aecc4b287b3a00143fc4d8d1cd4fed43c0e4640e7c0853973e4931074e34fa93b43f314886ab6d7f04c4081ae2c08",
+        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d4947624d42414742797147534d343941674547425375424241416a41344747414151416634493630512f452b4545786e413870346b456e715274456e4c44690a336a6b4f5a634c6c784c6237356669566c7872754d6a756c4f4439374a546353474234566b4568506e5677786a5231582b667667493757626a735541645630690a6c7643684e334d56446e31305649485275654a4847757a45736f657a6f4146442f45324e484e542b3144774f526b446e77495535632b53544548546a54366b370a512f4d5569477132312f424d514947754c41673d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
+    };
+
+    /// Build the EC public-key entity `{{'ECPoint', <<Point>>}, {namedCurve,
+    /// OID}}` from a golden's raw point and OID arcs -- the concrete record
+    /// shape `pem_entry_encode('SubjectPublicKeyInfo', _)` accepts.
+    fn ec_pub_entity_from_golden(g: &EcSpkiGolden) -> Term {
+        let oid = Term::tuple(g.oid_arcs.iter().map(|&a| Term::int(a)).collect());
+        let named_curve = Term::tuple(vec![t_atom("namedCurve"), oid]);
+        let point = Term::binary(hex_to_bytes(g.point_hex));
+        let ec_point = Term::tuple(vec![t_atom("ECPoint"), point]);
+        Term::tuple(vec![ec_point, named_curve])
+    }
+
+    /// Assert all three encode legs (`pem_entry_encode/2`, the raw-record
+    /// `der_encode/2` round-trip, and `pem_encode/1`) match the OTP golden
+    /// byte-for-byte for one curve.
+    fn assert_ec_spki_golden(g: &EcSpkiGolden) {
+        let entity = ec_pub_entity_from_golden(g);
+
+        // pem_entry_encode/2 -> {'SubjectPublicKeyInfo', SpkiDer, not_encrypted}.
+        let entry =
+            bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity.clone()).unwrap();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("entry not a tuple")
+        };
+        assert!(
+            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+        );
+        let ReprView::Binary(spki_der) = ef[1].view() else {
+            panic!("der not binary")
+        };
+        assert_eq!(
+            bytes_to_hex(spki_der),
+            g.spki_der_hex,
+            "EC SPKI DER must match OTP byte-for-byte"
+        );
+
+        // der_decode -> raw SPKI record -> der_encode must reproduce the DER.
+        let raw = bif_der_decode_2_inner(
+            t_atom("SubjectPublicKeyInfo"),
+            Term::binary(hex_to_bytes(g.spki_der_hex)),
+        )
+        .unwrap();
+        let reenc = bif_der_encode_2_inner(t_atom("SubjectPublicKeyInfo"), raw).unwrap();
+        let ReprView::Binary(reenc_b) = reenc.view() else {
+            panic!("reenc not binary")
+        };
+        assert_eq!(
+            bytes_to_hex(reenc_b),
+            g.spki_der_hex,
+            "raw EC SPKI der_encode must round-trip OTP"
+        );
+
+        // pem_encode/1 over the entry -> the exact OTP PEM framing.
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let ReprView::Binary(pem_b) = pem.view() else {
+            panic!("pem not binary")
+        };
+        assert_eq!(
+            bytes_to_hex(pem_b),
+            g.pem_hex,
+            "EC SPKI PEM must match OTP byte-for-byte"
+        );
+    }
+
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-256.
+    #[test]
+    fn ec_spki_encode_p256_byte_exact_otp() {
+        assert_ec_spki_golden(&EC_SPKI_GOLDEN_P256);
+    }
+
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-384.
+    #[test]
+    fn ec_spki_encode_p384_byte_exact_otp() {
+        assert_ec_spki_golden(&EC_SPKI_GOLDEN_P384);
+    }
+
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-521.
+    #[test]
+    fn ec_spki_encode_p521_byte_exact_otp() {
+        assert_ec_spki_golden(&EC_SPKI_GOLDEN_P521);
+    }
+
     /// (#2) `pem_entry_encode/3` legacy DEK-Info AES-256-CBC + `pem_encode/1`
     /// produces the exact `Proc-Type/DEK-Info` PEM OTP emits.
     /// Red-before-green: `pem_entry_encode/3` previously raised `notsup`.
