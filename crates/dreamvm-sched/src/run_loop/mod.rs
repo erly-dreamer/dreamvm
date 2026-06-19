@@ -944,34 +944,62 @@ impl Scheduler {
             0,
         );
 
-        // Scheduler wall-time accumulation (task #120).
+        // Scheduler wall-time accumulation (`scheduler_wall_time`).
         //
-        // When measurement is enabled (`wall_time_enabled`), accumulate the
-        // elapsed slot time into both `total_us` and `active_us`. DREAM's single
-        // scheduler is always "active" when a slot fires (the pool only dequeues
-        // when a process is runnable; idle time = no slot at all). This mirrors
-        // OTP's `sched_wall_time_change(esdp, 1 /* working */)` / `... 0`
-        // bracket around each process context-switch.
+        // When measurement is enabled, the dispatch slot span (`slot_elapsed`,
+        // the `Dispatcher::run` call) is the scheduler's *active* (busy) time
+        // for this slot -- the per-scheduler `ActiveTime` of
+        // `statistics(scheduler_wall_time)`. We charge it both to this
+        // scheduler's per-id active accumulator (the real multi-scheduler
+        // `[{Id, Active, Total}]` shape) and to the global `active_us` mirror
+        // that the single-scheduler `statistics(scheduler_wall_time)` interp
+        // handler reads. `TotalTime` is wall-clock-since-enable, computed at
+        // gather time from the shared epoch (NOT summed here), so utilisation =
+        // Active/Total reflects the scheduler's busy fraction of wall time
+        // rather than the always-1.0 active==total of summed slot spans.
         //
-        // OTP source: `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
-        {
+        // Disabled is one `Relaxed` bool load with no further work (OTP's
+        // zero-cost-when-disabled contract). This mirrors OTP's
+        // `sched_wall_time_change(esdp, 1 /* working */)` bracket around each
+        // process context-switch.
+        //
+        // OTP source: `erts/emulator/beam/erl_process.c` (`sched_wall_time`).
+        if dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries) {
             use std::sync::atomic::Ordering;
-            if self
-                .env
+            let elapsed_us = slot_elapsed.as_micros() as u64;
+            dreamvm_bif_erlang::scheduler_wall_time::record_active(
+                &self.env.vm_registries,
+                self.id.get(),
+                elapsed_us,
+            );
+            // Global mirrors for the single-scheduler `statistics(scheduler_
+            // wall_time)` interp handler: `active_us` is the summed busy time,
+            // `total_us` is refreshed to wall-since-enable so the handler reads
+            // an honest `Active <= Total` pair (the handler cannot compute the
+            // epoch delta itself -- it lives in `dreamvm-interp`, which does not
+            // own the scheduler clock). Updated at slot end so `total_us` is at
+            // most one slot stale.
+            //
+            // The summed `active_us` is the right value at the shipped N=1
+            // default (one scheduler, active <= wall). At N>1 the summed busy
+            // time across concurrently-running schedulers could exceed wall, so
+            // we clamp to `total_us` to keep the single-line handler's
+            // `Active <= Total` invariant; the faithful per-scheduler triples
+            // come from `scheduler_wall_time::statistics_result` (the
+            // multi-scheduler accessor) instead.
+            let total_us = dreamvm_bif_erlang::scheduler_wall_time::total_us_since_enable(
+                &self.env.vm_registries,
+            );
+            let prev_active = self.env.vm_registries.active_us.load(Ordering::Relaxed);
+            let new_active = prev_active.saturating_add(elapsed_us).min(total_us);
+            self.env
                 .vm_registries
-                .wall_time_enabled
-                .load(Ordering::Relaxed)
-            {
-                let elapsed_us = slot_elapsed.as_micros() as u64;
-                self.env
-                    .vm_registries
-                    .total_us
-                    .fetch_add(elapsed_us, Ordering::Relaxed);
-                self.env
-                    .vm_registries
-                    .active_us
-                    .fetch_add(elapsed_us, Ordering::Relaxed);
-            }
+                .active_us
+                .store(new_active, Ordering::Relaxed);
+            self.env
+                .vm_registries
+                .total_us
+                .store(total_us, Ordering::Relaxed);
         }
 
         // system_monitor({long_schedule, N}) hook.

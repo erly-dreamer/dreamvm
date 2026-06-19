@@ -2327,13 +2327,15 @@ pub fn bif_erts_internal_await_sched_wall_time_modifications(
 /// returns the *previous* enable state.  The underlying NIF
 /// `erts_internal:scheduler_wall_time/1` sets per-scheduler accumulator mode.
 ///
-/// DREAM stub: DREAM has no per-scheduler wall-time accumulators.  Both enable
-/// and disable are noops.  Returns `false` (previous state = "not enabled"),
-/// which is always correct since DREAM never enables wall-time accumulators.
+/// DREAM now has real per-scheduler wall-time accumulators
+/// (`crate::scheduler_wall_time`), so this drives the same enable flag as the
+/// direct `erlang:system_flag(scheduler_wall_time, _)` C BIF and returns the
+/// previous boolean. DREAM uses a simple VM-global enable rather than OTP's
+/// per-process refcount (single-tenant: no adversarial second enabler), so the
+/// `kernel_refc` round-trip collapses to "last writer wins."
 ///
-/// Classification: STUB -- callers (kernel_refc, runtime_tools:scheduler) use
-/// the return value to decide whether to publish a wall-time snapshot; `false`
-/// is the safe answer for a VM without wall-time tracking.
+/// `Enable` must be a boolean atom; anything else is `badarg` (matching the C
+/// BIF's argument validation).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:745`
 /// (`system_flag_scheduler_wall_time/1` calls `kernel_refc:scheduler_wall_time/1`);
@@ -2344,9 +2346,21 @@ pub fn bif_erts_internal_await_sched_wall_time_modifications(
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_system_flag_scheduler_wall_time(_enable: Term) -> Result<Term, Exception> {
-    // Previous state: wall-time was not enabled (DREAM has no accumulators).
-    Ok(atom_false())
+pub fn bif_erts_internal_system_flag_scheduler_wall_time(enable: Term) -> Result<Term, Exception> {
+    let enable = match enable.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let prev = crate::scheduler_wall_time::set_enabled(enable);
+    Ok(if prev {
+        atom_named("true")
+    } else {
+        atom_false()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3976,28 +3990,50 @@ mod tests {
         );
     }
 
-    // ---- system_flag_scheduler_wall_time/1 (stub) ----
+    // ---- system_flag_scheduler_wall_time/1 ----
 
-    /// system_flag_scheduler_wall_time returns false for both enable and disable.
-    ///
-    /// DREAM never enables wall-time accumulators; the previous state is always
-    /// false regardless of the argument.
+    // Toggles the shared VM-fallback enable flag; serialise so the two
+    // transitions in this test do not interleave with the scheduler_wall_time
+    // module's own flag tests in the same binary.
+    static ERTS_SWT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// system_flag_scheduler_wall_time returns the previous enable state and
+    /// drives the real accounting flag.
     #[test]
-    fn system_flag_scheduler_wall_time_returns_false() {
+    fn system_flag_scheduler_wall_time_returns_prior_state() {
+        let _g = ERTS_SWT_GUARD.lock().unwrap();
+        // Disable first so the enabling transition's prior is deterministic.
+        let _ = bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false()).unwrap();
         let r_enable =
             bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_true()).unwrap();
         assert_eq!(
             r_enable,
             atom_false(),
-            "system_flag_scheduler_wall_time(true) must return false (previous state)"
+            "enabling returns the prior (disabled) state"
         );
         let r_disable =
             bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false()).unwrap();
         assert_eq!(
             r_disable,
-            atom_false(),
-            "system_flag_scheduler_wall_time(false) must return false (previous state)"
+            atom_true(),
+            "disabling returns the prior (enabled) state"
         );
+    }
+
+    /// A non-boolean argument is badarg (matches the C BIF's validation).
+    #[test]
+    fn system_flag_scheduler_wall_time_rejects_non_boolean() {
+        let _g = ERTS_SWT_GUARD.lock().unwrap();
+        assert!(
+            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_named("maybe")).is_err(),
+            "non-boolean atom must be badarg"
+        );
+        assert!(
+            bif_erts_internal_system_flag_scheduler_wall_time_inner(Term::int(1)).is_err(),
+            "integer must be badarg"
+        );
+        // Leave disabled for sibling tests.
+        let _ = bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false());
     }
 
     // ---- get_internal_state_blocked/1 (honest-error) ----

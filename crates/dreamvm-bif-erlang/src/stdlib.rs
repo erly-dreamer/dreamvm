@@ -1410,6 +1410,47 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                 }
 
                 // ----------------------------------------------------------
+                // scheduler_wall_time -- per-scheduler busy-time vs wall-time.
+                //
+                // OTP: `system_flag(scheduler_wall_time, Boolean)` enables /
+                // disables per-scheduler wall-time accounting and returns the
+                // previous boolean. In OTP this routes through pure Erlang
+                // (`erlang.erl` -> `erts_internal:system_flag_scheduler_wall_time/1`
+                // -> `kernel_refc:scheduler_wall_time/1`) which refcounts the
+                // enablement per enabling-process; the underlying per-scheduler
+                // records live in `erl_process.c`.
+                //
+                // DREAM accounts per-scheduler busy microseconds at the slot
+                // boundary (see `crate::scheduler_wall_time`); the flag +
+                // accumulators live on the per-VM `VmRegistries`. The scheduler
+                // slot loop reads the flag (one `Relaxed` load) and only
+                // accumulates when enabled, so the disabled default is zero-cost.
+                // DREAM uses a simple VM-global enable (last writer wins) rather
+                // than OTP's per-process refcount: single-tenant, no adversarial
+                // second enabler to refcount against (the same simplification as
+                // `microstate_accounting`).
+                //
+                // Read back via `erlang:statistics(scheduler_wall_time)`.
+                //
+                // OTP reference: erts/preloaded/src/erlang.erl::system_flag/2
+                // (`scheduler_wall_time` clause); erts_internal.erl::
+                // system_flag_scheduler_wall_time/1; erl_process.c (records).
+                // ----------------------------------------------------------
+                "scheduler_wall_time" => {
+                    // Value must be a boolean atom; anything else is badarg.
+                    let enable = match value.view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(Exception::badarg_no_interner()),
+                        },
+                        _ => return Err(Exception::badarg_no_interner()),
+                    };
+                    let prev = crate::scheduler_wall_time::set_enabled(enable);
+                    Ok(bool_term(prev))
+                }
+
+                // ----------------------------------------------------------
                 // Legacy error_logger sink.
                 // ----------------------------------------------------------
                 "error_logger" => {
@@ -7054,6 +7095,47 @@ mod phase4_iter_tests {
             r.is_err(),
             "integer microstate_accounting value must be badarg"
         );
+    }
+
+    // -- scheduler_wall_time --
+
+    // Both scheduler_wall_time stdlib tests toggle the shared VM-fallback
+    // enable flag, so they serialise on a local guard to avoid interleaving
+    // each other's transitions.
+    static SWT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn system_flag_scheduler_wall_time_returns_prior_bool() {
+        let _g = SWT_GUARD.lock().unwrap();
+        // Disable first; prior is some boolean atom.
+        let prior = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false")).unwrap();
+        assert!(
+            matches!(prior.view(), ReprView::Atom(_)),
+            "scheduler_wall_time prior must be a boolean atom, got {prior:?}"
+        );
+
+        // Enable: prior must be false (just set to false above).
+        let prior2 = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("true")).unwrap();
+        assert_eq!(prior2, atom("false"), "prior must be false after disable");
+
+        // Disable again: prior must be true (we just enabled).
+        let prior3 = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false")).unwrap();
+        assert_eq!(prior3, atom("true"), "prior must be true after enable");
+    }
+
+    #[test]
+    fn system_flag_scheduler_wall_time_rejects_non_boolean() {
+        let _g = SWT_GUARD.lock().unwrap();
+        assert!(
+            bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("maybe")).is_err(),
+            "non-boolean atom value must be badarg"
+        );
+        assert!(
+            bif_system_flag_2_inner(atom("scheduler_wall_time"), Term::int(1)).is_err(),
+            "integer value must be badarg"
+        );
+        // Leave the flag disabled for sibling tests.
+        let _ = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false"));
     }
 
     // -- unknown flag --

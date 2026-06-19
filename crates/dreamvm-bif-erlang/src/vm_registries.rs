@@ -150,6 +150,26 @@ pub struct VmRegistries {
     /// idle-spin time) since measurement was enabled.
     pub total_us: AtomicU64,
 
+    /// Per-scheduler-id accumulated *active* (busy) microseconds since
+    /// `scheduler_wall_time` was last enabled, keyed by `SchedulerId` (`1..=N`).
+    ///
+    /// A scheduler flushes its busy slot span here at slot end while
+    /// `wall_time_enabled` is set (one lock acquisition per slot, only when
+    /// enabled). Read by `statistics(scheduler_wall_time)` (via
+    /// [`crate::scheduler_wall_time::statistics_result`]) to build the
+    /// `[{Id, Active, Total}]` list; cleared on the enabling transition so
+    /// gathers report deltas from enable. Mirrors `msacc_counters`.
+    pub sched_wall_active_us: std::sync::Mutex<HashMap<u32, u64>>,
+
+    /// The `Instant` at which `scheduler_wall_time` was enabled, or `None` when
+    /// it has never been enabled.
+    ///
+    /// `TotalTime` (the wall clock every scheduler shares) is `elapsed()` on
+    /// this epoch at gather time. `None` is the never-enabled sentinel that
+    /// makes `statistics(scheduler_wall_time)` return `undefined` (OTP's
+    /// disabled default). Re-stamped on each enabling transition.
+    pub sched_wall_enabled_at: std::sync::Mutex<Option<std::time::Instant>>,
+
     // -----------------------------------------------------------------------
     // Trace fast-path counters (task #106 / session isolation)
     // -----------------------------------------------------------------------
@@ -256,6 +276,8 @@ impl VmRegistries {
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
+            sched_wall_active_us: std::sync::Mutex::new(HashMap::new()),
+            sched_wall_enabled_at: std::sync::Mutex::new(None),
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
