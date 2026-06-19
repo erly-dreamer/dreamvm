@@ -707,7 +707,12 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   reusing the same down-code/escape rule. Do the erly side first per
   `docs/stewardship/erly-boundary.md`. Data is correct on both paths;
   only the output byte-encoding differs. Low frequency (non-ASCII
-  console output); not a boot/usability blocker.
+  console output); not a boot/usability blocker. **Scope note:** this is
+  not limited to `~ts`/`~tp` -- it affects ALL rendered output with
+  codepoints/bytes >127, including `~p`/`~w` of a binary or string that
+  the printable heuristic shows in string form (e.g.
+  `io:format("~p",[<<16#DEADBEEF:32>>])` prints the 4 bytes UTF-8-encoded
+  vs OTP's latin1). The single sink-encoding fix covers all of them.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
