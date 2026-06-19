@@ -426,13 +426,14 @@ pub enum PacketMode {
 pub struct SoftOpts {
     /// `{mode, binary | list}` (and the bare `binary` / `list` aliases).
     /// `true` == binary. Default binary for `gen_tcp` (`inet:translate` adds
-    /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). Honoured on the
-    /// active-mode reader path (mirrored to `SocketInner::binary_mode`): `list`
-    /// delivers the payload of `{tcp, S, Data}` as an Erlang string of byte
-    /// integers, matching OTP and required by `ssh`'s line-mode version-exchange
-    /// banner read. (The passive `recv` path still returns a binary regardless;
-    /// no current consumer exercises passive list-mode, and ssh's banner read is
-    /// active.)
+    /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). Honoured on both
+    /// the active-mode reader path (mirrored to `SocketInner::binary_mode`) and
+    /// the passive `recv` path: `list` delivers the payload -- of `{tcp, S, Data}`
+    /// in active mode, of `{ok, Data}` from `gen_tcp:recv` in passive mode -- as
+    /// an Erlang string of byte integers (raw and line/length framings alike),
+    /// matching OTP and required by `ssh`'s line-mode version-exchange banner
+    /// read. OTP delivers list-mode bytes identically for active and passive recv
+    /// (`inet_drv.c` builds a list payload when `INET_MODE_LIST` is set).
     ///
     /// OTP: `prim_inet:type_opt_1(mode)` enum (`prim_inet.erl:1765`).
     pub binary_mode: bool,
@@ -1005,8 +1006,9 @@ fn drain_active_frames(
 
 /// Build an Erlang string term (proper list of byte integers) from raw bytes,
 /// the payload shape a passive `recv` returns under `{mode, list}`. Used by the
-/// active-mode reader to honour `{mode, list}` for raw and length/line framings.
-fn bytes_to_charlist(bytes: &[u8]) -> Term {
+/// active-mode reader and the passive `recv` path to honour `{mode, list}` for
+/// raw and length/line framings.
+pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     let mut list = Term::nil();
     for &b in bytes.iter().rev() {
         list = Term::cons(Term::int(b as i64), list);

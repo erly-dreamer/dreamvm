@@ -60,12 +60,13 @@ use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::http_parser::{HttpParsed, HttpUri};
 use crate::resource::{
-    FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState, listener_accept,
-    listener_close, socket_close, socket_get_keepalive, socket_get_linger, socket_get_nodelay,
-    socket_get_recbuf, socket_get_reuseaddr, socket_get_sndbuf, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
-    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_recbuf,
-    socket_set_reuseaddr, socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
+    FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
+    bytes_to_charlist, listener_accept, listener_close, socket_close, socket_get_keepalive,
+    socket_get_linger, socket_get_nodelay, socket_get_recbuf, socket_get_reuseaddr,
+    socket_get_sndbuf, socket_local_addr, socket_peer_addr, socket_recv, socket_recv_framed,
+    socket_recv_http, socket_send, socket_set_keepalive, socket_set_linger, socket_set_nodelay,
+    socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf, socket_shutdown,
+    spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1485,8 +1486,14 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let (inner_arc, packet) = socket_res
-        .with_value(|ss| (ss.clone_inner(), ss.soft_opts().packet))
+    let (inner_arc, packet, binary_mode) = socket_res
+        .with_value(|ss| {
+            (
+                ss.clone_inner(),
+                ss.soft_opts().packet,
+                ss.soft_opts().binary_mode,
+            )
+        })
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
 
@@ -1500,11 +1507,15 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
     // peer sends data instead of wedging the scheduler thread.
     //
-    // NB: the passive `recv` path always returns a binary, independent of the
-    // socket's `{mode, list}` flag. The list-mode flip honours `{mode, list}`
-    // on the *active* delivery path (the reader); the passive list-mode return
-    // shape is a separate, narrowly-scoped gap (no current consumer reads
-    // passive list-mode -- ssh's banner read is active). See the SoftOpts and
+    // The passive `recv` return honours the socket's `{mode, binary | list}`
+    // exactly like the active reader: a binary in binary mode, an Erlang string
+    // (list of byte integers) in list mode. The framed payload (line/packet) is
+    // delivered in the same shape. `{packet, http*}` is unaffected -- the http
+    // string fields already follow the http/http_bin field type. OTP delivers
+    // list-mode bytes the same for active and passive recv: `tcp_deliver` ->
+    // `tcp_reply_data` -> `inet_async_data` (the passive reply leg) all build a
+    // list payload when `desc->mode == INET_MODE_LIST`
+    // (`erts/emulator/drivers/common/inet_drv.c`). See the SoftOpts and
     // active-reader docs in `resource.rs`.
     trap_io(async move {
         // {packet, http*} returns a parsed tuple, not raw bytes.
@@ -1519,10 +1530,21 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
             None => socket_recv(&inner_arc, length).await,
         };
         match result {
-            Ok(data) => ok_tuple(Term::binary(data)),
+            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
+}
+
+/// Wrap the received bytes in the shape the socket's `{mode, _}` flag dictates:
+/// a binary in binary mode, an Erlang string (list of byte integers) in list
+/// mode -- the same convention the active-mode reader uses (`bytes_to_charlist`).
+fn recv_payload_term(data: Vec<u8>, binary_mode: bool) -> Term {
+    if binary_mode {
+        Term::binary(data)
+    } else {
+        bytes_to_charlist(&data)
+    }
 }
 
 /// `gen_tcp:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
@@ -1556,8 +1578,14 @@ pub fn bif_recv_3(
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let (inner_arc, packet) = socket_res
-        .with_value(|ss| (ss.clone_inner(), ss.soft_opts().packet))
+    let (inner_arc, packet, binary_mode) = socket_res
+        .with_value(|ss| {
+            (
+                ss.clone_inner(),
+                ss.soft_opts().packet,
+                ss.soft_opts().binary_mode,
+            )
+        })
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
 
@@ -1567,17 +1595,22 @@ pub fn bif_recv_3(
     }
 
     // K1: trap (timeout applied inside the driver future). The recv future
-    // yields the inner `{ok, _}` payload term: a binary for raw / length-prefix
-    // / line modes (passive recv always returns a binary; see the note in
-    // recv/2), or a parsed `http_*` tuple for `{packet, http*}`.
+    // yields the inner `{ok, _}` payload term: under the socket's `{mode, _}` a
+    // binary (binary mode) or an Erlang string of byte integers (list mode) for
+    // raw / length-prefix / line modes -- honoured exactly like recv/2 and the
+    // active reader -- or a parsed `http_*` tuple for `{packet, http*}`.
     trap_io(async move {
         let recv = async {
             match frame_mode {
                 Some(FrameMode::Http { binary }) => socket_recv_http(&inner_arc)
                     .await
                     .map(|parsed| http_parsed_to_term(&parsed, binary)),
-                Some(fm) => socket_recv_framed(&inner_arc, fm).await.map(Term::binary),
-                None => socket_recv(&inner_arc, length).await.map(Term::binary),
+                Some(fm) => socket_recv_framed(&inner_arc, fm)
+                    .await
+                    .map(|data| recv_payload_term(data, binary_mode)),
+                None => socket_recv(&inner_arc, length)
+                    .await
+                    .map(|data| recv_payload_term(data, binary_mode)),
             }
         };
         let result = match timeout_ms {
@@ -3413,6 +3446,9 @@ mod tests {
         // 4. Accept the connection on this thread.
         let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
+        // Binary mode: this round-trip asserts a binary recv payload (the OTP
+        // gen_tcp default is list, which delivers a charlist).
+        set_binary_mode(&server_rref_t);
 
         // 5. Send "hello" from client to server.
         let send_result =
@@ -3760,6 +3796,15 @@ mod tests {
         assert!(is_ok_atom(&r), "setopts packet must return ok, got {r:?}");
     }
 
+    /// Switch a socket to `binary` mode (== `{mode, binary}`) via `setopts/2`.
+    /// Tests that assert a binary recv payload use this because the OTP gen_tcp
+    /// default is list mode, under which passive recv returns a charlist.
+    fn set_binary_mode(sock: &Term) {
+        let r = bif_setopts_2_inner(sock.clone(), list(vec![atom_term("binary")]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts binary must return ok, got {r:?}");
+    }
+
     fn expect_error_atom(t: Term) -> String {
         match t.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -3782,6 +3827,7 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
         let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
         set_packet(&server, atom_term("line"));
 
         t_send_2(client.clone(), binary(b"hello\nworld\n")).expect("send must not raise");
@@ -3803,6 +3849,7 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
         let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
         set_packet(&server, int(2));
 
         // Two framed packets: len=2 "AB", then len=3 "xyz".
@@ -4211,6 +4258,7 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
         let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
         // Default is raw; assert recv(N) reads exactly N and ignores newlines.
         t_send_2(client.clone(), binary(b"ab\ncd")).expect("send must not raise");
 
@@ -4475,6 +4523,7 @@ mod tests {
 
         let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
+        set_binary_mode(&server_rref_t); // assert a binary recv payload
 
         // Send "world" from client.
         let send_result =
@@ -4510,6 +4559,7 @@ mod tests {
         let client_rref_t = raw_connect_and_register(port);
         let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
+        set_binary_mode(&server_rref_t); // assert a binary recv payload
 
         // ["hel", [108], <<"o">>] -> "hello": nested list + binary + integer.
         let iolist = list(vec![
@@ -4765,6 +4815,7 @@ mod tests {
         let client_rref_t = raw_connect_and_register(port);
         let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
+        set_binary_mode(&server_rref_t); // assert a binary recv payload
 
         // Send several distinct writes from the client. They may coalesce in
         // the kernel buffer; recv(_, 0) must return all of them in one shot.
@@ -6697,6 +6748,7 @@ mod tests {
         // Accept the server side.
         let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
         let server_rref = rref_term(&accept_result);
+        set_binary_mode(&server_rref); // assert a binary recv payload
 
         // Set exit_on_close = false before reading, so EOF does not close the write half.
         let opt = Term::tuple(vec![atom_term("exit_on_close"), atom_term("false")]);
@@ -7251,13 +7303,14 @@ mod tests {
         let _ = bif_close_1_inner(lrref);
     }
 
-    /// `gen_tcp:recv/2` returns `{ok, Binary}` -- the second element is a binary.
-    /// The passive `recv` path always returns a binary, independent of the
-    /// socket's `{mode, _}` (the list-mode flip honours `list` on the active
-    /// delivery path only; see the note in `bif_recv_2`), so a default-mode
-    /// listener is sufficient here.
+    /// `gen_tcp:recv/2` returns `{ok, Binary}` in BINARY mode -- the second
+    /// element is a binary. The listener is opened with `binary` (== `{mode,
+    /// binary}`) because the OTP `gen_tcp` default is list mode, under which
+    /// passive recv now returns a charlist (see
+    /// `passive_recv_list_mode_returns_charlist`). This pins the binary-mode arm
+    /// so the common case (cowboy/ranch/Bandit all pass `binary`) never regresses.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}`.
+    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}` (binary mode).
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `recv/2` ->
     ///   `prim_inet:recv(S, 0, infinity) -> {ok, Data}`.
     #[test]
@@ -7265,7 +7318,8 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
 
-        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listen_result = bif_listen_2_inner(int(0), list(vec![atom_term("binary")]))
+            .expect("listen must succeed");
         let lrref = rref_term(&listen_result);
         let port =
             expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
@@ -7296,6 +7350,175 @@ mod tests {
         let _ = bif_close_1_inner(client_rref);
         let _ = bif_close_1_inner(server_rref);
         let _ = bif_close_1_inner(lrref);
+    }
+
+    /// Decode a proper Erlang string (list of byte integers) Term to bytes,
+    /// panicking if any element is not an integer or the list is improper. The
+    /// shape `gen_tcp:recv` returns under `{mode, list}`.
+    fn charlist_to_bytes(t: &Term) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut cursor = t.clone();
+        loop {
+            match cursor.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, tail) => {
+                    let ReprView::Int(b) = h.view() else {
+                        panic!("charlist element must be a byte integer, got {h:?}");
+                    };
+                    bytes.push(b as u8);
+                    cursor = tail.clone();
+                }
+                other => panic!("not a proper charlist, got {other:?}"),
+            }
+        }
+        bytes
+    }
+
+    /// Open a listener with `listen_opts`, accept a loopback connection,
+    /// optionally apply `server_setopts` on the accepted socket (the accepted
+    /// descriptor inherits only `{mode, _}` from the listener -- `{packet, _}` is
+    /// per-socket, set after accept, exactly as ranch/cowboy do), have the peer
+    /// send `bytes`, then drive a passive `gen_tcp:recv(S, 0)` to completion and
+    /// return the inner payload Term (the second element of `{ok, _}`).
+    ///
+    /// Deterministic with no timing sleep: the peer sends BEFORE the recv, and
+    /// the off-slot `trap_io` fallback `block_on`s the recv future, so the read
+    /// resolves the instant the loopback kernel buffer carries the bytes.
+    fn passive_recv_payload(listen_opts: Term, server_setopts: Option<Term>, bytes: &[u8]) -> Term {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), listen_opts).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        if let Some(opts) = server_setopts {
+            let so = bif_setopts_2_inner(server.clone(), opts).expect("setopts must not raise");
+            assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
+        }
+
+        t_send_2(client.clone(), binary(bytes)).expect("send");
+
+        let result = t_recv_2(server.clone(), int(0)).expect("recv/2 must not raise");
+        let payload = match result.view() {
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok") =>
+            {
+                elems[1].clone()
+            }
+            _ => panic!("gen_tcp:recv/2 must return {{ok, _}}, got {result:?}"),
+        };
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+        payload
+    }
+
+    /// Passive `gen_tcp:recv(S, 0)` honours the socket's `{mode, list}` exactly
+    /// like the active reader: the received bytes come back as an Erlang string
+    /// (list of byte integers), NOT a binary. Before the fix the passive path
+    /// always returned a binary regardless of mode, so this failed.
+    ///
+    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list}`):
+    ///   `gen_tcp:recv(S, 0) -> {ok, "Hello"}` (== `{ok, [72,101,108,108,111]}`).
+    /// OTP source: `erts/preloaded/src/prim_inet.erl` `recv0` ->
+    ///   `tcp_reply_data` -> `inet_async_data` builds a list payload when
+    ///   `desc->mode == INET_MODE_LIST`
+    ///   (`erts/emulator/drivers/common/inet_drv.c`), the same path active and
+    ///   passive recv share.
+    #[test]
+    fn passive_recv_list_mode_returns_charlist() {
+        // `{mode, list}` is the gen_tcp default, but pin it explicitly so the
+        // contract is legible and survives a default change.
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("mode"),
+            atom_term("list"),
+        ])]);
+        let payload = passive_recv_payload(opts, None, b"Hello");
+        assert!(
+            matches!(payload.view(), ReprView::Cons(_, _)),
+            "passive recv in list mode must return a charlist, got {payload:?}"
+        );
+        assert_eq!(
+            charlist_to_bytes(&payload),
+            b"Hello",
+            "list-mode passive recv must carry the sent bytes as byte integers"
+        );
+    }
+
+    /// Passive `gen_tcp:recv(S, 0)` in binary mode (`{mode, binary}` / `binary`)
+    /// still returns a binary -- the common case (cowboy/ranch/Bandit). Guards
+    /// against the list-mode fix regressing the binary path.
+    ///
+    /// OTP 29.0.1 probe (loopback, `{active,false},binary`):
+    ///   `gen_tcp:recv(S, 0) -> {ok, <<"Hello">>}`.
+    #[test]
+    fn passive_recv_binary_mode_returns_binary() {
+        let opts = list(vec![atom_term("binary")]);
+        let payload = passive_recv_payload(opts, None, b"Hello");
+        match payload.view() {
+            ReprView::Binary(b) => assert_eq!(b.to_vec(), b"Hello"),
+            other => panic!("passive recv in binary mode must return a binary, got {other:?}"),
+        }
+    }
+
+    /// A framed passive recv honours `{mode, list}` too: the FRAMED payload (the
+    /// `{packet, line}` line, delimiter included) comes back as a charlist, not a
+    /// binary. `recv(S, 0)` is the only valid length in framed mode.
+    ///
+    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list},{packet,line}`,
+    /// peer sends `<<"hello\nworld\n">>`):
+    ///   `gen_tcp:recv(S, 0) -> {ok, "hello\n"}`.
+    #[test]
+    fn passive_recv_line_list_mode_returns_charlist_frame() {
+        let listen_opts = list(vec![Term::tuple(vec![
+            atom_term("mode"),
+            atom_term("list"),
+        ])]);
+        // {packet, _} is per-socket: set on the accepted descriptor (the listener
+        // only propagates {mode, _}), mirroring ranch/cowboy's accept flow.
+        let server_setopts = list(vec![Term::tuple(vec![
+            atom_term("packet"),
+            atom_term("line"),
+        ])]);
+        let payload = passive_recv_payload(listen_opts, Some(server_setopts), b"hello\nworld\n");
+        assert!(
+            matches!(payload.view(), ReprView::Cons(_, _)),
+            "framed passive recv in list mode must return a charlist, got {payload:?}"
+        );
+        assert_eq!(
+            charlist_to_bytes(&payload),
+            b"hello\n",
+            "list-mode framed passive recv must carry the first line as byte integers"
+        );
+    }
+
+    /// A framed passive recv with `{packet, 2}` + `{mode, list}`: the 2-byte
+    /// length prefix is stripped and the payload returned as a charlist.
+    ///
+    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list},{packet,2}`,
+    /// peer sends `<<0,3,"abc">>`): `gen_tcp:recv(S, 0) -> {ok, "abc"}`.
+    #[test]
+    fn passive_recv_packet2_list_mode_returns_charlist_frame() {
+        let listen_opts = list(vec![Term::tuple(vec![
+            atom_term("mode"),
+            atom_term("list"),
+        ])]);
+        let server_setopts = list(vec![Term::tuple(vec![atom_term("packet"), int(2)])]);
+        let payload =
+            passive_recv_payload(listen_opts, Some(server_setopts), &[0, 3, b'a', b'b', b'c']);
+        assert!(
+            matches!(payload.view(), ReprView::Cons(_, _)),
+            "packet,2 passive recv in list mode must return a charlist, got {payload:?}"
+        );
+        assert_eq!(
+            charlist_to_bytes(&payload),
+            b"abc",
+            "list-mode packet,2 passive recv must strip the prefix and carry the frame"
+        );
     }
 
     /// Regression for the OTP-correct `gen_tcp` default mode on the active
