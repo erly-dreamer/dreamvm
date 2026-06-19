@@ -882,9 +882,49 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   `select_algorithm`/`verify_algorithm`, the `mlkem768x25519` / strict-kex /
   ext-info offer) or a missing kex primitive -- NOT a binary-decode bug. Regression
   guard committed: `ssh_kexinit_decode` fixture + `dreamvm-interp` test (proves
-  the decode, run via the scheduler path the live client uses). Next lane:
-  reproduce the actual client crash via a standing OTP-daemon escript handshake
-  and trace the post-decode negotiation. **SEPARATE defect found en route (NOT
+  the decode, run via the scheduler path the live client uses).
+  **ROOT-CAUSED 2026-06-19 (hermetic DREAM-client -> OTP-daemon loopback, mise
+  OTP 29.0.1): the blocker is NEITHER mlkem NOR negotiation NOR any crypto/decode
+  gap -- it is a SCHEDULER / SOCKET-DELIVERY TIMING RACE in
+  `dreamvm-sched`/`dreamvm-resources` (NOT crypto, NOT ssh-config).** Evidence:
+  (1) **mlkem hypothesis REFUTED.** DREAM's `crypto:supports()` returns
+  `kems => []`, so OTP's `ssh_transport:select_crypto_supported/1` PRUNES
+  `mlkem768x25519-sha256` (it requires `{kems,mlkem768}`) from DREAM's *own*
+  offer -- DREAM never offers it. The negotiated kex is `curve25519-sha256`
+  (verified on the wire), which DREAM fully backs via
+  `crypto:generate_key(ecdh,x25519)` + `compute_key(ecdh,_,_,x25519)`
+  (x25519-dalek, byte-identical to OTP). ML-KEM-768 (FIPS 203) is NOT needed for
+  DREAM<->OTP and should NOT be implemented for this lane.
+  (2) **All crypto primitives the curve25519 path uses verified byte-identical to
+  OTP on DREAM:** `generate_key(ecdh,x25519)`, `compute_key`, `hash(sha256)`,
+  `bytes_to_integer`, `mac(hmac,sha256)`, `hash_equals`, and the
+  `crypto_init`/`crypto_update` + `crypto_one_time` aes_256_ctr roundtrip
+  (cipher output matches OTP exactly; `crypto_init` returns an opaque non-`Ref`
+  handle but the context works).
+  (3) **The failure is timing-dependent, not deterministic.** A plain
+  DREAM-client->OTP-daemon `ssh:connect` deterministically `{error,timeout}`s OR
+  raises `error:badarg` ("Bad packet: Couldn't decrypt", state
+  `{kexinit,client,init}`, ssh_connection_handler.erl:1278 -- the OUTER
+  decrypt/unpack catch, BEFORE decode). But ANY perturbation that keeps the
+  scheduler hot makes it COMPLETE the full handshake `{ok,_}` (KEXINIT/ECDH_INIT
+  30 / ECDH_REPLY 31 / NEWKEYS 21 / encrypted auth+channel all flow): inserting a
+  re-chunking TCP MITM proxy = always `{ok,_}`; adding a raw debug-logger handler
+  = `{ok,_}`; a busy background `erlang:yield` loop = mixed `{ok}`/`timeout`/
+  `badarg` across runs. So the bytes are CORRECT (MITM relays them unchanged and
+  it works); the bug is WHEN/HOW the buffered socket bytes reach the ssh handler
+  process relative to its `{active,once}` re-arm. The active-mode reader
+  (`dreamvm-bif-inet::resource::spawn_socket_reader`) pushes `SocketMessage`s onto
+  an mpsc channel from a tokio reactor thread; the scheduler drains them at slot
+  boundaries (`socket_delivery::drain_where` in `dreamvm-sched`); the
+  `active`-credit gating (one credit per packet) is correct, so the suspect is the
+  wakeup/park interaction between the reactor push and a parked scheduler/handler
+  (`park_for_io` 10ms notify-select) -- a buffered read landing while the handler
+  is parked in `receive {tcp,S,_}` and the scheduler has gone idle, or two reads
+  coalescing across the active-once boundary. **NEXT LANE OWNER = dreamvm-sched +
+  dreamvm-resources (socket-delivery wakeup), NOT crypto/ssh.** Reproduction
+  recipe (escripts) in the investigation notes; the fix needs a deterministic
+  notify on the reactor-push->scheduler-drain seam (mirror the dist-inbox /
+  cross-sched poke). **SEPARATE defect found en route (NOT
   the ssh blocker, file it):** the single-process `Vm::call` path
   (`call_function`/`call_function_with_policy`) never seeds `process.module_table`,
   so applying a CROSS-MODULE closure (e.g. any `lists:foldr/foldl/map(F, ..)`
