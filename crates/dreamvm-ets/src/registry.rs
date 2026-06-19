@@ -593,23 +593,22 @@ impl EtsRegistry {
         };
 
         let t = arc.read().unwrap();
-        // Pre-scan: collect keys + reject if any already present. Done under
-        // the same read lock that subsequently insert_one acquires under its
-        // own write lock; at v0.5 single-scheduler that's atomic-enough (a
+        // Pre-scan: reject only if any key already exists IN THE TABLE. Done
+        // under the same read lock that subsequently insert_one acquires under
+        // its own write lock; at v0.5 single-scheduler that's atomic-enough (a
         // multi-scheduler design will need a single write-lock pass).
-        let mut keys = Vec::with_capacity(objs.len());
+        //
+        // OTP does NOT reject in-batch duplicate keys: `ets_insert_new_2_list_
+        // has_member` (erl_db.c) only calls `db_member` against the table for
+        // each key, never against the rest of the batch. So `insert_new` over a
+        // batch with internally-duplicated keys returns `true` and inserts them
+        // with the table's own collision semantics (set/ordered_set last-wins,
+        // bag/duplicate_bag per-object). Verified against OTP 29.0.1.
         for obj in &objs {
             let key = t.extract_key(obj)?.clone();
             if t.member(&key) {
                 return Ok(false);
             }
-            // A duplicate within the input batch also blocks the whole
-            // insertion (OTP behaviour: `ets:insert_new` rejects internally
-            // duplicated keys too).
-            if keys.contains(&key) {
-                return Ok(false);
-            }
-            keys.push(key);
         }
         for obj in objs {
             t.insert_one(obj)?;
@@ -1445,12 +1444,19 @@ impl EtsRegistry {
 
         // If a default is supplied and the key is missing, insert the default
         // before attempting the update.  OTP does this for the /4 form.
-        // Source: ets_update_counter_4 (line 1715): inserts default then calls
-        // do_update_counter.
+        // Source: ets_update_counter_4 -> do_update_counter ->
+        // db_lookup_dbterm_hash (erl_db_hash.c): when the key is absent the
+        // default object is inserted with `htop[keypos] = key`, i.e. OTP
+        // OVERRIDES the default object's key element with the lookup Key. The
+        // default tuple's own key-element value is irrelevant. If the default
+        // tuple is shorter than keypos (cannot hold the key) it is badarg.
+        // Verified against OTP 29.0.1:
+        //   ets:update_counter(T, k, {2,1}, {other,0}) -> 1, tab=[{k,1}]
         if let Some(default) = &default_obj
             && !t.member(&key)
         {
-            t.insert_one(default.clone())?;
+            let keyed_default = default_with_key(default, key.clone(), t.options.keypos)?;
+            t.insert_one(keyed_default)?;
         }
 
         let (ops, returns_list) = parse_counter_ops(upop, keypos)?;
@@ -2596,6 +2602,27 @@ fn build_dollar_underscore_spec(pattern: &Term) -> Term {
 ///
 /// OTP source: `erl_db.c::do_update_element` -- the input normalisation that
 /// wraps a single tuple in a cons-list before iteration (line ~1390).
+/// Build the default object that `ets:update_counter/4` inserts when the key
+/// is absent, mirroring OTP's `db_lookup_dbterm_hash` (`erl_db_hash.c`):
+/// `htop[keypos] = key`. The default tuple's own key element is overwritten
+/// with the lookup `key`, so callers may pass any placeholder there. If the
+/// default is not a tuple, or is shorter than `keypos` (cannot hold the key),
+/// the operation is `badarg`.
+///
+/// OTP source: `erl_db_hash.c::db_lookup_dbterm_hash` (the `obj != THE_NON_VALUE`
+/// branch copies the default and assigns the key element to the lookup Key).
+fn default_with_key(default: &Term, key: Term, keypos: usize) -> Result<Term, EtsError> {
+    let ReprView::Tuple(elems) = default.view() else {
+        return Err(EtsError::BadArg);
+    };
+    if keypos == 0 || keypos > elems.len() {
+        return Err(EtsError::BadArg);
+    }
+    let mut new_elems: Vec<Term> = elems.to_vec();
+    new_elems[keypos - 1] = key;
+    Ok(Term::tuple(new_elems))
+}
+
 fn parse_pos_val_list(pos_val: &Term) -> Result<Vec<(usize, Term)>, EtsError> {
     let list = if matches!(pos_val.view(), ReprView::Tuple(_)) {
         vec![pos_val.clone()]

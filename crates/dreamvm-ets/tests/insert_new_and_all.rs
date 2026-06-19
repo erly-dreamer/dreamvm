@@ -129,7 +129,13 @@ fn insert_new_rejects_existing_key_and_inserts_nothing() {
 }
 
 #[test]
-fn insert_new_rejects_internal_duplicate_in_batch() {
+fn insert_new_accepts_internal_duplicate_in_batch_last_wins() {
+    // OTP does NOT reject in-batch duplicate keys. `ets_insert_new_2_list_
+    // has_member` (erl_db.c) checks each key against the TABLE only, never
+    // against the rest of the batch. So `insert_new([{7,70},{7,77}])` on a
+    // fresh set table returns `true` and stores `{7,77}` (set last-wins).
+    // Verified against OTP 29.0.1:
+    //   ets:insert_new(S, [{7,70},{7,77}]) -> true, tab=[{7,77}]
     let owner = make_pid(1);
     let mut reg = EtsRegistry::new();
     let id = reg
@@ -144,7 +150,6 @@ fn insert_new_rejects_internal_duplicate_in_batch() {
         .unwrap();
     let tid = id.to_term();
 
-    // Two objects in the same batch share the same key. OTP rejects this.
     let inserted = reg
         .insert_new(
             &tid,
@@ -152,12 +157,111 @@ fn insert_new_rejects_internal_duplicate_in_batch() {
             list_of(vec![tuple2(int(7), int(70)), tuple2(int(7), int(77))]),
         )
         .unwrap();
-    assert!(!inserted, "must reject an internally-duplicated batch");
-    let by_7 = reg.lookup(&tid, &owner, int(7)).unwrap();
     assert!(
-        matches!(by_7.view(), ReprView::Nil),
-        "nothing inserted on rejection"
+        inserted,
+        "OTP returns true for an internally-duplicated batch (table has no key 7)"
     );
+
+    let by_7 = reg.lookup(&tid, &owner, int(7)).unwrap();
+    let elems = list_to_vec(&by_7);
+    assert_eq!(elems.len(), 1, "set keeps exactly one object for key 7");
+    match elems[0].view() {
+        ReprView::Tuple(t) => match t[1].view() {
+            ReprView::Int(n) => assert_eq!(n, 77, "set last-wins: {{7,77}} stored, not {{7,70}}"),
+            other => panic!("value: {other:?}"),
+        },
+        other => panic!("expected tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn insert_new_internal_duplicate_in_batch_blocked_only_by_table_membership() {
+    // The batch-internal duplicate key is NOT rejected; only a key already in
+    // the table rejects. After {a,1} exists, `insert_new([{b,_},{b,_}])` (b not
+    // in table) returns true.
+    //
+    // OTP 29.0.1:
+    //   ets:insert(S, {a,1}),
+    //   true = ets:insert_new(S, [{b,2},{b,3}]),  %% b absent -> ok, last wins
+    //   [{a,1},{b,3}] = lists:sort(ets:tab2list(S)).
+    let owner = make_pid(1);
+    let mut reg = EtsRegistry::new();
+    let id = reg
+        .new_table(
+            atom_term("t3b"),
+            TableOptions {
+                table_type: TableType::Set,
+                ..TableOptions::default()
+            },
+            owner.clone(),
+        )
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple2(atom_term("a"), int(1)))
+        .unwrap();
+
+    let inserted = reg
+        .insert_new(
+            &tid,
+            &owner,
+            list_of(vec![
+                tuple2(atom_term("b"), int(2)),
+                tuple2(atom_term("b"), int(3)),
+            ]),
+        )
+        .unwrap();
+    assert!(
+        inserted,
+        "fresh key b accepted despite in-batch duplication"
+    );
+
+    let by_b = list_to_vec(&reg.lookup(&tid, &owner, atom_term("b")).unwrap());
+    assert_eq!(by_b.len(), 1, "set keeps one object for b");
+    match by_b[0].view() {
+        ReprView::Tuple(t) => match t[1].view() {
+            ReprView::Int(n) => assert_eq!(n, 3, "set last-wins for b"),
+            other => panic!("value: {other:?}"),
+        },
+        other => panic!("expected tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn insert_new_bag_internal_duplicate_keys_keeps_distinct_objects() {
+    // bag: in-batch duplicate KEYS with distinct objects all inserted; return
+    // true (no key in table).
+    //
+    // OTP 29.0.1:
+    //   B = ets:new(b, [bag]),
+    //   true = ets:insert_new(B, [{x,1},{x,2}]),
+    //   [{x,1},{x,2}] = ets:tab2list(B).
+    let owner = make_pid(1);
+    let mut reg = EtsRegistry::new();
+    let id = reg
+        .new_table(
+            atom_term("bnew"),
+            TableOptions {
+                table_type: TableType::Bag,
+                ..TableOptions::default()
+            },
+            owner.clone(),
+        )
+        .unwrap();
+    let tid = id.to_term();
+
+    let inserted = reg
+        .insert_new(
+            &tid,
+            &owner,
+            list_of(vec![
+                tuple2(atom_term("x"), int(1)),
+                tuple2(atom_term("x"), int(2)),
+            ]),
+        )
+        .unwrap();
+    assert!(inserted, "bag accepts in-batch duplicate keys");
+    let by_x = list_to_vec(&reg.lookup(&tid, &owner, atom_term("x")).unwrap());
+    assert_eq!(by_x.len(), 2, "bag keeps both distinct objects for key x");
 }
 
 // ---------------------------------------------------------------------------

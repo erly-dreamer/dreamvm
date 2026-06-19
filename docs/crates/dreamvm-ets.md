@@ -98,9 +98,13 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   - `ets:new/2` -- table creation with full option parsing
     (`parse_table_options` is a public export for BIF dispatch callers).
   - `ets:insert/2` -- single tuple or list of tuples; returns `true`.
-  - `ets:insert_new/2` -- insert only if no key collides; returns `true`
-    on success, `false` if any key already present. OTP:
-    `erl_db.c::ets_insert_new_2`.
+  - `ets:insert_new/2` -- insert only if no key already exists *in the
+    table*; returns `true` on success, `false` if any key is already
+    present. Batch-internal duplicate keys are NOT rejected: OTP's
+    `ets_insert_new_2_list_has_member` checks each key against the table
+    only, never against the rest of the batch, so a batch with repeated
+    keys returns `true` and inserts them with the table's own collision
+    rule (set/ordered_set last-wins). OTP: `erl_db.c::ets_insert_new_2`.
   - `ets:all/0` -- list every visible table: the atom name for named
     tables, the tid otherwise. OTP: `erl_db.c::ets_all_0`.
   - `ets:whereis/1` -- resolve a named table to its tid, or `undefined`.

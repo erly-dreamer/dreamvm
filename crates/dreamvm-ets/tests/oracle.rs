@@ -2119,6 +2119,114 @@ fn oracle_update_counter_4_inserts_default_on_missing_key() {
 }
 
 #[test]
+fn oracle_update_counter_4_default_key_element_overridden_with_lookup_key() {
+    // OTP overrides the default object's key element with the lookup Key
+    // before inserting it. The default tuple's own key-element value is
+    // irrelevant -- it is replaced by `key` at `keypos`.
+    //
+    // OTP 29.0.1:
+    //   T = ets:new(t, [set]),
+    //   1 = ets:update_counter(T, k, {2, 1}, {other, 0}),
+    //   [{k, 1}] = ets:tab2list(T).   %% NOT {other, 1}
+    //
+    // Source: erl_db_hash.c::db_lookup_dbterm_hash -- `htop[keypos] = key`
+    // in the `obj != THE_NON_VALUE` (default-insert) branch.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+
+    // Default object has key element `other`, but we look up `k`.
+    let op = tuple(vec![int(2), int(1)]);
+    let default_obj = tuple(vec![atom_term("other"), int(0)]);
+    let result = reg
+        .update_counter(&tid, &owner, atom_term("k"), &op, Some(default_obj))
+        .unwrap();
+    assert_eq!(
+        result,
+        int(1),
+        "default inserted as {{k,0}} then incremented"
+    );
+
+    // The stored object is keyed by `k`, not `other`.
+    let by_k = reg.lookup(&tid, &owner, atom_term("k")).unwrap();
+    assert_eq!(
+        term_to_list_vec(&by_k),
+        vec![tuple(vec![atom_term("k"), int(1)])],
+        "key element overridden with lookup key"
+    );
+    let by_other = reg.lookup(&tid, &owner, atom_term("other")).unwrap();
+    assert!(
+        matches!(by_other.view(), ReprView::Nil),
+        "no object keyed by the default's own key element"
+    );
+}
+
+#[test]
+fn oracle_update_counter_4_default_with_custom_keypos_overridden() {
+    // Same override under a non-default keypos.
+    //
+    // OTP 29.0.1:
+    //   T = ets:new(t, [set, {keypos, 2}]),
+    //   1 = ets:update_counter(T, k, {3, 1}, {val, placeholder, 0}),
+    //   [{val, k, 1}] = ets:tab2list(T).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::Set,
+        access: AccessMode::Public,
+        keypos: 2,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+
+    let op = tuple(vec![int(3), int(1)]);
+    let default_obj = tuple(vec![atom_term("val"), atom_term("placeholder"), int(0)]);
+    let result = reg
+        .update_counter(&tid, &owner, atom_term("k"), &op, Some(default_obj))
+        .unwrap();
+    assert_eq!(result, int(1));
+
+    let by_k = reg.lookup(&tid, &owner, atom_term("k")).unwrap();
+    assert_eq!(
+        term_to_list_vec(&by_k),
+        vec![tuple(vec![atom_term("val"), atom_term("k"), int(1)])],
+        "keypos-2 key element overridden with lookup key"
+    );
+}
+
+#[test]
+fn oracle_update_counter_4_default_shorter_than_keypos_is_badarg() {
+    // A default tuple too short to hold the key at `keypos` is badarg, matching
+    // OTP's assertion that `arity >= keypos` for the default object.
+    //
+    // OTP 29.0.1:
+    //   T = ets:new(t, [set, {keypos, 2}]),
+    //   {error, badarg} = (catch ets:update_counter(T, k, {3,1}, {onlyone})).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::Set,
+        access: AccessMode::Public,
+        keypos: 2,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+
+    let op = tuple(vec![int(3), int(1)]);
+    let default_obj = tuple(vec![atom_term("onlyone")]);
+    let result = reg.update_counter(&tid, &owner, atom_term("k"), &op, Some(default_obj));
+    assert!(
+        result.is_err(),
+        "default tuple shorter than keypos must be badarg"
+    );
+}
+
+#[test]
 fn oracle_foldl_sums_values() {
     // OTP: 60 = ets:foldl(fun({_,V},Acc) -> Acc+V end, 0, T)
     //           after inserting {1,10},{2,20},{3,30}.
