@@ -257,10 +257,24 @@ fn rsa_opt_atoms() -> Vec<Term> {
 }
 
 fn kem_atoms() -> Vec<Term> {
-    // OTP 27+ adds the X25519/MLKEM hybrid KEM; not yet wired in
-    // `dreamvm-bif-ssl` or `rustls`. Empty list is the OTP convention for
-    // "category exists but no algorithms".
-    Vec::new()
+    // ML-KEM (FIPS 203 post-quantum KEM), backed by `crypto:generate_key(mlkem*,
+    // [])` + `crypto:encapsulate_key/2` + `crypto:decapsulate_key/3` in
+    // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.1 -- see the
+    // differential KAT in `tests/mlkem_kat.rs`). Matches the three atoms OTP
+    // advertises in `crypto:supports(kems)`: mlkem512, mlkem768, mlkem1024.
+    //
+    // The `mlkem768x25519` hybrid (ssh/TLS-1.3 PQ kex) is NOT advertised: the
+    // hybrid combiner (ML-KEM ss || x25519 ss) lives in the ssh/TLS handshake
+    // layer, not in `crypto:*`. The pure-KEM primitives advertised here are the
+    // building block; wiring the hybrid kex into DREAM's ssh/ssl is separate.
+    static A: OnceLock<Atom> = OnceLock::new();
+    static B: OnceLock<Atom> = OnceLock::new();
+    static C: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "mlkem512")),
+        Term::atom(cached_atom(&B, "mlkem768")),
+        Term::atom(cached_atom(&C, "mlkem1024")),
+    ]
 }
 
 /// `crypto:supports/0` -- the full proplist over all categories.

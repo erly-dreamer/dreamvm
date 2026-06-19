@@ -76,6 +76,9 @@ md4 = { workspace = true }
 rustls-pemfile = { workspace = true }
 x509-parser = { workspace = true }
 pkcs8 = { workspace = true }
+# ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
+# crypto:encapsulate_key/2, crypto:decapsulate_key/3.
+ml-kem = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
@@ -85,6 +88,9 @@ toml = { workspace = true }
 # #pk-1/#pk-2/#pk-3 test helpers: generate test certs and RSA keys in-process.
 rcgen = { workspace = true }
 sha2 = { workspace = true }
+# `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
+# the byte-exact encapsulation KAT; only ever used in tests.
+ml-kem = { workspace = true, features = ["hazmat"] }
 
 [lints]
 workspace = true

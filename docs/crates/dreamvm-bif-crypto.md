@@ -2,8 +2,8 @@
 
 Status: ready
 Milestone: v0.6 (extended surface: cipher, AEAD, public-key, supports,
-  generate_key, exor, pbkdf2, :public_key); v0.4 (A2) shipped the hash / MAC /
-  streaming-hash / CSPRNG base
+  generate_key, exor, pbkdf2, ML-KEM, :public_key); v0.4 (A2) shipped the hash /
+  MAC / streaming-hash / CSPRNG base
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -377,6 +377,56 @@ RFC signature byte-for-byte; Ed25519 is deterministic). Tests in
 No maintained workspace Rust backend; both raise `notsup` (loud). Promote when
 a consumer requires ed448 or a context-bearing Ed25519 mode.
 
+### ML-KEM (FIPS 203 post-quantum KEM)
+
+`crypto:generate_key(mlkem512|mlkem768|mlkem1024, [])`,
+`crypto:encapsulate_key/2` and `crypto:decapsulate_key/3`, backed by RustCrypto
+`ml-kem` 0.3 (pure-Rust, audited FIPS 203). ML-KEM is security-critical -- a
+hand-rolled KEM would be worse than an honest `notsup` -- so the implementation
+is a thin wiring layer (`src/mlkem.rs`) over the maintained crate, exactly like
+the ECDH/RSA wiring.
+
+**API + byte layout (OTP 29.0.1).** OTP emits the raw FIPS 203 byte encodings
+(no DER/PKCS#8 wrapper):
+
+| Variant     | ek (pub) | dk (priv, expanded) | ct   | ss |
+|-------------|----------|---------------------|------|----|
+| `mlkem512`  | 800      | 1632                | 768  | 32 |
+| `mlkem768`  | 1184     | 2400                | 1088 | 32 |
+| `mlkem1024` | 1568     | 3168                | 1568 | 32 |
+
+- `generate_key(mlkem*, [])` -> `{EncapKey, ExpandedDecapKey}`. `Params` is `[]`
+  (OTP's `generate_key(Type, [], PrivKey)` clause); keygen is randomized, so the
+  `PrivKeyIn` arg is ignored. The private key is the FIPS 203 *expanded* dk
+  (`dk_pke || ek || H(ek) || z`), the form OTP/OpenSSL put on the wire -- NOT the
+  64-byte seed. RustCrypto deprecated the expanded encoding in favour of seeds;
+  DREAM uses it deliberately (with `#[allow(deprecated)]`) because OTP interop
+  requires it. The embedded `ek` is byte-identical to the standalone public key.
+- `encapsulate_key/2` -> `{Secret, EncapSecret}` (32-byte shared secret first,
+  ciphertext second, per the OTP spec order). Randomized.
+- `decapsulate_key/3` -> `Secret`. Fully deterministic including FIPS 203
+  implicit rejection.
+
+**KAT discipline (ADR 0008 differential).** `decapsulate_key/3` is the
+cross-implementation anchor: it is deterministic, so a fixed `(dk, ct)` always
+yields the same `ss`. `tests/mlkem_kat.rs` embeds OTP-29.0.1-generated
+`(ek, dk, ct, ss)` quads for all three parameter sets and asserts DREAM's
+`ml-kem` decapsulation reproduces OTP/OpenSSL's shared secret byte-for-byte --
+two independent FIPS 203 implementations agreeing, not DREAM agreeing with
+itself. Randomized `generate_key`/`encapsulate_key` are covered by round-trip
+(`src/mlkem.rs`) plus a cross-VM test (DREAM encapsulates to OTP's pubkey, then
+decapsulates with OTP's privkey). Malformed key/ciphertext material is
+`error:badarg` (DREAM's crypto convention; OTP's internal OpenSSL 3-tuple error
+shape is not a portable, pattern-matched value).
+
+**Not yet wired:** the `mlkem768x25519` ssh / TLS-1.3 *hybrid* kex. The hybrid
+combines an ML-KEM shared secret with an x25519 shared secret in the handshake
+layer (ssh_transport / TLS key schedule), not in `crypto:*`. The pure-KEM
+primitives shipped here are its building block; offering and negotiating the
+hybrid kex in DREAM's ssh/ssl is a separate, larger lane (the combiner plus the
+handshake plumbing). OTP source: `lib/crypto/c_src/evp.c` (EVP_PKEY ML-KEM
+keygen / encapsulate / decapsulate path).
+
 ### Supports audit
 
 `supports/0` and `supports/1` advertise only backed algorithms:
@@ -403,7 +453,12 @@ a consumer requires ed448 or a context-bearing Ed25519 mode.
 - `rsa_opts`: rsa_pkcs1_padding + rsa_pkcs1_pss_padding -- both backed by
   `crypto:sign/5` + `crypto:verify/6` (PSS with the digest-length default salt
   and explicit `{rsa_pss_saltlen, N}`; cross-verified against OTP 29.0.1).
-- `kems`: empty list (OTP 27+ KEM types; no consumer; rustls handles key encapsulation).
+- `kems`: mlkem512, mlkem768, mlkem1024 -- all backed by
+  `crypto:generate_key(mlkem*, [])` + `crypto:encapsulate_key/2` +
+  `crypto:decapsulate_key/3` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.1;
+  see `### ML-KEM` below). The `mlkem768x25519` ssh/TLS-1.3 hybrid kex is *not*
+  advertised here -- the hybrid combiner lives in the ssh/ssl handshake layer,
+  not `crypto:*`; the pure-KEM primitives are its building block.
 
 **`supports` advertisements are crate-backed.** Every atom `supports/*`
 advertises has a backing `crypto:*` BIF in this crate: `ecdh`/`x25519` by

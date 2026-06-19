@@ -710,6 +710,13 @@ fn dispatch_generate_key(
             rsa_generate(params)
         }
         "dh" => dh_generate(params, priv_in),
+        // ML-KEM (FIPS 203 post-quantum KEM). OTP's `generate_key(Type, [],
+        // PrivKey)` clause dispatches mlkem512/768/1024 to evp_generate_key_nif;
+        // `Params` is `[]` and the keypair is freshly generated (PrivKeyIn is
+        // ignored, matching OTP's randomized keygen). See `mlkem.rs`.
+        "mlkem512" | "mlkem768" | "mlkem1024" => {
+            crate::mlkem::dispatch_generate(type_atom.as_str(), params)
+        }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }

@@ -289,6 +289,15 @@ sha1 = { version = "0.10", features = ["oid"] }
 # OTP: lib/crypto/c_src/hash.c EVP_md4 path (deprecated OTP 24+; still in lib).
 # RFC 1320 reference implementation. Added for crypto:hash(md4, Bin) compat.
 md4 = "0.10"
+# ml-kem 0.3: RustCrypto pure-Rust FIPS 203 ML-KEM (the post-quantum KEM,
+# formerly Kyber). Backs crypto:generate_key(mlkem512|mlkem768|mlkem1024, []),
+# crypto:encapsulate_key/2 and crypto:decapsulate_key/3. Its raw FIPS 203 byte
+# encodings (EncodedSizeUser::as_bytes / from_bytes) match OTP/OpenSSL's wire
+# format byte-for-byte (verified by the differential KAT in mlkem.rs).
+# `getrandom`: fresh keypair + encapsulation randomness. `hazmat`: deterministic
+# encapsulation for the byte-exact KAT test. OTP source:
+# lib/crypto/c_src/evp.c (EVP_PKEY ML-KEM keygen/encap/decap path).
+ml-kem = { version = "0.3", features = ["getrandom"] }
 # v0.4 C2 TLS crates (dreamvm-bif-ssl).
 # rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
 # rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.

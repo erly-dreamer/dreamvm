@@ -59,6 +59,7 @@ mod generate_key;
 mod hash;
 mod hash_equals;
 mod mac;
+mod mlkem;
 mod pbkdf2;
 mod pki;
 mod pubkey;
