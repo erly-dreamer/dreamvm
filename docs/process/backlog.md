@@ -528,6 +528,17 @@ remaining work items.
     Build on the now-landed `ClusterLab` (a daemon-resident driver app runs
     `spawn_request/4` to the peer and parks the outcome behind a registered
     name read back via `cluster rpc`; differential vs `peer`-driven OTP).
+    The `ClusterLab` initiator test is committed `#[ignore]`'d
+    (`dist_spawn_initiator.rs`) and durably captures a REAL bug it surfaced:
+    DREAM-as-initiator `spawn_request/4` PANICS the initiator daemon (raw heap
+    pointer where a tagged immediate was expected, `tagged.rs`) because the
+    spawn_request ARG LIST (carrying a `Pid`) holds an un-detached process-heap
+    word when it crosses into the async dist flush
+    (`bif_erts_internal_dist_spawn_request_4` -> `PendingDistSpawnRequest` ->
+    `flush_pending_dist_spawn_requests`). The ownership-boundary escape class
+    (`design-review-2026-06-15.md`): the args need `copy_into(off_heap())`
+    before the deferred store. Fix in `dreamvm-bif-erlang`; un-ignore the test
+    when it lands. (Peer-INTO-DREAM direction is green.)
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
@@ -1180,10 +1191,22 @@ Items the design deliberately does NOT own (kept here):
 
 ### Binary_to_term safety (single-tenant)
 
-- **`binary_to_term/2 [safe]` full atom-creation restriction.**
-  Requires a tag-scanning pass before decode (fun-term rejection
-  and `max_depth`/`max_size` caps are already enforced). Promote
-  when a consumer relies on atom-creation restriction.
+- **`binary_to_term/2 [safe]` EXPORT_EXT active-export liveness (the only
+  residual; the safe atom-gate SHIPPED).** Verified vs OTP 29.0.1: the safe
+  prescan (`dreamvm-etf::codec.rs` `prescan_atoms_safe`) is complete + wired
+  into `bif_binary_to_term_2` and OTP-faithful -- modern OTP `[safe]` gates
+  ATOMS only (rejects novel atoms; the legacy "funs->badarg" is gone: a
+  `NEW_FUN_EXT` whose atoms exist decodes fine on both VMs; legacy `FUN_EXT`
+  is undecodable either way). Differential-tested (golden OTP bytes). The ONE
+  remaining gap: OTP rejects an `fun M:F/A` (`EXPORT_EXT`) under `[safe]` if
+  the MFA is not a currently-LOADED export (`external.c` `erts_active_export_entry`)
+  even when all three atoms exist; DREAM's codec admits any export whose atoms
+  exist. That liveness check needs the loaded-code table, so it belongs in the
+  `binary_to_term/2` BIF tier (`dreamvm-bif-erlang`), not the format crate.
+  Narrow (the MFA must be unloaded AND its atoms already-existing). Also: the
+  `term_to_binary.rs` doc comments (~L454-455, L517, "forbids Fun
+  deserialization / rejects Fun terms") are stale vs modern OTP -- safe gates
+  atoms, not funs -- correct them when that crate is next touched.
 
 ## Production monitor hooks
 
@@ -1565,9 +1588,6 @@ direction already settled.
   SkipInvalid residual in `docs/crates/dreamvm-bif-file.md`.)
 ### Resilience / infra
 
-- **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
-  `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
-  overload-protection supervision in the scheduler/boot substrate.
 
 ### Test-infra + oracle discipline (ADR 0008)
 
