@@ -157,6 +157,19 @@ verdict. Attribution is portable in-VM counters
 identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
 flamegraph is an opt-in `PERF=1` confirmation where the host permits.
 
+Rig SMOKE-VALIDATED end-to-end on the dev box (2026-06-19, light `+S1`
+single point): boots both VMs, drives all 5 classes 0-errors, emits the
+per-class table + verdict, exit-status correct. The first NOISY (not-the-gate)
+data point is directionally ADR-0019-consistent + encouraging: the realistic
+classes PASS (`http`/`/api/work` compute+GC+JSON+ETS = **0.968x, DREAM
+faster**; presence 1.44x; pingpong 1.71x) while only the dispatch-bound
+synthetic proxies breach the 3.0 cliff (saturation 44.5x, fanout 14x). This
+is the empirical hint that a realistic app may land far closer than the
+microbenches -- the quiet-box run is what decides it. NOTE confirmed: the
+attribution escript currently samples a STANDALONE idle node (decorative, not
+the live workload) -- the in-daemon `cluster rpc` re-wire below is required
+before attribution is meaningful.
+
 Rig infrastructure: BUILT (the `/api/work` endpoint + its differential test,
 the `mixed`-mode load driver, the `scripts/perf-phase05-aggregate.sh`
 orchestrator + `phase05_attribution.escript` + the `phase05_verdict.py`
