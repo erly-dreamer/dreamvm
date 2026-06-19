@@ -1990,6 +1990,223 @@ fn args_list_from_slice(regs: &[Term]) -> Term {
     list
 }
 
+/// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
+/// into the faulting BIF frame's `error_info` (`#{module => FormatModule}`).
+///
+/// Verbatim from `erts/emulator/beam/beam_common.c:937-988` (OTP 29.0.1). The
+/// `format_module` is the EEP-54 module whose `format_error/2` callback
+/// `erl_error:format_exception/3` invokes to print the `*** argument N: ...`
+/// hint. A module NOT in this list hits OTP's `default:` arm -- the BIF frame is
+/// still saved, but with no `error_info` -- so the caller synthesises no frame
+/// for it (DREAM's native-Rust helper BIFs that have no user-visible OTP call
+/// site must not grow a spurious frame).
+fn bif_format_module(module: &str) -> Option<&'static str> {
+    match module {
+        // Erts
+        "atomics" | "counters" | "erlang" | "erts_internal" | "persistent_term" => {
+            Some("erl_erts_errors")
+        }
+        // Kernel
+        "code" | "os" => Some("erl_kernel_errors"),
+        // STDLIB
+        "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => {
+            Some("erl_stdlib_errors")
+        }
+        _ => None,
+    }
+}
+
+/// Genuine C BIFs in the non-`erlang` `format_module` modules
+/// (`erts/emulator/beam/bif.tab`, OTP 29.0.1), sorted by `(module, function,
+/// arity)` for binary search.
+///
+/// OTP's `save_stacktrace` only synthesises the `{Mod, F, Args, [{error_info,
+/// ...}]}` top frame for functions it dispatches as a `bif_mfa` -- i.e. genuine
+/// entries in `bif.tab`. The stdlib/kernel modules ALSO contain pure-Erlang
+/// functions (`maps:get/3`, `lists:nth/2`, `unicode:characters_to_binary/1`,
+/// ...) whose faults produce an ordinary `{Mod, Helper, Arity, [{file, ...}]}`
+/// frame -- NOT the arglist + error_info BIF shape. DREAM registers many of
+/// those pure-Erlang functions as `#[bif]` for performance, so module
+/// membership alone is not enough to decide whether the BIF frame applies; this
+/// allowlist is the precise discriminator.
+///
+/// The `erlang` module is deliberately absent: virtually every `erlang`
+/// function is a genuine `ubif`/`bif`/`gcbif` or an inlined operator that
+/// faults with `erl_erts_errors`, so [`Self::inject_erlang_bif_fault`] stamps
+/// them unconditionally (the handful of `erlang`-module pure-Erlang shims DREAM
+/// registers are not error-raising fault sites).
+const GENUINE_BIF_TAB: &[(&str, &str, u32)] = &[
+    ("atomics", "add", 3),
+    ("atomics", "add_get", 3),
+    ("atomics", "compare_exchange", 4),
+    ("atomics", "exchange", 3),
+    ("atomics", "get", 2),
+    ("atomics", "info", 1),
+    ("atomics", "put", 3),
+    ("binary", "at", 2),
+    ("binary", "compile_pattern", 1),
+    ("binary", "copy", 1),
+    ("binary", "copy", 2),
+    ("binary", "decode_unsigned", 1),
+    ("binary", "decode_unsigned", 2),
+    ("binary", "encode_unsigned", 1),
+    ("binary", "encode_unsigned", 2),
+    ("binary", "first", 1),
+    ("binary", "last", 1),
+    ("binary", "list_to_bin", 1),
+    ("binary", "longest_common_prefix", 1),
+    ("binary", "longest_common_suffix", 1),
+    ("binary", "match", 2),
+    ("binary", "match", 3),
+    ("binary", "matches", 2),
+    ("binary", "matches", 3),
+    ("binary", "part", 2),
+    ("binary", "part", 3),
+    ("binary", "referenced_byte_size", 1),
+    ("binary", "split", 2),
+    ("binary", "split", 3),
+    ("code", "coverage_support", 0),
+    ("code", "get_coverage", 2),
+    ("code", "get_coverage_mode", 0),
+    ("code", "get_coverage_mode", 1),
+    ("code", "get_debug_info", 1),
+    ("code", "reset_coverage", 1),
+    ("code", "set_coverage_mode", 1),
+    ("ets", "delete", 1),
+    ("ets", "delete", 2),
+    ("ets", "delete_object", 2),
+    ("ets", "first", 1),
+    ("ets", "first_lookup", 1),
+    ("ets", "give_away", 3),
+    ("ets", "info", 1),
+    ("ets", "info", 2),
+    ("ets", "insert", 2),
+    ("ets", "insert_new", 2),
+    ("ets", "internal_delete_all", 2),
+    ("ets", "internal_request_all", 0),
+    ("ets", "internal_select_delete", 2),
+    ("ets", "is_compiled_ms", 1),
+    ("ets", "last", 1),
+    ("ets", "last_lookup", 1),
+    ("ets", "lookup", 2),
+    ("ets", "lookup_element", 3),
+    ("ets", "lookup_element", 4),
+    ("ets", "match", 1),
+    ("ets", "match", 2),
+    ("ets", "match", 3),
+    ("ets", "match_object", 1),
+    ("ets", "match_object", 2),
+    ("ets", "match_object", 3),
+    ("ets", "match_spec_compile", 1),
+    ("ets", "match_spec_run_r", 3),
+    ("ets", "member", 2),
+    ("ets", "new", 2),
+    ("ets", "next", 2),
+    ("ets", "next_lookup", 2),
+    ("ets", "prev", 2),
+    ("ets", "prev_lookup", 2),
+    ("ets", "rename", 2),
+    ("ets", "safe_fixtable", 2),
+    ("ets", "select", 1),
+    ("ets", "select", 2),
+    ("ets", "select", 3),
+    ("ets", "select_count", 2),
+    ("ets", "select_replace", 2),
+    ("ets", "select_reverse", 1),
+    ("ets", "select_reverse", 2),
+    ("ets", "select_reverse", 3),
+    ("ets", "setopts", 2),
+    ("ets", "slot", 2),
+    ("ets", "take", 2),
+    ("ets", "update_counter", 3),
+    ("ets", "update_counter", 4),
+    ("ets", "update_element", 3),
+    ("ets", "update_element", 4),
+    ("ets", "whereis", 1),
+    ("lists", "keyfind", 3),
+    ("lists", "keymember", 3),
+    ("lists", "keysearch", 3),
+    ("lists", "member", 2),
+    ("lists", "reverse", 2),
+    ("maps", "find", 2),
+    ("maps", "from_keys", 2),
+    ("maps", "from_list", 1),
+    ("maps", "get", 2),
+    ("maps", "is_key", 2),
+    ("maps", "keys", 1),
+    ("maps", "merge", 2),
+    ("maps", "put", 3),
+    ("maps", "remove", 2),
+    ("maps", "take", 2),
+    ("maps", "update", 3),
+    ("maps", "values", 1),
+    ("math", "acos", 1),
+    ("math", "acosh", 1),
+    ("math", "asin", 1),
+    ("math", "asinh", 1),
+    ("math", "atan", 1),
+    ("math", "atan2", 2),
+    ("math", "atanh", 1),
+    ("math", "ceil", 1),
+    ("math", "cos", 1),
+    ("math", "cosh", 1),
+    ("math", "erf", 1),
+    ("math", "erfc", 1),
+    ("math", "exp", 1),
+    ("math", "floor", 1),
+    ("math", "fmod", 2),
+    ("math", "log", 1),
+    ("math", "log10", 1),
+    ("math", "log2", 1),
+    ("math", "pow", 2),
+    ("math", "sin", 1),
+    ("math", "sinh", 1),
+    ("math", "sqrt", 1),
+    ("math", "tan", 1),
+    ("math", "tanh", 1),
+    ("os", "env", 0),
+    ("os", "getenv", 1),
+    ("os", "getpid", 0),
+    ("os", "perf_counter", 0),
+    ("os", "putenv", 2),
+    ("os", "set_signal", 2),
+    ("os", "system_time", 0),
+    ("os", "system_time", 1),
+    ("os", "timestamp", 0),
+    ("os", "unsetenv", 1),
+    ("persistent_term", "erase", 1),
+    ("persistent_term", "get", 0),
+    ("persistent_term", "get", 1),
+    ("persistent_term", "get", 2),
+    ("persistent_term", "info", 0),
+    ("persistent_term", "put", 2),
+    ("persistent_term", "put_new", 2),
+    ("re", "compile", 1),
+    ("re", "compile", 2),
+    ("re", "import", 1),
+    ("re", "inspect", 2),
+    ("re", "internal_run", 4),
+    ("re", "run", 2),
+    ("re", "run", 3),
+    ("re", "version", 0),
+    ("unicode", "bin_is_7bit", 1),
+    ("unicode", "characters_to_binary", 2),
+    ("unicode", "characters_to_list", 2),
+];
+
+/// Whether `(module, function, arity)` is a genuine C BIF in a non-`erlang`
+/// `format_module` module -- i.e. an entry OTP's `save_stacktrace` would
+/// dispatch as a `bif_mfa` and stamp with `error_info`. See [`GENUINE_BIF_TAB`].
+///
+/// Returns `false` for pure-Erlang stdlib functions DREAM registers as `#[bif]`
+/// (e.g. `maps:get/3`, `lists:nth/2`): those fault as ordinary calls in OTP, so
+/// DREAM must NOT synthesise a BIF top frame for them.
+fn is_genuine_otp_bif(module: &str, function: &str, arity: u32) -> bool {
+    GENUINE_BIF_TAB
+        .binary_search(&(module, function, arity))
+        .is_ok()
+}
+
 fn system_limit_exception() -> Exception {
     use std::sync::OnceLock;
     static SYSTEM_LIMIT: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -8316,15 +8533,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `erl_error:format_exception/3` reads to print the `*** argument N: ...`
     /// hint in shell errors and crash reports.
     ///
-    /// Scope: `erlang`-module BIFs only (the highest-frequency case --
-    /// `div`/`rem`/`element`/`atom_to_list`/`binary_to_*`/...). OTP also stamps
-    /// `erl_stdlib_errors` for `binary`/`ets`/`lists`/`maps`/`math`/`re`/
-    /// `unicode` and `erl_kernel_errors` for `code`/`os` (beam_common.c:957-986);
-    /// those stdlib/kernel modules are a follow-up (their BIFs reach this
-    /// dispatch path the same way, but the per-module `format_module` mapping is
-    /// not yet wired). A BIF that already carries a synthetic top frame or its
-    /// own `error_info` (e.g. `erlang:error/3` EEP-54, or `term_to_binary/2`'s
-    /// hand-rolled map) is left untouched -- those paths are already OTP-faithful.
+    /// Scope: every BIF module OTP's `save_stacktrace` switch maps to a
+    /// `format_module` (`beam_common.c:937-988`). The mapping is, verbatim:
+    ///
+    /// - `erl_erts_errors`: `atomics`, `counters`, `erlang`, `erts_internal`,
+    ///   `persistent_term`
+    /// - `erl_kernel_errors`: `code`, `os`
+    /// - `erl_stdlib_errors`: `binary`, `ets`, `lists`, `maps`, `math`, `re`,
+    ///   `unicode`
+    ///
+    /// A BIF in one of those modules gets `{Mod, F, Args, [{error_info, #{module
+    /// => FormatModule}}]}` as its top frame. The `error_info` map is what
+    /// `erl_error:format_exception/3` reads to print the `*** argument N: ...`
+    /// hint in shell errors and crash reports (EEP-54). A faulting BIF in a
+    /// module OUTSIDE the switch (e.g. a NIF surface like `crypto`) hits OTP's
+    /// `default:` arm: OTP still saves the BIF MFA + arglist as the top frame
+    /// but attaches NO `error_info`. DREAM does not synthesise a frame for those
+    /// unmapped modules -- the dispatch path for native-Rust helper BIFs that do
+    /// not correspond to a user-visible OTP BIF call site would otherwise grow a
+    /// spurious frame -- so the conservative rule is: synthesise iff the module
+    /// is in the switch (see [`bif_format_module`]).
+    ///
+    /// A BIF that already carries a synthetic top frame or its own `error_info`
+    /// (e.g. `erlang:error/3` EEP-54, or `term_to_binary/2`'s hand-rolled map) is
+    /// left untouched -- those paths are already OTP-faithful.
     ///
     /// Only `Error`-class exceptions get a frame; an `exit`/`throw` raised by a
     /// BIF (e.g. `erlang:exit/1`) carries no stacktrace frame, matching OTP's
@@ -8340,12 +8572,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(view) = self.bif_table.entry_view(bif) else {
             return exc;
         };
-        if view.module != "erlang" {
-            return exc;
-        }
         // error/1,2,3, exit/1, throw/1 raise their own reason directly; OTP's
         // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
-        if matches!(view.function, "error" | "exit" | "throw") {
+        // Guard the `erlang` module specifically -- other modules' identically
+        // named functions are not the reason-raising BIFs.
+        if view.module == "erlang" && matches!(view.function, "error" | "exit" | "throw") {
+            return exc;
+        }
+        // OTP `save_stacktrace` per-module `format_module` mapping
+        // (beam_common.c:937-988). Modules outside the switch get NO error_info,
+        // and DREAM synthesises no frame for them (see fn-level doc).
+        let Some(format_module) = bif_format_module(view.module) else {
+            return exc;
+        };
+        // Non-`erlang` mapped modules mix genuine C BIFs (arglist + error_info
+        // top frame) with pure-Erlang functions DREAM registers as `#[bif]`
+        // (ordinary call frame -- no BIF shape). Only genuine `bif.tab` entries
+        // get the synthetic frame; `erlang` is faithful unconditionally.
+        if view.module != "erlang" && !is_genuine_otp_bif(view.module, view.function, view.arity) {
             return exc;
         }
         let atom =
@@ -8356,13 +8600,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             args_list_from_slice(args),
         );
         // Reuse the BIF's own error_info (e.g. `term_to_binary/2`) if it set
-        // one; otherwise stamp the `erl_erts_errors` default.
+        // one; otherwise stamp the module-appropriate `format_module` default.
         if exc.top_frame_error_info.is_some() {
             exc
         } else {
             exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
                 atom("module"),
-                atom("erl_erts_errors"),
+                atom(format_module),
             )]))
         }
     }
@@ -11589,21 +11833,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Two effects, both single-sourced here for the `CallExt*` and dynamic-
     /// apply paths that share `dispatch_resolved_mfa`:
     ///
-    /// 1. **`erlang`-module BIF fault** (Finding 1 / OTP `save_stacktrace`,
+    /// 1. **Mapped-module BIF fault** (Finding 1 / OTP `save_stacktrace`,
     ///    `beam_common.c:880-1003`): OTP's top frame for a faulting BIF is the
-    ///    BIF itself -- `{erlang, F, Args, [{error_info, #{module =>
-    ///    erl_erts_errors}}]}` -- *prepended* before the caller's frame. The
+    ///    BIF itself -- `{Mod, F, Args, [{error_info, #{module =>
+    ///    FormatModule}}]}` -- *prepended* before the caller's frame. The
     ///    `error_info` map is what `erl_error:format_exception/3` reads to print
     ///    the `*** argument N: ...` hint. The direct `CallExt` path used to pass
     ///    the exception through verbatim (the interpreted caller frame stood in
     ///    as the top), which dropped both the BIF frame and the hint; this
-    ///    stamps them. Scoped to `erlang`-module BIFs (the high-frequency case);
-    ///    stdlib/kernel modules (`erl_stdlib_errors` / `erl_kernel_errors`) are a
-    ///    follow-up, see [`Self::inject_erlang_bif_fault`].
+    ///    stamps them. Covers every module OTP's switch maps to a `format_module`
+    ///    (`erlang`/erts -> `erl_erts_errors`, `binary`/`ets`/`lists`/`maps`/
+    ///    `math`/`re`/`unicode` -> `erl_stdlib_errors`, `code`/`os` ->
+    ///    `erl_kernel_errors`); see [`bif_format_module`] and
+    ///    [`Self::inject_erlang_bif_fault`].
     /// 2. **Dynamic-apply site** (the original behaviour): the apply boundary has
-    ///    no interpreted frame of its own, so a *non-erlang* BIF fault reached
-    ///    via apply still synthesises a `{M, F, Args}` frame so the trace names
-    ///    the resolved MFA. A direct `CallExt` of a non-erlang BIF keeps its
+    ///    no interpreted frame of its own, so a BIF fault in a module OUTSIDE the
+    ///    switch reached via apply still synthesises a bare `{M, F, Args}` frame
+    ///    so the trace names the resolved MFA (no `error_info`, matching OTP's
+    ///    `default:` arm). A direct `CallExt` of such an unmapped BIF keeps its
     ///    interpreted caller frame as the top (no synthetic frame).
     ///
     /// `error/1,2,3` / `exit/1` / `throw/1` are skipped (they carry their own
@@ -11626,14 +11873,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let is_error_class = exc.class == dreamvm_error::Class::Error;
         // error/1,2,3, exit/1, throw/1 carry their own reason; OTP's
         // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
-        let is_reason_bif = matches!(func_name, "error" | "exit" | "throw");
+        // Only the `erlang` module's error/exit/throw are the reason-raisers.
+        let is_reason_bif =
+            module_name == "erlang" && matches!(func_name, "error" | "exit" | "throw");
 
-        // erlang-module BIF fault (Finding 1): OTP names the BIF as the top
-        // frame -- `{erlang, F, Args, [{error_info, #{module => erl_erts_errors}}]}`
+        // Mapped-module BIF fault (Finding 1): OTP names the BIF as the top
+        // frame -- `{Mod, F, Args, [{error_info, #{module => FormatModule}}]}`
         // -- whether reached by a direct call or via apply. Synthesise it, and
-        // stamp `erl_erts_errors` unless the BIF already supplied its own
-        // error_info (e.g. `term_to_binary/2`).
-        if module_name == "erlang" && is_error_class && !is_reason_bif {
+        // stamp the module-appropriate `format_module` unless the BIF already
+        // supplied its own error_info (e.g. `term_to_binary/2`). Non-`erlang`
+        // mapped modules must be genuine `bif.tab` BIFs (not pure-Erlang shims
+        // DREAM registers as `#[bif]`); `erlang` is faithful unconditionally.
+        let is_genuine_bif_frame = module_name == "erlang"
+            || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+        if is_error_class
+            && !is_reason_bif
+            && is_genuine_bif_frame
+            && let Some(format_module) = bif_format_module(module_name)
+        {
             let atom = |s: &str| {
                 Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
             };
@@ -11647,7 +11904,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
                     atom("module"),
-                    atom("erl_erts_errors"),
+                    atom(format_module),
                 )]))
             };
         }
@@ -22760,6 +23017,234 @@ mod tests {
             "second frame must be the caller module, got {:?}",
             caller_elems[0]
         );
+    }
+
+    /// Differential vs OTP 29.0.1: a faulting STDLIB BIF (`binary:part/2` on a
+    /// bad range) names the BIF as the top frame with the `erl_stdlib_errors`
+    /// `format_module` -- NOT `erl_erts_errors`, and NOT the caller's frame.
+    ///
+    /// OTP 29.0.1 oracle (`try binary:part(<<"abc">>, {0,9}) catch C:_:S -> {C,S} end`):
+    /// ```erlang
+    /// {error, [{binary, part, [<<"abc">>, {0,9}],
+    ///           [{error_info, #{module => erl_stdlib_errors}}]},
+    ///          {caller_mod, ...}, ...]}
+    /// ```
+    /// `save_stacktrace` (`beam_common.c:937-988`) maps `am_binary` ->
+    /// `am_erl_stdlib_errors`. Before the per-module `format_module` wiring,
+    /// `inject_erlang_bif_fault` bailed on `module != "erlang"`, so DREAM emitted
+    /// the caller as the top frame (no BIF frame, no stdlib `error_info`), losing
+    /// the EEP-54 hint `erl_error:format_exception/3` prints.
+    #[test]
+    fn native_stdlib_bif_fault_names_bif_top_frame_with_stdlib_error_info() {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("binpart_caller_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let binary_atom = atom_table.intern("binary").unwrap();
+        let part_atom = atom_table.intern("part").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+        // Confirm binary:part/2 is a registered BIF (links via dreamvm-bif-erlang).
+        assert!(
+            bif_table.lookup("binary", "part", 2).is_some(),
+            "binary:part/2 must be registered"
+        );
+        let bin = Term::binary(b"abc".to_vec());
+        let bad_range = Term::tuple(vec![Term::int(0), Term::int(9)]);
+        let dest = ExtFunc {
+            module: binary_atom,
+            function: part_atom,
+            arity: 2,
+        };
+        // run/0:  catch binary:part(<<"abc">>, {0,9})  -- raises badarg.
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(20),
+            },
+            Instruction::Move {
+                src: Operand::Literal(bin.clone()),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(bad_range.clone()),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt { arity: 2, dest },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: run_name,
+                arity: 0,
+                entry: Label(10),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        // `catch` yields `{'EXIT', {badarg, Stack}}` for an error class.
+        let ReprView::Tuple(exit) = result.view() else {
+            panic!("expected {{'EXIT', {{badarg, Stack}}}}, got {result:?}");
+        };
+        let ReprView::Tuple(inner) = exit[1].view() else {
+            panic!("expected {{badarg, Stack}}, got {:?}", exit[1]);
+        };
+        match inner[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badarg"),
+            other => panic!("expected badarg reason atom, got {other:?}"),
+        }
+        let stack = &inner[1];
+        let ReprView::Cons(frame, _) = stack.view() else {
+            panic!("expected non-empty stacktrace, got {stack:?}");
+        };
+        let ReprView::Tuple(frame_elems) = frame.view() else {
+            panic!("expected stack frame tuple, got {frame:?}");
+        };
+        // Top frame: {binary, part, [<<"abc">>, {0,9}],
+        //             [{error_info, #{module => erl_stdlib_errors}}]}.
+        assert!(
+            matches!(frame_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "binary"),
+            "top frame module must be binary, got {:?}",
+            frame_elems[0]
+        );
+        assert!(
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "part"),
+            "top frame function must be part, got {:?}",
+            frame_elems[1]
+        );
+        let expected_args = Term::cons(bin, Term::cons(bad_range, Term::nil()));
+        assert_eq!(
+            frame_elems[2], expected_args,
+            "top frame args must be the BIF's actual args [<<\"abc\">>, {{0,9}}]"
+        );
+        let ReprView::Cons(extra_head, extra_tail) = frame_elems[3].view() else {
+            panic!(
+                "top frame Extra must carry error_info, got {:?}",
+                frame_elems[3]
+            );
+        };
+        assert_eq!(*extra_tail, Term::nil());
+        let ReprView::Tuple(extra) = extra_head.view() else {
+            panic!("expected {{error_info, Map}}, got {extra_head:?}");
+        };
+        match extra[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error_info"),
+            other => panic!("expected error_info atom, got {other:?}"),
+        }
+        // The discriminating assertion: `erl_stdlib_errors`, NOT `erl_erts_errors`.
+        let expected_info =
+            Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_stdlib_errors"))]);
+        assert_eq!(
+            extra[1], expected_info,
+            "binary:part/2 must stamp erl_stdlib_errors, not erl_erts_errors"
+        );
+
+        // The SECOND frame is the caller -- NOT the top (the regression was the
+        // caller appearing as the top frame, swallowing the BIF frame).
+        let ReprView::Cons(_, rest) = stack.view() else {
+            unreachable!("checked Cons above");
+        };
+        let ReprView::Cons(caller, _) = rest.view() else {
+            panic!("expected a caller frame below the BIF frame, got {rest:?}");
+        };
+        let ReprView::Tuple(caller_elems) = caller.view() else {
+            panic!("expected caller frame tuple, got {caller:?}");
+        };
+        assert!(
+            matches!(caller_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "binpart_caller_mod"),
+            "second frame must be the caller module, got {:?}",
+            caller_elems[0]
+        );
+    }
+
+    /// `bif_format_module` mirrors OTP `save_stacktrace`'s per-module switch
+    /// (`beam_common.c:937-988`) exactly: the three error-info modules and the
+    /// `None` default arm for everything outside the switch.
+    #[test]
+    fn bif_format_module_matches_otp_save_stacktrace_switch() {
+        // Erts -> erl_erts_errors.
+        for m in [
+            "atomics",
+            "counters",
+            "erlang",
+            "erts_internal",
+            "persistent_term",
+        ] {
+            assert_eq!(bif_format_module(m), Some("erl_erts_errors"), "{m}");
+        }
+        // Kernel -> erl_kernel_errors.
+        for m in ["code", "os"] {
+            assert_eq!(bif_format_module(m), Some("erl_kernel_errors"), "{m}");
+        }
+        // STDLIB -> erl_stdlib_errors.
+        for m in ["binary", "ets", "lists", "maps", "math", "re", "unicode"] {
+            assert_eq!(bif_format_module(m), Some("erl_stdlib_errors"), "{m}");
+        }
+        // Outside the switch -> OTP `default:` arm, no error_info.
+        for m in ["crypto", "prim_inet", "io", "gen_server", ""] {
+            assert_eq!(bif_format_module(m), None, "{m}");
+        }
+    }
+
+    /// `GENUINE_BIF_TAB` must stay sorted -- `is_genuine_otp_bif` binary-searches
+    /// it, so an out-of-order edit would silently return false negatives.
+    #[test]
+    fn genuine_bif_tab_is_sorted_for_binary_search() {
+        assert!(
+            GENUINE_BIF_TAB.is_sorted(),
+            "GENUINE_BIF_TAB must be sorted by (module, function, arity)"
+        );
+    }
+
+    /// `is_genuine_otp_bif` accepts genuine `bif.tab` entries and rejects the
+    /// pure-Erlang stdlib functions DREAM registers as `#[bif]` -- the
+    /// discriminator that keeps DREAM from inventing a BIF top frame OTP never
+    /// emits (e.g. `maps:get/3`, `lists:nth/2`, `unicode:characters_to_binary/1`).
+    #[test]
+    fn is_genuine_otp_bif_separates_real_bifs_from_pure_erlang_shims() {
+        // Genuine bif.tab BIFs -> true.
+        assert!(is_genuine_otp_bif("binary", "part", 2));
+        assert!(is_genuine_otp_bif("lists", "keyfind", 3));
+        assert!(is_genuine_otp_bif("math", "sqrt", 1));
+        assert!(is_genuine_otp_bif("ets", "lookup", 2));
+        assert!(is_genuine_otp_bif("os", "getenv", 1));
+        assert!(is_genuine_otp_bif("maps", "get", 2));
+
+        // Pure-Erlang stdlib functions DREAM registers as #[bif] -> false.
+        // OTP faults these as ordinary calls (file/line, no error_info), so
+        // DREAM must NOT stamp a `{Mod, F, Args, error_info}` BIF frame.
+        assert!(!is_genuine_otp_bif("maps", "get", 3));
+        assert!(!is_genuine_otp_bif("lists", "nth", 2));
+        assert!(!is_genuine_otp_bif("lists", "nthtail", 2));
+        assert!(!is_genuine_otp_bif("lists", "sort", 1));
+        assert!(!is_genuine_otp_bif("unicode", "characters_to_binary", 1));
+        assert!(!is_genuine_otp_bif("binary", "bin_to_list", 1));
+        assert!(!is_genuine_otp_bif("os", "cmd", 1));
+        // erlang is handled unconditionally, never via this allowlist.
+        assert!(!is_genuine_otp_bif("erlang", "div", 2));
     }
 
     /// Finding 2 (differential vs OTP 29.0.1): the PROPAGATED exit reason a
