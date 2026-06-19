@@ -6354,6 +6354,21 @@ fn bif_erts_internal_dist_spawn_request_4(
     };
     let (args, arity) = args_term;
 
+    // Detach the arg list off the caller's process heap before it crosses into
+    // the async daemon flush. The `PendingDistSpawnRequest` is drained LATER by
+    // `flush_pending_dist_spawn_requests` -> `DreamNode::send_spawn_request`,
+    // which ETF-encodes `&entry.args`. The args were built inside the caller's
+    // slot (arena-resident under `unsafe-arena`), so by the time the daemon
+    // drains the queue the caller's slot may have GC'd or exited and the
+    // arg-list spine dangles -- the ownership-boundary escape class. Detaching
+    // off-heap makes the args independent of the caller's collectable arena, the
+    // same C4 cross-boundary detach used by the signal path (process.rs:916) and
+    // the retained monitor tag (process.rs:3052). Under flip-OFF
+    // `copy_into(off_heap())` is a plain `clone()` (the `Box`-RAII path), so it
+    // is correct in both flip states.
+    let args = args.copy_into(&mut Arena::off_heap());
+    args.debug_assert_off_heap("erts_internal:dist_spawn_request/4 args");
+
     // Mint a fresh correlation reference.
     let request_ref = fresh_ref();
 
@@ -14625,6 +14640,74 @@ mod tests {
             0,
             "{{reply, no}} must suppress the success spawn_reply"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:dist_spawn_request/4 (remote-spawn initiation)
+    //
+    // The DREAM-as-initiator panic this guards: the queued `args` list crosses
+    // into the ASYNC daemon flush (`flush_pending_dist_spawn_requests` ->
+    // `DreamNode::send_spawn_request` ETF-encodes `&entry.args`) LONG after the
+    // caller's slot may have GC'd or exited. If the args still point into the
+    // caller's collectable arena, the encode reads a freed/relocated cell and
+    // panics on a raw heap word (`tagged.rs` reserved-tag). The BIF must detach
+    // the args off-heap at capture time so the queued copy is arena-independent.
+    // The full daemon-to-daemon differential lives in
+    // `dreamvm-acceptance/tests/dist_spawn_initiator.rs`.
+    // -----------------------------------------------------------------------
+
+    /// The queued `PendingDistSpawnRequest.args` must be OFF-HEAP: detached from
+    /// the caller's process heap before it can cross into the async flush.
+    #[test]
+    fn dist_spawn_request_detaches_queued_args_off_heap() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        // {M, F, A} where A = [CoordPid] -- a Pid, the heap-boxed term that
+        // surfaced the panic in the acceptance harness.
+        let coord = Term::pid(caller.clone());
+        let args_in = Term::cons(coord, Term::nil());
+        let mfa = Term::tuple(vec![
+            atom_term(&at, "dist_spawn_initiator_drv"),
+            atom_term(&at, "child_entry"),
+            args_in,
+        ]);
+
+        let result = bif_erts_internal_dist_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "n2@127.0.0.1"),
+            mfa,
+            Term::cons(atom_term(&at, "link"), Term::nil()),
+            Term::nil(),
+            &mut pt,
+        )
+        .expect("a valid dist_spawn_request queues and returns {Ref, false}");
+
+        // The BIF returns {Ref, false} (no monitor option at this layer).
+        let ReprView::Tuple(elems) = result.view() else {
+            panic!("dist_spawn_request must return a {{Ref, MonOpt}} tuple, got {result:?}");
+        };
+        assert_eq!(elems.len(), 2, "{{Ref, false}}");
+        assert!(
+            matches!(elems[0].view(), ReprView::Ref(_)),
+            "first elem is the request ref"
+        );
+
+        // Exactly one request is queued, and its args are off-heap (the fix).
+        // `debug_assert_off_heap` is the established C4 detach guard (see the
+        // monitor-tag and timer-detach sites); it panics if the term still
+        // points into a collectable arena.
+        assert_eq!(
+            pt.pending_dist_spawn_requests.len(),
+            1,
+            "one dist_spawn_request must be queued for the daemon to flush"
+        );
+        let queued = &pt.pending_dist_spawn_requests[0];
+        queued
+            .args
+            .debug_assert_off_heap("queued dist_spawn_request args must be detached off-heap");
+        assert_eq!(queued.arity, 1, "[CoordPid] has arity 1");
     }
 
     /// `detach_timer_terms` produces an independent (`=:=`) copy of the timer's
