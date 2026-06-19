@@ -89,6 +89,111 @@ fn dream_noshell_ts_latin1_range_downcodes_like_otp() {
     );
 }
 
+/// Raw stdout bytes of `OTP escript <script>` for a `%%! -noshell` script.
+fn run_otp_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
+    let out = Command::new(otp_bin(otp_root, "escript"))
+        .arg(script)
+        .output()
+        .expect("spawn OTP escript");
+    out.stdout
+}
+
+/// Raw stdout bytes of `dream escript <script>`.
+fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
+    let out = Command::new(dream_bin())
+        .arg("escript")
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dream escript");
+    out.stdout
+}
+
+/// Write a `%%! -noshell` escript that runs `Body` and `chmod +x` it.
+fn write_escript(body: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    p.push(format!(
+        "dream-escript-enc-{}-{nanos}.escript",
+        std::process::id()
+    ));
+    std::fs::write(
+        &p,
+        format!("#!/usr/bin/env escript\n%%! -noshell\nmain(_) -> {body}\n"),
+    )
+    .expect("write escript");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&p, perm).expect("chmod escript");
+    }
+    p
+}
+
+/// `dream escript` must down-code `~ts` / `~p` latin1-range output to the bare
+/// latin1 byte, exactly like OTP's `escript` -- which writes `0xE9` for
+/// codepoint 233, NOT the UTF-8 `c3 a9`.
+///
+/// ## Root cause (traced 2026-06-19)
+///
+/// `dream erl -noshell` already down-codes correctly (the two tests above): it
+/// routes stdout through the headless latin1 `dreamvm_user_io` server. But
+/// `dream escript` boots OTP's *interactive* `user_drv` / `group` / `prim_tty`
+/// output stack instead -- the escript's `group_leader()` is a `proc_lib`-spawned
+/// `group` process whose writes reach `prim_tty:write_nif/2`. OTP's
+/// `prim_tty:init/1` computes `UnicodeMode` from the host locale (true under a
+/// `*.UTF-8` `LANG`), so the rendered codepoint 233 is UTF-8-encoded (`c3 a9`)
+/// before the syscall. C BEAM's `-noshell` escript does NOT bring that stack up:
+/// it uses the non-tty latin1 standard_io server, so it writes the single byte
+/// `0xE9`.
+///
+/// This corrects the earlier backlog hypothesis ("escript output bypasses the
+/// io_server via the `dreamvm-bif-erlang` BIF intercept"): the trace shows the
+/// bytes flow through `prim_tty:write_nif/2` (the OTP `user_drv`/`prim_tty`
+/// stack), not a BIF short-circuit. The fix is in the escript boot's io-server
+/// selection (route `-noshell` escript output to the headless latin1 server,
+/// matching `dream erl -noshell`), which is a `dreamvm-cli` boot-stack change
+/// outside the scan/parse/eval/pp/lint lane that surfaced it.
+///
+/// `#[ignore]`d as a failing-first pin until that boot follow-on lands; remove
+/// the attribute when the escript path routes to the latin1 server.
+#[test]
+#[ignore = "escript -noshell stdout uses the UTF-8 prim_tty/user_drv stack; \
+            boot-stack follow-on (see backlog `dream escript` ~ts residual)"]
+fn dream_escript_noshell_latin1_downcodes_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_escript_noshell_latin1_downcodes_like_otp requires mise OTP 29.0.1");
+        return;
+    };
+    // `~ts` latin1-range and `~p` latin1-detected-string both exercise the path.
+    for body in [
+        "io:format(\"~ts\", [[233]]), halt(0).",
+        "io:format(\"~p\", [[233]]), halt(0).",
+    ] {
+        let script = write_escript(body);
+        let otp_bytes = run_otp_escript(&otp_root, &script);
+        let dream_bytes = run_dream_escript(&otp_root, &script);
+        // Sanity: OTP escript emits the single latin1 byte e9 (inside the ~p
+        // quotes for the second body).
+        assert!(
+            otp_bytes.contains(&0xE9) && !otp_bytes.windows(2).any(|w| w == [0xC3, 0xA9]),
+            "sanity: OTP escript {body:?} writes latin1 e9, not UTF-8: {otp_bytes:02x?}"
+        );
+        assert_eq!(
+            dream_bytes, otp_bytes,
+            "dream escript {body:?} stdout diverged: dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
+             (escript -noshell must down-code latin1-range output to the bare byte, not UTF-8)"
+        );
+        let _ = std::fs::remove_file(&script);
+    }
+}
+
 /// `~ts` with a codepoint above latin1 (8364 = euro sign) emits the literal
 /// ASCII escape `\x{20AC}` (uppercase hex) under `-noshell`, NOT UTF-8.
 #[test]

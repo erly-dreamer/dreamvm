@@ -713,11 +713,21 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   server, which now down-codes per OTP `prim_tty:char_to_latin1/2`
   (threshold `>= 512` -> `\x{HEX}` escape, else low-byte truncate; 233->`e9`,
   300->`2c`, 8364->`\x{20AC}`). Differential-pinned (`dream_noshell_encoding_diff`).
-  Remaining residuals: (a) **`dream escript` still emits UTF-8 for `~ts`** --
-  escript output bypasses the io_server via the `dreamvm-bif-erlang` BIF
-  intercept (a different write path than the daemon io_server), so the
-  latin1 down-code does not reach it; pre-existing, a separate follow-on in
-  that intercept. (b) the `+pc unicode` `~p` printable-range (erly-first,
+  Remaining residuals: (a) **`dream escript` still emits UTF-8 for `~ts`/`~p`**
+  -- root-caused 2026-06-19: escript output does NOT bypass via a BIF intercept
+  (the earlier hypothesis); a trace shows the escript's `group_leader()` is a
+  `proc_lib`-spawned OTP `group` process and its writes reach
+  `prim_tty:write_nif/2`. `dream escript` boots OTP's *interactive*
+  `user_drv`/`group`/`prim_tty` output stack, whose `prim_tty:init/1` sets
+  `UnicodeMode` from the host locale (true under a `*.UTF-8` `LANG`), so
+  codepoint 233 is UTF-8-encoded (`c3 a9`) before the syscall; C BEAM's
+  `-noshell` escript uses the non-tty latin1 standard_io server and writes the
+  single byte `e9`. Fix: route `-noshell` escript output to the headless latin1
+  `dreamvm_user_io` server (as `dream erl -noshell` already does) instead of
+  bringing up `user_drv`. Failing-first differential pin:
+  `dream_escript_noshell_latin1_downcodes_like_otp` (`#[ignore]`d in
+  `dream_noshell_encoding_diff.rs`; remove the attribute when the boot routes to
+  the latin1 server). (b) the `+pc unicode` `~p` printable-range (erly-first,
   `erly-io-lib`). For a real interactive tty both VMs use prim_tty/utf8 and
   already MATCH -- the residuals are non-ASCII piped/escript output only.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
