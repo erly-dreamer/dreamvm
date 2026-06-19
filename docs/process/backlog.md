@@ -467,6 +467,29 @@ remaining work items.
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
     of scope for single-tenant resilience; note only.
+  - **Remote apply of a wire-decoded fun raises `badarg`** (surfaced by the
+    rpc/erpc surface differential `tests/rpc_erpc_surface_diff.rs`, carved out
+    as `KNOWN_DIVERGENT_FUN`). `erpc:call(Peer, Fun)` /
+    `erpc:multicall(Ns, Fun)` ship a `NewFun` closure as a `spawn_request`
+    arg; the remote child runs `erlang:apply(Fun, [])`. The closure decodes
+    over the wire correctly (module/old_index/uniq intact) and the spawn
+    SUCCEEDS, but `apply`-ing the decoded `NewFun` raises `error:badarg` where
+    C BEAM runs the fun (DREAM -> `{exception, undef, ...}` per node; OTP ->
+    the fun's value, e.g. `peer_fun_ran` / `{ok, ok}`). MFA-based
+    `erpc:call(Peer, M, F, A)` is correct; only the FUN payload path fails.
+    Owning crate: `dreamvm-interp` (resolve a wire-decoded `NewFun` to its
+    loaded-module lambda-table entry before apply). The differential test
+    asserts the divergent value so it flips loudly when fixed.
+  - **`erpc:multicall([Up, Down], M, F, A)` hangs when `Down` was never
+    connected** (carved out as `KNOWN_DIVERGENT_NOCONN_MC` in the same test).
+    The single-node `erpc:call(Down, ...)` noconnection path is correct
+    (delivers `{spawn_reply, _, error, noconnection}` -> `error:{erpc,
+    noconnection}`), but the `multicall` COLLECTION receive never gets a
+    per-node `noconnection` result for the never-connected node, so the
+    collection `receive` blocks forever (OTP -> `[{ok, _}, {error, {erpc,
+    noconnection}}]`). Owning crate: `dreamvm-distribution` / the erpc
+    multicall collection path -- the unreachable-node spawn_request must
+    synthesize the per-node noconnection result the collection awaits.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
@@ -686,13 +709,6 @@ OPEN gaps:
   ignored), shared by the local and dist spawn_request paths. Tracked under
   `## Distribution` -> "Dist `spawn_request` custom-tag + reply-mode options",
   with the failing-first oracle `tests/mnesia_dist.rs`.
-- **`erlang:spawn_request_abandon/1`** -- deferred (filed alongside the
-  2026-06-14 spawn-family sweep). DREAM's `spawn_request/4` delivers its
-  success reply to the caller's mailbox synchronously before the BIF
-  returns, so there is never a still-pending request to abandon: a faithful
-  `spawn_request_abandon/1` would always return `false`. Promote when a
-  genuine async-spawn-cancel consumer pattern lands (would require making
-  the local spawn_request reply itself async first).
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
 - **`zlib:deflateParams/3` mid-stream continuity** -- true in-stream

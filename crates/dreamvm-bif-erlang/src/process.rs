@@ -6911,6 +6911,124 @@ fn bif_erts_internal_dist_spawn_request_4(
     }
 }
 
+/// `erlang:spawn_request_abandon(ReqId) -> boolean()`.
+///
+/// Abandon a previously issued `spawn_request`. `ReqId` is the reference a prior
+/// `spawn_request/2,3,4,5` returned in a call from THIS process. After a
+/// successful abandon the caller is unaffected by the request's future direct
+/// effects: no `spawn_reply` message is delivered and no origin monitor / custom
+/// DOWN tag is installed when the (now-irrelevant) `DOP_SPAWN_REPLY` lands. The
+/// request is not withdrawn -- the remote node may still create the child -- but
+/// the spawn's direct effects on the caller are cancelled.
+///
+/// Returns:
+/// - `true` -- the request was outstanding (no reply seen yet) and is now
+///   abandoned.
+/// - `false` -- `ReqId` does not correspond to an outstanding request from this
+///   process (already replied, or never issued here).
+/// - raises `error:badarg` if `ReqId` is not a reference.
+///
+/// This is the linchpin of the `rpc`/`erpc` timeout paths: `erpc:call/5` (and
+/// `rpc:call/5`, which routes through `erpc` from OTP 27+) issues the remote
+/// call as `spawn_request(N, erpc, execute_call, [...], [{reply, error_only},
+/// monitor])` and, on its receive timeout, calls `spawn_request_abandon(ReqId)`
+/// inside `erpc:result(timeout, ...)` -> `call_abandon/1` so the late reply
+/// cannot reach the caller. The preloaded `erlang.erl` body is a
+/// `nif_error(undefined)` stub (`erts/preloaded/src/erlang.erl:11497`), so
+/// without this BIF every `rpc`/`erpc` timeout raised `error:undefined` instead
+/// of `{badrpc, timeout}` / `error:{erpc, timeout}`.
+///
+/// DREAM tracks an outstanding remote request by the initiator-side reply state
+/// (`dist_spawn_reply_state`, recorded for non-default reply configs -- which
+/// the `{reply, error_only}` `erpc` path always is), the as-yet-unflushed
+/// `pending_dist_spawn_requests` entry, or the origin monitor the confirming
+/// reply would key on. Abandoning removes the reply state and any not-yet-sent
+/// pending request, and marks the ref in `dist_spawn_abandoned` so the inbound
+/// `DOP_SPAWN_REPLY` handlers drop the reply with no side effect.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
+/// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
+/// `spawn_request_abandon_1` removing the pending `ERTS_MON_TYPE_DIST_PROC`
+/// monitor.
+#[bif(
+    module = "erlang",
+    name = "spawn_request_abandon",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_spawn_request_abandon_1(
+    caller: &Pid,
+    reqid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Must be a reference, else badarg (OTP: "fail with a badarg exception if
+    // ReqId is not a reference").
+    let req_ref: ErlRef = match reqid_term.view() {
+        ReprView::Ref(r) => r.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let caller_erl = caller.inner().clone();
+
+    // An outstanding request from this caller is evidenced by ANY of:
+    //   * the initiator-side reply state keyed on the ref (the `{reply,
+    //     error_only}` erpc/rpc path always records it);
+    //   * an unflushed `pending_dist_spawn_requests` entry this caller queued
+    //     (abandon arrived before the daemon drained the queue);
+    //   * the origin monitor `monitors_out[ref]` (installed by the confirming
+    //     reply for the `monitor` option) -- present means a reply already
+    //     landed, so NOT outstanding for the message-suppression sense, but the
+    //     caller still owns the monitor and OTP removes it on abandon.
+    let had_reply_state = table.dist_spawn_reply_state.remove(&req_ref).is_some();
+
+    let had_pending = {
+        let before = table.pending_dist_spawn_requests.len();
+        table
+            .pending_dist_spawn_requests
+            .retain(|r| !(r.request_ref == req_ref && r.from == caller_erl));
+        table.pending_dist_spawn_requests.len() != before
+    };
+
+    // Remove any origin monitor the caller holds keyed on the spawn ref (the
+    // confirming-reply monitor) and queue a DOP_DEMONITOR_P for a remote child,
+    // mirroring `demonitor/1`. Also drop the custom DOWN tag.
+    let had_monitor = {
+        let target = table
+            .get(&caller_erl)
+            .and_then(|p| p.monitors_out.get(&req_ref).cloned());
+        if let Some(tgt) = target {
+            if tgt.node() != table.local_node() {
+                table
+                    .pending_dist_demonitors
+                    .push(dreamvm_process::PendingDistDemonitor {
+                        target_node: tgt.node().as_str().to_string(),
+                        watcher: caller_erl.clone(),
+                        target: tgt.clone(),
+                        ref_: req_ref.clone(),
+                    });
+            }
+            let mref = MonitorRef(req_ref.clone());
+            table.demonitor(&caller_erl, &tgt, &mref, false);
+            true
+        } else {
+            false
+        }
+    };
+    table.monitor_tags.remove(&req_ref);
+
+    let outstanding = had_reply_state || had_pending || had_monitor;
+    if outstanding {
+        // Mark the ref so a late `DOP_SPAWN_REPLY` is dropped with no message /
+        // monitor side effect on the caller. Harmless if no reply ever arrives
+        // (the set entry simply persists; the ref is unique and never reused).
+        table.dist_spawn_abandoned.insert(req_ref);
+        Ok(cached_atom!("true"))
+    } else {
+        Ok(cached_atom!("false"))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:spawn_request/4 -- LOCAL (same-node) async spawn
 // ---------------------------------------------------------------------------
@@ -9364,6 +9482,20 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: 5,
         func: bif_erts_internal_dist_spawn_request_4_shim,
     },
+    // erlang:spawn_request_abandon/1 -- abandon a pending spawn_request so a
+    // late DOP_SPAWN_REPLY has no effect on the caller. The linchpin of the
+    // rpc/erpc timeout paths (erpc:result(timeout,...) -> call_abandon/1); the
+    // preloaded erlang.beam body is a nif_error(undefined) stub, so this entry
+    // (plus the dispatch_runtime_bif intercept) is what makes the BIF win over
+    // the stub. OTP source: erts/preloaded/src/erlang.erl spawn_request_abandon/1;
+    // erts/emulator/beam/dist.c spawn_request_abandon_1.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_request_abandon",
+        arity: 1,
+        cost: 2,
+        func: bif_spawn_request_abandon_1_shim,
+    },
     // erts_internal:spawn_request/4 -- LOCAL (same-node) async spawn.
     //
     // OTP's `erlang:spawn_request/5` routes here when `Node =:= node()`.
@@ -11121,6 +11253,85 @@ mod tests {
         assert!(
             is_atom_named(&result, "false"),
             "demonitor of unknown ref with [info] must return false"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:spawn_request_abandon/1
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn spawn_request_abandon_non_ref_is_badarg() {
+        // OTP: "fail with a badarg exception if ReqId is not a reference".
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let not_a_ref = cached_atom!("notaref");
+
+        let err = bif_spawn_request_abandon_1_inner(&caller, not_a_ref, &mut pt)
+            .expect_err("must badarg");
+        // The exception reason is the atom `badarg`.
+        assert!(
+            format!("{err:?}").contains("badarg"),
+            "non-ref ReqId must raise badarg, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_request_abandon_unknown_ref_is_false() {
+        // OTP: `false` when ReqId is not an outstanding request from the caller.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let r = ErlRef::new(nonode_atom().clone(), 0, &[4242, 0, 0]).unwrap();
+        let ref_term = Term::reference(Ref::new(r));
+
+        let result = bif_spawn_request_abandon_1_inner(&caller, ref_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "false"),
+            "abandon of an unknown ref must return false, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_request_abandon_outstanding_reply_state_is_true_and_marks_abandoned() {
+        // An outstanding request is evidenced by the initiator-side reply state
+        // the dist_spawn_request BIF records (the `{reply, error_only}` erpc/rpc
+        // path always records it). Abandon must return `true`, drop the reply
+        // state, and mark the ref so a late SPAWN_REPLY is dropped.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let r = ErlRef::new(nonode_atom().clone(), 0, &[7, 0, 0]).unwrap();
+        let ref_term = Term::reference(Ref::new(r.clone()));
+
+        // Mimic the dist_spawn_request `{reply, error_only}` record.
+        pt.dist_spawn_reply_state.insert(
+            r.clone(),
+            dreamvm_process::DistSpawnReplyState {
+                reply_tag: cached_atom!("spawn_reply"),
+                no_smsg: true,
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: None,
+            },
+        );
+
+        let result = bif_spawn_request_abandon_1_inner(&caller, ref_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "abandon of an outstanding request must return true, got {result:?}"
+        );
+        assert!(
+            !pt.dist_spawn_reply_state.contains_key(&r),
+            "abandon must drop the initiator reply state"
+        );
+        assert!(
+            pt.dist_spawn_abandoned.contains(&r),
+            "abandon must mark the ref so a late SPAWN_REPLY is suppressed"
         );
     }
 

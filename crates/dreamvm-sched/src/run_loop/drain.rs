@@ -2088,6 +2088,16 @@ impl Scheduler {
                 } => {
                     let key = to.into_inner();
 
+                    // Abandoned request (`erlang:spawn_request_abandon/1`): drop
+                    // the reply with NO side effect -- no message, no origin
+                    // monitor, no custom DOWN tag. The `rpc`/`erpc` timeout path
+                    // abandons the request so the timed-out reply never reaches
+                    // the caller (OTP `spawn_request_abandon/1` semantics).
+                    if self.table.dist_spawn_abandoned.remove(request_id.inner()) {
+                        self.table.dist_spawn_reply_state.remove(request_id.inner());
+                        continue;
+                    }
+
                     // Look up the initiator-side reply state the BIF recorded
                     // (reply tag + reply-mode flags + monitor DOWN tag), keyed by
                     // the spawn ref. Absent -> OTP defaults (tag `spawn_reply`,

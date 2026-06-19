@@ -1133,6 +1133,26 @@ pub struct ProcessTable {
     /// no GC rootset entry (see [`DistSpawnReplyState`]).
     pub dist_spawn_reply_state: HashMap<ErlRef, DistSpawnReplyState>,
 
+    /// Spawn refs for distributed `spawn_request`s the initiator has abandoned
+    /// via `erlang:spawn_request_abandon/1` before the `DOP_SPAWN_REPLY`
+    /// arrived. A late reply for an abandoned ref must have NO direct effect on
+    /// the caller: no `spawn_reply` message is delivered and no origin monitor /
+    /// custom DOWN tag is installed (OTP `spawn_request_abandon/1` semantics --
+    /// "the caller will not be affected by future direct effects of the spawn
+    /// request itself"; `erts/preloaded/src/erlang.erl:11451`). The inbound
+    /// `DOP_SPAWN_REPLY` handlers (`dreamvm-sched` `apply_dist_events` +
+    /// `dreamvm-distribution` router) consult and drain this set before any
+    /// message / monitor side effect.
+    ///
+    /// `erpc`/`rpc` rely on this: `erpc:call/5` (and `rpc:call/5`, which routes
+    /// through `erpc` in OTP 27+) issues the remote call as a `spawn_request`
+    /// with `{reply, error_only}, monitor` and, on its receive timeout, calls
+    /// `spawn_request_abandon/1` so the timed-out reply never contaminates the
+    /// caller's mailbox (`lib/kernel/src/erpc.erl` `result(timeout, ...)` ->
+    /// `call_abandon/1`). Without abandon support every `rpc`/`erpc` timeout
+    /// path crashes on the `nif_error(undefined)` stub.
+    pub dist_spawn_abandoned: std::collections::HashSet<ErlRef>,
+
     /// Local name registry: atom name -> pid-or-port.
     ///
     /// Implements `erlang:register/2`, `erlang:whereis/1`,
@@ -1304,6 +1324,7 @@ impl ProcessTable {
             alias_table: HashMap::new(),
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
+            dist_spawn_abandoned: std::collections::HashSet::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
@@ -1351,6 +1372,7 @@ impl ProcessTable {
             alias_table: HashMap::new(),
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
+            dist_spawn_abandoned: std::collections::HashSet::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers,

@@ -5100,7 +5100,17 @@ fn dispatch_runtime_bif(
     // which is only available at this level.
     if module_name == "erlang" {
         match (func_name, arity) {
-            ("alias", 0) | ("alias", 1) | ("unalias", 1) => {
+            // `erlang:alias/{0,1}`, `unalias/1`, and `spawn_request_abandon/1` are
+            // process-context BIFs whose preloaded `erlang.beam` bodies are
+            // `nif_error(undefined)` stubs. Without intercepting here, that stub
+            // executes (raising `error:undefined`) instead of the native BIF.
+            // `spawn_request_abandon/1` is the linchpin of every `rpc`/`erpc`
+            // timeout path (`erpc:result(timeout, ...)` -> `call_abandon/1`); the
+            // stub crash surfaced as `error:undefined` on every timed-out call.
+            // OTP: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
+            // (`nif_error(undefined)` stub); `erts/emulator/beam/dist.c`
+            // `spawn_request_abandon_1`.
+            ("alias", 0) | ("alias", 1) | ("unalias", 1) | ("spawn_request_abandon", 1) => {
                 if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
                     let caller = Pid::new(caller_pid.clone());
                     return Some(
@@ -5109,7 +5119,8 @@ fn dispatch_runtime_bif(
                             .map(|r| match r {
                                 dreamvm_error::BifReturn::Term(t) => t,
                                 _ => unreachable!(
-                                    "alias/unalias BIFs do not trap or use HO dispatch"
+                                    "alias/unalias/spawn_request_abandon BIFs do not trap \
+                                     or use HO dispatch"
                                 ),
                             }),
                     );

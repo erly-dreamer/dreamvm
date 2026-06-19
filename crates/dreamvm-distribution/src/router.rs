@@ -1821,6 +1821,16 @@ pub fn apply_events_to_table(
             } => {
                 let key = to.into_inner();
 
+                // Abandoned request (`erlang:spawn_request_abandon/1`): drop the
+                // reply with NO side effect -- no message, no origin monitor, no
+                // custom DOWN tag. The `rpc`/`erpc` timeout path abandons the
+                // request so the timed-out reply never reaches the caller.
+                // Mirrors the live `apply_dist_events` path in `dreamvm-sched`.
+                if table.dist_spawn_abandoned.remove(request_id.inner()) {
+                    table.dist_spawn_reply_state.remove(request_id.inner());
+                    continue;
+                }
+
                 // Look up the initiator-side reply state the BIF recorded (reply
                 // tag + reply-mode flags + monitor DOWN tag), keyed by the spawn
                 // ref. Absent -> OTP defaults. Mirrors the live `apply_dist_events`
