@@ -2162,29 +2162,8 @@ shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +
 empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
 
 State: `rebar3 version`, `rebar3 new lib mylib`, and `rebar3 compile` run
-green: `version` is byte-identical, exit 0; `new` produces all 6 files (offline
-AND online), matching C BEAM; `compile` on the generated project verifies
-dependencies, analyzes applications, and compiles `mylib` exit 0. The
-boot-driver-drain blocker is closed: the `-s`/`-eval`/`-run` boot driver's
-`drive_until_exit` loop now retries on open ports when the run queue drains, so
-a process parked on a `{spawn,Cmd}` port `receive` is woken by the tokio reader
-delivery instead of wedging. The same gap affected `os:cmd/1`,
-`rebar_utils:sh/2`, and CT's `test_server` port watchdog.
-Open blockers:
-- None currently documented for `rebar3 new` or `rebar3 compile`.
-
-Closed compatibility gaps:
-- **GAP-R4 (closed 2026-06-15; `dreamvm-port` + `dreamvm-sched`): `{spawn,
-  Cmd}` port data now honours list (non-binary) mode.**
-  `open_port({spawn, "echo hi"}, [exit_status])` without the `binary` option
-  should deliver `{P, {data, "hi\n"}}`, matching C BEAM 29.0.1's charlist
-  payload. DREAM previously delivered `{P, {data, <<"hi\n">>}}` for every port
-  data message, which left `rebar3 new`'s generated LICENSE author line empty
-  because rebar3 string-matches `os:cmd` output. The fix records
-  `PortConfig::binary_mode` on the live port and has scheduler delivery encode
-  data as a proper byte list unless the port was opened in binary mode. Pinned
-  by `dreamvm-port`'s `port_data_message_honours_default_list_mode` and
-  `dreamvm-sched`'s `port_stdout_default_mode_delivered_as_byte_list`.
+green. Open blockers: none for `new` or `compile`. Forward surface: `shell`,
+`eunit`, `ct`, `release` not yet exercised through the loop.
 
 Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff (not required
 since the drain fix -- `rebar3 new` boots the inets tree cleanly now -- but
@@ -2225,38 +2204,11 @@ Terminating erlang` right after "Common Test starting", a no-tty `-s` shell
 artifact -- so `ct:run_test/1` is the authoritative C BEAM oracle per the
 design doc.) Remaining forward work:
 
-- **B-CT-TSSPIN RESOLVED 2026-06-16 (`dreamvm-interp`).** Root cause: a
-  no-clause `receive after T` compiles to `Label; WaitTimeout`, not to a
-  `LoopRec` scanner. The scheduler correctly woke the timetrap process for a
-  pending signal, but the interpreter resumed at the marker label, never drained
-  the signal, parked, and was immediately re-enqueued again. `WaitTimeout` now
-  drains signals before parking and only jumps back to the start label when that
-  label leads to `LoopRec`; no-clause receives keep parked even when mailbox
-  messages are present. Manual repro on 2026-06-16:
-  `dream ct_run -no_auto_compile -dir suites -suite trivial_SUITE -logdir <d>`
-  reaches `TEST COMPLETE, 2 ok, 2 failed of 4 test cases` and no longer hits the
-  boot apply slot budget.
-- **DT-CT-2 MVP differential RESOLVED 2026-06-16 (`dreamvm-cli`
-  acceptance).** The committed `trivial_SUITE` fixture has two passing and two
-  failing cases. `ct_run_prebuilt_trivial_suite_matches_c_beam_oracle` copies
-  the prebuilt BEAM into a temp suite dir, runs
-  `dream ct_run -no_auto_compile -dir <suite> -suite trivial_SUITE -logdir <d>`,
-  asserts exit status 1, the `TEST COMPLETE, 2 ok, 2 failed of 4 test cases`
-  summary, the absence of the boot-driver slot-budget spin, and the timestamped
-  CT log tree (`index.html`, `all_runs.html`, `totals.info`, per-suite
-  `suite.log`) against the captured C BEAM oracle.
 - **DT-CT-3** log/HTML sanity (partly covered by the DT-CT-2 acceptance; next
   step is per-case HTML/content sanity for pass/fail pages and captured
   testcase IO), **DT-CT-4** runtime suite compile (shares the `compile:file`
   source prereq with typer DT-5 / dialyzer DT-2), **DT-CT-5** realistic
   single-node suite; DT-CT-6 distributed CT / hooks / cover deferred.
-- **`iex` prompt hang resolved (`dreamvm-cli`/interp interactive Elixir
-  shell).** Root cause: `InitArgs` collapsed CLI flags into a map, so
-  `init:get_arguments/0` hid explicit `-user elixir` and lost the source
-  order OTP `user_sup:check_flags/3` uses. The fix preserves ordered flag
-  occurrences for full-list walkers while keeping map lookup for
-  `init:get_argument/1`. Recheck 2026-06-15: `dream iex --version` and
-  `printf ':init.stop()\n' | dream iex` exit 0.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
