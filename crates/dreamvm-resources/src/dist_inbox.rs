@@ -457,6 +457,16 @@ pub enum DistEvent {
         pid: ErlPid,
         /// On error: the error reason atom name. Empty on success.
         error_reason: String,
+        /// Whether the reply's `ERTS_DIST_SPAWN_FLAG_MONITOR` bit is set: the
+        /// target node established the requested monitor on the new child.
+        ///
+        /// The initiator uses this to install the local origin monitor
+        /// (`monitors_out[spawn_ref] = child`) that the reverse
+        /// `DOP_MONITOR_P_EXIT` Down is gated on. OTP creates this monitor
+        /// optimistically at `dist_spawn_request` time (`dist.c:6107`,
+        /// `am_pending`) and the spawn_reply confirms/points it at the child;
+        /// DREAM installs it on the confirming reply. Bit 1 per `dist.h:186`.
+        monitor: bool,
     },
 
     /// A remote node went down.

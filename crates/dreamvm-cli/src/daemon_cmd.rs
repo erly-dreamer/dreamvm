@@ -5607,11 +5607,24 @@ async fn run_until_signal(
         flush_pending_dist_demonitors(node, scheduler).await;
         flush_pending_dist_links(node, scheduler).await;
         flush_pending_dist_exits(node, scheduler).await;
+        // Spawn-reply replies (which insert the connection-level
+        // `dist_links` / `dist_monitors` entries via `send_spawn_reply`) MUST
+        // flush BEFORE the link-exit drain. A spawn_request child can be spawned
+        // AND exit within the same scheduler batch as the request that created
+        // it (the child's body may be a bare `Mod ! Msg, ok`); its exit parks a
+        // `PendingDistLinkExit` whose reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`
+        // are driven off those same connection tables. If the link-exit drain
+        // ran first, the tables would still be empty (the reply that fills them
+        // not yet flushed) and the reverse signals would be silently lost --
+        // the initiator's `[link, monitor]` would never see the `DOWN`. OTP
+        // establishes the link/monitor atomically at child creation
+        // (`erl_create_process` with `SPO_LINK` + the spawn monitor), before the
+        // child runs; flushing the reply before the exit recovers that ordering.
+        flush_pending_dist_spawn_requests(node, scheduler).await;
+        flush_pending_dist_spawn_req_replies(node, scheduler).await;
         flush_pending_dist_link_exits(node, scheduler).await;
         flush_pending_dist_unlinks(node, scheduler).await;
         flush_pending_dist_noproc_replies(node, scheduler).await;
-        flush_pending_dist_spawn_requests(node, scheduler).await;
-        flush_pending_dist_spawn_req_replies(node, scheduler).await;
 
         // 3. Poll every peer once, pushing inbound dist events onto the
         //    scheduler's inbox (task #5 chunk 3b). NodeUp deliveries
@@ -6349,6 +6362,8 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
                 entry.arity,
                 &entry.args,
                 entry.request_ref.clone(),
+                entry.link,
+                entry.monitor,
             )
             .await;
         match result {

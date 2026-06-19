@@ -1077,11 +1077,13 @@ pub fn collect_dist_events(
             request_id,
             to,
             result,
+            flags,
             ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
+            let monitor = flags.monitor_setup;
             match result {
                 SpawnResult::Spawned(pid) => {
                     inbox.push(DistEvent::SpawnReply {
@@ -1090,6 +1092,7 @@ pub fn collect_dist_events(
                         ok: true,
                         pid: pid.clone().into(),
                         error_reason: String::new(),
+                        monitor,
                     });
                     Ok(true)
                 }
@@ -1102,6 +1105,7 @@ pub fn collect_dist_events(
                         ok: false,
                         pid: to_clone.into(),
                         error_reason: reason_atom.as_str().to_owned(),
+                        monitor: false,
                     });
                     Ok(true)
                 }
@@ -1812,8 +1816,24 @@ pub fn apply_events_to_table(
                 ok,
                 pid,
                 error_reason,
+                monitor,
             } => {
                 let key = to.into_inner();
+
+                // Install the initiator's local origin monitor on a successful
+                // spawn whose reply confirmed the monitor (mirrors the live
+                // `apply_dist_events` path in `dreamvm-sched`): the reverse
+                // `DOP_MONITOR_P_EXIT` Down is gated on `monitors_out` holding
+                // the spawn ref, but the initiating BIF does not record it.
+                // OTP records it optimistically at request time (`dist.c:6107`);
+                // DREAM installs it on the confirming reply. See the sched path.
+                if ok
+                    && monitor
+                    && let Some(proc) = table.get_mut(&key)
+                {
+                    proc.monitors_out
+                        .insert(request_id.inner().clone(), pid.inner().clone());
+                }
 
                 // Build {spawn_reply, Ref, ok|error, Pid|Reason}.
                 let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (

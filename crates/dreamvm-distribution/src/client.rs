@@ -1301,6 +1301,8 @@ impl PeerConnection {
         arity: u32,
         args: &Term,
         request_ref: ErlRef,
+        link: bool,
+        monitor: bool,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
     ) -> Result<bool, DistError> {
@@ -1332,7 +1334,23 @@ impl PeerConnection {
                 function: function_atom,
                 arity,
                 arg_list: etf_args,
-                options: Vec::new(),
+                // Carry the `link` / `monitor` spawn options into the wire
+                // option list. OTP `dist.c` `dsig_send_spawn_request` emits the
+                // (rebuilt) option list as the SPAWN_REQUEST control tuple's
+                // OptList; the peer translates `link` / `monitor` into
+                // `SPO_LINK` / `SPO_MONITOR` on the new child. Without them the
+                // peer spawns an unlinked, unmonitored child and the reverse
+                // `DOP_EXIT` / `DOP_MONITOR_P_EXIT` are never sent.
+                options: {
+                    let mut options = Vec::new();
+                    if link {
+                        options.push(erly_erldist::SpawnOption::Link);
+                    }
+                    if monitor {
+                        options.push(erly_erldist::SpawnOption::Monitor);
+                    }
+                    options
+                },
                 trace_token: None,
             })
             .await?;

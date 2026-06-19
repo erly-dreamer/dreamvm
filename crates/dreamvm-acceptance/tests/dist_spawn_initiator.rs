@@ -312,17 +312,6 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "REAL DREAM-as-initiator defect this test surfaces: n1 (the \
-            initiator) daemon PANICS while flushing the queued spawn_request to \
-            the wire -- `Term word has a reserved/unclaimed primary tag 0b101` \
-            (a raw heap pointer) when ETF-encoding the arg list (a Pid) at the \
-            BIF -> PendingDistSpawnRequest -> daemon flush boundary \
-            (daemon_cmd::flush_pending_dist_spawn_requests -> \
-            node::send_spawn_request, encoding &entry.args). An ownership-boundary \
-            escape on the spawn_request-initiator args path; detach the args off \
-            the process heap before flush. The peer-into-DREAM direction is green \
-            (dist_spawn_link_monitor.rs). Un-ignore once the args-detach fix \
-            lands. Run with `-- --ignored` to reproduce."]
 fn dream_as_initiator_spawn_request_daemon_to_daemon() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP dist_spawn_initiator: mise OTP 29.0.1 not installed.");

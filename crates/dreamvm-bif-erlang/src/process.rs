@@ -6303,19 +6303,32 @@ fn bif_erts_internal_group_leader_2(
 /// DREAM implementation:
 /// - Validates `Node` is an atom, `{M, F, A}` is a 3-tuple of atom/atom/list.
 /// - Generates a fresh correlation reference.
+/// - Parses the `link` / `monitor` atoms out of `Opts` and carries them on the
+///   queued `PendingDistSpawnRequest` so the daemon emits them in the
+///   `DOP_SPAWN_REQUEST` option list. Without them the target node never
+///   establishes the link/monitor and the reverse `DOP_EXIT` /
+///   `DOP_MONITOR_P_EXIT` are never sent, so the initiator's `[link, monitor]`
+///   `{'EXIT', ...}` / `{'DOWN', ...}` never arrive.
 /// - Queues a `PendingDistSpawnRequest` on the process table for the daemon's
 ///   `flush_pending_dist_spawn_requests` to drain and emit as
 ///   `DOP_SPAWN_REQUEST`.
-/// - Returns `{Ref, false}` (no monitor option for plain spawn; OTP would return
-///   `{Ref, true}` when `monitor` is in `Opts`).
+/// - Returns the tag-dependent result that OTP's `erlang.erl` wrappers expect:
+///   a **bare `Ref`** for `Tag == spawn_request` (the `spawn_request/4,5` body
+///   guards on `is_reference(Ref)`), or `{Ref, MonOpt}` for `Tag ==
+///   spawn_opt` (the `spawn_opt/5` body destructures `{Ref, MonOpt}`).
+///   Returning the tuple unconditionally crashes the `spawn_request/5` caller
+///   with `case_clause`, which silently kills the initiating process before any
+///   reply can be matched.
 ///
 /// The calling process then blocks in a `receive` matching `{spawn_reply, Ref,
 /// ok, Pid}` or `{spawn_reply, Ref, error, Reason}` (per the OTP
-/// `erlang:spawn_opt/5` body in preloaded `erlang.erl`).
+/// `erlang:spawn_opt/5` / `spawn_request/5` bodies in preloaded `erlang.erl`).
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl` `dist_spawn_request/4`;
-/// the Erlang stub calls the C NIF `erts_internal_dist_spawn_request_4`
-/// in `erl_bif_unique.c`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_opt/5` (line ~11052) and
+/// `spawn_request/5` (line ~11443); `erts/emulator/beam/dist.c`
+/// `erts_internal_dist_spawn_request_4` (line 5826) -- the `ok_result = ref`
+/// (bare ref) vs `ok_result = TUPLE2(hp, ref, spawns_monitor)` branch on
+/// `BIF_ARG_4 == am_spawn_request` (line 6070).
 #[bif(
     module = "erts_internal",
     name = "dist_spawn_request",
@@ -6327,8 +6340,8 @@ fn bif_erts_internal_dist_spawn_request_4(
     caller: &Pid,
     node_term: Term,
     mfa_term: Term,
-    _opts: Term,
-    _tag: Term,
+    opts: Term,
+    tag: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate Node is an atom. Return the atom `badarg` (not an exception) per
@@ -6385,6 +6398,20 @@ fn bif_erts_internal_dist_spawn_request_4(
         .and_then(|p| p.group_leader.clone())
         .unwrap_or_else(|| caller_erl.clone());
 
+    // Parse the `link` / `monitor` spawn options out of `Opts`. OTP scans the
+    // option list for `am_link` / `am_monitor` and translates them to
+    // `ERTS_ML_FLG_SPAWN_LINK` / `ERTS_ML_FLG_SPAWN_MONITOR` (`dist.c:5887`,
+    // `dist.c:5890`); the daemon carries them into the `DOP_SPAWN_REQUEST`
+    // option list so the target node establishes the link/monitor on the new
+    // child and emits the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` on its exit.
+    let opts_list = collect_list(&opts);
+    let has_link = opts_list
+        .iter()
+        .any(|o| matches!(o.view(), ReprView::Atom(a) if a.atom().as_str() == "link"));
+    let has_monitor = opts_list
+        .iter()
+        .any(|o| matches!(o.view(), ReprView::Atom(a) if a.atom().as_str() == "monitor"));
+
     // Queue the pending spawn request.
     table
         .pending_dist_spawn_requests
@@ -6397,11 +6424,35 @@ fn bif_erts_internal_dist_spawn_request_4(
             arity,
             args,
             request_ref: request_ref.clone(),
+            link: has_link,
+            monitor: has_monitor,
         });
 
-    // Return {Ref, false}  -- false means no monitor option.
+    // Return the tag-dependent result the OTP `erlang.erl` wrapper expects:
+    //
+    //   Tag == spawn_request  ->  Ref            (spawn_request/4,5 guards on
+    //                                              `is_reference(Ref)`)
+    //   Tag == spawn_opt      ->  {Ref, MonOpt}  (spawn_opt/5 destructures the
+    //                                              tuple; MonOpt = whether the
+    //                                              monitor option was given)
+    //
+    // OTP `dist.c:6070`: `ok_result = ref` for `am_spawn_request`, else
+    // `ok_result = TUPLE2(hp, ref, spawns_monitor)`. Returning the tuple for
+    // `spawn_request` makes the wrapper's `Ref when is_reference(Ref)` clause
+    // fail with `case_clause`, silently killing the initiating process.
     let ref_term = Term::reference(dreamvm_term::Ref::new(request_ref));
-    Ok(Term::tuple(vec![ref_term, cached_atom!("false")]))
+    let is_spawn_request_tag =
+        matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_request");
+    if is_spawn_request_tag {
+        Ok(ref_term)
+    } else {
+        let mon_opt = if has_monitor {
+            cached_atom!("true")
+        } else {
+            cached_atom!("false")
+        };
+        Ok(Term::tuple(vec![ref_term, mon_opt]))
+    }
 }
 
 // ---------------------------------------------------------------------------

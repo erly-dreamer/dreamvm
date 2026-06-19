@@ -1678,6 +1678,11 @@ impl DreamNode {
     /// Returns `Ok(true)` when the request was flushed, `Ok(false)` when the
     /// target node is not connected or `DFLAG_SPAWN` was not negotiated.
     ///
+    /// `link` / `monitor` carry the requested spawn options into the wire option
+    /// list (`SpawnOption::Link` / `SpawnOption::Monitor`); the target node uses
+    /// them to establish the link/monitor on the new child and emit the reverse
+    /// `DOP_EXIT` / `DOP_MONITOR_P_EXIT` on its exit.
+    ///
     /// # OTP citation
     ///
     /// `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
@@ -1692,6 +1697,8 @@ impl DreamNode {
         arity: u32,
         args: &Term,
         request_ref: erly_symbols::Ref,
+        link: bool,
+        monitor: bool,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         let atom_table = Arc::clone(&self.atom_table);
@@ -1705,6 +1712,8 @@ impl DreamNode {
                     arity,
                     args,
                     request_ref,
+                    link,
+                    monitor,
                     local_id.as_ref(),
                     &atom_table,
                 )

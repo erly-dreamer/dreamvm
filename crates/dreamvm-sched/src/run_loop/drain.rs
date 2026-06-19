@@ -2082,8 +2082,32 @@ impl Scheduler {
                     ok,
                     pid,
                     error_reason,
+                    monitor,
                 } => {
                     let key = to.into_inner();
+
+                    // Install the initiator's local origin monitor. With the
+                    // `monitor` spawn option the requester watches the new child
+                    // keyed on the spawn ref; the reverse `DOP_MONITOR_P_EXIT`
+                    // delivers a `Signal::Down` on the child's exit, but the
+                    // interpreter gates that Down on `monitors_out` still holding
+                    // the ref (the demonitor-race guard). The initiating BIF
+                    // (`erts_internal:dist_spawn_request/4`) does not record the
+                    // origin monitor, so without this the Down is discarded and
+                    // the `[monitor]` DOWN never reaches the caller. OTP records
+                    // the origin monitor optimistically at request time
+                    // (`dist.c:6107`, `am_pending`); the confirming reply is the
+                    // first point DREAM learns the child pid + that the monitor
+                    // was actually established, so it installs `monitors_out[
+                    // spawn_ref] = child` here. Only on a successful spawn whose
+                    // reply set `ERTS_DIST_SPAWN_FLAG_MONITOR`.
+                    if ok
+                        && monitor
+                        && let Some(proc) = self.table.get_mut(&key)
+                    {
+                        proc.monitors_out
+                            .insert(request_id.inner().clone(), pid.inner().clone());
+                    }
                     let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
                         self.env.atom_table.intern("spawn_reply"),
                         self.env.atom_table.intern("ok"),
