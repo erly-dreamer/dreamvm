@@ -24,6 +24,15 @@
 //! - `presence`   -- Presence join/leave churn: `--churns` LVs join/leave a
 //!   topic, an observer LV times the presence_diff propagation. JSON:
 //!   `diffs_per_sec`, `p50_us`, `p99_us`.
+//! - `http`       -- the Phase-0.5 `GET /api/work?n=..&size=..` work endpoint
+//!   (compute + GC + JSON + ETS) under N concurrent clients. JSON:
+//!   `requests`, `throughput_per_sec`, `p50_us`, `p99_us`.
+//! - `mixed`      -- the ADR-0019 weighted basket: each client is assigned to
+//!   one of the five classes above by `--mix-weights` (default
+//!   40/15/15/10/20), all classes run concurrently. Prints ONE JSON line per
+//!   populated class (`"mode":"mixed"`, tagged `"class"`) plus a
+//!   `"mode":"mixed-summary"` line, so the aggregate step computes per-class
+//!   ratios.
 //!
 //! ## Usage
 //!
@@ -31,20 +40,29 @@
 //! ws-load-client --mode pingpong \
 //!   --port 4001 --ca ca.pem --cert client.pem --key client.key \
 //!   --clients 32 --duration-ms 5000
+//!
+//! ws-load-client --mode mixed \
+//!   --port 4001 --ca ca.pem --cert client.pem --key client.key \
+//!   --clients 64 --duration-ms 10000 \
+//!   --mix-weights 40,15,15,10,20 --work-n 64 --work-size 4 --mix-seed 1
 //! ```
 //!
 //! `--port`, `--ca`, `--cert`, `--key` are required. `--clients` (default 16),
 //! `--duration-ms` (default 5000), `--read-timeout-ms` (default 15000),
-//! `--pipeline` (default 8, saturation only), `--bumps` (default 50, fanout
-//! only), `--churns` (default 30, presence only) are optional. Exit status 0
-//! on a completed run, 2 on a usage/arg error.
+//! `--pipeline` (default 8, saturation/mixed), `--bumps` (default 50,
+//! fanout/mixed), `--churns` (default 30, presence/mixed), `--work-n`
+//! (default 64, http/mixed), `--work-size` (default 4, http/mixed),
+//! `--mix-weights` (default `40,15,15,10,20`; positional `a,b,c,d,e` or named
+//! `pingpong=..,http=..`), `--mix-seed` (default 1, mixed only) are optional.
+//! Exit status 0 on a completed run, 2 on a usage/arg error.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use dreamvm_acceptance::ws_load::{
-    LoadConfig, run_fanout, run_load, run_presence_churn, run_saturation,
+    LoadConfig, MixParams, MixWeights, run_fanout, run_http, run_load, run_mixed,
+    run_presence_churn, run_saturation,
 };
 
 fn main() -> ExitCode {
@@ -60,6 +78,10 @@ fn main() -> ExitCode {
     let mut pipeline: usize = 8;
     let mut bumps: u64 = 50;
     let mut churns: u64 = 30;
+    let mut work_n: u64 = 64;
+    let mut work_size: u64 = 4;
+    let mut mix_weights_spec: Option<String> = None;
+    let mut mix_seed: u64 = 1;
 
     let mut i = 1;
     while i < args.len() {
@@ -105,6 +127,22 @@ fn main() -> ExitCode {
                     churns = v;
                 }
             }
+            "--work-n" => {
+                if let Some(v) = val().and_then(|v| v.parse().ok()) {
+                    work_n = v;
+                }
+            }
+            "--work-size" => {
+                if let Some(v) = val().and_then(|v| v.parse().ok()) {
+                    work_size = v;
+                }
+            }
+            "--mix-weights" => mix_weights_spec = val(),
+            "--mix-seed" => {
+                if let Some(v) = val().and_then(|v| v.parse().ok()) {
+                    mix_seed = v;
+                }
+            }
             other => {
                 eprintln!("ws-load-client: unknown flag {other}");
                 return ExitCode::from(2);
@@ -118,13 +156,34 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "ws-load-client: --port, --ca, --cert, --key are required\n\
-                 usage: ws-load-client [--mode pingpong|saturation|fanout|presence] \
+                 usage: ws-load-client [--mode pingpong|saturation|fanout|presence|http|mixed] \
                  --port P --ca CA --cert C --key K \
                  [--clients N] [--duration-ms MS] [--read-timeout-ms MS] \
-                 [--pipeline D] [--bumps K] [--churns N]"
+                 [--pipeline D] [--bumps K] [--churns N] [--work-n N] [--work-size K] \
+                 [--mix-weights a,b,c,d,e] [--mix-seed S]"
             );
             return ExitCode::from(2);
         }
+    };
+
+    // Parse the mix weights up front so a bad spec fails fast (before booting
+    // the runtime or touching the network).
+    let mix_weights = match mix_weights_spec.as_deref() {
+        Some(spec) => match MixWeights::parse(spec) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("ws-load-client: --mix-weights: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => MixWeights::default(),
+    };
+    let mix_params = MixParams {
+        pipeline,
+        bumps,
+        churns,
+        work_n,
+        work_size,
     };
 
     let cfg = LoadConfig {
@@ -211,10 +270,51 @@ fn main() -> ExitCode {
             );
             println!("{}", r.to_json());
         }
+        "http" => {
+            let r = rt.block_on(run_http(cfg, work_n, work_size));
+            eprintln!(
+                "ws-load-client[http]: {} clients, {} requests (n={} size={}) in {:.1}ms => \
+                 {:.0} req/s, p50 {:.0}us p99 {:.0}us, {} errors",
+                r.clients,
+                r.total_requests,
+                work_n,
+                work_size,
+                r.wall.as_secs_f64() * 1000.0,
+                r.throughput_per_sec,
+                r.p50_us,
+                r.p99_us,
+                r.errors,
+            );
+            println!("{}", r.to_json());
+        }
+        "mixed" => {
+            let r = rt.block_on(run_mixed(cfg, mix_weights, mix_params, mix_seed));
+            eprintln!(
+                "ws-load-client[mixed]: {} clients across {} classes, weights {:?} seed {}",
+                r.total_clients,
+                r.per_class.len(),
+                r.weights.weights,
+                r.seed,
+            );
+            for c in &r.per_class {
+                eprintln!(
+                    "  [{}] {} clients => {} events, {:.0}/s, p50 {:.0}us p99 {:.0}us, {} errors",
+                    c.class.label(),
+                    c.clients,
+                    c.total_events,
+                    c.throughput_per_sec,
+                    c.p50_us,
+                    c.p99_us,
+                    c.errors,
+                );
+            }
+            // One machine-readable line per class + a summary line.
+            println!("{}", r.to_json_lines());
+        }
         other => {
             eprintln!(
                 "ws-load-client: unknown --mode {other} \
-                 (expected pingpong|saturation|fanout|presence)"
+                 (expected pingpong|saturation|fanout|presence|http|mixed)"
             );
             return ExitCode::from(2);
         }

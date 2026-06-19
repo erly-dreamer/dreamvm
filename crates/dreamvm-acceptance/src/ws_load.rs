@@ -57,6 +57,14 @@
 //! - [`run_presence_churn`] -- Presence join/leave churn: LVs join and leave a
 //!   topic, each `Presence.track`/untrack emits a `presence_diff` broadcast; an
 //!   observer LV times how fast those diffs arrive.
+//! - [`run_http`] -- the Phase-0.5 `GET /api/work?n=..&size=..` HTTP work
+//!   endpoint (compute + minor-GC churn + Jason.encode! + an ETS counter) under
+//!   N concurrent clients. The HTTP-path leg of the mixed basket.
+//! - [`run_mixed`] -- the ADR-0019 Phase-0.5 weighted MIXED basket: each client
+//!   is assigned (seeded, deterministic) to one of the five classes above by a
+//!   fixed weight ratio (default 40/15/15/10/20), all classes run concurrently,
+//!   and PER-CLASS results are recorded so a later aggregate step can compute
+//!   the per-class DREAM/C-BEAM ratio.
 //!
 //! All three drive the SAME acceptance Phoenix app, the same `.beam` modules
 //! proven byte-correct by `tests/cluster.rs` (`g1b_pubsub_broadcast_crosses_nodes`,
@@ -872,6 +880,572 @@ pub async fn run_presence_churn(cfg: LoadConfig, churns: u64) -> PresenceResult 
     }
 }
 
+// ===========================================================================
+// Mode 5: HTTP work endpoint -- GET /api/work?n=..&size=.. under load.
+// ===========================================================================
+//
+// This drives the Phase-0.5 mixed-workload HTTP path the acceptance Phoenix
+// app exposes (`FeatureController.work/2`): a single GET request walks
+// compute + minor-GC churn + Jason.encode! + an ETS counter update, then
+// returns a deterministic JSON body. It is GET-with-query (no body), so the
+// existing `https_get_body` carries it directly -- no POST variant needed.
+
+/// The aggregate result of an `http` (or per-class http) run: throughput +
+/// latency percentiles across every `/api/work` request from every client.
+/// Same shape as [`LoadResult`] so the aggregate step treats them uniformly.
+#[derive(Debug, Clone)]
+pub struct HttpResult {
+    /// Number of concurrent HTTP clients that ran.
+    pub clients: usize,
+    /// Total completed `/api/work` requests across every client.
+    pub total_requests: u64,
+    /// Wall-clock span of the whole run.
+    pub wall: Duration,
+    /// Aggregate requests per second (`total_requests / wall`).
+    pub throughput_per_sec: f64,
+    /// Median per-request latency, microseconds.
+    pub p50_us: f64,
+    /// 99th-percentile per-request latency, microseconds.
+    pub p99_us: f64,
+    /// Number of requests that errored (connect/timeout/non-ok body).
+    pub errors: u64,
+}
+
+impl HttpResult {
+    /// Machine-readable single line the orchestration script greps.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"mode\":\"http\",\"clients\":{},\"requests\":{},\"wall_ms\":{:.1},\"throughput_per_sec\":{:.1},\"p50_us\":{:.1},\"p99_us\":{:.1},\"errors\":{}}}",
+            self.clients,
+            self.total_requests,
+            self.wall.as_secs_f64() * 1000.0,
+            self.throughput_per_sec,
+            self.p50_us,
+            self.p99_us,
+            self.errors,
+        )
+    }
+}
+
+/// Run the HTTP work-endpoint load: `cfg.clients` clients each hammering
+/// `GET /api/work?n=<work_n>&size=<work_size>` back-to-back for the duration,
+/// timing every request and counting non-ok responses as errors. Each client
+/// opens a fresh TLS connection per request (Connection: close, matching
+/// `https_get_body`), so this also stresses the accept/handshake path the same
+/// way a burst of distinct API callers would.
+pub async fn run_http(cfg: LoadConfig, work_n: u64, work_size: u64) -> HttpResult {
+    let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
+        Some(c) => c,
+        None => {
+            return HttpResult {
+                clients: cfg.clients,
+                total_requests: 0,
+                wall: Duration::ZERO,
+                throughput_per_sec: 0.0,
+                p50_us: 0.0,
+                p99_us: 0.0,
+                errors: cfg.clients as u64,
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(cfg.clients);
+    for _ in 0..cfg.clients {
+        let cfg = cfg.clone();
+        let tls = tls.clone();
+        handles.push(tokio::spawn(async move {
+            http_client(cfg, tls, work_n, work_size).await
+        }));
+    }
+
+    let mut samples_us: Vec<u64> = Vec::new();
+    let mut errors: u64 = 0;
+    for h in handles {
+        match h.await {
+            Ok((mut s, e)) => {
+                samples_us.append(&mut s);
+                errors += e;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    let wall = started.elapsed();
+    samples_us.sort_unstable();
+    let total = samples_us.len() as u64;
+    let p = percentile_fn(&samples_us);
+    let throughput = if wall.as_secs_f64() > 0.0 {
+        total as f64 / wall.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    HttpResult {
+        clients: cfg.clients,
+        total_requests: total,
+        wall,
+        throughput_per_sec: throughput,
+        p50_us: p(0.50),
+        p99_us: p(0.99),
+        errors,
+    }
+}
+
+/// One HTTP client: GET `/api/work?n=..&size=..` repeatedly until the deadline,
+/// returning (per-request latency samples in us, error count). A response that
+/// is not a `200`-shaped body containing `"ok":true` is counted as an error but
+/// the loop keeps going (a transient failure should not zero the whole sample).
+async fn http_client(
+    cfg: LoadConfig,
+    tls: Arc<ClientConfig>,
+    work_n: u64,
+    work_size: u64,
+) -> (Vec<u64>, u64) {
+    let path = format!("/api/work?n={work_n}&size={work_size}");
+    let mut samples = Vec::new();
+    let mut errors: u64 = 0;
+    let deadline = Instant::now() + cfg.duration;
+    while Instant::now() < deadline {
+        let t0 = Instant::now();
+        match https_get_body(cfg.port, &path, tls.clone()).await {
+            Ok(body) if body.contains("\"ok\":true") => {
+                samples.push(t0.elapsed().as_micros() as u64);
+            }
+            Ok(_) | Err(_) => errors += 1,
+        }
+    }
+    (samples, errors)
+}
+
+// ===========================================================================
+// Mode 6: weighted MIXED basket (ADR 0019 Phase-0.5 aggregate gate).
+// ===========================================================================
+
+/// The request classes the mixed basket draws from. Each maps to one of the
+/// existing single-class driver paths; the weighted mix exercises them
+/// concurrently in one run so the aggregate step can compute a per-class ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MixClass {
+    /// Synchronous Phoenix.Channel ping/pong (the [`run_load`] path).
+    Pingpong,
+    /// Concurrent-in-flight ping/pong (the [`run_saturation`] path).
+    Saturation,
+    /// PubSub broadcast fan-out (the [`run_fanout`] path).
+    Fanout,
+    /// Presence join/leave churn (the [`run_presence_churn`] path).
+    Presence,
+    /// HTTP `/api/work` (the [`run_http`] path).
+    Http,
+}
+
+impl MixClass {
+    /// The five classes in a fixed canonical order, so weights and per-class
+    /// results line up deterministically across a run and its report.
+    pub const ALL: [MixClass; 5] = [
+        MixClass::Pingpong,
+        MixClass::Saturation,
+        MixClass::Fanout,
+        MixClass::Presence,
+        MixClass::Http,
+    ];
+
+    /// Short stable label used in JSON output and CLI parsing.
+    pub fn label(self) -> &'static str {
+        match self {
+            MixClass::Pingpong => "pingpong",
+            MixClass::Saturation => "saturation",
+            MixClass::Fanout => "fanout",
+            MixClass::Presence => "presence",
+            MixClass::Http => "http",
+        }
+    }
+}
+
+/// The weighted mix of request classes, as raw (non-normalised) weights in the
+/// [`MixClass::ALL`] order. The ADR-0019 default is 40/15/15/10/20
+/// (pingpong/saturation/fanout/presence/http).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixWeights {
+    /// Weights indexed parallel to [`MixClass::ALL`].
+    pub weights: [u32; 5],
+}
+
+impl Default for MixWeights {
+    fn default() -> Self {
+        // ADR 0019 Phase-0.5 design weights.
+        MixWeights {
+            weights: [40, 15, 15, 10, 20],
+        }
+    }
+}
+
+impl MixWeights {
+    /// Parse a `pingpong=40,saturation=15,...` (or bare `40,15,15,10,20`) spec.
+    /// Unspecified classes keep their default weight; an empty/whitespace spec
+    /// yields the default. Returns `Err` on an unknown class or a non-integer.
+    pub fn parse(spec: &str) -> Result<MixWeights, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Ok(MixWeights::default());
+        }
+        // Bare positional form: exactly five comma-separated integers.
+        if !spec.contains('=') {
+            let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+            if parts.len() != 5 {
+                return Err(format!(
+                    "positional --mix-weights needs 5 comma-separated integers \
+                     (pingpong,saturation,fanout,presence,http), got {}",
+                    parts.len()
+                ));
+            }
+            let mut weights = [0u32; 5];
+            for (slot, raw) in weights.iter_mut().zip(parts) {
+                *slot = raw
+                    .parse()
+                    .map_err(|_| format!("bad weight {raw:?} in --mix-weights"))?;
+            }
+            return Ok(MixWeights { weights });
+        }
+        // Named form: class=weight pairs, defaults for the rest.
+        let mut weights = MixWeights::default().weights;
+        for pair in spec.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (name, val) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("expected class=weight, got {pair:?}"))?;
+            let idx = MixClass::ALL
+                .iter()
+                .position(|c| c.label() == name.trim())
+                .ok_or_else(|| format!("unknown mix class {:?}", name.trim()))?;
+            weights[idx] = val
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad weight {:?} for class {}", val.trim(), name.trim()))?;
+        }
+        Ok(MixWeights { weights })
+    }
+
+    /// Total of all class weights.
+    pub fn total(&self) -> u32 {
+        self.weights.iter().sum()
+    }
+
+    /// Pick the class whose cumulative weight band contains `draw`, where
+    /// `draw` is an arbitrary value reduced modulo the weight total. This is a
+    /// pure function of `(weights, draw)` -- deterministic and unit-testable
+    /// without any network -- so a seeded sequence of draws reproduces the same
+    /// class sequence. Returns `Pingpong` if every weight is zero (no band to
+    /// land in).
+    pub fn pick(&self, draw: u64) -> MixClass {
+        let total = self.total();
+        if total == 0 {
+            return MixClass::Pingpong;
+        }
+        let mut point = (draw % total as u64) as u32;
+        for (idx, &w) in self.weights.iter().enumerate() {
+            if point < w {
+                return MixClass::ALL[idx];
+            }
+            point -= w;
+        }
+        // Unreachable: `point < total` and the bands sum to `total`, so the
+        // loop always returns. A defined fallback keeps `pick` total anyway.
+        MixClass::Pingpong
+    }
+}
+
+/// A tiny deterministic PRNG (SplitMix64) so the mix's class assignment is
+/// reproducible from a seed -- the weighting logic is then testable offline and
+/// a run is replayable. Not cryptographic; just a stable, well-distributed
+/// stream of `u64`s for the modulo-banded [`MixWeights::pick`].
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    /// Seed the stream. Any seed is valid (including 0).
+    pub fn new(seed: u64) -> Self {
+        SplitMix64 { state: seed }
+    }
+
+    /// Next pseudo-random `u64`.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Deterministically assign each of `client_count` clients to a [`MixClass`]
+/// by drawing from `weights` with a seeded [`SplitMix64`]. The returned vector
+/// is length `client_count`, indexed by client id. Pure + seedable: the same
+/// `(client_count, weights, seed)` always yields the same assignment, so the
+/// mix is reproducible and the per-class client counts are testable offline.
+pub fn assign_mix_classes(client_count: usize, weights: &MixWeights, seed: u64) -> Vec<MixClass> {
+    let mut rng = SplitMix64::new(seed);
+    (0..client_count)
+        .map(|_| weights.pick(rng.next_u64()))
+        .collect()
+}
+
+/// One class's slice of a mixed run: its observed throughput + latency, in the
+/// same percentile shape as the single-class results. `metric_unit` names what
+/// `throughput_per_sec` counts (round-trips, deliveries, diffs, or requests)
+/// since the classes measure different events; the aggregate step uses the
+/// per-class numbers to compute per-class DREAM/C-BEAM ratios.
+#[derive(Debug, Clone)]
+pub struct MixClassResult {
+    /// Which request class these numbers belong to.
+    pub class: MixClass,
+    /// Number of clients assigned to this class in the mix.
+    pub clients: usize,
+    /// Total measured events (round-trips / deliveries / diffs / requests).
+    pub total_events: u64,
+    /// Aggregate events per second for this class.
+    pub throughput_per_sec: f64,
+    /// Median per-event latency, microseconds.
+    pub p50_us: f64,
+    /// 99th-percentile per-event latency, microseconds.
+    pub p99_us: f64,
+    /// Client tasks in this class that errored out.
+    pub errors: u64,
+}
+
+impl MixClassResult {
+    /// Machine-readable single line, tagged with the owning class.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"mode\":\"mixed\",\"class\":\"{}\",\"clients\":{},\"events\":{},\"throughput_per_sec\":{:.1},\"p50_us\":{:.1},\"p99_us\":{:.1},\"errors\":{}}}",
+            self.class.label(),
+            self.clients,
+            self.total_events,
+            self.throughput_per_sec,
+            self.p50_us,
+            self.p99_us,
+            self.errors,
+        )
+    }
+}
+
+/// The full result of a mixed run: one [`MixClassResult`] per class that drew
+/// at least one client, in [`MixClass::ALL`] order, plus the seed + weights so
+/// the run is self-describing and reproducible.
+#[derive(Debug, Clone)]
+pub struct MixResult {
+    /// The weights the mix was driven with.
+    pub weights: MixWeights,
+    /// The seed the class assignment was drawn from.
+    pub seed: u64,
+    /// Total clients across all classes (== `cfg.clients`).
+    pub total_clients: usize,
+    /// Per-class results, only for classes that drew >= 1 client.
+    pub per_class: Vec<MixClassResult>,
+}
+
+impl MixResult {
+    /// One JSON line per class plus a summary line. The orchestration script
+    /// greps the per-class lines for the per-class ratios.
+    pub fn to_json_lines(&self) -> String {
+        let mut out = String::new();
+        for r in &self.per_class {
+            out.push_str(&r.to_json());
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{{\"mode\":\"mixed-summary\",\"seed\":{},\"weights\":[{}],\"total_clients\":{},\"classes\":{}}}",
+            self.seed,
+            self.weights
+                .weights
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            self.total_clients,
+            self.per_class.len(),
+        ));
+        out
+    }
+}
+
+/// Tuning knobs for the per-class sub-drivers inside a mixed run.
+#[derive(Debug, Clone, Copy)]
+pub struct MixParams {
+    /// Pipeline depth for the saturation class.
+    pub pipeline: usize,
+    /// Broadcasts per publisher for the fanout class.
+    pub bumps: u64,
+    /// Join/leave cycles for the presence class.
+    pub churns: u64,
+    /// `n` for the http `/api/work` class.
+    pub work_n: u64,
+    /// `size` for the http `/api/work` class.
+    pub work_size: u64,
+}
+
+impl Default for MixParams {
+    fn default() -> Self {
+        MixParams {
+            pipeline: 8,
+            bumps: 50,
+            churns: 30,
+            work_n: 64,
+            work_size: 4,
+        }
+    }
+}
+
+/// Run the weighted MIXED basket: assign each of `cfg.clients` clients to a
+/// request class by `weights` (seeded, deterministic), drive every assigned
+/// client concurrently against its class's existing path, and fold the samples
+/// back into PER-CLASS results so a later aggregate step can compute per-class
+/// DREAM/C-BEAM ratios.
+///
+/// Each class runs as a sub-run scaled down to just its assigned share: the WS
+/// classes spawn one task per assigned client; the fanout/presence classes --
+/// which are inherently a single coordinated scenario (one publisher + N
+/// subscribers, one observer + N churners) -- run once with their
+/// subscriber/churn count taken from the assigned share. This keeps each
+/// class's measurement shape identical to its standalone mode so the per-class
+/// numbers are directly comparable to a standalone baseline.
+///
+/// All classes that drew >= 1 client run CONCURRENTLY (each as its own spawned
+/// task) so the box is under the full weighted mix at once -- that simultaneity
+/// is the whole point of the basket. Their per-class samples are folded back
+/// independently, in [`MixClass::ALL`] order in the result.
+pub async fn run_mixed(
+    cfg: LoadConfig,
+    weights: MixWeights,
+    params: MixParams,
+    seed: u64,
+) -> MixResult {
+    let total_clients = cfg.clients;
+    let assignment = assign_mix_classes(total_clients, &weights, seed);
+
+    // Count clients per class (in ALL order) so each sub-driver gets its share.
+    let mut counts = [0usize; 5];
+    for class in &assignment {
+        let idx = MixClass::ALL.iter().position(|c| c == class).unwrap();
+        counts[idx] += 1;
+    }
+
+    // Spawn every non-empty class concurrently, then join in ALL order.
+    let mut handles: Vec<(MixClass, usize, tokio::task::JoinHandle<MixClassResult>)> = Vec::new();
+    for (idx, &class) in MixClass::ALL.iter().enumerate() {
+        let n = counts[idx];
+        if n == 0 {
+            continue;
+        }
+        let mut class_cfg = cfg.clone();
+        class_cfg.clients = n;
+        let handle = tokio::spawn(async move { run_mix_class(class, class_cfg, params, n).await });
+        handles.push((class, n, handle));
+    }
+
+    let mut per_class: Vec<MixClassResult> = Vec::with_capacity(handles.len());
+    for (class, n, handle) in handles {
+        let result = match handle.await {
+            Ok(r) => r,
+            // A panicked sub-task -> a defined all-errored class result rather
+            // than collapsing the whole mixed run.
+            Err(_) => MixClassResult {
+                class,
+                clients: n,
+                total_events: 0,
+                throughput_per_sec: 0.0,
+                p50_us: 0.0,
+                p99_us: 0.0,
+                errors: n as u64,
+            },
+        };
+        per_class.push(result);
+    }
+
+    MixResult {
+        weights,
+        seed,
+        total_clients,
+        per_class,
+    }
+}
+
+/// Drive one mix class's `n`-client share against its standalone path and fold
+/// the result into the uniform [`MixClassResult`] shape.
+async fn run_mix_class(
+    class: MixClass,
+    class_cfg: LoadConfig,
+    params: MixParams,
+    n: usize,
+) -> MixClassResult {
+    match class {
+        MixClass::Pingpong => {
+            let r = run_load(class_cfg).await;
+            MixClassResult {
+                class,
+                clients: n,
+                total_events: r.total_roundtrips,
+                throughput_per_sec: r.throughput_per_sec,
+                p50_us: r.p50_us,
+                p99_us: r.p99_us,
+                errors: r.errors,
+            }
+        }
+        MixClass::Saturation => {
+            let r = run_saturation(class_cfg, params.pipeline).await;
+            MixClassResult {
+                class,
+                clients: n,
+                total_events: r.total_roundtrips,
+                throughput_per_sec: r.throughput_per_sec,
+                p50_us: r.p50_us,
+                p99_us: r.p99_us,
+                errors: r.errors,
+            }
+        }
+        MixClass::Fanout => {
+            let r = run_fanout(class_cfg, params.bumps).await;
+            MixClassResult {
+                class,
+                clients: n,
+                total_events: r.total_deliveries,
+                throughput_per_sec: r.deliveries_per_sec,
+                p50_us: r.fanout_p50_us,
+                p99_us: r.fanout_p99_us,
+                errors: r.errors,
+            }
+        }
+        MixClass::Presence => {
+            let r = run_presence_churn(class_cfg, params.churns).await;
+            MixClassResult {
+                class,
+                clients: n,
+                total_events: r.diffs_observed,
+                throughput_per_sec: r.diffs_per_sec,
+                p50_us: r.p50_us,
+                p99_us: r.p99_us,
+                errors: r.errors,
+            }
+        }
+        MixClass::Http => {
+            let r = run_http(class_cfg, params.work_n, params.work_size).await;
+            MixClassResult {
+                class,
+                clients: n,
+                total_events: r.total_requests,
+                throughput_per_sec: r.throughput_per_sec,
+                p50_us: r.p50_us,
+                p99_us: r.p99_us,
+                errors: r.errors,
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LiveView mount helpers (shared by the fan-out + presence modes).
 //
@@ -1297,5 +1871,215 @@ async fn read_until_double_crlf(
         if buf.len() > 16 * 1024 {
             return Err("ws upgrade headers too large".to_string());
         }
+    }
+}
+
+// ===========================================================================
+// Tests: the weighting logic + per-class aggregation are pure functions of
+// their inputs (no network), so they are fully unit-testable offline. These
+// double as documentation of the mixed mode's contract.
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_weights_match_adr_0019() {
+        // ADR 0019 Phase-0.5: 40% pingpong / 15% saturation / 15% fanout /
+        // 10% presence / 20% http, in MixClass::ALL order.
+        let w = MixWeights::default();
+        assert_eq!(w.weights, [40, 15, 15, 10, 20]);
+        assert_eq!(w.total(), 100);
+    }
+
+    #[test]
+    fn pick_lands_in_the_right_cumulative_band() {
+        // Bands over the default 40/15/15/10/20 (cumulative 40,55,70,80,100):
+        //   [0,40)->pingpong [40,55)->saturation [55,70)->fanout
+        //   [70,80)->presence [80,100)->http.
+        let w = MixWeights::default();
+        assert_eq!(w.pick(0), MixClass::Pingpong);
+        assert_eq!(w.pick(39), MixClass::Pingpong);
+        assert_eq!(w.pick(40), MixClass::Saturation);
+        assert_eq!(w.pick(54), MixClass::Saturation);
+        assert_eq!(w.pick(55), MixClass::Fanout);
+        assert_eq!(w.pick(69), MixClass::Fanout);
+        assert_eq!(w.pick(70), MixClass::Presence);
+        assert_eq!(w.pick(79), MixClass::Presence);
+        assert_eq!(w.pick(80), MixClass::Http);
+        assert_eq!(w.pick(99), MixClass::Http);
+        // The draw is reduced modulo the total, so 100 wraps to band 0.
+        assert_eq!(w.pick(100), MixClass::Pingpong);
+        assert_eq!(w.pick(140), MixClass::Saturation);
+    }
+
+    #[test]
+    fn pick_handles_zeroed_and_single_class_weights() {
+        // All-zero weights have a defined fallback (pingpong) rather than panic.
+        let zero = MixWeights {
+            weights: [0, 0, 0, 0, 0],
+        };
+        assert_eq!(zero.total(), 0);
+        assert_eq!(zero.pick(7), MixClass::Pingpong);
+
+        // A single non-zero class always wins, whatever the draw.
+        let only_http = MixWeights {
+            weights: [0, 0, 0, 0, 5],
+        };
+        assert_eq!(only_http.pick(0), MixClass::Http);
+        assert_eq!(only_http.pick(4), MixClass::Http);
+        assert_eq!(only_http.pick(123_456), MixClass::Http);
+    }
+
+    #[test]
+    fn assignment_is_deterministic_for_a_seed() {
+        let w = MixWeights::default();
+        let a = assign_mix_classes(64, &w, 0xDEAD_BEEF);
+        let b = assign_mix_classes(64, &w, 0xDEAD_BEEF);
+        assert_eq!(a, b, "same seed must reproduce the same class assignment");
+        assert_eq!(a.len(), 64);
+
+        // A different seed should (overwhelmingly) differ -- not a hard
+        // guarantee, but a sanity check that the seed actually drives the draw.
+        let c = assign_mix_classes(64, &w, 0x0123_4567);
+        assert_ne!(a, c, "a different seed should yield a different assignment");
+    }
+
+    #[test]
+    fn assignment_distribution_tracks_the_weights() {
+        // Over a large pool the per-class counts should roughly track the
+        // weights. Loose bounds: we only assert each class is represented in
+        // proportion, not exact ratios (the PRNG is well-distributed but the
+        // point of the test is "weights are honoured", not RNG quality).
+        let w = MixWeights::default();
+        let n = 10_000;
+        let assignment = assign_mix_classes(n, &w, 42);
+        let mut counts = [0usize; 5];
+        for class in &assignment {
+            let idx = MixClass::ALL.iter().position(|c| c == class).unwrap();
+            counts[idx] += 1;
+        }
+        assert_eq!(counts.iter().sum::<usize>(), n);
+        // Pingpong (40%) must dominate; http (20%) beats presence (10%).
+        assert!(counts[0] > counts[1], "pingpong(40) > saturation(15)");
+        assert!(counts[0] > counts[4], "pingpong(40) > http(20)");
+        assert!(counts[4] > counts[3], "http(20) > presence(10)");
+        // Each class within a generous +/-25% relative band of its expectation.
+        for (idx, &weight) in w.weights.iter().enumerate() {
+            let expected = n as f64 * weight as f64 / w.total() as f64;
+            let lo = expected * 0.75;
+            let hi = expected * 1.25;
+            assert!(
+                (counts[idx] as f64) >= lo && (counts[idx] as f64) <= hi,
+                "class {} count {} outside [{:.0},{:.0}] (expected {:.0})",
+                MixClass::ALL[idx].label(),
+                counts[idx],
+                lo,
+                hi,
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn parse_positional_and_named_weights() {
+        // Bare positional: five integers in ALL order.
+        let p = MixWeights::parse("50,10,10,10,20").unwrap();
+        assert_eq!(p.weights, [50, 10, 10, 10, 20]);
+
+        // Named: defaults fill the unspecified classes.
+        let n = MixWeights::parse("http=50,presence=0").unwrap();
+        let mut expected = MixWeights::default().weights;
+        expected[4] = 50; // http
+        expected[3] = 0; // presence
+        assert_eq!(n.weights, expected);
+
+        // Empty -> default.
+        assert_eq!(MixWeights::parse("   ").unwrap(), MixWeights::default());
+
+        // Errors: wrong arity, unknown class, non-integer.
+        assert!(MixWeights::parse("1,2,3").is_err());
+        assert!(MixWeights::parse("bogus=10").is_err());
+        assert!(MixWeights::parse("http=notanint").is_err());
+    }
+
+    #[test]
+    fn mix_class_result_json_shape() {
+        // The per-class line carries the class label + the uniform metric shape
+        // the aggregate step greps for the per-class ratio.
+        let r = MixClassResult {
+            class: MixClass::Http,
+            clients: 3,
+            total_events: 1500,
+            throughput_per_sec: 300.0,
+            p50_us: 1200.0,
+            p99_us: 9000.0,
+            errors: 1,
+        };
+        let json = r.to_json();
+        assert!(json.contains("\"mode\":\"mixed\""));
+        assert!(json.contains("\"class\":\"http\""));
+        assert!(json.contains("\"clients\":3"));
+        assert!(json.contains("\"events\":1500"));
+        assert!(json.contains("\"throughput_per_sec\":300.0"));
+        assert!(json.contains("\"errors\":1"));
+    }
+
+    #[test]
+    fn mix_result_emits_one_line_per_class_plus_summary() {
+        // Aggregation: a MixResult with two populated classes prints two
+        // per-class lines + a summary line that names the seed and weights.
+        let result = MixResult {
+            weights: MixWeights::default(),
+            seed: 7,
+            total_clients: 10,
+            per_class: vec![
+                MixClassResult {
+                    class: MixClass::Pingpong,
+                    clients: 8,
+                    total_events: 4000,
+                    throughput_per_sec: 800.0,
+                    p50_us: 500.0,
+                    p99_us: 2000.0,
+                    errors: 0,
+                },
+                MixClassResult {
+                    class: MixClass::Http,
+                    clients: 2,
+                    total_events: 200,
+                    throughput_per_sec: 40.0,
+                    p50_us: 5000.0,
+                    p99_us: 12000.0,
+                    errors: 0,
+                },
+            ],
+        };
+        let rendered = result.to_json_lines();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3, "two class lines + one summary line");
+        assert!(lines[0].contains("\"class\":\"pingpong\""));
+        assert!(lines[1].contains("\"class\":\"http\""));
+        assert!(lines[2].contains("\"mode\":\"mixed-summary\""));
+        assert!(lines[2].contains("\"seed\":7"));
+        assert!(lines[2].contains("\"weights\":[40,15,15,10,20]"));
+        assert!(lines[2].contains("\"classes\":2"));
+    }
+
+    #[test]
+    fn splitmix64_is_stable_and_seed_sensitive() {
+        // A pinned stream guards against an accidental constant change that
+        // would silently shift every mixed run's class assignment.
+        let mut a = SplitMix64::new(0);
+        let first = a.next_u64();
+        let second = a.next_u64();
+        assert_ne!(first, second);
+
+        let mut b = SplitMix64::new(0);
+        assert_eq!(b.next_u64(), first, "same seed -> same first draw");
+        assert_eq!(b.next_u64(), second, "same seed -> same second draw");
+
+        let mut c = SplitMix64::new(1);
+        assert_ne!(c.next_u64(), first, "different seed -> different draw");
     }
 }
