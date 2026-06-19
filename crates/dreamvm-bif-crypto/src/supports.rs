@@ -333,6 +333,27 @@ pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
     Ok(t_list(atoms))
 }
 
+/// `crypto:info_fips/0` -- the current FIPS mode of the crypto provider.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:981` (`-spec info_fips() ->
+/// not_supported | not_enabled | enabled.`) -- a `?nif_stub` whose body is
+/// `erlang:nif_error(...)` until the crypto NIF replaces it on `on_load`.
+///
+/// DREAM has no crypto NIF and no FIPS provider, so the honest answer is
+/// `not_supported` (the value OTP's NIF returns when OpenSSL was compiled
+/// without FIPS support). `ssh_transport:default_algorithms/0`
+/// (`lib/ssh/src/ssh_transport.erl:95`) calls this at `ssh:start/1` to key
+/// its algorithm cache, so without it the entire `ssh` application fails to
+/// start with `undefined function crypto:info_fips/0`.
+///
+/// This is a NIF-stub function: DREAM serves it as a BIF because the NIF it
+/// would otherwise be is never loaded. See `dreamvm-bif-crypto` scope doc.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "info_fips", arity = 0, cost = 1)]
+pub fn bif_info_fips_0() -> Result<Term, Exception> {
+    static NOT_SUPPORTED: OnceLock<Atom> = OnceLock::new();
+    Ok(Term::atom(cached_atom(&NOT_SUPPORTED, "not_supported")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +460,17 @@ mod tests {
         let bogus = Term::int(42);
         let err = bif_supports_1_inner(bogus).expect_err("non-atom raises");
         let _ = err;
+    }
+
+    /// `crypto:info_fips/0` returns `not_supported` -- DREAM has no FIPS
+    /// provider. `ssh_transport:default_algorithms/0` keys its alg cache on
+    /// this, so `ssh:start/1` requires it to resolve.
+    #[test]
+    fn info_fips_0_returns_not_supported() {
+        let out = bif_info_fips_0_inner().expect("info_fips/0");
+        assert!(
+            term_is_atom(&out, "not_supported"),
+            "DREAM advertises no FIPS provider"
+        );
     }
 }

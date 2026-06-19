@@ -35,15 +35,15 @@ use crate::pki::{
     bif_pem_entry_encode_3_shim, bif_pk_sign_3_shim, bif_pk_sign_4_shim, bif_pk_verify_4_shim,
 };
 use crate::pubkey::{
-    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_private_encrypt_4_shim,
-    bif_public_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim,
-    bif_verify_5_shim, bif_verify_6_shim,
+    bif_bytes_to_integer_1_shim, bif_mod_pow_3_shim, bif_private_decrypt_4_shim,
+    bif_private_encrypt_4_shim, bif_public_decrypt_4_shim, bif_public_encrypt_4_shim,
+    bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
 };
 use crate::rand::bif_strong_rand_bytes_1_shim;
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
 };
-use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
+use crate::supports::{bif_info_fips_0_shim, bif_supports_0_shim, bif_supports_1_shim};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -263,6 +263,16 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: CRYPTO_SUPPORTS_COST,
         func: bif_supports_1_shim,
     },
+    // crypto:info_fips/0 -- FIPS-mode probe. NIF stub in OTP; DREAM has no
+    // FIPS provider so it answers `not_supported`. Required by
+    // ssh_transport:default_algorithms/0 at ssh:start/1.
+    BifEntry {
+        module: "crypto",
+        function: "info_fips",
+        arity: 0,
+        cost: CRYPTO_SUPPORTS_COST,
+        func: bif_info_fips_0_shim,
+    },
     BifEntry {
         module: "crypto",
         function: "pbkdf2_hmac",
@@ -338,6 +348,16 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CRYPTO_MOD_POW_COST,
         func: bif_mod_pow_3_shim,
+    },
+    // crypto:bytes_to_integer/1 -- big-endian unsigned integer from a binary.
+    // Pure Erlang helper in OTP; DREAM serves the crypto surface as BIFs.
+    // Required by ssh_transport:compute_key/4 (the ECDH kex shared secret).
+    BifEntry {
+        module: "crypto",
+        function: "bytes_to_integer",
+        arity: 1,
+        cost: CRYPTO_MOD_POW_COST,
+        func: bif_bytes_to_integer_1_shim,
     },
     BifEntry {
         module: "crypto",

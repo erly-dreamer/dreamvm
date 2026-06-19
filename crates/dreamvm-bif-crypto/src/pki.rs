@@ -3083,10 +3083,18 @@ fn format_sign_key(key: &Term) -> Result<(String, Term), Exception> {
             "rsa".to_string(),
             t_list(vec![f[3].clone(), f[2].clone(), f[4].clone()]),
         )),
-        // {'ECPrivateKey', Ver, PrivKey, Params, PubKey, Attrs} -> "ecdsa", [PrivKey, Curve]
+        // {'ECPrivateKey', Ver, PrivKey, Params, PubKey, Attrs} -> [PrivKey, Curve].
+        // The Edwards curves (ed25519/ed448) route to the `eddsa` algorithm; the
+        // NIST prime curves route to `ecdsa`. OTP makes the same split in
+        // `format_sign_key/1` (`public_key.erl:2745` guards on `?'id-Ed25519' |
+        // ?'id-Ed448'`). ssh host-key signing on an ed25519 host key reaches
+        // here via `ssh_transport:sign/3` -> `public_key:sign/3`; mislabelling
+        // the curve `ecdsa` makes `crypto:sign(ecdsa, ..., ed25519, ...)` raise
+        // `notsup` and fails the SSH key exchange.
         "ECPrivateKey" if f.len() >= 4 => {
             let curve_atom = ec_curve_atom(&f[3])?;
-            Ok(("ecdsa".to_string(), t_list(vec![f[2].clone(), curve_atom])))
+            let algo = ec_algo_for_curve(&curve_atom);
+            Ok((algo.to_string(), t_list(vec![f[2].clone(), curve_atom])))
         }
         _ => Err(bad()),
     }
@@ -3397,7 +3405,8 @@ fn format_verify_key(key: &Term) -> Result<(String, Term), Exception> {
                     .cloned()
                     .unwrap_or(Term::atom(atom_badarg().clone()));
                 let curve_atom = ec_curve_atom(&curve_term)?;
-                Ok(("ecdsa".to_string(), t_list(vec![point, curve_atom])))
+                let algo = ec_algo_for_curve(&curve_atom);
+                Ok((algo.to_string(), t_list(vec![point, curve_atom])))
             } else {
                 Err(Exception::error(Term::atom(atom_badarg().clone())))
             }
@@ -3419,9 +3428,22 @@ fn try_ecdsa_key(key: &Term) -> Result<(String, Term), Exception> {
     {
         let point = inner[1].clone();
         let curve_atom = ec_curve_atom(&fields[1])?;
-        return Ok(("ecdsa".to_string(), t_list(vec![point, curve_atom])));
+        let algo = ec_algo_for_curve(&curve_atom);
+        return Ok((algo.to_string(), t_list(vec![point, curve_atom])));
     }
     Err(Exception::error(Term::atom(atom_badarg().clone())))
+}
+
+/// The signature algorithm for an EC curve atom: `eddsa` for the Edwards curves
+/// (ed25519/ed448), `ecdsa` for the NIST prime curves. OTP makes the same split
+/// in `format_sign_key/1` / `format_verify_key/1`. Mislabelling an Edwards curve
+/// `ecdsa` makes `crypto:{sign,verify}` raise `notsup` / `badarg`, breaking the
+/// SSH host-key signature exchange on an ed25519 host key.
+fn ec_algo_for_curve(curve_atom: &Term) -> &'static str {
+    match curve_atom.view() {
+        ReprView::Atom(a) if matches!(a.atom().as_str(), "ed25519" | "ed448") => "eddsa",
+        _ => "ecdsa",
+    }
 }
 
 /// Extract curve atom from `{'namedCurve', OidTuple}` or a direct atom.
@@ -3443,13 +3465,21 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
                 "secp256r1"
             } else if arcs == [1, 3, 132, 0, 34] {
                 "secp384r1"
+            } else if arcs == [1, 3, 101, 112] {
+                // RFC 8410 id-Ed25519
+                "ed25519"
+            } else if arcs == [1, 3, 101, 113] {
+                // RFC 8410 id-Ed448
+                "ed448"
             } else {
                 return Err(Exception::error(Term::atom(atom_notsup().clone())));
             };
             Ok(Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii")))
         }
         ReprView::Atom(a) => match a.atom().as_str() {
-            "secp256r1" | "prime256v1" | "secp384r1" => Ok(curve_param.clone()),
+            "secp256r1" | "prime256v1" | "secp384r1" | "ed25519" | "ed448" => {
+                Ok(curve_param.clone())
+            }
             _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
         },
         _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -5551,6 +5581,75 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         let ex = bif_pem_entry_encode_3_inner(t_atom("PrivateKeyInfo"), rec, info)
             .expect_err("PBES1 encode must raise");
         assert_error_reason(&ex, "notsup");
+    }
+
+    /// An ed25519 `#'ECPrivateKey'{}` (the shape `ssh_file:decode` produces for
+    /// an OpenSSH ed25519 host key) must route to the `eddsa` algorithm, not
+    /// `ecdsa`. `crypto:sign(ecdsa, ..., ed25519, ...)` raises `notsup`, which is
+    /// exactly what broke the SSH host-key signature step. OTP: `format_sign_key`
+    /// guards on `?'id-Ed25519' | ?'id-Ed448'` -> `{eddsa, _}`.
+    #[test]
+    fn format_sign_key_ed25519_routes_to_eddsa() {
+        // {'ECPrivateKey', ecPrivkeyVer1, <<Priv>>, {namedCurve, {1,3,101,112}},
+        //  asn1_NOVALUE, asn1_NOVALUE}
+        let oid = Term::tuple(vec![
+            Term::int(1),
+            Term::int(3),
+            Term::int(101),
+            Term::int(112),
+        ]);
+        let params = Term::tuple(vec![t_atom("namedCurve"), oid]);
+        let key = Term::tuple(vec![
+            t_atom("ECPrivateKey"),
+            t_atom("ecPrivkeyVer1"),
+            Term::binary(vec![7u8; 32]),
+            params,
+            t_atom("asn1_NOVALUE"),
+            t_atom("asn1_NOVALUE"),
+        ]);
+        let (algo, crypto_key) = format_sign_key(&key).expect("format_sign_key");
+        assert_eq!(algo, "eddsa", "ed25519 host key must sign via eddsa");
+        // crypto_key == [<<Priv>>, ed25519]
+        let ReprView::Cons(_priv, tail) = crypto_key.view() else {
+            panic!("crypto key is a list");
+        };
+        let ReprView::Cons(curve, _nil) = tail.view() else {
+            panic!("crypto key has a curve element");
+        };
+        assert!(
+            matches!(curve.view(), ReprView::Atom(a) if a.atom().as_str() == "ed25519"),
+            "curve atom must be ed25519, got {curve:?}"
+        );
+    }
+
+    /// The verify side mirrors the sign side: an ed25519 public key
+    /// `{{'ECPoint', Point}, {namedCurve, {1,3,101,112}}}` must route to `eddsa`.
+    /// The SSH client verifies the server's host-key signature this way; routing
+    /// to `ecdsa` makes `crypto:verify` raise `badarg` and fails the kex.
+    #[test]
+    fn format_verify_key_ed25519_routes_to_eddsa() {
+        let oid = Term::tuple(vec![
+            Term::int(1),
+            Term::int(3),
+            Term::int(101),
+            Term::int(112),
+        ]);
+        let ec_point = Term::tuple(vec![t_atom("ECPoint"), Term::binary(vec![9u8; 32])]);
+        let params = Term::tuple(vec![t_atom("namedCurve"), oid]);
+        // {{'ECPoint', <<Point>>}, {namedCurve, OID}}
+        let key = Term::tuple(vec![ec_point, params]);
+        let (algo, crypto_key) = format_verify_key(&key).expect("format_verify_key");
+        assert_eq!(algo, "eddsa", "ed25519 public key must verify via eddsa");
+        let ReprView::Cons(_point, tail) = crypto_key.view() else {
+            panic!("crypto key is a list");
+        };
+        let ReprView::Cons(curve, _nil) = tail.view() else {
+            panic!("crypto key has a curve element");
+        };
+        assert!(
+            matches!(curve.view(), ReprView::Atom(a) if a.atom().as_str() == "ed25519"),
+            "curve atom must be ed25519, got {curve:?}"
+        );
     }
 
     /// Build an Erlang charlist Term from an ASCII string (for cipher names and

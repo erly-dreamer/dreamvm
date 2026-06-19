@@ -169,6 +169,72 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
     Ok(biguint_to_term(&result))
 }
 
+/// `crypto:bytes_to_integer(Bin) -> integer()`
+///
+/// Interpret a binary as a big-endian *unsigned* integer. OTP:
+/// `lib/crypto/src/crypto.erl:4486` -- `bin_to_int(Bin)` does
+/// `<<Integer:bit_size(Bin)/integer>> = Bin`, i.e. the whole binary read as one
+/// big-endian unsigned integer. This is a pure Erlang helper (not a NIF), but
+/// DREAM serves the `crypto` module's surface as BIFs, so it must be wired
+/// explicitly. `ssh_transport:compute_key/4`
+/// (`lib/ssh/src/ssh_transport.erl`) calls this to turn the raw ECDH shared
+/// secret into the kex integer `K`; without it the SSH key exchange fails with
+/// `error:undef`.
+///
+/// Returns a small integer when the value fits, else a bignum (DREAM's
+/// `bigint_or_int` normalisation, matching OTP's small/big representation).
+#[dreamvm_bif_macro::bif(module = "crypto", name = "bytes_to_integer", arity = 1, cost = 5)]
+pub fn bif_bytes_to_integer_1(bin: Term) -> Result<Term, Exception> {
+    let bytes = match bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    // Big-endian unsigned: an empty binary is 0 (OTP `<<>>` -> 0).
+    let n = num_bigint::BigInt::from_bytes_be(Sign::Plus, &bytes);
+    Ok(Term::bigint_or_int(n))
+}
+
+#[cfg(test)]
+mod bytes_to_integer_tests {
+    use super::*;
+
+    /// `crypto:bytes_to_integer(<<1,2,3,4>>) =:= 16909060` (OTP 29 differential).
+    /// Big-endian unsigned: 0x01020304.
+    #[test]
+    fn bytes_to_integer_big_endian_unsigned() {
+        let out = bif_bytes_to_integer_1_inner(Term::binary(vec![1, 2, 3, 4])).expect("ok");
+        assert!(
+            matches!(out.view(), ReprView::Int(16_909_060)),
+            "0x01020304 == 16909060, got {out:?}"
+        );
+    }
+
+    /// A 32-byte secret (the ssh ECDH shared-secret width) yields a bignum equal
+    /// to the big-endian unsigned interpretation; the high bit set must stay
+    /// positive (unsigned), never a negative two's-complement value.
+    #[test]
+    fn bytes_to_integer_full_width_is_unsigned() {
+        let mut secret = vec![0xFFu8; 32];
+        secret[31] = 0x01;
+        let out = bif_bytes_to_integer_1_inner(Term::binary(secret.clone())).expect("ok");
+        let expect = num_bigint::BigInt::from_bytes_be(Sign::Plus, &secret);
+        let got = match out.view() {
+            ReprView::BigInt(b) => b.clone(),
+            ReprView::Int(n) => num_bigint::BigInt::from(n),
+            other => panic!("expected integer, got {other:?}"),
+        };
+        assert_eq!(got, expect);
+        assert!(got.sign() != Sign::Minus, "unsigned: never negative");
+    }
+
+    /// Empty binary -> 0 (OTP `<<>>` reads as a zero-bit integer = 0).
+    #[test]
+    fn bytes_to_integer_empty_is_zero() {
+        let out = bif_bytes_to_integer_1_inner(Term::binary(Vec::new())).expect("ok");
+        assert!(matches!(out.view(), ReprView::Int(0)), "got {out:?}");
+    }
+}
+
 fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
     key_integer_to_biguint(t)
 }
