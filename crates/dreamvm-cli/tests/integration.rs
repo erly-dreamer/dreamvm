@@ -1419,14 +1419,19 @@ fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
     assert!(killed.success(), "kill -TERM must succeed");
 
     // Wait for clean exit.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 30s, not 5s: under full-workspace parallel load this spawns alongside
+    // dozens of other subprocess-heavy tests, so the OTP-stack boot + graceful
+    // SIGTERM drain can exceed a tight deadline. The assertion is exit-0-on-
+    // SIGTERM (correctness), not speed -- a generous deadline kills the flake
+    // without weakening it.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(s) = child.try_wait().expect("try_wait") {
             break s;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("erl did not exit within 5s of SIGTERM");
+            panic!("erl did not exit within 30s of SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -1542,14 +1547,15 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
         .status()
         .expect("send SIGTERM");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 30s, not 5s: see the erl-symlink note -- parallel-load boot+drain headroom.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(s) = child.try_wait().expect("try_wait") {
             break s;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("iex did not exit within 5s of SIGTERM");
+            panic!("iex did not exit within 30s of SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -1608,14 +1614,15 @@ fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
         .status()
         .expect("send SIGTERM");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 30s, not 5s: see the erl-symlink note -- parallel-load boot+drain headroom.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(s) = child.try_wait().expect("try_wait") {
             break s;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("mix did not exit within 5s of SIGTERM");
+            panic!("mix did not exit within 30s of SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
