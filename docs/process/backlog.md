@@ -1874,10 +1874,56 @@ perf-rig work that still gates CONTINGENT triggers:
 
 ---
 
-# ERLY-OWNED -- route to erly
+# ERLY-OWNED -- IN SCOPE (do it in erly worktrees)
 
-Primitives DREAM consumes via thin wrapper. When v0.6 surfaces the
-gap, route to erly's backlog.
+erly-side work is now IN SCOPE (see Classification). **Flow:** one isolated
+erly git worktree per chunk (off erly `main`), `just gate`+`just preflight`
+green there, merge to erly main ONLY when verified, THEN `cargo build` the DREAM
+consumer to confirm the seam. APIs must land in erly main FIRST before DREAM
+references them (path-dep to the same checkout; the prior `+pc` attempt failed
+by referencing an erly API before it existed). DREAM consumes erly via path deps
+to `~/projects/erly` -- a broken erly main breaks every DREAM build.
+
+**ACTIONABLE erly frontier (scoped 2026-06-19, all verified-open in erly source):**
+- **Wave 1 (self-contained leaves, no DREAM change):**
+  - **`list_dir/1` undecodable-name skip** -- `erly-file-host-core::fs_ops`
+    (the fn returns raw bytes for every entry; OTP `prim_file:list_dir/1` drops
+    undecodable names under `+fnu`, `list_dir_all` keeps them). S, LOW risk.
+  - **`.boot` `$ROOT`/`$<Var>` placeholder resolution** -- `erly-boot-script`
+    (stores raw placeholder strings, no resolver; add a sans-io
+    `resolve_paths(env_lookup)`). S-M, LOW risk.
+- **Wave 2 (additive erly API + trivial DREAM consume; erly-first ordering):**
+  - **`+pc unicode` `~p` printable-range entry point** -- `erly-io-lib`
+    (`format`/`write` are latin1-hardwired; add a `PrintableRange`-aware entry
+    point, keep the latin1 default). Then DREAM wires the `+pc` flag. M/S.
+  - **Obsolete `Atom`-chunk signal** -- `erly-beam-format::iff::decode_atom_table`
+    (silently falls back to the legacy latin-1 `Atom` chunk; surface it as a
+    `BeamError`/enum-flag so the DREAM loader can reject like C BEAM
+    `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`). S/S.
+- **Wave 3 (ownership/API design, then mechanical DREAM swap):**
+  - **`erly-crashdump` public `CrashDump` builder** -- add an owned/builder
+    constructor (today reader-output-only via `from_bytes`), then DREAM swaps
+    `dreamvm-logging::emit_text` -> `erly-crashdump-encode` (fence guards
+    non-regression). M (the lifetime/ownership design is the work; 1.0 candidate).
+- **Wave 4 (the seam -- design-first):**
+  - **`file_io_server` device `get_until`** -- `erly-file-host-core::device::io_request`
+    has no `get_until` arm; it needs to APPLY an Erlang `{Mod,Fun,Args}` tokenizer,
+    which the sans-io device cannot do -> add a request/response shape that
+    SURFACES the tokenizer-MFA + buffered data to DREAM to apply via interp.
+    HIGHEST DREAM-value (the Chain-A native-host front-door blocker; retires the
+    OTP `file_server` boot child + `dispatch_file_bif` intercept) at HIGHEST
+    risk. L, coordinated erly+DREAM, design pass first.
+
+**NOT erly-side work (don't redo):** `rpc:call/4`/`:erpc` (erly state machine
+already done; DREAM wires `erly-rpc-tokio` into `dreamvm-distribution`); the
+profiling collectors (`fprof`/`eprof`/`msacc`/`cprof`/`cover` crates already
+exist in erly; DREAM consumes into a future `dreamvm-bif-runtime-tools`); the
+dist small-msg zero-copy (perf, not functional -- on erly branch
+`perf-dist-small-msg-zerocopy`); `net_kernel:dflag_unicode_io` (deferred, no
+consumer); map `~p` order (not a bug).
+
+Below: the routing map (OTP feature -> erly crate). When v0.6 surfaces a gap
+not in the frontier above, route to erly + scope it as a worktree chunk.
 
 - `:erpc` / `rpc:call/4` -> `erly-rpc-tokio`.
 - **Dist small-msg RTT lever** -> `erly-rpc-tokio` / `erly-erldist-tokio`.
