@@ -852,16 +852,22 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   sweep reaped the live listener (every `accept` -> `{error, closed}`). The fix
   re-homes the listener owner. Re-apply cleanly with its own test (independent of
   the list-mode flip).
-- **ssh handshake (scope, found 2026-06-19).** ssh now boots + reaches deep into
-  the encrypted key exchange on DREAM: version exchange, ECDH, and host-key
-  signature verify (ed25519 + rsa) all complete after the 2026-06-19 crypto fixes
-  (`crypto:info_fips/0`, `crypto:bytes_to_integer/1`, ed25519 sign/verify routing
-  -- LANDED). Remaining blocker = the encrypted binary-packet transition: a
-  consistent strict-kex sequence-counter desync (`send_sequence=2 recv_sequence=2`)
-  at the unencrypted->encrypted boundary; symmetric crypto (AES-CTR/GCM) verified
-  byte-identical to OTP, so it is an ssh transport-framing / packet-boundary issue,
-  not a crypto gap. Deep follow-on (`dreamvm-bif-inet` packet delivery or the
-  interp/sched data path); needs protocol-level tracing.
+- **ssh handshake -- DREAM<->DREAM COMPLETES end-to-end (2026-06-19).** A full
+  hermetic ssh daemon+client handshake (aes256-ctr + hmac-sha2-256, password auth,
+  exec channel) now runs end-to-end on DREAM with a byte-identical outcome to OTP
+  29.0.1. The chain of fixes that got here (all LANDED): `crypto:info_fips/0`,
+  `crypto:bytes_to_integer/1`, ed25519 sign/verify routing, gen_tcp list-mode +
+  opts-honoring + listen-socket controlling_process re-home, and -- the final wall
+  -- **`crypto:hash_equals/2`** (the constant-time MAC comparator
+  `ssh_transport:is_valid_mac/3` uses; its absence raised `undef` -> caught as
+  `false` -> "bad mac" on the first encrypted packet; the earlier "strict-kex
+  sequence desync" was a downstream symptom the gen_tcp fix had already moved past).
+  REMAINING (filed for a dedicated ssh-client lane): DREAM's ssh **client** raises
+  `error:badarg` in `ssh_transport:handle_packet_part` parsing a FOREIGN (OTP)
+  daemon's KEXINIT, then DISCONNECTs instead of sending ECDH_INIT -- only triggers
+  against a non-DREAM peer (DREAM<->DREAM agrees). It's in the ssh client
+  KEXINIT-decode path, NOT transport/MAC/cipher (curve25519 + symmetric primitives
+  round-trip byte-exact). Needed for interop with real OpenSSH/OTP servers.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
