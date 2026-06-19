@@ -65,6 +65,11 @@ erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.
 tokio = { workspace = true }
+# select_all: the pg host task multiplexes one mailbox per scope registry (the
+# per-scope `PgHost` each owns its own erly mailbox for member MonitorDowns and
+# inbound peer protocol), so the event loop awaits a ready mailbox across the
+# dynamic scope set rather than a single fixed mailbox.
+futures-util = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -53,6 +53,12 @@ pub struct PgHostHandle {
     command_tx: UnboundedSender<HostCommand>,
     /// Runtime handle used to `block_on` query replies.
     runtime: Handle,
+    /// The default scope (the atom passed to [`Self::spawn`], conventionally
+    /// `pg`). The scope-free convenience methods (`join` / `get_members` / ...)
+    /// target this scope; the scope-explicit `*_in` methods take their own. The
+    /// default scope is pre-created in the host task so single-scope consumers
+    /// (Phoenix.PubSub uses the default `pg` scope) are unchanged.
+    default_scope: Atom,
 }
 
 impl PgHostHandle {
@@ -62,8 +68,16 @@ impl PgHostHandle {
     /// Builds a Mode-A erly [`Node`] under `node_name` (no listener, no EPMD --
     /// the host's pg-scope bookkeeping needs a `Node` for member monitoring and
     /// notification delivery, but the *wire* transport is the DREAM
-    /// coordinator's job), creates a [`PgHost`] for `scope`, and spawns
-    /// [`task::run`] onto `runtime`.
+    /// coordinator's job), creates the *default*-scope [`PgHost`] for `scope`,
+    /// and spawns [`task::run`] onto `runtime`.
+    ///
+    /// `scope` is the *default* scope (conventionally `pg`, matching OTP's
+    /// `pg:start_link/0` = `?DEFAULT_SCOPE`, `pg.erl:194-195`). It is the scope
+    /// the scope-free convenience methods target. Additional scopes are created
+    /// on demand inside the host task the first time a scope-explicit `*_in`
+    /// method names them, so a single spawned host serves every scope -- one
+    /// independent registry per scope name, exactly as OTP `pg`'s multiple
+    /// `pg:start_link(Scope)` servers are independent (`pg.erl:96-105`).
     ///
     /// `node_name` MUST be the DREAM node's own name (e.g. `"dream@host"`): the
     /// host's `Node::name` is what `PgHost::join` checks local member pids
@@ -107,6 +121,7 @@ impl PgHostHandle {
         //
         // with_substrate replaces with_node (erly-pg-host-core/src/host.rs:195).
         let cookie = cookie.to_owned();
+        let default_scope = scope.clone();
         let (node, pg) = runtime.block_on(async move {
             let config = host_node_config(name, cookie);
             let node = Node::new(config).map_err(|e| HostRuntimeError::NodeBuild {
@@ -123,66 +138,132 @@ impl PgHostHandle {
             Ok::<_, HostRuntimeError>((node, pg))
         })?;
 
-        runtime.spawn(task::run(node, pg, command_rx, event_tx, outbound_tx));
+        runtime.spawn(task::run(
+            node,
+            default_scope.clone(),
+            pg,
+            command_rx,
+            event_tx,
+            outbound_tx,
+        ));
 
         Ok((
             Self {
                 command_tx,
                 runtime,
+                default_scope,
             },
             PgHostEvents { rx: event_rx },
             PgOutboundEvents { rx: outbound_rx },
         ))
     }
 
-    /// `pg:join(Scope, Group, PidOrPids)` -- add `pids` to `group` atomically.
+    /// The default scope this handle's scope-free methods target (the atom
+    /// passed to [`Self::spawn`], conventionally `pg`).
+    pub fn default_scope(&self) -> &Atom {
+        &self.default_scope
+    }
+
+    /// `pg:join(Scope, Group, PidOrPids)` -- add `pids` to `group` in `scope`
+    /// atomically.
     ///
     /// Blocks until the host task applies the join (a single
     /// `PgHost::join_many`, OTP-atomic over the whole add set). A non-local
     /// pid surfaces as the typed [`HostRuntimeError::PidNotLocal`] carrying the
-    /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`.
-    pub fn join(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<(), HostRuntimeError> {
+    /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`. `scope`
+    /// names the independent registry to join in (`pg.erl:236-238`); an unknown
+    /// scope is created on first use.
+    pub fn join_in(
+        &self,
+        scope: Atom,
+        group: EtfTerm,
+        pids: Vec<ErlPid>,
+    ) -> Result<(), HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Join { group, pids, reply })?;
+        self.send(HostCommand::Join {
+            scope,
+            group,
+            pids,
+            reply,
+        })?;
         self.recv(rx)?
     }
 
-    /// `pg:leave(Scope, Group, PidOrPids)` -- remove `pids` from `group`.
+    /// `pg:join/3` against the default scope. See [`Self::join_in`].
+    pub fn join(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<(), HostRuntimeError> {
+        self.join_in(self.default_scope.clone(), group, pids)
+    }
+
+    /// `pg:leave(Scope, Group, PidOrPids)` -- remove `pids` from `group` in
+    /// `scope`.
     ///
     /// Returns `Ok(true)` when at least one pid was removed, `Ok(false)` when
     /// none of the pids were members (OTP `not_joined`), via a single
     /// `PgHost::leave_many`. A non-local pid surfaces as the typed
     /// [`HostRuntimeError::PidNotLocal`].
-    pub fn leave(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<bool, HostRuntimeError> {
+    pub fn leave_in(
+        &self,
+        scope: Atom,
+        group: EtfTerm,
+        pids: Vec<ErlPid>,
+    ) -> Result<bool, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Leave { group, pids, reply })?;
+        self.send(HostCommand::Leave {
+            scope,
+            group,
+            pids,
+            reply,
+        })?;
         self.recv(rx)?
     }
 
-    /// `pg:monitor_scope(Scope)` -- subscribe `subscriber` to every group.
+    /// `pg:leave/3` against the default scope. See [`Self::leave_in`].
+    pub fn leave(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<bool, HostRuntimeError> {
+        self.leave_in(self.default_scope.clone(), group, pids)
+    }
+
+    /// `pg:monitor_scope(Scope)` -- subscribe `subscriber` to every group in
+    /// `scope`.
     ///
     /// Returns the fresh monitor `Ref` and the current scope snapshot. Future
     /// membership changes arrive as [`HostEvent`]s (drained via
     /// [`PgHostEvents`]) carrying this `Ref`.
+    pub fn monitor_scope_in(
+        &self,
+        scope: Atom,
+        subscriber: ErlPid,
+    ) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(HostCommand::MonitorScope {
+            scope,
+            subscriber,
+            reply,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// `pg:monitor_scope/1` against the default scope. See
+    /// [`Self::monitor_scope_in`].
     pub fn monitor_scope(
         &self,
         subscriber: ErlPid,
     ) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
-        let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::MonitorScope { subscriber, reply })?;
-        self.recv(rx)?
+        self.monitor_scope_in(self.default_scope.clone(), subscriber)
     }
 
-    /// `pg:monitor(Scope, Group)` -- subscribe `subscriber` to one group.
+    /// `pg:monitor(Scope, Group)` -- subscribe `subscriber` to one group in
+    /// `scope`.
     ///
     /// Returns the fresh monitor `Ref` and the group's current members.
-    pub fn monitor(
+    pub fn monitor_in(
         &self,
+        scope: Atom,
         group: EtfTerm,
         subscriber: ErlPid,
     ) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
         self.send(HostCommand::Monitor {
+            scope,
             group,
             subscriber,
             reply,
@@ -190,57 +271,115 @@ impl PgHostHandle {
         self.recv(rx)?
     }
 
-    /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_`.
+    /// `pg:monitor/2` against the default scope. See [`Self::monitor_in`].
+    pub fn monitor(
+        &self,
+        group: EtfTerm,
+        subscriber: ErlPid,
+    ) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
+        self.monitor_in(self.default_scope.clone(), group, subscriber)
+    }
+
+    /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_` in `scope`.
     ///
     /// Returns `true` if a subscription was removed, `false` for an unknown ref.
+    pub fn demonitor_in(&self, scope: Atom, ref_: ErlRef) -> Result<bool, HostRuntimeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(HostCommand::Demonitor { scope, ref_, reply })?;
+        self.recv(rx)
+    }
+
+    /// `pg:demonitor/2` against the default scope. See [`Self::demonitor_in`].
     pub fn demonitor(&self, ref_: ErlRef) -> Result<bool, HostRuntimeError> {
+        self.demonitor_in(self.default_scope.clone(), ref_)
+    }
+
+    /// `pg:get_members(Scope, Group)` -- all members across `scope`'s overlay.
+    pub fn get_members_in(
+        &self,
+        scope: Atom,
+        group: EtfTerm,
+    ) -> Result<Vec<ErlPid>, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Demonitor { ref_, reply })?;
+        self.send(HostCommand::GetMembers {
+            scope,
+            group,
+            reply,
+        })?;
         self.recv(rx)
     }
 
-    /// `pg:get_members(Scope, Group)` -- all members across the overlay.
+    /// `pg:get_members/2` against the default scope. See [`Self::get_members_in`].
     pub fn get_members(&self, group: EtfTerm) -> Result<Vec<ErlPid>, HostRuntimeError> {
+        self.get_members_in(self.default_scope.clone(), group)
+    }
+
+    /// `pg:get_local_members(Scope, Group)` -- members on this node in `scope`.
+    pub fn get_local_members_in(
+        &self,
+        scope: Atom,
+        group: EtfTerm,
+    ) -> Result<Vec<ErlPid>, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::GetMembers { group, reply })?;
+        self.send(HostCommand::GetLocalMembers {
+            scope,
+            group,
+            reply,
+        })?;
         self.recv(rx)
     }
 
-    /// `pg:get_local_members(Scope, Group)` -- members on this node only.
+    /// `pg:get_local_members/2` against the default scope. See
+    /// [`Self::get_local_members_in`].
     pub fn get_local_members(&self, group: EtfTerm) -> Result<Vec<ErlPid>, HostRuntimeError> {
+        self.get_local_members_in(self.default_scope.clone(), group)
+    }
+
+    /// `pg:which_groups(Scope)` -- all known groups in `scope` (local + remote).
+    pub fn which_groups_in(&self, scope: Atom) -> Result<Vec<EtfTerm>, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::GetLocalMembers { group, reply })?;
+        self.send(HostCommand::WhichGroups { scope, reply })?;
         self.recv(rx)
     }
 
-    /// `pg:which_groups(Scope)` -- all known groups (local + remote overlay).
+    /// `pg:which_groups/1` against the default scope. See [`Self::which_groups_in`].
     pub fn which_groups(&self) -> Result<Vec<EtfTerm>, HostRuntimeError> {
-        let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::WhichGroups { reply })?;
-        self.recv(rx)
+        self.which_groups_in(self.default_scope.clone())
     }
 
-    /// Register the scope under its name and enter peer-broadcast mode
+    /// Register `scope` under its name and enter peer-broadcast mode
     /// (`PgHost::enable_peer_broadcast`).
     ///
-    /// Call once at host start, *after* the DREAM-side scope name is registered
-    /// in the `ProcessTable` so inbound REG_SEND to the scope name reaches this
-    /// host. Fire-and-forget: the discover/local_data exchange completes
-    /// asynchronously over DREAM's distribution (inbound terms arrive via
-    /// [`PgHostHandle::peer_message`]).
-    pub fn enable_peer_broadcast(&self) -> Result<(), HostRuntimeError> {
-        self.send(HostCommand::EnablePeerBroadcast)
+    /// Call once per scope at host start, *after* the DREAM-side scope name is
+    /// registered in the `ProcessTable` so inbound REG_SEND to the scope name
+    /// reaches this host. Fire-and-forget: the discover/local_data exchange
+    /// completes asynchronously over DREAM's distribution (inbound terms arrive
+    /// via [`PgHostHandle::peer_message_in`]).
+    pub fn enable_peer_broadcast_in(&self, scope: Atom) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::EnablePeerBroadcast { scope })
     }
 
-    /// Feed an inbound pg protocol term (a REG_SEND to the scope name that
-    /// arrived over DREAM's distribution) into the host's peer-broadcast state
+    /// Enable peer broadcast for the default scope. See
+    /// [`Self::enable_peer_broadcast_in`].
+    pub fn enable_peer_broadcast(&self) -> Result<(), HostRuntimeError> {
+        self.enable_peer_broadcast_in(self.default_scope.clone())
+    }
+
+    /// Feed an inbound pg protocol term (a REG_SEND to `scope`'s name that
+    /// arrived over DREAM's distribution) into that scope's peer-broadcast state
     /// machine (`PgHost::handle_peer_message`).
     ///
     /// Fire-and-forget. Driven by `SupervisedPgHost::handle_message` (the DREAM
     /// process registered under the scope name converts the inbound DREAM term
     /// to ETF and calls this) -- or by C7's node-coordinator inbound router.
+    pub fn peer_message_in(&self, scope: Atom, term: EtfTerm) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::PeerMessage { scope, term })
+    }
+
+    /// Feed an inbound pg protocol term to the default scope. See
+    /// [`Self::peer_message_in`].
     pub fn peer_message(&self, term: EtfTerm) -> Result<(), HostRuntimeError> {
-        self.send(HostCommand::PeerMessage { term })
+        self.peer_message_in(self.default_scope.clone(), term)
     }
 
     /// Tell the host a cluster peer connected: probe it so the overlay syncs.

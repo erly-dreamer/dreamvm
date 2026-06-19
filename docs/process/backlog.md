@@ -1553,11 +1553,29 @@ direction already settled.
   pinned C BEAM with data queued BEFORE the transfer. Plan: `dreamvm-process`
   primitive (+ FIFO/Remove/Forward unit tests) -> `ProcessBifCtx` exposure
   -> inet + pg consumers -> differential.
-- **pg per-scope host isolation + `demonitor/2` flush.** `PgHostHandle`
-  (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
-  one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope
-  param to the host API. (The `demonitor/2` flush half is the self-mailbox
-  sweep above.)
+- **pg per-scope host isolation -- BIF-dispatch wiring (host half DONE).** The
+  host half landed: `dreamvm-host-runtime` now keeps one independent `PgHost`
+  registry per scope (`HashMap<Atom, PgHost>` in `task.rs`, lazily created),
+  every scope-bearing `HostCommand` carries a `scope: Atom`, and `PgHostHandle`
+  exposes scope-explicit `*_in(scope, ...)` methods (`join_in` / `leave_in` /
+  `monitor_scope_in` / `monitor_in` / `demonitor_in` / `get_members_in` /
+  `get_local_members_in` / `which_groups_in` / `enable_peer_broadcast_in` /
+  `peer_message_in`); the scope-free methods are default-scope shims so existing
+  consumers are unchanged (test `scopes_are_independent_registries`). REMAINING
+  seam: `dreamvm-bif-pg::host_dispatch` extracts the scope atom
+  (`extract_scope_atom(&args[0])`) but then DROPS it -- it calls the default-scope
+  `handle.join(group, pids)` etc. Wire each `bif_*` to convert the extracted
+  scope `&str` to an `erly_symbols::Atom` and call the `*_in` method instead, so
+  `pg:join(s1, ...)` reaches the `s1` registry. `enable_peer_broadcast` /
+  `peer_message` (the node-coordinator inbound + the `SupervisedPgHost`
+  registered-name forwarding) must learn each scope's name so multiple
+  `SupervisedPgHost`s (one per registered scope name) route inbound REG_SENDs to
+  the right scope -- today only the default scope is registered. Cross-node
+  `ToPid` outbound capture also loses the originating scope (`CapturedSend` has no
+  scope tag, erly-layer): single-scope is correct via the default fallback;
+  multi-scope `ToPid` convergence needs `CapturedSend` to carry the scope (a
+  separate erly seam). (The `demonitor/2` flush half is the self-mailbox sweep
+  above, a separate item.)
 - **Export dual-source-of-truth** (investigate first). `function_exported/3`
   answers from the ExpT-derived registry while external dispatch scans
   `module.functions`. A mutated `.beam` (ExpT `fact/99` vs body `fact/1`) yields a

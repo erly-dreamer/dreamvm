@@ -1648,6 +1648,7 @@ dependencies = [
  "erly-node-tokio",
  "erly-pg-host-tokio",
  "erly-symbols",
+ "futures-util",
  "tempfile",
  "thiserror",
  "tokio",

@@ -19,7 +19,7 @@
 //! terms on each side.
 
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::oneshot;
 
 use crate::error::HostRuntimeError;
@@ -41,10 +41,26 @@ pub type ScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
 /// OTP mapping: these mirror the `gen_server:call` / `gen_server:cast` surface
 /// of `pg`'s scope process (`lib/kernel/src/pg.erl`): `join_local` /
 /// `leave_local` are casts; `get_members` / `which_groups` are calls.
+///
+/// # Scope routing
+///
+/// Every group-bearing command carries a `scope` atom. OTP `pg` supports
+/// multiple *completely independent* scopes -- a scope is "used to register
+/// [the scope `gen_server`] locally, and to name an ETS table"
+/// (`pg.erl:96-105`), and `pg:start_link/0` registers under the default scope
+/// `pg` (`pg.erl:194-195`). `pg:join(Scope, ...)` / `pg:get_members(Scope, ...)`
+/// route to the `data_publisher` registered under `Scope` (`pg.erl:236-238`),
+/// so a group joined in scope `s1` is invisible in scope `s2`. The host task
+/// keeps one independent `PgHost` registry per scope and dispatches each command
+/// to the registry named by its `scope` field, creating the registry on first
+/// use. Node-level commands (`PeerConnected` / `PeerDisconnected` / `Shutdown`)
+/// carry no scope: they fan out to every scope's registry.
 pub enum HostCommand {
     /// `pg:join(Scope, Group, PidOrPids)` -- add one or more local pids to
     /// `group` in a single OTP-atomic call (`PgHost::join_many`).
     Join {
+        /// The scope registry to join in (`pg.erl:236-238`).
+        scope: Atom,
         /// The group key (any term; OTP `group() :: term()`, `pg.erl:168`).
         group: EtfTerm,
         /// The local member pids to add (a bare pid widens to a one-element
@@ -58,6 +74,8 @@ pub enum HostCommand {
     /// `pg:leave(Scope, Group, PidOrPids)` -- remove one or more pids from
     /// `group` in a single OTP-atomic call (`PgHost::leave_many`).
     Leave {
+        /// The scope registry to leave in.
+        scope: Atom,
         /// The group key.
         group: EtfTerm,
         /// The member pids to remove (a bare pid widens to a one-element list).
@@ -73,6 +91,8 @@ pub enum HostCommand {
     /// Subsequent membership changes arrive as [`HostEvent::Notification`]s
     /// carrying this `Ref`.
     MonitorScope {
+        /// The scope registry to subscribe to.
+        scope: Atom,
         /// The DREAM pid that receives `{Ref, join|leave, Group, Pids}`.
         subscriber: ErlPid,
         /// Reply with `(Ref, [(Group, [Pid])])`.
@@ -82,6 +102,8 @@ pub enum HostCommand {
     ///
     /// Replies with the fresh monitor `Ref` and the group's current members.
     Monitor {
+        /// The scope registry the group lives in.
+        scope: Atom,
         /// The group to watch.
         group: EtfTerm,
         /// The DREAM pid that receives notifications for that group.
@@ -94,6 +116,8 @@ pub enum HostCommand {
     /// Replies `true` if a subscription was removed, `false` for an unknown ref
     /// (matching OTP `pg:demonitor/2` returning `ok | false`).
     Demonitor {
+        /// The scope registry the subscription lives in.
+        scope: Atom,
         /// The subscription ref to cancel.
         ref_: ErlRef,
         /// Reply with whether a subscription was removed.
@@ -101,6 +125,8 @@ pub enum HostCommand {
     },
     /// `pg:get_members(Scope, Group)` -- all members across the overlay.
     GetMembers {
+        /// The scope registry to query.
+        scope: Atom,
         /// The group to query.
         group: EtfTerm,
         /// Reply with the merged local + remote member list.
@@ -108,6 +134,8 @@ pub enum HostCommand {
     },
     /// `pg:get_local_members(Scope, Group)` -- members on this node only.
     GetLocalMembers {
+        /// The scope registry to query.
+        scope: Atom,
         /// The group to query.
         group: EtfTerm,
         /// Reply with the local-only member list.
@@ -115,6 +143,8 @@ pub enum HostCommand {
     },
     /// `pg:which_groups(Scope)` -- all known groups (local + remote overlay).
     WhichGroups {
+        /// The scope registry to query.
+        scope: Atom,
         /// Reply with the deduplicated group key list.
         reply: oneshot::Sender<Vec<EtfTerm>>,
     },
@@ -130,7 +160,11 @@ pub enum HostCommand {
     /// OTP mapping: `data_publisher:start_link/3` registers the scope gen_server
     /// under the scope name and, on init, broadcasts `discover` to every node
     /// (`data_publisher.erl::init/1`).
-    EnablePeerBroadcast,
+    EnablePeerBroadcast {
+        /// The scope registry to flip into peer-broadcast mode (each scope
+        /// registers under its own name; `pg.erl:96-105`).
+        scope: Atom,
+    },
     /// An inbound pg protocol term arrived for this scope over DREAM's
     /// distribution (a REG_SEND to the scope name, routed by
     /// `dreamvm_distribution::router` to the host process's mailbox and
@@ -145,10 +179,17 @@ pub enum HostCommand {
     /// OTP mapping: `data_publisher:handle_info({discover|local_data|update,
     /// ...})` -- inbound protocol messages delivered to the scope process.
     PeerMessage {
+        /// The scope the inbound REG_SEND was addressed to (its registered
+        /// scope name), routing the term to the right scope's state machine.
+        scope: Atom,
         /// The decoded protocol term (`{discover, Peer, Version}` etc.).
         term: EtfTerm,
     },
     /// A cluster peer connected: probe it so the overlay syncs.
+    ///
+    /// Node-level (no scope): a node coming up affects every scope's overlay, so
+    /// the host fans this out to every scope registry (each scope's
+    /// `data_publisher` sends its own `discover` on nodeup, `pg.erl`).
     ///
     /// Driven by the node coordinator's peer-connect path (C3 pool /
     /// C4 nodedown seam). Maps to `PgHost::handle_peer_connected`.
@@ -157,6 +198,9 @@ pub enum HostCommand {
         peer_node: String,
     },
     /// A cluster peer disconnected: drop its contribution from the overlay.
+    ///
+    /// Node-level (no scope): a node going down drops its contribution from
+    /// every scope's overlay, so the host fans this out to every scope registry.
     ///
     /// Driven by the node coordinator's nodedown path (C4). Maps to
     /// `PgHost::handle_peer_disconnected`.

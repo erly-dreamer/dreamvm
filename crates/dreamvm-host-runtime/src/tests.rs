@@ -135,6 +135,84 @@ fn join_is_observable_via_get_members() {
     handle.shutdown();
 }
 
+/// Two scopes on one host are completely independent registries: a group joined
+/// in scope `s1` is invisible in scope `s2`, and a leave in `s1` does not touch
+/// `s2`. This is OTP `pg`'s multi-scope contract -- a scope "is used to register
+/// [the scope `gen_server`] locally, and to name an ETS table" (`pg.erl:96-105`),
+/// so `pg:join(s1, G, P)` and `pg:join(s2, G, P)` are separate registries
+/// (`pg.erl:236-238`). Before per-scope isolation, both `s1` and `s2` collapsed
+/// onto the single host registry and this test would have seen `s2` contain the
+/// `s1` member.
+#[test]
+fn scopes_are_independent_registries() {
+    let rt = runtime();
+    // The host's default scope is `pg`; `s1` and `s2` are two further,
+    // independent scopes created on first use inside the host task.
+    let (handle, _events) = spawn_host(&rt);
+    let s1 = atom("s1");
+    let s2 = atom("s2");
+
+    let p1 = local_pid(1);
+    let p2 = local_pid(2);
+
+    // Join the same group key `G` in BOTH scopes, with a different member each.
+    handle
+        .join_in(s1.clone(), group("g"), vec![p1.clone()])
+        .expect("join in s1");
+    handle
+        .join_in(s2.clone(), group("g"), vec![p2.clone()])
+        .expect("join in s2");
+
+    // Each scope sees ONLY its own member -- the registries do not bleed.
+    assert_eq!(
+        handle.get_members_in(s1.clone(), group("g")).unwrap(),
+        vec![p1.clone()],
+        "s1's group g holds only p1"
+    );
+    assert_eq!(
+        handle.get_members_in(s2.clone(), group("g")).unwrap(),
+        vec![p2.clone()],
+        "s2's group g holds only p2"
+    );
+
+    // The default `pg` scope was never joined, so it is empty -- proving the
+    // default scope is its own registry too, distinct from s1/s2.
+    assert!(
+        handle.get_members(group("g")).unwrap().is_empty(),
+        "the default pg scope is untouched by s1/s2 joins"
+    );
+
+    // which_groups is per-scope: group `g` exists in s1 and s2 but not pg.
+    assert_eq!(
+        handle.which_groups_in(s1.clone()).unwrap(),
+        vec![group("g")]
+    );
+    assert_eq!(
+        handle.which_groups_in(s2.clone()).unwrap(),
+        vec![group("g")]
+    );
+    assert!(handle.which_groups().unwrap().is_empty());
+
+    // Leaving in s1 must NOT affect s2: the isolation holds for removals too.
+    assert!(
+        handle
+            .leave_in(s1.clone(), group("g"), vec![p1])
+            .expect("leave in s1"),
+        "leave removed p1 from s1"
+    );
+    assert!(
+        handle.get_members_in(s1, group("g")).unwrap().is_empty(),
+        "s1's group g is now empty"
+    );
+    assert_eq!(
+        handle.get_members_in(s2, group("g")).unwrap(),
+        vec![p2],
+        "s2 is unaffected by the leave in s1"
+    );
+
+    handle.shutdown();
+}
+
 #[test]
 fn leave_removes_the_member() {
     let rt = runtime();
