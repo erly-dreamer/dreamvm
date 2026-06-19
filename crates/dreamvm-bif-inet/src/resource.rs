@@ -308,15 +308,27 @@ pub(crate) struct SocketInner {
     /// `INET_LOPT_EXITONCLOSE` in `inet_set_opts` (line 7009); consulted in
     /// `tcp_recv_closed` (line 12713) and `tcp_recv_error` (line 12761).
     pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicBool>,
+    /// Leftover bytes carried between passive-mode `recv` calls under a framed
+    /// `{packet, _}` mode. A single kernel read can deliver more than one frame
+    /// (or a partial frame); framed `recv` parses one complete frame from this
+    /// buffer and retains the remainder for the next call. Empty (and unused)
+    /// in raw mode, where each `recv` returns whatever the kernel hands over.
+    ///
+    /// OTP: the inet driver's per-descriptor `i_buf`/`i_ptr` accumulation
+    /// (`erts/emulator/drivers/common/inet_drv.c`), consulted by
+    /// `tcp_remain`/`tcp_deliver` to split framed packets.
+    pub(crate) recv_buf: Arc<TokioMutex<Vec<u8>>>,
 }
 
 /// Packet-framing mode for the `packet` inet option.
 ///
-/// DREAM does not frame on the read path (active-mode delivery and `recv` hand
-/// back raw bytes), so this is a parse-and-store value: `getopts` round-trips it,
-/// but it has no observable effect. ranch/cowboy listen with `{packet, raw}` and
-/// do their own framing, so `raw`/`0` (the only values they pass) is correct as a
-/// no-op. Other values are stored faithfully for round-trip.
+/// `getopts` round-trips every value faithfully. On the passive `recv` path,
+/// DREAM frames the modes it understands: `{packet, line}` splits on `\n`
+/// (delimiter included) and `{packet, 1 | 2 | 4}` strips an N-byte big-endian
+/// length prefix (see [`FrameMode`] / [`socket_recv_framed`]). The remaining
+/// named modes (`http`, `http_bin`, `asn1`, `cdr`, ...) and the active-mode
+/// delivery path are not yet framed -- they hand back raw bytes. `raw`/`0` is a
+/// no-op, matching ranch/cowboy which do their own framing.
 ///
 /// OTP: `prim_inet:type_opt_1(packet)` enum (`prim_inet.erl:1746`). DREAM stores
 /// the named atom (`raw`, `line`, `http`, ...) or the integer length-prefix
@@ -487,6 +499,7 @@ impl SocketState {
                 // Default true: on EOF close fully, matching OTP `exitf = 1`.
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
                 exit_on_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                recv_buf: Arc::new(TokioMutex::new(Vec::new())),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -838,6 +851,128 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
     }
 }
 
+/// How `socket_recv_framed` resolves one frame from the leftover buffer.
+///
+/// Mirrors the inet driver's `tcp_remain` packet split for the framed
+/// `{packet, _}` modes DREAM honours on the passive `recv` path.
+pub(crate) enum FrameMode {
+    /// `{packet, line}` -- one line per frame, delimiter (`\n`) included, just
+    /// like OTP's `TCP_PB_LINE`. `recv` returns each line up to and including
+    /// the first `\n`.
+    Line,
+    /// `{packet, 1 | 2 | 4}` -- an N-byte big-endian length prefix; the prefix
+    /// is stripped and the payload returned. `TCP_PB_1`/`TCP_PB_2`/`TCP_PB_4`.
+    LenPrefix(u8),
+}
+
+impl FrameMode {
+    /// Map a stored [`PacketMode`] to a framed-recv mode, or `None` for raw
+    /// (`{packet, 0 | raw}`), which uses the plain [`socket_recv`] path.
+    ///
+    /// Only the modes DREAM frames on the read path are returned. Other named
+    /// modes (`http`, `http_bin`, `asn1`, ...) are not yet honoured and fall
+    /// through to `None` (raw passthrough), the pre-existing behaviour.
+    pub(crate) fn from_packet_mode(mode: &PacketMode) -> Option<FrameMode> {
+        match mode {
+            PacketMode::Size(0) => None,
+            PacketMode::Size(n @ (1 | 2 | 4)) => Some(FrameMode::LenPrefix(*n)),
+            PacketMode::Size(_) => None,
+            PacketMode::Named(s) if s == "line" => Some(FrameMode::Line),
+            PacketMode::Named(s) if s == "raw" => None,
+            PacketMode::Named(_) => None,
+        }
+    }
+}
+
+/// Try to split one complete frame out of `buf`, returning it and leaving the
+/// remainder in place. `None` means the buffer does not yet hold a full frame
+/// and more bytes must be read from the socket.
+fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode) -> Option<Vec<u8>> {
+    match mode {
+        FrameMode::Line => {
+            let pos = buf.iter().position(|&b| b == b'\n')?;
+            // Include the delimiter, matching OTP's TCP_PB_LINE.
+            let frame: Vec<u8> = buf.drain(..=pos).collect();
+            Some(frame)
+        }
+        FrameMode::LenPrefix(n) => {
+            let n = *n as usize;
+            if buf.len() < n {
+                return None;
+            }
+            let mut len: usize = 0;
+            for &b in &buf[..n] {
+                len = (len << 8) | b as usize;
+            }
+            if buf.len() < n + len {
+                return None;
+            }
+            // Drop the prefix, return exactly `len` payload bytes.
+            buf.drain(..n);
+            let frame: Vec<u8> = buf.drain(..len).collect();
+            Some(frame)
+        }
+    }
+}
+
+/// Receive one framed packet under a `{packet, line | 1 | 2 | 4}` mode.
+///
+/// Resolves one complete frame from the per-socket leftover buffer
+/// ([`SocketInner::recv_buf`]), reading more bytes from the socket only when the
+/// buffer does not yet hold a full frame. Leftover bytes past the frame are
+/// retained for the next call.
+///
+/// EOF semantics match OTP's framed driver path: a partial (incomplete) frame
+/// left in the buffer when the peer closes is **discarded** and the call returns
+/// `UnexpectedEof` (surfaced as `{error, closed}`), unlike raw mode which would
+/// hand back the trailing partial bytes.
+///
+/// OTP: `tcp_remain`/`tcp_deliver` (`erts/emulator/drivers/common/inet_drv.c`)
+/// and `gen_tcp:recv/2,3` with a non-raw `{packet, _}`.
+pub async fn socket_recv_framed(
+    inner: &SocketInner,
+    mode: FrameMode,
+) -> Result<Vec<u8>, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    // Hold both the leftover buffer and the read half for the call's duration so
+    // a concurrent framed recv cannot interleave reads against the same buffer.
+    let mut leftover = inner.recv_buf.lock().await;
+
+    // Fast path: a complete frame is already buffered from a prior read.
+    if let Some(frame) = try_extract_frame(&mut leftover, &mode) {
+        return Ok(frame);
+    }
+
+    let mut rh = inner.read_half.lock().await;
+    let s = match &mut *rh {
+        Some(s) => s,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket is closed",
+            ));
+        }
+    };
+
+    let mut chunk = vec![0u8; 4096];
+    loop {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            // Peer closed. A partial frame is discarded (OTP returns {error,
+            // closed} rather than the trailing bytes).
+            leftover.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        leftover.extend_from_slice(&chunk[..n]);
+        if let Some(frame) = try_extract_frame(&mut leftover, &mode) {
+            return Ok(frame);
+        }
+    }
+}
+
 /// Close a socket synchronously via a cloned `SocketInner` handle.
 ///
 /// Signals the active-mode reader task to stop. The read half drops when the
@@ -975,5 +1110,76 @@ pub fn socket_get_linger(fd: &OwnedFd) -> (bool, u32) {
     match socket2::SockRef::from(fd).linger() {
         Ok(Some(dur)) => (true, dur.as_secs() as u32),
         _ => (false, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `{packet, line}`: one full line per extraction, delimiter included; a
+    /// buffer holding two lines yields both, then a trailing partial line stays
+    /// buffered (returns `None` until more bytes arrive).
+    #[test]
+    fn try_extract_frame_line_splits_and_retains_partial() {
+        let mut buf = b"hello\nworld\ntail".to_vec();
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Line).expect("first line");
+        assert_eq!(f1, b"hello\n");
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Line).expect("second line");
+        assert_eq!(f2, b"world\n");
+        // The trailing "tail" has no newline -- not yet a frame.
+        assert!(try_extract_frame(&mut buf, &FrameMode::Line).is_none());
+        assert_eq!(buf, b"tail");
+    }
+
+    /// `{packet, 2}`: strips the 2-byte big-endian length, returns exactly the
+    /// payload, and retains any bytes past the frame.
+    #[test]
+    fn try_extract_frame_len_prefix_strips_and_retains() {
+        // len=2 "AB" then a second frame's incomplete prefix byte.
+        let mut buf = vec![0u8, 2, b'A', b'B', 0];
+        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).expect("payload");
+        assert_eq!(f, b"AB");
+        // Only one prefix byte of the next frame remains -- not extractable yet.
+        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).is_none());
+        assert_eq!(buf, vec![0u8]);
+    }
+
+    /// A length prefix whose payload has not fully arrived yields `None` and
+    /// leaves the buffer untouched.
+    #[test]
+    fn try_extract_frame_len_prefix_incomplete_payload_is_none() {
+        // Claims 5 bytes, only 3 present.
+        let mut buf = vec![0u8, 5, b'a', b'b', b'c'];
+        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).is_none());
+        assert_eq!(buf, vec![0u8, 5, b'a', b'b', b'c']);
+    }
+
+    /// A 1-byte-prefixed empty payload (`<<0>>`) is a valid zero-length frame.
+    #[test]
+    fn try_extract_frame_len_prefix_zero_length_frame() {
+        let mut buf = vec![0u8, b'x'];
+        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(1)).expect("empty frame");
+        assert_eq!(f, b"");
+        assert_eq!(buf, b"x");
+    }
+
+    /// Mode mapping: raw and unframed named modes return `None`; framed modes
+    /// map to their `FrameMode`.
+    #[test]
+    fn from_packet_mode_maps_only_framed_modes() {
+        assert!(FrameMode::from_packet_mode(&PacketMode::Size(0)).is_none());
+        assert!(FrameMode::from_packet_mode(&PacketMode::Named("raw".into())).is_none());
+        assert!(FrameMode::from_packet_mode(&PacketMode::Named("http".into())).is_none());
+        // Unsupported prefix widths (e.g. 3) are not framed.
+        assert!(FrameMode::from_packet_mode(&PacketMode::Size(3)).is_none());
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("line".into())),
+            Some(FrameMode::Line)
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Size(2)),
+            Some(FrameMode::LenPrefix(2))
+        ));
     }
 }

@@ -52,19 +52,19 @@ use dreamvm_term::{ReprView, Term};
 use tokio::net::TcpListener;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_emfile,
-    atom_enotconn, atom_error, atom_etimedout, atom_inet_async, atom_no_runtime, atom_ok,
-    atom_timeout,
+    atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_einval,
+    atom_emfile, atom_enotconn, atom_error, atom_etimedout, atom_inet_async, atom_no_runtime,
+    atom_ok, atom_timeout,
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ListenerCell, ListenerState, PacketMode, SocketInner, SocketState, listener_accept,
+    FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState, listener_accept,
     listener_close, socket_close, socket_get_keepalive, socket_get_linger, socket_get_nodelay,
     socket_get_recbuf, socket_get_reuseaddr, socket_get_sndbuf, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_send, socket_set_keepalive, socket_set_linger,
-    socket_set_nodelay, socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf,
-    socket_shutdown, spawn_socket_reader,
+    socket_peer_addr, socket_recv, socket_recv_framed, socket_send, socket_set_keepalive,
+    socket_set_linger, socket_set_nodelay, socket_set_recbuf, socket_set_reuseaddr,
+    socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1295,14 +1295,26 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let inner_arc = socket_res
-        .with_value(|ss| ss.clone_inner())
+    let (inner_arc, packet) = socket_res
+        .with_value(|ss| (ss.clone_inner(), ss.soft_opts().packet))
         .map_err(|_| badarg())?;
+    let frame_mode = FrameMode::from_packet_mode(&packet);
+
+    // OTP: `recv(S, Length)` with a positive `Length` is only valid in raw
+    // (`{packet, 0}`) mode; a framed mode rejects an explicit length with
+    // `{error, einval}` (`prim_inet:recv0` -> `ctl_error(EINVAL, ...)`).
+    if length > 0 && frame_mode.is_some() {
+        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+    }
 
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
     // peer sends data instead of wedging the scheduler thread.
     trap_io(async move {
-        match socket_recv(&inner_arc, length).await {
+        let result = match frame_mode {
+            Some(fm) => socket_recv_framed(&inner_arc, fm).await,
+            None => socket_recv(&inner_arc, length).await,
+        };
+        match result {
             Ok(data) => ok_tuple(Term::binary(data)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
@@ -1340,17 +1352,29 @@ pub fn bif_recv_3(
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let inner_arc = socket_res
-        .with_value(|ss| ss.clone_inner())
+    let (inner_arc, packet) = socket_res
+        .with_value(|ss| (ss.clone_inner(), ss.soft_opts().packet))
         .map_err(|_| badarg())?;
+    let frame_mode = FrameMode::from_packet_mode(&packet);
+
+    // OTP rejects an explicit positive length outside raw mode (see recv/2).
+    if length > 0 && frame_mode.is_some() {
+        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+    }
 
     // K1: trap (timeout applied inside the driver future).
     trap_io(async move {
+        let recv = async {
+            match frame_mode {
+                Some(fm) => socket_recv_framed(&inner_arc, fm).await,
+                None => socket_recv(&inner_arc, length).await,
+            }
+        };
         let result = match timeout_ms {
-            None => socket_recv(&inner_arc, length).await,
+            None => recv.await,
             Some(ms) => {
                 let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, socket_recv(&inner_arc, length)).await {
+                match tokio::time::timeout(duration, recv).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
@@ -3450,6 +3474,157 @@ mod tests {
         assert_int(&getopt_value(&got, "packet"), 4);
 
         let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // {packet, _} framing on the passive recv path
+    //
+    // Differential against OTP 29.0.1 (loopback escript oracle): a non-raw
+    // {packet, _} mode reframes the `recv` return -- {packet, line} splits on
+    // \n (delimiter included), {packet, N} strips an N-byte big-endian length
+    // prefix. A positive recv length outside raw mode is {error, einval}, and a
+    // partial frame left when the peer closes is discarded with {error, closed}.
+    // -----------------------------------------------------------------------
+
+    /// Like `connected_server_socket` but keeps the client handle so the test
+    /// can drive bytes into the server's read path and close the peer on demand.
+    fn connected_pair() -> (Term, Term, Term) {
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+        let client = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must succeed");
+        let server = rref_term(&accept_result);
+        (server, client, listener_rref_t)
+    }
+
+    fn set_packet(sock: &Term, value: Term) {
+        let r = bif_setopts_2_inner(
+            sock.clone(),
+            list(vec![Term::tuple(vec![atom_term("packet"), value])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts packet must return ok, got {r:?}");
+    }
+
+    fn expect_error_atom(t: Term) -> String {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(reason)) if e.atom().as_str() == "error" => {
+                        reason.atom().as_str().to_string()
+                    }
+                    _ => panic!("expected {{error, Atom}}, got {t:?}"),
+                }
+            }
+            _ => panic!("expected {{error, Atom}}, got {t:?}"),
+        }
+    }
+
+    /// `{packet, line}` returns one line per recv, delimiter included, splitting
+    /// a single write into multiple frames. OTP: `{ok,<<"hello\n">>}` then
+    /// `{ok,<<"world\n">>}` for a `<<"hello\nworld\n">>` write.
+    #[test]
+    fn recv_packet_line_splits_on_newline() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("line"));
+
+        t_send_2(client.clone(), binary(b"hello\nworld\n")).expect("send must not raise");
+
+        let r1 = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(r1), b"hello\n");
+        let r2 = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(r2), b"world\n");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{packet, 2}` strips the 2-byte big-endian length prefix and returns the
+    /// payload. Two framed packets in one write split into two recv results.
+    #[test]
+    fn recv_packet_len_prefix_strips_and_splits() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, int(2));
+
+        // Two framed packets: len=2 "AB", then len=3 "xyz".
+        t_send_2(
+            client.clone(),
+            binary(&[0, 2, b'A', b'B', 0, 3, b'x', b'y', b'z']),
+        )
+        .expect("send must not raise");
+
+        let r1 = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(r1), b"AB");
+        let r2 = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(r2), b"xyz");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// A positive `recv` length is only valid in raw mode; a framed mode rejects
+    /// it with `{error, einval}` (OTP `prim_inet:recv0`).
+    #[test]
+    fn recv_positive_length_in_framed_mode_is_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("line"));
+
+        let r = t_recv_2(server.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "einval");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// A partial line left in the buffer when the peer closes is discarded; the
+    /// framed recv returns `{error, closed}` (not the trailing bytes). OTP
+    /// returns `{error,closed}` for `<<"partial">>` (no newline) + peer FIN.
+    #[test]
+    fn recv_packet_line_partial_then_eof_is_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("line"));
+
+        t_send_2(client.clone(), binary(b"partial")).expect("send must not raise");
+        // Close the peer so the server observes EOF with an incomplete frame.
+        let _ = bif_close_1_inner(client);
+
+        let r = t_recv_3(server.clone(), int(0), int(1000)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// Raw mode (`{packet, raw}` / default) is unchanged: a positive length
+    /// reads exactly that many bytes, with no reframing.
+    #[test]
+    fn recv_raw_mode_is_unframed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        // Default is raw; assert recv(N) reads exactly N and ignores newlines.
+        t_send_2(client.clone(), binary(b"ab\ncd")).expect("send must not raise");
+
+        let r = t_recv_2(server.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(r), b"ab\ncd");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(listener);
     }
 

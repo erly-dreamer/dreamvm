@@ -1527,13 +1527,13 @@ direction already settled.
   store + getopts round-trip). Residuals: (a) flip truly-unknown options from
   lenient accept-and-ignore to strict `{error,einval}` (OTP `prim_inet:enc_opt`
   -> throw), gated on a `just acceptance` run since any leftover consumer-passed
-  option would become a hard error; (b) the soft-stored framing options
-  (`{packet,N>0}`, `{mode,list}`) round-trip through getopts but are NOT honored
-  on the recv path -- DREAM delivers raw binaries and the real consumers frame
-  in userspace with `{packet,raw}`/binary, so this is correct for them, but a
-  `{packet,4}`/`{mode,list}` consumer would see getopts report a value the
-  delivery does not implement. Implementing recv-path framing is the separate,
-  larger follow-on.
+  option would become a hard error; (b) recv-path framing -- **`{packet,line}`
+  and `{packet,1|2|4}` are now honored on the passive `recv` path** (`socket_recv_framed`
+  + `SocketInner::recv_buf`, OTP-cited, differential vs OTP 29.0.1, 9 tests,
+  2026-06-19). Remaining: the `{packet,http|http_bin|asn1|cdr|...}` named modes
+  (a larger token-machine follow-on -- promote per consumer; inets `httpd` /
+  raw-`gen_tcp` HTTP servers), `{mode,list}` (recv delivers binaries not char
+  lists), and active-mode `{active,_}` delivery (still raw for all packet modes).
   (The `+fnl`/`+fnu`/`+fna` filename-encoding flag is wired through
   `file:native_name_encoding/0`; **residual:** the `w|i|e` warning-mode suffix
   is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
