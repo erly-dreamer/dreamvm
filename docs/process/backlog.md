@@ -529,16 +529,19 @@ remaining work items.
     `spawn_request/4` to the peer and parks the outcome behind a registered
     name read back via `cluster rpc`; differential vs `peer`-driven OTP).
     The `ClusterLab` initiator test is committed `#[ignore]`'d
-    (`dist_spawn_initiator.rs`) and durably captures a REAL bug it surfaced:
-    DREAM-as-initiator `spawn_request/4` PANICS the initiator daemon (raw heap
-    pointer where a tagged immediate was expected, `tagged.rs`) because the
-    spawn_request ARG LIST (carrying a `Pid`) holds an un-detached process-heap
-    word when it crosses into the async dist flush
-    (`bif_erts_internal_dist_spawn_request_4` -> `PendingDistSpawnRequest` ->
-    `flush_pending_dist_spawn_requests`). The ownership-boundary escape class
-    (`design-review-2026-06-15.md`): the args need `copy_into(off_heap())`
-    before the deferred store. Fix in `dreamvm-bif-erlang`; un-ignore the test
-    when it lands. (Peer-INTO-DREAM direction is green.)
+    (`dist_spawn_initiator.rs`). It already surfaced + closed one bug (the
+    initiator-daemon PANIC: the arg-list `Pid` crossed into the async dist
+    flush un-detached; FIXED by `copy_into(off_heap())` at the
+    `bif_erts_internal_dist_spawn_request_4` capture point -- the
+    ownership-boundary escape class, `design-review-2026-06-15.md`). The test
+    still cannot be un-ignored: a SEPARATE downstream defect remains --
+    **DREAM-as-initiator `spawn_reply` does not round-trip** (the initiator's
+    `trigger` times out waiting for `{spawn_reply,_}` + the child-ran echo +
+    the reverse `{'DOWN',_}`; the peer-side spawn round-trip / spawn_reply
+    routing in `dreamvm-node`/`dreamvm-sched` does not deliver back to the
+    initiator). Diagnose the peer-side `SPAWN_REPLY` emit + initiator-side
+    routing; un-ignore the test when it round-trips. (Peer-INTO-DREAM
+    direction is green.)
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
