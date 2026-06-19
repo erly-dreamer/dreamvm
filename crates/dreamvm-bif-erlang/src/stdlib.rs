@@ -1915,28 +1915,6 @@ pub fn bif_monotonic_time_0() -> Result<Term, Exception> {
 // resolves to the same unit (`erts_internal:perf_counter_unit() = 1000000000`).
 const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
 
-/// Extract an i64 from an integer `Time` argument, accepting both the
-/// immediate small-int and the boxed-bignum representations.
-///
-/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
-/// range is stored as a boxed `BigInt` and viewed as [`ReprView::BigInt`], not
-/// [`ReprView::Int`]. `convert_time_unit/3`'s `Time` argument is routinely such
-/// a value: `os:system_time()` returns native-unit nanoseconds (~1.78e18 as of
-/// 2025), which exceeds `1 << 60` (~1.15e18) and so boxes as a bignum. Matching
-/// only `ReprView::Int` therefore badarg'd on the `ssl_pem_cache:init/1` boot
-/// path (the regression this guards). A bignum genuinely outside i64 range is
-/// rejected as `badarg` -- the flooring-division arithmetic is defined on i64,
-/// and no real native-time value approaches `i64::MAX` nanoseconds (~292 years).
-fn time_int_arg(t: &Term) -> Result<i64, Exception> {
-    match t.view() {
-        ReprView::Int(n) => Ok(n),
-        ReprView::BigInt(n) => {
-            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Resolve a time-unit term to its frequency in Hz, per OTP's
 /// `convert_time_unit/3` unit table (`erlang.erl`):
 ///
@@ -1999,6 +1977,49 @@ fn convert_time(time: i64, from_hz: i64, to_hz: i64) -> i64 {
     };
     let result = numerator / (from_hz as i128);
     result.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Bignum-exact form of [`convert_time`] for `erlang:convert_time_unit/3`.
+///
+/// `convert_time_unit/3` accepts an arbitrary integer `Time` (possibly a
+/// bignum) and OTP returns the exact integer result, bignum-promoting when it
+/// overflows a machine word (`erlang:convert_time_unit(9000000000000000000,
+/// second, nanosecond) = 9000000000000000000000000000`). The i64 [`convert_time`]
+/// used by the internal time BIFs (`system_time`, `time_offset`, ...) cannot
+/// hit that range because those only ever downscale native nanoseconds, but
+/// `convert_time_unit/3` is a general arithmetic BIF and must not silently
+/// clamp -- a clamped i64 would be a wrong, smaller integer (a silent
+/// BEAM-compat divergence). This computes the OTP formula in `num_bigint`:
+///
+/// ```erlang
+/// case Time < 0 of true -> TU*Time - (FU - 1); false -> TU*Time end div FU
+/// ```
+///
+/// where Erlang `div` truncates toward zero (matching `num_bigint::BigInt`'s
+/// `/`), and the `-(FU-1)` adjustment on negatives turns that truncation into
+/// floor. The result is narrowed back to a small-int when it fits via
+/// [`Term::bigint_or_int`].
+fn convert_time_big(time: &num_bigint::BigInt, from_hz: i64, to_hz: i64) -> num_bigint::BigInt {
+    use num_bigint::BigInt;
+    let product = BigInt::from(to_hz) * time;
+    let numerator = if time.sign() == num_bigint::Sign::Minus {
+        product - (BigInt::from(from_hz) - 1)
+    } else {
+        product
+    };
+    numerator / BigInt::from(from_hz)
+}
+
+/// Extract an integer `Time` argument as a `num_bigint::BigInt`, accepting both
+/// the immediate small-int and the boxed-bignum representations. Used by
+/// `convert_time_unit/3`, which (unlike the internal time BIFs) must accept and
+/// return arbitrary-precision integers to match OTP exactly.
+fn time_bigint_arg(t: &Term) -> Result<num_bigint::BigInt, Exception> {
+    match t.view() {
+        ReprView::Int(n) => Ok(num_bigint::BigInt::from(n)),
+        ReprView::BigInt(n) => Ok(n.clone()),
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 /// Current OS wall-clock time in nanoseconds since the Unix epoch.
@@ -2283,7 +2304,11 @@ pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
 
 /// `erlang:convert_time_unit/3` -- convert `Time` from `FromUnit` to `ToUnit`.
 ///
-/// Uses OTP's exact flooring-division algorithm (see [`convert_time`]).
+/// Uses OTP's exact flooring-division algorithm in `num_bigint` (see
+/// [`convert_time_big`]). `Time` may be any integer, including a bignum, and the
+/// result bignum-promotes when it overflows a machine word -- exactly as OTP
+/// does -- rather than silently clamping to i64 (a silent BEAM-compat
+/// divergence).
 ///
 /// `error:badarg` if either unit is unrecognised, a non-positive integer, or
 /// `Time` is not an integer.
@@ -2295,10 +2320,10 @@ pub fn bif_convert_time_unit_3(
     from_unit: Term,
     to_unit: Term,
 ) -> Result<Term, Exception> {
-    let t = time_int_arg(&time)?;
+    let t = time_bigint_arg(&time)?;
     let from_hz = time_unit_hz(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
     let to_hz = time_unit_hz(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::int(convert_time(t, from_hz, to_hz)))
+    Ok(Term::bigint_or_int(convert_time_big(&t, from_hz, to_hz)))
 }
 
 /// Process-global, strictly-increasing source for `unique_integer`.

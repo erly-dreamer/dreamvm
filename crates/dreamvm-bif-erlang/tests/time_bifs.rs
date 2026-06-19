@@ -1,7 +1,10 @@
 //! Behavioural tests for the v0.5 B4 time + unique_integer BIFs.
 //!
 //! - `convert_time_unit/3`: exact values pinned to OTP 29.0.1 (the rounding is
-//!   deterministic, so we assert exact equality).
+//!   deterministic, so we assert exact equality). Includes the bignum cases --
+//!   OTP returns the exact integer, bignum-promoting on overflow and accepting a
+//!   bignum `Time`; DREAM must do the same rather than clamp to i64 (a silent
+//!   BEAM-compat divergence the differential sweep caught and fixed).
 //! - `system_time/0,1`: a plausible-recent-value bound + unit-scaling sanity,
 //!   since the exact value is wall-clock and nondeterministic.
 //! - `monotonic_time/1` + `time_offset/0,1`: property assertions, since the
@@ -87,6 +90,9 @@ fn as_int(t: &Term) -> i64 {
 #[test]
 fn convert_time_unit_matches_otp_pinned_values() {
     let t = BifTable::new();
+    // Each row is pinned live against the mise.toml OTP (29.0.1). The negative
+    // rows straddling the 1e9-ns/second boundary are the floor-vs-truncate
+    // discriminators (Erlang `div` floors toward -inf for negative Time).
     let cases: &[(i64, &str, &str, i64)] = &[
         (1, "second", "millisecond", 1000),
         (1500, "millisecond", "second", 1),
@@ -98,6 +104,17 @@ fn convert_time_unit_matches_otp_pinned_values() {
         (0, "second", "nanosecond", 0),
         (1, "second", "second", 1),
         (1, "perf_counter", "nanosecond", 1), // perf_counter == native == 1e9 Hz
+        // Negative-downscale floor boundary (ns -> second):
+        (-1, "nanosecond", "second", -1),
+        (-999_999_999, "nanosecond", "second", -1),
+        (-1_000_000_000, "nanosecond", "second", -1),
+        (-1_000_000_001, "nanosecond", "second", -2), // crosses the boundary -> -2
+        // Custom integer-Hz units, positive and negative (truncate-toward-zero
+        // on the intermediate, floored by the -(FU-1) adjustment on negatives):
+        (3, "second", "second", 3),
+        (10, "second", "millisecond", 10_000),
+        (-10, "second", "millisecond", -10_000),
+        (5, "nano_seconds", "micro_seconds", 0), // deprecated symbolic units
     ];
     for (time, from, to, expected) in cases {
         let got = call(
@@ -197,6 +214,109 @@ fn convert_time_unit_rejects_bad_units() {
             &[atom_term("x"), atom_term("second"), atom_term("second")]
         )
         .is_err()
+    );
+}
+
+/// Render an integer term (small-int or bignum) to its decimal string, so the
+/// bignum cases can assert exact equality without a lossy i64 cast.
+fn int_to_string(t: &Term) -> String {
+    match t.view() {
+        ReprView::Int(n) => n.to_string(),
+        ReprView::BigInt(n) => n.to_string(),
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+#[test]
+fn convert_time_unit_returns_bignum_when_result_overflows_i64() {
+    // OTP `convert_time_unit/3` is exact integer arithmetic: when the result
+    // does not fit a machine word it returns a bignum. DREAM must do the same,
+    // NOT silently clamp to i64::MAX (a silent BEAM-compat divergence -- the
+    // result would be a wrong, smaller integer). Values pinned to OTP 29.0.1:
+    //   convert_time_unit(9000000000000000000, second, nanosecond)
+    //     => 9000000000000000000000000000
+    //   convert_time_unit(-9000000000000000000, second, nanosecond)
+    //     => -9000000000000000000000000000
+    let t = BifTable::new();
+    let got = call(
+        &t,
+        "convert_time_unit",
+        &[
+            int(9_000_000_000_000_000_000),
+            atom_term("second"),
+            atom_term("nanosecond"),
+        ],
+    )
+    .expect("ctu(9e18, second, nanosecond) ok");
+    assert_eq!(
+        int_to_string(&got),
+        "9000000000000000000000000000",
+        "convert_time_unit must return the exact bignum, not a clamped i64"
+    );
+    let got_neg = call(
+        &t,
+        "convert_time_unit",
+        &[
+            int(-9_000_000_000_000_000_000),
+            atom_term("second"),
+            atom_term("nanosecond"),
+        ],
+    )
+    .expect("ctu(-9e18, second, nanosecond) ok");
+    assert_eq!(
+        int_to_string(&got_neg),
+        "-9000000000000000000000000000",
+        "convert_time_unit must return the exact negative bignum"
+    );
+}
+
+#[test]
+fn convert_time_unit_accepts_bignum_time_argument() {
+    // OTP accepts a `Time` larger than i64 (it is just an integer) and returns
+    // the exact bignum result. DREAM must not badarg on it. Pinned to OTP
+    // 29.0.1: convert_time_unit(10000000000000000000, second, nanosecond)
+    //   => 10000000000000000000000000000.
+    let t = BifTable::new();
+    let big_time = Term::from(
+        "10000000000000000000"
+            .parse::<num_bigint::BigInt>()
+            .expect("parse bignum"),
+    );
+    let got = call(
+        &t,
+        "convert_time_unit",
+        &[big_time, atom_term("second"), atom_term("nanosecond")],
+    )
+    .expect("ctu(big, second, nanosecond) ok");
+    assert_eq!(
+        int_to_string(&got),
+        "10000000000000000000000000000",
+        "convert_time_unit must accept a bignum Time and return the exact bignum"
+    );
+}
+
+#[test]
+fn convert_time_unit_bignum_floors_negative_downscale() {
+    // Negative downscale must still floor toward negative infinity even when the
+    // intermediate product is a bignum. Pinned to OTP 29.0.1:
+    //   convert_time_unit(-10000000000000000001, native, second) => -10000000001
+    // (-1.0000000000000000001e19 ns floors to -10000000001 s, NOT -10000000000).
+    let t = BifTable::new();
+    let big_time = Term::from(
+        "-10000000000000000001"
+            .parse::<num_bigint::BigInt>()
+            .expect("parse bignum"),
+    );
+    let got = call(
+        &t,
+        "convert_time_unit",
+        &[big_time, atom_term("native"), atom_term("second")],
+    )
+    .expect("ctu(-big, native, second) ok");
+    assert_eq!(
+        int_to_string(&got),
+        "-10000000001",
+        "convert_time_unit must floor a negative bignum downscale toward -inf"
     );
 }
 
