@@ -2001,6 +2001,35 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
+/// Cold fallback for the residual `apply_fun_inner` fault arms: a non-`Exception`
+/// `InterpError` (a `Trapped` / `WaitingForMessage` / `ApplyFunRequested` / ...
+/// control signal) escaped a SYNCHRONOUS nested `dispatch_loop` that drives a
+/// closure body. After the trap+resume migration (#54) every blocking /
+/// HO-shaped closure invocation routes through `setup_closure_entry` +
+/// `ApplyFunCall` and bypasses this synchronous re-entry, so no control signal
+/// should reach here -- the arm is structurally unreachable. `debug_assert!`
+/// makes a genuine escape loud in debug builds; the release fallback raises a
+/// typed `error:system_limit` rather than fabricating a non-OTP
+/// `apply_fun_interp_fault:<Debug>` atom (the "never silently lie" discipline).
+///
+/// OTP shape: when the C BEAM `apply_fun`/`apply_lambda` path
+/// (`erts/emulator/beam/beam_common.c`) cannot dispatch the fun it raises a
+/// catchable resource-exhaustion class -- `freason = SYSTEM_LIMIT` -- which is
+/// exactly the class `apply_fun`'s own depth guard already returns
+/// (`system_limit_exception`). A typed `system_limit` keeps a degraded-but-
+/// catchable, OTP-faithful shape on a path that should never execute.
+#[cold]
+fn apply_fun_interp_fault_fallback(err: &InterpError) -> Exception {
+    debug_assert!(
+        false,
+        "apply_fun_inner: non-Exception InterpError escaped a synchronous closure \
+         dispatch_loop -- every trapping/HO closure invocation must route through \
+         setup_closure_entry + ApplyFunCall (#54), so this is unreachable: {err:?}"
+    );
+    let _ = err;
+    system_limit_exception()
+}
+
 fn with_synthetic_mfa_top_frame(
     exc: Exception,
     module_name: &str,
@@ -6233,16 +6262,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.y_top = saved_y_top;
             return result.map_err(|err| match err {
                 InterpError::Exception(exc) => exc,
-                other => {
-                    let atom = erly_symbols::Atom::from_utf8(
-                        format!("apply_fun_interp_fault:{other:?}").as_bytes(),
-                    )
-                    .unwrap_or_else(|_| {
-                        erly_symbols::Atom::from_utf8(b"apply_fun_interp_fault")
-                            .expect("valid ASCII atom")
-                    });
-                    dreamvm_error::Exception::error(Term::atom(atom))
-                }
+                ref other => apply_fun_interp_fault_fallback(other),
             });
         }
 
@@ -6486,27 +6506,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         result.map_err(|interp_err| match interp_err {
             InterpError::Exception(exc) => exc,
-            other => {
-                // Interpreter faults from inside apply_fun: promote to error.
-                //
-                // Note: as of G1f, WaitingForMessage from inside apply_fun is
-                // still treated as a fault here. A closure body that parks on
-                // receive is a real substrate gap (the BIF state would need to
-                // be saved to resume); for v0.4 the supervisor / gen_server
-                // path no longer reaches here because exception unwinding
-                // respects the APPLY_FUN_RETURN_SENTINEL barrier (see
-                // `raise_exception`). Closures that genuinely park inside
-                // HO BIFs remain a v0.5+ concern. `ModuleNotLoaded` is handled
-                // by the inline-load retry above and never reaches here.
-                let atom = erly_symbols::Atom::from_utf8(
-                    format!("apply_fun_interp_fault:{other:?}").as_bytes(),
-                )
-                .unwrap_or_else(|_| {
-                    erly_symbols::Atom::from_utf8(b"apply_fun_interp_fault")
-                        .expect("valid ASCII atom")
-                });
-                dreamvm_error::Exception::error(Term::atom(atom))
-            }
+            // A non-Exception control signal escaping this synchronous closure
+            // dispatch_loop is an interpreter invariant violation, not user
+            // behaviour: as of the #54 trap+resume migration, a closure body that
+            // parks on receive or traps routes through setup_closure_entry +
+            // ApplyFunCall (the preemptible path), never the synchronous
+            // re-entry here, and exception unwinding respects the
+            // APPLY_FUN_RETURN_SENTINEL barrier (see `raise_exception`).
+            // `ModuleNotLoaded` is satisfied by the inline-load retry above and
+            // never reaches here. The cold fallback debug-asserts and degrades
+            // to a typed `error:system_limit` rather than fabricating a non-OTP
+            // `apply_fun_interp_fault:<Debug>` atom.
+            ref other => apply_fun_interp_fault_fallback(other),
         })
     }
 }
@@ -8368,36 +8379,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
                 // A higher-order NIF-intercepted BIF reached via a local
-                // call: pop the caller frame and request the closure run,
-                // mirroring the `CallExtOnly` tail-HO-BIF arm. No
-                // `-nifs([...])` BIF currently emits this shape (the NIF
-                // surface is sync I/O, not HO), but threading it keeps the
-                // arm honest rather than asserting unreachability on a path
-                // the type system permits.
-                match self.process.call_stack.pop() {
-                    Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
-                        Err(InterpError::UnsupportedInstruction {
-                            opcode: 0,
-                            name: "nif_intercept_apply_fun_from_top_level_tail_call",
-                        })
-                    }
-                    Some(frame) => {
-                        self.process.y_top = frame.caller_y_top;
-                        self.process.ip = frame.return_ip;
-                        if let Some(cm) = frame.return_module {
-                            self.cur_module = cm;
-                        }
-                        Err(InterpError::ApplyFunRequested {
-                            closure_entry_ip: self.process.ip,
-                            resume_ip: self.process.ip,
-                            cont: Box::new(cont),
-                        })
-                    }
-                    None => Err(InterpError::UnsupportedInstruction {
-                        opcode: 0,
-                        name: "nif_intercept_apply_fun_from_top_level_tail_call",
-                    }),
-                }
+                // call: this intercept is a tail-return shape (the `-nifs`
+                // function entry stands in for the BIF, so control returns to
+                // the caller), so route the closure dispatch through the shared
+                // `ho_tail_apply_fun_call` helper -- identical to the lists/maps/
+                // ETS tail arms and `bif_apply_fun_call_step`. It pops the
+                // `APPLY_FUN_RETURN_SENTINEL` (pushed by `setup_closure_entry`
+                // inside the BIF), resolves the real caller frame below it (or
+                // routes a top-level / sentinel-caller tail through
+                // `APPLY_FUN_TAIL_RETURN`), and re-pushes the sentinel -- so a
+                // top-level-tail HO call RUNS instead of faulting. No
+                // `-nifs([...])` BIF currently emits this shape (the NIF surface
+                // is sync I/O, not HO), but threading it keeps the arm honest.
+                self.ho_tail_apply_fun_call(cont)
             }
             Err(exc) => Err(InterpError::Exception(exc)),
         }
@@ -12072,7 +12066,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// A BIF / process-BIF returned `ApplyFunCall { cont }`: non-tail emits the
-    /// continuation against `ip + 1`; tail pops the caller's frame first.
+    /// continuation against `ip + 1`; tail routes through the shared
+    /// `ho_tail_apply_fun_call` helper.
+    ///
+    /// Any BIF reaching here has already run `setup_closure_entry` (the contract
+    /// for emitting `ApplyFunCall`): the closure entry is in `self.process.ip`
+    /// and the `APPLY_FUN_RETURN_SENTINEL` frame is on top of the call stack.
+    ///
+    /// The tail arm previously hand-rolled the frame handling and faulted
+    /// `UnsupportedInstruction` when the caller frame was a sentinel (a HO BIF
+    /// tail-called as the last action of a closure body) or the call stack was
+    /// empty (a HO BIF tail-called as a whole process body, e.g.
+    /// `spawn(fun() -> lists:foldl(F, Acc, L) end)`). Both now route through
+    /// `ho_tail_apply_fun_call` -- the SAME helper the lists/maps/ETS tail arms
+    /// use (`finish_ho_bif_step`) -- which pops the sentinel, resolves the real
+    /// caller frame below it (or routes a top-level / sentinel-caller tail
+    /// through `APPLY_FUN_TAIL_RETURN`), and re-pushes the sentinel. So such a
+    /// top-level-tail HO call now RUNS to completion and returns to process exit
+    /// instead of faulting. This is the GAP-14 shape; see
+    /// `ets_foldl_tail_call_resume`.
     fn bif_apply_fun_call_step(
         &mut self,
         cont: ApplyFunContinuation,
@@ -12085,30 +12097,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 cont: Box::new(cont),
             });
         }
-        match self.process.call_stack.pop() {
-            Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
-                Err(InterpError::UnsupportedInstruction {
-                    opcode: 0,
-                    name: "apply_fun_call_from_tail_call_sentinel",
-                })
-            }
-            Some(frame) => {
-                self.process.y_top = frame.caller_y_top;
-                self.process.ip = frame.return_ip;
-                if let Some(cm) = frame.return_module {
-                    self.cur_module = cm;
-                }
-                Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
-                    resume_ip: self.process.ip,
-                    cont: Box::new(cont),
-                })
-            }
-            None => Err(InterpError::UnsupportedInstruction {
-                opcode: 0,
-                name: "apply_fun_call_from_tail_call_empty_stack",
-            }),
-        }
+        self.ho_tail_apply_fun_call(cont)
     }
 
     /// Finalize a higher-order BIF dispatch result (lists / maps / ETS-fold).

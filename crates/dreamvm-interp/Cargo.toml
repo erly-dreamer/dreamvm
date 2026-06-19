@@ -99,6 +99,13 @@ tracing = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 num-bigint = { workspace = true }
+# Dev-only: the top-level `Vm` drives the multi-process scheduler + ETS
+# registry that the top-level-tail HO-BIF resume test needs (`run_scheduled`
+# with a committed, interp-crate-local `.beam`). check-layers exempts
+# dev-dependencies (crates/xtask/src/main.rs), and dreamvm-test-harness already
+# pulls dreamvm in transitively as an interp dev-dep -- this adds no new
+# runtime edge.
+dreamvm = { path = "../dreamvm" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }

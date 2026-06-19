@@ -385,7 +385,11 @@ mod tests {
         // -- re-enable clears the COUNTER, it does not remove the scheduler. The
         // prior 9999 is gone. (The sibling `dreamvm-sched` integration test pins
         // this non-empty shape; an empty `[]` was the earlier buggy behavior.)
-        assert_eq!(items.len(), 1, "one entry (the reset scheduler), got {items:?}");
+        assert_eq!(
+            items.len(),
+            1,
+            "one entry (the reset scheduler), got {items:?}"
+        );
         let (id, active, _total) = triple_ints(&items[0]);
         assert_eq!(id, 1, "the always-present main scheduler");
         assert_eq!(active, 0, "re-enable resets the accumulated active to 0");

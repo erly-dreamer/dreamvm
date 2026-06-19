@@ -1659,6 +1659,7 @@ name = "dreamvm-interp"
 version = "0.4.0"
 dependencies = [
  "criterion",
+ "dreamvm",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
