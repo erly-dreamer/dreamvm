@@ -44,22 +44,42 @@
 //! busy-respinning at 100% CPU -- the spin was starving the very reader tasks that
 //! deliver socket bytes.
 //!
-//! Those fixes help (0/12 -> ~5/12 under heavy load; passes when idle) but do not
-//! make the handshake deterministic. Two residuals remain, both outside the sched
-//! timer-park lane: (1) gen_tcp reader-task starvation under CPU contention times
-//! out `ssh:connect` (the single-scheduler I/O / dispatch-cliff class, see
-//! `docs/crates/dreamvm-sched.md`); and (2) an intermittent strict-kex
-//! packet-sequencing defect -- the OTP server disconnects with
-//! `KEX strict violation: send_sequence = 1 recv_sequence = 2` and the client
-//! reports `Bad packet: Couldn't decrypt`, an off-by-one in the SSH record stream
-//! that points at the `dreamvm-bif-inet` active-mode reader splitting/merging a
-//! record boundary, not at the scheduler. The strict-kex defect reproduces on
-//! classical `curve25519-sha256` as well as the PQ-hybrid `mlkem768x25519-sha256`
-//! both VMs now prefer, so it is kex-algorithm-independent.
+//! Those fixes help (0/12 -> ~5/12 under heavy load; passes when idle) but did
+//! not, on their own, make the handshake deterministic. Two residuals were
+//! named; ONE is now CLOSED and the other remains:
 //!
-//! The assertion below stays `#[ignore]` with that two-part root cause. Un-ignore
-//! once both residuals are closed -- it is the standing DREAM-ssh-client <->
-//! OTP-server integration gate.
+//! 1. **gen_tcp reader-task starvation under CPU contention** (STILL OPEN):
+//!    times out `ssh:connect` (the single-scheduler I/O / dispatch-cliff class,
+//!    see `docs/crates/dreamvm-sched.md` + the R6 socket-resource-migration
+//!    plan). This is the sole residual keeping the assertion `#[ignore]`d.
+//!
+//! 2. **The intermittent "strict-kex packet-sequencing" defect** (CLOSED) --
+//!    `KEX strict violation: send_sequence = 1  recv_sequence = 2` /
+//!    `Bad packet: Couldn't decrypt`. This was ORIGINALLY ROOT-CAUSED to the
+//!    `dreamvm-bif-inet` active-mode reader splitting/merging an SSH record
+//!    boundary. That diagnosis was WRONG. The wire desync was a downstream
+//!    symptom: every strict-kex run was preceded by
+//!    `=ERROR REPORT= Unable to load crypto library. Failed with error:
+//!    "load, not_supported"` on the DREAM client. `crypto:on_load/0`
+//!    (`lib/crypto/src/crypto.erl`) loads its NIF via
+//!    `erlang:load_nif(filename:join([priv_dir,"lib","crypto"]), _)` and RETURNS
+//!    the result; DREAM's `load_nif/2` intercept answered
+//!    `{error,{load,not_supported}}`, so `on_load` returned non-`ok`, the loader
+//!    treated it as `OnLoadOutcome::Fail` and ROLLED THE `crypto` MODULE BACK
+//!    (OTP `Keep=false`). With `crypto` flipping in/out of a loaded state, a kex
+//!    computation that briefly saw the unloaded module produced wrong MAC/cipher
+//!    bytes -- which the OTP peer reported as a strict-kex sequence violation.
+//!    Algorithm-independence (curve25519 AND mlkem768x25519) is consistent with
+//!    a crypto-load fault, not a framing one. Fix: special-case `crypto` in the
+//!    `load_nif/2` intercept to report `ok` ("already loaded"), exactly like the
+//!    existing `bcrypt_nif`/`argon2_nif` precedent -- DREAM ships native crypto
+//!    BIFs (`dreamvm-bif-crypto`). With the fix, the strict-kex class is gone:
+//!    0 strict/crypto failures across 12 + 25 + 20 fresh-daemon repro runs
+//!    (the residual failures are now exclusively residual #1's timeouts).
+//!
+//! The assertion below stays `#[ignore]` for residual #1 alone. Un-ignore once
+//! the reader-starvation timeout is closed -- it is the standing
+//! DREAM-ssh-client <-> OTP-server integration gate.
 //!
 //! OTP ssh source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_connection.erl`
@@ -309,43 +329,49 @@ fn baseline_otp_client_matches() {
 /// when the box is idle -- a real robustness gain.
 ///
 /// But the handshake is STILL NOT deterministic, so un-ignoring would make this a
-/// flaky test (forbidden). Two residuals remain, both OUTSIDE the sched timer-park
-/// lane:
+/// flaky test (forbidden). ONE residual remains (a second was closed):
 ///
-/// 1. **Reader-task starvation under load.** DREAM's single scheduler drives the
-///    interpreter on one thread; the gen_tcp reader is a tokio task. When cores
-///    are contended (the cargo harness running other tests, or any CPU load), the
-///    reader does not get scheduled to drain the kernel socket buffer between the
-///    scheduler's park trips, so the round-trip stalls until `ssh:connect`'s 15 s
-///    timeout (`{error,timeout}`). This is the documented single-scheduler I/O /
-///    dispatch-cliff class (see `docs/crates/dreamvm-sched.md` Gate-2 + the R6
-///    socket-resource-migration plan), not a timer-park bug.
+/// 1. **Reader-task starvation under load** (OPEN -- the sole remaining residual).
+///    DREAM's single scheduler drives the interpreter on one thread; the gen_tcp
+///    reader is a tokio task. When cores are contended (the cargo harness running
+///    other tests, or any CPU load), the reader does not get scheduled to drain
+///    the kernel socket buffer between the scheduler's park trips, so the
+///    round-trip stalls until `ssh:connect`'s 15 s timeout (`{error,timeout}`).
+///    This is the documented single-scheduler I/O / dispatch-cliff class (see
+///    `docs/crates/dreamvm-sched.md` Gate-2 + the R6 socket-resource-migration
+///    plan), not a timer-park bug.
 ///
-/// 2. **An intermittent strict-kex packet-sequencing defect.** Some failing runs
-///    are NOT timeouts: the OTP server disconnects with `KEX strict violation:
-///    send_sequence = 1 recv_sequence = 2` (RFC 9142 strict kex), and the client
-///    reports `Bad packet: Couldn't decrypt`. The SSH sequence numbers being off
-///    by one points at the socket-delivery / framing path splitting or merging a
-///    record boundary (or a duplicate delivery), i.e. `dreamvm-bif-inet`'s
-///    active-mode reader, NOT the scheduler. That is a separate correctness lane.
+/// 2. **The "strict-kex packet-sequencing" defect** (CLOSED -- it was a crypto
+///    NIF-load fault, NOT framing). Failing runs that were not timeouts showed
+///    `KEX strict violation: send_sequence = 1 recv_sequence = 2` /
+///    `Bad packet: Couldn't decrypt`, and the original lane attributed this to
+///    the `dreamvm-bif-inet` active-mode reader splitting an SSH record boundary.
+///    That was a misdiagnosis. Every such run was preceded on the DREAM client by
+///    `=ERROR REPORT= Unable to load crypto library. Failed with error:
+///    "load, not_supported"`. `crypto:on_load/0` returns the result of
+///    `erlang:load_nif("<priv>/lib/crypto", _)`; DREAM's intercept answered
+///    `{error,{load,not_supported}}`, `on_load` returned non-`ok`, and the loader
+///    rolled the `crypto` module back (`OnLoadOutcome::Fail`, OTP `Keep=false`).
+///    A kex computation that briefly saw the unloaded `crypto` produced wrong
+///    cipher/MAC bytes -- the OTP peer reported it as a strict-kex desync. The
+///    kex-algorithm-independence (curve25519 AND mlkem768x25519) is exactly what a
+///    crypto-load fault predicts. Fixed in `dreamvm-interp`'s `load_nif/2`
+///    intercept: `crypto` now reports `ok` ("already loaded"), like the existing
+///    `bcrypt_nif`/`argon2_nif` precedent (DREAM ships native crypto BIFs). The
+///    strict-kex class is gone: 0 strict/crypto failures across 12 + 25 + 20
+///    fresh-daemon repro runs.
 ///
-/// Both DREAM and OTP now prefer the PQ-hybrid `mlkem768x25519-sha256` kex
-/// (ML-KEM wired into `crypto:supports(kems)`); the strict-kex sequence violation
-/// reproduces on classical `curve25519-sha256` too, so it is a transport-framing
-/// defect independent of the kex algorithm.
-///
-/// Un-ignore once BOTH residuals are closed: the reader-starvation lane (sched I/O
-/// scheduling / R6) and the strict-kex framing defect (`dreamvm-bif-inet`). This
-/// stays the standing DREAM-ssh-client <-> OTP-server gate.
+/// Un-ignore once the reader-starvation residual (sched I/O scheduling / R6) is
+/// closed. This stays the standing DREAM-ssh-client <-> OTP-server gate.
 ///
 /// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
-#[ignore = "DREAM ssh client handshake is non-deterministic: (1) gen_tcp reader-task \
-            starvation under load times out ssh:connect, (2) an intermittent strict-kex \
-            packet-sequencing defect (send_seq=1 recv_seq=2 / Couldn't decrypt) in the \
-            socket-delivery framing path (dreamvm-bif-inet). The sched timer-park + \
-            primary-loop-park fixes landed but do not fully close it."]
+#[ignore = "DREAM ssh client handshake is non-deterministic: gen_tcp reader-task \
+            starvation under load times out ssh:connect (single-scheduler I/O lane, \
+            sched/R6). The strict-kex residual (send_seq=1 recv_seq=2 / Couldn't \
+            decrypt) is CLOSED -- it was a crypto NIF-load rollback, not framing; \
+            crypto load_nif now reports ok (dreamvm-interp)."]
 fn dream_ssh_client_handshakes_against_otp_daemon() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

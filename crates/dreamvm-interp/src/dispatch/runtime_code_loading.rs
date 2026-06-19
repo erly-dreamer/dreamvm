@@ -344,8 +344,28 @@ pub(crate) fn dispatch_code_loading_bif(
             // outcome is "already loaded": return `ok`. The wrapper module then
             // loads cleanly; its stub bodies stay in place and are replaced at
             // the MFA dispatch level. See `docs/crates/dreamvm-bif-password.md`.
+            //
+            // `crypto` is the same shape. OTP `crypto:on_load/0`
+            // (`lib/crypto/src/crypto.erl`) calls
+            // `erlang:load_nif(filename:join([PrivDir,"lib","crypto"]), _)`
+            // and then RETURNS the load result -- so a non-`ok` value (DREAM's
+            // historical `{error,{load,not_supported}}`) makes `on_load` return
+            // non-`ok`, which DREAM's loader treats as `OnLoadOutcome::Fail` and
+            // ROLLS BACK the `crypto` module (matching OTP's `Keep=false`). The
+            // `crypto` module then flips in and out of a loaded state: native
+            // `crypto:*` BIFs still answer at the dispatch level, but any path
+            // through the rolled-back Erlang module body (or a call racing the
+            // rollback) fails intermittently. Concretely this surfaced as an
+            // `ssh` handshake desync: a kex computation that briefly saw the
+            // unloaded `crypto` produced wrong MAC/cipher bytes, and the OTP peer
+            // reported it as a strict-kex sequence violation
+            // (`send_sequence=1 recv_sequence=2` / "Bad packet: Couldn't
+            // decrypt"). DREAM ships native `crypto` BIFs (dreamvm-bif-crypto),
+            // so the NIF "load" semantically IS "already loaded": return `ok` so
+            // `crypto:on_load/0` returns `ok`, the module commits, and stays
+            // deterministically callable. See `docs/crates/dreamvm-bif-crypto.md`.
             let nif_base = path.as_deref().map(nif_basename);
-            if matches!(nif_base, Some("bcrypt_nif" | "argon2_nif")) {
+            if nif_base.is_some_and(nif_load_is_already_loaded) {
                 return Some(Ok(Term::atom(
                     erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
                 )));
@@ -423,6 +443,29 @@ fn nif_basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Whether `erlang:load_nif/2` for the NIF library named `basename` should
+/// report `ok` ("already loaded") rather than `{error, {load, not_supported}}`.
+///
+/// DREAM ships native Rust kernels for these libraries, so the NIF "load" is
+/// semantically a no-op success: returning `ok` lets the wrapping module's
+/// `-on_load` hook return `ok`, commit, and stay callable, with DREAM's native
+/// BIFs serving the bodies at the MFA dispatch level. Returning a non-`ok`
+/// value here would make the module's `on_load` return non-`ok`, which DREAM's
+/// loader treats as `OnLoadOutcome::Fail` and rolls the module back (OTP
+/// `Keep = false`) -- intermittently unloading a module whose native BIFs are
+/// otherwise live.
+///
+/// - `bcrypt_nif` / `argon2_nif`: `dreamvm-bif-password`.
+/// - `crypto`: `dreamvm-bif-crypto`. Without this, `crypto:on_load/0`'s
+///   rollback intermittently broke `ssh` kex (strict-kex sequence violation /
+///   "Bad packet: Couldn't decrypt") -- see the call site for the full trace.
+///
+/// `prim_tty` is handled separately (its `load/0` wants `{error, {reload, _}}`,
+/// not `ok`), so it is deliberately NOT in this set.
+fn nif_load_is_already_loaded(basename: &str) -> bool {
+    matches!(basename, "bcrypt_nif" | "argon2_nif" | "crypto")
+}
+
 fn charlist_to_string(term: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = term;
@@ -448,7 +491,43 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nif_basename;
+    use super::{nif_basename, nif_load_is_already_loaded};
+
+    /// `crypto:on_load/0` loads its NIF by the path
+    /// `filename:join([code:priv_dir(crypto), "lib", "crypto"])`, then RETURNS
+    /// the load result. If `load_nif/2` answers `{error, {load, not_supported}}`
+    /// the on_load returns non-`ok`, DREAM rolls the `crypto` module back, and
+    /// the module flips in/out of a loaded state -- which intermittently broke
+    /// `ssh` kex (the OTP peer reported a strict-kex `send_sequence=1
+    /// recv_sequence=2` violation / "Bad packet: Couldn't decrypt"). DREAM ships
+    /// native `crypto` BIFs, so the NIF "load" must report `ok` ("already
+    /// loaded"). This asserts the classifier the `load_nif/2` intercept consults
+    /// recognises crypto's real load path as already-loaded.
+    ///
+    /// Failing-first: before `"crypto"` was added to
+    /// [`super::nif_load_is_already_loaded`], this returned `false` for the
+    /// crypto path (the intercept fell through to `{load, not_supported}`).
+    #[test]
+    fn crypto_nif_load_path_is_classified_already_loaded() {
+        // The exact basename `crypto:on_load/0` passes (priv_dir/lib/crypto).
+        let crypto_path = "/opt/erlang/29.0.1/lib/crypto-5.6/priv/lib/crypto";
+        assert_eq!(nif_basename(crypto_path), "crypto");
+        assert!(
+            nif_load_is_already_loaded(nif_basename(crypto_path)),
+            "crypto NIF load must report `ok` so crypto:on_load/0 commits the \
+             module (DREAM ships native crypto BIFs); a non-ok return rolls the \
+             module back and breaks ssh kex"
+        );
+        // The password NIFs share the same already-loaded contract.
+        assert!(nif_load_is_already_loaded("bcrypt_nif"));
+        assert!(nif_load_is_already_loaded("argon2_nif"));
+        // `prim_tty` is deliberately NOT already-loaded here: its `load/0` wants
+        // `{error, {reload, _}}`, not `ok` (handled on a separate arm).
+        assert!(!nif_load_is_already_loaded("prim_tty"));
+        // An arbitrary third-party NIF still gets the "cannot load native code"
+        // signal (`{load, not_supported}`).
+        assert!(!nif_load_is_already_loaded("some_random_nif"));
+    }
 
     #[test]
     fn nif_basename_extracts_priv_dir_library_name() {

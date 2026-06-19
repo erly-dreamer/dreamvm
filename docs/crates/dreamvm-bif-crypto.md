@@ -23,6 +23,33 @@ canonical SHA-1 atom in OTP is `sha` (`lib/crypto/src/crypto.erl:704`:
 `-type sha1() :: sha.`); DREAM accepts both `sha` and `sha1` and maps both
 to the same digest.
 
+### `crypto:on_load/0` must commit (the `load_nif/2` "already loaded" case)
+
+OTP's `crypto:on_load/0` (`lib/crypto/src/crypto.erl`) loads its NIF via
+`erlang:load_nif(filename:join([code:priv_dir(crypto), "lib", "crypto"]), _)`
+and **returns the load result as the on_load value**. DREAM ships native
+`crypto` BIFs (this crate) and has no C-NIF ABI, so the `load_nif/2` intercept
+in `dreamvm-interp`
+(`dispatch::runtime_code_loading::dispatch_code_loading_bif`) must report `ok`
+("already loaded") for the `crypto` library -- the same precedent as
+`bcrypt_nif` / `argon2_nif` (see `dreamvm-bif-password.md`).
+
+Why it matters: if the intercept answered `{error, {load, not_supported}}`,
+`crypto:on_load/0` would return non-`ok`, which DREAM's loader treats as
+`OnLoadOutcome::Fail` and **rolls the `crypto` module back** (OTP `Keep =
+false`). The module then flips in and out of a loaded state: the native
+`crypto:*` BIFs still answer at the MFA-dispatch level, but any call that
+briefly raced the rollback saw an unloaded `crypto`. This surfaced as an
+intermittent `ssh` handshake failure -- a kex computation produced wrong
+cipher/MAC bytes and the OTP peer reported a strict-kex sequence violation
+(`send_sequence = 1  recv_sequence = 2` / "Bad packet: Couldn't decrypt"),
+independent of the kex algorithm (curve25519 and mlkem768x25519 alike). The
+`ok` special-case lets `crypto:on_load/0` commit, so the module stays
+deterministically loaded. Regression cover: `dreamvm-interp`'s
+`crypto_nif_load_path_is_classified_already_loaded`; integration gate:
+`dreamvm-cli`'s `dream_ssh_client_otp_daemon` (still `#[ignore]`d for the
+separate reader-starvation timeout, but the strict-kex class is closed).
+
 ### ADR 0003 disposition (hand-rolled dispatch)
 
 This crate uses the same hand-rolled `BifFn`/`BifEntry`/shim dispatch pattern
