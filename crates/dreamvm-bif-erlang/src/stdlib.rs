@@ -7100,9 +7100,10 @@ mod phase4_iter_tests {
     // -- scheduler_wall_time --
 
     // Both scheduler_wall_time stdlib tests toggle the shared VM-fallback
-    // enable flag, so they serialise on a local guard to avoid interleaving
-    // each other's transitions.
-    static SWT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // enable flag, so they serialise on the ONE crate-shared guard (NOT a local
+    // one -- a per-module guard races the scheduler_wall_time/erts_internal flag
+    // tests that touch the same global).
+    use crate::scheduler_wall_time::SWT_TEST_GUARD as SWT_GUARD;
 
     #[test]
     fn system_flag_scheduler_wall_time_returns_prior_bool() {

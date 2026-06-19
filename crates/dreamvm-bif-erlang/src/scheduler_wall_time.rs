@@ -89,9 +89,11 @@ use crate::vm_registries::{VmRegistries, current_or_fallback};
 /// per-scheduler active microseconds accumulate under a `Mutex` keyed by
 /// scheduler id, mirroring the msacc counter map.
 pub fn record_active(vm: &VmRegistries, sched_id: u32, active_us: u64) {
-    if active_us == 0 {
-        return;
-    }
+    // Register the scheduler's PRESENCE even on a 0-active slot: OTP's
+    // `statistics(scheduler_wall_time)` reports every running scheduler (with
+    // `Active=0` if it was idle this interval), so the entry must exist once a
+    // scheduler has run any slot while enabled -- not only when it accumulated
+    // busy time. `or_insert(0)` makes the id appear; the add is a no-op at 0.
     let mut map = vm
         .sched_wall_active_us
         .lock()
@@ -222,6 +224,15 @@ pub fn statistics_result_on(vm: &VmRegistries) -> Term {
     };
     entries.sort_by_key(|(id, _)| *id);
 
+    // OTP reports one entry per scheduler the MOMENT accounting is enabled, even
+    // before any scheduler has accumulated busy time (Active=0). If nothing has
+    // been recorded yet (enabled-but-idle, or queried right after enable/reset
+    // before a slot runs), surface the always-present main scheduler so the
+    // result is a non-empty `[{1,0,Total}]` list, never `[]`.
+    if entries.is_empty() {
+        entries.push((1, 0));
+    }
+
     // Build back-to-front so the head is the lowest scheduler id.
     let mut list = Term::nil();
     for (id, active) in entries.into_iter().rev() {
@@ -242,15 +253,20 @@ pub fn statistics_result() -> Term {
     statistics_result_on(&current_or_fallback())
 }
 
+/// ONE shared test guard for every test that touches the process-wide
+/// `wall_time_enabled` flag. The current-VM fallback is a shared `OnceLock`, so
+/// flag-touching tests across modules (here, `stdlib`, `erts_internal`) MUST
+/// serialise on the SAME mutex -- separate per-module guards let them run in
+/// parallel and race each other's prior-state reads.
+#[cfg(test)]
+pub(crate) static SWT_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
-    use std::sync::Mutex;
 
-    /// The current-VM fallback is a shared `OnceLock`, so wall-time tests
-    /// serialise on a guard and reset state between them.
-    static GUARD: Mutex<()> = Mutex::new(());
+    use super::SWT_TEST_GUARD as GUARD;
 
     struct ResetOnDrop;
     impl Drop for ResetOnDrop {
@@ -360,14 +376,18 @@ mod tests {
         set_enabled(true);
         let vm = current_or_fallback();
         record_active(&vm, 1, 9999);
-        // Re-enable from a disabled state resets.
+        // Re-enable from a disabled state resets the ACCUMULATED active.
         set_enabled(false);
         set_enabled(true);
         let res = statistics_result();
         let items = list_elems(&res);
-        assert!(
-            items.is_empty(),
-            "re-enable clears prior per-scheduler active, got {items:?}"
-        );
+        // OTP reports the (always-present) scheduler with Active=0 after a reset
+        // -- re-enable clears the COUNTER, it does not remove the scheduler. The
+        // prior 9999 is gone. (The sibling `dreamvm-sched` integration test pins
+        // this non-empty shape; an empty `[]` was the earlier buggy behavior.)
+        assert_eq!(items.len(), 1, "one entry (the reset scheduler), got {items:?}");
+        let (id, active, _total) = triple_ints(&items[0]);
+        assert_eq!(id, 1, "the always-present main scheduler");
+        assert_eq!(active, 0, "re-enable resets the accumulated active to 0");
     }
 }

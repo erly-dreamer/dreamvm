@@ -3994,8 +3994,9 @@ mod tests {
 
     // Toggles the shared VM-fallback enable flag; serialise so the two
     // transitions in this test do not interleave with the scheduler_wall_time
-    // module's own flag tests in the same binary.
-    static ERTS_SWT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // module's own flag tests in the same binary -- via the ONE crate-shared
+    // guard (a per-module guard would not serialise across modules).
+    use crate::scheduler_wall_time::SWT_TEST_GUARD as ERTS_SWT_GUARD;
 
     /// system_flag_scheduler_wall_time returns the previous enable state and
     /// drives the real accounting flag.
