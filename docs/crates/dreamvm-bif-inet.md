@@ -135,20 +135,43 @@ pure Erlang guards in `inet.erl` and run correctly as DREAM bytecode (verified
 differentially incl. the `function_clause` raise on a bad
 `ipv4_mapped_ipv6_address` arg) -- no BIF intercept needed.
 
-**Known gap -- `inet_gethost_native` resolver port under `lookup=[native]`**
-(surfaced by the SFTP probe lane; orthogonal to SFTP, owner is `dreamvm-port`).
-DREAM intercepts the *result-producing* resolver BIFs above, but it does NOT run
-the `inet_gethost_native` external port program that OTP's default
-`lookup=[native]` config drives. Any code path that reaches the native resolver
-(e.g. `ssh:connect/4` -> `inet:gethostbyname/1`, even when the target is a
-literal IP) crashes `inet_gethost_native_sup` with
-`{{badmatch,error},[{inet_gethost_native,do_open_port,2,...}]}` ->
-`{could_not_start_server,inet_gethost_native}`. The hermetic workaround is
-`inet_db:set_lookup([file])` (the `file` resolver needs no port and is honoured
-identically by OTP), which the `dream_sftp_differential` test uses. The proper
-fix -- an in-VM `inet_gethost` port driver (or routing `inet:gethostbyname/1`
-through the native intercept the way `gethostbyaddr/1` already is) -- belongs in
-`dreamvm-port` / `resolve.rs` and is filed in `backlog.md`.
+**`inet_gethost_native` resolver port under `lookup=[native]` -- CLOSED**
+(surfaced by the SFTP probe lane). DREAM intercepts the *result-producing*
+resolver BIFs above, and now also the *timer-bearing internal* entry points the
+result-producers are NOT enough to cover. The root cause was specific: OTP's
+exported `getaddr/2` / `gethostbyname/1,2` short-circuit a literal IP via
+`gethostbyname_string/2`, but `gen_tcp:connect1/4` resolves through
+`inet_tcp:getaddrs/2` -> `inet:getaddrs_tm/3`, and the `_tm` body only prepends
+the `string` resolver when `lookup` contains NEITHER `native` nor `string`
+(`inet.erl:2589-2603`). Under the default `[native]` lookup `string` is NOT
+prepended, so even a literal IP string fell straight through to
+`gethostbyname_tm_native` -> `inet_gethost_native:do_open_port/2` and crashed
+`{could_not_start_server,inet_gethost_native}`. That is why `ssh:connect`
+(and any `gen_tcp:connect`) to a literal IP crashed despite the exported BIF
+short-circuit. Fix: intercept the four exported `_tm` entry points and route
+them through the same pure-Rust resolution as their non-`_tm` siblings (the
+`Timer` arg is dropped -- the literal/loopback/hosts-file cases are synchronous
+and the name case traps, neither honouring a BEAM-level deadline):
+
+- `inet:getaddr_tm/3`, `inet:getaddrs_tm/3` (`resolve.rs`, -> `resolve_addrs`).
+- `inet:gethostbyaddr_tm/2` (`resolve.rs`, -> `gethostbyaddr_impl`).
+- `inet:gethostbyname_tm/3` (`udp.rs`, -> `bif_gethostbyname_impl`). Unlike the
+  exported `gethostbyname/2`, the `_tm` path answers a bad family (`any`, ...)
+  with `{error,einval}` rather than raising, matching OTP 29.0.1.
+
+`ssh:connect("127.0.0.1", ...)` under the default `[native]` lookup now reaches
+TCP and returns `{error,econnrefused}` with nothing listening, byte-identical to
+OTP. The `dream_sftp_differential` test's `inet_db:set_lookup([file])` workaround
+is no longer required for correctness (left in place; harmless). End-to-end
+guard: `dreamvm-cli`'s `dream_inet_gethost_tm_diff.rs` drives the real bytecode
+dispatch path and byte-compares all four `_tm` results + the ssh literal-IP
+connect against OTP 29.0.1; unit guards in `resolve.rs` / `udp.rs`.
+
+Scope note: this closes the literal-IP / loopback / hosts-file native-resolver
+crash -- the path real consumers (`ssh`, `gen_tcp`) hit. A genuine wide-area
+`inet_gethost_native` port driver (PTR over a configured nameserver) remains out
+of scope; DREAM resolves forward via OS `getaddrinfo` and reverse via the hosts
+file + loopback self-entry, which covers the hermetic cases C BEAM resolves.
 
 **Forward-resolution duplicate nuance**: tokio requests a single socktype, so
 it collapses the per-socktype duplicates OTP's hint-less `getaddrinfo`

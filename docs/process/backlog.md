@@ -974,19 +974,6 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
     expects einval). Fixed in `dreamvm-bif-inet` `address.rs` (a `classify_arg`
     shape classifier) with the full 6x9 `non_address_argument_matches_otp_per_
     function_and_shape` differential unit test; see the crate scope doc.
-- **`inet_gethost_native` resolver port missing (FILED, owner `dreamvm-port`;
-  found 2026-06-19, SFTP probe).** DREAM intercepts the result-producing resolver
-  BIFs (`getaddr`/`gethostbyaddr`/`gethostname`) natively but does NOT run the
-  `inet_gethost_native` external port program that OTP's default `lookup=[native]`
-  drives. Any path that reaches the native forward resolver -- including
-  `ssh:connect/4` -> `inet:gethostbyname/1` even for a literal IP -- crashes
-  `inet_gethost_native_sup` (`{{badmatch,error},[{inet_gethost_native,
-  do_open_port,2,...}]}` -> `{could_not_start_server,inet_gethost_native}`). Hermetic
-  workaround: `inet_db:set_lookup([file])` (the SFTP differential test uses it).
-  Proper fix: an in-VM `inet_gethost` port driver, OR route
-  `inet:gethostbyname/1` through the native intercept the way `gethostbyaddr/1`
-  already is (`resolve.rs`). Orthogonal to SFTP; common to any ssh-client /
-  hostname-resolving consumer.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and

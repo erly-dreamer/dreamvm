@@ -205,6 +205,36 @@ pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<BifReturn, Exception> 
     resolve_addrs(host, family, /* first_only = */ false)
 }
 
+/// `inet:getaddr_tm(Host, Family, Timer) -> {ok, ip_address()} | {error, posix()}`
+///
+/// The timer-bearing internal entry point `gen_tcp`/`ssh`/`inet_tcp:getaddr/2`
+/// call (`inet_tcp.erl:68`). It is *exported* from `inet` (`inet.erl:301`) and
+/// dispatches the same `getaddrs_tm/3` body as `getaddr/2`, so a literal-IP or
+/// hosts-file lookup resolves identically -- the only difference is the extra
+/// `Timer` argument. DREAM has no `inet_gethost_native` port, so the bytecode
+/// path crashes `{could_not_start_server,inet_gethost_native}` for *every*
+/// argument (even a literal IP) once `lookup` is `[native]`. This intercept
+/// resolves it in pure Rust like `getaddr/2`; the `Timer` is dropped (the
+/// literal / loopback / hosts-file cases are synchronous and the name case
+/// traps, neither honouring a BEAM-level deadline -- the same stance the
+/// non-`_tm` intercept takes). OTP: `lib/kernel/src/inet.erl:2827`.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
+pub fn bif_getaddr_tm_3(host: Term, family: Term, _timer: Term) -> Result<BifReturn, Exception> {
+    resolve_addrs(host, family, /* first_only = */ true)
+}
+
+/// `inet:getaddrs_tm(Host, Family, Timer) -> {ok, [ip_address()]} | {error, posix()}`
+///
+/// The timer-bearing sibling of `getaddrs/2`; `gen_tcp:connect1/4` resolves the
+/// target through `inet_tcp:getaddrs/2` -> `inet:getaddrs_tm/3` (`gen_tcp.erl:605`,
+/// `inet_tcp.erl:72`), so this is the path an `ssh:connect`/`gen_tcp:connect`
+/// to a literal IP reaches. See `getaddr_tm/3` for the `Timer`-drop rationale.
+/// OTP: `lib/kernel/src/inet.erl:3702` (`getaddrs_tm/3`).
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
+pub fn bif_getaddrs_tm_3(host: Term, family: Term, _timer: Term) -> Result<BifReturn, Exception> {
+    resolve_addrs(host, family, /* first_only = */ false)
+}
+
 fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<BifReturn, Exception> {
     let want_v6 = family_wants_v6(&family);
     match classify_host(&host) {
@@ -318,6 +348,17 @@ pub fn bif_gethostbyaddr_1(address: Term) -> Result<BifReturn, Exception> {
 /// fires; it is accepted and ignored, matching OTP for the cases resolved here.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
 pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<BifReturn, Exception> {
+    gethostbyaddr_impl(address)
+}
+
+/// `inet:gethostbyaddr_tm(Address, Timer) -> {ok, hostent()} | {error, posix()}`
+///
+/// The timer-bearing internal entry point (`inet.erl:2631`), exported from
+/// `inet` (`inet.erl:297`). Same reverse-resolution body as `gethostbyaddr/1,2`;
+/// without this intercept it crashes `inet_gethost_native` for every argument.
+/// The `Timer` is dropped (DREAM's reverse path is local). See the module doc.
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
+pub fn bif_gethostbyaddr_tm_2(address: Term, _timer: Term) -> Result<BifReturn, Exception> {
     gethostbyaddr_impl(address)
 }
 
@@ -730,5 +771,82 @@ mod tests {
             !bytes.contains(&b'.'),
             "gethostname must return the short name (no '.')"
         );
+    }
+
+    /// The `_tm` variants are the timer-bearing resolver entry points
+    /// `gen_tcp`/`ssh` reach for a literal IP. Before the intercept these
+    /// crashed `{could_not_start_server,inet_gethost_native}` for *every*
+    /// argument under `lookup=[native]`. The fix routes them through the same
+    /// pure-Rust resolution as the non-`_tm` BIFs; these assert the OTP 29.0.1
+    /// oracle (`inet:getaddr_tm` / `getaddrs_tm` / `gethostbyaddr_tm`).
+    #[test]
+    fn getaddr_tm_resolves_literal_ip() {
+        // OTP: inet:getaddr_tm("127.0.0.1", inet, infinity) => {ok,{127,0,0,1}}.
+        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+        assert_eq!(
+            tuple_ints(&ok_inner(&term_of(bif_getaddr_tm_3_inner(
+                charlist("127.0.0.1"),
+                fam("inet"),
+                inf.clone()
+            )))),
+            vec![127, 0, 0, 1]
+        );
+        // Tuple verbatim. OTP: inet:getaddr_tm({127,0,0,1}, inet, infinity).
+        assert_eq!(
+            tuple_ints(&ok_inner(&term_of(bif_getaddr_tm_3_inner(
+                v4(127, 0, 0, 1),
+                fam("inet"),
+                inf.clone()
+            )))),
+            vec![127, 0, 0, 1]
+        );
+        // Wrong family for an IPv4 literal -> nxdomain (the string path filters
+        // to empty). OTP: inet:getaddr_tm("127.0.0.1", inet6, infinity)
+        //   => {error,nxdomain}.
+        assert!(is_error(
+            &term_of(bif_getaddr_tm_3_inner(
+                charlist("127.0.0.1"),
+                fam("inet6"),
+                inf
+            )),
+            "nxdomain"
+        ));
+    }
+
+    #[test]
+    fn getaddrs_tm_resolves_literal_ip() {
+        // OTP: inet:getaddrs_tm("127.0.0.1", inet, infinity) => {ok,[{127,0,0,1}]}.
+        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+        let inner = ok_inner(&term_of(bif_getaddrs_tm_3_inner(
+            charlist("127.0.0.1"),
+            fam("inet"),
+            inf,
+        )));
+        let ReprView::Cons(head, tail) = inner.view() else {
+            panic!("expected a list");
+        };
+        assert_eq!(tuple_ints(head), vec![127, 0, 0, 1]);
+        assert!(matches!(tail.view(), ReprView::Nil));
+    }
+
+    #[test]
+    fn gethostbyaddr_tm_resolves_loopback() {
+        // OTP: inet:gethostbyaddr_tm({127,0,0,1}, infinity) =>
+        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
+        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+        let inner = ok_inner(&term_of(bif_gethostbyaddr_tm_2_inner(
+            v4(127, 0, 0, 1),
+            inf,
+        )));
+        let ReprView::Tuple(rec) = inner.view() else {
+            panic!("expected hostent");
+        };
+        assert_eq!(rec.len(), 6);
+        assert!(matches!(rec[0].view(), ReprView::Atom(a) if a.atom().as_str() == "hostent"));
+        assert_eq!(
+            crate::tcp::collect_list_bytes_pub(&rec[1]).unwrap(),
+            b"localhost"
+        );
+        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
     }
 }

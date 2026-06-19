@@ -19,7 +19,8 @@ use crate::address::{
     bif_parse_ipv6strict_address_1_shim, bif_parse_strict_address_1_shim,
 };
 use crate::resolve::{
-    bif_getaddr_2_shim, bif_getaddrs_2_shim, bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim,
+    bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
+    bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
     bif_gethostname_0_shim,
 };
 use crate::tcp::{
@@ -29,9 +30,10 @@ use crate::tcp::{
     bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
-    bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_udp_close_1_shim,
-    bif_udp_controlling_process_2_shim, bif_udp_open_1_shim, bif_udp_open_2_shim,
-    bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_3_shim, bif_udp_send_4_shim,
+    bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_tm_3_shim,
+    bif_udp_close_1_shim, bif_udp_controlling_process_2_shim, bif_udp_open_1_shim,
+    bif_udp_open_2_shim, bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_3_shim,
+    bif_udp_send_4_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -483,6 +485,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 3,
         func: bif_gethostname_0_shim,
+    },
+    // The timer-bearing `_tm` internal entry points. These are the resolver
+    // functions `gen_tcp:connect1/4` / `inet_tcp:getaddr{,s}/2` /
+    // `ssh:connect` reach when resolving a host (even a literal IP string),
+    // and they bottom out in `inet_gethost_native` -- which DREAM does not
+    // ship, so the bytecode path crashes `{could_not_start_server,
+    // inet_gethost_native}` for *every* argument once `lookup` is `[native]`
+    // (the OTP default). Routing them through the same pure-Rust resolution as
+    // the non-`_tm` BIFs above closes that crash. See `resolve.rs` / `udp.rs`.
+    BifEntry {
+        module: "inet",
+        function: "getaddr_tm",
+        arity: 3,
+        cost: 30,
+        func: bif_getaddr_tm_3_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "getaddrs_tm",
+        arity: 3,
+        cost: 30,
+        func: bif_getaddrs_tm_3_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostbyname_tm",
+        arity: 3,
+        cost: 30,
+        func: bif_gethostbyname_tm_3_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostbyaddr_tm",
+        arity: 2,
+        cost: 30,
+        func: bif_gethostbyaddr_tm_2_shim,
     },
 ];
 

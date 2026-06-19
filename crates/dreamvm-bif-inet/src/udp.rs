@@ -1431,6 +1431,37 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Ex
     bif_gethostbyname_impl(hostname, want_v6)
 }
 
+/// `inet:gethostbyname_tm(Name, Type, Timer) -> {ok, hostent()} | {error, posix()}`
+///
+/// The timer-bearing internal entry point (`inet.erl:2589`), *exported* from
+/// `inet` (`inet.erl:294`). `inet:getaddrs_tm/3` bottoms out here, so a
+/// `gen_tcp`/`ssh` connect to a literal IP string reaches it. Without this
+/// intercept it crashes `{could_not_start_server,inet_gethost_native}` for every
+/// argument once `lookup` is `[native]` (DREAM ships no native resolver port).
+///
+/// Unlike the exported `gethostbyname/2`, the `_tm` path answers a bad family
+/// (`any`, `local`, ...) with `{error,einval}` rather than raising -- the
+/// resolution reaches `gethostbyname_string/2` with a `Type` that matches no
+/// clause and falls through to `{error,einval}` (probed against OTP 29.0.1:
+/// `inet:gethostbyname_tm("127.0.0.1", any, infinity) => {error,einval}`). The
+/// `Timer` is dropped (literal/loopback are synchronous, the name path traps).
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname_tm", arity = 3, cost = 30)]
+pub fn bif_gethostbyname_tm_3(
+    hostname: Term,
+    family: Term,
+    _timer: Term,
+) -> Result<BifReturn, Exception> {
+    let want_v6 = match family.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "inet" => false,
+            "inet6" => true,
+            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        },
+        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+    };
+    bif_gethostbyname_impl(hostname, want_v6)
+}
+
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Exception> {
     let name: String = match hostname.view() {
         ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
@@ -2438,5 +2469,70 @@ mod tests {
         assert!(is_ok(&sn), "live UDP sockname must be ok, got {sn:?}");
 
         let _ = bif_udp_close_1_inner(sock);
+    }
+
+    /// `inet:gethostbyname_tm/3` is the timer-bearing internal resolver entry
+    /// that `inet:getaddrs_tm/3` (and thus `gen_tcp`/`ssh:connect`) reach.
+    /// Before the intercept it crashed `inet_gethost_native` for a literal IP;
+    /// now it resolves like `gethostbyname/1`. A bad family is `{error,einval}`,
+    /// NOT a raised `badarg` (the `_tm` path differs from `gethostbyname/2`
+    /// here). OTP 29.0.1: `inet:gethostbyname_tm("127.0.0.1", inet, infinity)`
+    /// => `{ok,{hostent,"127.0.0.1",[],inet,4,[{127,0,0,1}]}}`;
+    /// `inet:gethostbyname_tm("127.0.0.1", any, infinity)` => `{error,einval}`.
+    #[test]
+    fn gethostbyname_tm_resolves_literal_ip_and_einvals_bad_family() {
+        let rt = rt();
+        let _g = rt.enter();
+        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+
+        let ok = term_of(
+            bif_gethostbyname_tm_3_inner(
+                Term::binary(b"127.0.0.1".to_vec()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"inet").unwrap()),
+                inf.clone(),
+            )
+            .expect("must not raise"),
+        );
+        let hostent = match ok.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected ok, got {ok:?}"
+                );
+                outer[1].clone()
+            }
+            _ => panic!("expected {{ok, Hostent}}: {ok:?}"),
+        };
+        let h_name = match hostent.view() {
+            ReprView::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
+            _ => panic!("expected 6-field hostent: {hostent:?}"),
+        };
+        assert_eq!(
+            list_to_string(&h_name).expect("h_name char list"),
+            "127.0.0.1"
+        );
+
+        // Bad family -> {error, einval} (value, not raised).
+        let bad = term_of(
+            bif_gethostbyname_tm_3_inner(
+                Term::binary(b"127.0.0.1".to_vec()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"any").unwrap()),
+                inf,
+            )
+            .expect("must not raise"),
+        );
+        match bad.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                    "bad family must be error: {bad:?}"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
+                    "bad family must be einval: {bad:?}"
+                );
+            }
+            _ => panic!("expected {{error, einval}}: {bad:?}"),
+        }
     }
 }
