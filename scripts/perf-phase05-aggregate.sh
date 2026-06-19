@@ -17,10 +17,28 @@
 #   `erl`, the same compiled `dream_acceptance` Phoenix app, the same shared
 #   HTTPS sys.config + minted PKI, the same `+S N` matched-scheduler knob. The
 #   ONLY new pieces are: (1) it drives `ws-load-client --mode mixed` (the
-#   weighted basket) instead of per-mode runs, (2) it samples the attribution
-#   shim (scripts/phase05_attribution.escript) per run, and (3) the verdict math
-#   is the geomean aggregate in scripts/phase05_verdict.py (offline-unit-tested
-#   by scripts/test_phase05_verdict.py).
+#   weighted basket) instead of per-mode runs, (2) it snapshots the in-VM
+#   attribution counters ON THE LIVE WORKLOAD VMs before + after each load
+#   window (see ATTRIBUTION below), and (3) the verdict math is the geomean
+#   aggregate in scripts/phase05_verdict.py (offline-unit-tested by
+#   scripts/test_phase05_verdict.py).
+#
+# ATTRIBUTION (live-node, not a standalone idle baseline)
+#   The attribution stage answers "if the basket missed, was it GC, scheduler,
+#   or dispatch?" -- and it MUST do so against the SAME process that served the
+#   load, not a transient idle host VM. So this rig names both VMs (a private
+#   EPMD + a shared cookie) and probes the LIVE node before + after the window:
+#     - DREAM  : `dream cluster rpc <node> erlang statistics <key>` -- a
+#                transient hidden node dials the running daemon over dist and
+#                reads `erlang:statistics(reductions|garbage_collection)`.
+#     - C BEAM : `erl_call -a 'erlang statistics [<key>]'` against the live
+#                `erl` node (same private EPMD/cookie), reading the SAME keys
+#                plus `scheduler_wall_time` (DREAM has no scheduler_wall_time
+#                system_flag -- it raises badarg -- so that one key is C-BEAM-
+#                only and reported as such, never faked).
+#   The table prints per-leg, per-key DELTAS (after - before) over the window:
+#   reductions-delta is the dispatch+mailbox proxy, gc-delta is GC, and the
+#   C BEAM scheduler_wall_time active/total is scheduler utilisation.
 #
 # THE METRIC (ADR 0019, see scripts/phase05_verdict.py for the authority)
 #   Per class c, a single lower-is-better ratio r_c:
@@ -68,6 +86,8 @@
 #   VSZ_CAP      ulimit -v address-space cap GiB per VM (default 8; the
 #                remaining-perf-rigs.md S4 fallback when systemd-run is absent).
 #   MEM_CAP      systemd MemoryMax per VM when systemd-run --user works (default 4G).
+#   COOKIE       shared distribution cookie for the named VMs + the attribution
+#                probers (default phase05cookie). Both legs use the SAME cookie.
 #   PERF         if set AND `perf` exists, wrap the DREAM daemon in `perf record`;
 #                else a printed note ("this host has no perf").
 #   DREAM_BIN    release dreamvm-cli path (default: auto-built).
@@ -99,9 +119,9 @@ WORK_N="${WORK_N:-64}"
 WORK_SIZE="${WORK_SIZE:-4}"
 VSZ_CAP="${VSZ_CAP:-8}"
 MEM_CAP="${MEM_CAP:-4G}"
+COOKIE="${COOKIE:-phase05cookie}"
 
 VERDICT_PY="$SCRIPT_DIR/phase05_verdict.py"
-ATTR_ESCRIPT="$SCRIPT_DIR/phase05_attribution.escript"
 
 fail() { echo "perf-phase05: $*" >&2; exit 1; }
 note() { echo "perf-phase05: $*" >&2; }
@@ -116,8 +136,16 @@ command -v cargo   >/dev/null 2>&1 || skip_green "cargo not found"
 command -v openssl >/dev/null 2>&1 || skip_green "openssl not found (HTTPS PKI)"
 command -v mise    >/dev/null 2>&1 || skip_green "mise not found (needed for pinned erl)"
 mise exec -- erl -version >/dev/null 2>&1 || skip_green "mise erl not runnable (run 'mise install')"
-[ -f "$VERDICT_PY" ]   || fail "verdict module missing: $VERDICT_PY"
-[ -f "$ATTR_ESCRIPT" ] || fail "attribution shim missing: $ATTR_ESCRIPT"
+# Attribution prerequisites: a private EPMD names the live VMs, and erl_call is
+# the C BEAM control-plane probe (DREAM uses `cluster rpc` from its own binary).
+# `epmd`/`erl_call` have no `-version`; a bare invocation prints a usage banner
+# (non-empty stdout/stderr) when the binary is runnable -- mirrors the
+# epmd_available() shape in perf-dist-throughput.sh.
+[ -n "$(mise exec -- epmd -port 65111 -names 2>&1 | head -1)" ] \
+  || skip_green "mise epmd not runnable (needed to name the live VMs for attribution)"
+mise exec -- erl_call 2>&1 | grep -qi "usage" \
+  || skip_green "mise erl_call not runnable (the C BEAM attribution probe)"
+[ -f "$VERDICT_PY" ] || fail "verdict module missing: $VERDICT_PY"
 
 OTP_REL="$(mise exec -- erl -noshell -eval \
   'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
@@ -223,7 +251,7 @@ fi
 # sibling rig; the client always offers a leaf cert.
 # ---------------------------------------------------------------------------
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/dream-phase05.XXXXXX")"
-DREAM_PID=""; CBEAM_PID=""
+DREAM_PID=""; CBEAM_PID=""; EPMD_PORT=""
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below.
 cleanup() {
   for p in "$DREAM_PID" "$CBEAM_PID"; do
@@ -233,9 +261,32 @@ cleanup() {
   for p in "$DREAM_PID" "$CBEAM_PID"; do
     [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
   done
+  # Reap the private EPMD so a re-run does not collide on the port.
+  [ -n "$EPMD_PORT" ] && mise exec -- epmd -port "$EPMD_PORT" -kill >/dev/null 2>&1
   if [ -z "${KEEP_TMP:-}" ]; then rm -rf "$TMP"; fi
 }
 trap cleanup EXIT
+
+free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+
+# ---------------------------------------------------------------------------
+# Private EPMD on an ephemeral port: names both live VMs (DREAM daemon +
+# C BEAM erl) so the attribution probers can dial them over dist. Mirrors
+# scripts/perf-dist-throughput.sh's private-epmd discipline (no contention with
+# a host epmd, reaped on exit). Without named VMs the attribution stage cannot
+# reach the LIVE process that served the load.
+# ---------------------------------------------------------------------------
+EPMD_PORT="$(free_port)"
+mise exec -- epmd -daemon -relaxed_command_check -port "$EPMD_PORT" \
+  || fail "could not start private epmd on $EPMD_PORT"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if python3 -c "import socket;socket.create_connection(('127.0.0.1',$EPMD_PORT),0.2).close()" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
+EPMD_ADDR="127.0.0.1:$EPMD_PORT"
+note "private epmd on $EPMD_ADDR; shared cookie '$COOKIE'"
 
 note "minting HTTPS PKI in $TMP ..."
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/ca.key" -out "$TMP/ca.pem" \
@@ -249,8 +300,6 @@ openssl x509 -req -in "$TMP/leaf.csr" -CA "$TMP/ca.pem" -CAkey "$TMP/ca.key" \
   -CAcreateserial -out "$TMP/leaf.pem" -days 2 -extfile "$TMP/san.ext" >/dev/null 2>&1 \
   || fail "leaf sign failed"
 CA="$TMP/ca.pem"; CERT="$TMP/leaf.pem"; KEY="$TMP/leaf.key"
-
-free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 
 # Shared sys.config (HTTPS-only on $port, the leaf cert/key, the PubSub server).
 # Identical Erlang term form on both VMs (BEAM-compat: same input, same boot).
@@ -318,16 +367,114 @@ write_dream_toml() {
   } > "$out"
 }
 
-# Sample the attribution shim against the pinned OTP for WINDOW_MS, echoing its
-# JSON line. The shim is pure OTP (erlang:statistics/*), so running it under the
-# SAME mise OTP captures the in-VM counter deltas during the load window. We run
-# the shim as a SEPARATE node aligned with the load window (a node-side -eval
-# into the live daemon is the production path; the standalone node here gives a
-# host-VM baseline the doc records alongside, since this is the portable
-# counter surface, identical on both VMs).
-sample_attribution() {
-  local window_ms="$1" label="$2" out="$3"
-  mise exec -- escript "$ATTR_ESCRIPT" "$window_ms" "$label" > "$out" 2>/dev/null || true
+# ---------------------------------------------------------------------------
+# LIVE-NODE attribution snapshots.
+#
+# Each `snapshot` reads the in-VM counters at ONE instant FROM THE LIVE
+# WORKLOAD VM and writes them as a JSON line. The pass takes a BEFORE snapshot
+# immediately before driving load and an AFTER snapshot immediately after; the
+# per-key deltas (after - before) are the attribution. Because the probe dials
+# the running daemon / erl node, the deltas reflect the REAL load window, not a
+# transient idle host VM.
+#
+# Counter renders differ per leg and are normalised by attr_parse.py:
+#   - DREAM (`cluster rpc`)  prints the erly_etf::Term in Rust-Debug form, e.g.
+#       reductions          -> Tuple([SmallInteger(40), SmallInteger(0)])
+#       garbage_collection  -> Tuple([SmallInteger(65), Integer(42775), SmallInteger(0)])
+#     (big counters render as Integer(i32) / BigInt(BigInt { digits: [...] })).
+#   - C BEAM (`erl_call`)    prints the Erlang term text, e.g.
+#       reductions          -> {215213, 1054}
+#       scheduler_wall_time -> [{1,A,T},{2,...},...]
+# attr_parse.py extracts the leading integer(s) from either render.
+
+# DREAM: read one statistics key off the LIVE daemon via `cluster rpc`. Prints
+# the raw Rust-Debug Term render on stdout (or empty on failure). reductions and
+# garbage_collection only; DREAM has no scheduler_wall_time system_flag.
+dream_stat() {
+  local node="$1" key="$2"
+  "$DREAM_BIN" cluster rpc "$node" erlang statistics --arg "$key" \
+    --name "dream_attr@127.0.0.1" --cookie "$COOKIE" \
+    --epmd-address "$EPMD_ADDR" --timeout-ms 15000 2>/dev/null
+}
+
+# C BEAM: read one statistics key off the LIVE erl node via erl_call. Prints the
+# Erlang term text on stdout (or empty on failure).
+cbeam_stat() {
+  local node="$1" key="$2"
+  ERL_EPMD_PORT="$EPMD_PORT" mise exec -- erl_call \
+    -name "$node" -c "$COOKIE" \
+    -a "erlang statistics [$key]" -timeout 15 2>/dev/null
+}
+
+# Take one live-VM snapshot to $out as a JSON line. $leg is dream|cbeam.
+# Always emits reductions/gc_count/gc_words; scheduler_wall_time only for the
+# C BEAM leg (DREAM's flag raises badarg, so it is reported as null, never faked).
+snapshot() {
+  local leg="$1" node="$2" out="$3"
+  local red gc swt
+  if [ "$leg" = "dream" ]; then
+    red="$(dream_stat "$node" reductions)"
+    gc="$(dream_stat "$node" garbage_collection)"
+    swt=""   # unimplemented on DREAM
+  else
+    red="$(cbeam_stat "$node" reductions)"
+    gc="$(cbeam_stat "$node" garbage_collection)"
+    swt="$(cbeam_stat "$node" scheduler_wall_time)"
+  fi
+  RED="$red" GC="$gc" SWT="$swt" python3 - "$out" <<'PY'
+import os, sys, re, json
+
+def ints(s):
+    # Reconstruct any integer from a Rust-Debug Term or an Erlang term text.
+    # BigInt(BigInt { sign: Positive, digits: [a, b, c] }) -> little-endian b256.
+    out = []
+    if not s:
+        return out
+    s = s.strip()
+    # Pull BigInt blocks first (and blank them so their inner ints aren't
+    # double-counted), reconstructing each from its little-endian digit list.
+    def big(m):
+        neg = "Negative" in m.group(1)
+        digs = [int(x) for x in re.findall(r"\d+", m.group(2))]
+        v = 0
+        for d in reversed(digs):
+            v = v * 256 + d
+        out.append(-v if neg else v)
+        return " "  # erase
+    s = re.sub(r"BigInt\s*\{([^}]*?)digits:\s*\[([^\]]*)\]\s*\}", big, s)
+    # Remaining SmallInteger(N)/Integer(N) (Rust) or bare ints (Erlang text).
+    # Drop variant-name digits by stripping the wrappers to their value first.
+    s = re.sub(r"(?:SmallInteger|Integer)\((-?\d+)\)", r" \1 ", s)
+    out += [int(x) for x in re.findall(r"-?\d+", s)]
+    return out
+
+red = ints(os.environ.get("RED", ""))
+gc  = ints(os.environ.get("GC", ""))
+swt = os.environ.get("SWT", "").strip()
+
+snap = {}
+# reductions: {Total, SinceLast} -> Total is the first int.
+if red:
+    snap["reductions"] = red[0]
+# garbage_collection: {NumGCs, WordsReclaimed, 0} -> first two ints.
+if len(gc) >= 2:
+    snap["gc_count"] = gc[0]
+    snap["gc_words"] = gc[1]
+# scheduler_wall_time: [{Id, Active, Total}, ...] -> sum Active, sum Total.
+# C BEAM leg only; DREAM emits "" (flag unimplemented) -> left absent.
+if swt and not swt.startswith("undefined"):
+    nums = [int(x) for x in re.findall(r"-?\d+", swt)]
+    # triples: id, active, total
+    active = sum(nums[i+1] for i in range(0, len(nums) - 2, 3))
+    total  = sum(nums[i+2] for i in range(0, len(nums) - 2, 3))
+    nsch   = len(nums) // 3
+    snap["wall_active"] = active
+    snap["wall_total"] = total
+    snap["schedulers"] = nsch
+
+with open(sys.argv[1], "w") as f:
+    f.write(json.dumps(snap) + "\n")
+PY
 }
 
 # Drive the mixed basket against one already-running endpoint; write the
@@ -385,13 +532,19 @@ for N in $SCHED_LIST; do
 
   PASS_DIR="$TMP/s$N"; mkdir -p "$PASS_DIR"
 
+  # Per-pass live-VM node names (named so the attribution probers can dial the
+  # RUNNING workload VM over the private EPMD).
+  DREAM_NODE="dream_wl_s${N}@127.0.0.1"
+  CBEAM_NODE="cbeam_wl_s${N}@127.0.0.1"
+
   # ---- LEG A: DREAM daemon at +S N ----
   DREAM_PORT="$(free_port)"
   DREAM_SYS="$PASS_DIR/dream-sys.config"; write_sys_config "$DREAM_PORT" "$DREAM_SYS"
   DREAM_TOML="$PASS_DIR/dream.toml"; write_dream_toml "$DREAM_TOML"
-  note "booting DREAM daemon (+S $N) on HTTPS port $DREAM_PORT ..."
+  note "booting DREAM daemon (+S $N) as $DREAM_NODE on HTTPS port $DREAM_PORT ..."
   guard_run "$PASS_DIR/dream.log" \
     "${PERF_PREFIX[@]}" "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
+    --name "$DREAM_NODE" --cookie "$COOKIE" --epmd-address "$EPMD_ADDR" \
     -- +S "$N"
   DREAM_PID="$GUARD_PID"
   if ! wait_port "$DREAM_PORT" 90 "$DREAM_PID"; then
@@ -399,32 +552,38 @@ for N in $SCHED_LIST; do
     OVERALL=1; kill -KILL "$DREAM_PID" 2>/dev/null; DREAM_PID=""; continue
   fi
   sleep 2  # warm-up: first-request autoloads settle before timing.
-  note "DREAM up; driving mixed basket + attribution ..."
-  sample_attribution "$DURATION_MS" "dream-s$N" "$PASS_DIR/dream-attr.json" &
-  ATTR_PID=$!
+  note "DREAM up; snapshotting attribution + driving mixed basket ..."
+  # Live-VM attribution: BEFORE snapshot, drive load, AFTER snapshot. The deltas
+  # bracket exactly the load window on the process that served it.
+  snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-before.json"
   run_mixed_against "$DREAM_PORT" "$PASS_DIR/dream-mixed.txt"
-  wait "$ATTR_PID" 2>/dev/null || true
+  snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-after.json"
   kill -TERM "$DREAM_PID" 2>/dev/null; wait "$DREAM_PID" 2>/dev/null; DREAM_PID=""
 
   # ---- LEG B: C BEAM (erl) at +S N, same ebins + sys.config ----
   CBEAM_PORT="$(free_port)"
   CBEAM_SYS="$PASS_DIR/cbeam-sys.config"; write_sys_config "$CBEAM_PORT" "$CBEAM_SYS"
   CBEAM_SYS_BASE="${CBEAM_SYS%.config}"  # erl wants the path WITHOUT .config
-  note "booting C BEAM (erl +S $N) on HTTPS port $CBEAM_PORT ..."
+  note "booting C BEAM (erl +S $N) as $CBEAM_NODE on HTTPS port $CBEAM_PORT ..."
+  # The boot -eval spawns a PERSISTENT keeper that holds scheduler_wall_time on
+  # for the whole node lifetime: OTP refcounts the flag to the enabling process,
+  # so a transient erl_call -a would see it disabled again before the next read.
+  # The keeper enables it and blocks in receive, keeping the refcount > 0.
   guard_run "$PASS_DIR/cbeam.log" \
-    mise exec -- erl -noshell +S "$N" "${PA_ARGS[@]}" -config "$CBEAM_SYS_BASE" \
-    -eval 'application:ensure_all_started(dream_acceptance), io:format("dream_acceptance started~n").'
+    env "ERL_EPMD_PORT=$EPMD_PORT" mise exec -- erl -noshell +S "$N" \
+    -name "$CBEAM_NODE" -setcookie "$COOKIE" -epmd_port "$EPMD_PORT" \
+    "${PA_ARGS[@]}" -config "$CBEAM_SYS_BASE" \
+    -eval 'spawn(fun() -> erlang:system_flag(scheduler_wall_time, true), receive stop -> ok end end), application:ensure_all_started(dream_acceptance), io:format("dream_acceptance started~n").'
   CBEAM_PID="$GUARD_PID"
   if ! wait_port "$CBEAM_PORT" 90 "$CBEAM_PID"; then
     note "C BEAM (+S$N) did not come up; last log lines:"; tail -20 "$PASS_DIR/cbeam.log" >&2
     OVERALL=1; kill -KILL "$CBEAM_PID" 2>/dev/null; CBEAM_PID=""; continue
   fi
   sleep 2
-  note "C BEAM up; driving mixed basket + attribution ..."
-  sample_attribution "$DURATION_MS" "cbeam-s$N" "$PASS_DIR/cbeam-attr.json" &
-  ATTR_PID=$!
+  note "C BEAM up; snapshotting attribution + driving mixed basket ..."
+  snapshot cbeam "$CBEAM_NODE" "$PASS_DIR/cbeam-attr-before.json"
   run_mixed_against "$CBEAM_PORT" "$PASS_DIR/cbeam-mixed.txt"
-  wait "$ATTR_PID" 2>/dev/null || true
+  snapshot cbeam "$CBEAM_NODE" "$PASS_DIR/cbeam-attr-after.json"
   kill -TERM "$CBEAM_PID" 2>/dev/null; wait "$CBEAM_PID" 2>/dev/null; CBEAM_PID=""
 
   # ---- Verdict for this N ----
@@ -504,30 +663,66 @@ PY
   VRC=$?
   echo
 
-  # Attribution table for this pass.
-  echo "  attribution (in-VM counters over the load window, DREAM vs C BEAM):"
-  python3 - "$PASS_DIR/dream-attr.json" "$PASS_DIR/cbeam-attr.json" "$N" <<'PY'
+  # Attribution table for this pass: per-leg, per-key DELTAS (after - before)
+  # over the load window, taken ON THE LIVE WORKLOAD VM, plus a DREAM-vs-C-BEAM
+  # column (reductions ratio = dispatch proxy; gc delta = GC).
+  echo "  attribution (LIVE-VM in-VM counter deltas over the load window, DREAM vs C BEAM):"
+  python3 - "$PASS_DIR/dream-attr-before.json" "$PASS_DIR/dream-attr-after.json" \
+            "$PASS_DIR/cbeam-attr-before.json" "$PASS_DIR/cbeam-attr-after.json" <<'PY'
 import sys, json
+
 def load(p):
     try:
         with open(p) as f:
             return json.loads(f.read().strip())
     except Exception:
         return {}
-d, c = load(sys.argv[1]), load(sys.argv[2])
-fields = [("reductions","reductions (dispatch residual)"),
-          ("gc_count","gc collections"),
-          ("gc_words","gc words reclaimed"),
-          ("sched_util","scheduler utilisation"),
-          ("schedulers","schedulers seen")]
-print(f"    {'counter':<32}{'DREAM':>16}{'C BEAM':>16}")
-for key, label in fields:
-    dv = d.get(key, "-"); cv = c.get(key, "-")
-    dvs = f"{dv:.4f}" if isinstance(dv, float) else str(dv)
-    cvs = f"{cv:.4f}" if isinstance(cv, float) else str(cv)
-    print(f"    {label:<32}{dvs:>16}{cvs:>16}")
-print("    (reductions-residual ~ dispatch+mailbox; gc_* ~ GC; sched_util ~ scheduler.")
-print("     Portable erlang:statistics counters, identical call shape on both VMs.)")
+
+db, da, cb, ca = (load(p) for p in sys.argv[1:5])
+
+def delta(before, after, key):
+    if key in before and key in after:
+        return after[key] - before[key]
+    return None
+
+def fmt(v):
+    return "-" if v is None else f"{v:,}"
+
+# Per-leg deltas of the comparable keys (reductions + gc), read identically.
+d_red = delta(db, da, "reductions"); c_red = delta(cb, ca, "reductions")
+d_gc  = delta(db, da, "gc_count");   c_gc  = delta(cb, ca, "gc_count")
+d_gw  = delta(db, da, "gc_words");   c_gw  = delta(cb, ca, "gc_words")
+# scheduler_wall_time is C BEAM only (DREAM's system_flag raises badarg).
+c_wa  = delta(cb, ca, "wall_active"); c_wt = delta(cb, ca, "wall_total")
+c_util = (c_wa / c_wt) if (c_wa is not None and c_wt) else None
+c_nsch = ca.get("schedulers")
+
+print(f"    {'counter (delta over window)':<34}{'DREAM':>18}{'C BEAM':>18}")
+print(f"    {'reductions (dispatch+mailbox)':<34}{fmt(d_red):>18}{fmt(c_red):>18}")
+print(f"    {'gc collections':<34}{fmt(d_gc):>18}{fmt(c_gc):>18}")
+print(f"    {'gc words reclaimed':<34}{fmt(d_gw):>18}{fmt(c_gw):>18}")
+util_s = "-" if c_util is None else f"{c_util:.4f}"
+nsch_s = "-" if c_nsch is None else str(c_nsch)
+print(f"    {'scheduler utilisation (active/total)':<34}{'n/a':>18}{util_s:>18}")
+print(f"    {'schedulers seen':<34}{'n/a':>18}{nsch_s:>18}")
+
+# DREAM-vs-C-BEAM attribution: reductions ratio (dispatch proxy) + gc-words
+# ratio (GC pressure proxy).
+def ratio(d, c):
+    if d is None or c in (None, 0):
+        return None
+    return d / c
+red_r = ratio(d_red, c_red); gw_r = ratio(d_gw, c_gw)
+print()
+print(f"    attribution (DREAM/C BEAM, >1 = DREAM did more of that work):")
+print(f"      reductions ratio (dispatch proxy): "
+      + ("-" if red_r is None else f"{red_r:.2f}x"))
+print(f"      gc-words ratio   (GC proxy)      : "
+      + ("-" if gw_r is None else f"{gw_r:.2f}x"))
+print(f"      scheduler util   (C BEAM only)   : " + util_s
+      + ("" if c_util is None else f"  ({nsch_s} scheds)"))
+print("    (reductions-delta ~ dispatch+mailbox; gc-delta ~ GC; scheduler_wall_time")
+print("     is C-BEAM-only -- DREAM has no scheduler_wall_time system_flag (badarg).)")
 PY
   echo
 
