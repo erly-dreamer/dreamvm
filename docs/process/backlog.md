@@ -59,8 +59,14 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **v0.6-CONTINGENT** -- DREAM's *result* is BEAM-faithful; the
   *cost* differs. Lands only if the perf bar in
   `docs/stewardship/performance-bar.md` measures the gap.
-- **ERLY-OWNED** -- primitive belongs in `~/projects/erly/`;
-  DREAM consumes via thin wrapper.
+- **ERLY-OWNED** -- the primitive belongs in `~/projects/erly/`, but this is
+  now **IN SCOPE for us** (2026-06-19 decision): if it can be done on the erly
+  side, it is our work too -- we do it. **CRITICAL: all erly-side work happens
+  in an isolated erly git WORKTREE** (`git worktree add` off erly main), built +
+  tested green there, and merged to erly main ONLY when verified non-breaking --
+  because dreamvm consumes erly, so a half-broken erly main breaks dreamvm
+  builds. After an erly merge, update + rebuild dreamvm against it. (Per the
+  standing rule, push erly FIRST when authorized.)
 - **v0.6-OUT** -- out of v0.6 scope per the reframe; named here
   so a cold pickup sees the decline.
 
@@ -383,114 +389,6 @@ remaining work items.
 
 ## Arena (C4 copying-collector)
 
-- **Ownership-boundary escape audit + systematic guard (HIGH -- recurring
-  flip-ON UAF class).** Under flip-ON, `Term::clone` SHARES (word-copy +
-  Arc bump); any term crossing an ownership/GC boundary must `copy_into` the
-  destination, not `clone`, or it dangles when the producer/reader GCs --
-  a nondeterministic, ships-by-default, ASan-only UAF. The 2026-06-15 session
-  fixed FIVE instances (ETS read copy-out, `bs_get_tail` match-context,
-  dist-send remote-arm payloads, spawn-args, the C12 X-reg rootset = GAP-9);
-  2026-06-18 fixed the ETS WRITE-side update family (`ets:update_element` --
-  ASan-confirmed crash -- plus `update_counter` and `select_replace`, which all
-  stored `val.clone()` / the match-spec result by sharing instead of
-  `copy_into(&mut Arena::off_heap())` like `insert_one` does);
-  the C4 "long tail CLOSED" claim was over-optimistic. Only the *signal*
-  boundary is guarded by construction (`push_signal` auto-`detach_terms`);
-  every other boundary is per-call-site `copy_into` that regresses silently.
-  **EXHAUSTIVE AUDIT 2026-06-19: NO open missing-detach instance remains.** All
-  29 cross-boundary escape sites are GUARDED (detach-at-store via
-  `copy_into(off_heap)`) or ROOT-ACROSS-GC (the 4 Term-carrying `Pending*`
-  queues folded into the slot-boundary rootset); the dist_spawn_request-args bug
-  was the last of the class and is fixed. The correctness class is at ZERO open
-  instances -- so the remaining leverage is ENFORCEMENT (make a regression
-  impossible to ship silently), the 3 items below, NOT bug-hunting. See
-  `docs/process/design-review-2026-06-15.md` #1 + the 2026-06-19 audit.
-  - **Audit pass 2026-06-18 (the retention boundaries -- terms kept beyond the
-    producing process's GC).** VERIFIED-SAFE by reading every store site:
-    - **ETS write -- FULLY SWEPT.** `insert_one` + the now-fixed
-      `update_element`/`update_counter`/`select_replace` all
-      `copy_into(off_heap)`; `delete_object` is removal-only (compares, never
-      stores).
-    - **ETS heir `Data` -- FIXED 2026-06-18.** `ets:new(_, [{heir, Pid, Data}])`
-      and `ets:setopts(_, {heir, Pid, Data})` stored `Data` via `clone` into the
-      long-lived table config; on owner exit the `{'ETS-TRANSFER', ...}` message
-      read it after the owner's GC freed the shared cells. Now
-      `copy_into(off_heap)` at both parse sites (`registry.rs`); pinned by
-      `dream_ets_heir_data_survives_owner_gc_and_exit` (fails 3/3 reverted).
-      `ets:give_away/3` `GiftData` is SAFE (sent immediately via the mailbox,
-      which `push_with_token`-detaches; not retained in the config).
-    - **`persistent_term` put/put_new** -- both `copy_into(off_heap)` key AND
-      value before storing (`dreamvm-persistent-term/src/store.rs`).
-    - **Timers** (`send_after`/`start_timer`) -- `detach_timer_terms` off-heaps
-      dest + msg (`dreamvm-bif-erlang/src/process.rs`, has a unit test).
-    - **Mailbox message push** (`push_with_token`) -- `copy_into` the receiver's
-      arena (or off-heap for an off-heap msgq) by construction.
-    - **Signal push** (`push_signal`) -- auto `detach_terms()` by construction.
-    These read-verified boundaries were ALSO stress-validated 2026-06-18 under a
-    realistic `mix test` load (100 `Process.send_after` timers carrying
-    list+binary payloads, large binaries through ETS + the process mailbox, all
-    under forced `garbage_collect` pressure): 5/5 clean, no UAF -- the by-reading
-    audit holds under load.
-  - **Monitor custom-tag -- LANDED (2026-06-18), local AND remote.** `monitor/3
-    {tag, T}` (OTP 24+) now drives the DOWN's first element (`{T, Ref, process,
-    Object, Reason}` instead of `'DOWN'`). A table-level `ProcessTable::
-    monitor_tags: HashMap<ErlRef, Term>` (off-heap-detached on insert) holds the
-    tag keyed by ref; `down_message_with_object_tagged` builds the tagged tuple;
-    `bif_monitor_3` records the tag (unconditionally on the returned ref, so a
-    REMOTE-pid monitor stores it too); the pid-target DOWN-build (interp signal
-    drain) and the name-target exit-fire read+remove it; `demonitor` and observer
-    exit drop it. Differential test
-    `dream_monitor_custom_tag_drives_down_first_element`. CROSS-NODE works by the
-    SAME mechanism, no dist-protocol change: the tag is purely local (never
-    crosses the wire); an inbound `DOP_MONITOR_P_EXIT` for a remote-pid monitor
-    becomes a `Signal::Down{ref}` drained by the EXACT interp site
-    (`lib.rs:18433`) the local pid-target path uses -- and the ref round-trips
-    identically over `DOP_MONITOR_P`/`_EXIT`, so the local tag is found. The
-    differential test's local pid-target case already exercises that shared drain
-    with a tag; a 2-node end-to-end assertion is the only remaining confirmation
-    (the harness is `multi_peer_remote_monitor.rs`).
-  - **Lower-risk same-process boundaries (not the retained/cross-process
-    class):** the process dictionary, a caught exception's reason, and HO-BIF/
-    apply-fun continuation snapshots are all retained WITHIN the producing
-    process and GC-rooted there (the one cross-slot HO continuation gap was C11's
-    filtermap, fixed). Cross-process escape from these only happens via the
-    signal/mailbox path, which detaches by construction. Spot-check on a future
-    pass; the high-risk retention boundaries above are the swept set.
-  - **Systematic guard (3) -- BUILT 2026-06-18.** `Term::debug_assert_off_heap`
-    (`dreamvm-term`) walks a term and panics if any cell is resident in a
-    registered young `Region` (`first_arena_resident` + `addr_in_registered_region`
-    over the C9 owner registry). Wired into every ETS write (insert, the three
-    update writers, both heir parse sites) and `persistent_term` put/put_new, on
-    the term being stored. Gated on `DREAMVM_GC_LEAK_POISON` (cached) so it is a
-    no-op on the hot path otherwise, and `#[cfg]`-inert under flip-OFF. Verified:
-    reverting the `update_element` fix and running under
-    `DREAMVM_GC_LEAK_POISON` now PANICS deterministically AT THE STORE naming
-    `ets:update_element` (instead of a later ASan-only UAF), and the walker has a
-    unit test (`first_arena_resident_flags_a_registered_cell`). Both shipped
-    ETS-write UAFs would have been caught by this before shipping.
-  - **Type-level guard (2) -- BUILT 2026-06-18 for the ETS value path.** The ETS
-    backend now stores `Vec<Stored>` (`dreamvm-ets::table::Stored`), a newtype that
-    can ONLY be produced by `Stored::detach` (`copy_into(off_heap)`) or mutated by
-    `Stored::set_tuple_element` (which detaches the new element). A store therefore
-    CANNOT hold a process-collectable cell -- the use-after-free class is now a
-    TYPE ERROR, not a runtime hazard, for every ETS object write (insert / the
-    update family / select_replace). `Deref<Target = Term>` keeps all read sites
-    (copy-out, match-spec, comparison) unchanged. 330 ETS tests + the GenServer-
-    cast `mix test` + the differential UAF regressions stay green. The ETS heir
-    `Data` field is now a `Stored` too (`HeirConfig::Pid { data: Stored }`), so
-    the entire ETS write surface -- object writers AND heir config -- is
-    compile-time off-heap-guaranteed. **`persistent_term` is now type-guarded too
-    (2026-06-18):** its store holds `HashMap<Term, OffHeap>`
-    (`dreamvm-persistent-term::store::OffHeap`, the same `detach`-only +
-    `Deref<Target = Term>` shape as `Stored`), so `put`/`put_new` cannot store a
-    collectable value. `read()`/`write()` were made private (the `OffHeap` value
-    type is an internal detail; external code only ever used `put`/`get`/`erase`/
-    `all_pairs`). So EVERY table-like retention store -- ETS objects, ETS heir, and
-    persistent_term -- now closes the use-after-free class at compile time.
-    (The `persistent_term` KEY stays `Term`, off-heap via `put`'s `copy_into` +
-    runtime guard, mirroring the ETS key; a key-side newtype would need a
-    `Borrow<Term>` impl for lookups -- deferred as the keys are overwhelmingly
-    immediates/atoms.)
 - **Off-heap boundary enforcement -- COMPLETE (3 layers, the discipline to
   follow for any new long-lived Term store).** The recurring flip-ON
   ownership-boundary UB class (a `Term` escaping its young arena into a
@@ -554,26 +452,6 @@ remaining work items.
 > need a C BEAM oracle peer rather than two DREAM daemons.
 
 - **Distributed-spawn residuals.**
-  - **DREAM-as-INITIATOR + true two-DREAM-daemon.** DREAM driving
-    `spawn_request/4` as the initiator end to end from inside a running
-    daemon (not just the unit paths), and a full two-DREAM-daemon pair.
-    Build on the now-landed `ClusterLab` (a daemon-resident driver app runs
-    `spawn_request/4` to the peer and parks the outcome behind a registered
-    name read back via `cluster rpc`; differential vs `peer`-driven OTP).
-    The `ClusterLab` initiator test is committed `#[ignore]`'d
-    (`dist_spawn_initiator.rs`). It already surfaced + closed one bug (the
-    initiator-daemon PANIC: the arg-list `Pid` crossed into the async dist
-    flush un-detached; FIXED by `copy_into(off_heap())` at the
-    `bif_erts_internal_dist_spawn_request_4` capture point -- the
-    ownership-boundary escape class, `design-review-2026-06-15.md`). The test
-    still cannot be un-ignored: a SEPARATE downstream defect remains --
-    **DREAM-as-initiator `spawn_reply` does not round-trip** (the initiator's
-    `trigger` times out waiting for `{spawn_reply,_}` + the child-ran echo +
-    the reverse `{'DOWN',_}`; the peer-side spawn round-trip / spawn_reply
-    routing in `dreamvm-node`/`dreamvm-sched` does not deliver back to the
-    initiator). Diagnose the peer-side `SPAWN_REPLY` emit + initiator-side
-    routing; un-ignore the test when it round-trips. (Peer-INTO-DREAM
-    direction is green.)
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
@@ -1055,18 +933,6 @@ Items the design deliberately does NOT own (kept here):
   are classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
   multi_time_warp), `kernel_poll` (false vs true).
-- **`scheduler_wall_time` -- now has a consumer (the Phase-0.5 attribution
-  probe).** `erlang:system_flag(scheduler_wall_time, true)` raises `badarg`
-  (unimplemented) and `erlang:statistics(scheduler_wall_time)` returns
-  `undefined`; OTP returns `[{SchedId, ActiveTime, TotalTime}, ...]` (the
-  microstate-accounting per-scheduler busy/total used by every perf tool +
-  `:recon`/`:observer` to compute scheduler utilisation). DREAM is now
-  multi-scheduler (ADR 0014), so the per-scheduler active/total clocks exist
-  in `dreamvm-sched` -- the gap is exposing them through the
-  `system_flag`/`statistics` BIFs (`dreamvm-bif-erlang` + a sched accessor).
-  Surfaced as a real consumer by the Phase-0.5 attribution re-wire (DREAM
-  scheduler-utilisation reads `n/a` there). Spans `dreamvm-sched` +
-  `dreamvm-bif-erlang`.
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
