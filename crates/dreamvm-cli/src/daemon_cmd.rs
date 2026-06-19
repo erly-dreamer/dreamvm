@@ -5492,17 +5492,25 @@ async fn run_until_signal(
     // throughput at the timer-wheel resolution. A real Phoenix request needs
     // millions of reductions, so the batch size matters.
     const SLOT_BATCH: usize = 4096;
-    // Safety-net timeout for the idle select (task #5 chunk 5).
+    // Idle backstop used ONLY when there are zero connected peers (task #5
+    // chunk 5).
     //
-    // The idle path normally wakes via `dist_inbox_notify` the moment
-    // the dist coordinator pushes events (wake-on-push). This 5-second
-    // timeout is a backstop for any hypothetical wake-loss race: if a
-    // push and the notified() arm race at construction, Notify's stored-
-    // permit semantics already handle it, but a longer fallback provides
-    // defence-in-depth against unforeseen edge cases.  50 ms was the old
-    // poll cadence; 5 s is safe here because the notify fires on every
-    // real dist event -- the node is not deaf during genuine idle time.
+    // `dist_inbox_notify` wakes the idle select for INTERNALLY-produced events
+    // (a completed trap, a host reply, the receive-timer) the moment they land.
+    // But it does NOT cover raw INBOUND dist frames: it is fired only by
+    // `poll_all` itself after a read, so a frame arriving on a peer socket while
+    // the select is parked wakes nothing. With peers connected the idle arm
+    // therefore re-polls on `idle_repoll` (below); this longer backstop is for
+    // the genuinely peerless single node, which has no socket to poll and just
+    // needs a coarse re-check (it still wakes promptly on shutdown / accept /
+    // an internal notify).
     let idle_timeout = Duration::from_secs(5);
+    // Idle re-poll cadence when peers ARE connected. Bounds how long an inbound
+    // dist frame can sit unread in a peer's socket buffer while this loop is
+    // parked idle. Matches `DreamNode::poll_all`'s per-peer read window so a
+    // re-poll always reads whatever a peer has already delivered. See the
+    // `idle_wait` comment in the loop's idle arm for the full rationale.
+    let idle_repoll = Duration::from_millis(50);
     // Dist-inbox wake signal. Exposed by the scheduler (layer 7) so
     // `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
     let dist_notify = scheduler.dist_inbox_notify();
@@ -5763,12 +5771,32 @@ async fn run_until_signal(
             // Wake on (in priority order):
             //   1. Shutdown signal -- break out of the loop.
             //   2. Completed inbound handshake -- reattach acceptor.
-            //   3. Dist-inbox notify -- poll_all pushed events; loop
+            //   3. Dist-inbox notify -- an INTERNAL producer (a completed trap,
+            //      a host reply, the receive-timer) pushed events; loop
             //      immediately so run_one drains them without delay.
-            //   4. Safety-net timeout -- 5 s backstop against any
-            //      hypothetical wake-loss race. Normal idle wake comes
-            //      from arm 3, so this fires only on a truly quiescent
-            //      node or in the (expected-never) race window.
+            //   4. Idle re-poll deadline -- the wait that bounds how long an
+            //      INBOUND dist frame can sit unread in a peer's socket buffer.
+            //
+            // Why arm 3 is NOT enough for inbound frames: `dist_notify` is
+            // fired only by `poll_all` itself (after it reads n>0 events). A raw
+            // frame arriving on a peer socket while this select is parked wakes
+            // NOTHING -- the bytes sit in the kernel buffer until the next
+            // `poll_all`, and `poll_events` is not cancel-safe so it cannot be a
+            // select arm. So when peers are connected the re-poll deadline must
+            // stay at the dist poll window (50ms), matching the pre-"wake on
+            // push" idle-poll cadence; otherwise a `gen_server:multi_call` /
+            // `global:set_lock` round-trip stalls up to `idle_timeout` PER HOP
+            // (two hops blew past the 8s RPC budget -> `global:register_name`
+            // timed out, breaking cross-node `global` convergence).
+            //
+            // With zero connected peers there is nothing to poll, so the longer
+            // `idle_timeout` backstop is used to keep a quiescent single node
+            // from spinning (it still wakes promptly on arm 1/2/3).
+            let idle_wait = if node.nodes_connected().is_empty() {
+                idle_timeout
+            } else {
+                idle_repoll
+            };
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown() => break,
@@ -5777,7 +5805,7 @@ async fn run_until_signal(
                     handle_accept_join(node, joined).await;
                 }
                 _ = dist_notify.notified() => {}
-                _ = tokio::time::sleep(idle_timeout) => {}
+                _ = tokio::time::sleep(idle_wait) => {}
             }
         }
     }

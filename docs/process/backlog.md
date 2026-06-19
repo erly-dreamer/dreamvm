@@ -2150,19 +2150,6 @@ cluster. The forward cluster-ops backlog is the full `release_handler`
 end-to-end smoke described above; the churn-survival and `global`
 convergence gates stay in acceptance as regression coverage.
 
-- **REGRESSION (found 2026-06-19, dist-runtime sweep): `global:register_name/2`
-  times out on the cluster-wide lock acquisition.** `crates/dreamvm-acceptance/
-  tests/global_converge.rs` fails at round 0 -- the first node's
-  `global:register_name/2` never completes because the OTP `global` cluster-wide
-  lock (`global:set_lock` -> the `global_name_server` gen_call round-trip between
-  the two nodes) does not resolve, so cross-node name replication never starts.
-  Confirmed pre-existing (fails on the parent commit too), regressed since the
-  recorded "global converges" milestone (`8a02002a` era). Deep `global`/sched
-  investigation -- the locker/`set_lock` RPC path, not the nodeup map-Info
-  exchange (which was the earlier fix). Own lane. NOTE: the
-  `monitor(process, {RegName, RemoteNode})` badarg fix (2026-06-19) is orthogonal
-  and landed -- it routes through the host seam, not the failing BIF lock path.
-
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +

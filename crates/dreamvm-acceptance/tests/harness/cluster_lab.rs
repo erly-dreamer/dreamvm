@@ -643,6 +643,25 @@ impl ClusterLab {
     /// (the survival churn uses a fresh name per round). The `--timeout-ms`
     /// matches the global_converge test's 8s per-RPC headroom.
     pub fn global_converge(&self, n1: &str, n2: &str, global_name: &str) -> ProbeOutcome {
+        self.global_converge_with_timeout(n1, n2, global_name, 8000)
+    }
+
+    /// Like [`Self::global_converge`] but with a caller-chosen per-RPC timeout.
+    ///
+    /// A TIGHT `timeout_ms` turns this into a latency regression probe: each of
+    /// `global:register_name` / `global:sync` runs a cluster-wide
+    /// `gen_server:multi_call` lock round-trip between the two idle daemons. If
+    /// an inbound dist frame can sit unread in a peer's socket buffer for the
+    /// daemon's idle backstop (the "wake on DistInbox push" regression that
+    /// stalled each hop ~5s), the round-trip blows past a tight budget and the
+    /// probe diverges -- exactly the failure this guards against.
+    pub fn global_converge_with_timeout(
+        &self,
+        n1: &str,
+        n2: &str,
+        global_name: &str,
+        timeout_ms: u64,
+    ) -> ProbeOutcome {
         let out = match Command::new(&self.bin)
             .arg("cluster")
             .arg("global-converge")
@@ -655,7 +674,7 @@ impl ClusterLab {
             .arg("--epmd-address")
             .arg(&self.epmd_addr)
             .arg("--timeout-ms")
-            .arg("8000")
+            .arg(timeout_ms.to_string())
             .arg("--global-name")
             .arg(global_name)
             .output()

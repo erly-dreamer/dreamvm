@@ -177,3 +177,75 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
         );
     }
 }
+
+/// Tighter regression for the cross-node locker round-trip LATENCY.
+///
+/// # What this guards
+///
+/// `global:register_name/2` first acquires a cluster-wide lock:
+/// `global:set_lock({global, self()}, Nodes)` -> `set_lock_on_nodes` ->
+/// `gen_server:multi_call(Nodes, global_name_server, {set_lock, Id})`
+/// (`lib/kernel/src/global.erl`). That `multi_call` is a daemon-to-daemon
+/// `gen_server:call` round-trip: n1's `global_name_server` sends `{set_lock,
+/// Id}` to n2's `global_name_server` and waits for the alias-tagged reply
+/// (`gen.erl:551` `reply({_To, [[alias|Alias]|_]=Tag}, R) -> Alias ! {Tag,R}`,
+/// a `DOP_ALIAS_SEND` back to n1).
+///
+/// The regression that broke `global`: the daemon's idle loop parked on a
+/// `dist_inbox` notify that is only fired by `poll_all` itself, with a 5s
+/// backstop. A frame arriving on an idle peer's socket therefore sat UNREAD for
+/// up to 5s PER HOP. The two-hop lock round-trip blew past the RPC budget and
+/// `register_name` timed out (commit "wake on DistInbox push instead of 50ms
+/// idle poll"; fixed by re-polling peers on the 50ms window while idle).
+///
+/// A TIGHT 2s per-RPC timeout makes the latency the assertion: under the bug a
+/// single hop alone (~5s) exceeds it and the probe diverges; with prompt
+/// inbound wakeup the whole round-trip is sub-second and converges. Looser than
+/// the 50ms re-poll window (so it is not flaky on a loaded CI box) yet far under
+/// the 5s-per-hop stall it catches.
+#[test]
+fn global_locker_round_trip_completes_under_tight_rpc_budget() {
+    let n1 = "glt1@127.0.0.1";
+    let n2 = "glt2@127.0.0.1";
+
+    let specs = [
+        NodeSpec::dream(n1),
+        NodeSpec::dream(n2).after(Duration::from_secs(2)),
+    ];
+
+    let Some(lab) = ClusterLab::boot(&specs) else {
+        // boot() already printed the skip reason (no mise OTP / no binary).
+        return;
+    };
+
+    // Let both daemons boot the kernel app + form the cluster.
+    std::thread::sleep(Duration::from_secs(6));
+
+    // One register/sync/whereis round with a 2s per-RPC budget. The lock
+    // round-trip must complete promptly; a per-hop idle stall would diverge.
+    let outcome = lab.global_converge_with_timeout(n1, n2, "glt_probe", 2000);
+    match outcome {
+        ProbeOutcome::Converged => {
+            println!(
+                "global_locker_round_trip: lock round-trip converged under the \
+                 2s per-RPC budget (prompt inbound dist wakeup holds)."
+            );
+        }
+        ProbeOutcome::Divergent => {
+            panic!(
+                "global locker round-trip did NOT complete under a 2s per-RPC \
+                 budget: the cross-node `global:set_lock` multi_call stalled \
+                 (idle inbound-frame wakeup regressed -- a frame sat unread in \
+                 a peer socket until the idle backstop)."
+            );
+        }
+        ProbeOutcome::Unreachable => {
+            // The cluster never formed (sandboxed-loopback box). Skip, matching
+            // the convergence test's self-skip convention.
+            eprintln!(
+                "SKIP global_locker_round_trip: the cluster did not answer the \
+                 probe (likely a sandboxed-loopback environment)."
+            );
+        }
+    }
+}
