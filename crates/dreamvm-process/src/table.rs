@@ -474,8 +474,21 @@ impl PendingDistSend {
     /// arena cells `msg` points to and the daemon then ETF-encodes a dangling
     /// term -- the GAP-9-class use-after-free that segfaults under inbound dist
     /// churn. Rooting it makes the GC trace + rewrite `msg` like any live term.
+    ///
+    /// EXHAUSTIVE DESTRUCTURE (the rootset safety property, mirroring
+    /// [`Signal::detach_terms`](crate::signal_queue::Signal::detach_terms)): the
+    /// `let Self { .. }` pattern binds EVERY field with no `..`. Adding a new
+    /// field to `PendingDistSend` fails to compile here until the author either
+    /// roots it (push `&mut`) or explicitly binds it to a `_`-name -- so a
+    /// new `Term` field can never silently dangle past the GC rootset.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        std::iter::once(&mut self.msg)
+        let Self {
+            target: _target,
+            from: _from,
+            msg,
+            trace_token: _trace_token,
+        } = self;
+        std::iter::once(msg)
     }
 }
 
@@ -499,6 +512,25 @@ pub struct PendingDistDemonitor {
     pub target: ErlPid,
     /// The monitor reference being cancelled.
     pub ref_: ErlRef,
+}
+
+impl PendingDistDemonitor {
+    /// No collectable `Term`: this op carries only node-strings, pids, and refs.
+    ///
+    /// Exhaustive destructure anyway -- see [`PendingDistSend::term_roots_mut`]
+    /// for the rootset safety property. Binding every field to a `_`-name (no
+    /// `..`) means adding a `Term` field here fails to compile until the author
+    /// roots it, so a Term-free `Pending*` can never silently grow an unrooted
+    /// term.
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            target_node: _target_node,
+            watcher: _watcher,
+            target: _target,
+            ref_: _ref_,
+        } = self;
+        std::iter::empty()
+    }
 }
 
 /// One pending outbound `DOP_MONITOR_P` to a remote pid.
@@ -539,6 +571,20 @@ pub struct PendingDistMonitor {
     pub ref_: ErlRef,
 }
 
+impl PendingDistMonitor {
+    /// No collectable `Term`: node-strings, pids, refs only. Exhaustive
+    /// destructure -- see [`PendingDistDemonitor::term_roots_mut`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            target_node: _target_node,
+            watcher: _watcher,
+            target: _target,
+            ref_: _ref_,
+        } = self;
+        std::iter::empty()
+    }
+}
+
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
 /// Produced by `erlang:link/1,2` when the target pid lives on a remote node.
@@ -567,6 +613,19 @@ pub struct PendingDistLink {
     pub local: ErlPid,
     /// The remote process being linked to.
     pub remote: ErlPid,
+}
+
+impl PendingDistLink {
+    /// No collectable `Term`: node-string + two pids. Exhaustive destructure --
+    /// see [`PendingDistDemonitor::term_roots_mut`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            target_node: _target_node,
+            local: _local,
+            remote: _remote,
+        } = self;
+        std::iter::empty()
+    }
 }
 
 /// One pending outbound `DOP_EXIT2` to a remote pid.
@@ -602,8 +661,17 @@ impl PendingDistExit {
     /// `unsafe-arena`); the entry is drained by the daemon loop after the
     /// boundary GC. Root it so the GC does not reclaim the arena cells it
     /// points to (the GAP-9-class dist-churn UAF). See [`PendingDistSend`].
+    ///
+    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// rootset safety property (a new field fails to compile until rooted).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        std::iter::once(&mut self.reason)
+        let Self {
+            target_node: _target_node,
+            from: _from,
+            to: _to,
+            reason,
+        } = self;
+        std::iter::once(reason)
     }
 }
 
@@ -646,8 +714,12 @@ impl PendingDistLinkExit {
     /// drained by the daemon loop after the boundary GC. The reason term can be
     /// arena-resident (the dying process's slot built it), so root it to avoid
     /// the GAP-9-class dist-churn UAF. See [`PendingDistSend`].
+    ///
+    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// rootset safety property (a new field fails to compile until rooted).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        std::iter::once(&mut self.reason)
+        let Self { pid: _pid, reason } = self;
+        std::iter::once(reason)
     }
 }
 
@@ -674,6 +746,20 @@ pub struct PendingDistUnlink {
     pub local: ErlPid,
     /// The remote process being unlinked from.
     pub remote: ErlPid,
+}
+
+impl PendingDistUnlink {
+    /// No collectable `Term`: node-string, an id, two pids. Exhaustive
+    /// destructure -- see [`PendingDistDemonitor::term_roots_mut`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            target_node: _target_node,
+            id: _id,
+            local: _local,
+            remote: _remote,
+        } = self;
+        std::iter::empty()
+    }
 }
 
 /// One pending outbound `DOP_SPAWN_REPLY` produced by the scheduler when it
@@ -705,6 +791,24 @@ pub struct PendingDistSpawnReply {
     /// `request_id`) when this is `true`, mirroring the `link_setup` ->
     /// `dist_links` insert. Reply bit 1 (`ERTS_DIST_SPAWN_FLAG_MONITOR`).
     pub monitor_setup: bool,
+}
+
+impl PendingDistSpawnReply {
+    /// No collectable `Term`: node-string, pids, ref, an optional pid, an
+    /// error-reason `String`, and two bools. Exhaustive destructure -- see
+    /// [`PendingDistDemonitor::term_roots_mut`].
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            peer_node: _peer_node,
+            to: _to,
+            request_id: _request_id,
+            result: _result,
+            error_reason: _error_reason,
+            link_setup: _link_setup,
+            monitor_setup: _monitor_setup,
+        } = self;
+        std::iter::empty()
+    }
 }
 
 /// One pending outbound `DOP_SPAWN_REQUEST` to a remote node.
@@ -762,8 +866,25 @@ impl PendingDistSpawnRequest {
     /// the boundary GC. Root it so the GC does not reclaim the arena cells the
     /// arg-list spine points to (the GAP-9-class dist-churn UAF). See
     /// [`PendingDistSend`].
+    ///
+    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// rootset safety property. `link`/`monitor` (the spawn_reply round-trip
+    /// bools) are non-Term, so they bind to `_link`/`_monitor` and root nothing;
+    /// only `args` is rooted.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        std::iter::once(&mut self.args)
+        let Self {
+            target_node: _target_node,
+            from: _from,
+            group_leader: _group_leader,
+            module: _module,
+            function: _function,
+            arity: _arity,
+            args,
+            request_ref: _request_ref,
+            link: _link,
+            monitor: _monitor,
+        } = self;
+        std::iter::once(args)
     }
 }
 
@@ -1242,10 +1363,39 @@ impl ProcessTable {
     /// OTP roots in-transit signal payloads + NIF/BIF trap state the same way
     /// (`erl_gc.c::setup_rootset`); these queues are DREAM's layer-7/8 split of
     /// "a signal payload built but not yet handed to the transport."
+    ///
+    /// COMPILE-ENFORCED COMPLETENESS: this folds in EVERY `pending_dist_*` queue,
+    /// not just the four that carry a `Term` today. Each queue's element exposes
+    /// a `term_roots_mut` whose body is an exhaustive `let Self { .. }`
+    /// destructure (no `..`) -- the Term-free ops yield nothing but still bind
+    /// every field. So adding a `Term` field to ANY `Pending*` (or a whole new
+    /// Term-carrying `Pending*` wired here) fails to compile at its destructure
+    /// until the author roots it, mirroring [`Signal::detach_terms`](
+    /// crate::signal_queue::Signal::detach_terms)'s exhaustive match. The rooted
+    /// set is unchanged from the hand-maintained version (msg / reason / reason /
+    /// args); only the MAINTENANCE is now compile-enforced.
     pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        self.pending_dist_sends
-            .iter_mut()
-            .flat_map(PendingDistSend::term_roots_mut)
+        std::iter::empty()
+            .chain(
+                self.pending_dist_sends
+                    .iter_mut()
+                    .flat_map(PendingDistSend::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_demonitors
+                    .iter_mut()
+                    .flat_map(PendingDistDemonitor::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_monitors
+                    .iter_mut()
+                    .flat_map(PendingDistMonitor::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_links
+                    .iter_mut()
+                    .flat_map(PendingDistLink::term_roots_mut),
+            )
             .chain(
                 self.pending_dist_exits
                     .iter_mut()
@@ -1257,9 +1407,19 @@ impl ProcessTable {
                     .flat_map(PendingDistLinkExit::term_roots_mut),
             )
             .chain(
+                self.pending_dist_unlinks
+                    .iter_mut()
+                    .flat_map(PendingDistUnlink::term_roots_mut),
+            )
+            .chain(
                 self.pending_dist_spawn_requests
                     .iter_mut()
                     .flat_map(PendingDistSpawnRequest::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_spawn_req_replies
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnReply::term_roots_mut),
             )
     }
 
@@ -1286,10 +1446,32 @@ impl ProcessTable {
         // capture rules, extending the table borrow to the caller's binding
         // scope and colliding with later disjoint-field re-borrows. The Vec
         // moves cleanly into the rootset and drops without that over-capture.
-        let dist_roots: Vec<&mut Term> = self
-            .pending_dist_sends
-            .iter_mut()
-            .flat_map(PendingDistSend::term_roots_mut)
+        // Folds in EVERY `pending_dist_*` queue (not just the four Term-carrying
+        // ones) so each element type's exhaustive `term_roots_mut` destructure
+        // is on the compile path -- see [`Self::pending_dist_term_roots_mut`] for
+        // the compile-enforced-completeness invariant. The rooted set is
+        // identical to that method's.
+        let dist_roots: Vec<&mut Term> = std::iter::empty()
+            .chain(
+                self.pending_dist_sends
+                    .iter_mut()
+                    .flat_map(PendingDistSend::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_demonitors
+                    .iter_mut()
+                    .flat_map(PendingDistDemonitor::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_monitors
+                    .iter_mut()
+                    .flat_map(PendingDistMonitor::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_links
+                    .iter_mut()
+                    .flat_map(PendingDistLink::term_roots_mut),
+            )
             .chain(
                 self.pending_dist_exits
                     .iter_mut()
@@ -1301,9 +1483,19 @@ impl ProcessTable {
                     .flat_map(PendingDistLinkExit::term_roots_mut),
             )
             .chain(
+                self.pending_dist_unlinks
+                    .iter_mut()
+                    .flat_map(PendingDistUnlink::term_roots_mut),
+            )
+            .chain(
                 self.pending_dist_spawn_requests
                     .iter_mut()
                     .flat_map(PendingDistSpawnRequest::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_spawn_req_replies
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnReply::term_roots_mut),
             )
             .collect();
         (proc, dist_roots)
@@ -6474,5 +6666,178 @@ mod tests {
             proc_after.mailbox_tokens.len(),
             "token queue stays positionally aligned with the mailbox after a sweep"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // pending_dist_* GC rootset (compile-enforced via exhaustive destructure)
+    // -----------------------------------------------------------------------
+
+    fn pid(num: u32) -> ErlPid {
+        let node = "nonode@nohost".parse::<Atom>().expect("static atom");
+        ErlPid::new(node, num, 0, 0)
+    }
+
+    /// The `pending_dist_*` rootset must surface EXACTLY the terms carried by the
+    /// Term-bearing `Pending*` queues (Send.msg / Exit.reason / LinkExit.reason /
+    /// SpawnRequest.args) and NOTHING from the Term-free ones (Monitor /
+    /// Demonitor / Link / Unlink / SpawnReply -- pids/refs/atoms/strings/bools).
+    ///
+    /// This pins the behaviour the exhaustive-destructure refactor preserves: the
+    /// compile guard (a new `Term` field fails to build until rooted) is the
+    /// *maintenance* property; this test is the *behaviour* property -- the same
+    /// four terms get rooted, no more, no fewer. Every queue carries one entry so
+    /// a Term-free queue silently leaking a root would show up as a 5th element.
+    #[test]
+    fn pending_dist_rootset_covers_exactly_the_term_carriers() {
+        let mut t = table();
+
+        // Distinguishable sentinels so we can assert the exact set by value.
+        let msg = Term::int(1001);
+        let exit_reason = Term::int(1002);
+        let linkexit_reason = Term::int(1003);
+        let spawn_args = Term::int(1004);
+
+        // The four Term-carrying queues.
+        t.pending_dist_sends.push(PendingDistSend {
+            target: DistSendTarget::Pid(pid(1)),
+            from: pid(2),
+            msg: msg.clone(),
+            trace_token: None,
+        });
+        t.pending_dist_exits.push(PendingDistExit {
+            target_node: "n@h".to_string(),
+            from: pid(3),
+            to: pid(4),
+            reason: exit_reason.clone(),
+        });
+        t.pending_dist_link_exits.push(PendingDistLinkExit {
+            pid: pid(5),
+            reason: linkexit_reason.clone(),
+        });
+        t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
+            target_node: "n@h".to_string(),
+            from: pid(6),
+            group_leader: pid(7),
+            module: "m".parse().expect("atom"),
+            function: "f".parse().expect("atom"),
+            arity: 0,
+            args: spawn_args.clone(),
+            request_ref: make_ref(1),
+            link: false,
+            monitor: true,
+        });
+
+        // The five Term-free queues -- each populated, so a leaked root would
+        // appear as an extra element in the rootset below.
+        t.pending_dist_demonitors.push(PendingDistDemonitor {
+            target_node: "n@h".to_string(),
+            watcher: pid(8),
+            target: pid(9),
+            ref_: make_ref(2),
+        });
+        t.pending_dist_monitors.push(PendingDistMonitor {
+            target_node: "n@h".to_string(),
+            watcher: pid(10),
+            target: pid(11),
+            ref_: make_ref(3),
+        });
+        t.pending_dist_links.push(PendingDistLink {
+            target_node: "n@h".to_string(),
+            local: pid(12),
+            remote: pid(13),
+        });
+        t.pending_dist_unlinks.push(PendingDistUnlink {
+            target_node: "n@h".to_string(),
+            id: 7,
+            local: pid(14),
+            remote: pid(15),
+        });
+        t.pending_dist_spawn_req_replies
+            .push(PendingDistSpawnReply {
+                peer_node: "n@h".to_string(),
+                to: pid(16),
+                request_id: make_ref(4),
+                result: Some(pid(17)),
+                error_reason: String::new(),
+                link_setup: false,
+                monitor_setup: false,
+            });
+
+        let roots: Vec<Term> = t
+            .pending_dist_term_roots_mut()
+            .map(|term| term.clone())
+            .collect();
+
+        assert_eq!(
+            roots.len(),
+            4,
+            "exactly the four Term-carrying Pending* contribute a root; \
+             the five Term-free queues contribute none"
+        );
+        // Order follows the queue chain in `pending_dist_term_roots_mut`:
+        // sends, (demonitors, monitors, links =0), exits, link_exits,
+        // (unlinks =0), spawn_requests, (spawn_replies =0).
+        assert_eq!(roots, vec![msg, exit_reason, linkexit_reason, spawn_args]);
+    }
+
+    /// The rootset hands back `&mut` aliases of the IN-PLACE stored terms (so the
+    /// Cheney pass can rewrite a moved arena cell in the live queue, not a copy).
+    /// Mutating through a root must be visible in the queue.
+    #[test]
+    fn pending_dist_root_is_a_live_in_place_alias() {
+        let mut t = table();
+        t.pending_dist_sends.push(PendingDistSend {
+            target: DistSendTarget::Pid(pid(1)),
+            from: pid(2),
+            msg: Term::int(1),
+            trace_token: None,
+        });
+
+        let root = t
+            .pending_dist_term_roots_mut()
+            .next()
+            .expect("the single queued send contributes one root");
+        *root = Term::int(42);
+
+        assert_eq!(
+            t.pending_dist_sends[0].msg,
+            Term::int(42),
+            "writing through the GC root rewrites the queued term in place"
+        );
+    }
+
+    /// Sibling assertion for `get_mut_with_pending_dist_roots`: it folds in the
+    /// same nine queues and returns the same rooted set as
+    /// `pending_dist_term_roots_mut` (its split-borrow co-exists with the
+    /// process borrow but the rooting is identical).
+    #[test]
+    fn get_mut_with_pending_dist_roots_roots_the_same_terms() {
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+
+        t.pending_dist_sends.push(PendingDistSend {
+            target: DistSendTarget::Pid(pid(1)),
+            from: pid(2),
+            msg: Term::int(7),
+            trace_token: None,
+        });
+        t.pending_dist_link_exits.push(PendingDistLinkExit {
+            pid: pid(3),
+            reason: Term::int(8),
+        });
+        // A Term-free queue populated to prove it contributes no root.
+        t.pending_dist_links.push(PendingDistLink {
+            target_node: "n@h".to_string(),
+            local: pid(4),
+            remote: pid(5),
+        });
+
+        let (proc, roots) = t.get_mut_with_pending_dist_roots(&p);
+        assert!(
+            proc.is_some(),
+            "the live process is returned alongside roots"
+        );
+        let values: Vec<Term> = roots.iter().map(|r| (*r).clone()).collect();
+        assert_eq!(values, vec![Term::int(7), Term::int(8)]);
     }
 }
