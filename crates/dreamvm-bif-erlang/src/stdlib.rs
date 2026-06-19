@@ -2829,6 +2829,7 @@ fn atom_misroute(mfa: &str) -> Exception {
 
 /// `erlang:list_to_atom/1` -- misroute stub; served by
 /// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
 pub fn bif_list_to_atom(_list: Term) -> Result<Term, Exception> {
     Err(atom_misroute("erlang:list_to_atom/1"))
@@ -2836,6 +2837,7 @@ pub fn bif_list_to_atom(_list: Term) -> Result<Term, Exception> {
 
 /// `erlang:list_to_existing_atom/1` -- misroute stub; served by
 /// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_existing_atom", arity = 1, cost = 1)]
 pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {
     Err(atom_misroute("erlang:list_to_existing_atom/1"))
@@ -5159,16 +5161,19 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
 // `AtomTable::existing` / `existing_latin1` (OTP `erts_atom_get`); the create
 // variants map over-length to `system_limit` (OTP `ATOM_MAX_CHARS_ERROR`).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1)]
 pub fn bif_binary_to_atom_2(_binary: Term, _encoding: Term) -> Result<Term, Exception> {
     Err(atom_misroute("erlang:binary_to_atom/2"))
 }
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1)]
 pub fn bif_binary_to_atom_1(_binary: Term) -> Result<Term, Exception> {
     Err(atom_misroute("erlang:binary_to_atom/1"))
 }
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
@@ -5179,6 +5184,7 @@ pub fn bif_binary_to_existing_atom_2(_binary: Term, _encoding: Term) -> Result<T
     Err(atom_misroute("erlang:binary_to_existing_atom/2"))
 }
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
