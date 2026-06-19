@@ -75,6 +75,34 @@ pub enum ModuleGeneration {
 }
 
 // ---------------------------------------------------------------------------
+// LoadedFilename
+// ---------------------------------------------------------------------------
+
+/// The loaded-from filename recorded for a module generation.
+///
+/// OTP's `loaded_filename()` type is `file:filename() | 'cover_compiled' |
+/// 'preloaded'` (`lib/kernel/src/code_server.erl:55`). The filename is stored
+/// verbatim in the `?moddb` ETS table as `{Mod, File}` and surfaced unchanged
+/// by `code:which/1` and `code:is_loaded/1`. Crucially, the *term type* is
+/// preserved: a charlist path stays a charlist; an atom filename stays an atom.
+///
+/// `Option<PathBuf>` alone could not represent this: an atom filename (e.g. the
+/// `cover` tool's `code:load_binary(Mod, cover_compiled, Bin)`) was coerced to a
+/// path string, so `code:which(Mod)` returned a charlist where OTP returns the
+/// atom `cover_compiled`. That broke `cover`'s `get_compiled_still_loaded`,
+/// which filters on `code:which(Module) =:= cover_compiled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedFilename {
+    /// A filesystem path (a charlist in OTP, e.g. from `ensure_loaded` or a
+    /// `code:load_binary/3` call whose `Filename` argument was a charlist).
+    Path(PathBuf),
+    /// An atom filename, preserved verbatim. OTP uses `cover_compiled`
+    /// (the `cover` tool) and `preloaded`; user code may pass any atom to
+    /// `code:load_binary/3`.
+    Atom(String),
+}
+
+// ---------------------------------------------------------------------------
 // ModuleEntry
 // ---------------------------------------------------------------------------
 
@@ -105,26 +133,27 @@ pub struct ModuleEntry {
     /// load. When `on_load` fails and the old version is restored, `repr` now
     /// correctly reflects the old version's representation.
     pub repr_old: Option<Arc<ModuleRepr>>,
-    /// The filesystem path from which the current generation was loaded.
+    /// The loaded-from filename for the current generation.
     ///
     /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
-    /// shape (OTP: `lib/kernel/src/code.erl:745-756`). `None` for modules loaded
-    /// from an in-memory binary (`code:load_binary/3`) where no filesystem path
-    /// exists, or for preloaded modules.
+    /// shape (OTP: `lib/kernel/src/code.erl:745-756`). `None` for modules with no
+    /// recorded filename (boot-preloaded modules), which surface as `preloaded`.
     ///
-    /// OTP: stored in the `?moddb` ETS table as `{Mod, File}` where `File` is
-    /// the absolute path, `preloaded`, or `cover_compiled`.
-    pub source_path: Option<PathBuf>,
-    /// The filesystem path recorded for the `old` generation.
+    /// OTP: stored in the `?moddb` ETS table as `{Mod, File}` where `File` is the
+    /// absolute path (a charlist), or an atom such as `preloaded` or
+    /// `cover_compiled`. The [`LoadedFilename`] variant preserves the term type
+    /// so `code:which/1` returns a charlist for paths and an atom for atoms.
+    pub source_path: Option<LoadedFilename>,
+    /// The loaded-from filename recorded for the `old` generation.
     ///
     /// Symmetric with `source_path` the way `repr_old` is symmetric with `repr`:
     /// set when `curr` is promoted to `old` (carrying that generation's recorded
-    /// path), cleared when `old` is purged, and restored to `source_path` on a
+    /// filename), cleared when `old` is purged, and restored to `source_path` on a
     /// rollback (`on_load` Keep=false or `rollback_to_old`). Without this, a
-    /// rolled-back module reports the *newer* file path through `code:is_loaded/1`
+    /// rolled-back module reports the *newer* filename through `code:is_loaded/1`
     /// while running the older code -- the active generation and the reported
-    /// path diverge.
-    pub source_path_old: Option<PathBuf>,
+    /// filename diverge.
+    pub source_path_old: Option<LoadedFilename>,
 }
 
 impl ModuleEntry {
@@ -602,26 +631,39 @@ impl CodeServer {
             .unwrap_or(false)
     }
 
-    /// Return the recorded source path for the current generation of `name`, if
-    /// any.
+    /// Return the recorded loaded-from filename for the current generation of
+    /// `name`, if any.
     ///
-    /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
-    /// response. Returns `None` if the module is not loaded or if no path was
-    /// recorded (e.g. loaded via `code:load_binary/3`).
-    pub fn source_path(&self, name: &Atom) -> Option<&PathBuf> {
+    /// Used by `code:is_loaded/1` and `code:which/1` to return the OTP-faithful
+    /// `{file, Filename}` / `Filename` response. Returns `None` if the module is
+    /// not loaded or if no filename was recorded (a boot-preloaded module, which
+    /// surfaces as the atom `preloaded`).
+    pub fn source_path(&self, name: &Atom) -> Option<&LoadedFilename> {
         self.modules
             .get(name)
             .filter(|e| e.curr.is_some())
             .and_then(|e| e.source_path.as_ref())
     }
 
-    /// Record the source path for the current generation of `name`.
+    /// Record a filesystem path as the loaded-from filename for the current
+    /// generation of `name`.
     ///
     /// Called by `ensure_loaded` after a successful on-disk load so that
-    /// `code:is_loaded/1` can return the absolute path.
+    /// `code:is_loaded/1` can return the absolute path (a charlist).
     pub fn set_source_path(&mut self, name: &Atom, path: PathBuf) {
+        self.set_loaded_filename(name, LoadedFilename::Path(path));
+    }
+
+    /// Record the loaded-from filename for the current generation of `name`,
+    /// preserving the OTP term type (charlist path vs. atom).
+    ///
+    /// Called by the `code:load_binary/3` intercept, whose `Filename` argument
+    /// may be either a charlist or an atom (e.g. the `cover` tool's
+    /// `cover_compiled`). OTP records `File` verbatim in `?moddb`; this preserves
+    /// the distinction so `code:which/1` reports an atom for an atom filename.
+    pub fn set_loaded_filename(&mut self, name: &Atom, filename: LoadedFilename) {
         if let Some(entry) = self.modules.get_mut(name) {
-            entry.source_path = Some(path);
+            entry.source_path = Some(filename);
         }
     }
 
@@ -961,15 +1003,31 @@ mod tests {
         cs.set_source_path(&m, new_path.clone());
         assert_eq!(
             cs.source_path(&m),
-            Some(&new_path),
+            Some(&LoadedFilename::Path(new_path)),
             "v2 path before rollback"
         );
 
         assert_eq!(cs.rollback_to_old(&m), RollbackResult::RolledBack);
         assert_eq!(
             cs.source_path(&m),
-            Some(&old_path),
+            Some(&LoadedFilename::Path(old_path)),
             "after rollback, is_loaded must report v1's recorded path, not v2's"
+        );
+    }
+
+    #[test]
+    fn set_loaded_filename_preserves_atom_verbatim() {
+        // A `code:load_binary/3` with an atom filename (the `cover` tool's
+        // `cover_compiled`) must round-trip as an atom, not a path.
+        let mut cs = CodeServer::new();
+        let m = make_atom("m");
+        let (dm, repr) = make_module("m");
+        cs.load_module(dm, repr);
+        cs.set_loaded_filename(&m, LoadedFilename::Atom("cover_compiled".to_owned()));
+        assert_eq!(
+            cs.source_path(&m),
+            Some(&LoadedFilename::Atom("cover_compiled".to_owned())),
+            "an atom filename must be recorded and returned verbatim"
         );
     }
 

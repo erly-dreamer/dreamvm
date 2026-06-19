@@ -3619,6 +3619,24 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
+/// Render a recorded [`LoadedFilename`](dreamvm_code_server::LoadedFilename) as
+/// the OTP term `code:which/1` / `code:is_loaded/1` report.
+///
+/// A path becomes a charlist; an atom filename (e.g. the `cover` tool's
+/// `cover_compiled`) becomes that atom verbatim. OTP stores `File` unchanged in
+/// `?moddb` and surfaces it with its original term type
+/// (`lib/kernel/src/code_server.erl:55`); preserving the atom is what lets
+/// `cover:modules/0` and `cover:is_compiled/1` recognise their compiled modules
+/// (they filter on `code:which(Module) =:= cover_compiled`).
+fn loaded_filename_to_term(filename: &dreamvm_code_server::LoadedFilename) -> Term {
+    match filename {
+        dreamvm_code_server::LoadedFilename::Path(p) => charlist_from_str(&p.to_string_lossy()),
+        dreamvm_code_server::LoadedFilename::Atom(a) => {
+            Term::atom(erly_symbols::Atom::from_utf8(a.as_bytes()).expect("recorded atom filename"))
+        }
+    }
+}
+
 /// Native implementation of `file:consult/1`.
 ///
 /// `file.erl:consult/1` opens the file via `file:open/1` (local call within
@@ -3968,7 +3986,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     && server.is_loaded(&m)
                 {
                     return Some(Ok(match server.source_path(&m) {
-                        Some(p) => charlist_from_str(&p.to_string_lossy()),
+                        Some(f) => loaded_filename_to_term(f),
                         None => atom("preloaded"),
                     }));
                 }
@@ -4017,7 +4035,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // `preloaded` for in-memory-only modules (load_binary, boot
                 // preLoaded modules, or modules without a recorded path).
                 let loaded = match server.source_path(&m) {
-                    Some(p) => charlist_from_str(&p.to_string_lossy()),
+                    Some(f) => loaded_filename_to_term(f),
                     None => atom("preloaded"),
                 };
                 Some(Ok(tuple(vec![atom("file"), loaded])))
@@ -4035,11 +4053,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::function_clause_no_interner()));
             };
+            // Only a recorded *filesystem path* yields readable .beam bytes; an
+            // atom filename (e.g. a cover-compiled module's `cover_compiled`) has
+            // no on-disk source, so fall through to the code-path search.
             let source_path = {
                 let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
                 server_guard
                     .as_deref()
-                    .and_then(|s| s.source_path(&m).cloned())
+                    .and_then(|s| match s.source_path(&m) {
+                        Some(dreamvm_code_server::LoadedFilename::Path(p)) => Some(p.clone()),
+                        _ => None,
+                    })
             };
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
@@ -4379,15 +4403,24 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
             };
-            // Filename arg: atom or charlist -- we accept both. OTP records it
-            // as the module's loaded-from path so `code:is_loaded/1` and
-            // `code:which/1` report it (verbatim, not absolutised); a
-            // `load_binary`'d module is therefore NOT `preloaded`. OTP source:
-            // `code_server.erl::do_load_binary/4` stores `File` in the `?moddb`
-            // table. Verified on OTP 29.0.1: `code:is_loaded(M)` =>
-            // `{file, "<File>"}`, `code:which(M)` => `"<File>"`.
-            let Some(recorded_file) = term_to_path_string(&args[1]) else {
-                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+            // Filename arg: atom or charlist -- we accept both, and OTP records
+            // it *verbatim* (term type preserved) so `code:is_loaded/1` and
+            // `code:which/1` report it unchanged; a `load_binary`'d module is
+            // therefore NOT `preloaded`. OTP source: `code_server.erl`
+            // `do_load_binary/4` stores `File` in the `?moddb` table. Verified on
+            // OTP 29.0.1: a charlist `File` => `code:which(M)` returns `"<File>"`;
+            // an atom `File` (the `cover` tool's `cover_compiled`) =>
+            // `code:which(M)` returns the atom `cover_compiled`.
+            let recorded_filename = match args[1].view() {
+                ReprView::Atom(a) => {
+                    dreamvm_code_server::LoadedFilename::Atom(a.atom().as_str().to_owned())
+                }
+                _ => match term_to_path_string(&args[1]) {
+                    Some(s) => {
+                        dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(s))
+                    }
+                    None => return Some(Ok(tuple(vec![atom("error"), atom("badarg")]))),
+                },
             };
             // Binary arg: must be a Repr::Binary carrying the .beam bytes.
             let beam_bytes = match args[2].view() {
@@ -4430,10 +4463,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
-            // Record the advisory filename as the loaded-from path so that
+            // Record the advisory filename (term type preserved) so that
             // `code:is_loaded/1` reports `{file, File}` and `code:which/1`
             // reports `File` (not `preloaded`). OTP stores this verbatim.
-            server.set_source_path(&m, std::path::PathBuf::from(recorded_file));
+            server.set_loaded_filename(&m, recorded_filename);
             // Mirror into module_table snapshot so same-slot dispatch works.
             if let Some(dm) = server.lookup_current(&m) {
                 splice_and_track_loaded(ctx, dm);
@@ -4782,7 +4815,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 .map(|(name, entry)| {
                     let mod_term = Term::atom(name.clone());
                     let loaded = match &entry.source_path {
-                        Some(p) => charlist_from_str(&p.to_string_lossy()),
+                        Some(f) => loaded_filename_to_term(f),
                         None => atom("preloaded"),
                     };
                     Term::tuple(vec![mod_term, loaded])
@@ -4955,22 +4988,23 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
 /// OTP source: `lib/kernel/src/code.erl:2093-2119` (`module_status/2`, the
 /// inner 2-arg helper called by both `module_status/0` and `module_status/1`).
 ///
-/// Status rules (OTP-faithful):
+/// Status rules (OTP-faithful, `lib/kernel/src/code.erl:module_status/2`):
 ///
-/// 1. `is_loaded(M) == false`   -> `not_loaded`
-/// 2. `{file, preloaded}` (no recorded source path) -> `loaded`
-/// 3. `{file, []}` (empty string path = generated code) -> `loaded`
-///    OTP: `{file, []} -> loaded` (line 2104).
-/// 4. Path exists: `which(M)` on current path:
+/// 1. `is_loaded(M) == false`        -> `not_loaded`
+/// 2. `{file, preloaded}`            -> `loaded` (no recorded filename)
+/// 3. `{file, cover_compiled}`       -> `which(M)` on path: not found ->
+///    `removed`, else `modified` (Cover loads to memory; no `.beam` is written,
+///    so any on-disk file is by definition a different version).
+/// 4. `{file, []}` (empty path = generated code) -> `loaded`
+/// 5. `{file, [_|_]}` (a real path): `which(M)` on current path:
 ///    - not found -> `removed`
-///    - found: MD5 of disk file vs loaded repr:
-///      - same -> `loaded`
-///      - different -> `modified`
+///    - found: MD5 of disk file vs loaded repr -> same: `loaded`, different:
+///      `modified`
 ///
-/// DREAM omits the `cover_compiled` branch: that is an OTP-specific
-/// instrumentation path (Cover compilation writes directly to memory, no .beam
-/// file created). DREAM has no Cover substrate at v0.6; source_path never
-/// contains the atom `cover_compiled`.
+/// Rule 3 became reachable once `code:load_binary/3` started preserving an atom
+/// filename verbatim (the `cover` tool loads via `code:load_binary(M,
+/// cover_compiled, Bin)`). A non-`cover_compiled` atom filename falls into the
+/// `preloaded`-shaped "no on-disk source" case and reports `loaded`.
 fn code_module_status(
     name: &erly_symbols::Atom,
     server: &dreamvm_code_server::CodeServer,
@@ -4980,16 +5014,30 @@ fn code_module_status(
     if !server.is_loaded(name) {
         return "not_loaded";
     }
-    // Rule 2: no recorded source path -> preloaded or load_binary with no path.
+    // Rule 2: no recorded filename -> preloaded / load_binary with no path.
     let source_path = server.source_path(name);
-    let Some(recorded_path) = source_path else {
+    let Some(recorded) = source_path else {
         return "loaded";
     };
-    // Rule 3: empty recorded path -> generated code (same as OTP `{file, []}`).
+    let recorded_path = match recorded {
+        dreamvm_code_server::LoadedFilename::Path(p) => p,
+        dreamvm_code_server::LoadedFilename::Atom(a) if a == "cover_compiled" => {
+            // Rule 3: cover-compiled -- no .beam is written, so any file found
+            // on the path is necessarily a different version (`modified`);
+            // absent file is `removed`. OTP: `code.erl` module_status/2.
+            return match path.read_module_bytes(name) {
+                None => "removed",
+                Some(_) => "modified",
+            };
+        }
+        // Any other atom filename behaves like preloaded: no on-disk source.
+        dreamvm_code_server::LoadedFilename::Atom(_) => return "loaded",
+    };
+    // Rule 4: empty recorded path -> generated code (OTP `{file, []}`).
     if recorded_path.as_os_str().is_empty() {
         return "loaded";
     }
-    // Rule 4: look up the current .beam file on the code path.
+    // Rule 5: look up the current .beam file on the code path.
     match path.read_module_bytes(name) {
         None => "removed",
         Some(bytes) => {
@@ -29884,8 +29932,12 @@ mod tests {
         ctx.code_path = Some(std::sync::Arc::clone(&code_path));
 
         // load_binary(factorial, "fact_fake.beam", <bytes>) -> {module, factorial}.
+        // The filename is a *charlist* (a path), so which/1 returns it as a
+        // charlist verbatim. (An atom filename -- the cover tool's
+        // `cover_compiled` -- is covered separately by the dreamvm-sched
+        // `code_load_binary_atom_filename_round_trips_verbatim` integration test.)
         process.x_regs[0] = Term::atom(factorial.clone());
-        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"fact_fake.beam").unwrap());
+        process.x_regs[1] = charlist_from_str("fact_fake.beam");
         process.x_regs[2] = Term::binary(beam_bytes);
         let loaded = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
         assert!(
@@ -29939,6 +29991,85 @@ mod tests {
                     "which/1 must return the recorded load_binary filename"
                 );
             }
+        }
+    }
+
+    // `code:load_binary/3` with an *atom* filename: which/1 + is_loaded/1 must
+    // return the atom verbatim, not a charlist. The `cover` tool loads
+    // instrumented modules via `code:load_binary(Mod, cover_compiled, Bin)`
+    // (`lib/tools/src/cover.erl` `?TAG = cover_compiled`) and then filters its
+    // module set on `code:which(Module) =:= cover_compiled`; coercing the atom to
+    // a string breaks `cover:modules/0` and `cover:is_compiled/1`. OTP records
+    // `File` verbatim in `?moddb` (`code_server.erl:55`).
+    #[test]
+    fn dispatch_code_bif_which_of_atom_filename_returns_atom_verbatim() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        // load_binary(factorial, cover_compiled, <bytes>) -- atom filename.
+        process.x_regs[0] = Term::atom(factorial.clone());
+        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"cover_compiled").unwrap());
+        process.x_regs[2] = Term::binary(beam_bytes);
+        let loaded = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
+        assert!(matches!(loaded, Some(Ok(_))), "load_binary must succeed");
+
+        // which(factorial) must be the atom `cover_compiled`, not a charlist.
+        process.x_regs[0] = Term::atom(factorial.clone());
+        let which = dispatch_code_bif(&mut process, &mut ctx, "which", 1, &bif_resolver);
+        let Some(Ok(term)) = which else {
+            panic!("which/1 must be intercepted, got {which:?}");
+        };
+        match term.into_repr_owned() {
+            ReprOwned::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "cover_compiled",
+                "which/1 must return the atom filename verbatim"
+            ),
+            other => panic!("which/1 must return the atom `cover_compiled`, got {other:?}"),
+        }
+
+        // is_loaded(factorial) must be {file, cover_compiled}.
+        process.x_regs[0] = Term::atom(factorial);
+        let is_loaded = dispatch_code_bif(&mut process, &mut ctx, "is_loaded", 1, &bif_resolver);
+        let Some(Ok(term)) = is_loaded else {
+            panic!("is_loaded/1 must be intercepted, got {is_loaded:?}");
+        };
+        let ReprOwned::Tuple(elems) = term.into_repr_owned() else {
+            panic!("is_loaded/1 must return a tuple");
+        };
+        assert_eq!(elems.len(), 2, "is_loaded tuple is {{file, File}}");
+        match (
+            elems[0].clone().into_repr_owned(),
+            elems[1].clone().into_repr_owned(),
+        ) {
+            (ReprOwned::Atom(file), ReprOwned::Atom(name)) => {
+                assert_eq!(file.atom().as_str(), "file");
+                assert_eq!(
+                    name.atom().as_str(),
+                    "cover_compiled",
+                    "is_loaded must report {{file, cover_compiled}} verbatim"
+                );
+            }
+            other => panic!("is_loaded must be {{file, cover_compiled}} (atoms), got {other:?}"),
         }
     }
 

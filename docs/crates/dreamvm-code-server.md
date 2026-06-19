@@ -134,6 +134,18 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   two-version model. Records the resolved path in `ModuleEntry::source_path`
   for `code:is_loaded/1` path reporting. A miss is `CodeServerError::NoFile`
   (OTP `{error, nofile}`).
+- **Loaded-filename term fidelity** (`ModuleEntry::source_path:
+  Option<LoadedFilename>`): OTP's `loaded_filename()` is `file:filename() |
+  'cover_compiled' | 'preloaded'` and is stored *verbatim* in `?moddb`, so
+  `code:which/1` / `code:is_loaded/1` / `code:all_loaded/0` surface it with its
+  original term type. `LoadedFilename::{Path, Atom}` preserves the charlist-vs-
+  atom distinction; `set_loaded_filename` records an atom filename unchanged.
+  Without this, `code:load_binary(Mod, cover_compiled, Bin)` -- exactly how the
+  `cover` tool loads instrumented modules (`lib/tools/src/cover.erl` `?TAG`) --
+  coerced the atom to a charlist, so `code:which(Mod) =:= cover_compiled`
+  failed and `cover:modules/0` / `cover:is_compiled/1` dropped every compiled
+  module. `code:module_status/1` honours OTP's `cover_compiled` branch
+  (file-on-path => `modified`, else `removed`).
 - **Release-artifact ingestion** (`artifacts.rs`, v0.5 D1, ADR 0010): `.app` /
   `.app.src` via `erly-app-resource`, `sys.config` / `vm.args` via
   `erly-config`. Re-exported as DREAM-side entry points; `vm_args_code_dirs`

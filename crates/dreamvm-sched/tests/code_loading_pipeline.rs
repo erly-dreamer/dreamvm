@@ -352,6 +352,81 @@ fn code_load_binary_loads_module_from_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `code:load_binary/3` with an *atom* `Filename` preserves the atom verbatim.
+///
+/// OTP's `loaded_filename()` type is `file:filename() | 'cover_compiled' |
+/// 'preloaded'` (`lib/kernel/src/code_server.erl:55`). When the filename
+/// argument is an atom (the `cover` tool loads instrumented modules via
+/// `code:load_binary(Mod, cover_compiled, Bin)` -- `lib/tools/src/cover.erl`
+/// `?TAG` = the atom `cover_compiled`), `code:which/1` and `code:is_loaded/1`
+/// must report that *atom* unchanged, NOT a charlist string of its name.
+///
+/// `cover` relies on this exact round-trip: `get_compiled_still_loaded`
+/// (`cover.erl`) filters on `code:which(Module) =:= cover_compiled`. If DREAM
+/// coerces the atom to a string, every cover-compiled module is filtered out of
+/// `cover:modules/0` and `cover:is_compiled/1` returns `false`, breaking the
+/// whole tool. Differential-verified on OTP 29.0.1:
+///   `code:which(M)` => `cover_compiled` (atom)
+///   `code:is_loaded(M)` => `{file, cover_compiled}`
+#[test]
+fn code_load_binary_atom_filename_round_trips_verbatim() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-atom");
+
+    compile(
+        &erlc,
+        &dir,
+        "lba_target",
+        "-module(lba_target).\n\
+         -export([ping/0]).\n\
+         ping() -> pong.\n",
+    );
+
+    let target_bytes = std::fs::read(dir.join("lba_target.beam")).expect("read target .beam");
+    let byte_list: String = target_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+
+    // Load with the *atom* `cover_compiled` as the filename (exactly what the
+    // `cover` tool does), then assert which/is_loaded report the atom verbatim.
+    let caller_src = format!(
+        "-module(lba_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Bytes = <<{byte_list}>>,\n\
+             {{module, lba_target}} =\n\
+                 code:load_binary(lba_target, cover_compiled, Bytes),\n\
+             cover_compiled = code:which(lba_target),\n\
+             {{file, cover_compiled}} = code:is_loaded(lba_target),\n\
+             atom_ok.\n"
+    );
+    compile(&erlc, &dir, "lba_caller", &caller_src);
+
+    let value = drive_caller(&dir, "lba_caller");
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "atom_ok",
+            "code:load_binary/3 with an atom filename must make which/is_loaded \
+             report the atom verbatim (cover relies on this)"
+        ),
+        _ => panic!("expected atom_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `code:load_binary/3`, `code:soft_purge/1`, `erlang:check_old_code/1` lifecycle.
 ///
 /// After `code:load_binary/3` installs a module:
