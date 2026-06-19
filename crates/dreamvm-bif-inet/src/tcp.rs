@@ -58,13 +58,14 @@ use crate::atoms::{
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
+use crate::http_parser::{HttpParsed, HttpUri};
 use crate::resource::{
     FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState, listener_accept,
     listener_close, socket_close, socket_get_keepalive, socket_get_linger, socket_get_nodelay,
     socket_get_recbuf, socket_get_reuseaddr, socket_get_sndbuf, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_recv_framed, socket_send, socket_set_keepalive,
-    socket_set_linger, socket_set_nodelay, socket_set_recbuf, socket_set_reuseaddr,
-    socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
+    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
+    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_recbuf,
+    socket_set_reuseaddr, socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1263,6 +1264,138 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 }
 
 // ---------------------------------------------------------------------------
+// {packet, http | http_bin} term building
+// ---------------------------------------------------------------------------
+//
+// Builds the Erlang tuples a `{packet, http*}` recv returns, matching OTP's
+// `http_*_inetdrv` builders in
+// `erts/emulator/drivers/common/inet_drv.c`. `http` renders string fields as
+// charlists; `http_bin` renders them as binaries (OTP `http_load_string`,
+// `inet_drv.c:2798`).
+
+/// Build an atom term from a byte string.
+fn http_atom(name: &[u8]) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII HTTP atom"))
+}
+
+/// Render a string field as a charlist (`http`) or a binary (`http_bin`),
+/// matching OTP `http_load_string`.
+fn http_string(bytes: &[u8], binary: bool) -> Term {
+    if binary {
+        Term::binary(bytes.to_vec())
+    } else {
+        bytes.iter().rev().fold(Term::nil(), |tail, &b| {
+            Term::cons(Term::int(b as i64), tail)
+        })
+    }
+}
+
+/// Build the request-URI term per OTP `http_load_uri` (`inet_drv.c:2856`).
+fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
+    match uri {
+        HttpUri::Star => http_atom(b"*"),
+        HttpUri::AbsPath(path) => {
+            Term::tuple(vec![http_atom(b"abs_path"), http_string(path, binary)])
+        }
+        HttpUri::AbsoluteUri {
+            https,
+            host,
+            port,
+            path,
+        } => {
+            let scheme = if *https {
+                http_atom(b"https")
+            } else {
+                http_atom(b"http")
+            };
+            // Port 0/None renders as the atom 'undefined' (OTP `am_undefined`).
+            let port_term = match port {
+                Some(p) => Term::int(*p as i64),
+                None => http_atom(b"undefined"),
+            };
+            Term::tuple(vec![
+                http_atom(b"absoluteURI"),
+                scheme,
+                http_string(host, binary),
+                port_term,
+                http_string(path, binary),
+            ])
+        }
+        HttpUri::Scheme { scheme, rest } => Term::tuple(vec![
+            http_atom(b"scheme"),
+            http_string(scheme, binary),
+            http_string(rest, binary),
+        ]),
+        HttpUri::String(s) => http_string(s, binary),
+    }
+}
+
+/// Convert a parsed HTTP line into the Erlang term `gen_tcp:recv` returns
+/// (the inner term that `{ok, _}` wraps). `binary` selects http vs http_bin.
+fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
+    match parsed {
+        HttpParsed::Request {
+            method,
+            uri,
+            version,
+        } => {
+            let meth_term = match method {
+                Ok(name) => http_atom(name.as_bytes()),
+                Err(bytes) => http_string(bytes, binary),
+            };
+            let version_term = Term::tuple(vec![
+                Term::int(version.major as i64),
+                Term::int(version.minor as i64),
+            ]);
+            Term::tuple(vec![
+                http_atom(b"http_request"),
+                meth_term,
+                http_uri_term(uri, binary),
+                version_term,
+            ])
+        }
+        HttpParsed::Response {
+            version,
+            status,
+            phrase,
+        } => {
+            let version_term = Term::tuple(vec![
+                Term::int(version.major as i64),
+                Term::int(version.minor as i64),
+            ]);
+            Term::tuple(vec![
+                http_atom(b"http_response"),
+                version_term,
+                Term::int(*status as i64),
+                http_string(phrase, binary),
+            ])
+        }
+        HttpParsed::Header {
+            field,
+            reserved,
+            value,
+        } => {
+            // {http_header, FieldNum, Field, Reserved, Value}
+            let (field_num, field_term) = match field {
+                Ok((num, atom)) => (*num as i64, http_atom(atom.as_bytes())),
+                Err(name) => (0, http_string(name, binary)),
+            };
+            Term::tuple(vec![
+                http_atom(b"http_header"),
+                Term::int(field_num),
+                field_term,
+                http_string(reserved, binary),
+                http_string(value, binary),
+            ])
+        }
+        HttpParsed::Eoh => http_atom(b"http_eoh"),
+        HttpParsed::Error(line) => {
+            Term::tuple(vec![http_atom(b"http_error"), http_string(line, binary)])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // gen_tcp:recv/2,3
 // ---------------------------------------------------------------------------
 
@@ -1310,6 +1443,13 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
     // peer sends data instead of wedging the scheduler thread.
     trap_io(async move {
+        // {packet, http*} returns a parsed tuple, not raw bytes.
+        if let Some(FrameMode::Http { binary }) = frame_mode {
+            return match socket_recv_http(&inner_arc).await {
+                Ok(parsed) => ok_tuple(http_parsed_to_term(&parsed, binary)),
+                Err(e) => error_tuple(io_error_term(&e)),
+            };
+        }
         let result = match frame_mode {
             Some(fm) => socket_recv_framed(&inner_arc, fm).await,
             None => socket_recv(&inner_arc, length).await,
@@ -1362,12 +1502,17 @@ pub fn bif_recv_3(
         return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
     }
 
-    // K1: trap (timeout applied inside the driver future).
+    // K1: trap (timeout applied inside the driver future). The recv future
+    // yields the inner `{ok, _}` payload term: a binary for raw / length-prefix
+    // / line modes, or a parsed `http_*` tuple for `{packet, http*}`.
     trap_io(async move {
         let recv = async {
             match frame_mode {
-                Some(fm) => socket_recv_framed(&inner_arc, fm).await,
-                None => socket_recv(&inner_arc, length).await,
+                Some(FrameMode::Http { binary }) => socket_recv_http(&inner_arc)
+                    .await
+                    .map(|parsed| http_parsed_to_term(&parsed, binary)),
+                Some(fm) => socket_recv_framed(&inner_arc, fm).await.map(Term::binary),
+                None => socket_recv(&inner_arc, length).await.map(Term::binary),
             }
         };
         let result = match timeout_ms {
@@ -1381,7 +1526,7 @@ pub fn bif_recv_3(
             }
         };
         match result {
-            Ok(data) => ok_tuple(Term::binary(data)),
+            Ok(payload) => ok_tuple(payload),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
@@ -3606,6 +3751,350 @@ mod tests {
         let r = t_recv_3(server.clone(), int(0), int(1000)).expect("recv must not raise");
         assert_eq!(expect_error_atom(r), "closed");
 
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // {packet, http | http_bin} -- differential against OTP 29.0.1
+    //
+    // The expected tuples below were captured from a live OTP loopback
+    // gen_tcp pair in {packet, http} / {packet, http_bin} mode (see the
+    // module-level HTTP parser doc). Each `recv` returns ONE parsed line.
+    // -----------------------------------------------------------------------
+
+    /// Extract the inner term from a `{ok, Inner}` recv result.
+    fn expect_ok_inner(t: Term) -> Term {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 && is_ok_atom(&elems[0]) => elems[1].clone(),
+            _ => panic!("expected {{ok, _}}, got {t:?}"),
+        }
+    }
+
+    /// Decode a charlist Term to bytes (for `{packet, http}` string fields).
+    fn charlist_bytes(t: &Term) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            // Re-bind the next term outside the borrow of `cur.view()`.
+            let next = match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, tail) => {
+                    match h.view() {
+                        ReprView::Int(n) => out.push(n as u8),
+                        other => panic!("charlist element not an int: {other:?}"),
+                    }
+                    tail.clone()
+                }
+                other => panic!("not a proper charlist: {other:?}"),
+            };
+            cur = next;
+        }
+        out
+    }
+
+    /// Assert a string-field term equals `expected`, decoding charlist (http)
+    /// or binary (http_bin) per `binary`.
+    fn assert_http_string(t: &Term, expected: &[u8], binary: bool) {
+        if binary {
+            match t.view() {
+                ReprView::Binary(b) => assert_eq!(b.to_vec(), expected, "binary string mismatch"),
+                other => panic!("expected binary string, got {other:?}"),
+            }
+        } else {
+            assert_eq!(charlist_bytes(t), expected, "charlist string mismatch");
+        }
+    }
+
+    fn tuple_elems(t: &Term) -> Vec<Term> {
+        match t.view() {
+            ReprView::Tuple(elems) => elems.to_vec(),
+            other => panic!("expected tuple, got {other:?}"),
+        }
+    }
+
+    fn atom_name(t: &Term) -> String {
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            other => panic!("expected atom, got {other:?}"),
+        }
+    }
+
+    fn int_val(t: &Term) -> i64 {
+        match t.view() {
+            ReprView::Int(n) => n,
+            other => panic!("expected int, got {other:?}"),
+        }
+    }
+
+    /// Drive a full request through one mode and assert the exact OTP tuples.
+    fn http_request_sequence(binary: bool) {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        let mode = if binary { "http_bin" } else { "http" };
+        set_packet(&server, atom_term(mode));
+
+        // The exact request from the OTP capture.
+        let req = b"GET /path/to?q=1 HTTP/1.1\r\n\
+                    Host: example.com\r\n\
+                    Content-Length: 5\r\n\
+                    X-Custom-Thing: hi there\r\n\
+                    User-Agent: curl/8.0\r\n\r\nhello";
+        t_send_2(client.clone(), binary_term(req)).expect("send must not raise");
+
+        // Line 1: {http_request, 'GET', {abs_path, "/path/to?q=1"}, {1,1}}
+        let req_line = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        let e = tuple_elems(&req_line);
+        assert_eq!(e.len(), 4);
+        assert_eq!(atom_name(&e[0]), "http_request");
+        assert_eq!(atom_name(&e[1]), "GET");
+        let uri = tuple_elems(&e[2]);
+        assert_eq!(atom_name(&uri[0]), "abs_path");
+        assert_http_string(&uri[1], b"/path/to?q=1", binary);
+        let ver = tuple_elems(&e[3]);
+        assert_eq!(int_val(&ver[0]), 1);
+        assert_eq!(int_val(&ver[1]), 1);
+
+        // Headers, in order, with the OTP FieldNum + original-case Reserved.
+        let expected_headers: &[(i64, &str, &[u8], &[u8])] = &[
+            (14, "Host", b"Host", b"example.com"),
+            (38, "Content-Length", b"Content-Length", b"5"),
+            // Unknown header: FieldNum 0, Field is a STRING.
+            (0, "", b"X-Custom-Thing", b"hi there"),
+            (24, "User-Agent", b"User-Agent", b"curl/8.0"),
+        ];
+        for (num, field_atom, reserved, value) in expected_headers {
+            let h = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let he = tuple_elems(&h);
+            assert_eq!(he.len(), 5, "http_header is a 5-tuple");
+            assert_eq!(atom_name(&he[0]), "http_header");
+            assert_eq!(int_val(&he[1]), *num, "FieldNum mismatch for {reserved:?}");
+            if *num == 0 {
+                // Unknown header: Field is a string equal to the canonical name.
+                assert_http_string(&he[2], reserved, binary);
+            } else {
+                assert_eq!(atom_name(&he[2]), *field_atom, "Field atom mismatch");
+            }
+            assert_http_string(&he[3], reserved, binary); // Reserved = original case.
+            assert_http_string(&he[4], value, binary);
+        }
+
+        // End of headers.
+        let eoh = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        assert_eq!(atom_name(&eoh), "http_eoh");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    fn binary_term(b: &[u8]) -> Term {
+        Term::binary(b.to_vec())
+    }
+
+    /// `{packet, http}` parses a full request into charlist-string tuples
+    /// matching OTP 29.0.1 exactly (request line, headers, http_eoh).
+    #[test]
+    fn recv_packet_http_request_charlists() {
+        http_request_sequence(false);
+    }
+
+    /// `{packet, http_bin}` is identical except string fields are binaries.
+    #[test]
+    fn recv_packet_http_bin_request_binaries() {
+        http_request_sequence(true);
+    }
+
+    /// A status line parses to `{http_response, {Maj,Min}, Code, Phrase}`.
+    /// OTP capture: `{http_response,{1,1},404,"Not Found"}`.
+    #[test]
+    fn recv_packet_http_response_line() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("http"));
+
+        t_send_2(
+            client.clone(),
+            binary(b"HTTP/1.1 404 Not Found\r\nServer: cowboy\r\n\r\n"),
+        )
+        .expect("send must not raise");
+
+        let resp = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        let e = tuple_elems(&resp);
+        assert_eq!(e.len(), 4);
+        assert_eq!(atom_name(&e[0]), "http_response");
+        let ver = tuple_elems(&e[1]);
+        assert_eq!(int_val(&ver[0]), 1);
+        assert_eq!(int_val(&ver[1]), 1);
+        assert_eq!(int_val(&e[2]), 404);
+        assert_http_string(&e[3], b"Not Found", false);
+
+        // Then a known header, then eoh.
+        let h = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        let he = tuple_elems(&h);
+        assert_eq!(int_val(&he[1]), 30); // Server = FieldNum 30.
+        assert_eq!(atom_name(&he[2]), "Server");
+        let eoh = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        assert_eq!(atom_name(&eoh), "http_eoh");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// The full URI vocabulary, matching the OTP capture exactly. Each form is
+    /// a fresh connection so the parser starts in the start-line state.
+    #[test]
+    fn recv_packet_http_uri_forms() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // '*' -> the atom '*'.
+        {
+            let (server, client, listener) = connected_pair();
+            set_packet(&server, atom_term("http"));
+            t_send_2(client.clone(), binary(b"OPTIONS * HTTP/1.0\r\n")).expect("send");
+            let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let e = tuple_elems(&r);
+            assert_eq!(atom_name(&e[1]), "OPTIONS");
+            assert_eq!(atom_name(&e[2]), "*");
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(listener);
+        }
+
+        // absoluteURI with port -> {absoluteURI, http, "host.com", 8080, "/p"}.
+        {
+            let (server, client, listener) = connected_pair();
+            set_packet(&server, atom_term("http"));
+            t_send_2(
+                client.clone(),
+                binary(b"OPTIONS http://host.com:8080/p HTTP/1.0\r\n"),
+            )
+            .expect("send");
+            let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let uri = tuple_elems(&tuple_elems(&r)[2]);
+            assert_eq!(uri.len(), 5);
+            assert_eq!(atom_name(&uri[0]), "absoluteURI");
+            assert_eq!(atom_name(&uri[1]), "http");
+            assert_http_string(&uri[2], b"host.com", false);
+            assert_eq!(int_val(&uri[3]), 8080);
+            assert_http_string(&uri[4], b"/p", false);
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(listener);
+        }
+
+        // absoluteURI without port -> Port is the atom 'undefined'.
+        {
+            let (server, client, listener) = connected_pair();
+            set_packet(&server, atom_term("http"));
+            t_send_2(
+                client.clone(),
+                binary(b"OPTIONS http://host.com/p HTTP/1.0\r\n"),
+            )
+            .expect("send");
+            let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let uri = tuple_elems(&tuple_elems(&r)[2]);
+            assert_eq!(atom_name(&uri[3]), "undefined");
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(listener);
+        }
+
+        // scheme form -> {scheme, "ftp", "foo"}.
+        {
+            let (server, client, listener) = connected_pair();
+            set_packet(&server, atom_term("http"));
+            t_send_2(client.clone(), binary(b"OPTIONS ftp:foo HTTP/1.0\r\n")).expect("send");
+            let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let uri = tuple_elems(&tuple_elems(&r)[2]);
+            assert_eq!(atom_name(&uri[0]), "scheme");
+            assert_http_string(&uri[1], b"ftp", false);
+            assert_http_string(&uri[2], b"foo", false);
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(listener);
+        }
+
+        // bare string -> "weirdnoslash" (no wrapping tuple).
+        {
+            let (server, client, listener) = connected_pair();
+            set_packet(&server, atom_term("http"));
+            t_send_2(client.clone(), binary(b"OPTIONS weirdnoslash HTTP/1.0\r\n")).expect("send");
+            let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+            let uri = &tuple_elems(&r)[2];
+            assert_http_string(uri, b"weirdnoslash", false);
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(listener);
+        }
+    }
+
+    /// A malformed start-line yields `{http_error, Line}` with the ORIGINAL
+    /// line bytes including the trailing CRLF (OTP capture:
+    /// `{http_error,"this is not valid\r\n"}`).
+    #[test]
+    fn recv_packet_http_error_line() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("http"));
+
+        t_send_2(client.clone(), binary(b"this is not valid\r\n")).expect("send");
+        let r = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        let e = tuple_elems(&r);
+        assert_eq!(atom_name(&e[0]), "http_error");
+        // Original line WITH CRLF.
+        assert_http_string(&e[1], b"this is not valid\r\n", false);
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// After `http_eoh`, the parser resets to the start-line state: the next
+    /// `recv` parses a fresh request line (NOT raw body bytes). Verified
+    /// against OTP 29.0.1.
+    #[test]
+    fn recv_packet_http_eoh_resets_to_start_line() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("http"));
+
+        t_send_2(client.clone(), binary(b"POST / HTTP/1.1\r\n\r\n")).expect("send");
+        let _req = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        let eoh = expect_ok_inner(t_recv_2(server.clone(), int(0)).expect("recv"));
+        assert_eq!(atom_name(&eoh), "http_eoh");
+
+        // A fresh request line is parsed again (state reset to start-line).
+        t_send_2(client.clone(), binary(b"GET /next HTTP/1.0\r\n")).expect("send");
+        let next = expect_ok_inner(t_recv_3(server.clone(), int(0), int(1000)).expect("recv"));
+        let e = tuple_elems(&next);
+        assert_eq!(atom_name(&e[0]), "http_request");
+        assert_eq!(atom_name(&e[1]), "GET");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// A positive `recv` length is rejected in http mode too (`{error, einval}`),
+    /// matching the framed-mode contract OTP enforces.
+    #[test]
+    fn recv_packet_http_positive_length_is_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_packet(&server, atom_term("http"));
+
+        let r = t_recv_2(server.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "einval");
+
+        let _ = bif_close_1_inner(client);
         let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(listener);
     }

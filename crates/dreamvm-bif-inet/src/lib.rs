@@ -70,6 +70,7 @@
 mod address;
 mod atoms;
 mod dispatch;
+mod http_parser;
 mod resource;
 mod tcp;
 mod trap;

@@ -134,16 +134,14 @@ interp oracle fixture. OTP source: `lib/kernel/src/inet_parse.erl`.
   an interface index (not available from the 2-tuple address form OTP uses).
   Returns `{error, einval}` on IPv6 membership attempts.
 
-- **`{packet, http | http_bin | asn1 | cdr | sunrm | fcgi | tpkt}` framing**:
-  the named HTTP / wire-protocol packet modes are stored and round-tripped by
+- **`{packet, asn1 | cdr | sunrm | fcgi | tpkt}` framing**:
+  these named wire-protocol packet modes are stored and round-tripped by
   `getopts` but not yet framed on the read path -- `recv` hands back raw bytes
-  for these, where OTP would return parsed `{http_request, ...}` /
-  `{http_header, ...}` / `http_eoh` tuples (or the protocol-specific frame).
-  `{packet, line}` and `{packet, 1 | 2 | 4}` (length-prefix) **are** framed; see
-  the resolved-gaps entry below. The HTTP grammar is a larger, self-contained
-  follow-on (it needs the full `tcp_parse_http`/`http_bin` token machine);
-  promote when a consumer (inets `httpd`, raw-`gen_tcp` HTTP servers) needs it.
-  Active-mode `{active, _}` delivery is also still raw for all packet modes.
+  for these, where OTP would return the protocol-specific frame. `{packet, line}`,
+  `{packet, 1 | 2 | 4}` (length-prefix), and `{packet, http | http_bin}` **are**
+  framed on the passive `recv` path; see the resolved-gaps entries below. Promote
+  the remaining modes when a consumer needs them. Active-mode `{active, _}`
+  delivery is still raw for all packet modes.
 
 ### Resolved gaps (v0.6 agent session)
 
@@ -156,8 +154,29 @@ interp oracle fixture. OTP source: `lib/kernel/src/inet_parse.erl`.
   big-endian length prefix and returns the payload. A positive `recv` length in a
   framed mode returns `{error, einval}` (OTP `prim_inet:recv0`); a partial frame
   left when the peer closes is discarded with `{error, closed}`. Differential
-  against OTP 29.0.1 loopback. The `{packet, http*}` grammar remains a gap (see
-  above).
+  against OTP 29.0.1 loopback.
+
+- **`{packet, http | http_bin}` passive-recv framing** -- CLOSED. The HTTP
+  token modes now parse ONE HTTP line per `recv` and return the OTP-shaped
+  tuple instead of raw bytes: a request line -> `{http_request, Method, Uri,
+  Version}` (Method an atom for a known method, a string otherwise; Uri one of
+  `{abs_path,_}` / `{absoluteURI,Scheme,Host,Port,Path}` / `'*'` / `{scheme,_,_}`
+  / a bare string); a status line -> `{http_response, Version, Status, Phrase}`;
+  a header -> `{http_header, FieldNum, Field, Reserved, Value}` (Field a
+  known-header atom with its 1-based bit14 `FieldNum`, or a string with
+  `FieldNum 0`; Reserved the original-case name); the blank line -> `http_eoh`;
+  a malformed line -> `{http_error, Line}` (original bytes incl. CRLF). `http`
+  renders string fields as charlists, `http_bin` as binaries. The known-method
+  and known-header atom tables are ported verbatim from OTP's
+  `packet_parser.c` (`http_meth_strings[]` / `http_hdr_strings[]`); the parser
+  lives in `http_parser.rs` and the per-socket parse state in
+  `SocketInner::http_state` (mirroring OTP's `statep`). `http_eoh` resets the
+  state to start-line -- there is NO implicit switch to raw, matching OTP 29.0.1
+  (a consumer reads the body by setting `{packet, raw}` itself). A positive
+  `recv` length is rejected with `{error, einval}` like the other framed modes.
+  Differential against OTP 29.0.1 loopback (request line, all five URI forms,
+  status line, known/unknown headers, http_eoh, http_error). Still raw on the
+  active-mode delivery path.
 
 - **`multicast_if` (`IP_MULTICAST_IF`)** -- CLOSED. Implemented via
   `socket2::SockRef::set_multicast_if_v4` in `apply_udp_setopts_opt`. IPv4

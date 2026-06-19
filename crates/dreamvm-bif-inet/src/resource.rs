@@ -318,6 +318,16 @@ pub(crate) struct SocketInner {
     /// (`erts/emulator/drivers/common/inet_drv.c`), consulted by
     /// `tcp_remain`/`tcp_deliver` to split framed packets.
     pub(crate) recv_buf: Arc<TokioMutex<Vec<u8>>>,
+    /// HTTP parse state for `{packet, http | http_bin}` mode: `0` => expect a
+    /// start-line (request/status line), `1` => expect a header line. Mirrors
+    /// OTP's per-descriptor `statep` consulted by `packet_parse_http`
+    /// (`erts/emulator/beam/packet_parser.c`). Reset to `0` at end-of-headers.
+    ///
+    /// Carried as an `Arc<AtomicU8>` inside `SocketInner` (rather than a field
+    /// on `SocketState`) because `socket_recv_http` drives the parse from a
+    /// `SocketInner` clone outside the `Resource::with_value` boundary and must
+    /// read-modify-write the state across recv calls.
+    pub(crate) http_state: Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// Packet-framing mode for the `packet` inet option.
@@ -500,6 +510,8 @@ impl SocketState {
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
                 exit_on_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
+                // Start expecting a start-line (OTP statep == 0).
+                http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -863,25 +875,52 @@ pub(crate) enum FrameMode {
     /// `{packet, 1 | 2 | 4}` -- an N-byte big-endian length prefix; the prefix
     /// is stripped and the payload returned. `TCP_PB_1`/`TCP_PB_2`/`TCP_PB_4`.
     LenPrefix(u8),
+    /// `{packet, http | http_bin}` -- one HTTP line per recv, parsed into a
+    /// `{http_request | http_response | http_header | http_eoh | http_error}`
+    /// structure via [`crate::http_parser`]. `binary` is `true` for `http_bin`
+    /// (strings rendered as binaries) and `false` for `http` (charlists).
+    /// `TCP_PB_HTTP` / `TCP_PB_HTTP_BIN`.
+    Http { binary: bool },
 }
 
 impl FrameMode {
     /// Map a stored [`PacketMode`] to a framed-recv mode, or `None` for raw
     /// (`{packet, 0 | raw}`), which uses the plain [`socket_recv`] path.
     ///
-    /// Only the modes DREAM frames on the read path are returned. Other named
-    /// modes (`http`, `http_bin`, `asn1`, ...) are not yet honoured and fall
-    /// through to `None` (raw passthrough), the pre-existing behaviour.
+    /// Only the modes DREAM frames on the read path are returned. The remaining
+    /// named modes (`asn1`, `cdr`, ...) are not yet honoured and fall through to
+    /// `None` (raw passthrough), the pre-existing behaviour.
+    ///
+    /// `http`/`httph` map to `Http { binary: false }` and `http_bin`/`httph_bin`
+    /// to `Http { binary: true }`. OTP exposes only `http` and `http_bin` as the
+    /// user-set option (the `httph*` variants are internal driver states), but
+    /// `prim_inet` accepts them as aliases, so we map them too.
     pub(crate) fn from_packet_mode(mode: &PacketMode) -> Option<FrameMode> {
         match mode {
             PacketMode::Size(0) => None,
             PacketMode::Size(n @ (1 | 2 | 4)) => Some(FrameMode::LenPrefix(*n)),
             PacketMode::Size(_) => None,
             PacketMode::Named(s) if s == "line" => Some(FrameMode::Line),
+            PacketMode::Named(s) if s == "http" || s == "httph" => {
+                Some(FrameMode::Http { binary: false })
+            }
+            PacketMode::Named(s) if s == "http_bin" || s == "httph_bin" => {
+                Some(FrameMode::Http { binary: true })
+            }
             PacketMode::Named(s) if s == "raw" => None,
             PacketMode::Named(_) => None,
         }
     }
+}
+
+/// Split one line (up to and including the first `\n`) out of `buf`, leaving
+/// the remainder in place. `None` if no `\n` is present yet. Shared by
+/// `{packet, line}` and the `{packet, http*}` line tokeniser; the HTTP parser
+/// strips the trailing CRLF itself.
+fn try_extract_line(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let pos = buf.iter().position(|&b| b == b'\n')?;
+    // Include the delimiter, matching OTP's TCP_PB_LINE.
+    Some(buf.drain(..=pos).collect())
 }
 
 /// Try to split one complete frame out of `buf`, returning it and leaving the
@@ -889,12 +928,7 @@ impl FrameMode {
 /// and more bytes must be read from the socket.
 fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode) -> Option<Vec<u8>> {
     match mode {
-        FrameMode::Line => {
-            let pos = buf.iter().position(|&b| b == b'\n')?;
-            // Include the delimiter, matching OTP's TCP_PB_LINE.
-            let frame: Vec<u8> = buf.drain(..=pos).collect();
-            Some(frame)
-        }
+        FrameMode::Line | FrameMode::Http { .. } => try_extract_line(buf),
         FrameMode::LenPrefix(n) => {
             let n = *n as usize;
             if buf.len() < n {
@@ -971,6 +1005,75 @@ pub async fn socket_recv_framed(
             return Ok(frame);
         }
     }
+}
+
+/// Receive and parse one HTTP line under `{packet, http | http_bin}`.
+///
+/// Reads one line from the per-socket leftover buffer (refilling from the
+/// socket as needed), then parses it with [`crate::http_parser::parse_line`]
+/// against the per-socket HTTP state ([`SocketInner::http_state`]). The state
+/// advances start-line -> header and resets to start-line at end-of-headers,
+/// mirroring OTP's `statep`. On a malformed line the parser yields an
+/// `HttpParsed::Error` (the `{http_error, Line}` shape) -- this is a normal
+/// successful `recv` result, NOT an `Err`.
+///
+/// EOF with no complete line buffered returns `UnexpectedEof` (=> `{error,
+/// closed}`), matching the framed-recv EOF contract.
+///
+/// OTP: `packet_parse_http` (`erts/emulator/beam/packet_parser.c`) driven by
+/// `tcp_deliver` for a `{packet, http*}` descriptor.
+pub(crate) async fn socket_recv_http(
+    inner: &SocketInner,
+) -> Result<crate::http_parser::HttpParsed, std::io::Error> {
+    use crate::http_parser::{HttpState, parse_line};
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+
+    let mut leftover = inner.recv_buf.lock().await;
+
+    // Resolve one complete line, reading more bytes only if needed.
+    let line = if let Some(l) = try_extract_line(&mut leftover) {
+        l
+    } else {
+        let mut rh = inner.read_half.lock().await;
+        let s = match &mut *rh {
+            Some(s) => s,
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "socket is closed",
+                ));
+            }
+        };
+        let mut chunk = vec![0u8; 4096];
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                // Peer closed mid-line: discard the partial, return closed.
+                leftover.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ));
+            }
+            leftover.extend_from_slice(&chunk[..n]);
+            if let Some(l) = try_extract_line(&mut leftover) {
+                break l;
+            }
+        }
+    };
+
+    let state = match inner.http_state.load(Ordering::Relaxed) {
+        0 => HttpState::StartLine,
+        _ => HttpState::Header,
+    };
+    let (parsed, next) = parse_line(&line, state);
+    let next_byte = match next {
+        HttpState::StartLine => 0,
+        HttpState::Header => 1,
+    };
+    inner.http_state.store(next_byte, Ordering::Relaxed);
+    Ok(parsed)
 }
 
 /// Close a socket synchronously via a cloned `SocketInner` handle.
@@ -1170,7 +1273,8 @@ mod tests {
     fn from_packet_mode_maps_only_framed_modes() {
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(0)).is_none());
         assert!(FrameMode::from_packet_mode(&PacketMode::Named("raw".into())).is_none());
-        assert!(FrameMode::from_packet_mode(&PacketMode::Named("http".into())).is_none());
+        // asn1 / cdr remain unframed (raw passthrough).
+        assert!(FrameMode::from_packet_mode(&PacketMode::Named("asn1".into())).is_none());
         // Unsupported prefix widths (e.g. 3) are not framed.
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(3)).is_none());
         assert!(matches!(
@@ -1180,6 +1284,15 @@ mod tests {
         assert!(matches!(
             FrameMode::from_packet_mode(&PacketMode::Size(2)),
             Some(FrameMode::LenPrefix(2))
+        ));
+        // http / http_bin map to the HTTP framer with the right binary flag.
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("http".into())),
+            Some(FrameMode::Http { binary: false })
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("http_bin".into())),
+            Some(FrameMode::Http { binary: true })
         ));
     }
 }
