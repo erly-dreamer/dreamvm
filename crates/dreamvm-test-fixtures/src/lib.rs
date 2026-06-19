@@ -1026,6 +1026,32 @@ static R3_RELUP_SERVER_V2_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_ser
 static R3_RELUP_SUP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_sup.beam");
 static R3_RELUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_app.beam");
 
+/// systools:make_script BUILD-side driver: runs `systools:make_script/2` over a
+/// `.rel` file and returns the generated `.script` term + `.boot` bytes for a
+/// byte-differential against C BEAM. Source: sources/systools_make_script_driver.erl.
+static SYSTOOLS_MAKE_SCRIPT_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/systools_make_script_driver.beam");
+
+/// systools:make_relup BUILD-side driver: runs `systools:make_relup/4` over two
+/// `.rel` files + appups and returns the generated relup term for a
+/// byte-differential against C BEAM. Source: sources/systools_make_relup_driver.erl.
+static SYSTOOLS_MAKE_RELUP_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/systools_make_relup_driver.beam");
+
+/// v1 module for the make_relup probe (`-vsn("1")`). The relapp the relup
+/// upgrades. Source: sources/systools_relup_mod.erl.
+static SYSTOOLS_RELUP_MOD_BEAM: &[u8] = include_bytes!("../fixtures/systools_relup_mod.beam");
+
+/// v2 counterpart of `systools_relup_mod` (same module name, `-vsn("2")`).
+/// Compiled to a distinct stem so both versions commit; the probe writes its
+/// bytes as the relapp-2 `systools_relup_mod.beam`. Source:
+/// sources/systools_relup_mod_v2.erl.
+static SYSTOOLS_RELUP_MOD_V2_BEAM: &[u8] = include_bytes!("../fixtures/systools_relup_mod_v2.beam");
+
+/// Second module for the make_relup probe's richer appup: ADDED in the v2
+/// upgrade + DELETED in the downgrade. Source: sources/systools_relup_extra.erl.
+static SYSTOOLS_RELUP_EXTRA_BEAM: &[u8] = include_bytes!("../fixtures/systools_relup_extra.beam");
+
 // ---------------------------------------------------------------------------
 // R5 distributed-application placement fixtures (release-handling design doc,
 // R5a). A minimal `{distributed, ...}` application + a driver that proves
@@ -1354,6 +1380,12 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "r3_relup_server_v2" => R3_RELUP_SERVER_V2_BEAM,
         "r3_relup_sup" => R3_RELUP_SUP_BEAM,
         "r3_relup_app" => R3_RELUP_APP_BEAM,
+        // systools BUILD-side (make_script / make_relup) drivers + relup app.
+        "systools_make_script_driver" => SYSTOOLS_MAKE_SCRIPT_DRIVER_BEAM,
+        "systools_make_relup_driver" => SYSTOOLS_MAKE_RELUP_DRIVER_BEAM,
+        "systools_relup_mod" => SYSTOOLS_RELUP_MOD_BEAM,
+        "systools_relup_mod_v2" => SYSTOOLS_RELUP_MOD_V2_BEAM,
+        "systools_relup_extra" => SYSTOOLS_RELUP_EXTRA_BEAM,
         // R5a distributed-application placement fixtures.
         "r5_dist_app" => R5_DIST_APP_BEAM,
         "r5_dist_app_sup" => R5_DIST_APP_SUP_BEAM,
@@ -1745,6 +1777,15 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "system_monitor_long_gc",
         "system_monitor_long_message_queue",
         "system_monitor_long_schedule",
+        "systools_make_relup_driver",
+        "systools_make_script_driver",
+        "systools_relup_extra",
+        "systools_relup_mod",
+        // systools_relup_mod_v2 is intentionally absent from list_fixtures():
+        // it shares the module name `systools_relup_mod` with the v1 fixture
+        // (same reason as r3_relup_server_v2), so listing it would make the
+        // loader registry-determinism test see two fixtures for one module.
+        // Access its bytes via fixture_bytes("systools_relup_mod_v2").
         "tcp_active_controlling_process_probe",
         "tcp_active_once_probe",
         "tcp_active_wait_infinity_probe",
