@@ -1,9 +1,16 @@
 //! `zlib:*` BIF surface.
 //!
 //! OTP's `zlib` module is backed by a C NIF (`erts/preloaded/src/zlib.erl` +
-//! native NIF). DREAM reimplements the surface using the `flate2` crate with
-//! the `zlib-rs` feature (pure-Rust zlib backend) so that preset-dictionary
-//! APIs are available without a C toolchain dependency.
+//! native NIF) that links the canonical zlib C library. DREAM reimplements the
+//! surface using the `flate2` crate with the `zlib` feature -- the same
+//! canonical zlib via `libz-sys`. The backend choice is load-bearing for
+//! BEAM-compat: deflate output is not byte-deterministic across
+//! implementations, and the pure-Rust `zlib-rs` / `miniz_oxide` backends
+//! diverge from OTP's output on larger inputs. Compressed output (`compress`,
+//! `gzip`, `zip`, and the `term_to_binary [compressed]` / `beam_lib:strip/1`
+//! consumers) must be byte-identical to C BEAM, so DREAM links the same zlib
+//! OTP does. See the workspace `Cargo.toml` flate2 note and the
+//! `zlib_oracle_compression_output_is_byte_exact_with_otp` differential test.
 //!
 //! ## Scope
 //!

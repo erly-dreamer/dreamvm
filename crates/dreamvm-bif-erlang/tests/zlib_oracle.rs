@@ -119,6 +119,74 @@ fn load_oracle() -> ZlibOracleFile {
 }
 
 // ---------------------------------------------------------------------------
+// Byte-exact compression output (the BEAM-compat assertion)
+// ---------------------------------------------------------------------------
+
+/// DREAM's `compress`/`gzip`/`zip` output must be byte-for-byte identical to
+/// OTP's committed `compressed_hex`. The round-trip and cross-compat tests
+/// below only prove DREAM produces *a* valid stream and can decode OTP's; they
+/// never assert DREAM's own bytes match OTP. Tooling that compares or stores
+/// compressed artifacts (`beam_lib:strip/1` writes a gzip-wrapped beam; release
+/// tarballs; reproducible builds) depends on byte-identity with C BEAM, so the
+/// deflate output is a hard BEAM-compat surface, not "close enough".
+///
+/// This catches a deflate backend that diverges from OTP's linked zlib. Such a
+/// backend matches on small inputs but diverges once deflate's match-finding
+/// has enough data to choose differently -- which is exactly why the oracle
+/// carries the 2000-byte `*_large_2000` entries.
+#[test]
+fn zlib_oracle_compression_output_is_byte_exact_with_otp() {
+    let oracle = load_oracle();
+    let bif_table = BifTable::new();
+
+    let mut count = 0usize;
+    for entry in oracle
+        .entries
+        .iter()
+        .filter(|e| matches!(e.function.as_str(), "compress" | "gzip" | "zip"))
+    {
+        count += 1;
+        let input_bytes = from_hex(&entry.input_hex);
+        let otp_compressed = from_hex(&entry.compressed_hex);
+
+        let bif_ref = bif_table
+            .lookup("zlib", &entry.function, 1)
+            .unwrap_or_else(|| panic!("zlib:{}/1 must be in BifTable", entry.function));
+        let produced =
+            unwrap_bif_return(bif_table.dispatch(bif_ref, &[binary_term(input_bytes.clone())]));
+
+        match produced.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b,
+                otp_compressed,
+                "entry {:?}: DREAM zlib:{}/1 output diverges from OTP byte-for-byte.\n  \
+                 input  ({} bytes): {}\n  \
+                 DREAM  ({} bytes): {}\n  \
+                 OTP    ({} bytes): {}",
+                entry.name,
+                entry.function,
+                input_bytes.len(),
+                hex_encode(&input_bytes),
+                b.len(),
+                hex_encode(b),
+                otp_compressed.len(),
+                hex_encode(&otp_compressed),
+            ),
+            other => panic!(
+                "entry {:?}: zlib:{}/1 returned non-binary: {other:?}",
+                entry.name, entry.function
+            ),
+        }
+    }
+
+    assert!(count > 0, "no compress/gzip/zip entries found in oracle");
+    eprintln!(
+        "zlib_oracle_compression_output_is_byte_exact_with_otp: \
+         {count} entries byte-matched OTP"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Oracle file sanity
 // ---------------------------------------------------------------------------
 

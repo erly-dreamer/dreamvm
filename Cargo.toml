@@ -329,13 +329,22 @@ cranelift-native = "0.131"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
-# zlib compression for `term_to_binary/2 [compressed]`. Matches OTP's
-# COMPRESSED_EXT (131 prefix -> zlib deflate wrapper -> raw ETF bytes).
-# zlib-rs: pure-Rust zlib backend that unlocks `Compress::set_dictionary` /
-# `Decompress::set_dictionary` (used by zlib:deflateSetDictionary/2 and
-# zlib:inflateSetDictionary/2 BIFs). Default miniz_oxide backend does not
-# expose the preset-dictionary API.
-flate2 = { version = "1", features = ["zlib-rs"] }
+# zlib compression for `term_to_binary/2 [compressed]` and the `zlib:*` BIF
+# surface. Matches OTP's COMPRESSED_EXT (131 prefix -> zlib deflate wrapper ->
+# raw ETF bytes).
+#
+# Backend = `zlib` (the canonical zlib C library via libz-sys), NOT the
+# pure-Rust `zlib-rs` / `miniz_oxide` backends. OTP links the same canonical
+# zlib, so its deflate match-finding produces a specific byte stream. zlib-rs
+# (zlib-ng-compatible) matches on small inputs but diverges on larger data,
+# making DREAM's `zlib:compress/gzip/zip` -- and therefore `beam_lib:strip/1`'s
+# gzip-wrapped output and `term_to_binary [compressed]` -- byte-differ from
+# C BEAM. BEAM-compat requires byte-identity here, so DREAM links the same
+# zlib OTP does. Both backends expose `Compress::set_dictionary` /
+# `Decompress::set_dictionary` for the `zlib:deflateSetDictionary/2` /
+# `zlib:inflateSetDictionary/2` BIFs. Guarded by the
+# `zlib_oracle_compression_output_is_byte_exact_with_otp` differential test.
+flate2 = { version = "1", features = ["zlib"], default-features = false }
 # Persistent HAMT-backed HashMap for large maps (>32 entries, Repr::HamtMap).
 # `imbl` is the actively maintained fork of the archived `im` 15.x crate;
 # the public API is identical (same HashMap, same insert/get/contains_key/iter
