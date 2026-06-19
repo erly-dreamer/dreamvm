@@ -214,9 +214,11 @@ fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
         use rand::rngs::OsRng;
         SecretKey::random(&mut OsRng)
     } else {
+        // OTP accepts a key_integer() of any width and left-pads/reduces to the
+        // 32-byte field order (e.g. OpenSSH zero-pads the stored scalar).
         let bytes = match priv_term.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+            ReprView::Binary(b) => pad_scalar_be(b, 32)?,
+            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 32)?,
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -245,9 +247,13 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
         use rand::rngs::OsRng;
         SecretKey::random(&mut OsRng)
     } else {
+        // OTP accepts a key_integer() of any width and left-pads/reduces to the
+        // 48-byte field order. OpenSSH stores the P-384 scalar zero-padded, so
+        // the ssh-keygen ecdsa-nistp384 host-key scalar arrives as 49 bytes
+        // (a leading 00); reduce it to the field width rather than reject.
         let bytes = match priv_term.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+            ReprView::Binary(b) => pad_scalar_be(b, 48)?,
+            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 48)?,
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -448,15 +454,26 @@ fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
     Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
 }
 
-/// Left-pad a big-endian scalar to `width` bytes (OTP accepts key_integer()
-/// scalars of any width and left-pads to the field order). Over-width is a bad
-/// key: `SecretKey::from_slice` would reject it anyway.
+/// Normalise a big-endian scalar to exactly `width` bytes.
+///
+/// OTP/OpenSSL parse the `key_integer()` private scalar as a bignum (`BN_bin2bn`
+/// in `ec.c`), so the *value* matters, not the encoding width: a scalar that is
+/// short (e.g. `<<1>>`) is left-padded, and an over-width scalar whose extra
+/// leading bytes are zero (e.g. OpenSSH stores the P-384 scalar zero-padded to
+/// 49 bytes) reduces to the field width. Only a scalar whose *significant* bytes
+/// exceed the field width is a bad key (OTP raises
+/// `{badarg, "Couldn't get peer priv key bytes"}` -> DREAM `badarg`).
 fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
-    if scalar.len() > width {
+    // Strip leading zero bytes; the value is what OTP keys on.
+    let significant = {
+        let first_nonzero = scalar.iter().position(|&b| b != 0).unwrap_or(scalar.len());
+        &scalar[first_nonzero..]
+    };
+    if significant.len() > width {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let mut padded = vec![0u8; width - scalar.len()];
-    padded.extend_from_slice(scalar);
+    let mut padded = vec![0u8; width - significant.len()];
+    padded.extend_from_slice(significant);
     Ok(padded)
 }
 
