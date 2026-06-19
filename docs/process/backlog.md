@@ -1426,43 +1426,18 @@ direction already settled.
   unblocker is in place; what remains is adding a `halt` flush-drain
   pre-check to the external-fun arm (mirror `try_arm_halt_via_apply`).
   Unusual path; low priority.
-- **`list_to_existing_atom/1` + `binary_to_existing_atom/{1,2}` never
-  raise `badarg` for absent atoms -- DESIGNED, the fix is small (earlier
-  "identity-architecture / erly-first / no registry" framing was STALE).**
-  Both BIFs (`dreamvm-bif-erlang/src/stdlib.rs`) delegate to the
-  always-create path and mint atom terms through a *throwaway*
-  `AtomTable::default()` (`stdlib.rs` `atom_term()`), so
-  `list_to_existing_atom("never_seen")` returns the atom where C BEAM
-  raises `error:badarg` (byte-confirmed vs OTP 29.0.1, `bif.c`
-  `list_to_existing_atom_1` -> `erts_atom_get` -> absent -> BADARG). Real
-  BEAM-compat divergence on pure-BEAM input (the idiomatic safe
-  untrusted-string->atom path); the in-code "additive extension /
-  anti-pattern" doc framing is wrong and gets corrected by the fix.
-  **Root cause is narrow:** DREAM ALREADY has a single node-global
-  authoritative atom registry -- the one `dreamvm-atom-table::AtomTable`
-  shared by `Arc::clone` to every scheduler + the dist layer
-  (`daemon_cmd.rs` "they share this one table"), already fed by the loader
-  (`AtomTableLowerer`), dist receive (`etf_to_dream`), and
-  register/whereis. It is the structural analogue of OTP's
-  `erts_atom_table` and exposes the read-only `by_name` predicate (= OTP
-  `erts_atom_get`, `atom.c:381`); BIFs reach it via
-  `ProcessBifCtx.atom_table`. The ONLY gap: `list_to_atom`/`binary_to_atom`
-  mint through the throwaway table instead of interning into the node
-  table, leaving the observed-set incomplete. **Fix (NO erly change --
-  ADR-0004-clean; the observed-set is a DREAM runtime subsystem, the ADR
-  homes the atom *table* in `dreamvm-atom-table`, identity stays canonical
-  in `erly-symbols`):** add `AtomTable::existing{,_latin1}` (= `by_name` +
-  OTP 255-char early-out); move `list_to_atom`/`binary_to_atom` and the two
-  `*_existing_atom` BIFs onto the intercept dispatcher
-  (`dispatch_erlang_runtime_bif`) so create-path interns into
-  `ctx.atom_table` (OTP `am_atom_put`) and exists-path does a read-only
-  `existing` lookup, raising `badarg` on absence; delete the throwaway
-  `atom_term()` helper + the superseded `#[bif]` registrations. Get the
-  latin1/utf8 canonicalization right for `binary_to_existing_atom`
-  (`erl_unicode.c` `ERTS_ATOM_ENC_LATIN1`). Differential-test vs OTP 29
-  (insert-then-find ordering, utf8/latin1, over-cap). Memory: atoms never
-  freed in production (matches OTP + erly), capped by `+t`; single-tenant
-  trust model makes exhaustion out-of-scope.
+- **`*_existing_atom` `.beam` end-to-end differential follow-up.** The
+  `badarg`-on-absent fix SHIPPED (`AtomTable::existing{,_latin1}` + all-paths
+  routing through `ctx.atom_table` at the bif1/bif2/gc_bif + apply + CallExt
+  sites; the four BIFs stay registered as misroute stubs because they are OTP
+  `ubif`s resolved to a `BifRef` at *load* time -- deleting them breaks
+  `erl_scan` loading). Behaviour is covered by constructed-input unit tests
+  against a real node `AtomTable` + `rebar3_probe` exercising it through the
+  scheduler. Residual: a faithful end-to-end `.beam` differential (a literal
+  atom present in the same module -> `list_to_existing_atom` succeeds) belongs
+  in the `dreamvm` integration crate -- the convenience `Vm::run_scheduled`
+  harness builds a fresh atom table that does not share the loader's literals,
+  so it cannot exercise the literal-present case.
 - **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
   thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
   should be gated on shell mode.
