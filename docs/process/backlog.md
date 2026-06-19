@@ -822,6 +822,35 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 
 ## Network / TLS
 
+- **`gen_tcp` default `{mode, _}` is `binary`; OTP defaults to `list`** (found
+  2026-06-19, ssh probe). A real divergence: OTP `gen_tcp:connect`/`listen`
+  without an explicit `binary`/`{mode,binary}` deliver charlists; DREAM delivers
+  binaries. The OTP-correct flip is HIGH-BLAST-RADIUS -- it broke `httpc_surface`
+  (an in-process gen_tcp responder that relied on the binary default) and would
+  break any DREAM consumer/fixture/test that assumed binary. Needs a DEDICATED
+  lane: flip the default to `list` (OTP-correct), then audit EVERY gen_tcp
+  consumer + fixture to pass `binary` where it assumed it (real web stacks --
+  ranch/cowboy/Bandit -- already pass `binary` explicitly, so they are safe).
+  The implementation exists on branch `probe/ssh-handshake-blockers` commit
+  `10b3858e` (bif-inet) -- cherry-pick + validate the FULL workspace, do not land
+  without it green. Dropped from the ssh batch because it shipped unvalidated.
+- **Listen-socket `controlling_process/2` owner re-home** (found 2026-06-19, ssh
+  probe; bundled in the same dropped `10b3858e`). A `gen_tcp:controlling_process`
+  on a LISTEN socket was a no-op, so when a short-lived control-provider process
+  (e.g. ssh's `ssh_lsocket`) transferred control and exited, DREAM's owner-EOL
+  sweep reaped the live listener (every `accept` -> `{error, closed}`). The fix
+  re-homes the listener owner. Re-apply cleanly with its own test (independent of
+  the list-mode flip).
+- **ssh handshake (scope, found 2026-06-19).** ssh now boots + reaches deep into
+  the encrypted key exchange on DREAM: version exchange, ECDH, and host-key
+  signature verify (ed25519 + rsa) all complete after the 2026-06-19 crypto fixes
+  (`crypto:info_fips/0`, `crypto:bytes_to_integer/1`, ed25519 sign/verify routing
+  -- LANDED). Remaining blocker = the encrypted binary-packet transition: a
+  consistent strict-kex sequence-counter desync (`send_sequence=2 recv_sequence=2`)
+  at the unencrypted->encrypted boundary; symmetric crypto (AES-CTR/GCM) verified
+  byte-identical to OTP, so it is an ssh transport-framing / packet-boundary issue,
+  not a crypto gap. Deep follow-on (`dreamvm-bif-inet` packet delivery or the
+  interp/sched data path); needs protocol-level tracing.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
