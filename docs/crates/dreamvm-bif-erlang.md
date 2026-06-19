@@ -305,6 +305,15 @@ in `ProcessBifTable` bridge the interp dispatch path.
 - `erlang:monitor/2` -- generates fresh `Ref`; records monitor;
   pushes `Signal::Monitor`. Dead target delivers immediate DOWN (`noproc`).
   OTP `bif.c` `monitor_2`. `erl_proc_sig_queue.h:179`.
+  - `monitor(process, {Name, RemoteNode})` (a registered name on a peer)
+    queues a *name-target* `PendingDistMonitor` (`watched_name = Some(Name)`)
+    that the daemon flushes as a name-target `DOP_MONITOR_P` (the watched wire
+    term is the name atom, not a pid); the watcher records `name_monitors_
+    out[ref] = (Name, Node)` so any DOWN reports the `{Name, Node}` object
+    (OTP `ERTS_ML_FLG_NAME`), NOT the resolved pid -- on the remote exit, or
+    `noconnection` if the peer is unreachable. (Previously this form raised
+    `badarg`, breaking the canonical "monitor a named server on another node"
+    pattern + `gen_server:call({Name, Node}, ...)` timeout safety.)
 - `erlang:monitor/3` -- 3-arg form per OTP 25+. Alias options raise
   `badarg` (deferred); tag option silently accepted.
 - `erlang:demonitor/1` -- cancels monitor. OTP `bif.c` `demonitor_1`.

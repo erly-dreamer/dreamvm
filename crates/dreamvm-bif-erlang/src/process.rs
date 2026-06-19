@@ -2901,14 +2901,20 @@ fn bif_monitor_2(
             // node atom, look up `Name` in the registry and treat the miss
             // path exactly like the bare-atom noproc case.
             //
-            // Remote-node form requires the distribution signal channel
-            // (cross-node monitor) which is deferred.  Raise badarg for
-            // remote nodes until dist lands.
+            // Remote-node form: OTP sets up a `ERTS_MON_TYPE_DIST_PROC` origin
+            // monitor keyed by the spawn ref, routes a `DOP_MONITOR_P` with the
+            // *name atom* as the watched term, and (auto-connecting first if
+            // necessary) lets the dist machinery deliver the DOWN -- on the
+            // remote target's exit, or `noconnection` on connection failure.
+            // The DOWN object is always `{Name, Node}` (`ERTS_ML_FLG_NAME`),
+            // never a pid. We queue a name-target `PendingDistMonitor`; the
+            // daemon flushes it as a name-target `DOP_MONITOR_P`.
             //
             // OTP source: `erts/emulator/beam/bif.c` `monitor_2` --
             // `{Name, Node}` with `Node == node()` resolves via
-            // `erts_whereis_name_to_id`; remote falls through the
-            // `isDistributed` branch.
+            // `erts_whereis_name_to_id`; remote takes the `is_external` /
+            // `erts_monitor_dist` path (`erts_dsig_send_monitor`, watched =
+            // the registered name).
             let ReprView::Atom(name_idx) = elems[0].view() else {
                 return Err(Exception::badarg_no_interner());
             };
@@ -2922,9 +2928,38 @@ fn bif_monitor_2(
             let is_local = node_idx.atom().as_str() == local_node_str
                 || node_idx.atom().as_str() == "nonode@nohost";
             if !is_local {
-                // Cross-node monitor: requires distribution.  Badarg until
-                // dreamvm-distribution lands the dist-channel monitor path.
-                return Err(Exception::badarg_no_interner());
+                // Cross-node name monitor: queue an outbound name-target
+                // `DOP_MONITOR_P` and record the watcher-side bookkeeping. The
+                // target pid is unknown locally (it lives on the remote node),
+                // so `target` carries a placeholder built from the remote node
+                // atom (the ref is the real key on both sides); `name_monitors_
+                // out[ref] = (Name, Node)` drives the `{Name, Node}` DOWN object.
+                let node_atom = node_idx.atom().clone();
+                let name_atom = name_idx.atom().clone();
+                let target_node = node_atom.as_str().to_string();
+                let placeholder_target = ErlPid::new(node_atom.clone(), 0, 0, 0);
+                table
+                    .pending_dist_monitors
+                    .push(dreamvm_process::PendingDistMonitor {
+                        target_node,
+                        watcher: caller_erl.clone(),
+                        target: placeholder_target.clone(),
+                        ref_: mref.clone(),
+                        watched_name: Some(name_atom),
+                    });
+                if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                    // `monitors_out[ref]` lets `demonitor/1,2` find the monitor;
+                    // the placeholder pid is the dist-demonitor target_node key.
+                    caller_proc
+                        .monitors_out
+                        .insert(mref.clone(), placeholder_target);
+                    // The name-override side-channel: the DOWN object is
+                    // `{Name, Node}`, not the placeholder pid.
+                    caller_proc
+                        .name_monitors_out
+                        .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
+                }
+                return Ok(term_ref);
             }
             // Local: resolve the name the same way as the bare-atom path.
             monitor_name = Some(name_idx.clone());
@@ -2991,6 +3026,8 @@ fn bif_monitor_2(
                         watcher: caller_erl.clone(),
                         target: target_erl.clone(),
                         ref_: mref.clone(),
+                        // Remote-PID monitor: no registered name on the wire.
+                        watched_name: None,
                     });
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
@@ -10514,6 +10551,83 @@ mod tests {
             caller_proc.monitors_out.len(),
             1,
             "caller must have one monitors_out entry"
+        );
+    }
+
+    /// `monitor(process, {RegName, RemoteNode})` must NOT raise badarg.
+    ///
+    /// OTP `bif.c` `monitor_2`: the `{Name, Node}` form with a remote `Node`
+    /// sets up a dist-proc origin monitor, sends a name-target `DOP_MONITOR_P`,
+    /// and (auto-connecting first if needed) lets the dist machinery deliver the
+    /// DOWN -- `{'DOWN', Ref, process, {Name, Node}, noconnection}` on a
+    /// connection failure, or the remote exit reason on a real exit. The DOWN
+    /// object is ALWAYS `{Name, Node}` (`ERTS_ML_FLG_NAME`). DREAM previously
+    /// raised `badarg` for this whole form, which broke the canonical
+    /// "monitor a named server on another node" clustering pattern (and
+    /// `gen_server:call({Name, Node}, ...)`'s monitor-based timeout safety).
+    ///
+    /// Verified against OTP 29.0.1 via escript: `monitor(process, {n, Node})`
+    /// on an unconnected node returns a ref and delivers
+    /// `{'DOWN', Ref, process, {n, Node}, noconnection}`.
+    #[test]
+    fn monitor_2_remote_name_tuple_queues_name_target_dist_monitor() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let process_atom = Term::atom_indexed(pt.atom_table().intern("process").unwrap());
+        let name_idx = pt.atom_table().intern("some_server").unwrap();
+        let node_idx = pt.atom_table().intern("n2@127.0.0.1").unwrap();
+        let target_term = Term::tuple(vec![
+            Term::atom_indexed(name_idx.clone()),
+            Term::atom_indexed(node_idx.clone()),
+        ]);
+
+        // Must return a Ref, NOT raise badarg.
+        let result = bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt)
+            .expect("monitor(process, {Name, RemoteNode}) must return a ref, not raise badarg");
+        let ref_id = match result.view() {
+            ReprView::Ref(r) => r.inner().clone(),
+            other => panic!("monitor/2 must return a ref, got {other:?}"),
+        };
+
+        // A name-target pending dist monitor must be queued for the daemon to
+        // flush as a name-target DOP_MONITOR_P.
+        let pending = pt.take_pending_dist_monitors();
+        assert_eq!(
+            pending.len(),
+            1,
+            "a remote {{Name, Node}} monitor must queue exactly one PendingDistMonitor"
+        );
+        assert_eq!(pending[0].target_node, "n2@127.0.0.1");
+        assert_eq!(
+            pending[0].watched_name.as_ref().map(|a| a.as_str()),
+            Some("some_server"),
+            "the pending monitor must carry the watched name (goes on the wire \
+             as the DOP_MONITOR_P watched target)"
+        );
+
+        // The watcher-side bookkeeping: monitors_out (for demonitor) + the
+        // name-override side-channel (for the {Name, Node} DOWN object).
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.monitors_out.contains_key(&ref_id),
+            "monitors_out must hold the ref so demonitor/1,2 can find it"
+        );
+        let (name, node) = caller_proc
+            .name_monitors_out
+            .get(&ref_id)
+            .expect("name_monitors_out must record the {Name, Node} override");
+        assert_eq!(name.atom().as_str(), "some_server");
+        assert_eq!(node.atom().as_str(), "n2@127.0.0.1");
+
+        // No immediate DOWN is delivered: OTP sets up the monitor and lets the
+        // dist machinery deliver the DOWN asynchronously (connect, then exit /
+        // noconnection). An immediate DOWN here would be a divergence.
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            0,
+            "a remote name monitor must not deliver an immediate DOWN"
         );
     }
 

@@ -1576,10 +1576,29 @@ impl DreamNode {
         target: &ErlPid,
         ref_: erly_symbols::Ref,
     ) -> Result<bool, NodeCoordError> {
+        self.send_monitor_p_named(target_node, watcher, target, ref_, None)
+            .await
+    }
+
+    /// Send `DOP_MONITOR_P` for a remote PID or a remote registered name.
+    ///
+    /// `watched_name` is `Some(Name)` for a `monitor(process, {Name, Node})`
+    /// name-target monitor (the name atom goes on the wire as the watched term);
+    /// `None` for a remote-pid monitor. Returns `Ok(false)` when the peer is not
+    /// connected, so the daemon flush can synthesise the immediate
+    /// `noconnection` DOWN (the OTP unreachable-node behaviour).
+    pub async fn send_monitor_p_named(
+        &mut self,
+        target_node: &str,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: erly_symbols::Ref,
+        watched_name: Option<&erly_symbols::Atom>,
+    ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_monitor_p(watcher, target, ref_, local_id.as_ref())
+                .send_monitor_p_named(watcher, target, ref_, watched_name, local_id.as_ref())
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)

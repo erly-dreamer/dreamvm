@@ -1328,6 +1328,31 @@ pub struct Process {
     /// after dist cleanup loses the symmetry).
     pub monitors_out: HashMap<ErlRef, ErlPid>,
 
+    /// Registered-name + node override for the DOWN `Object` of a *remote*
+    /// `monitor(process, {Name, RemoteNode})` name-target monitor placed by
+    /// THIS process.
+    ///
+    /// Key: the monitor ref (a subset of `monitors_out`'s keys -- only the refs
+    /// whose remote monitor was placed on a `{Name, Node}` form). Value:
+    /// `(Name, Node)` -- the registered name and the remote node it was placed
+    /// on.
+    ///
+    /// When the monitor fires (an inbound `DOP_MONITOR_P_EXIT`, or a
+    /// `noconnection` synthesised on the peer's nodedown), the cross-node DOWN
+    /// delivery consults this map: a ref present here delivers
+    /// `{'DOWN', Ref, process, {Name, Node}, Reason}` (the OTP name-target
+    /// object) instead of the resolved pid. An absent ref is a plain remote
+    /// pid-target monitor and reports the pid.
+    ///
+    /// OTP keeps `ERTS_ML_FLG_NAME` on the origin monitor and `make_down_message`
+    /// (`erl_proc_sig_queue.c`) builds the `{Name, Node}` object for a name
+    /// monitor regardless of whether it resolved to a live pid; this map is
+    /// DREAM's watcher-side equivalent, kept beside `monitors_out` so the common
+    /// pid-target path (an empty map) is untouched. The companion `name_
+    /// monitors_in` carries the same override for the *target* side of a local
+    /// name monitor.
+    pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
+
     /// Monitors other processes have placed on this process.
     ///
     /// Key: the monitor ref issued by the observer.
@@ -1848,6 +1873,7 @@ impl Process {
             links_unlinking: HashMap::new(),
             unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
+            name_monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
             name_monitors_in: HashMap::new(),
             flags: ProcessFlags {

@@ -563,23 +563,39 @@ pub struct PendingDistMonitor {
     pub target_node: String,
     /// The local watcher pid (the caller of `erlang:monitor/2`).
     pub watcher: ErlPid,
-    /// The remote target pid being monitored.
+    /// The remote target pid being monitored. For a `{Name, Node}` name-target
+    /// monitor the target pid is not yet known (it lives on the remote node and
+    /// is resolved there); `target` then carries a placeholder pid built from
+    /// the remote node atom, and [`Self::watched_name`] holds the registered
+    /// name that goes on the wire (`DOP_MONITOR_P` with a name target) and into
+    /// the `{Name, Node}` DOWN object.
     pub target: ErlPid,
     /// The monitor reference. Identifies this monitor in the
     /// connection's `local_monitors` table; same ref is used by the
     /// later `DOP_MONITOR_P_EXIT` / nodedown DOWN delivery.
     pub ref_: ErlRef,
+    /// `Some(Name)` for a `monitor(process, {Name, RemoteNode})` name-target
+    /// monitor; `None` for a remote-pid monitor.
+    ///
+    /// When set, the outbound `DOP_MONITOR_P` carries the *name atom* as the
+    /// watched target (OTP `erts_dsig_send_monitor`: the watched term is the
+    /// registered name, not a pid), and any DOWN this monitor fires reports the
+    /// `{Name, Node}` object rather than a pid -- matching C BEAM, where a
+    /// name monitor keeps `ERTS_ML_FLG_NAME` and `make_down_message` builds
+    /// `{Name, node}` (`erl_proc_sig_queue.c`).
+    pub watched_name: Option<erly_symbols::Atom>,
 }
 
 impl PendingDistMonitor {
-    /// No collectable `Term`: node-strings, pids, refs only. Exhaustive
-    /// destructure -- see [`PendingDistDemonitor::term_roots_mut`].
+    /// No collectable `Term`: node-strings, pids, refs, name atoms only.
+    /// Exhaustive destructure -- see [`PendingDistDemonitor::term_roots_mut`].
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
             target_node: _target_node,
             watcher: _watcher,
             target: _target,
             ref_: _ref_,
+            watched_name: _watched_name,
         } = self;
         std::iter::empty()
     }
@@ -6740,6 +6756,7 @@ mod tests {
             watcher: pid(10),
             target: pid(11),
             ref_: make_ref(3),
+            watched_name: None,
         });
         t.pending_dist_links.push(PendingDistLink {
             target_node: "n@h".to_string(),

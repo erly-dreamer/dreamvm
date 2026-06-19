@@ -17606,6 +17606,24 @@ fn drain_signals(
                         *guard = Some(error_term);
                     }
                 }
+                // The DOWN `Object`: for a remote `monitor(process, {Name,
+                // Node})` name-target monitor it is `{Name, Node}` (OTP keeps
+                // `ERTS_ML_FLG_NAME` on the origin and `make_down_message`
+                // builds `{Name, node}` regardless of the resolved pid -- the
+                // wire `DOP_MONITOR_P_EXIT` / nodedown carries a pid, but the
+                // watcher reports the name form). Absent from `name_monitors_
+                // out` -> a plain pid-target monitor reports the pid.
+                let name_object = ctx
+                    .table
+                    .get(caller_erl_pid)
+                    .and_then(|proc| proc.name_monitors_out.get(&ref_id).cloned())
+                    .map(|(name_idx, node_idx)| {
+                        Term::tuple(vec![
+                            Term::atom_indexed(name_idx),
+                            Term::atom_indexed(node_idx),
+                        ])
+                    });
+                let object = name_object.unwrap_or_else(|| Term::pid(pid.clone()));
                 // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
                 // one-shot, so `remove` both reads it and cleans it up) and use
                 // it as the message's first element; absent -> default `'DOWN'`.
@@ -17613,23 +17631,25 @@ fn drain_signals(
                     Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
                         &ref_id,
                         tag,
-                        Term::pid(pid.clone()),
+                        object,
                         reason,
                         ctx.atom_table,
                     ),
-                    None => dreamvm_process::signal_queue::down_message(
+                    None => dreamvm_process::signal_queue::down_message_with_object(
                         &ref_id,
-                        &pid,
+                        object,
                         reason,
                         ctx.atom_table,
                     ),
                 };
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     proc.push_with_token(msg, None);
-                    // Down is a one-shot; clear monitors_out so a later
-                    // demonitor on the same ref correctly returns "already
-                    // cancelled" rather than walking a stale entry.
+                    // Down is a one-shot; clear monitors_out (+ the name-target
+                    // override) so a later demonitor on the same ref correctly
+                    // returns "already cancelled" rather than walking a stale
+                    // entry.
                     proc.monitors_out.remove(&ref_id);
+                    proc.name_monitors_out.remove(&ref_id);
                 }
             }
             Some(Signal::Monitor { ref_id, by }) => {
@@ -26446,6 +26466,113 @@ mod tests {
             }
             other => panic!("expected 5-tuple {{'DOWN', Ref, process, Pid, 42}}; got {other:?}"),
         }
+    }
+
+    /// A `Signal::Down` for a remote `monitor(process, {Name, Node})` name-target
+    /// monitor reports `{Name, Node}` as the DOWN object, NOT the resolved pid.
+    ///
+    /// OTP keeps `ERTS_ML_FLG_NAME` on the origin monitor; `make_down_message`
+    /// (`erl_proc_sig_queue.c`) builds the `{Name, node}` object for a name
+    /// monitor regardless of whether it resolved to a live pid -- so a
+    /// `{Name, Node}` monitor that fires on the remote process's exit (or on
+    /// `noconnection`) reports the name form, not the pid carried by the wire
+    /// `DOP_MONITOR_P_EXIT`. The watcher-side `name_monitors_out[ref]` override
+    /// is consulted at this single DOWN-delivery choke point, so both the
+    /// inbound `MONITOR_P_EXIT` and nodedown-synthesised paths get it.
+    #[test]
+    fn signal_down_for_remote_name_monitor_reports_name_node_object() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = single_receive_module();
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        // The wire DOP_MONITOR_P_EXIT carries the resolved remote pid, but the
+        // watcher must report `{Name, Node}` (the name-monitor object).
+        let resolved_pid = make_signal_sender_pid();
+        let mon_ref = make_monitor_ref();
+        let reason = Term::from(42i64);
+        let name_idx = atom_table.intern("some_server").unwrap();
+        let node_idx = atom_table.intern("n2@127.0.0.1").unwrap();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            // The BIF records both halves for a remote name monitor: the
+            // monitors_out entry (so the Down survives the demonitor gate) and
+            // the name_monitors_out override (so the object is `{Name, Node}`).
+            proc.monitors_out
+                .insert(mon_ref.clone(), resolved_pid.inner().clone());
+            proc.name_monitors_out
+                .insert(mon_ref.clone(), (name_idx.clone(), node_idx.clone()));
+            proc.push_signal(Signal::Down {
+                ref_id: mon_ref.clone(),
+                pid: resolved_pid.clone(),
+                reason: reason.clone(),
+            });
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("DOWN signal for a name monitor must inject a mailbox message and return it");
+
+        // Result must be {'DOWN', Ref, process, {some_server, 'n2@127.0.0.1'}, 42}.
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 5 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN"),
+                    "element 0 must be 'DOWN'; got {:?}",
+                    elems[0]
+                );
+                match elems[3].view() {
+                    ReprView::Tuple(obj) if obj.len() == 2 => {
+                        assert!(
+                            matches!(obj[0].view(), ReprView::Atom(a) if a.atom().as_str() == "some_server"),
+                            "object element 0 must be the name 'some_server'; got {:?}",
+                            obj[0]
+                        );
+                        assert!(
+                            matches!(obj[1].view(), ReprView::Atom(a) if a.atom().as_str() == "n2@127.0.0.1"),
+                            "object element 1 must be the node 'n2@127.0.0.1'; got {:?}",
+                            obj[1]
+                        );
+                    }
+                    other => panic!(
+                        "DOWN object for a name monitor must be {{Name, Node}}; got {other:?}"
+                    ),
+                }
+                assert_eq!(elems[4], reason, "element 4 must be the reason 42");
+            }
+            other => panic!(
+                "expected 5-tuple {{'DOWN', Ref, process, {{Name, Node}}, 42}}; got {other:?}"
+            ),
+        }
+
+        // The override is a one-shot: cleared alongside monitors_out so a later
+        // demonitor on the ref is a no-op.
+        let proc = process_table.get(&caller_erl_pid).unwrap();
+        assert!(
+            !proc.name_monitors_out.contains_key(&mon_ref),
+            "name_monitors_out must be cleared after the DOWN fires"
+        );
+        assert!(
+            !proc.monitors_out.contains_key(&mon_ref),
+            "monitors_out must be cleared after the DOWN fires"
+        );
     }
 
     /// With `trap_exit = true`, an Exit signal (abnormal reason 99) and a prior

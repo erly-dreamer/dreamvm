@@ -38,7 +38,7 @@ use erly_erldist_tokio::{
     MonitorTarget, connect, connect_at,
 };
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
@@ -824,11 +824,43 @@ impl PeerConnection {
         ref_: ErlRef,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.send_monitor_p_named(watcher, target, ref_, None, local_id)
+            .await
+    }
+
+    /// Send `DOP_MONITOR_P` for either a remote PID or a remote registered name.
+    ///
+    /// When `watched_name` is `Some(Name)`, the wire `Watched` term is the
+    /// registered *name atom* (OTP `erts_dsig_send_monitor`: a
+    /// `monitor(process, {Name, Node})` puts the name on the wire, not a pid),
+    /// and the connection's node determines `Node`. `target` is then the
+    /// node-derived placeholder pid the BIF parked (the ref is the real key in
+    /// `local_monitors`); recording it keeps the nodedown `noconnection` DOWN
+    /// fan-out uniform. When `watched_name` is `None`, this is the plain
+    /// remote-pid monitor (`Watched = target`).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_monitor` (line 1527):
+    /// `{DOP_MONITOR_P, Local pid, Remote pid or name, Ref}` -- the third
+    /// element is `is_atom(watched) ? name : pid`.
+    pub async fn send_monitor_p_named(
+        &mut self,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: ErlRef,
+        watched_name: Option<&Atom>,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        let to = match watched_name {
+            Some(name) => MonitorTarget::Name(name.clone()),
+            None => MonitorTarget::Pid(target.clone()),
+        };
         self.conn
             .send(DistMessage::MonitorP {
                 from: wire_watcher,
-                to: MonitorTarget::Pid(target.clone()),
+                to,
                 ref_: ref_.clone(),
             })
             .await?;

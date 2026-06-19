@@ -1437,6 +1437,8 @@ impl Scheduler {
                         watcher: from,
                         target: target_pid,
                         ref_,
+                        // Host remote-PID monitor: no registered name on the wire.
+                        watched_name: None,
                     });
                 }
             }

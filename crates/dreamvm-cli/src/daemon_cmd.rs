@@ -6063,28 +6063,48 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
             continue;
         }
         let result = node
-            .send_monitor_p(
+            .send_monitor_p_named(
                 &entry.target_node,
                 &entry.watcher,
                 &entry.target,
                 entry.ref_.clone(),
+                entry.watched_name.as_ref(),
             )
             .await;
         let delivered = matches!(result, Ok(true));
         if !delivered {
-            // Synthesise an immediate `{DOWN, Ref, process, Target, noconnection}`
-            // to the watcher. Uses the same shape as
-            // dreamvm_process::signal_queue::down_message.
+            // Synthesise an immediate `{DOWN, Ref, process, Object, noconnection}`
+            // to the watcher. For a `{Name, Node}` name-target monitor the
+            // Object is `{Name, Node}` (OTP `ERTS_ML_FLG_NAME`); for a remote
+            // pid monitor it is the target pid.
             let atom_table = scheduler.arc_atom_table();
-            let down = dreamvm_process::signal_queue::down_message(
-                &entry.ref_,
-                &dreamvm_term::Pid::new(entry.target.clone()),
-                dreamvm_term::Term::atom(
-                    erly_symbols::Atom::from_utf8(b"noconnection")
-                        .expect("noconnection is a valid atom"),
-                ),
-                &atom_table,
+            let noconnection = dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(b"noconnection")
+                    .expect("noconnection is a valid atom"),
             );
+            let down = match &entry.watched_name {
+                Some(name) => {
+                    let object = dreamvm_term::Term::tuple(vec![
+                        dreamvm_term::Term::atom(name.clone()),
+                        dreamvm_term::Term::atom(
+                            erly_symbols::Atom::from_utf8(entry.target_node.as_bytes())
+                                .expect("node name is a valid atom"),
+                        ),
+                    ]);
+                    dreamvm_process::signal_queue::down_message_with_object(
+                        &entry.ref_,
+                        object,
+                        noconnection,
+                        &atom_table,
+                    )
+                }
+                None => dreamvm_process::signal_queue::down_message(
+                    &entry.ref_,
+                    &dreamvm_term::Pid::new(entry.target.clone()),
+                    noconnection,
+                    &atom_table,
+                ),
+            };
             let table = scheduler.process_table_mut();
             table.deliver_external(&entry.watcher, down);
 

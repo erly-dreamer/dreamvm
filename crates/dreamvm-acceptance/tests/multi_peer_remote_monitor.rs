@@ -1156,6 +1156,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
             watcher: watcher.clone(),
             target: target.clone(),
             ref_: ref_.clone(),
+            watched_name: None,
         });
     // Record in monitors_out: bif_monitor_2 always sets this.  The interpreter's
     // Signal::Down drain gates on monitors_out[ref] being present; without this
