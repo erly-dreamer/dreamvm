@@ -61,6 +61,15 @@ fn erlc_path() -> Option<PathBuf> {
     erlc.is_file().then_some(erlc)
 }
 
+/// Locate the `mise`-pinned OTP 29.0.1 `escript` (the differential oracle driver).
+fn escript_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let escript = Path::new(&home)
+        .join(".local/share/mise/installs/erlang/29.0.1/bin/escript")
+        .to_path_buf();
+    escript.is_file().then_some(escript)
+}
+
 /// Locate the OTP 29.0.1 stdlib ebin directory.
 fn stdlib_ebin() -> PathBuf {
     let home = std::env::var("HOME").expect("HOME must be set");
@@ -667,6 +676,152 @@ fn xmerl_smoke() {
     // xmerl is in a separate lib dir; add both xmerl + stdlib ebins.
     let outcome = drive_smoke(&dir, "xmerl_smoke", &[xmerl_ebin(), kernel_ebin()], 10000);
     assert_ok(outcome, "xmerl");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: xmerl differential -- record trees, XPath, error shapes vs C BEAM
+// ---------------------------------------------------------------------------
+
+/// The shared xmerl exercise body. Both the OTP oracle (run via `escript`) and
+/// the DREAM smoke module embed THIS EXACT logic so the only variable is the VM.
+///
+/// It returns `term_to_binary({Scans, Xp, Errs})` -- the full record trees, the
+/// XPath node lists, and the malformed-input error shapes -- as a single ETF
+/// binary. Byte-equality of the two ETF blobs proves DREAM's interpreter built
+/// the same xmerl records, attributes, namespaces, entity expansions, CDATA,
+/// comments, PIs, mixed content, XPath matches and `{fatal,_}` error tuples as
+/// C BEAM, down to every field.
+///
+/// `{xmlbase, "fixed"}` pins the otherwise cwd-derived `xmlElement.xmlbase`
+/// field so the oracle is environment-independent.
+const XMERL_BODY: &str = "\
+    scan(Xml) -> xmerl_scan:string(Xml, [{xmlbase, \"fixed\"}]).\n\
+    \n\
+    cases() ->\n\
+        [{nested,     \"<a><b>hi</b><c>yo</c></a>\"},\n\
+         {attrs,      \"<a x=\\\"1\\\" y=\\\"two\\\">t</a>\"},\n\
+         {self_close, \"<foo/>\"},\n\
+         {cdata,      \"<a><![CDATA[<raw> & stuff]]></a>\"},\n\
+         {comment,    \"<a><!-- c -->x</a>\"},\n\
+         {pi,         \"<a><?target data?>x</a>\"},\n\
+         {entity_amp, \"<a>x &amp; y &lt; z</a>\"},\n\
+         {entity_dec, \"<a>&#65;&#66;</a>\"},\n\
+         {entity_hex, \"<a>&#x41;&#x42;</a>\"},\n\
+         {mixed,      \"<a>t1<b>inner</b>t2</a>\"},\n\
+         {ws,         \"<a>  spaced  </a>\"},\n\
+         {namespace,  \"<a xmlns:ns=\\\"http://x\\\"><ns:b>q</ns:b></a>\"},\n\
+         {prolog,     \"<?xml version=\\\"1.0\\\"?><a>p</a>\"}].\n\
+    \n\
+    payload() ->\n\
+        Scans = [{Name, (catch scan(Xml))} || {Name, Xml} <- cases()],\n\
+        {Root, _} = scan(\"<r><x id=\\\"1\\\">A</x><x id=\\\"2\\\">B</x><y>C</y></r>\"),\n\
+        Xp = [{all_x,  xmerl_xpath:string(\"//x\", Root)},\n\
+              {root_x, xmerl_xpath:string(\"/r/x\", Root)},\n\
+              {attr,   xmerl_xpath:string(\"//x/@id\", Root)},\n\
+              {pred1,  xmerl_xpath:string(\"//x[1]\", Root)},\n\
+              {predv,  xmerl_xpath:string(\"//x[@id='2']\", Root)},\n\
+              {text,   xmerl_xpath:string(\"//x/text()\", Root)},\n\
+              {count,  xmerl_xpath:string(\"count(//x)\", Root)}],\n\
+        Errs = [{unclosed, (catch xmerl_scan:string(\"<a><b></a>\", [{quiet,true},{xmlbase,\"fixed\"}]))},\n\
+                {badent,   (catch xmerl_scan:string(\"<a>&nope;</a>\", [{quiet,true},{xmlbase,\"fixed\"}]))}],\n\
+        term_to_binary({Scans, Xp, Errs}).\n";
+
+/// Drive the OTP oracle: run the shared body under `escript`, write the raw ETF
+/// to a file (raw bytes can't go through `io:put_chars` on the unicode device),
+/// and return those bytes.
+fn xmerl_oracle_etf(escript: &Path, dir: &Path) -> Vec<u8> {
+    let etf_path = dir.join("oracle.etf");
+    let src = format!(
+        "-module(xmerl_oracle).\n\
+         -export([main/1]).\n\
+         -compile(nowarn_deprecated_catch).\n\
+         main([Out]) -> ok = file:write_file(Out, payload()).\n\
+         {XMERL_BODY}"
+    );
+    let erl = dir.join("xmerl_oracle.erl");
+    std::fs::write(&erl, src).expect("write oracle .erl");
+    let out = Command::new(escript)
+        .arg(&erl)
+        .arg(&etf_path)
+        .output()
+        .expect("spawn escript oracle");
+    assert!(
+        out.status.success(),
+        "escript oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&etf_path).expect("read oracle ETF")
+}
+
+/// Extract the raw bytes of a binary `Term` returned by the entry process.
+fn expect_binary(outcome: Outcome, label: &str) -> Vec<u8> {
+    match outcome {
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            other => panic!("{label}: expected a binary, got {other:?}"),
+        },
+        Outcome::Raised(e) => panic!("{label}: process raised: {e}"),
+        Outcome::Drained => panic!("{label}: run queue drained with no exit"),
+    }
+}
+
+/// `xmerl` differential: parse 13 XML shapes + 7 XPath queries + 2 malformed
+/// inputs through DREAM's interpreter and assert the `term_to_binary` of the
+/// full result is byte-identical to OTP's. This is the real-OTP-app oracle:
+/// xmerl is pure Erlang, so any divergence is a VM bug, not an app gap.
+#[test]
+fn xmerl_differential() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let Some(escript) = escript_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 escript not installed");
+        return;
+    };
+    let dir = unique_tmpdir("xmerl-diff");
+
+    // OTP oracle ETF.
+    let oracle = xmerl_oracle_etf(&escript, &dir);
+    assert!(!oracle.is_empty(), "oracle ETF must be non-empty");
+
+    // DREAM: same body, but run/0 RETURNS the binary so the harness can read it.
+    let src = format!(
+        "-module(xmerl_diff).\n\
+         -export([run/0]).\n\
+         -compile(nowarn_deprecated_catch).\n\
+         run() -> payload().\n\
+         {XMERL_BODY}"
+    );
+    let erl = dir.join("xmerl_diff.erl");
+    std::fs::write(&erl, &src).expect("write dream .erl");
+    let out = Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&erl)
+        .output()
+        .expect("spawn erlc");
+    assert!(
+        out.status.success(),
+        "erlc failed for xmerl_diff:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let outcome = drive_smoke(&dir, "xmerl_diff", &[xmerl_ebin(), kernel_ebin()], 200_000);
+    let dream = expect_binary(outcome, "xmerl_differential");
+
+    assert_eq!(
+        dream,
+        oracle,
+        "xmerl ETF diverged: DREAM produced different xmerl record trees / XPath \
+         results / error shapes than C BEAM. DREAM={} bytes, OTP={} bytes.",
+        dream.len(),
+        oracle.len()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
