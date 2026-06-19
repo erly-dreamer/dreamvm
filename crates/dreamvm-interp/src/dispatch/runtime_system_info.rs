@@ -299,13 +299,33 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_microstate_accounting`.
         "microstate_accounting" => Some(atom("undefined")),
 
-        // Dirty-scheduler keys. DREAM has no dirty schedulers at v0.6 (single
-        // latency-policy scheduler). Report 0 for dirty CPU + IO counts;
-        // `dirty_cpu_schedulers_online` = 0.
-        // OTP source: `erl_bif_info.c::system_info_1` dirty-scheduler keys.
-        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" | "dirty_io_schedulers" => {
-            Some(Term::from(0_i64))
+        // Dirty-scheduler keys. OTP ALWAYS has dirty schedulers -- they are
+        // mandatory (the `--disable-dirty-schedulers` build flag was removed;
+        // `erl_process.c::erts_init_scheduling` asserts
+        // `no_dirty_cpu_schedulers >= 1`). Reporting 0 is a divergence: code
+        // that sizes dirty-NIF pools or guards on `dirty_cpu_schedulers > 0`
+        // before scheduling dirty work would misbehave.
+        //
+        // OTP defaults (`erl_init.c::early_init`):
+        //   `dirty_cpu_scheds        = no_schedulers`         (= normal count)
+        //   `dirty_cpu_scheds_online = no_schedulers_online`
+        //   `dirty_io_scheds         = 10`                    (fixed default)
+        // The CPU counts are clamped to `>= 1` and `<= schdlrs`.
+        //
+        // DREAM mirrors OTP: dirty-CPU tracks the normal scheduler count
+        // (DREAM has no separate `online` notion, so online == count), and
+        // dirty-IO is the fixed OTP default of 10.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` dirty-scheduler keys;
+        // `erl_init.c::early_init` (defaults).
+        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_count as i64)
+                .unwrap_or(1);
+            Some(Term::from(n))
         }
+        "dirty_io_schedulers" => Some(Term::from(10_i64)),
 
         // `run_queues` -- total run queue count (dirty + normal). Single
         // scheduler: 1.
@@ -436,10 +456,26 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `time_warp_mode` -- OTP supports `no_time_warp`, `single_time_warp`,
-        // `multi_time_warp`. DREAM runs no_time_warp: no time-offset adjustment
-        // infrastructure is implemented; the VM epoch is fixed at startup.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode`.
-        "time_warp_mode" => Some(atom("no_time_warp")),
+        // `multi_time_warp`.
+        //
+        // OTP 29's DEFAULT is `multi_time_warp`, NOT `no_time_warp`:
+        // `erl_init.c::set_default_time_adj` sets
+        // `*time_warp_mode_p = ERTS_MULTI_TIME_WARP_MODE` on every platform
+        // where `erts_check_time_adj_support` passes (Linux/macOS do). A plain
+        // `erl` with no `+C` flag therefore reports `multi_time_warp`, so a
+        // drop-in must match.
+        //
+        // DREAM uses `std::time::Instant` (CLOCK_MONOTONIC) for monotonic time
+        // and a system-clock-derived offset -- exactly the substrate OTP runs
+        // `multi_time_warp` on. The offset is fixed at boot in practice, but
+        // `multi_time_warp` only PERMITS the offset to change; it does not
+        // require it, so reporting `multi_time_warp` is honest. The coupled
+        // keys follow: `time_offset` -> `volatile`, `tolerant_timeofday` ->
+        // `disabled` (both gated on the mode below).
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode`;
+        // `erl_init.c::set_default_time_adj` (the default).
+        "time_warp_mode" => Some(atom("multi_time_warp")),
 
         // `time_correction` -- boolean atom: whether the ERTS time-correction
         // algorithm adjusts for OS clock drift.
@@ -462,11 +498,42 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`
         //   -> returns `preliminary` | `final` | `volatile` based on
         //   `erts_time_offset_state()`.
-        // In `no_time_warp` mode, the time offset is set once at boot and never
-        // changes: `ERTS_TIME_OFFSET_FINAL`. DREAM runs `no_time_warp`, so
-        // `final` is the correct value.
-        // Note: this is an ATOM, not an integer.
-        "time_offset" => Some(atom("final")),
+        // In `multi_time_warp` mode (DREAM's reported mode, matching OTP's
+        // default), the offset state is `ERTS_TIME_OFFSET_VOLATILE`: the offset
+        // MAY change over the node's lifetime. OTP 29 returns `volatile` here
+        // for a default-booted node. Note: this is an ATOM, not an integer.
+        "time_offset" => Some(atom("volatile")),
+
+        // `tolerant_timeofday` -- whether the time-of-day is "tolerant", i.e.
+        // time correction is on AND the time offset is in its FINAL state.
+        //
+        // OTP source (`erl_bif_info.c::system_info_1`):
+        //   `if (erts_has_time_correction()
+        //        && erts_time_offset_state() == ERTS_TIME_OFFSET_FINAL)`
+        //        -> `enabled`, else `disabled`.
+        //
+        // DREAM reports `multi_time_warp`, so the offset state is `volatile`
+        // (NOT `final`) -- the FINAL condition fails -> `disabled`. This matches
+        // OTP 29's default-booted node (`multi_time_warp` => offset volatile =>
+        // tolerant_timeofday disabled). Was previously unhandled (raised
+        // `badarg`); OTP always answers this key.
+        "tolerant_timeofday" => Some(atom("disabled")),
+
+        // `message_queue_data` -- the VM-WIDE DEFAULT mailbox storage policy
+        // for newly spawned processes (`on_heap` | `off_heap`), as set by
+        // `erlang:system_flag(message_queue_data, _)`. This is the system-wide
+        // analogue of `process_info(P, message_queue_data)`.
+        //
+        // OTP reads `erts_default_spo_flags & (SPO_ON_HEAP_MSGQ|SPO_OFF_HEAP_MSGQ)`
+        // and returns `on_heap` / `off_heap`. The OTP factory default is
+        // `on_heap`. DREAM spawns every process with
+        // `message_queue_data_off_heap: false` (on_heap) and has no VM-wide
+        // `system_flag(message_queue_data, _)` toggle wired into SpawnDefaults,
+        // so the default is the constant `on_heap`. Was previously unhandled
+        // (raised `badarg`); OTP always answers this key.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_message_queue_data`.
+        "message_queue_data" => Some(atom("on_heap")),
 
         // `os_monotonic_time_source` / `os_system_time_source` -- proplist
         // describing the OS clock backing ERTS monotonic / system time.
@@ -874,27 +941,82 @@ mod tests {
     }
 
     #[test]
-    fn time_warp_mode_is_no_time_warp_atom() {
+    fn time_warp_mode_is_multi_time_warp_atom() {
+        // OTP 29's DEFAULT is multi_time_warp (erl_init.c::set_default_time_adj
+        // sets ERTS_MULTI_TIME_WARP_MODE on Linux/macOS). A drop-in must match:
+        // a plain `erl` reports `multi_time_warp`. Verified vs OTP 29.0.1.
         let t = si("time_warp_mode").expect("time_warp_mode must be Some");
         let ReprView::Atom(a) = t.view() else {
             panic!("time_warp_mode must be Atom");
         };
-        assert_eq!(a.atom().as_str(), "no_time_warp");
+        assert_eq!(a.atom().as_str(), "multi_time_warp");
     }
 
     #[test]
-    fn time_offset_is_atom_final() {
-        // DREAM runs no_time_warp: time offset is in state FINAL.
-        // OTP erl_bif_info.c line 2838: returns am_final for ERTS_TIME_OFFSET_FINAL.
+    fn time_offset_is_atom_volatile() {
+        // In multi_time_warp mode the offset state is ERTS_TIME_OFFSET_VOLATILE,
+        // so `time_offset` reports `volatile`. OTP erl_bif_info.c am_time_offset.
+        // Verified vs OTP 29.0.1 (default-booted node).
         let t = si("time_offset").expect("time_offset must be Some");
         let ReprView::Atom(a) = t.view() else {
             panic!("time_offset must be Atom, not integer (was broken before this fix)");
         };
         assert_eq!(
             a.atom().as_str(),
-            "final",
-            "time_offset must be 'final' in no_time_warp mode"
+            "volatile",
+            "time_offset must be 'volatile' in multi_time_warp mode"
         );
+    }
+
+    #[test]
+    fn tolerant_timeofday_is_disabled() {
+        // OTP returns `enabled` only when time_correction AND offset==FINAL.
+        // DREAM runs multi_time_warp (offset volatile, not FINAL) => `disabled`.
+        // Verified vs OTP 29.0.1 (default-booted node returns `disabled`).
+        // Previously unhandled (raised badarg).
+        let t = si("tolerant_timeofday").expect("tolerant_timeofday must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("tolerant_timeofday must be Atom");
+        };
+        assert_eq!(a.atom().as_str(), "disabled");
+    }
+
+    #[test]
+    fn message_queue_data_is_on_heap() {
+        // VM-wide default mailbox storage policy. OTP factory default = on_heap;
+        // DREAM spawns on_heap. Verified vs OTP 29.0.1. Previously unhandled
+        // (raised badarg).
+        let t = si("message_queue_data").expect("message_queue_data must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("message_queue_data must be Atom");
+        };
+        assert_eq!(a.atom().as_str(), "on_heap");
+    }
+
+    #[test]
+    fn dirty_io_schedulers_is_ten() {
+        // OTP's fixed default dirty-IO scheduler count is 10 (erl_init.c:867).
+        // DREAM had returned 0 (no dirty schedulers); OTP always reports >= 1.
+        // Verified vs OTP 29.0.1.
+        let t = si("dirty_io_schedulers").expect("dirty_io_schedulers must be Some");
+        match t.view() {
+            ReprView::Int(10) => {}
+            other => panic!("dirty_io_schedulers must be 10, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dirty_cpu_schedulers_is_at_least_one() {
+        // OTP asserts no_dirty_cpu_schedulers >= 1 (mandatory dirty schedulers).
+        // DREAM mirrors the normal scheduler count; the test ctx has no
+        // scheduler_info, so the >= 1 fallback applies.
+        for key in ["dirty_cpu_schedulers", "dirty_cpu_schedulers_online"] {
+            let t = si(key).unwrap_or_else(|| panic!("{key} must be Some"));
+            match t.view() {
+                ReprView::Int(n) if n >= 1 => {}
+                other => panic!("{key} must be an integer >= 1, got {other:?}"),
+            }
+        }
     }
 
     #[test]

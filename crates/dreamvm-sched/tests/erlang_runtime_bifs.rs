@@ -776,12 +776,14 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
         },
         other => panic!("fullsweep_after must be a 2-tuple, got {other:?}"),
     }
-    // time_warp_mode: no_time_warp
+    // time_warp_mode: multi_time_warp (OTP 29's default;
+    // erl_init.c::set_default_time_adj sets ERTS_MULTI_TIME_WARP_MODE on
+    // Linux/macOS). Verified vs OTP 29.0.1.
     match elems[9].view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
-            "no_time_warp",
-            "time_warp_mode must be no_time_warp"
+            "multi_time_warp",
+            "time_warp_mode must be multi_time_warp (OTP default)"
         ),
         other => panic!("time_warp_mode must be atom, got {other:?}"),
     }
@@ -816,9 +818,9 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
 /// - `allocated_areas`     -> `[]` (stub; feature not tracked at v0.6)
 /// - `lock_counting`       -> `false` atom (not compiled in)
 /// - `microstate_accounting` -> `undefined` atom (not enabled)
-/// - `dirty_cpu_schedulers`  -> 0 integer (DREAM has no dirty schedulers)
-/// - `dirty_cpu_schedulers_online` -> 0 integer
-/// - `dirty_io_schedulers` -> 0 integer
+/// - `dirty_cpu_schedulers`  -> integer >= 1 (mirrors normal sched count)
+/// - `dirty_cpu_schedulers_online` -> integer >= 1
+/// - `dirty_io_schedulers` -> 10 (OTP fixed default)
 /// - `garbage_collection`  -> proplist of four GC-default pairs
 ///
 /// OTP sources:
@@ -906,23 +908,26 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
         other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
     }
 
-    // dirty_cpu_schedulers: 0 (DREAM has no dirty schedulers).
+    // dirty_cpu_schedulers: integer >= 1. OTP makes dirty schedulers
+    // mandatory (`erl_process.c::erts_init_scheduling` asserts >= 1) and
+    // defaults the count to the normal scheduler count. DREAM mirrors the
+    // live scheduler count. Verified vs OTP 29.0.1 (returns the sched count).
     // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("dirty_cpu_schedulers", ...)` ->
     // `make_small(dirty_cpu)`.
     match elems[4].view() {
-        ReprView::Int(n) => assert_eq!(n, 0, "dirty_cpu_schedulers must be 0, got {n}"),
+        ReprView::Int(n) => assert!(n >= 1, "dirty_cpu_schedulers must be >= 1, got {n}"),
         other => panic!("dirty_cpu_schedulers must be int, got {other:?}"),
     }
 
-    // dirty_cpu_schedulers_online: 0.
+    // dirty_cpu_schedulers_online: integer >= 1 (mirrors the online count).
     match elems[5].view() {
-        ReprView::Int(n) => assert_eq!(n, 0, "dirty_cpu_schedulers_online must be 0, got {n}"),
+        ReprView::Int(n) => assert!(n >= 1, "dirty_cpu_schedulers_online must be >= 1, got {n}"),
         other => panic!("dirty_cpu_schedulers_online must be int, got {other:?}"),
     }
 
-    // dirty_io_schedulers: 0.
+    // dirty_io_schedulers: 10 (OTP's fixed default, `erl_init.c:867`).
     match elems[6].view() {
-        ReprView::Int(n) => assert_eq!(n, 0, "dirty_io_schedulers must be 0, got {n}"),
+        ReprView::Int(n) => assert_eq!(n, 10, "dirty_io_schedulers must be 10, got {n}"),
         other => panic!("dirty_io_schedulers must be int, got {other:?}"),
     }
 
