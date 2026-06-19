@@ -165,10 +165,15 @@ classes PASS (`http`/`/api/work` compute+GC+JSON+ETS = **0.968x, DREAM
 faster**; presence 1.44x; pingpong 1.71x) while only the dispatch-bound
 synthetic proxies breach the 3.0 cliff (saturation 44.5x, fanout 14x). This
 is the empirical hint that a realistic app may land far closer than the
-microbenches -- the quiet-box run is what decides it. NOTE confirmed: the
-attribution escript currently samples a STANDALONE idle node (decorative, not
-the live workload) -- the in-daemon `cluster rpc` re-wire below is required
-before attribution is meaningful.
+microbenches -- the quiet-box run is what decides it. Attribution is now wired
+to probe the LIVE workload VMs (DREAM via `cluster rpc`, C BEAM via `erl_call`,
+reductions + GC deltas around the load window), and the first live attribution
+LOCALIZES the cliff to DISPATCH: on the saturation/fanout basket DREAM did 16.1x
+the reductions (4.48B vs 278M) but only 0.01x the GC-words -- the residual is
+the interpreter dispatch loop, NOT GC (C4 already handles that), empirically
+corroborating ADR 0019. (DREAM scheduler-utilisation attribution reads `n/a` --
+`erlang:system_flag(scheduler_wall_time, true)` raises `badarg`; see the
+Observability gap.)
 
 Rig infrastructure: BUILT (the `/api/work` endpoint + its differential test,
 the `mixed`-mode load driver, the `scripts/perf-phase05-aggregate.sh`
@@ -1064,6 +1069,18 @@ Items the design deliberately does NOT own (kept here):
   are classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
   multi_time_warp), `kernel_poll` (false vs true).
+- **`scheduler_wall_time` -- now has a consumer (the Phase-0.5 attribution
+  probe).** `erlang:system_flag(scheduler_wall_time, true)` raises `badarg`
+  (unimplemented) and `erlang:statistics(scheduler_wall_time)` returns
+  `undefined`; OTP returns `[{SchedId, ActiveTime, TotalTime}, ...]` (the
+  microstate-accounting per-scheduler busy/total used by every perf tool +
+  `:recon`/`:observer` to compute scheduler utilisation). DREAM is now
+  multi-scheduler (ADR 0014), so the per-scheduler active/total clocks exist
+  in `dreamvm-sched` -- the gap is exposing them through the
+  `system_flag`/`statistics` BIFs (`dreamvm-bif-erlang` + a sched accessor).
+  Surfaced as a real consumer by the Phase-0.5 attribution re-wire (DREAM
+  scheduler-utilisation reads `n/a` there). Spans `dreamvm-sched` +
+  `dreamvm-bif-erlang`.
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
