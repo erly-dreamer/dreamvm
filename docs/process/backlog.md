@@ -157,28 +157,23 @@ verdict. Attribution is portable in-VM counters
 identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
 flamegraph is an opt-in `PERF=1` confirmation where the host permits.
 
-Work items (sequenced; correctness precedes perf):
-- [ ] App: add `GET /api/work` (compute + GC + large-JSON-serialize + ETS) to
-      `acceptance/phoenix_app/` + a boot-time ETS table; differential-assert it
-      in `crates/dreamvm-acceptance/tests/phoenix_features.rs` FIRST (byte-exact
-      on both VMs) before it is load-tested. Rebuild ebins.
-- [ ] Driver: add `https_post_body` + a weighted `mixed` mode to
-      `dreamvm-acceptance::ws_load` (40% WS-event / 15% saturation / 15% fanout
-      / 10% presence / 20% HTTP-work); wire flags in `ws-load-client`; unblock
-      the `presence` mode (Tracker fixed) + drop the stale "BLOCKED" comment in
-      the liveview rig.
-- [ ] Attribution shim: per-class `scheduler_wall_time`/`garbage_collection`/
-      `reductions` snapshots, identical on both VMs.
-- [ ] Rig: `scripts/perf-phase05-aggregate.sh` -- source the liveview rig's
-      boot/PKI/`SCHEDULERS` helpers; run the basket at MATCHED `+S{1,4,32}`;
-      compute the geomean aggregate + the 3-condition verdict (gated at `+S1`);
-      print the per-class attribution table + the `+S` scaling axis. Mandatory
-      resource guards (`remaining-perf-rigs.md` S4); `PERF=1` self-skips if
-      `perf` absent.
-- [ ] Doc: `docs/process/perf-phase05-aggregate-<date>.md` (verbatim output,
-      verdict, attribution, matched-`+S` scaling finding). Flip
-      `remaining-perf-rigs.md` S2 DESIGN-ONLY -> LANDED; point the
-      `performance-bar.md` aggregate-gate subsection at the new rig.
+Rig infrastructure: BUILT (the `/api/work` endpoint + its differential test,
+the `mixed`-mode load driver, the `scripts/perf-phase05-aggregate.sh`
+orchestrator + `phase05_attribution.escript` + the `phase05_verdict.py`
+geomean/3-condition math with a green offline self-test are all on `main`).
+Remaining work:
+- [ ] **The quiesced-host run (the actual gate measurement).** Run
+      `scripts/perf-phase05-aggregate.sh` on a dedicated quiet box (mise OTP +
+      release `dreamvm-cli` + acceptance ebins) and write
+      `docs/process/perf-phase05-aggregate-<date>.md` (verbatim output, the
+      `+S1` gating verdict, the `+S{4,32}` scaling axis, the per-class
+      attribution table). The dev box is shared/noisy + has no `perf`, so the
+      verdict is not trustworthy here -- this is the one step that needs a real
+      host. Then flip `remaining-perf-rigs.md` S2 DESIGN-ONLY -> LANDED.
+- [ ] Switch attribution sampling from the standalone-aligned-node form to
+      in-daemon `-eval`/cluster-rpc sampling into the live node (the script's
+      current form is portable + identical on both legs, but in-daemon is more
+      faithful; documented in the escript header).
 - [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
       test so "0 errors at `+S32`" is CI-asserted, not just documented.
 
