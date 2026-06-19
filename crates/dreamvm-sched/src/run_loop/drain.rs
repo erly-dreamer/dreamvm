@@ -2088,6 +2088,12 @@ impl Scheduler {
                 } => {
                     let key = to.into_inner();
 
+                    // Look up the initiator-side reply state the BIF recorded
+                    // (reply tag + reply-mode flags + monitor DOWN tag), keyed by
+                    // the spawn ref. Absent -> OTP defaults (tag `spawn_reply`,
+                    // both messages enabled, no custom DOWN tag).
+                    let reply_state = self.table.dist_spawn_reply_state.remove(request_id.inner());
+
                     // Install the initiator's local origin monitor. With the
                     // `monitor` spawn option the requester watches the new child
                     // keyed on the spawn ref; the reverse `DOP_MONITOR_P_EXIT`
@@ -2110,8 +2116,44 @@ impl Scheduler {
                         proc.monitors_out
                             .insert(request_id.inner().clone(), pid.inner().clone());
                     }
-                    let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
-                        self.env.atom_table.intern("spawn_reply"),
+
+                    // The `{monitor, [{tag, T}]}` custom DOWN tag: record it keyed
+                    // by the spawn ref so the reverse `DOP_MONITOR_P_EXIT` Down
+                    // renames `'DOWN'` -> `T`. Only on a confirmed monitored
+                    // success (the monitor that will fire the DOWN).
+                    if ok
+                        && monitor
+                        && let Some(tag) = reply_state.as_ref().and_then(|s| s.monitor_tag.clone())
+                    {
+                        self.table
+                            .monitor_tags
+                            .insert(request_id.inner().clone(), tag);
+                    }
+
+                    // Honour the `{reply, Mode}` gating: suppress the success
+                    // message under `SPAWN_NO_SMSG` (error_only/no), the error
+                    // message under `SPAWN_NO_EMSG` (success_only/no). OTP
+                    // `erl_proc_sig_queue.c:5784,5849` (`handle_dist_spawn_reply`).
+                    let suppressed = match &reply_state {
+                        Some(s) if ok => s.no_smsg,
+                        Some(s) => s.no_emsg,
+                        None => false,
+                    };
+                    if suppressed {
+                        continue;
+                    }
+
+                    // Build the reply with the recorded tag (default `spawn_reply`).
+                    let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
+                        Some(t) => t,
+                        None => {
+                            let Ok(idx) = self.env.atom_table.intern("spawn_reply") else {
+                                continue;
+                            };
+                            Term::atom_indexed(idx)
+                        }
+                    };
+                    let (Ok(ok_idx), Ok(error_idx)) = (
                         self.env.atom_table.intern("ok"),
                         self.env.atom_table.intern("error"),
                     ) else {
@@ -2120,7 +2162,7 @@ impl Scheduler {
 
                     let msg = if ok {
                         Term::tuple(vec![
-                            Term::atom_indexed(spawn_reply_idx),
+                            reply_tag,
                             Term::reference(DreamRef::new(request_id.into_inner())),
                             Term::atom_indexed(ok_idx),
                             Term::pid(DreamPid::new(pid.into_inner())),
@@ -2131,7 +2173,7 @@ impl Scheduler {
                             Err(_) => Term::atom_indexed(error_idx.clone()),
                         };
                         Term::tuple(vec![
-                            Term::atom_indexed(spawn_reply_idx),
+                            reply_tag,
                             Term::reference(DreamRef::new(request_id.into_inner())),
                             Term::atom_indexed(error_idx),
                             reason,
@@ -2638,6 +2680,35 @@ impl Scheduler {
                     // 2. `pool.any_module()` -- single-module-test fallback
                     //    (v0.2 legacy).
                     let arity = intent_args.len() as u32;
+
+                    // Spawn-target IS a native BIF (e.g. `spawn(erlang, node, [])`
+                    // or `erpc:multicall`'s `spawn_request(N, erlang, node, [])`).
+                    // OTP runs the child through `spawn_init({M,F,A})` ->
+                    // `apply(M, F, A)`, which dispatches the BIF and the process
+                    // exits `normal` with the (discarded) result -- NOT the
+                    // preloaded `M.beam` body, which for a C-BIF declaration is
+                    // just `erlang:nif_error(undefined)`. DREAM resolves the
+                    // bytecode entry below and would jump straight into that
+                    // `nif_error` stub (exiting `{undefined, ...}`), because the
+                    // BIF intercept normally fires at the `call_ext` *call site*
+                    // and the spawn-intent path jumps *into* the body. So
+                    // intercept a synchronous registered BIF here, mirroring the
+                    // `op_call_ext` precedence (native BIF wins over the autoloaded
+                    // stub). Only the synchronous `Term`/`Exception` result is
+                    // handled; a `Trap`/HO return (none of the spawn-as-BIF cases)
+                    // falls through to the bytecode path. The module/function are
+                    // gated on the BIF tables, so a user `M:F/A` that shares a
+                    // BIF's name is never mis-dispatched (it is not registered).
+                    if let Some(reason) = self.dispatch_spawn_target_bif(
+                        &pid,
+                        &intent_module,
+                        &intent_function,
+                        &intent_args,
+                    ) {
+                        self.table.exit_process(&pid, reason);
+                        continue;
+                    }
+
                     // Autoload the target module from the code path if it is not
                     // yet in the dispatch table. OTP runs the child through
                     // `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`; an
@@ -2958,5 +3029,100 @@ impl Scheduler {
                 .expect("atom table cap exceeded"),
         );
         dreamvm_term::Term::tuple(vec![undef, stacktrace])
+    }
+
+    /// Dispatch a spawn-target MFA that is a registered synchronous native BIF,
+    /// returning the child's `ExitReason` -- or `None` if `M:F/arity` is not a
+    /// BIF (so the caller resolves the bytecode entry as usual).
+    ///
+    /// Mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)`: a process whose
+    /// initial call is a BIF runs the BIF and exits (the return value is
+    /// discarded). On success -> `Normal`; on a raised exception -> the
+    /// OTP-faithful crash reason for the class. Only synchronous (`Term` /
+    /// `Exception`) BIF results are handled; a `Trap`/HO return falls through to
+    /// the bytecode path (none of the spawn-as-BIF call sites trap).
+    ///
+    /// The process-BIF table (`wants_process` BIFs like `erlang:node/0`,
+    /// `erlang:self/0`) is checked first because those are the common spawn-as-BIF
+    /// targets and need the `&mut ProcessTable`; then the plain BIF table for
+    /// context-free BIFs. A user module export that merely shares a BIF name is
+    /// never registered in either table, so it is left to the bytecode path.
+    fn dispatch_spawn_target_bif(
+        &mut self,
+        pid: &ErlPid,
+        module: &AtomIndex,
+        function: &AtomIndex,
+        args: &[Term],
+    ) -> Option<ExitReason> {
+        let mod_name = module.atom().as_str();
+        let fun_name = function.atom().as_str();
+        let arity = args.len() as u32;
+        let caller = DreamPid::new(pid.clone());
+
+        // Process-context BIF (needs &mut ProcessTable).
+        if let Some(idx) = self
+            .env
+            .bifs
+            .process_bif_table
+            .lookup(mod_name, fun_name, arity)
+        {
+            let result =
+                self.env
+                    .bifs
+                    .process_bif_table
+                    .dispatch(idx, &caller, args, &mut self.table);
+            return Some(self.spawn_target_bif_exit_reason(result));
+        }
+
+        // Context-free BIF (no ProcessTable). Process-context BIFs reach the
+        // plain table via sentinel indices (>= PROCESS_BIF_SENTINEL_BASE) and
+        // panic if dispatched here; they were already handled by the process-BIF
+        // arm above. `entry_view` returns `Some` only for a real dispatchable
+        // inventory/ext entry (a sentinel's index is past the table), so it is
+        // the public guard that keeps a sentinel out of `dispatch`.
+        if let Some(bif_ref) = self.env.bifs.bif_table.lookup(mod_name, fun_name, arity)
+            && self.env.bifs.bif_table.entry_view(bif_ref).is_some()
+        {
+            let result = self.env.bifs.bif_table.dispatch(bif_ref, args);
+            return Some(self.spawn_target_bif_exit_reason(result));
+        }
+
+        None
+    }
+
+    /// Map a synchronous spawn-target BIF result to the child's `ExitReason`.
+    /// Success (any `Term`) -> `Normal` (the return is discarded, OTP-faithful).
+    /// A raised exception -> the class-appropriate uncaught crash reason:
+    /// `error:R` -> `{R, Stacktrace}`, `exit:R` -> `R`, `throw:V` ->
+    /// `{nocatch, V}` (OTP `beam_common.c` exit-reason construction). The
+    /// stacktrace is the BIF's (often empty here), matching what an immediately-
+    /// crashing spawned BIF produces.
+    fn spawn_target_bif_exit_reason(
+        &self,
+        result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception>,
+    ) -> ExitReason {
+        match result {
+            Ok(_) => ExitReason::Normal,
+            Err(exc) => {
+                let reason = match exc.class {
+                    dreamvm_error::Class::Exit => exc.value,
+                    dreamvm_error::Class::Throw => {
+                        let nocatch = dreamvm_term::Term::atom_indexed(
+                            self.env
+                                .atom_table
+                                .intern("nocatch")
+                                .expect("atom table cap exceeded"),
+                        );
+                        dreamvm_term::Term::tuple(vec![nocatch, exc.value])
+                    }
+                    dreamvm_error::Class::Error => {
+                        // {Reason, Stacktrace}; the BIF's stacktrace is usually
+                        // empty for an immediate spawn-as-BIF crash.
+                        dreamvm_term::Term::tuple(vec![exc.value, dreamvm_term::Term::nil()])
+                    }
+                };
+                ExitReason::Abnormal(reason)
+            }
+        }
     }
 }

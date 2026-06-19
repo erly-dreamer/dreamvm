@@ -10,13 +10,13 @@
 //! `mnesia_dist_driver.erl` fixture run on two `erl` peer nodes; the oracle is
 //! recorded inline next to each assertion).
 //!
-//! # Why this is currently FAILING-FIRST (the recorded blocker)
+//! # The blocker this test gates (now fixed)
 //!
-//! On DREAM today the cluster does NOT form: `mnesia:change_config(extra_db_nodes,
-//! [N2])` hangs. Root-caused to a single broken primitive --
-//! `erlang:spawn_request/5` ignores the `{reply, error_only}`, `{reply_tag, T}`,
-//! and `{monitor, [{tag, T}]}` options (it always sends a *success* spawn_reply
-//! with the *default* `spawn_reply` tag). The chain:
+//! Forming the cluster requires `mnesia:change_config(extra_db_nodes, [N2])`,
+//! which routes through `erpc:multicall` -> `rpc:multicall` ->
+//! `mnesia_monitor:negotiate_protocol`. `erpc:multicall` issues a
+//! `spawn_request(.., [{reply, error_only}, {reply_tag, T}, {monitor, [{tag, T}]}])`
+//! and selective-receives only the custom `{T, ReqId, ...}` tag. The chain:
 //!
 //!   erpc:multicall (lib/kernel/src/erpc.erl mcall_send_request/5)
 //!     -> spawn_request(.., [{reply,error_only},{reply_tag,T},{monitor,[{tag,T}]}])
@@ -25,33 +25,25 @@
 //!     -> multicall/2 -> rpc:multicall/4
 //!   mnesia_controller:connect_nodes2/3 (change_config) blocks on negotiate.
 //!
-//! `erpc:multicall`'s selective receive matches only the custom `{T, ReqId, ...}`
-//! tags, so the default-tagged reply never matches and the call blocks forever
-//! (infinity timeout) -> distributed mnesia never forms.
+//! DREAM previously ignored the OTP-24+ tuple-form options on
+//! `erts_internal:spawn_request/4` + `dist_spawn_request/4`: it always sent a
+//! *success* `spawn_reply` with the *default* `spawn_reply` tag, so the custom-
+//! tagged selective receive never matched and the call blocked forever.
 //!
-//! The owning fix lives in `dreamvm-bif-erlang`
-//! (`erts_internal:dist_spawn_request/4` -- parse `reply` / `reply_tag` /
-//! `monitor` `{tag, _}`) and `dreamvm-distribution`'s spawn-reply + monitor-DOWN
-//! delivery (honour the custom tags + suppress the success reply under
-//! `error_only`). The two `spawn_request_*` assertions below are the irreducible
-//! reproduction; the `mnesia_*` ones are the integration surface that rides on
-//! it.
+//! The fix parses the full option set in `dreamvm-bif-erlang`
+//! (`erts_internal:spawn_request/4` + `dist_spawn_request/4` -- `reply` /
+//! `reply_tag` / `{monitor, [{tag, _}]}`), records the initiator-side reply state
+//! (`ProcessTable::dist_spawn_reply_state`), and threads it through the inbound
+//! `DOP_SPAWN_REPLY` handlers in `dreamvm-sched` + `dreamvm-distribution` (honour
+//! the custom reply/DOWN tags + suppress the success reply under `error_only`).
+//! The two `spawn_request_*` assertions below are the irreducible reproduction;
+//! the `mnesia_*` ones are the integration surface that rides on it.
 //!
 //! Self-skips green (like `cluster_lab_smoke`) when the mise OTP toolchain or the
 //! `dreamvm-cli` binary is absent, or the cluster never forms (sandboxed
 //! loopback). A formed cluster with a wrong/hung result FAILS -- that is the
-//! point of the oracle.
-//!
-//! # `#[ignore]` -- committed RED-when-run, not in the default suite
-//!
-//! The test is `#[ignore]`'d (same discipline as `dist_spawn_initiator` and
-//! `dist_exit_link_e2e`'s reverse-link step): the blocker it captures is a real,
-//! durably-recorded `src/` defect, so the test would fail if run by default. It
-//! asserts the full OTP-faithful shape, so it passes the moment the
-//! `spawn_request` option-handling fix lands. Reproduce it explicitly with
-//! `cargo test -p dreamvm-acceptance --test mnesia_dist -- --ignored --nocapture`.
-//! Filed in the backlog under "Distribution -> Dist `spawn_request` custom-tag +
-//! reply-mode options (PROMOTED)".
+//! point of the oracle. Run explicitly with
+//! `cargo test -p dreamvm-acceptance --test mnesia_dist -- --nocapture`.
 
 mod harness;
 
@@ -109,13 +101,6 @@ fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
 }
 
 #[test]
-#[ignore = "FAILING-FIRST: distributed mnesia cannot form a 2-node cluster on \
-            DREAM -- erts_internal:dist_spawn_request/4 ignores the {reply, \
-            error_only}/{reply_tag, T}/{monitor, [{tag, T}]} options, so \
-            erpc:multicall (and thus rpc:multicall -> \
-            mnesia_monitor:negotiate_protocol -> change_config) hangs. See the \
-            backlog 'Distribution -> Dist spawn_request custom-tag + reply-mode \
-            options (PROMOTED)'. Run with `-- --ignored` to reproduce."]
 fn two_node_mnesia_replicates_matching_otp() {
     // Materialise the driver onto a temp ebin via the pinned erlc.
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

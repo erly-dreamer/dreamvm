@@ -6781,19 +6781,92 @@ fn bif_erts_internal_dist_spawn_request_4(
         .and_then(|p| p.group_leader.clone())
         .unwrap_or_else(|| caller_erl.clone());
 
-    // Parse the `link` / `monitor` spawn options out of `Opts`. OTP scans the
-    // option list for `am_link` / `am_monitor` and translates them to
-    // `ERTS_ML_FLG_SPAWN_LINK` / `ERTS_ML_FLG_SPAWN_MONITOR` (`dist.c:5887`,
-    // `dist.c:5890`); the daemon carries them into the `DOP_SPAWN_REQUEST`
-    // option list so the target node establishes the link/monitor on the new
-    // child and emits the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` on its exit.
-    let opts_list = collect_list(&opts);
-    let has_link = opts_list
-        .iter()
-        .any(|o| matches!(o.view(), ReprView::Atom(a) if a.atom().as_str() == "link"));
-    let has_monitor = opts_list
-        .iter()
-        .any(|o| matches!(o.view(), ReprView::Atom(a) if a.atom().as_str() == "monitor"));
+    // Parse the spawn options out of `Opts`. OTP scans the option list and
+    // translates them into the pending `ERTS_MON_TYPE_DIST_PROC` monitor it
+    // creates keyed on the spawn ref (`dist.c:5878..6092`):
+    //
+    //   * `link` / `monitor` (bare atoms) and `{link, _}` / `{monitor, MonOpts}`
+    //     -> `ERTS_ML_FLG_SPAWN_LINK` / `ERTS_ML_FLG_SPAWN_MONITOR`; carried into
+    //     the `DOP_SPAWN_REQUEST` option list so the target node establishes the
+    //     link/monitor and emits the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`.
+    //   * `{reply, yes|no|error_only|success_only}` -> `SPAWN_NO_SMSG` /
+    //     `SPAWN_NO_EMSG` flags governing which spawn_reply (success/error) the
+    //     INITIATOR delivers locally when the `DOP_SPAWN_REPLY` arrives.
+    //   * `{reply_tag, T}` -> the local reply message tag (default `spawn_reply`).
+    //   * `{monitor, [{tag, T}]}` -> the custom DOWN tag for the origin monitor.
+    //
+    // Only `link`/`monitor` ride the wire; `reply`/`reply_tag`/`monitor_tag` are
+    // purely local concerns recorded in `dist_spawn_reply_state` (mirroring OTP's
+    // pending monitor `tag` / `monitor_tag` / `monitor_oflags`) and consumed by
+    // the inbound `DOP_SPAWN_REPLY` handlers.
+    let mut has_link = false;
+    let mut has_monitor = false;
+    let mut reply_tag = cached_atom!("spawn_reply");
+    let mut no_smsg = false;
+    let mut no_emsg = false;
+    let mut monitor_tag: Option<Term> = None;
+    for o in collect_list(&opts) {
+        if is_atom_named(&o, "link") {
+            has_link = true;
+        } else if is_atom_named(&o, "monitor") {
+            has_monitor = true;
+        } else if let ReprView::Tuple(elems) = o.view()
+            && elems.len() == 2
+        {
+            if is_atom_named(&elems[0], "link") {
+                has_link = true;
+            } else if is_atom_named(&elems[0], "monitor") {
+                has_monitor = true;
+                monitor_tag = parse_monitor_opts(&elems[1])?.tag;
+            } else if is_atom_named(&elems[0], "reply_tag") {
+                reply_tag = elems[1].clone();
+            } else if is_atom_named(&elems[0], "reply") {
+                // OTP `erl_process.c:12370`: error_only -> NO_SMSG;
+                // success_only -> NO_EMSG; no -> both; yes -> neither.
+                if is_atom_named(&elems[1], "error_only") {
+                    no_smsg = true;
+                    no_emsg = false;
+                } else if is_atom_named(&elems[1], "success_only") {
+                    no_smsg = false;
+                    no_emsg = true;
+                } else if is_atom_named(&elems[1], "no") {
+                    no_smsg = true;
+                    no_emsg = true;
+                } else if is_atom_named(&elems[1], "yes") {
+                    no_smsg = false;
+                    no_emsg = false;
+                }
+            }
+        }
+    }
+
+    // Record the initiator-side reply state keyed by the spawn ref. The inbound
+    // `DOP_SPAWN_REPLY` handler looks this up to honour the reply mode + custom
+    // tags. Detach the `Term` tags off-heap (retained across the round trip, the
+    // same C4 ownership-boundary discipline as `monitor_tags`).
+    if no_smsg
+        || no_emsg
+        || monitor_tag.is_some()
+        || !matches!(reply_tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply")
+    {
+        let reply_tag_off = reply_tag.copy_into(&mut Arena::off_heap());
+        reply_tag_off.debug_assert_off_heap("dist_spawn_request reply_tag");
+        let monitor_tag_off = monitor_tag.map(|t| {
+            let off = t.copy_into(&mut Arena::off_heap());
+            off.debug_assert_off_heap("dist_spawn_request monitor tag");
+            off
+        });
+        table.dist_spawn_reply_state.insert(
+            request_ref.clone(),
+            dreamvm_process::DistSpawnReplyState {
+                reply_tag: reply_tag_off,
+                no_smsg,
+                no_emsg,
+                monitor: has_monitor,
+                monitor_tag: monitor_tag_off,
+            },
+        );
+    }
 
     // Queue the pending spawn request.
     table
@@ -6938,6 +7011,9 @@ fn bif_erts_internal_spawn_request_4(
     let mut do_link = false;
     let mut do_monitor = false;
     let mut reply_tag = cached_atom!("spawn_reply");
+    // `{monitor, [{tag, T}]}` custom DOWN tag, recorded in `monitor_tags` after
+    // the monitor is installed so the child's DOWN carries `T` not `'DOWN'`.
+    let mut monitor_tag: Option<Term> = None;
     // Default reply == yes: send the success message.
     let mut send_success = true;
     let mut cur = opts_term.clone();
@@ -6952,16 +7028,20 @@ fn bif_erts_internal_spawn_request_4(
                 } else if let ReprView::Tuple(elems) = head.view() {
                     if elems.len() == 2 {
                         if is_atom_named(&elems[0], "monitor") {
-                            // {monitor, MonitorOpts} -- set up a plain monitor.
-                            // Alias-bearing monitor opts are an additive
-                            // refinement; the plain monitor arm covers the
-                            // common path and the DOWN delivery.
+                            // {monitor, MonitorOpts} -- set up a monitor, honouring
+                            // the OTP 24+ `{tag, T}` custom DOWN tag. OTP's
+                            // `erts_monitor_opts` extracts the tag here
+                            // (`erl_process.c:12408`) and sets it on the spawned
+                            // monitor so the DOWN renames `'DOWN'` -> `T`.
                             do_monitor = true;
+                            monitor_tag = parse_monitor_opts(&elems[1])?.tag;
                         } else if is_atom_named(&elems[0], "reply_tag") {
                             reply_tag = elems[1].clone();
                         } else if is_atom_named(&elems[0], "reply") {
                             // yes -> send success; no/error_only -> suppress
                             // the local success message; success_only -> send.
+                            // (A local spawn always succeeds, so the error branch
+                            // never fires; `success_only`/`yes` leave success on.)
                             if is_atom_named(&elems[1], "no")
                                 || is_atom_named(&elems[1], "error_only")
                             {
@@ -7037,7 +7117,16 @@ fn bif_erts_internal_spawn_request_4(
     let ref_term = Term::reference(Ref::new(request_ref.clone()));
 
     if do_monitor {
-        table.monitor(&caller_erl, &child_erl, request_ref);
+        table.monitor(&caller_erl, &child_erl, request_ref.clone());
+        // Record the OTP 24+ `{monitor, [{tag, T}]}` custom DOWN tag keyed by the
+        // spawn/monitor ref so the child's DOWN renames `'DOWN'` -> `T`. Detach
+        // off-heap (retained until the monitor fires/demonitors -- the same
+        // discipline as `erlang:monitor/3`'s tag).
+        if let Some(tag) = monitor_tag {
+            let tag_off = tag.copy_into(&mut Arena::off_heap());
+            tag_off.debug_assert_off_heap("erts_internal:spawn_request/4 monitor tag");
+            table.monitor_tags.insert(request_ref, tag_off);
+        }
     }
 
     // Deliver the success spawn_reply to the caller's own mailbox BEFORE
@@ -15479,6 +15568,144 @@ mod tests {
         );
     }
 
+    /// Drive the local `spawn_request/4` and return `(returned_ref, mailbox)`.
+    fn local_spawn_request(at: &Arc<AtomTable>, pt: &mut ProcessTable, opts: Term) -> (Term, Pid) {
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+        let result = bif_erts_internal_spawn_request_4_inner(
+            &caller,
+            atom_term(at, "mymod"),
+            atom_term(at, "child"),
+            Term::nil(),
+            opts,
+            pt,
+        )
+        .expect("valid spawn_request must succeed");
+        assert!(
+            matches!(result.view(), ReprView::Ref(_)),
+            "spawn_request returns a reference"
+        );
+        (result, caller)
+    }
+
+    /// `{reply_tag, T}` renames the success spawn_reply's first element to `T`.
+    /// OTP `erl_process.c:12391` (`am_reply_tag` -> `*tag = val`) +
+    /// `erts_send_local_spawn_reply` building `TUPLE4(tag, ref, ok, pid)`.
+    #[test]
+    fn spawn_request_custom_reply_tag_renames_the_success_message() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let reply_opt = Term::tuple(vec![atom_term(&at, "reply_tag"), atom_term(&at, "myreply")]);
+        let opts = Term::cons(reply_opt, Term::nil());
+        let (req, caller) = local_spawn_request(&at, &mut pt, opts);
+
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        let msg = caller_proc.mailbox.iter().next().expect("one message");
+        let ReprView::Tuple(elems) = msg.view() else {
+            panic!("spawn_reply must be a tuple, got {msg:?}");
+        };
+        assert_eq!(elems.len(), 4, "{{Tag, Ref, ok, Pid}}");
+        assert!(
+            is_atom_named(&elems[0], "myreply"),
+            "the custom reply tag must replace `spawn_reply`, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!((elems[1].view(), req.view()), (ReprView::Ref(a), ReprView::Ref(b)) if a == b),
+            "ref-correlated to the returned request id"
+        );
+        assert!(is_atom_named(&elems[2], "ok"));
+    }
+
+    /// `{reply, success_only}` still delivers the success message on a local
+    /// (always-succeeding) spawn. OTP `erl_process.c:12378`: success_only sets
+    /// `SPO_NO_EMSG` only, leaving `SPO_NO_SMSG` clear -> the success reply fires.
+    #[test]
+    fn spawn_request_reply_success_only_still_delivers_success() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let reply_opt = Term::tuple(vec![
+            atom_term(&at, "reply"),
+            atom_term(&at, "success_only"),
+        ]);
+        let opts = Term::cons(reply_opt, Term::nil());
+        let (_req, caller) = local_spawn_request(&at, &mut pt, opts);
+
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            1,
+            "{{reply, success_only}} must still deliver the success spawn_reply"
+        );
+    }
+
+    /// `{reply, error_only}` suppresses the success message (a local spawn
+    /// always succeeds, so nothing is delivered). OTP `erl_process.c:12372`:
+    /// error_only sets `SPO_NO_SMSG`. With `monitor`, the result reaches the
+    /// caller via the monitor DOWN -- the exact `sr_default` shape.
+    #[test]
+    fn spawn_request_reply_error_only_suppresses_success_and_monitors() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let reply_opt = Term::tuple(vec![atom_term(&at, "reply"), atom_term(&at, "error_only")]);
+        let opts = Term::cons(
+            reply_opt,
+            Term::cons(atom_term(&at, "monitor"), Term::nil()),
+        );
+        let (req, caller) = local_spawn_request(&at, &mut pt, opts);
+        let req_ref = match req.view() {
+            ReprView::Ref(r) => r.clone(),
+            other => panic!("expected ref, got {other:?}"),
+        };
+
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            0,
+            "{{reply, error_only}} must suppress the success spawn_reply"
+        );
+        assert!(
+            caller_proc.monitors_out.contains_key(&req_ref.0),
+            "the `monitor` option must install a monitor keyed on the request ref"
+        );
+    }
+
+    /// `{monitor, [{tag, T}]}` records `T` as the custom DOWN tag for the
+    /// spawn/monitor ref, so the child's DOWN renames `'DOWN'` -> `T`. This is
+    /// the `sr_customtag` shape. OTP `erl_process.c:12408` (`erts_monitor_opts`
+    /// extracts the tag) + `erl_process.c:12940` (sets `so->monitor_tag`).
+    #[test]
+    fn spawn_request_monitor_with_tag_records_custom_down_tag() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let tag_opt = Term::tuple(vec![atom_term(&at, "tag"), atom_term(&at, "mytag")]);
+        let mon_opt = Term::tuple(vec![
+            atom_term(&at, "monitor"),
+            Term::cons(tag_opt, Term::nil()),
+        ]);
+        let opts = Term::cons(mon_opt, Term::nil());
+        let (req, caller) = local_spawn_request(&at, &mut pt, opts);
+        let req_ref = match req.view() {
+            ReprView::Ref(r) => r.clone(),
+            other => panic!("expected ref, got {other:?}"),
+        };
+
+        // The monitor is installed and the custom DOWN tag is recorded keyed by
+        // the spawn ref (the DOWN-build sites consult `monitor_tags`).
+        let caller_proc = pt.get(caller.inner()).expect("caller present");
+        assert!(
+            caller_proc.monitors_out.contains_key(&req_ref.0),
+            "the {{monitor, _}} option must install a monitor"
+        );
+        let recorded = pt
+            .monitor_tags
+            .get(&req_ref.0)
+            .expect("the {{tag, T}} custom DOWN tag must be recorded for the spawn ref");
+        assert!(
+            is_atom_named(recorded, "mytag"),
+            "the recorded DOWN tag must be `mytag`, got {recorded:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // erts_internal:dist_spawn_request/4 (remote-spawn initiation)
     //
@@ -15545,6 +15772,86 @@ mod tests {
             .args
             .debug_assert_off_heap("queued dist_spawn_request args must be detached off-heap");
         assert_eq!(queued.arity, 1, "[CoordPid] has arity 1");
+    }
+
+    /// `dist_spawn_request/4` records the initiator-side reply state (reply tag,
+    /// the `{reply, Mode}` flags, and the `{monitor, [{tag, T}]}` DOWN tag) keyed
+    /// by the spawn ref -- the exact `erpc:multicall` option shape. The inbound
+    /// `DOP_SPAWN_REPLY` handler consumes this to honour the reply mode + custom
+    /// tags. OTP records the equivalent on its pending `ERTS_MON_TYPE_DIST_PROC`
+    /// monitor (`dist.c:6092`).
+    #[test]
+    fn dist_spawn_request_records_reply_state_for_erpc_multicall_shape() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+        // [{reply, error_only}, {reply_tag, T}, {monitor, [{tag, T}]}] -- the
+        // erpc:multicall mcall_send_request/5 option list.
+        let reply = Term::tuple(vec![atom_term(&at, "reply"), atom_term(&at, "error_only")]);
+        let reply_tag = Term::tuple(vec![atom_term(&at, "reply_tag"), atom_term(&at, "mytag")]);
+        let mon_tag = Term::tuple(vec![atom_term(&at, "tag"), atom_term(&at, "mytag")]);
+        let monitor = Term::tuple(vec![
+            atom_term(&at, "monitor"),
+            Term::cons(mon_tag, Term::nil()),
+        ]);
+        let opts = Term::cons(
+            reply,
+            Term::cons(reply_tag, Term::cons(monitor, Term::nil())),
+        );
+        let mfa = Term::tuple(vec![
+            atom_term(&at, "erlang"),
+            atom_term(&at, "node"),
+            Term::nil(),
+        ]);
+
+        let result = bif_erts_internal_dist_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "n2@127.0.0.1"),
+            mfa,
+            opts,
+            atom_term(&at, "spawn_request"),
+            &mut pt,
+        )
+        .expect("a valid dist_spawn_request returns a bare Ref for `spawn_request`");
+
+        // `spawn_request` tag -> a bare Ref (not the {Ref, MonOpt} tuple).
+        let req_ref = match result.view() {
+            ReprView::Ref(r) => r.inner().clone(),
+            other => panic!("expected a bare ref for spawn_request, got {other:?}"),
+        };
+
+        let state = pt
+            .dist_spawn_reply_state
+            .get(&req_ref)
+            .expect("the initiator reply state must be recorded keyed by the spawn ref");
+        assert!(
+            is_atom_named(&state.reply_tag, "mytag"),
+            "the {{reply_tag, T}} must be recorded, got {:?}",
+            state.reply_tag
+        );
+        assert!(state.no_smsg, "{{reply, error_only}} sets SPAWN_NO_SMSG");
+        assert!(
+            !state.no_emsg,
+            "{{reply, error_only}} leaves SPAWN_NO_EMSG clear"
+        );
+        assert!(state.monitor, "the `monitor` option was requested");
+        let mon_tag = state
+            .monitor_tag
+            .as_ref()
+            .expect("the {{monitor, [{{tag, T}}]}} DOWN tag must be recorded");
+        assert!(
+            is_atom_named(mon_tag, "mytag"),
+            "the monitor DOWN tag must be `mytag`, got {mon_tag:?}"
+        );
+
+        // The wire request carries the monitor flag (link absent).
+        let queued = &pt.pending_dist_spawn_requests[0];
+        assert!(
+            queued.monitor,
+            "the wire DOP_SPAWN_REQUEST sets the monitor flag"
+        );
+        assert!(!queued.link, "no link option was given");
     }
 
     /// The timer detach (now `OffHeapTerm::detach`, the type the wheel takes)

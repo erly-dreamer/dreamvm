@@ -904,6 +904,50 @@ impl PendingDistSpawnRequest {
     }
 }
 
+/// Initiator-side per-request reply state for a distributed `spawn_request`.
+///
+/// OTP records the reply tag, the reply-mode flags (`SPAWN_NO_SMSG` /
+/// `SPAWN_NO_EMSG`), and the monitor tag on a *pending* `ERTS_MON_TYPE_DIST_PROC`
+/// monitor keyed on the spawn ref at request time (`dist.c:6092`
+/// `erts_monitor_create(..., tag, monitor_tag)` with `monitor_oflags`). When the
+/// `DOP_SPAWN_REPLY` arrives, `handle_dist_spawn_reply` patches the stored `tag`
+/// into the success/error message and suppresses it per the flags
+/// (`erl_proc_sig_queue.c:5784,5849`); on a monitored success the eventual DOWN
+/// carries the `monitor_tag`.
+///
+/// DREAM keeps the wire `DOP_SPAWN_REPLY` tag-free (matching OTP -- the tag is a
+/// purely local concern) and threads the per-ref state through this map instead
+/// of widening the `DistEvent::SpawnReply` event. The initiating BIF
+/// (`erts_internal:dist_spawn_request/4`) records an entry; the inbound-reply
+/// handlers (`dreamvm-distribution` router + `dreamvm-sched` `apply_dist_events`)
+/// consume it to honour the reply mode + custom tags.
+///
+/// The `reply_tag` / `monitor_tag` `Term`s are detached off-heap on insert (the
+/// same C4 ownership-boundary discipline as [`ProcessTable::monitor_tags`]): they
+/// are retained across the request/reply round trip, so they must not share the
+/// initiating process's collectable arena. Off-heap terms are GC-independent and
+/// therefore need no rootset entry.
+#[derive(Debug, Clone)]
+pub struct DistSpawnReplyState {
+    /// The reply message tag (`{Tag, Ref, ok|error, Pid|Reason}`). Default
+    /// `spawn_reply`; overridden by `{reply_tag, T}`. Detached off-heap.
+    pub reply_tag: Term,
+    /// `SPAWN_NO_SMSG`: suppress the SUCCESS reply (`{reply, error_only}` /
+    /// `{reply, no}`).
+    pub no_smsg: bool,
+    /// `SPAWN_NO_EMSG`: suppress the ERROR reply (`{reply, success_only}` /
+    /// `{reply, no}`).
+    pub no_emsg: bool,
+    /// The `monitor` option was requested -- install the origin monitor on a
+    /// confirming reply.
+    pub monitor: bool,
+    /// `{monitor, [{tag, T}]}` custom DOWN tag, if given. Recorded in
+    /// `monitor_tags` keyed by the spawn ref when the confirming reply installs
+    /// the origin monitor, so the reverse `DOP_MONITOR_P_EXIT` Down carries `T`
+    /// instead of `'DOWN'`. Detached off-heap.
+    pub monitor_tag: Option<Term>,
+}
+
 /// The process registry for a single DREAM node.
 ///
 /// Keyed by the canonical `erly_symbols::Pid` (the globally-unique identifier).
@@ -1073,6 +1117,21 @@ pub struct ProcessTable {
     /// OTP: `erts/emulator/beam/erl_monitor_link.h` `ErtsMonitorDataExtended`
     /// `u.refc` + the `tag` term; `erts_monitor_opts` `am_tag`.
     pub monitor_tags: HashMap<ErlRef, Term>,
+
+    /// Initiator-side reply state for outstanding distributed `spawn_request`s,
+    /// keyed by the spawn correlation ref: `request_ref -> DistSpawnReplyState`.
+    ///
+    /// Populated by `erts_internal:dist_spawn_request/4` (the reply tag, the
+    /// `reply` mode flags, and the `{monitor, [{tag, T}]}` DOWN tag). Consumed
+    /// (and removed) by the inbound `DOP_SPAWN_REPLY` handlers in
+    /// `dreamvm-distribution` + `dreamvm-sched`, which honour the reply mode and
+    /// custom tags. Mirrors OTP's pending `ERTS_MON_TYPE_DIST_PROC` monitor that
+    /// carries `tag` / `monitor_tag` / `monitor_oflags` across the round trip
+    /// (`dist.c:6092`, consumed in `erl_proc_sig_queue.c` `handle_dist_spawn_reply`).
+    ///
+    /// The stored `Term` tags are detached off-heap on insert, so this map needs
+    /// no GC rootset entry (see [`DistSpawnReplyState`]).
+    pub dist_spawn_reply_state: HashMap<ErlRef, DistSpawnReplyState>,
 
     /// Local name registry: atom name -> pid-or-port.
     ///
@@ -1244,6 +1303,7 @@ impl ProcessTable {
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
             monitor_tags: HashMap::new(),
+            dist_spawn_reply_state: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
@@ -1290,6 +1350,7 @@ impl ProcessTable {
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: HashMap::new(),
             monitor_tags: HashMap::new(),
+            dist_spawn_reply_state: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers,

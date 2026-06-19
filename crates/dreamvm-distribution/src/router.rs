@@ -1821,6 +1821,12 @@ pub fn apply_events_to_table(
             } => {
                 let key = to.into_inner();
 
+                // Look up the initiator-side reply state the BIF recorded (reply
+                // tag + reply-mode flags + monitor DOWN tag), keyed by the spawn
+                // ref. Absent -> OTP defaults. Mirrors the live `apply_dist_events`
+                // path in `dreamvm-sched`.
+                let reply_state = table.dist_spawn_reply_state.remove(request_id.inner());
+
                 // Install the initiator's local origin monitor on a successful
                 // spawn whose reply confirmed the monitor (mirrors the live
                 // `apply_dist_events` path in `dreamvm-sched`): the reverse
@@ -1836,19 +1842,49 @@ pub fn apply_events_to_table(
                         .insert(request_id.inner().clone(), pid.inner().clone());
                 }
 
-                // Build {spawn_reply, Ref, ok|error, Pid|Reason}.
-                let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
-                    atom_table.intern("spawn_reply"),
-                    atom_table.intern("ok"),
-                    atom_table.intern("error"),
-                ) else {
+                // `{monitor, [{tag, T}]}` custom DOWN tag: record it keyed by the
+                // spawn ref so the reverse `DOP_MONITOR_P_EXIT` Down renames
+                // `'DOWN'` -> `T`. Only on a confirmed monitored success.
+                if ok
+                    && monitor
+                    && let Some(tag) = reply_state.as_ref().and_then(|s| s.monitor_tag.clone())
+                {
+                    table.monitor_tags.insert(request_id.inner().clone(), tag);
+                }
+
+                // Honour `{reply, Mode}`: suppress the success message under
+                // `SPAWN_NO_SMSG` (error_only/no), the error message under
+                // `SPAWN_NO_EMSG` (success_only/no).
+                let suppressed = match &reply_state {
+                    Some(s) if ok => s.no_smsg,
+                    Some(s) => s.no_emsg,
+                    None => false,
+                };
+                if suppressed {
+                    continue;
+                }
+
+                // Build {Tag, Ref, ok|error, Pid|Reason} with the recorded tag
+                // (default `spawn_reply`).
+                let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
+                    Some(t) => t,
+                    None => {
+                        let Ok(idx) = atom_table.intern("spawn_reply") else {
+                            continue; // atom table full -- drop (shouldn't happen)
+                        };
+                        Term::atom_indexed(idx)
+                    }
+                };
+                let (Ok(ok_idx), Ok(error_idx)) =
+                    (atom_table.intern("ok"), atom_table.intern("error"))
+                else {
                     continue; // atom table full -- drop (shouldn't happen)
                 };
 
                 let msg = if ok {
-                    // {spawn_reply, Ref, ok, Pid}
+                    // {Tag, Ref, ok, Pid}
                     Term::tuple(vec![
-                        Term::atom_indexed(spawn_reply_idx),
+                        reply_tag,
                         Term::reference(DreamRef::new(request_id.into_inner())),
                         Term::atom_indexed(ok_idx),
                         Term::pid(DreamPid::new(pid.into_inner())),
@@ -1858,9 +1894,9 @@ pub fn apply_events_to_table(
                         Ok(idx) => Term::atom_indexed(idx),
                         Err(_) => Term::atom_indexed(error_idx.clone()),
                     };
-                    // {spawn_reply, Ref, error, Reason}
+                    // {Tag, Ref, error, Reason}
                     Term::tuple(vec![
-                        Term::atom_indexed(spawn_reply_idx),
+                        reply_tag,
                         Term::reference(DreamRef::new(request_id.into_inner())),
                         Term::atom_indexed(error_idx),
                         reason,
@@ -6121,6 +6157,168 @@ mod tests {
         assert!(
             outcome.spawn_monitors.is_empty(),
             "no-monitor spawn must surface no dist_monitors triple"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // SPAWN_REPLY honours the initiator-side reply mode + custom tags.
+    //
+    // The cluster-form blocker fix: `dist_spawn_request/4` records the reply
+    // tag, `{reply, Mode}` flags, and `{monitor, [{tag, T}]}` DOWN tag in
+    // `dist_spawn_reply_state` keyed by the spawn ref; the inbound DOP_SPAWN_REPLY
+    // handler consumes it. Without this the reply was always a default-tagged
+    // `{spawn_reply, Ref, ok, Pid}` -- so erpc:multicall (which selective-receives
+    // only the custom `{T, ReqId, ...}` tag, with `{reply, error_only}` expecting
+    // NO success reply) blocked forever. OTP `handle_dist_spawn_reply`
+    // (`erl_proc_sig_queue.c:5694`).
+    // -----------------------------------------------------------------------
+
+    /// A successful SPAWN_REPLY under `{reply, error_only}` delivers NO success
+    /// message (the result arrives via the monitor DOWN instead).
+    #[test]
+    fn spawn_reply_error_only_suppresses_the_success_message() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let initiator = spawn_pid(&mut table);
+        let spawn_ref = make_erl_ref(21);
+
+        // The BIF would have recorded: error_only -> no_smsg, default tag.
+        table.dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: dreamvm_term::Term::atom_indexed(at.intern("spawn_reply").unwrap()),
+                no_smsg: true,
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: None,
+            },
+        );
+
+        let child = ErlPid::new("peer@host".parse().unwrap(), 5, 0, 0);
+        let event = DistEvent::SpawnReply {
+            to: DreamPid::new(initiator.clone()),
+            request_id: DreamRef::new(spawn_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child),
+            error_reason: String::new(),
+            monitor: true,
+        };
+
+        apply_events_to_table(vec![event], &mut table, &at);
+
+        let proc = table.get(&initiator).expect("initiator present");
+        assert_eq!(
+            proc.mailbox.len(),
+            0,
+            "{{reply, error_only}} on a SUCCESS must deliver no spawn_reply"
+        );
+        // The state entry is consumed.
+        assert!(
+            !table.dist_spawn_reply_state.contains_key(&spawn_ref),
+            "the reply state must be removed once the reply is handled"
+        );
+    }
+
+    /// A SPAWN_REPLY under `{reply_tag, T}` + `{monitor, [{tag, T}]}` builds the
+    /// reply (when sent) with `T`, and records `T` as the custom DOWN tag for the
+    /// installed origin monitor. With `error_only` + success, the success message
+    /// is suppressed but the monitor + custom DOWN tag are still installed -- the
+    /// exact `sr_customtag` shape.
+    #[test]
+    fn spawn_reply_custom_monitor_tag_is_recorded_for_the_down() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let initiator = spawn_pid(&mut table);
+        let spawn_ref = make_erl_ref(22);
+        let mytag = dreamvm_term::Term::atom_indexed(at.intern("mytag").unwrap());
+
+        table.dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: mytag.clone(),
+                no_smsg: true, // error_only
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: Some(mytag.clone()),
+            },
+        );
+
+        let child = ErlPid::new("peer@host".parse().unwrap(), 6, 0, 0);
+        let event = DistEvent::SpawnReply {
+            to: DreamPid::new(initiator.clone()),
+            request_id: DreamRef::new(spawn_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child.clone()),
+            error_reason: String::new(),
+            monitor: true,
+        };
+
+        apply_events_to_table(vec![event], &mut table, &at);
+
+        // Success message suppressed by error_only; the origin monitor + custom
+        // DOWN tag are installed for the reverse DOP_MONITOR_P_EXIT.
+        let proc = table.get(&initiator).expect("initiator present");
+        assert_eq!(proc.mailbox.len(), 0, "error_only suppresses the success");
+        assert_eq!(
+            proc.monitors_out.get(&spawn_ref),
+            Some(&child),
+            "the origin monitor must point at the child, keyed by the spawn ref"
+        );
+        let recorded = table
+            .monitor_tags
+            .get(&spawn_ref)
+            .expect("the custom DOWN tag must be recorded for the spawn ref");
+        assert!(
+            matches!((recorded.view(), mytag.view()), (ReprView::Atom(a), ReprView::Atom(b)) if a.atom() == b.atom()),
+            "the recorded DOWN tag must be `mytag`, got {recorded:?}"
+        );
+    }
+
+    /// A SPAWN_REPLY with no recorded state falls back to the OTP default:
+    /// a `{spawn_reply, Ref, ok, Pid}` success message is delivered.
+    #[test]
+    fn spawn_reply_without_state_uses_default_tag_and_delivers() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let initiator = spawn_pid(&mut table);
+        let spawn_ref = make_erl_ref(23);
+        let child = ErlPid::new("peer@host".parse().unwrap(), 7, 0, 0);
+
+        let event = DistEvent::SpawnReply {
+            to: DreamPid::new(initiator.clone()),
+            request_id: DreamRef::new(spawn_ref),
+            ok: true,
+            pid: DreamPid::new(child.clone()),
+            error_reason: String::new(),
+            monitor: false,
+        };
+
+        apply_events_to_table(vec![event], &mut table, &at);
+
+        let proc = table.get(&initiator).expect("initiator present");
+        let msg = proc.mailbox.iter().next().expect("a default spawn_reply");
+        let ReprView::Tuple(elems) = msg.view() else {
+            panic!("spawn_reply must be a tuple, got {msg:?}");
+        };
+        assert_eq!(elems.len(), 4);
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply"),
+            "default reply tag is `spawn_reply`"
+        );
+        assert!(
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "success reply"
         );
     }
 
