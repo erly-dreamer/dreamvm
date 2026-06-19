@@ -516,20 +516,101 @@ pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<Term, Exception> {
 /// Combine two CRC32 values. `CRC1` is CRC over sequence A, `CRC2` is CRC
 /// over sequence B of length `Len2` bytes. Returns CRC over A || B.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_combine_3`.
-/// Uses `crc32fast::Hasher::new_with_initial_len` combine.
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_combine_3` calls
+/// zlib's `crc32_combine`. DREAM transcribes that zlib GF(2) algorithm in
+/// [`crc32_combine`] (below) rather than using `crc32fast::Hasher::combine`,
+/// whose zero-length semantics diverge from zlib (it returns CRC1 unchanged
+/// where zlib returns `CRC1 ^ CRC2`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
 pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
     let c1 = term_to_u32(&crc1)?;
     let c2 = term_to_u32(&crc2)?;
     let len = term_to_u64(&len2)?;
+    Ok(Term::int(crc32_combine(c1, c2, len) as i64))
+}
 
-    // Use crc32fast's combine: Hasher from c1 position len2 bytes back,
-    // combine with c2.
-    let mut h1 = crc32fast::Hasher::new_with_initial_len(c1, 0);
-    h1.combine(&crc32fast::Hasher::new_with_initial_len(c2, len));
-    let result = h1.finalize();
-    Ok(Term::int(result as i64))
+// ---------------------------------------------------------------------------
+// CRC-32 combine (zlib GF(2) polynomial arithmetic)
+// ---------------------------------------------------------------------------
+//
+// `crc32fast::Hasher::combine` treats a zero-length right operand as a no-op
+// and returns the left CRC unchanged. zlib (and therefore OTP's
+// `erlang:crc32_combine/3`) instead define `crc32_combine(c1, c2, 0)` as
+// `c1 ^ c2` -- the GF(2) operator for shifting c1 left by `8 * len2` bits is
+// the identity matrix when `len2 == 0`. To match OTP for every `len2` we
+// transcribe zlib's modern `crc32.c` combine path directly:
+//   op = x2nmodp(len2, 3); crc32_combine_op(c1, c2, op) = multmodp(op, c1) ^ c2
+// (`erts/emulator/zlib/crc32.c::crc32_combine64` / `crc32_combine_op`).
+
+/// CRC-32 reflected polynomial with the implied `x^32` term (zlib `POLY`).
+const CRC32_POLY: u32 = 0xedb88320;
+
+/// Multiply two polynomials modulo `p(x)` in GF(2) (zlib `multmodp`).
+fn crc32_multmodp(a: u32, b: u32) -> u32 {
+    let mut m: u32 = 1 << 31;
+    let mut p: u32 = 0;
+    let mut b = b;
+    loop {
+        if a & m != 0 {
+            p ^= b;
+            if a & (m - 1) == 0 {
+                break;
+            }
+        }
+        m >>= 1;
+        b = if b & 1 != 0 {
+            (b >> 1) ^ CRC32_POLY
+        } else {
+            b >> 1
+        };
+    }
+    p
+}
+
+/// `x^(2^n) mod p(x)` table, built once (zlib `make_crc_table`):
+/// `x2n_table[0] = x^1`, then each entry is the square of the previous.
+fn crc32_x2n_table() -> &'static [u32; 32] {
+    static TABLE: std::sync::OnceLock<[u32; 32]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0u32; 32];
+        let mut p: u32 = 1 << 30; // x^1, reflected
+        t[0] = p;
+        for entry in t.iter_mut().skip(1) {
+            p = crc32_multmodp(p, p);
+            *entry = p;
+        }
+        t
+    })
+}
+
+/// `x^(n << k) mod p(x)` (zlib `x2nmodp`). For `n == 0` returns `x^0 == 1<<31`.
+fn crc32_x2nmodp(n: u64, k: u32) -> u32 {
+    let table = crc32_x2n_table();
+    let mut p: u32 = 1 << 31; // x^0 == 1
+    let mut n = n;
+    let mut k = k;
+    while n != 0 {
+        if n & 1 != 0 {
+            p = crc32_multmodp(table[(k & 31) as usize], p);
+        }
+        n >>= 1;
+        k += 1;
+    }
+    p
+}
+
+/// Combine two CRC-32 checksums: given `crc1 = crc32(A)` and
+/// `crc2 = crc32(B)` where `B` is `len2` bytes long, return `crc32(A || B)`.
+///
+/// Faithful to zlib `crc32_combine64` (`erts/emulator/zlib/crc32.c`):
+/// `len2 < 0` is impossible here (`u64`); `op == 0` cannot occur because
+/// `x2nmodp` always returns a non-zero polynomial. The `len2 == 0` case
+/// degenerates to `crc1 ^ crc2`, matching OTP.
+fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    let op = crc32_x2nmodp(len2, 3);
+    // `op` is never 0 (x2nmodp seeds p = 1<<31 and only ever XORs/shifts it),
+    // so the zlib `if (op == 0) return 0;` guard cannot fire.
+    crc32_multmodp(op, crc1) ^ crc2
 }
 
 // ---------------------------------------------------------------------------
@@ -608,33 +689,50 @@ fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 ///   adler2 = adler32 of bytes B (of length len2)
 /// Returns adler32 of A || B.
 ///
-/// Formula from zlib `adler32.c:adler32_combine_`.
+/// Faithful transcription of zlib's `adler32.c::adler32_combine_`
+/// (OTP bundles this verbatim at `erts/emulator/zlib/adler32.c:133`):
+///
+/// ```c
+/// MOD63(len2);                 // len2 mod BASE
+/// rem = (unsigned)len2;
+/// sum1 = adler1 & 0xffff;
+/// sum2 = rem * sum1; MOD(sum2);
+/// sum1 += (adler2 & 0xffff) + BASE - 1;
+/// sum2 += ((adler1 >> 16) & 0xffff) + ((adler2 >> 16) & 0xffff) + BASE - rem;
+/// if (sum1 >= BASE) sum1 -= BASE;
+/// if (sum1 >= BASE) sum1 -= BASE;
+/// if (sum2 >= (BASE << 1)) sum2 -= (BASE << 1);
+/// if (sum2 >= BASE) sum2 -= BASE;
+/// return sum1 | (sum2 << 16);
+/// ```
+///
+/// We use `u64` throughout so the intermediate `rem * sum1` (up to
+/// 65520 * 65520 ~= 4.29e9) cannot overflow, matching zlib's `unsigned long`.
 fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
-    // Handle negative len2 (degenerate; return adler1 unchanged per zlib).
-    // In DREAM, len2 is always u64 so this is a no-op guard.
     let rem = len2 % ADLER32_BASE;
 
-    let mut s1 = (adler1 & 0xffff) as u64;
-    let mut s2 = ((adler1 >> 16) & 0xffff) as u64;
+    let mut sum1 = (adler1 & 0xffff) as u64;
+    let mut sum2 = rem * sum1;
+    sum2 %= ADLER32_BASE;
 
-    // s1 of combined = (s1_1 + s1_2 - 1) mod BASE
-    // s2 of combined = (s2_1 + s2_2 - rem * s1_1 - 1) mod BASE
-    // Actually, the zlib formula is:
-    //   s1 = (s1_1 + s1_2 - BASE) % BASE
-    //   sum1 = rem * s1_1 % BASE
-    //   s2 = (s2_1 + s2_2 - sum1 - 1) % BASE
+    sum1 += (adler2 as u64 & 0xffff) + ADLER32_BASE - 1;
+    sum2 +=
+        ((adler1 >> 16) & 0xffff) as u64 + ((adler2 >> 16) & 0xffff) as u64 + ADLER32_BASE - rem;
 
-    let s1_2 = (adler2 & 0xffff) as u64;
-    let s2_2 = ((adler2 >> 16) & 0xffff) as u64;
+    if sum1 >= ADLER32_BASE {
+        sum1 -= ADLER32_BASE;
+    }
+    if sum1 >= ADLER32_BASE {
+        sum1 -= ADLER32_BASE;
+    }
+    if sum2 >= ADLER32_BASE << 1 {
+        sum2 -= ADLER32_BASE << 1;
+    }
+    if sum2 >= ADLER32_BASE {
+        sum2 -= ADLER32_BASE;
+    }
 
-    // s1 combined.
-    s1 = (s1 + s1_2) % ADLER32_BASE;
-
-    // s2 combined: s2_1 + s2_2 + rem*(s1_1 - 1), all mod BASE.
-    // The -1 accounts for the initial adler32 value of 1.
-    s2 = (s2_2 + s2 + rem * ((s1 + ADLER32_BASE - s1_2) % ADLER32_BASE)) % ADLER32_BASE;
-
-    ((s2 << 16) | s1) as u32
+    (sum1 | (sum2 << 16)) as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -743,5 +841,61 @@ mod tests {
             panic!("expected binary")
         };
         assert_eq!(os, fd);
+    }
+
+    // -- crc32_combine: matches zlib/OTP for every len2, including 0 ----------
+
+    #[test]
+    fn crc32_combine_zero_len_is_xor() {
+        // OTP (29.0.1): crc32_combine(crc1, crc2, 0) == crc1 ^ crc2.
+        // crc32("hello")=907060870, crc32("world")=980881731, combine(_,_,0)=208123845.
+        let c1 = 907060870u32;
+        let c2 = 980881731u32;
+        assert_eq!(crc32_combine(c1, c2, 0), 208123845);
+        assert_eq!(crc32_combine(c1, c2, 0), c1 ^ c2);
+    }
+
+    #[test]
+    fn crc32_combine_matches_concatenation() {
+        // OTP golden: A="The quick brown fox", B=" jumps over the lazy dog".
+        // crc32(A)=3074782430, crc32_combine(crc32(A),crc32(B),len B)=1095738169.
+        let crc_a = 3074782430u32;
+        let crc_b = bif_crc32_1_inner(Term::binary(b" jumps over the lazy dog".to_vec()))
+            .unwrap()
+            .into_repr_owned();
+        let ReprOwned::Int(crc_b) = crc_b else {
+            panic!("expected Int")
+        };
+        assert_eq!(crc32_combine(crc_a, crc_b as u32, 24), 1095738169);
+    }
+
+    #[test]
+    fn crc32_combine_large_len_exercises_full_table() {
+        // OTP golden: len2=70000 (> any single zlib batch, multiple x2nmodp bits).
+        // crc32(A)=3074782430, crc32(70000 'x')=3311487016, combine=3727335414.
+        assert_eq!(crc32_combine(3074782430, 3311487016, 70000), 3727335414);
+    }
+
+    // -- adler32_combine: faithful zlib transcription ------------------------
+
+    #[test]
+    fn adler32_combine_matches_concatenation() {
+        // OTP golden: adler32(<<"abc">>)=38600999, adler32(<<"def">>)=39780656,
+        // adler32_combine(...,3)=136184406=adler32("abcdef").
+        let a1 = 38600999u32;
+        let a2 = bif_adler32_1_inner(Term::binary(b"def".to_vec()))
+            .unwrap()
+            .into_repr_owned();
+        let ReprOwned::Int(a2) = a2 else {
+            panic!("expected Int")
+        };
+        assert_eq!(adler32_combine(a1, a2 as u32, 3), 136184406);
+    }
+
+    #[test]
+    fn adler32_combine_large_len_exercises_rem_reduction() {
+        // OTP golden: len2=70000 (> ADLER32_BASE 65521, exercises the rem mod).
+        // adler32(A)=1160644372, adler32(70000 'x')=740832257, combine=1040661268.
+        assert_eq!(adler32_combine(1160644372, 740832257, 70000), 1040661268);
     }
 }

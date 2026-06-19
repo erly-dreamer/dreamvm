@@ -227,6 +227,24 @@ fn check_t2b_option_combo(opts: &T2bOptions) -> Result<(), Exception> {
     Ok(())
 }
 
+/// Parse a full `term_to_binary/2`-style option list into [`T2bOptions`].
+///
+/// This is the single source of truth for the `term_to_binary/2`,
+/// `term_to_iovec/2`, and `external_size/2` option surfaces (OTP's
+/// `parse_t2b_opts` is shared the same way across `term_to_binary_2`,
+/// `term_to_iovec_2`, and `external_size_2`). It enforces the proper-list
+/// requirement, per-option validation, and the `deterministic`/`local`
+/// mutual-exclusion. `badarg` on any malformed input.
+pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception> {
+    let options = proper_list(opts).ok_or_else(Exception::badarg_no_interner)?;
+    let mut parsed = T2bOptions::default();
+    for opt in &options {
+        parse_t2b_option(opt, &mut parsed)?;
+    }
+    check_t2b_option_combo(&parsed)?;
+    Ok(parsed)
+}
+
 /// Apply the `nonode@nohost` -> live-node-atom rewrite to a term, if warranted.
 ///
 /// This is called after `term_to_binary` collects the raw ETF bytes but before
