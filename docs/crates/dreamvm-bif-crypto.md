@@ -521,9 +521,18 @@ with the crate (ADR 0005).
 - **`public_key:der_decode/2` for PKCS#7/OCSP/CRL types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their inner record shapes.)
-- **Typed extension records in OTPCertificate.** Engineering reason: SAN/SubjectKeyId are
-  the only extensions cert-pinning consumers need; raw DER bytes cover that use case.
-  Promote when a consumer pattern-matches on parsed extension records.
+- **Typed extension records in the certificate decode.** The plain
+  `der_decode('Certificate', _)` returns extensions as
+  `[{'Extension', Oid, Critical, <<RawValue>>}]` with the raw `extnValue` DER --
+  byte-exact with OTP's bare ASN.1 decode (OTP does NOT deep-decode extension
+  values in `der_decode/2` either). Deferred = the deeply-transformed
+  `pkix_decode_cert(Der, otp)` shape, which renders SPKI as
+  `'OTPSubjectPublicKeyInfo'` / `'PublicKeyAlgorithm'` with a deep-decoded key
+  record and (for some types) typed extension records. Engineering reason: no
+  acceptance consumer pattern-matches on the deep OTP transform; the bare
+  `der_decode/{Certificate,OTPCertificate}` decodes are byte-exact and cover the
+  cert-pinning / inspection use cases. Promote when a consumer needs the
+  `pkix_decode_cert(_, otp)` deep form.
 - **`public_key:pkix_path_validation/3` -- pure-BEAM chain logic above the leaf.**
   The native `crypto:verify/{5,6}` **leaf** the chain calls is now correct for
   RSA and ECDSA cert signatures (any digest x any wired curve -- see "The
@@ -617,10 +626,27 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
 
 - **`public_key:der_decode/2`** (#pk-2): decode DER bytes for a named
   ASN.1 type atom. Supported types:
-  - `'Certificate'`/`'OTPCertificate'`: returns `{'OTPCertificate', OTPTBSCertificate, SigAlg, Sig}`.
-    Backend: `x509-parser` 0.18.x. OTPTBSCertificate fields: version,
-    serialNumber, signature, issuer (rdnSequence), validity (generalTime POSIX
-    timestamps), subject, subjectPublicKeyInfo, extensions.
+  - `'Certificate'`: returns the PLAIN `#'Certificate'{}` record
+    `{'Certificate', #'TBSCertificate'{}, #'Certificate_algorithmIdentifier'{}, Sig}`.
+    `'OTPCertificate'`: the same byte-for-byte with four outer record tags
+    swapped (`'OTPCertificate'`, `'OTPTBSCertificate'`,
+    `'OTPTBSCertificate_signature'`, `'OTPCertificate_signatureAlgorithm'`) --
+    the bare ASN.1 decode, NOT the deeply-transformed `pkix_decode_cert(_, otp)`
+    shape. Backend: hand-coded raw-DER walk (x509-parser normalises away the
+    ASN.1 string types, the original time strings, and the open-type algorithm
+    parameters that OTP's generated decoder preserves). TBSCertificate fields:
+    version, serialNumber, signature `{Tag, AlgOid, Params}`, issuer
+    (rdnSequence with typed string values e.g. `{printableString, Charlist}` /
+    `{utf8String, <<Bytes>>}`), validity `{utcTime|generalTime, TimeStr-charlist}`,
+    subject, subjectPublicKeyInfo (RAW BIT STRING key, NOT deep-decoded),
+    issuerUniqueID / subjectUniqueID / extensions (`asn1_NOVALUE` when absent,
+    else `[{'Extension', Oid, Critical, <<RawValue>>}]`). AlgorithmIdentifier
+    `parameters` render as `asn1_NOVALUE` when absent, `{asn1_OPENTYPE, <<TLV>>}`
+    when present (a DER NULL -> `{asn1_OPENTYPE, <<5,0>>}`). Verified byte-exact
+    vs OTP 29.0.1 `der_decode/2`. The OTP `OTPCertificate` deep-transform
+    (`'OTPSubjectPublicKeyInfo'` / `'PublicKeyAlgorithm'` with a deep-decoded key,
+    as `pkix_decode_cert(_, otp)` produces) is a separate, larger surface -- see
+    the "Deferred" notes.
   - `'RSAPublicKey'`: returns `{'RSAPublicKey', N, E}` (integers).
     Backend: `rsa::pkcs1::DecodeRsaPublicKey`.
   - `'RSAPrivateKey'`: returns `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`.

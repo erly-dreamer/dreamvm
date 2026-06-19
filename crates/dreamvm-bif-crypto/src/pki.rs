@@ -1031,48 +1031,8 @@ fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
     Err(bad())
 }
 
-/// `der_decode('Certificate', Der)` -> `{'OTPCertificate', TBS, SigAlg, Sig}`
-///
-/// OTP reference: `'OTP-PKIX':decode('OTPCertificate', Der)`.
-fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    let tbs = &cert.tbs_certificate;
-
-    let version_str = match tbs.version {
-        X509Version::V1 => "v1",
-        X509Version::V2 => "v2",
-        X509Version::V3 => "v3",
-        _ => "v3",
-    };
-
-    let serial = biguint_to_int(&BigUint::from_bytes_be(tbs.raw_serial()));
-
-    let tbs_term = record(
-        "OTPTBSCertificate",
-        vec![
-            Term::atom(Atom::from_utf8(version_str.as_bytes()).expect("ascii")),
-            serial,
-            sig_alg(&tbs.signature.algorithm),
-            dn(tbs.issuer()),
-            validity(&tbs.validity),
-            dn(tbs.subject()),
-            spki_term(&tbs.subject_pki),
-            Term::atom(atom_novalue().clone()), // issuerUniqueID
-            Term::atom(atom_novalue().clone()), // subjectUniqueID
-            extensions(tbs.extensions()),
-        ],
-    );
-
-    let sig_algorithm = sig_alg(&cert.signature_algorithm.algorithm);
-    let sig = Term::binary(cert.signature_value.data.as_ref().to_vec());
-
-    Ok(record("OTPCertificate", vec![tbs_term, sig_algorithm, sig]))
-}
-
 // ---------------------------------------------------------------------------
-// X.509 record builders (used by decode_cert)
+// X.509 OID helpers (shared by SPKI + certificate decode)
 // ---------------------------------------------------------------------------
 
 /// Convert raw OID bytes (BER sub-identifiers, no tag/length) to an OTP integer tuple.
@@ -1105,74 +1065,6 @@ fn oid_bytes_to_term(bytes: &[u8]) -> Term {
 
 fn oid_term(oid: &asn1_rs::Oid<'_>) -> Term {
     oid_bytes_to_term(oid.as_bytes())
-}
-
-fn sig_alg(oid: &asn1_rs::Oid<'_>) -> Term {
-    record(
-        "SignatureAlgorithm",
-        vec![oid_term(oid), Term::atom(atom_novalue().clone())],
-    )
-}
-
-fn dn(name: &X509Name<'_>) -> Term {
-    let rdns: Vec<Term> = name
-        .iter()
-        .map(|rdn| {
-            let atavs: Vec<Term> = rdn
-                .iter()
-                .map(|atav| {
-                    let oid = oid_term(atav.attr_type()); // attr_type() -> &Oid
-                    let val = match atav.attr_value().as_str() {
-                        Ok(s) => Term::binary(s.as_bytes().to_vec()),
-                        Err(_) => Term::binary(atav.attr_value().data.to_vec()),
-                    };
-                    record("AttributeTypeAndValue", vec![oid, val])
-                })
-                .collect();
-            t_list(atavs)
-        })
-        .collect();
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"rdnSequence").expect("ascii")),
-        t_list(rdns),
-    ])
-}
-
-fn validity(v: &Validity) -> Term {
-    fn time_term(t: &ASN1Time) -> Term {
-        let ts = format!("{}", t.timestamp()).into_bytes();
-        Term::tuple(vec![
-            Term::atom(Atom::from_utf8(b"generalTime").expect("ascii")),
-            Term::binary(ts),
-        ])
-    }
-    record(
-        "Validity",
-        vec![time_term(&v.not_before), time_term(&v.not_after)],
-    )
-}
-
-fn spki_term(spki: &SubjectPublicKeyInfo<'_>) -> Term {
-    let alg = sig_alg(&spki.algorithm.algorithm);
-    let key = Term::binary(spki.subject_public_key.data.as_ref().to_vec());
-    record("OTPSubjectPublicKeyInfo", vec![alg, key])
-}
-
-fn extensions(exts: &[X509Extension<'_>]) -> Term {
-    let v: Vec<Term> = exts
-        .iter()
-        .map(|ext| {
-            let oid = oid_term(&ext.oid);
-            let crit = if ext.critical {
-                Term::atom(atom_true().clone())
-            } else {
-                Term::atom(atom_false_a().clone())
-            };
-            let val = Term::binary(ext.value.to_vec());
-            record("Extension", vec![oid, crit, val])
-        })
-        .collect();
-    t_list(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1182,453 @@ fn der_bit_str(buf: &[u8]) -> Result<(&[u8], usize), DerErr> {
     Ok((data, start + len))
 }
 
+/// A single DER TLV: tag byte, content slice, and total bytes consumed
+/// (header + content) from the start of the input.
+struct DerTlv<'a> {
+    tag: u8,
+    content: &'a [u8],
+    total: usize,
+}
+
+/// Read one DER TLV from the front of `buf`.
+fn der_tlv(buf: &[u8]) -> Result<DerTlv<'_>, DerErr> {
+    if buf.is_empty() {
+        return Err(DerErr);
+    }
+    let tag = buf[0];
+    let (len, lb) = der_len(&buf[1..])?;
+    let start = 1 + lb;
+    if buf.len() < start + len {
+        return Err(DerErr);
+    }
+    Ok(DerTlv {
+        tag,
+        content: &buf[start..start + len],
+        total: start + len,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Plain `Certificate` decode (raw DER walk)
+//
+// OTP's `public_key:der_decode('Certificate', Der)` and `pem_entry_decode/1,2`
+// of a `'Certificate'` entry return the PLAIN `#'Certificate'{}` record (NOT
+// the `'OTPCertificate'` shape produced by `der_decode('OTPCertificate', _)`).
+//
+// Probed against OTP 29.0.1; the plain shape is:
+//
+// ```erlang
+// {'Certificate',
+//  {'TBSCertificate', Version, Serial,
+//   {'TBSCertificate_signature', AlgOid, Params},
+//   {rdnSequence, [[{'AttributeTypeAndValue', Oid, {StringType, Charlist}}]]},
+//   {'Validity', {utcTime|generalTime, TimeStr}, {utcTime|generalTime, TimeStr}},
+//   {rdnSequence, [...]},                       % subject
+//   {'SubjectPublicKeyInfo', {'AlgorithmIdentifier', AlgOid, Params}, <<RawKey>>},
+//   IssuerUID, SubjectUID,                       % asn1_NOVALUE when absent
+//   Extensions},                                 % asn1_NOVALUE when absent,
+//                                                % else [{'Extension', Oid, Crit, <<RawValue>>}]
+//  {'Certificate_algorithmIdentifier', AlgOid, Params},
+//  <<Signature>>}
+// ```
+//
+// where `Params` is `asn1_NOVALUE` when the AlgorithmIdentifier has no
+// `parameters` field, and `{asn1_OPENTYPE, <<TLV>>}` when it carries one
+// (e.g. a DER NULL renders as `{asn1_OPENTYPE, <<5,0>>}`). String values use
+// the ASN.1-tag-derived type atom (`printableString`, `utf8String`, ...) and a
+// charlist value (an Erlang string, i.e. a list of code points), NOT a binary.
+//
+// OTP source: `lib/public_key/asn1/PKIX1Explicit-2009.asn1` (the `Certificate`
+// / `TBSCertificate` definitions) and the generated `OTP-PUB-KEY` decoder.
+// ---------------------------------------------------------------------------
+
+/// Map an ASN.1 string/time universal tag to the atom OTP's ASN.1 compiler
+/// uses for the `DirectoryString` / `Time` CHOICE alternative.
+///
+/// OTP source: the CHOICE alternative names in `PKIX1Explicit-2009.asn1`
+/// (`DirectoryString`, `Time`) -- the generated decoder tags each value with
+/// the chosen alternative's lowerCamelCase atom.
+fn asn1_string_type_atom(tag: u8) -> Option<&'static str> {
+    match tag {
+        0x0c => Some("utf8String"),
+        0x13 => Some("printableString"),
+        0x14 => Some("teletexString"), // T61String
+        0x16 => Some("ia5String"),
+        0x1e => Some("bmpString"),
+        0x12 => Some("numericString"),
+        0x1b => Some("generalString"),
+        0x15 => Some("videotexString"),
+        0x1c => Some("universalString"),
+        _ => None,
+    }
+}
+
+/// Build an Erlang charlist (proper list of integer code points) from bytes.
+///
+/// OTP renders ASN.1 string values as charlists (Erlang strings), one code
+/// point per element, NOT as binaries. UTF-8 / BMP / universal strings are
+/// kept as raw bytes here, matching OTP's `OTP-PUB-KEY` decoder which produces
+/// a byte-wise charlist for `printableString`/`ia5String`/`teletexString` and
+/// a binary only for `utf8String`. See [`atav_value_term`].
+fn charlist(bytes: &[u8]) -> Term {
+    t_list(bytes.iter().map(|&b| Term::int(b as i64)).collect())
+}
+
+/// Decode an `AttributeTypeAndValue` value into OTP's `{StringType, Value}`
+/// CHOICE shape.
+///
+/// OTP 29.0.1 probe: `printableString` / `ia5String` / `teletexString` values
+/// are `{Type, Charlist}` (Erlang string); `utf8String` is `{utf8String,
+/// <<Bytes>>}` (a binary). Unknown tags fall back to the raw content binary.
+fn atav_value_term(value_tlv: &DerTlv<'_>) -> Term {
+    match value_tlv.tag {
+        0x0c => Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"utf8String").expect("ascii")),
+            Term::binary(value_tlv.content.to_vec()),
+        ]),
+        t => {
+            if let Some(name) = asn1_string_type_atom(t) {
+                Term::tuple(vec![
+                    Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii")),
+                    charlist(value_tlv.content),
+                ])
+            } else {
+                // Unknown value type: OTP keeps the raw DER content. We surface
+                // the content bytes as a binary rather than fabricate a CHOICE
+                // alternative we cannot name faithfully.
+                Term::binary(value_tlv.content.to_vec())
+            }
+        }
+    }
+}
+
+/// Decode a `Name` (`rdnSequence`) from raw DER content (the SEQUENCE OF
+/// RelativeDistinguishedName body).
+fn name_term(seq_body: &[u8]) -> Result<Term, DerErr> {
+    let mut rdns: Vec<Term> = Vec::new();
+    let mut pos = 0;
+    while pos < seq_body.len() {
+        // Each element is a SET (RelativeDistinguishedName), tag 0x31.
+        let set = der_tlv(&seq_body[pos..])?;
+        pos += set.total;
+        let mut atavs: Vec<Term> = Vec::new();
+        let mut spos = 0;
+        while spos < set.content.len() {
+            // AttributeTypeAndValue ::= SEQUENCE { type OID, value ANY }
+            let atav = der_tlv(&set.content[spos..])?;
+            spos += atav.total;
+            let oid_bytes = der_oid_bytes(atav.content)?;
+            let oid_consumed = der_tlv(atav.content)?.total;
+            let value_tlv = der_tlv(&atav.content[oid_consumed..])?;
+            atavs.push(record(
+                "AttributeTypeAndValue",
+                vec![oid_bytes_to_term(oid_bytes), atav_value_term(&value_tlv)],
+            ));
+        }
+        rdns.push(t_list(atavs));
+    }
+    Ok(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"rdnSequence").expect("ascii")),
+        t_list(rdns),
+    ]))
+}
+
+/// Decode a `Time` CHOICE (`utcTime` / `generalTime`) from a raw DER TLV.
+///
+/// OTP source: the `Time` CHOICE in `PKIX1Explicit-2009.asn1`; the value is the
+/// original ASN.1 time string as a charlist (e.g. `"260101000000Z"`), NOT a
+/// normalised timestamp.
+fn time_choice_term(tlv: &DerTlv<'_>) -> Term {
+    let kind = match tlv.tag {
+        0x17 => "utcTime",
+        0x18 => "generalTime",
+        _ => "utcTime",
+    };
+    Term::tuple(vec![
+        Term::atom(Atom::from_utf8(kind.as_bytes()).expect("ascii")),
+        charlist(tlv.content),
+    ])
+}
+
+/// Decode an `AlgorithmIdentifier`'s `parameters` field the way OTP's plain
+/// `der_decode` renders it: `asn1_NOVALUE` when absent, else
+/// `{asn1_OPENTYPE, <<RawTLV>>}` carrying the full DER of the parameter value.
+///
+/// OTP source: `AlgorithmIdentifier{...} ::= SEQUENCE { algorithm, parameters
+/// ANY DEFINED BY algorithm OPTIONAL }` -- the open-type parameter is returned
+/// as `{asn1_OPENTYPE, Bytes}` by the generated decoder.
+fn alg_params_open_type(rest: &[u8]) -> Term {
+    if rest.is_empty() {
+        return Term::atom(atom_novalue().clone());
+    }
+    Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"asn1_OPENTYPE").expect("ascii")),
+        Term::binary(rest.to_vec()),
+    ])
+}
+
+/// Decode an `AlgorithmIdentifier` SEQUENCE content into `{Tag, Oid, Params}`.
+fn alg_id_term(tag: &'static str, seq_content: &[u8]) -> Result<Term, DerErr> {
+    let oid_bytes = der_oid_bytes(seq_content)?;
+    let oid_consumed = der_tlv(seq_content)?.total;
+    let params = alg_params_open_type(&seq_content[oid_consumed..]);
+    Ok(record(tag, vec![oid_bytes_to_term(oid_bytes), params]))
+}
+
+/// Decode the `extensions` field (a SEQUENCE OF Extension) to the OTP list
+/// shape `[{'Extension', Oid, Critical, <<RawValue>>}]`.
+fn extensions_term(seq_body: &[u8]) -> Result<Term, DerErr> {
+    let mut exts: Vec<Term> = Vec::new();
+    let mut pos = 0;
+    while pos < seq_body.len() {
+        let ext = der_tlv(&seq_body[pos..])?;
+        pos += ext.total;
+        // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
+        //                          extnValue OCTET STRING }
+        let oid_bytes = der_oid_bytes(ext.content)?;
+        let epos = der_tlv(ext.content)?.total;
+        // Optional `critical BOOLEAN DEFAULT FALSE`.
+        let next = der_tlv(&ext.content[epos..])?;
+        let (crit_term, after_crit) = if next.tag == 0x01 {
+            let is_crit = next.content.first().copied().unwrap_or(0) != 0;
+            let atom = if is_crit {
+                atom_true().clone()
+            } else {
+                atom_false_a().clone()
+            };
+            (Term::atom(atom), epos + next.total)
+        } else {
+            // DEFAULT FALSE absent.
+            (Term::atom(atom_false_a().clone()), epos)
+        };
+        // extnValue OCTET STRING -- OTP returns its raw content as a binary.
+        let (val, _) = der_oct_str(&ext.content[after_crit..])?;
+        exts.push(record(
+            "Extension",
+            vec![
+                oid_bytes_to_term(oid_bytes),
+                crit_term,
+                Term::binary(val.to_vec()),
+            ],
+        ));
+    }
+    Ok(t_list(exts))
+}
+
+/// The record-tag set that distinguishes OTP's `der_decode('Certificate', _)`
+/// (plain) shape from its `der_decode('OTPCertificate', _)` shape.
+///
+/// Probed against OTP 29.0.1: the two decodes are byte-for-byte identical
+/// EXCEPT for these four outer record tags. Every inner field (the SPKI raw
+/// key, the `'AlgorithmIdentifier'` / `'AttributeTypeAndValue'` / `'Validity'`
+/// records, the time strings, the open-type params) is the same.
+struct CertTags {
+    cert: &'static str,
+    tbs: &'static str,
+    tbs_sig: &'static str,
+    sig_alg: &'static str,
+}
+
+const PLAIN_CERT_TAGS: CertTags = CertTags {
+    cert: "Certificate",
+    tbs: "TBSCertificate",
+    tbs_sig: "TBSCertificate_signature",
+    sig_alg: "Certificate_algorithmIdentifier",
+};
+
+const OTP_CERT_TAGS: CertTags = CertTags {
+    cert: "OTPCertificate",
+    tbs: "OTPTBSCertificate",
+    tbs_sig: "OTPTBSCertificate_signature",
+    sig_alg: "OTPCertificate_signatureAlgorithm",
+};
+
+/// `der_decode('Certificate', Der)` -> the PLAIN `#'Certificate'{}` record.
+fn decode_cert_plain(der: &[u8]) -> Result<Term, Exception> {
+    decode_cert_with_tags(der, &PLAIN_CERT_TAGS)
+}
+
+/// `der_decode('OTPCertificate', Der)` -> the `#'OTPCertificate'{}` record.
+///
+/// Note: this is NOT the deeply-transformed shape produced by
+/// `public_key:pkix_decode_cert(Der, otp)` (which renders SPKI as
+/// `'OTPSubjectPublicKeyInfo'` / `'PublicKeyAlgorithm'` with a deep-decoded
+/// key). The bare ASN.1 `der_decode('OTPCertificate', _)` keeps the raw SPKI
+/// BIT STRING -- probed against OTP 29.0.1, it differs from the plain
+/// `'Certificate'` decode only in the four outer record tags.
+fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
+    decode_cert_with_tags(der, &OTP_CERT_TAGS)
+}
+
+/// Walk a DER certificate into the OTP record shape selected by `tags`.
+///
+/// See the module-level "Plain `Certificate` decode" section for the exact
+/// field shapes. Walks the DER directly so the ASN.1 string types, original
+/// time strings, and open-type algorithm parameters are preserved
+/// byte-for-byte as OTP's generated decoder produces them.
+fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    let cert_body = der_seq(der).map_err(|_| bad())?;
+
+    // tbsCertificate SEQUENCE
+    let tbs = der_tlv(cert_body).map_err(|_| bad())?;
+    if tbs.tag != 0x30 {
+        return Err(bad());
+    }
+    let mut after_tbs = tbs.total;
+    let tbs_body = tbs.content;
+    let mut pos = 0;
+
+    // [0] version OPTIONAL DEFAULT v1
+    let first = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    let version_term = if first.tag == 0xa0 {
+        pos += first.total;
+        let (v, _) = der_int(first.content).map_err(|_| bad())?;
+        let name = match v {
+            0 => "v1",
+            1 => "v2",
+            2 => "v3",
+            _ => "v3",
+        };
+        Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii"))
+    } else {
+        // Absent => DEFAULT v1.
+        Term::atom(Atom::from_utf8(b"v1").expect("ascii"))
+    };
+
+    // serialNumber INTEGER (may exceed i64; decode as bignum-safe integer).
+    let serial_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    if serial_tlv.tag != 0x02 {
+        return Err(bad());
+    }
+    pos += serial_tlv.total;
+    let serial = signed_int_term(serial_tlv.content);
+
+    // signature AlgorithmIdentifier
+    let sig_alg_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    pos += sig_alg_tlv.total;
+    let tbs_sig = alg_id_term(tags.tbs_sig, sig_alg_tlv.content).map_err(|_| bad())?;
+
+    // issuer Name
+    let issuer_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    pos += issuer_tlv.total;
+    let issuer = name_term(issuer_tlv.content).map_err(|_| bad())?;
+
+    // validity SEQUENCE { notBefore Time, notAfter Time }
+    let validity_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    pos += validity_tlv.total;
+    let nb = der_tlv(validity_tlv.content).map_err(|_| bad())?;
+    let na = der_tlv(&validity_tlv.content[nb.total..]).map_err(|_| bad())?;
+    let validity = record(
+        "Validity",
+        vec![time_choice_term(&nb), time_choice_term(&na)],
+    );
+
+    // subject Name
+    let subject_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    pos += subject_tlv.total;
+    let subject = name_term(subject_tlv.content).map_err(|_| bad())?;
+
+    // subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier,
+    //                                 subjectPublicKey BIT STRING }
+    let spki_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+    pos += spki_tlv.total;
+    let spki_alg_tlv = der_tlv(spki_tlv.content).map_err(|_| bad())?;
+    let spki_alg = alg_id_term("AlgorithmIdentifier", spki_alg_tlv.content).map_err(|_| bad())?;
+    let (key_bits, _) = der_bit_str(&spki_tlv.content[spki_alg_tlv.total..]).map_err(|_| bad())?;
+    let spki = record(
+        "SubjectPublicKeyInfo",
+        vec![spki_alg, Term::binary(key_bits.to_vec())],
+    );
+
+    // [1] issuerUniqueID OPT, [2] subjectUniqueID OPT, [3] extensions OPT.
+    let mut issuer_uid = Term::atom(atom_novalue().clone());
+    let mut subject_uid = Term::atom(atom_novalue().clone());
+    let mut extensions = Term::atom(atom_novalue().clone());
+    while pos < tbs_body.len() {
+        let tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
+        match tlv.tag {
+            0xa1 => {
+                // implicit BIT STRING content.
+                let data = if tlv.content.is_empty() {
+                    &[][..]
+                } else {
+                    &tlv.content[1..]
+                };
+                issuer_uid = Term::binary(data.to_vec());
+            }
+            0xa2 => {
+                let data = if tlv.content.is_empty() {
+                    &[][..]
+                } else {
+                    &tlv.content[1..]
+                };
+                subject_uid = Term::binary(data.to_vec());
+            }
+            0xa3 => {
+                // [3] explicit -> inner SEQUENCE OF Extension.
+                let inner = der_tlv(tlv.content).map_err(|_| bad())?;
+                extensions = extensions_term(inner.content).map_err(|_| bad())?;
+            }
+            _ => break,
+        }
+        pos += tlv.total;
+    }
+
+    let tbs_term = record(
+        tags.tbs,
+        vec![
+            version_term,
+            serial,
+            tbs_sig,
+            issuer,
+            validity,
+            subject,
+            spki,
+            issuer_uid,
+            subject_uid,
+            extensions,
+        ],
+    );
+
+    // signatureAlgorithm AlgorithmIdentifier
+    let outer_sig_alg_tlv = der_tlv(&cert_body[after_tbs..]).map_err(|_| bad())?;
+    after_tbs += outer_sig_alg_tlv.total;
+    let outer_sig_alg = alg_id_term(tags.sig_alg, outer_sig_alg_tlv.content).map_err(|_| bad())?;
+
+    // signatureValue BIT STRING
+    let (sig_bits, _) = der_bit_str(&cert_body[after_tbs..]).map_err(|_| bad())?;
+
+    Ok(record(
+        tags.cert,
+        vec![tbs_term, outer_sig_alg, Term::binary(sig_bits.to_vec())],
+    ))
+}
+
+/// Decode a DER INTEGER content (big-endian two's complement) into a Term,
+/// preserving values that exceed `i64`.
+fn signed_int_term(content: &[u8]) -> Term {
+    if content.is_empty() {
+        return Term::int(0);
+    }
+    let negative = content[0] & 0x80 != 0;
+    if !negative {
+        let n = BigUint::from_bytes_be(content);
+        biguint_to_int(&n)
+    } else {
+        // Two's complement negative: value = bytes_be - 2^(8*len).
+        let magnitude = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, content);
+        let shift = num_bigint::BigInt::from(1) << (8 * content.len());
+        let v = magnitude - shift;
+        if let Ok(small) = i64::try_from(v.clone()) {
+            Term::int(small)
+        } else {
+            Term::bigint(v)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // BIF: public_key:der_decode/2 (#pk-2)
 // ---------------------------------------------------------------------------
@@ -1309,7 +1648,11 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
     };
 
     match type_str.as_str() {
-        "Certificate" | "OTPCertificate" => decode_cert(&der),
+        // `der_decode('Certificate', _)` returns the PLAIN `#'Certificate'{}`
+        // record; only `der_decode('OTPCertificate', _)` returns the OTP shape.
+        // Probed against OTP 29.0.1 (the two are distinct ASN.1 modules).
+        "Certificate" => decode_cert_plain(&der),
+        "OTPCertificate" => decode_cert(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         // der_decode returns the RAW SPKI record; only pem_entry_decode/1
@@ -1446,7 +1789,11 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
     }
 
     match tag_str.as_str() {
-        "Certificate" | "OTPCertificate" => decode_cert(&der),
+        // `pem_entry_decode` of a `'Certificate'` entry returns the PLAIN
+        // `#'Certificate'{}` record (OTP 29.0.1 probe); `'OTPCertificate'`
+        // keeps the OTP shape.
+        "Certificate" => decode_cert_plain(&der),
+        "OTPCertificate" => decode_cert(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         // pem_entry_decode/2's not_encrypted clause is `der_decode(Asn1Type,
@@ -1625,6 +1972,156 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
 mod tests {
     use super::*;
 
+    const OTP_CERT_HEX: &str = "3082029c30820186a00302010202023039300b06092a864886f70d01010b30143112301006035504031309447265616d54657374301e170d3236303130313030303030305a170d3237303130313030303030305a30143112301006035504031309447265616d5465737430820120300b06092a864886f70d0101010382010f003082010a0282010100aac076956c1b93dcdd8eea7df6981ad5d08511459cf2a4979486f9c30abd2e51c084323106aa70bbdd0aa54d3dde4cc491ca91e8fea378917598ca5f086e9995624392638425f5c7ff4fa78460e1c4a59c794888c99713a739490b516dd5d42cf333e8a6d046acd701c442bb86e6220e727f7979849ff872485f7bb92d9f628bbdae6875d862537dca5b6732f299ebc9b1b0b91ced5a5dba687a917ed8d56733f39c67926f5c3a9b083978c1ce89e0df91297b21e61e137ae0066f36a73f5882fafb05fe8a93100c38e681f54ad3e0564fb12b3b59aef370f7c05b80c8052fa4fcd85e7fe817a4ea946d9291812ffee171016f7983c2467318d7da435e5f17e30203010001300b06092a864886f70d01010b03820101008306317279a628e2d2d17fa4faea1f4e68ee3193a512c5d8e02a3decc3e5b9ffede0db9e4e1e4b0d505da29afd8d6221ff6770905d443213d5ebb04bbc3f561410270a9daae523b31da250b07ef30e0c069190caaa31fd6d86ef20135deda5145e1b9e9a25f45dec08353999c2a384148f6b0ff3148242f51d1eea4c26a9d725c16f45af25988eeb378803e9aa59c64d17c7a14e791d6bac86a9fab474660f54e0acd1b7894b7fa8fe7ff12ac50bfee06318528fd2465c7d3a781e6a9801b993c487beab8116a3404cfe46fcc753d36cb2d2e6b692dc3fc5463b06e522a12cff53c297aa4a9969382970d616648847eda9a82b710f799bccd87d69ff0963a780";
+
+    const OTP_EXTCERT_HEX: &str = "30820307308201efa00302010202145ba434db166177b2c953468635997f5cfbe0e8f8300d06092a864886f70d01010b050030133111300f06035504030c08447265616d457874301e170d3236303631393037313134365a170d3336303631363037313134365a30133111300f06035504030c08447265616d45787430820122300d06092a864886f70d01010105000382010f003082010a0282010100b810dc27ad89a0736939cf97b6fdb7dbe7ac2dd69d47ac5bfcd93d3e079bd49b14fc50ba6d100a7936553b3ab4e78a1abf82d65c2301766f42fee5cdbe474726314d02f00d59b9783c18fa64ebe01a9f70cdfd5a3c3687b4e1f2cfaa88aa93e601a852115681d8397997f4b9807043652da6c878d48b28c8b26d9767962786e912b42fcd886035b854930cc84f90ceed697ebe2bac5eac1640ec0cceff1dc5288a92d3a66db394fb4c5dd5ebf0bee4068879daa99fdf4d74ba721a7771e151222b55c408e6dd0cf4bf9862cf742dbf7b2143949ccb74103b18e38ec2bb4ee65215c84a9d1b6aef8c350a3a5b328d80fc03896142a6d7e10628e5cadba11e0b450203010001a3533051301d0603551d0e041604148a5b6abe560c8d22418f4136c9077ef917a36f36301f0603551d230418301680148a5b6abe560c8d22418f4136c9077ef917a36f36300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101007235fb34f3a7041d2c5718f0bd3b3d709ab493041c73f7c799a5a4d8810c1f8447185cadf670138d1c01a457b4feb73ad981899ff3f46cf29d4dd94a34546e71c11672f6ec9700d43add304b51b47296c49dc461b5916a0316d7f3613df239602a28349c012df4a9ef8c85ef164d41f4635b1feaf70090913a42e64b9b0879cab7c76a6dd7aca77cbb48d087b0596d8bb392311e1615db5f1c6755cd5331104e44c0b8afb1d20bcfc540dbef3c097ad900e701a2882e353075443fdca140f29ed789e0b4d53333c5abf5d7ccfc063f199087abb59562000707c4d286422fb9473813cab29eb3f33f83bc93ec811977767c7792f6cc6dbd85dc2e1b827aefcb21";
+
+    /// OTP 29.0.1 golden: `io_lib:format("~0p", [public_key:der_decode(
+    /// 'Certificate', Der)])` over [`OTP_CERT_HEX`]. DREAM's `Term` `Display`
+    /// matches OTP `~p`, so the decoded record must format byte-for-byte equal.
+    /// Provenance: self-signed cert via `public_key:pkix_sign/2` over the fixed
+    /// RSA key (see this test's hex), captured on the mise-pinned OTP node.
+    const OTP_PLAIN_CERT_GOLDEN: &str = "{'Certificate',{'TBSCertificate',v3,12345,{'TBSCertificate_signature',{1,2,840,113549,1,1,11},asn1_NOVALUE},{rdnSequence,[[{'AttributeTypeAndValue',{2,5,4,3},{printableString,\"DreamTest\"}}]]},{'Validity',{utcTime,\"260101000000Z\"},{utcTime,\"270101000000Z\"}},{rdnSequence,[[{'AttributeTypeAndValue',{2,5,4,3},{printableString,\"DreamTest\"}}]]},{'SubjectPublicKeyInfo',{'AlgorithmIdentifier',{1,2,840,113549,1,1,1},asn1_NOVALUE},<<48,130,1,10,2,130,1,1,0,170,192,118,149,108,27,147,220,221,142,234,125,246,152,26,213,208,133,17,69,156,242,164,151,148,134,249,195,10,189,46,81,192,132,50,49,6,170,112,187,221,10,165,77,61,222,76,196,145,202,145,232,254,163,120,145,117,152,202,95,8,110,153,149,98,67,146,99,132,37,245,199,255,79,167,132,96,225,196,165,156,121,72,136,201,151,19,167,57,73,11,81,109,213,212,44,243,51,232,166,208,70,172,215,1,196,66,187,134,230,34,14,114,127,121,121,132,159,248,114,72,95,123,185,45,159,98,139,189,174,104,117,216,98,83,125,202,91,103,50,242,153,235,201,177,176,185,28,237,90,93,186,104,122,145,126,216,213,103,51,243,156,103,146,111,92,58,155,8,57,120,193,206,137,224,223,145,41,123,33,230,30,19,122,224,6,111,54,167,63,88,130,250,251,5,254,138,147,16,12,56,230,129,245,74,211,224,86,79,177,43,59,89,174,243,112,247,192,91,128,200,5,47,164,252,216,94,127,232,23,164,234,148,109,146,145,129,47,254,225,113,1,111,121,131,194,70,115,24,215,218,67,94,95,23,227,2,3,1,0,1>>},asn1_NOVALUE,asn1_NOVALUE,asn1_NOVALUE},{'Certificate_algorithmIdentifier',{1,2,840,113549,1,1,11},asn1_NOVALUE},<<131,6,49,114,121,166,40,226,210,209,127,164,250,234,31,78,104,238,49,147,165,18,197,216,224,42,61,236,195,229,185,255,237,224,219,158,78,30,75,13,80,93,162,154,253,141,98,33,255,103,112,144,93,68,50,19,213,235,176,75,188,63,86,20,16,39,10,157,170,229,35,179,29,162,80,176,126,243,14,12,6,145,144,202,170,49,253,109,134,239,32,19,93,237,165,20,94,27,158,154,37,244,93,236,8,53,57,153,194,163,132,20,143,107,15,243,20,130,66,245,29,30,234,76,38,169,215,37,193,111,69,175,37,152,142,235,55,136,3,233,170,89,198,77,23,199,161,78,121,29,107,172,134,169,250,180,116,102,15,84,224,172,209,183,137,75,127,168,254,127,241,42,197,11,254,224,99,24,82,143,210,70,92,125,58,120,30,106,152,1,185,147,196,135,190,171,129,22,163,64,76,254,70,252,199,83,211,108,178,210,230,182,146,220,63,197,70,59,6,229,34,161,44,255,83,194,151,170,74,153,105,56,41,112,214,22,100,136,71,237,169,168,43,113,15,121,155,204,216,125,105,255,9,99,167,128>>}";
+
+    /// `der_decode('Certificate', Der)` must produce the PLAIN `#'Certificate'{}`
+    /// record byte-exact with OTP, NOT the `'OTPCertificate'` shape.
+    ///
+    /// Red-before-green: the old `decode_cert` returned an `'OTPCertificate'`
+    /// 4-tuple with a `generalTime`/unix-timestamp validity, an
+    /// `'OTPTBSCertificate'`/`'OTPSubjectPublicKeyInfo'` tag set, raw-binary DN
+    /// values, and `[]` for absent extensions -- every one of those diverges
+    /// from OTP's plain `der_decode('Certificate', _)`.
+    #[test]
+    fn der_decode_certificate_matches_otp_plain_record() {
+        let der = hex_to_bytes(OTP_CERT_HEX);
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        assert_eq!(format!("{result}"), OTP_PLAIN_CERT_GOLDEN);
+    }
+
+    /// `der_decode('OTPCertificate', Der)` is byte-for-byte the plain decode
+    /// with four outer record tags swapped to the `OTP*` variants. Probed
+    /// against OTP 29.0.1: the bare `der_decode('OTPCertificate', _)` keeps the
+    /// raw SPKI BIT STRING (NOT the deep-decoded `pkix_decode_cert(_, otp)`
+    /// shape) and differs from the `'Certificate'` decode only in these tags.
+    #[test]
+    fn der_decode_otpcertificate_matches_otp_record_byte_exact() {
+        let der = hex_to_bytes(OTP_CERT_HEX);
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"OTPCertificate").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let expected = OTP_PLAIN_CERT_GOLDEN
+            .replace("'Certificate'", "'OTPCertificate'")
+            .replace("'TBSCertificate'", "'OTPTBSCertificate'")
+            .replace(
+                "'TBSCertificate_signature'",
+                "'OTPTBSCertificate_signature'",
+            )
+            .replace(
+                "'Certificate_algorithmIdentifier'",
+                "'OTPCertificate_signatureAlgorithm'",
+            );
+        assert_eq!(format!("{result}"), expected);
+    }
+
+    /// An EC P-256 `SubjectPublicKeyInfo` DER (openssl `ec -pubout`, prime256v1).
+    const EC_SPKI_HEX: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200048c84e8dcb309b9245b9038f33fcecd044281cf6b5fd0dd263310c80238f51036fb237481256b7a955813b54d0e95e0cf2ea484bb644b1ce36e8c9dcabdb48cef";
+
+    /// OTP 29.0.1 goldens for the EC SPKI above (`io_lib:format("~0p", [...])`).
+    const EC_SPKI_DEEP_GOLDEN: &str = "{{'ECPoint',<<4,140,132,232,220,179,9,185,36,91,144,56,243,63,206,205,4,66,129,207,107,95,208,221,38,51,16,200,2,56,245,16,54,251,35,116,129,37,107,122,149,88,19,181,77,14,149,224,207,46,164,132,187,100,75,28,227,110,140,157,202,189,180,140,239>>},{namedCurve,{1,2,840,10045,3,1,7}}}";
+    const EC_SPKI_RAW_GOLDEN: &str = "{'SubjectPublicKeyInfo',{'AlgorithmIdentifier',{1,2,840,10045,2,1},{namedCurve,{1,2,840,10045,3,1,7}}},<<4,140,132,232,220,179,9,185,36,91,144,56,243,63,206,205,4,66,129,207,107,95,208,221,38,51,16,200,2,56,245,16,54,251,35,116,129,37,107,122,149,88,19,181,77,14,149,224,207,46,164,132,187,100,75,28,227,110,140,157,202,189,180,140,239>>}";
+
+    /// `pem_entry_decode/1` DEEP-decodes an EC SPKI to `{#'ECPoint'{}, Curve}`;
+    /// `pem_entry_decode/2` and `der_decode/2` keep the RAW
+    /// `#'SubjectPublicKeyInfo'{}` record. Byte-exact vs OTP 29.0.1.
+    #[test]
+    fn ec_spki_decode_matches_otp() {
+        let der = hex_to_bytes(EC_SPKI_HEX);
+        let entry = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"SubjectPublicKeyInfo").unwrap()),
+            Term::binary(der.clone()),
+            Term::atom(atom_not_encrypted().clone()),
+        ]);
+        let deep = bif_pem_entry_decode_1_inner(entry.clone()).unwrap();
+        assert_eq!(format!("{deep}"), EC_SPKI_DEEP_GOLDEN);
+        let raw2 = bif_pem_entry_decode_2_inner(entry, Term::binary(Vec::new())).unwrap();
+        assert_eq!(format!("{raw2}"), EC_SPKI_RAW_GOLDEN);
+        let raw_der = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"SubjectPublicKeyInfo").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        assert_eq!(format!("{raw_der}"), EC_SPKI_RAW_GOLDEN);
+    }
+
+    /// `pem_entry_decode/1` and `/2` of a `'Certificate'` entry must also return
+    /// the PLAIN `#'Certificate'{}` record (OTP 29.0.1: both yield tag
+    /// `'Certificate'`).
+    #[test]
+    fn pem_entry_decode_certificate_is_plain_record() {
+        let der = hex_to_bytes(OTP_CERT_HEX);
+        let entry = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
+            Term::binary(der),
+            Term::atom(atom_not_encrypted().clone()),
+        ]);
+        let r1 = bif_pem_entry_decode_1_inner(entry.clone()).unwrap();
+        assert_eq!(format!("{r1}"), OTP_PLAIN_CERT_GOLDEN);
+        let r2 = bif_pem_entry_decode_2_inner(entry, Term::binary(Vec::new())).unwrap();
+        assert_eq!(format!("{r2}"), OTP_PLAIN_CERT_GOLDEN);
+    }
+
+    /// Extensions present: each `#'Extension'{}` carries `{Oid, Critical,
+    /// <<RawExtnValue>>}` and absent extensions are `asn1_NOVALUE`. This cert
+    /// (openssl-generated, CA:TRUE basicConstraints + SKI + AKI) exercises the
+    /// extension list. The single `~p` cosmetic for printable binaries
+    /// (`<<"..">>` vs decimal bytes) is a `dreamvm-term` Display matter, not a
+    /// structural one, so this test asserts on the structural extension shape
+    /// rather than the full formatted string.
+    #[test]
+    fn der_decode_certificate_extensions_shape() {
+        let der = hex_to_bytes(OTP_EXTCERT_HEX);
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let ReprView::Tuple(c) = result.view() else {
+            panic!("expected Certificate tuple")
+        };
+        assert!(matches!(c[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Certificate"));
+        let ReprView::Tuple(tbs) = c[1].view() else {
+            panic!("expected TBSCertificate")
+        };
+        assert!(
+            matches!(tbs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "TBSCertificate")
+        );
+        // extensions field (index 10) is a proper list of 3 Extension records.
+        let exts = &tbs[10];
+        let mut count = 0;
+        let mut cur = exts.clone();
+        while let ReprView::Cons(h, t) = cur.view() {
+            let ReprView::Tuple(e) = h.view() else {
+                panic!("extension must be a tuple")
+            };
+            assert_eq!(e.len(), 4);
+            assert!(matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Extension"));
+            assert!(matches!(e[1].view(), ReprView::Tuple(_))); // OID
+            assert!(
+                matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false")
+            );
+            assert!(matches!(e[3].view(), ReprView::Binary(_))); // raw extnValue
+            count += 1;
+            cur = t.clone();
+        }
+        assert_eq!(count, 3, "expected 3 extensions");
+    }
+
     #[test]
     fn pem_decode_empty_returns_nil() {
         let result = bif_pem_decode_1_inner(Term::binary(Vec::new())).unwrap();
@@ -1705,11 +2202,37 @@ mod tests {
     }
 
     #[test]
-    fn der_decode_cert_returns_otp_cert_record() {
+    fn der_decode_certificate_returns_plain_record() {
         let pem = test_cert_pem();
         let der = first_pem_der(pem.as_bytes());
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let ReprView::Tuple(f) = result.view() else {
+            panic!("expected tuple")
+        };
+        // Plain Certificate: 3-tuple {Tag, TBS, SigAlg, Sig}? No -- the plain
+        // record is {'Certificate', tbsCertificate, signatureAlgorithm,
+        // signature} = 4 elements; the OTPCertificate shape is the same arity
+        // but a different tag set. The TAG distinguishes them.
+        assert_eq!(f.len(), 4);
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Certificate"));
+        let ReprView::Tuple(tbs) = f[1].view() else {
+            panic!("expected TBSCertificate")
+        };
+        assert!(
+            matches!(tbs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "TBSCertificate")
+        );
+    }
+
+    #[test]
+    fn der_decode_otpcertificate_returns_otp_record() {
+        let pem = test_cert_pem();
+        let der = first_pem_der(pem.as_bytes());
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"OTPCertificate").unwrap()),
             Term::binary(der),
         )
         .unwrap();
