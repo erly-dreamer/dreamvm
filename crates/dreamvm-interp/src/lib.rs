@@ -33,6 +33,7 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
     Label, Operand, Register,
 };
+use dreamvm_mailbox::SweepAction;
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch, SystemTaskKind};
 use dreamvm_term::{
@@ -655,6 +656,49 @@ impl Default for SchedulerInfo {
             // Source: erts/emulator/beam/dist.h line 213.
             dist_buf_busy_limit: 1_048_576,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProcessBifCtx -- self-mailbox flush
+// ---------------------------------------------------------------------------
+
+impl ProcessBifCtx<'_> {
+    /// Drain-and-forward the running process's own mailbox in receive order.
+    ///
+    /// This is the in-VM equivalent of OTP's `receive ... after 0`
+    /// self-mailbox sweep used by `inet:tcp_sync_input/3` (under
+    /// `controlling_process/2`) and `pg`'s `demonitor` flush: scan the caller's
+    /// mailbox, and for each message let `decide` choose its fate --
+    /// [`SweepAction::Keep`] (stays put), [`SweepAction::Remove`] (excised), or
+    /// [`SweepAction::Forward(to)`] (excised here, re-sent to `to`). FIFO order
+    /// and the parallel seq_trace token queue are preserved by
+    /// [`ProcessTable::sweep_self_mailbox`].
+    ///
+    /// The signal queue is drained **first** (the same `drain_signals` the
+    /// `loop_rec` receive path runs before scanning the mailbox), so any
+    /// in-flight cross-scheduler `Send` is materialized into the mailbox before
+    /// the sweep honours the implicit `after 0`. A drain that delivers a kill
+    /// `Exit` signal surfaces as `Err` here, exactly as it would at `loop_rec`.
+    ///
+    /// Returns `(forwarded, removed)` counts (the `sweep_self_mailbox` tally:
+    /// `Forward`s to a live target, and `Remove`s).
+    ///
+    /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2` ->
+    /// `tcp_sync_input/3`), `lib/kernel/src/pg.erl` (`demonitor` flush).
+    fn flush_mailbox_matching<D>(
+        &mut self,
+        who: &erly_symbols::Pid,
+        decide: D,
+    ) -> Result<(usize, usize), InterpError>
+    where
+        D: FnMut(&Term) -> SweepAction<erly_symbols::Pid>,
+    {
+        // Materialize any in-flight cross-scheduler sends + apply pending
+        // signals before the sweep observes the mailbox, mirroring the receive
+        // path's drain at `loop_rec`. A kill propagates as `Err`.
+        drain_signals(self, who)?;
+        Ok(self.table.sweep_self_mailbox(who, decide))
     }
 }
 
@@ -10340,6 +10384,106 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(ret_term, is_tail))
     }
 
+    /// Intercept `gen_tcp:controlling_process/2` to run the OTP `tcp_sync_input/3`
+    /// flush leg after the native owner-gate + re-target.
+    ///
+    /// DREAM reimplemented inet as a native BIF, so the Erlang-level
+    /// `inet:tcp_controlling_process/2` (which runs in the old owner and does a
+    /// `receive ... after 0` self-mailbox drain-and-forward to the new owner) is
+    /// gone. The native BIF (`dreamvm_bif_inet`) does the owner-gate, records the
+    /// new owner, and re-targets the *delivery registry* (future messages) -- but
+    /// any socket messages already enqueued in the old owner's mailbox before the
+    /// transfer would be stranded. This intercept restores the flush: it forwards
+    /// those queued `{tcp, S, _}` / `{tcp_closed, S}` / ... messages to the new
+    /// owner, matching C BEAM.
+    ///
+    /// The native BIF cannot do this itself: the inet crate sits below the
+    /// process/mailbox layer in the DAG and has no `ProcessBifCtx` (only the
+    /// caller pid, via the `owning_pid_attribution` thread-local, which is why
+    /// the owner-gate works but the flush does not). So the intercept lives here,
+    /// where the mailbox + cross-process send are reachable -- the same posture
+    /// as the port / send / code intercepts.
+    ///
+    /// Flow:
+    /// 1. Run the native BIF (owner-gate, `set_owner`, registry re-target).
+    /// 2. On `ok` (the transfer was permitted), sweep the *caller's* mailbox,
+    ///    forwarding this socket's queued messages to the new owner via
+    ///    [`ProcessBifCtx::flush_mailbox_matching`] + `is_sync_input_message`.
+    ///    `{error, _}` (not_owner / einval) skips the flush, as OTP does.
+    ///
+    /// Returns `None` (fall through to the generic BIF path) when there is no
+    /// `ProcessBifCtx` (off-slot single-process mode) -- without a mailbox the
+    /// flush is moot, and the native BIF still records the owner.
+    ///
+    /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`),
+    /// `:4622` (`tcp_sync_input/3`).
+    fn try_intercept_inet_controlling_process(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "gen_tcp" || func_name != "controlling_process" || arity != 2 {
+            return None;
+        }
+        // No ProcessBifCtx -> no mailbox to flush. Fall through to the generic
+        // BIF path, which still runs the owner-gate + registry re-target.
+        self.proc_ctx.as_ref()?;
+
+        let socket_term = self.process.x_regs[0].clone();
+        let new_owner_term = self.process.x_regs[1].clone();
+
+        // Step 1: run the native BIF (owner-gate + set_owner + registry
+        // re-target). Route through the aggregate BifTable exactly as the
+        // generic dispatch would, so the gate semantics stay single-sourced in
+        // the inet crate.
+        let bif_ref = self
+            .bif_table
+            .lookup(module_name, func_name, arity)
+            .expect("gen_tcp:controlling_process/2 is registered in the BifTable");
+        let args = [socket_term.clone(), new_owner_term.clone()];
+        let ret = match self.bif_table.dispatch(bif_ref, &args) {
+            Ok(BifReturn::Term(v)) => v,
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("gen_tcp:controlling_process/2 is synchronous, never traps")
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                unreachable!("gen_tcp:controlling_process/2 is not a HO BIF")
+            }
+            Err(exc) => return Some(Err(InterpError::Exception(exc))),
+        };
+
+        // Step 2: flush only when the transfer was permitted (`ok`). An
+        // `{error, _}` (not_owner / einval) leaves the mailbox untouched, as OTP
+        // does -- `tcp_sync_input` runs only on the success branch.
+        let returned_ok = matches!(ret.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
+        if returned_ok && let ReprView::Pid(new_owner) = new_owner_term.view() {
+            let new_owner = new_owner.inner().clone();
+            let caller = self.process.pid.inner().clone();
+            // Forward this socket's queued active-mode messages to the new
+            // owner; everything else stays put. Socket identity is term identity.
+            let result = self
+                .proc_ctx
+                .as_mut()
+                .expect("ctx checked above")
+                .flush_mailbox_matching(&caller, |msg| {
+                    if dreamvm_bif_inet::is_sync_input_message(msg, &socket_term) {
+                        SweepAction::Forward(new_owner.clone())
+                    } else {
+                        SweepAction::Keep
+                    }
+                });
+            if let Err(e) = result {
+                // A kill Exit signal materialized during the pre-sweep drain
+                // terminates the caller, exactly as it would at `loop_rec`.
+                return Some(Err(e));
+            }
+        }
+
+        Some(self.finish_intercept_value(ret, is_tail))
+    }
+
     /// OTP: `erlang.erl` line 7986 (`open_port`), 11949/12008 (`port_command`),
     /// 12065 (`port_connect`), 12109 (`port_close`), 12261/12315 (`port_info`);
     /// `erts/preloaded/src/erts_internal.erl` lines 183-277 (NIF stubs).
@@ -12144,6 +12288,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_send(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) =
+            self.try_intercept_inet_controlling_process(module_name, func_name, dest.arity, false)
+        {
+            return res;
         } else if let Some(res) = self.try_intercept_persistent_term(
             module_name,
             func_name,
@@ -13102,6 +13250,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_send(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_inet_controlling_process(module_name, func_name, dest.arity, true)
         {
             return res;
         } else if let Some(res) =
@@ -26561,6 +26713,106 @@ mod tests {
             }
             other => panic!("expected Exception(error:badarg), got {other:?}"),
         }
+    }
+
+    /// `ProcessBifCtx::flush_mailbox_matching` is the in-VM `tcp_sync_input/3`:
+    /// it sweeps the caller's own mailbox and forwards the messages a predicate
+    /// selects to a new owner, FIFO-preserved, leaving the rest in place.
+    ///
+    /// This wires the real inet predicate (`is_sync_input_message`) to the real
+    /// sweep, end-to-end: queue a `{tcp, S, _}`, an unrelated message, and a
+    /// second `{tcp_closed, S}` in old-owner A's mailbox, plus a different
+    /// socket's `{tcp, Other, _}`; flush to new-owner B; assert B received only
+    /// S's two messages in order and A kept the other two.
+    ///
+    /// The socket terms are plain atoms here (the predicate matches by `Term`
+    /// identity, not socket-resource specifics -- the resource-identity contract
+    /// is pinned in `dreamvm-bif-inet`'s `is_sync_input_message_*` test). This
+    /// test owns the mailbox + cross-process forward that the inet crate cannot
+    /// reach.
+    #[test]
+    fn flush_mailbox_matching_forwards_this_sockets_messages_in_order() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let old_owner = process_table.spawn(SpawnOpts::default()); // A
+        let new_owner = process_table.spawn(SpawnOpts::default()); // B
+
+        // Stand-in socket identities. `is_sync_input_message` compares the socket
+        // element by `Term` equality, so two distinct atoms are two sockets.
+        let socket = Term::atom(erly_symbols::Atom::from_utf8(b"socket_s").unwrap());
+        let other = Term::atom(erly_symbols::Atom::from_utf8(b"socket_other").unwrap());
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap());
+
+        // Queue into A's mailbox, in order:
+        //   1. {tcp, S, <<"a">>}        -> forward to B
+        //   2. {note, ignore_me}        -> keep at A
+        //   3. {tcp, Other, <<"b">>}    -> keep at A (different socket)
+        //   4. {tcp_closed, S}          -> forward to B
+        let tcp_s_a = Term::tuple(vec![
+            atom("tcp"),
+            socket.clone(),
+            Term::binary(b"a".to_vec()),
+        ]);
+        let note = Term::tuple(vec![atom("note"), atom("ignore_me")]);
+        let tcp_other = Term::tuple(vec![
+            atom("tcp"),
+            other.clone(),
+            Term::binary(b"b".to_vec()),
+        ]);
+        let closed_s = Term::tuple(vec![atom("tcp_closed"), socket.clone()]);
+        for msg in [&tcp_s_a, &note, &tcp_other, &closed_s] {
+            assert!(
+                process_table.send(&old_owner, msg.clone()),
+                "enqueue into A"
+            );
+        }
+
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        let new_owner_pid = new_owner.clone();
+        let socket_for_pred = socket.clone();
+        let (forwarded, removed) = ctx
+            .flush_mailbox_matching(&old_owner, |msg| {
+                if dreamvm_bif_inet::is_sync_input_message(msg, &socket_for_pred) {
+                    SweepAction::Forward(new_owner_pid.clone())
+                } else {
+                    SweepAction::Keep
+                }
+            })
+            .expect("flush must not surface a kill");
+
+        assert_eq!(forwarded, 2, "both of S's messages must forward to B");
+        assert_eq!(removed, 0, "the flush forwards, never drops");
+
+        // B received S's two messages, FIFO-preserved.
+        let b_msgs = process_table
+            .get(&new_owner)
+            .expect("B exists")
+            .mailbox
+            .peek_all();
+        assert_eq!(
+            b_msgs,
+            vec![tcp_s_a.clone(), closed_s.clone()],
+            "B must receive {{tcp,S,_}} then {{tcp_closed,S}}, in order"
+        );
+
+        // A kept exactly the two non-S messages, in their original order.
+        let a_msgs = process_table
+            .get(&old_owner)
+            .expect("A exists")
+            .mailbox
+            .peek_all();
+        assert_eq!(
+            a_msgs,
+            vec![note.clone(), tcp_other.clone()],
+            "A must keep the unrelated message and the other socket's message"
+        );
     }
 
     // -----------------------------------------------------------------------

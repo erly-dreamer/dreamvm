@@ -81,6 +81,10 @@ pub use resource::{ListenerState, SocketState};
 pub use tcp::close_owned_sockets_for_owner;
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
 pub use tcp::extract_socket_fd;
+// controlling_process/2 flush leg: the pure shape-match predicate the
+// interpreter drives over the old owner's mailbox (the inet crate sits below
+// the process/mailbox layer and cannot run the sweep itself).
+pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
 // The K1 blocking-I/O trap helper, shared with `dreamvm-bif-ssl`.

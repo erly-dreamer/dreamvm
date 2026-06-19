@@ -1626,16 +1626,20 @@ pub fn close_owned_sockets_for_owner(
 /// - returns `{error, einval}` for an unknown/closed socket handle (OTP's
 ///   `port_info(S, connected) =:= undefined` branch).
 ///
-/// What requires the scheduler/process-model integration (tracked outside A6):
-/// the OTP owner-check (`{error, not_owner}` when the caller is not the current
-/// owner) needs the *caller* pid, which the BIF dispatch surface
-/// (`fn(&[Term]) -> ...`) does not thread down at this layer; and the flush of
-/// already-queued `{tcp, Socket, _}` messages from the old owner's mailbox to
-/// the new owner's mailbox (`inet:tcp_sync_input/3`) needs cross-process
-/// mailbox access, which lives above this crate in the layer DAG. Recording the
-/// owner pid here is the durable, layer-correct half of the transfer: the
-/// socket carries its controlling pid regardless of which scheduler chunk lands
-/// the message-delivery loop.
+/// The OTP owner-check (`{error, not_owner}` when the caller is not the current
+/// owner) uses the *caller* pid from `async_bif::owning_pid_attribution()`.
+///
+/// The flush of already-queued `{tcp, Socket, _}` / `{tcp_closed, Socket}`
+/// messages from the old owner's mailbox to the new owner's mailbox
+/// (`inet:tcp_sync_input/3`) needs cross-process mailbox access, which lives
+/// *above* this crate in the layer DAG (`ProcessBifCtx`, in `dreamvm-interp`).
+/// So the flush leg runs in the interpreter, which intercepts
+/// `gen_tcp:controlling_process/2`, calls this BIF for the gate + re-target, and
+/// then sweeps the caller's mailbox with [`is_sync_input_message`] as the
+/// forward predicate. Recording the owner here is the layer-correct half of the
+/// transfer: the socket carries its controlling pid regardless of which
+/// scheduler chunk lands the message-delivery loop, and the predicate this crate
+/// owns names exactly the shapes OTP's `tcp_sync_input/3` forwards.
 ///
 /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`), reached
 /// via `gen_tcp:controlling_process/2`
@@ -1687,6 +1691,61 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         socket_delivery::set_owner(id, new_owner);
     }
     Ok(Term::atom(atom_ok()))
+}
+
+/// Does `msg` belong to the active-mode message stream of `socket`?
+///
+/// The flush leg of `controlling_process/2` re-delivers socket messages that
+/// were already enqueued in the old owner's mailbox to the new owner. This is
+/// the pure shape-match half of that decision: it identifies the mailbox terms
+/// OTP's `inet:tcp_sync_input/3` forwards, restricted to messages naming *this*
+/// socket. The interpreter (which owns the mailbox + the cross-process send)
+/// drives the actual sweep-and-forward via `ProcessBifCtx::flush_mailbox_matching`
+/// using this predicate -- the inet crate sits below the process/mailbox layer
+/// in the DAG and cannot reach a mailbox itself.
+///
+/// Socket identity is term identity (`Term`'s `PartialEq` compares a resource
+/// by pointer), so only messages whose socket element *is* this socket match.
+///
+/// Forwarded shapes (OTP `lib/kernel/src/inet.erl:4622` `tcp_sync_input/3`):
+/// - `{tcp, S, _Data}`
+/// - `{tcp_closed, S}`
+/// - `{S, {data, _Data}}` (low-level active raw-data form)
+/// - `{inet_async, S, _Ref, _Status}`
+/// - `{inet_reply, S, _Status}`
+///
+/// Deliberately *not* forwarded: `{tcp_error, S, _}`. OTP's `tcp_sync_input/3`
+/// has no clause for it, so a queued `tcp_error` stays with the old owner --
+/// matching C BEAM exactly (BEAM-compat is non-negotiable; this is not an
+/// oversight).
+pub fn is_sync_input_message(msg: &Term, socket: &Term) -> bool {
+    let ReprView::Tuple(elems) = msg.view() else {
+        return false;
+    };
+    match elems {
+        // {tcp, S, _Data}
+        [tag, s, _] if is_atom_named(tag, "tcp") && s == socket => true,
+        // {inet_reply, S, _Status}
+        [tag, s, _] if is_atom_named(tag, "inet_reply") && s == socket => true,
+        // {tcp_closed, S}
+        [tag, s] if is_atom_named(tag, "tcp_closed") && s == socket => true,
+        // {S, {data, _Data}} -- the socket itself is the tag element.
+        [s, payload] if s == socket && is_data_tuple(payload) => true,
+        // {inet_async, S, _Ref, _Status}
+        [tag, s, _, _] if is_atom_named(tag, "inet_async") && s == socket => true,
+        _ => false,
+    }
+}
+
+/// `true` if `t` is the atom `name`.
+fn is_atom_named(t: &Term, name: &str) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// `true` if `t` is the 2-tuple `{data, _}` (the payload of the low-level
+/// `{S, {data, Data}}` active-mode message).
+fn is_data_tuple(t: &Term) -> bool {
+    matches!(t.view(), ReprView::Tuple([tag, _]) if is_atom_named(tag, "data"))
 }
 
 // ---------------------------------------------------------------------------
@@ -4022,6 +4081,93 @@ mod tests {
             }
             _ => panic!("expected {{error, einval}}, got {result:?}"),
         }
+    }
+
+    /// `is_sync_input_message` is the pure half of the `controlling_process/2`
+    /// flush leg: it identifies the active-mode socket messages OTP's
+    /// `tcp_sync_input/3` forwards, scoped to *this* socket. The interpreter
+    /// drives the sweep with it; here we pin its shape + identity contract.
+    ///
+    /// Forwarded for socket `S`: `{tcp, S, _}`, `{tcp_closed, S}`,
+    /// `{S, {data, _}}`, `{inet_async, S, _, _}`, `{inet_reply, S, _}`.
+    /// Rejected: a different socket's messages, `{tcp_error, S, _}` (no OTP
+    /// `tcp_sync_input` clause), and arbitrary non-socket mailbox terms.
+    #[test]
+    fn is_sync_input_message_matches_only_this_sockets_stream() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Two real, distinct server sockets. Socket identity is term identity
+        // (`Term`'s resource `PartialEq` is `ptr_eq`), so messages naming the
+        // other socket must not match.
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let _c1 = raw_connect_and_register(port);
+        let s = rref_term(&t_accept_1(lref.clone()).expect("accept s"));
+        let _c2 = raw_connect_and_register(port);
+        let other = rref_term(&t_accept_1(lref.clone()).expect("accept other"));
+
+        // --- forwarded shapes for `s` ---
+        let tcp = Term::tuple(vec![atom_term("tcp"), s.clone(), binary(b"data")]);
+        let closed = Term::tuple(vec![atom_term("tcp_closed"), s.clone()]);
+        let low_level = Term::tuple(vec![
+            s.clone(),
+            Term::tuple(vec![atom_term("data"), binary(b"x")]),
+        ]);
+        let inet_async = Term::tuple(vec![
+            atom_term("inet_async"),
+            s.clone(),
+            int(1),
+            atom_term("ok"),
+        ]);
+        let inet_reply = Term::tuple(vec![atom_term("inet_reply"), s.clone(), atom_term("ok")]);
+        for (label, msg) in [
+            ("{tcp, S, _}", &tcp),
+            ("{tcp_closed, S}", &closed),
+            ("{S, {data, _}}", &low_level),
+            ("{inet_async, S, _, _}", &inet_async),
+            ("{inet_reply, S, _}", &inet_reply),
+        ] {
+            assert!(
+                is_sync_input_message(msg, &s),
+                "{label} must be forwarded for socket S"
+            );
+        }
+
+        // --- rejected: another socket's stream ---
+        let tcp_other = Term::tuple(vec![atom_term("tcp"), other.clone(), binary(b"data")]);
+        let closed_other = Term::tuple(vec![atom_term("tcp_closed"), other.clone()]);
+        assert!(
+            !is_sync_input_message(&tcp_other, &s),
+            "{{tcp, Other, _}} must not match socket S"
+        );
+        assert!(
+            !is_sync_input_message(&closed_other, &s),
+            "{{tcp_closed, Other}} must not match socket S"
+        );
+
+        // --- rejected: tcp_error has no OTP tcp_sync_input clause ---
+        let tcp_error = Term::tuple(vec![
+            atom_term("tcp_error"),
+            s.clone(),
+            atom_term("econnreset"),
+        ]);
+        assert!(
+            !is_sync_input_message(&tcp_error, &s),
+            "{{tcp_error, S, _}} is NOT forwarded by OTP tcp_sync_input -- must not match"
+        );
+
+        // --- rejected: arbitrary non-socket mailbox terms ---
+        assert!(!is_sync_input_message(&atom_term("hello"), &s));
+        assert!(!is_sync_input_message(&int(42), &s));
+        assert!(
+            !is_sync_input_message(&Term::tuple(vec![atom_term("noise"), s.clone()]), &s),
+            "an unrelated 2-tuple naming S must not match"
+        );
+
+        let _ = bif_close_1_inner(s);
+        let _ = bif_close_1_inner(other);
+        let _ = bif_close_1_inner(lref);
     }
 
     // -----------------------------------------------------------------------

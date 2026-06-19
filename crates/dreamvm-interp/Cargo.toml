@@ -7,11 +7,21 @@ license.workspace = true
 description = "DREAM bytecode interpreter -- the v0.1 execution engine"
 
 [features]
-unsafe-arena = ["dreamvm-term/unsafe-arena", "dreamvm-bif-erlang/unsafe-arena"]
+unsafe-arena = [
+    "dreamvm-term/unsafe-arena",
+    "dreamvm-bif-erlang/unsafe-arena",
+    "dreamvm-mailbox/unsafe-arena",
+]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# gen_tcp:controlling_process/2 flush leg: the `is_sync_input_message` predicate
+# (OTP `tcp_sync_input/3`'s message-shape match) lives in dreamvm-bif-inet (L6);
+# interp (L7) drives the actual self-mailbox sweep with it. Same posture as the
+# password-NIF / os_mon module-set consumption -- inet does not depend on interp,
+# so no cycle.
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 # v0.6 password-NIF interception (`try_intercept_password_nif`): the set of
@@ -56,6 +66,11 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+# inet:controlling_process/2 flush leg: `ProcessBifCtx::flush_mailbox_matching`
+# drives `ProcessTable::sweep_self_mailbox`, whose decide closure returns
+# `dreamvm_mailbox::SweepAction`. Downward edge (L7 -> L5); mailbox does not
+# depend on interp -- no cycle.
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-process = { path = "../dreamvm-process" }
 # dreamvm-resources (layer 5) hosts the K1 async-BIF trap registry: the
 # dispatch loop reads the trap-intent flag (`async_bif::take_pending_trap`)
