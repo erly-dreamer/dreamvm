@@ -1969,6 +1969,61 @@ mod tests {
         assert_eq!(fmt("~s", vec![nested]).unwrap(), "abcde");
     }
 
+    // --- ~ts / ~tc / ~tp unicode-translation modifier ---------------------
+    //
+    // These pin the range-INDEPENDENT unicode behaviour of the `t` modifier
+    // (string/char OUTPUT of codepoints > 0xFF), all verified end-to-end
+    // against OTP 29.0.1 via `escript`. The `t` modifier on `~s`/`~c` emits
+    // the codepoints as-is regardless of `printable_range`; only the `~tp`
+    // string-vs-LIST *detection* heuristic consults `printable_range` (see
+    // `tilde_tp_unicode_codepoints_are_latin1_under_default_range` below).
+
+    #[test]
+    fn tilde_ts_emits_unicode_codepoints() {
+        // ~ts of [955, 956] (greek lambda+mu) renders the codepoints
+        // literally -- NOT escaped, NOT latin1-downcoded (that is the
+        // device-encoding layer's job, not the formatter's).
+        let l = elist(vec![Term::from(955i64), Term::from(956i64)]);
+        assert_eq!(fmt("~ts", vec![l]).unwrap(), "\u{3bb}\u{3bc}");
+    }
+
+    #[test]
+    fn tilde_ts_emits_unicode_binary() {
+        // ~ts of a UTF-8 binary decodes to the codepoints.
+        let bin = Term::binary("\u{3bb}\u{3bc}".as_bytes().to_vec());
+        assert_eq!(fmt("~ts", vec![bin]).unwrap(), "\u{3bb}\u{3bc}");
+    }
+
+    #[test]
+    fn tilde_tc_emits_unicode_char() {
+        // ~tc of a single codepoint > 0xFF emits it literally.
+        assert_eq!(fmt("~tc", vec![Term::from(955i64)]).unwrap(), "\u{3bb}");
+        // ~3tc replicates the char to the field width.
+        assert_eq!(
+            fmt("~3tc", vec![Term::from(955i64)]).unwrap(),
+            "\u{3bb}\u{3bb}\u{3bb}"
+        );
+    }
+
+    #[test]
+    fn tilde_tp_unicode_codepoints_are_latin1_under_default_range() {
+        // The `t` modifier does NOT widen the printable range on its own.
+        // Under the OTP default `printable_range` (latin1), `~tp` of a list
+        // of codepoints > 0xFF stays a LIST -- string detection only widens
+        // to the full unicode range under a runtime `+pc unicode`, which is
+        // a separate (currently-unwired) flag. Verified vs OTP 29.0.1:
+        // `+pc latin1` (default) -> `[955,956]`; `+pc unicode` -> "\x{3BB}..".
+        // DREAM honours the default; the `+pc unicode` widening is a tracked
+        // backlog residual (docs/process/backlog.md, erly-first Wave 2).
+        let l = elist(vec![Term::from(955i64), Term::from(956i64)]);
+        assert_eq!(fmt("~tp", vec![l]).unwrap(), "[955,956]");
+
+        // Latin1-range codepoints (0xA0..=0xFF) DO render as a string under
+        // ~tp even at the default range -- they are printable latin1.
+        let l2 = elist(vec![Term::from(200i64), Term::from(201i64)]);
+        assert_eq!(fmt("~tp", vec![l2]).unwrap(), "\"\u{c8}\u{c9}\"");
+    }
+
     // --- ~b ---------------------------------------------------------------
 
     #[test]
