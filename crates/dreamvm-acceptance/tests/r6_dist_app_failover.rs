@@ -36,79 +36,34 @@
 //! `sources/r6_make_oracle.escript` against the pinned OTP 29.0.1. The probe
 //! asserts DREAM's live per-step placement equals that oracle.
 //!
-//! # Why this is NOT behind `#![cfg(acceptance)]`
+//! # Harness
 //!
-//! Same rationale as R5b: self-contained (materialises the `r5_dist_app` ebin
-//! from committed `.beam` fixtures, embedded EPMD via CB-5, no external `epmd`),
-//! so it RUNS under the default `cargo test -p dreamvm-acceptance`, self-skipping
-//! green when the mise OTP toolchain or the `dreamvm-cli` binary is absent.
+//! The 2-daemon boot scaffolding + the kill9 / restart lifecycle ops live in
+//! [`harness::cluster_lab::ClusterLab`]. The CRITICAL ownership choice -- the
+//! SURVIVOR (n2, never killed) hosts the embedded EPMD
+//! ([`NodeSpec::with_embedded_epmd`]) and n1 (killed + restarted) uses it
+//! (`epmd_mode = "auto"`) -- is expressed in the specs: if n1 owned EPMD,
+//! killing n1 would also take down the name registry n2 registered against,
+//! leaving the survivor unreachable-by-name even though it is alive and has
+//! failed over. Pinning EPMD to n2 keeps the registry up across the whole
+//! kill/restart lifecycle; n1's dist port is pinned in its toml so the
+//! restarted n1 re-registers identically. This test contributes the
+//! distributed-app fixture ebin, sys.config, the committed oracle, and the
+//! failover/takeover assertions.
 
-use std::io::Write as _;
-use std::net::TcpListener;
+mod harness;
+
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const COOKIE: &str = "r6failovercookie";
-
-// ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip)
-// ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
-
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    let here = profile_dir.join("dreamvm-cli");
-    if here.is_file() {
-        return Some(here);
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        let candidate = target.join(profile).join("dreamvm-cli");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
+use harness::cluster_lab::{ClusterLab, NodeSpec};
 
 // ---------------------------------------------------------------------------
-// Fixture ebin materialisation (shared shape with R5b)
+// Fixture ebin materialisation (shared shape with R5b; not boot scaffolding)
 // ---------------------------------------------------------------------------
 
+/// A throwaway directory removed on drop. Holds the materialised app ebin for
+/// the daemons' whole life, so it must outlive the [`ClusterLab`].
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -153,57 +108,11 @@ fn build_app_ebin(dir: &Path) -> PathBuf {
     ebin
 }
 
-fn write_dream_toml(
-    dir: &Path,
-    node: &str,
-    dist_port: u16,
-    epmd_addr: &str,
-    epmd_mode: &str,
-    code_paths: &[PathBuf],
-    seed: &str,
-) -> PathBuf {
-    let idx = if node.starts_with("n1") { 1 } else { 2 };
-    let path = dir.join(format!("dream-n{idx}.toml"));
-    let code_list = code_paths
-        .iter()
-        .map(|p| format!("\"{}\"", p.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let toml = format!(
-        "node = \"{node}\"\n\
-         cookie = \"{COOKIE}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
-         epmd = \"{epmd_addr}\"\n\
-         epmd_mode = \"{epmd_mode}\"\n\
-         \n\
-         [cluster]\n\
-         seed_nodes = [\"{seed}\"]\n\
-         \n\
-         [code]\n\
-         paths = [{code_list}]\n\
-         \n\
-         [boot]\n\
-         start_apps = [\"r5_dist_app\"]\n",
-    );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
-    path
-}
-
-fn write_sys_config(
-    dir: &Path,
-    node: &str,
-    n1: &str,
-    n2: &str,
-    peer: &str,
-    timeout_ms: u64,
-) -> PathBuf {
-    let idx = if node == n1 { 1 } else { 2 };
-    let path = dir.join(format!("sys-n{idx}.config"));
-    let text = format!(
+/// The per-node distributed-app placement + sync_nodes barrier sys.config (the
+/// IDENTICAL shape R5b + the C BEAM oracle use). `peer` is THIS node's mandatory
+/// sync peer (the other node).
+fn dist_app_sys_config(n1: &str, n2: &str, peer: &str, timeout_ms: u64) -> String {
+    format!(
         "[\n  \
          {{kernel, [\n    \
            {{distributed, [{{r5_dist_app, ['{n1}', '{n2}']}}]}},\n    \
@@ -211,128 +120,11 @@ fn write_sys_config(
            {{sync_nodes_timeout, {timeout_ms}}}\n  \
          ]}}\n\
          ].\n"
-    );
-    let mut f = std::fs::File::create(&path).expect("create sys.config");
-    f.write_all(text.as_bytes()).expect("write sys.config");
-    path
+    )
 }
 
 // ---------------------------------------------------------------------------
-// Daemon guard (with kill9 + restart)
-// ---------------------------------------------------------------------------
-
-struct DaemonGuard {
-    child: Option<Child>,
-}
-
-impl DaemonGuard {
-    /// `kill -9` the daemon (the R6 failover trigger: abrupt SIGKILL, no clean
-    /// shutdown, so the peer node observes the dist connection drop -> nodedown).
-    fn kill9(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
-            let deadline = Instant::now() + Duration::from_millis(800);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn spawn_daemon(bin: &Path, toml: &Path, sys_config: &Path) -> std::io::Result<DaemonGuard> {
-    let child = Command::new(bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(toml)
-        .arg("--sys-config")
-        .arg(sys_config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    Ok(DaemonGuard { child: Some(child) })
-}
-
-/// Query a daemon's app-status via the `dreamvm-cli cluster app-status` RPC.
-/// `probe_name` is unique per call so concurrent hidden-node dials never clash
-/// on a registered node name.
-fn query_app_status(
-    bin: &Path,
-    app: &str,
-    peer_node: &str,
-    epmd_addr: &str,
-    probe_name: &str,
-) -> Option<String> {
-    let out = Command::new(bin)
-        .arg("cluster")
-        .arg("app-status")
-        .arg(app)
-        .arg(peer_node)
-        .arg("--name")
-        .arg(probe_name)
-        .arg("--cookie")
-        .arg(COOKIE)
-        .arg("--epmd-address")
-        .arg(epmd_addr)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!line.is_empty()).then_some(line)
-}
-
-/// Poll `query_app_status` until it returns `want` or the deadline passes.
-fn await_app_status(
-    bin: &Path,
-    app: &str,
-    peer_node: &str,
-    want: &str,
-    epmd_addr: &str,
-    timeout: Duration,
-) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut last = None;
-    let mut seq = 0u32;
-    loop {
-        let probe_name = format!("r6_probe_{}_{seq}@127.0.0.1", std::process::id());
-        seq += 1;
-        if let Some(status) = query_app_status(bin, app, peer_node, epmd_addr, &probe_name) {
-            if status == want {
-                return Some(status);
-            }
-            last = Some(status);
-        }
-        if Instant::now() >= deadline {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The committed C BEAM oracle
+// The committed C BEAM oracle (R6-specific differential reference)
 // ---------------------------------------------------------------------------
 
 /// Read the committed `{failover_oracle, [{placement, _}, {failover, _}, ...]}`
@@ -372,15 +164,6 @@ fn extract_status(text: &str, node: &str) -> String {
 
 #[test]
 fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP r6_dist_app_failover: mise OTP 29.0.1 not installed.");
-        return;
-    };
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP r6_dist_app_failover: `dreamvm-cli` binary not found.");
-        return;
-    };
-
     // The committed C BEAM differential reference (all three steps).
     let (p_n1, p_n2) = oracle_step("placement");
     let (f_n1, f_n2) = oracle_step("failover");
@@ -398,69 +181,41 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
 
     let dir = TempDir::new("cluster");
     let app_ebin_root = build_app_ebin(dir.path());
-    let mut code_paths = collect_otp_ebin_dirs(&otp_root);
-    code_paths.push(app_ebin_root);
 
     let n1 = "n1@127.0.0.1";
     let n2 = "n2@127.0.0.1";
-
-    let epmd_port = free_port();
-    let epmd_addr = format!("127.0.0.1:{epmd_port}");
-
     let timeout_ms = 20_000;
+
     // CRITICAL ownership choice: n2 (the SURVIVOR -- never killed) hosts the
-    // embedded EPMD (`epmd_mode = "embedded"`), and n1 (the node we kill +
-    // restart) uses it (`epmd_mode = "auto"` -> connects to n2's). If n1 owned
-    // EPMD, killing n1 would also take down the name registry n2 registered
-    // against, leaving the survivor unreachable-by-name even though it is alive
-    // and has failed over. Pinning EPMD to n2 keeps the registry up across the
-    // whole kill/restart lifecycle. n1's dist port is fixed so the restarted n1
-    // re-registers identically.
-    let n1_dist_port = free_port();
-    let toml1 = write_dream_toml(
-        dir.path(),
-        n1,
-        n1_dist_port,
-        &epmd_addr,
-        "auto",
-        &code_paths,
-        n2,
-    );
-    let toml2 = write_dream_toml(
-        dir.path(),
-        n2,
-        free_port(),
-        &epmd_addr,
-        "embedded",
-        &code_paths,
-        n1,
-    );
-    let sys1 = write_sys_config(dir.path(), n1, n1, n2, n2, timeout_ms);
-    let sys2 = write_sys_config(dir.path(), n2, n1, n2, n1, timeout_ms);
+    // embedded EPMD, and n1 (the node we kill + restart) uses it (`auto`). If n1
+    // owned EPMD, killing n1 would also take down the name registry n2
+    // registered against. Boot n2 first (it owns EPMD), then n1 after a short
+    // head start so n2 binds the shared port before n1's `auto` probe runs; both
+    // still block on the sync_nodes barrier, so they synchronise regardless. n1's
+    // dist port is pinned in its toml so the restarted n1 re-registers
+    // identically.
+    let specs = [
+        NodeSpec::dream(n2)
+            .start_apps(["r5_dist_app"])
+            .extra_ebins([app_ebin_root.clone()])
+            .sys_config(dist_app_sys_config(n1, n2, n1, timeout_ms))
+            .with_embedded_epmd(),
+        NodeSpec::dream(n1)
+            .start_apps(["r5_dist_app"])
+            .extra_ebins([app_ebin_root])
+            .sys_config(dist_app_sys_config(n1, n2, n2, timeout_ms))
+            .after(Duration::from_millis(750)),
+    ];
 
-    // --- step 1: boot both + placement (R5b baseline) ----------------------
-    // Boot n2 first (short head start) so it binds the embedded EPMD before n1's
-    // `auto` probe runs; n1 then connects to n2's EPMD. Both still block on the
-    // sync_nodes barrier, so they synchronise regardless of the small skew.
-    let _d2 = match spawn_daemon(&bin, &toml2, &sys2) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP r6_dist_app_failover: could not spawn n2 daemon: {e}");
-            return;
-        }
-    };
-    std::thread::sleep(Duration::from_millis(750));
-    let mut d1 = match spawn_daemon(&bin, &toml1, &sys1) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP r6_dist_app_failover: could not spawn n1 daemon: {e}");
-            return;
-        }
+    let Some(mut lab) = ClusterLab::boot(&specs) else {
+        // boot() already printed the skip reason (no mise OTP / no binary).
+        return;
     };
 
+    // --- step 1: placement (R5b baseline) ----------------------------------
     let settle = Duration::from_secs(60);
-    let s1 = await_app_status(&bin, "r5_dist_app", n1, "running", &epmd_addr, settle);
-    let s2 = await_app_status(&bin, "r5_dist_app", n2, "loaded", &epmd_addr, settle);
+    let s1 = lab.await_app_status("r5_dist_app", n1, "running", settle);
+    let s2 = lab.await_app_status("r5_dist_app", n2, "loaded", settle);
 
     if s1.is_none() && s2.is_none() {
         eprintln!(
@@ -483,20 +238,13 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
     );
 
     // --- step 2: FAILOVER -- kill n1, assert app moves to n2 ---------------
-    d1.kill9();
+    lab.kill9(n1);
     println!("R6 step2: kill -9'd n1; awaiting failover to n2 ...");
 
     // n2 must detect {nodedown, n1}, re-elect, and fail over. Allow a generous
     // window: net_tick + the dist_ac restart_appl re-election + the AC do_start.
     let failover_window = Duration::from_secs(60);
-    let f2 = await_app_status(
-        &bin,
-        "r5_dist_app",
-        n2,
-        "running",
-        &epmd_addr,
-        failover_window,
-    );
+    let f2 = lab.await_app_status("r5_dist_app", n2, "running", failover_window);
     println!("R6 step2 failover: n2 -> {f2:?} (oracle: n2=running)");
     assert_eq!(
         f2.as_deref(),
@@ -507,35 +255,18 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
     );
 
     // --- step 3: TAKEOVER -- restart n1, assert app returns ----------------
-    let mut _d1b = match spawn_daemon(&bin, &toml1, &sys1) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!(
-                "R6b takeover step SKIPPED: could not restart n1 daemon: {e} \
-                 (R6a failover already asserted)."
-            );
-            return;
-        }
-    };
+    if let Err(e) = lab.restart(n1) {
+        eprintln!(
+            "R6b takeover step SKIPPED: could not restart n1 daemon: {e} \
+             (R6a failover already asserted)."
+        );
+        return;
+    }
     println!("R6 step3: restarted n1; awaiting takeover back to n1 ...");
 
     let takeover_window = Duration::from_secs(60);
-    let t1 = await_app_status(
-        &bin,
-        "r5_dist_app",
-        n1,
-        "running",
-        &epmd_addr,
-        takeover_window,
-    );
-    let t2 = await_app_status(
-        &bin,
-        "r5_dist_app",
-        n2,
-        "loaded",
-        &epmd_addr,
-        takeover_window,
-    );
+    let t1 = lab.await_app_status("r5_dist_app", n1, "running", takeover_window);
+    let t2 = lab.await_app_status("r5_dist_app", n2, "loaded", takeover_window);
     println!(
         "R6 step3 takeover: n1 -> {t1:?}, n2 -> {t2:?} \
          (oracle: {takeover:?})"

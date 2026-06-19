@@ -33,335 +33,61 @@
 //! delete the registering node's local row. Monitor lookup now normalizes
 //! same-node pids before recording either monitor half.
 //!
+//! # Harness
+//!
+//! The 2-daemon boot scaffolding + the `is_alive` survival probe + the
+//! `global-converge` round wrapper live in [`harness::cluster_lab::ClusterLab`]
+//! (one shared embedded EPMD via `epmd_mode = "auto"`, no external `epmd`). This
+//! test contributes only the churn loop and the survival/convergence assertions.
+//!
 //! # Self-skip convention
 //!
-//! Returns green (with a printed reason) when the mise OTP 29.0.1 install or the
-//! `dreamvm-cli` binary is unavailable, or when neither daemon forms a cluster
-//! (a sandboxed-loopback box). A headless box without the toolchain must not
-//! fail the suite. A reachable-but-CRASHED daemon DOES fail.
+//! Returns green (with a printed reason) when [`ClusterLab::boot`] reports the
+//! mise OTP 29.0.1 install or the `dreamvm-cli` binary unavailable, or when
+//! neither daemon forms a cluster (a sandboxed-loopback box). A headless box
+//! without the toolchain must not fail the suite. A reachable-but-CRASHED daemon
+//! DOES fail.
 
-use std::io::Write as _;
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+mod harness;
 
-const COOKIE: &str = "gconvergecookie";
+use std::time::Duration;
+
+use harness::cluster_lab::{ClusterLab, NodeSpec, ProbeOutcome};
 
 /// Full register/sync/whereis/registered_names convergence is required. A
 /// divergent probe is now a regression in the live OTP `global` path.
 const EXPECT_CONVERGENCE: bool = true;
 
-// ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip)
-// ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
-
-/// Locate the `dreamvm-cli` binary next to this test's target dir.
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    let here = profile_dir.join("dreamvm-cli");
-    if here.is_file() {
-        return Some(here);
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        let candidate = target.join(profile).join("dreamvm-cli");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
-// ---------------------------------------------------------------------------
-// Config materialisation
-// ---------------------------------------------------------------------------
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-gconv-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create gconv temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Write a per-node `dream.toml` (kernel + stdlib on the OTP code path, embedded
-/// EPMD on the shared ephemeral port, seed = the other node).
-fn write_dream_toml(
-    dir: &Path,
-    idx: u8,
-    node: &str,
-    dist_port: u16,
-    epmd_addr: &str,
-    code_paths: &[PathBuf],
-    seed: &str,
-) -> PathBuf {
-    let path = dir.join(format!("dream-n{idx}.toml"));
-    let code_list = code_paths
-        .iter()
-        .map(|p| format!("\"{}\"", p.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let toml = format!(
-        "node = \"{node}\"\n\
-         cookie = \"{COOKIE}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
-         epmd = \"{epmd_addr}\"\n\
-         epmd_mode = \"auto\"\n\
-         \n\
-         [cluster]\n\
-         seed_nodes = [\"{seed}\"]\n\
-         \n\
-         [code]\n\
-         paths = [{code_list}]\n\
-         \n\
-         [boot]\n\
-         start_apps = [\"kernel\", \"stdlib\"]\n",
-    );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
-    path
-}
-
-// ---------------------------------------------------------------------------
-// Daemon guard
-// ---------------------------------------------------------------------------
-
-struct DaemonGuard {
-    child: Option<Child>,
-}
-
-impl DaemonGuard {
-    /// `true` if the daemon process is still alive (has not crashed / exited).
-    fn is_alive(&mut self) -> bool {
-        match self.child.as_mut() {
-            Some(c) => matches!(c.try_wait(), Ok(None)),
-            None => false,
-        }
-    }
-
-    /// The OS exit status if the daemon has already exited, else `None`.
-    fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
-        self.child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten())
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
-            let deadline = Instant::now() + Duration::from_millis(800);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn spawn_daemon(bin: &Path, toml: &Path) -> std::io::Result<DaemonGuard> {
-    let child = Command::new(bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(toml)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    Ok(DaemonGuard { child: Some(child) })
-}
-
-// ---------------------------------------------------------------------------
-// The `cluster global-converge` probe driver
-// ---------------------------------------------------------------------------
-
-/// Outcome of one `cluster global-converge` invocation.
-enum ProbeOutcome {
-    /// Probe printed `converged` (exit 0): full registry convergence.
-    Converged,
-    /// Probe printed `divergent` (exit non-zero): cluster up and answered the
-    /// RPC churn, but registry did not converge.
-    Divergent,
-    /// The probe could not reach the cluster at all (no usable stdout). Distinct
-    /// from `Divergent`: the cluster never formed (sandboxed loopback).
-    Unreachable,
-}
-
-/// Run `dreamvm-cli cluster global-converge n1 n2` once. Classifies the result.
-fn run_global_converge(
-    bin: &Path,
-    n1: &str,
-    n2: &str,
-    epmd_addr: &str,
-    global_name: &str,
-) -> ProbeOutcome {
-    let out = match Command::new(bin)
-        .arg("cluster")
-        .arg("global-converge")
-        .arg(n1)
-        .arg(n2)
-        .arg("--name")
-        .arg("gconv_probe@127.0.0.1")
-        .arg("--cookie")
-        .arg(COOKIE)
-        .arg("--epmd-address")
-        .arg(epmd_addr)
-        .arg("--timeout-ms")
-        .arg("8000")
-        .arg("--global-name")
-        .arg(global_name)
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return ProbeOutcome::Unreachable,
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.contains("converged") {
-        ProbeOutcome::Converged
-    } else if stdout.contains("divergent") {
-        ProbeOutcome::Divergent
-    } else {
-        // No classified stdout: a connect failure (cluster never formed) prints
-        // the error on stderr and produces no `converged`/`divergent` line.
-        ProbeOutcome::Unreachable
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The test
-// ---------------------------------------------------------------------------
-
 #[test]
 fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP global_converge: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
-        return;
-    };
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!(
-            "SKIP global_converge: `dreamvm-cli` binary not found next to the \
-             test target. Build it with `cargo build -p dreamvm-cli`."
-        );
-        return;
-    };
-
-    let dir = TempDir::new("cluster");
-    let code_paths = collect_otp_ebin_dirs(&otp_root);
-    if code_paths.is_empty() {
-        eprintln!("SKIP global_converge: no OTP ebin dirs under {otp_root:?}.");
-        return;
-    }
-
     let n1 = "gcn1@127.0.0.1";
     let n2 = "gcn2@127.0.0.1";
 
-    // Both daemons share ONE embedded EPMD on a fixed ephemeral port (CB-5).
-    let epmd_port = free_port();
-    let epmd_addr = format!("127.0.0.1:{epmd_port}");
-
-    let toml1 = write_dream_toml(dir.path(), 1, n1, free_port(), &epmd_addr, &code_paths, n2);
-    let toml2 = write_dream_toml(dir.path(), 2, n2, free_port(), &epmd_addr, &code_paths, n1);
-
-    let mut d1 = match spawn_daemon(&bin, &toml1) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP global_converge: could not spawn n1 daemon: {e}");
-            return;
-        }
-    };
-    // Stagger so the first daemon binds the embedded EPMD before the second
+    // Both daemons run kernel + stdlib (the ClusterLab default) on the OTP code
+    // path. Stagger n2 by 2s so n1 binds the shared embedded EPMD before n2
     // registers against it.
-    std::thread::sleep(Duration::from_secs(2));
-    let mut d2 = match spawn_daemon(&bin, &toml2) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP global_converge: could not spawn n2 daemon: {e}");
-            return;
-        }
+    let specs = [
+        NodeSpec::dream(n1),
+        NodeSpec::dream(n2).after(Duration::from_secs(2)),
+    ];
+
+    let Some(mut lab) = ClusterLab::boot(&specs) else {
+        // boot() already printed the skip reason (no mise OTP / no binary).
+        return;
     };
 
     // Let both daemons boot the kernel app + form the cluster.
     std::thread::sleep(Duration::from_secs(6));
 
-    if !d1.is_alive() || !d2.is_alive() {
+    if !lab.is_alive(n1) || !lab.is_alive(n2) {
         // A daemon died during plain boot (no churn yet). On a sandboxed box
         // this is an environment gap, not the fix regressing. The churn
         // loop below is where the survival invariant is actually asserted.
         eprintln!(
             "SKIP global_converge: a daemon exited during boot (n1 alive={}, \
              n2 alive={}), likely a sandboxed-loopback environment.",
-            d1.is_alive(),
-            d2.is_alive()
+            lab.is_alive(n1),
+            lab.is_alive(n2)
         );
         return;
     }
@@ -376,7 +102,7 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
     let mut reachable_any = false;
     for round in 0..ROUNDS {
         let global_name = format!("myglobal_{round}");
-        let outcome = run_global_converge(&bin, n1, n2, &epmd_addr, &global_name);
+        let outcome = lab.global_converge(n1, n2, &global_name);
         match outcome {
             ProbeOutcome::Converged => {
                 converged_rounds += 1;
@@ -397,16 +123,16 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
         // alive. A crash here is the wedge/SIGSEGV regressing. Fail loud with
         // the OS exit status (a SIGSEGV shows as a signal-terminated status).
         assert!(
-            d1.is_alive(),
+            lab.is_alive(n1),
             "n1 daemon DIED during dist-churn round {round} (status {:?}), the \
              inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog section 7)",
-            d1.exit_status()
+            lab.exit_status(n1)
         );
         assert!(
-            d2.is_alive(),
+            lab.is_alive(n2),
             "n2 daemon DIED during dist-churn round {round} (status {:?}), the \
              inbound-churn SIGSEGV / wakeup-wedge has regressed (backlog section 7)",
-            d2.exit_status()
+            lab.exit_status(n2)
         );
     }
 

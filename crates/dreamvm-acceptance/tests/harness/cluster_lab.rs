@@ -143,10 +143,66 @@ impl Drop for TempDir {
 // ---------------------------------------------------------------------------
 // Daemon guard: one running `dreamvm-cli daemon`, SIGTERM'd (then killed) on
 // drop. Same teardown contract as the existing DaemonGuards.
+//
+// It remembers the exact config (`dream.toml` + optional `sys.config`) it was
+// spawned with so [`DaemonGuard::restart`] can re-launch the IDENTICAL node
+// after a [`DaemonGuard::kill9`] -- the R6 takeover step restarts the returning
+// primary with the same fixed dist port so it re-registers identically.
 // ---------------------------------------------------------------------------
 
 struct DaemonGuard {
     child: Option<Child>,
+    /// The `dreamvm-cli` binary, kept so a restart re-spawns the same way.
+    bin: PathBuf,
+    /// The node's `dream.toml` path (the dist port is pinned in it).
+    toml: PathBuf,
+    /// The node's optional `sys.config` path (passed via `--sys-config`).
+    sys_config: Option<PathBuf>,
+}
+
+impl DaemonGuard {
+    /// Whether the daemon child is still running (has not crashed / exited).
+    /// `false` once it has exited or been `kill9`'d. Lifted from the
+    /// `global_converge` test's `DaemonGuard::is_alive`.
+    fn is_alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    /// The OS exit status if the daemon has already exited, else `None`. A
+    /// signal-terminated status (e.g. SIGSEGV) surfaces here for a loud assert.
+    fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+    }
+
+    /// `kill -9` the daemon (the R6 failover trigger: an abrupt SIGKILL, no
+    /// orderly shutdown, so the surviving peer observes a dropped dist
+    /// connection -> `{nodedown, Node}`). Idempotent: a second call is a no-op.
+    fn kill9(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Re-spawn the daemon from its original config (the R6 takeover step:
+    /// restart the killed primary with the IDENTICAL `dream.toml` -- same fixed
+    /// dist port -- so it re-registers as the same node). A no-op if already
+    /// running. Returns the spawn error if the relaunch failed.
+    fn restart(&mut self) -> std::io::Result<()> {
+        if self.child.is_some() {
+            return Ok(());
+        }
+        let mut guard = spawn_daemon(&self.bin, &self.toml, self.sys_config.as_deref())?;
+        // Move the freshly spawned child out of the temporary guard (which then
+        // drops without a process to tear down) and adopt it.
+        self.child = guard.child.take();
+        Ok(())
+    }
 }
 
 impl Drop for DaemonGuard {
@@ -205,6 +261,18 @@ pub struct NodeSpec {
     /// Extra ebin directories to add to the node's code path on top of the OTP
     /// ebins (e.g. a materialised app ebin).
     pub extra_ebins: Vec<PathBuf>,
+    /// The `[dist] epmd_mode`. `"auto"` (the default): connect to a reachable
+    /// shared EPMD, else bind it. `"embedded"`: own the embedded EPMD. The R6
+    /// failover shape pins EPMD to the SURVIVOR node (`"embedded"`) so killing
+    /// the other node does not take the name registry down -- see
+    /// [`NodeSpec::with_embedded_epmd`].
+    pub epmd_mode: String,
+    /// A delay to wait BEFORE spawning this node, relative to the previous
+    /// node's spawn. Lets a caller give the EPMD-owning node a head start so it
+    /// binds the shared port before a later `"auto"` node probes it (R6 staggers
+    /// 750ms; global_converge staggers 2s). `Duration::ZERO` (the default) boots
+    /// back-to-back.
+    pub start_delay: Duration,
 }
 
 impl NodeSpec {
@@ -217,7 +285,45 @@ impl NodeSpec {
             start_apps: vec!["kernel".to_owned(), "stdlib".to_owned()],
             sys_config: None,
             extra_ebins: Vec::new(),
+            epmd_mode: "auto".to_owned(),
+            start_delay: Duration::ZERO,
         }
+    }
+
+    /// Set the OTP applications this node runs `application:ensure_all_started/1`
+    /// for on boot (`[boot] start_apps`).
+    pub fn start_apps(mut self, apps: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.start_apps = apps.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Attach an Erlang-term `sys.config` body (written to a per-node file and
+    /// passed via `--sys-config`).
+    pub fn sys_config(mut self, body: impl Into<String>) -> Self {
+        self.sys_config = Some(body.into());
+        self
+    }
+
+    /// Add extra ebin directories to this node's code path (on top of the OTP
+    /// ebins) -- e.g. a materialised distributed-app ebin.
+    pub fn extra_ebins(mut self, ebins: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.extra_ebins = ebins.into_iter().collect();
+        self
+    }
+
+    /// Pin the embedded EPMD to this node (`epmd_mode = "embedded"`). The R6
+    /// failover shape gives this to the SURVIVOR so killing the other node does
+    /// not drop the shared name registry.
+    pub fn with_embedded_epmd(mut self) -> Self {
+        self.epmd_mode = "embedded".to_owned();
+        self
+    }
+
+    /// Delay this node's spawn (relative to the previous node) so an
+    /// EPMD-owning predecessor binds the shared port first.
+    pub fn after(mut self, delay: Duration) -> Self {
+        self.start_delay = delay;
+        self
     }
 }
 
@@ -293,6 +399,12 @@ impl ClusterLab {
 
         let mut daemons = Vec::with_capacity(specs.len());
         for spec in specs {
+            // A per-node head start so an EPMD-owning predecessor binds the
+            // shared port before a later `"auto"` node probes it.
+            if !spec.start_delay.is_zero() {
+                std::thread::sleep(spec.start_delay);
+            }
+
             // The node's code path: the OTP ebins (so application_controller /
             // gen_server / supervisor auto-load) + any caller-supplied extras.
             let mut code_paths = otp_ebins.clone();
@@ -305,11 +417,14 @@ impl ClusterLab {
                 .cloned()
                 .collect();
 
+            // Pin the dist port in the toml so a `restart` re-registers
+            // identically (R6 takeover restarts the same node).
             let toml = write_dream_toml(
                 dir.path(),
                 &spec.name,
                 free_port(),
                 &epmd_addr,
+                &spec.epmd_mode,
                 &code_paths,
                 &seeds,
                 &spec.start_apps,
@@ -319,8 +434,10 @@ impl ClusterLab {
                 .as_ref()
                 .map(|body| write_sys_config(dir.path(), &spec.name, body));
 
-            let guard = match spawn_daemon(&bin, &toml, sys_config.as_deref()) {
-                Ok(g) => g,
+            // `spawn_daemon` records the bin / toml / sys.config in the guard so
+            // `restart` can re-launch this exact node after a `kill9`.
+            match spawn_daemon(&bin, &toml, sys_config.as_deref()) {
+                Ok(guard) => daemons.push(guard),
                 Err(e) => {
                     eprintln!(
                         "SKIP ClusterLab::boot: could not spawn daemon {}: {e}",
@@ -328,8 +445,7 @@ impl ClusterLab {
                     );
                     return None;
                 }
-            };
-            daemons.push(guard);
+            }
         }
 
         Some(Self {
@@ -479,6 +595,98 @@ impl ClusterLab {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+
+    // -- daemon lifecycle (R6 failover / takeover, global_converge survival) --
+
+    /// The index of the daemon named `node` (panics on an unknown name -- a
+    /// test bug, not an environment gap).
+    fn daemon_index(&self, node: &str) -> usize {
+        self.node_names
+            .iter()
+            .position(|n| n == node)
+            .unwrap_or_else(|| panic!("ClusterLab has no node named {node:?}"))
+    }
+
+    /// Whether daemon `node`'s OS process is still running (has not crashed /
+    /// exited). The global_converge survival invariant polls this after each
+    /// churn round.
+    pub fn is_alive(&mut self, node: &str) -> bool {
+        let idx = self.daemon_index(node);
+        self.daemons[idx].is_alive()
+    }
+
+    /// Daemon `node`'s OS exit status if it has already exited, else `None`. A
+    /// signal-terminated status (e.g. SIGSEGV) surfaces here for a loud assert.
+    pub fn exit_status(&mut self, node: &str) -> Option<std::process::ExitStatus> {
+        let idx = self.daemon_index(node);
+        self.daemons[idx].exit_status()
+    }
+
+    /// `kill -9` daemon `node` (the R6 failover trigger: an abrupt SIGKILL so
+    /// the surviving peer observes `{nodedown, node}`). Idempotent.
+    pub fn kill9(&mut self, node: &str) {
+        let idx = self.daemon_index(node);
+        self.daemons[idx].kill9();
+    }
+
+    /// Restart daemon `node` from its original config (the R6 takeover step:
+    /// the returning primary re-registers on its pinned dist port). Returns the
+    /// spawn error if the relaunch failed (a no-op if still running).
+    pub fn restart(&mut self, node: &str) -> std::io::Result<()> {
+        let idx = self.daemon_index(node);
+        self.daemons[idx].restart()
+    }
+
+    /// Drive one `cluster global-converge <n1> <n2>` round over the real dist
+    /// wire (the OTP `global` registered-name register/sync/whereis probe) and
+    /// classify the outcome. `global_name` is the name registered this round
+    /// (the survival churn uses a fresh name per round). The `--timeout-ms`
+    /// matches the global_converge test's 8s per-RPC headroom.
+    pub fn global_converge(&self, n1: &str, n2: &str, global_name: &str) -> ProbeOutcome {
+        let out = match Command::new(&self.bin)
+            .arg("cluster")
+            .arg("global-converge")
+            .arg(n1)
+            .arg(n2)
+            .arg("--name")
+            .arg("clusterlab_gprobe@127.0.0.1")
+            .arg("--cookie")
+            .arg(COOKIE)
+            .arg("--epmd-address")
+            .arg(&self.epmd_addr)
+            .arg("--timeout-ms")
+            .arg("8000")
+            .arg("--global-name")
+            .arg(global_name)
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return ProbeOutcome::Unreachable,
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("converged") {
+            ProbeOutcome::Converged
+        } else if stdout.contains("divergent") {
+            ProbeOutcome::Divergent
+        } else {
+            // No classified stdout: a connect failure (cluster never formed)
+            // prints the error on stderr with no `converged`/`divergent` line.
+            ProbeOutcome::Unreachable
+        }
+    }
+}
+
+/// The outcome of one [`ClusterLab::global_converge`] round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The probe printed `converged` (exit 0): full registry convergence.
+    Converged,
+    /// The probe printed `divergent` (exit non-zero): the cluster answered the
+    /// RPC churn but the registry did not converge.
+    Divergent,
+    /// The probe could not reach the cluster at all (no classified stdout).
+    /// Distinct from `Divergent`: the cluster never formed (sandboxed loopback).
+    Unreachable,
 }
 
 // ---------------------------------------------------------------------------
@@ -490,11 +698,13 @@ impl ClusterLab {
 /// embedded-EPMD address (`epmd_mode = "auto"`), code path, seed nodes, and
 /// `[boot] start_apps`. The node-name suffix tags the file so a multi-node
 /// boot writes distinct files.
+#[allow(clippy::too_many_arguments)]
 fn write_dream_toml(
     dir: &Path,
     node: &str,
     dist_port: u16,
     epmd_addr: &str,
+    epmd_mode: &str,
     code_paths: &[PathBuf],
     seeds: &[String],
     start_apps: &[String],
@@ -524,7 +734,7 @@ fn write_dream_toml(
          port_min = {dist_port}\n\
          port_max = {dist_port}\n\
          epmd = \"{epmd_addr}\"\n\
-         epmd_mode = \"auto\"\n\
+         epmd_mode = \"{epmd_mode}\"\n\
          \n\
          [cluster]\n\
          seed_nodes = [{seed_list}]\n\
@@ -567,5 +777,10 @@ fn spawn_daemon(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
-    Ok(DaemonGuard { child: Some(child) })
+    Ok(DaemonGuard {
+        child: Some(child),
+        bin: bin.to_owned(),
+        toml: toml.to_owned(),
+        sys_config: sys_config.map(Path::to_owned),
+    })
 }

@@ -33,99 +33,34 @@
 //! `sources/r5b_make_oracle.escript` against the pinned OTP 29.0.1 with the
 //! `peer` module. The probe asserts DREAM's live placement equals that oracle.
 //!
-//! # Why this is NOT behind `#![cfg(acceptance)]`
+//! # Harness
 //!
-//! Unlike `cluster.rs` (which needs the provisioned Phoenix ebins + the release
-//! binary), this probe is self-contained: it materialises the `r5_dist_app`
-//! ebin from the committed `.beam` fixtures, locates the `dreamvm-cli` binary
-//! built in the same target dir as this test, and -- thanks to CB-5's embedded
-//! EPMD -- needs no external `epmd`. So it RUNS under the default
-//! `cargo test -p dreamvm-acceptance`, self-skipping green only when the mise
-//! OTP toolchain (needed for the daemon's OTP code path + the committed oracle)
-//! is absent.
+//! The 2-daemon boot scaffolding lives in [`harness::cluster_lab::ClusterLab`]
+//! (one shared embedded EPMD via `epmd_mode = "auto"`, no external `epmd`). This
+//! test contributes only the R5b-specific pieces: materialising the
+//! `r5_dist_app` ebin from the committed `.beam` fixtures, the distributed-app
+//! `sys.config`, the committed C BEAM oracle, and the placement assertion.
 //!
 //! # Self-skip convention
 //!
-//! Returns green (with a printed reason) when the mise OTP 29.0.1 install or the
-//! `dreamvm-cli` binary is unavailable -- a headless box without the toolchain
-//! must not fail the suite.
+//! [`ClusterLab::boot`] returns `None` (the caller self-skips green) when the
+//! mise OTP 29.0.1 install or the `dreamvm-cli` binary is unavailable -- a
+//! headless box without the toolchain must not fail the suite.
 
-use std::io::Write as _;
-use std::net::TcpListener;
+mod harness;
+
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const COOKIE: &str = "r5bplacementcookie";
-
-// ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip)
-// ---------------------------------------------------------------------------
-
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// Collect every `lib/<app>/ebin` directory under the OTP root.
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
-
-/// Locate the `dreamvm-cli` binary. Prefers `DREAM_CLI_BIN`, then the release
-/// build, then the debug build sitting next to this test's own target dir.
-/// `current_exe()` is `<target>/debug/deps/<thistest>`, so the CLI is at
-/// `<target>/debug/dreamvm-cli` (or `release/`).
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    // <target>/<profile>/deps/<test> -> <target>/<profile>
-    let profile_dir = exe.parent()?.parent()?;
-    let here = profile_dir.join("dreamvm-cli");
-    if here.is_file() {
-        return Some(here);
-    }
-    // Sibling profile (debug test asking for the release binary or vice versa).
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        let candidate = target.join(profile).join("dreamvm-cli");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// An OS-assigned free TCP port.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
+use harness::cluster_lab::{ClusterLab, NodeSpec};
 
 // ---------------------------------------------------------------------------
-// Fixture ebin materialisation
+// Fixture ebin materialisation (R5b-specific; not boot scaffolding)
 // ---------------------------------------------------------------------------
 
-/// A throwaway directory removed on drop.
+/// A throwaway directory removed on drop. Holds the materialised app ebin for
+/// the daemons' whole life (the lab owns the daemons, this owns their code
+/// path), so it must outlive the [`ClusterLab`].
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -173,61 +108,12 @@ fn build_app_ebin(dir: &Path) -> PathBuf {
     ebin
 }
 
-/// Write a per-node `dream.toml` (node name, cookie, dist port, shared embedded
-/// EPMD address, code path, and `[boot] start_apps`).
-fn write_dream_toml(
-    dir: &Path,
-    node: &str,
-    dist_port: u16,
-    epmd_addr: &str,
-    code_paths: &[PathBuf],
-    seed: &str,
-) -> PathBuf {
-    let idx = if node.starts_with("n1") { 1 } else { 2 };
-    let path = dir.join(format!("dream-n{idx}.toml"));
-    let code_list = code_paths
-        .iter()
-        .map(|p| format!("\"{}\"", p.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let toml = format!(
-        "node = \"{node}\"\n\
-         cookie = \"{COOKIE}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
-         epmd = \"{epmd_addr}\"\n\
-         epmd_mode = \"auto\"\n\
-         \n\
-         [cluster]\n\
-         seed_nodes = [\"{seed}\"]\n\
-         \n\
-         [code]\n\
-         paths = [{code_list}]\n\
-         \n\
-         [boot]\n\
-         start_apps = [\"r5_dist_app\"]\n",
-    );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
-    path
-}
-
-/// Write a per-node `sys.config` carrying the distributed-app placement +
-/// sync_nodes barrier (the IDENTICAL shape the C BEAM oracle used).
-fn write_sys_config(
-    dir: &Path,
-    node: &str,
-    n1: &str,
-    n2: &str,
-    peer: &str,
-    timeout_ms: u64,
-) -> PathBuf {
-    let idx = if node == n1 { 1 } else { 2 };
-    let path = dir.join(format!("sys-n{idx}.config"));
+/// The per-node distributed-app placement + sync_nodes barrier sys.config (the
+/// IDENTICAL shape the C BEAM oracle used). `peer` is THIS node's mandatory
+/// sync peer (the other node).
+fn dist_app_sys_config(n1: &str, n2: &str, peer: &str, timeout_ms: u64) -> String {
     // Atoms with `@` and `.` need single-quoting in Erlang term syntax.
-    let text = format!(
+    format!(
         "[\n  \
          {{kernel, [\n    \
            {{distributed, [{{r5_dist_app, ['{n1}', '{n2}']}}]}},\n    \
@@ -235,117 +121,11 @@ fn write_sys_config(
            {{sync_nodes_timeout, {timeout_ms}}}\n  \
          ]}}\n\
          ].\n"
-    );
-    let mut f = std::fs::File::create(&path).expect("create sys.config");
-    f.write_all(text.as_bytes()).expect("write sys.config");
-    path
+    )
 }
 
 // ---------------------------------------------------------------------------
-// Daemon guard
-// ---------------------------------------------------------------------------
-
-struct DaemonGuard {
-    child: Option<Child>,
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
-            let deadline = Instant::now() + Duration::from_millis(800);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Spawn one `dreamvm-cli daemon` with the given config + sys.config.
-fn spawn_daemon(bin: &Path, toml: &Path, sys_config: &Path) -> std::io::Result<DaemonGuard> {
-    let child = Command::new(bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(toml)
-        .arg("--sys-config")
-        .arg(sys_config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    Ok(DaemonGuard { child: Some(child) })
-}
-
-/// Query a daemon's app-status via the `dreamvm-cli cluster app-status` RPC.
-/// Returns the stdout line (`running` / `loaded` / `absent`) or `None` on a
-/// failed dial. `epmd_addr` points the probe at the daemons' shared embedded
-/// EPMD (CB-5) so the peer's dist port resolves.
-fn query_app_status(bin: &Path, app: &str, peer_node: &str, epmd_addr: &str) -> Option<String> {
-    let out = Command::new(bin)
-        .arg("cluster")
-        .arg("app-status")
-        .arg(app)
-        .arg(peer_node)
-        .arg("--name")
-        .arg("r5b_probe@127.0.0.1")
-        .arg("--cookie")
-        .arg(COOKIE)
-        .arg("--epmd-address")
-        .arg(epmd_addr)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        eprintln!(
-            "app-status probe on {peer_node} exited {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!line.is_empty()).then_some(line)
-}
-
-/// Poll `query_app_status` until it returns the `want` status or the deadline
-/// passes. Placement settles after the barrier, so a short poll absorbs the
-/// boot + handshake latency.
-fn await_app_status(
-    bin: &Path,
-    app: &str,
-    peer_node: &str,
-    want: &str,
-    epmd_addr: &str,
-    timeout: Duration,
-) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut last = None;
-    loop {
-        if let Some(status) = query_app_status(bin, app, peer_node, epmd_addr) {
-            if status == want {
-                return Some(status);
-            }
-            last = Some(status);
-        }
-        if Instant::now() >= deadline {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The committed C BEAM oracle
+// The committed C BEAM oracle (R5b-specific differential reference)
 // ---------------------------------------------------------------------------
 
 /// Read the committed `{placement_oracle, [{n1, S1}, {n2, S2}]}` oracle and
@@ -382,21 +162,6 @@ fn extract_status(text: &str, node: &str) -> String {
 
 #[test]
 fn r5b_distributed_app_runs_on_primary_only_matching_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP r5b_dist_app_placement: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
-        return;
-    };
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!(
-            "SKIP r5b_dist_app_placement: `dreamvm-cli` binary not found next to the \
-             test target. Build it with `cargo build -p dreamvm-cli`."
-        );
-        return;
-    };
-
     // The C BEAM differential reference: r5_dist_app runs on n1 only.
     let (oracle_n1, oracle_n2) = read_oracle();
     assert_eq!(
@@ -408,57 +173,37 @@ fn r5b_distributed_app_runs_on_primary_only_matching_c_beam() {
 
     let dir = TempDir::new("cluster");
     let app_ebin_root = build_app_ebin(dir.path());
-    // The daemon's code path: OTP ebins (so application_controller / gen_server
-    // / supervisor auto-load) + the materialised app ebin.
-    let mut code_paths = collect_otp_ebin_dirs(&otp_root);
-    code_paths.push(app_ebin_root);
 
     let n1 = "n1@127.0.0.1";
     let n2 = "n2@127.0.0.1";
-
-    // Both daemons share ONE embedded EPMD on a fixed ephemeral port: the first
-    // to boot binds it (CB-5 embedded EPMD, `epmd_mode = auto`), the second sees
-    // it reachable and registers against it. No external `epmd` needed.
-    let epmd_port = free_port();
-    let epmd_addr = format!("127.0.0.1:{epmd_port}");
-
     let timeout_ms = 20_000;
-    let toml1 = write_dream_toml(dir.path(), n1, free_port(), &epmd_addr, &code_paths, n2);
-    let toml2 = write_dream_toml(dir.path(), n2, free_port(), &epmd_addr, &code_paths, n1);
-    let sys1 = write_sys_config(dir.path(), n1, n1, n2, n2, timeout_ms);
-    let sys2 = write_sys_config(dir.path(), n2, n1, n2, n1, timeout_ms);
 
-    // Spawn both daemons. Each blocks on the sync_nodes barrier for the other,
-    // so they come up concurrently and synchronise; only then does dist_ac place
-    // r5_dist_app on the primary (R5b's post-barrier start pass).
-    let _d1 = match spawn_daemon(&bin, &toml1, &sys1) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP r5b_dist_app_placement: could not spawn n1 daemon: {e}");
-            return;
-        }
-    };
-    let _d2 = match spawn_daemon(&bin, &toml2, &sys2) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("SKIP r5b_dist_app_placement: could not spawn n2 daemon: {e}");
-            return;
-        }
+    // Both daemons run r5_dist_app with the materialised app ebin on their code
+    // path and the IDENTICAL distributed-app sys.config (each node's mandatory
+    // sync peer is the other). They block on the sync_nodes barrier, synchronise,
+    // and only then does dist_ac place r5_dist_app on the primary.
+    let specs = [
+        NodeSpec::dream(n1)
+            .start_apps(["r5_dist_app"])
+            .extra_ebins([app_ebin_root.clone()])
+            .sys_config(dist_app_sys_config(n1, n2, n2, timeout_ms)),
+        NodeSpec::dream(n2)
+            .start_apps(["r5_dist_app"])
+            .extra_ebins([app_ebin_root])
+            .sys_config(dist_app_sys_config(n1, n2, n1, timeout_ms)),
+    ];
+
+    let Some(lab) = ClusterLab::boot(&specs) else {
+        // boot() already printed the skip reason (no mise OTP / no binary).
+        return;
     };
 
     // Poll for placement to settle. n1 is the primary -> running; n2 the standby
     // -> loaded. Generous window: a debug daemon's OTP-AC boot + sync_nodes
     // barrier + dist_ac handshake takes a few seconds.
     let probe_timeout = Duration::from_secs(60);
-    let n1_status = await_app_status(
-        &bin,
-        "r5_dist_app",
-        n1,
-        "running",
-        &epmd_addr,
-        probe_timeout,
-    );
-    let n2_status = await_app_status(&bin, "r5_dist_app", n2, "loaded", &epmd_addr, probe_timeout);
+    let n1_status = lab.await_app_status("r5_dist_app", n1, "running", probe_timeout);
+    let n2_status = lab.await_app_status("r5_dist_app", n2, "loaded", probe_timeout);
 
     // If neither daemon was reachable at all (no app-status line), the cluster
     // never came up -- skip rather than fail on an environment gap (e.g. a
