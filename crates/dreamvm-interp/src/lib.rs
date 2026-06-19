@@ -7825,6 +7825,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let closure_result = self.process.x_regs[0].clone();
             return self.handle_sentinel_with_pending_apply_fun(closure_result);
         }
+        // A process about to terminate normally must first process any pending
+        // signals. The load-bearing case is a self-targeted exit signal that
+        // was queued but never drained because the entry function returned
+        // before reaching a receive/yield boundary -- e.g.
+        // `spawn(fun() -> exit(self(), kill) end)`. OTP applies the self-exit
+        // synchronously (`erts_proc_sig_send_exit` for an `op == EXIT` signal to
+        // self forces the process exiting), so a monitor/link observes `killed`,
+        // NOT `normal`. Without this drain DREAM lets the process exit `normal`
+        // and the observable death reason silently diverges -- a real
+        // BEAM-compat bug for any code that relies on `exit(self(), Reason)`
+        // taking effect at the tail of a process body.
+        //
+        // `drain_signals` returns `Err(InterpError::Exception)` when a pending
+        // signal is lethal (the abnormal/kill arms); that error becomes the
+        // process's exit reason. A non-lethal pending signal (a trapped exit
+        // converted to a mailbox message, or a normal exit silently consumed)
+        // drains harmlessly and the process still Halts with X[0].
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            drain_signals(ctx, &caller_erl_pid)?;
+        }
         Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))
     }
 

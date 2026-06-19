@@ -2257,16 +2257,46 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         return Ok(cached_atom!("true"));
     }
 
-    // Dead target: deliver an immediate noproc exit signal to the caller.
-    // OTP: `link_1` in `bif.c:424` calls `erts_proc_sig_send_link`; when the
-    // target PID does not exist, a noproc exit signal is sent back to the
-    // caller. The BIF still returns `true`.
+    // Dead target. OTP `link_opt` (`bif.c:159-185`) splits on `trap_exit`:
+    //
+    //   if (!erts_proc_lookup(other) && !(c_p->flags & F_TRAP_EXIT))
+    //       goto res_no_proc;     // -> EXC_NOPROC raised in the BIF
+    //
+    //   <create the local link half>
+    //   if (!erts_proc_sig_send_link(...))       // target gone
+    //       erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL);
+    //
+    // So:
+    //   * NON-trapping caller: the BIF raises `noproc` synchronously
+    //     (`res_no_proc` -> `EXC_NOPROC`, `bif.c:409`). This is an
+    //     error-class exception, NOT a silenced signal -- the linker dies
+    //     with reason `{noproc, [{erlang,link,[Pid],...}|_]}`. The
+    //     synthetic `{erlang, link, ...}` top frame + `error_info` is
+    //     stamped by `inject_erlang_bif_fault` at the dispatch layer.
+    //   * Trapping caller: OTP creates the LOCAL link half BEFORE the send
+    //     fails, so the synthesised `noproc` link-exit walks back over a
+    //     link that is still ACTIVE and is delivered as `{'EXIT', Pid,
+    //     noproc}`. DREAM must mirror that: insert the caller's link half
+    //     first, THEN push the `link_exit` signal -- otherwise the drain's
+    //     active-link lookup (`drain_signals`, the `!had_link` arm) finds no
+    //     link and silently drops the exit, the exact bug this replaces.
     //
     // Gate on `is_alive`, not `contains`: an Exiting target observably
     // matches the dead-target path -- OTP's link signal is delivered into
     // the exit cleanup path which short-circuits to a noproc signal back
     // to the caller. See `ProcessTable::is_alive`.
     if !table.is_alive(&target_erl) {
+        let traps = table
+            .get(&caller_erl)
+            .map(|p| p.flags.trap_exit)
+            .unwrap_or(false);
+        if !traps {
+            // res_no_proc: raise EXC_NOPROC. The BIF dispatch layer
+            // (`inject_erlang_bif_fault`) decorates this Error-class
+            // exception with the `{erlang, link, [Pid], [{error_info,
+            // #{module => erl_erts_errors}}]}` top frame.
+            return Err(Exception::error(cached_atom!("noproc")));
+        }
         let noproc_reason = cached_atom!("noproc");
         let target_pid = Pid::new(target_erl.clone());
         // Exit-to trace: covers the synthesised noproc exit that link/1
@@ -2294,6 +2324,12 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             }
         }
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            // Establish the local link half first (OTP's
+            // `erts_link_internal_tree_lookup_create` precedes the failing
+            // send) so the `link_exit` drain finds an active link and
+            // delivers `{'EXIT', Pid, noproc}` instead of dropping it.
+            caller_proc.links.insert(target_erl.clone());
+            caller_proc.links_unlinking.remove(&target_erl);
             caller_proc.push_signal(Signal::Exit {
                 from: target_pid,
                 reason: ExitReason::Abnormal(noproc_reason),
@@ -2833,15 +2869,28 @@ fn bif_monitor_2(
     let mref = fresh_ref();
     let term_ref = Term::reference(Ref::new(mref.clone()));
     let caller_erl = caller.inner().clone();
+
+    // `monitor_name` is `Some(Name)` when the monitor is created by a
+    // registered name (the bare-atom or local `{Name, Node}` form). OTP keeps
+    // the name on the monitor data (`ERTS_ML_FLG_NAME`); the DOWN message's
+    // object field is then ALWAYS `{Name, node()}` regardless of whether the
+    // name resolved to a live pid (`make_down_message`,
+    // `erl_proc_sig_queue.c:4946-4959`). A pid-target monitor carries no name
+    // and reports the raw pid. This distinction is observable: a name monitor
+    // that fires on the target's *normal* exit still reports `{Name, Node}`,
+    // not the pid.
+    let mut monitor_name: Option<dreamvm_term::AtomIndex> = None;
     let resolved: Result<ErlPid, Term> = match target.view() {
         ReprView::Pid(p) => Ok(p.inner().clone()),
-        ReprView::Atom(name) => match table.whereis_name(name) {
-            Some(RegName::Pid(p)) => Ok(p),
-            // Unregistered name or registered to a non-process target:
-            // OTP delivers immediate DOWN. Carry the atom name through
-            // so the DOWN message names the right target.
-            _ => Err(target.clone()),
-        },
+        ReprView::Atom(name) => {
+            monitor_name = Some(name.clone());
+            match table.whereis_name(name) {
+                Some(RegName::Pid(p)) => Ok(p),
+                // Unregistered name or registered to a non-process target:
+                // OTP delivers immediate DOWN with `{Name, node()}`.
+                _ => Err(target.clone()),
+            }
+        }
         ReprView::Tuple(elems) if elems.len() == 2 => {
             // `{Name, Node}` form.
             //
@@ -2877,6 +2926,7 @@ fn bif_monitor_2(
                 return Err(Exception::badarg_no_interner());
             }
             // Local: resolve the name the same way as the bare-atom path.
+            monitor_name = Some(name_idx.clone());
             match table.whereis_name(name_idx) {
                 Some(RegName::Pid(p)) => Ok(p),
                 _ => Err(Term::atom_indexed(name_idx.clone())),
@@ -2957,6 +3007,19 @@ fn bif_monitor_2(
                 // pid and sends DOWN immediately.
                 deliver_immediate_down(caller, &mref, &target_erl, "noproc", table);
             } else {
+                // Name-target monitor on a live local pid: record the name
+                // override so the DOWN this monitor fires on the target's exit
+                // carries `{Name, node()}` instead of the resolved pid
+                // (OTP `ERTS_ML_FLG_NAME`). The pid-keyed monitor is already
+                // recorded by the `table.monitor(...)` call in the guard above,
+                // so this only stamps the name side-channel.
+                if let Some(name_idx) = &monitor_name
+                    && let Some(target_proc) = table.get_mut(&target_erl)
+                {
+                    target_proc
+                        .name_monitors_in
+                        .insert(mref.clone(), name_idx.clone());
+                }
                 // Push Signal::Monitor into the target's signal queue.
                 let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
                     target_proc.push_signal(Signal::Monitor {
@@ -2974,10 +3037,19 @@ fn bif_monitor_2(
             }
         }
         Err(name_target) => {
-            // Unregistered atom-name target: immediate DOWN with the
-            // atom name as the target field. Mirror `deliver_immediate_down`
-            // but with the term-form target rather than a pid.
-            deliver_immediate_down_term(caller, &mref, &name_target, "noproc", table);
+            // Name target that did not resolve to a live pid. OTP delivers an
+            // immediate `noproc` DOWN whose object is `{Name, node()}` (the
+            // name form), built by `deliver_immediate_named_down`. A non-name
+            // miss (cannot occur on this arm today -- every Err carries a name)
+            // would fall back to the bare term.
+            match &monitor_name {
+                Some(name_idx) => {
+                    table.deliver_immediate_named_down(&caller_erl, &mref, name_idx, "noproc");
+                }
+                None => {
+                    deliver_immediate_down_term(caller, &mref, &name_target, "noproc", table);
+                }
+            }
         }
     }
 
@@ -5644,10 +5716,42 @@ fn bif_register(
             }
             Ok(cached_atom!("true"))
         }
-        Err(NameRegError::NameAlreadyRegistered)
-        | Err(NameRegError::PidAlreadyNamed)
-        | Err(NameRegError::ProcessNotAlive) => Err(Exception::badarg_no_interner()),
+        // OTP `erts_register_name` (`register.c:175-219`) records a distinct
+        // `cause` in `c_p->fvalue`, which `register_2` (`bif.c:2300`) packages
+        // into the EEP-54 `error_info` map alongside `module => erl_erts_errors`.
+        // A `try register(...) catch error:badarg:St` observes the cause in the
+        // top stack frame; `erl_erts_errors:format_error/2` reads it to print a
+        // precise message. The reason atom stays `badarg`; only the error_info
+        // map's `cause` key differs:
+        //   - name already taken         -> cause => none   (`fvalue = am_none`)
+        //   - pid/port already has a name -> cause => registered_name
+        //   - process not alive          -> cause => notalive
+        Err(NameRegError::NameAlreadyRegistered) => Err(register_badarg_with_cause("none")),
+        Err(NameRegError::PidAlreadyNamed) => Err(register_badarg_with_cause("registered_name")),
+        Err(NameRegError::ProcessNotAlive) => Err(register_badarg_with_cause("notalive")),
     }
+}
+
+/// Build a `badarg` exception carrying the EEP-54 `error_info` map OTP's
+/// `register_2` attaches: `#{module => erl_erts_errors, cause => <Cause>}`.
+///
+/// The reason term is still the bare atom `badarg` (so `try/catch` and
+/// `catch` see the same value OTP raises); the `cause` lives only in the top
+/// stack frame's `error_info`. `inject_erlang_bif_fault` reuses this map
+/// verbatim (it stamps the `{erlang, register, [Name, Id]}` MFA frame but
+/// leaves a pre-set `top_frame_error_info` untouched).
+///
+/// OTP source: `register.c:183,213,217,227` (the `fvalue` causes) +
+/// `bif.c:2300` `register_2` (`BADARG | EXF_HAS_EXT_INFO`).
+fn register_badarg_with_cause(cause: &str) -> Exception {
+    let error_info = Term::map_from_pairs(vec![
+        (cached_atom!("module"), cached_atom!("erl_erts_errors")),
+        (
+            cached_atom!("cause"),
+            Term::atom(erly_symbols::Atom::from_utf8(cause.as_bytes()).expect("valid cause atom")),
+        ),
+    ]);
+    Exception::badarg_no_interner().with_top_frame_error_info(error_info)
 }
 
 // ---------------------------------------------------------------------------
@@ -9998,35 +10102,74 @@ mod tests {
         );
     }
 
+    /// Construct a dead PID that is not in the process table.
+    fn make_dead_pid() -> erly_symbols::Pid {
+        use erly_symbols::Atom;
+        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        erly_symbols::Pid::new(node, 9999, 9999, 0)
+    }
+
     #[test]
-    fn link_to_dead_pid_delivers_noproc_exit_signal_to_caller() {
-        // OTP bif.c:424 link_1: linking to a dead PID sends a noproc exit
-        // signal back to the caller. The BIF returns true.
-        // DREAM: push Signal::Exit { from: dead_pid, reason: noproc,
-        // link_exit: true } into the caller's signal queue.
+    fn link_to_dead_pid_when_trapping_delivers_noproc_exit_signal() {
+        // OTP `link_opt` (`bif.c:159-185`): when the caller TRAPS exits, the
+        // local link half is created and the failing `erts_proc_sig_send_link`
+        // synthesises `erts_proc_sig_send_link_exit(..., am_noproc, ...)`. That
+        // link-exit walks back over the now-active link and is delivered as
+        // `{'EXIT', Pid, noproc}`. The BIF returns `true`.
+        //
+        // DREAM must (a) return Ok(true), (b) insert the link half so the
+        // drain's active-link lookup finds it, and (c) push the link_exit
+        // signal. Establishing the link first is what distinguishes this from
+        // the prior buggy path that dropped the exit at the `!had_link` arm.
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
+        pt.get_mut(&caller_erl).unwrap().flags.trap_exit = true;
         let caller = Pid::new(caller_erl.clone());
 
-        // Construct a dead PID (not in the table).
-        let dead_erl = {
-            use erly_symbols::Atom;
-            let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-            erly_symbols::Pid::new(node, 9999, 9999, 0)
-        };
+        let dead_erl = make_dead_pid();
         let dead_term = Term::pid(Pid::new(dead_erl.clone()));
 
         let result = bif_link_inner(&caller, dead_term, &mut pt).unwrap();
         assert!(
             is_atom_named(&result, "true"),
-            "link/1 must return true even for dead target"
+            "link/1 must return true for a dead target when trapping"
         );
 
-        // Caller must have a pending Exit signal.
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
             caller_proc.has_pending_signals(),
-            "caller must have a pending noproc exit signal after linking to dead pid"
+            "trapping caller must have a pending noproc exit signal"
+        );
+        assert!(
+            caller_proc.links.contains(&dead_erl),
+            "the local link half must be active so the drain delivers the exit"
+        );
+    }
+
+    #[test]
+    fn link_to_dead_pid_when_not_trapping_raises_noproc() {
+        // OTP `link_opt` `res_no_proc` (`bif.c:163,409`): a NON-trapping caller
+        // linking to a dead pid raises `EXC_NOPROC` synchronously -- the linker
+        // dies with reason `noproc`, it is NOT a silenced signal. The dispatch
+        // layer stamps the `{erlang, link, [Pid], ...}` top frame.
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let dead_erl = make_dead_pid();
+        let dead_term = Term::pid(Pid::new(dead_erl));
+
+        let err = bif_link_inner(&caller, dead_term, &mut pt)
+            .expect_err("non-trapping link to dead pid must raise noproc");
+        assert_eq!(
+            err.class,
+            dreamvm_error::Class::Error,
+            "noproc is an error-class exception (EXC_NOPROC)"
+        );
+        assert!(
+            is_atom_named(&err.value, "noproc"),
+            "exception reason must be the atom `noproc`, got {:?}",
+            err.value
         );
     }
 
@@ -10319,6 +10462,85 @@ mod tests {
             1,
             "dead-target monitor must deliver immediate DOWN to caller"
         );
+    }
+
+    /// Extract the object (4th element) of the single `{'DOWN', Ref, process,
+    /// Object, Reason}` message in a process's mailbox.
+    fn sole_down_object(pt: &ProcessTable, pid: &ErlPid) -> Term {
+        let proc = pt.get(pid).expect("process exists");
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
+        };
+        assert_eq!(elems.len(), 5, "DOWN tuple must be a 5-tuple");
+        assert!(is_atom_named(&elems[0], "DOWN"));
+        elems[3].clone()
+    }
+
+    /// Monitoring an UNREGISTERED name delivers an immediate `noproc` DOWN
+    /// whose object is `{Name, node()}` -- NOT the bare atom name.
+    ///
+    /// OTP `make_down_message` (`erl_proc_sig_queue.c:4946-4959`): a monitor
+    /// created with `ERTS_ML_FLG_NAME` always reports `{Name, node()}` as the
+    /// DOWN object.
+    #[test]
+    fn monitor_2_unregistered_name_down_object_is_name_node_tuple() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let no_such = Term::atom_indexed(at.intern("no_such_name").unwrap());
+
+        bif_monitor_2_inner(&caller, process_atom, no_such, &mut pt).unwrap();
+
+        let object = sole_down_object(&pt, &caller_erl);
+        let ReprView::Tuple(parts) = object.view() else {
+            panic!("name-monitor DOWN object must be a tuple, got {object:?}");
+        };
+        assert_eq!(parts.len(), 2, "object must be a {{Name, Node}} 2-tuple");
+        assert!(
+            is_atom_named(&parts[0], "no_such_name"),
+            "first element must be the name atom"
+        );
+        // Second element is the local node atom; isolated tables use the
+        // `nonode@nohost` sentinel.
+        assert!(
+            matches!(parts[1].view(), ReprView::Atom(_)),
+            "second element must be the node atom"
+        );
+    }
+
+    /// Monitoring a LIVE registered name records the `name_monitors_in`
+    /// override so the DOWN fired on the target's exit reports `{Name, node()}`,
+    /// not the resolved pid.
+    #[test]
+    fn monitor_2_live_name_records_name_override() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let name_idx = at.intern("live_name").unwrap();
+        pt.register_name(name_idx.clone(), target_erl.clone())
+            .unwrap();
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let name_term = Term::atom_indexed(name_idx.clone());
+
+        bif_monitor_2_inner(&caller, process_atom, name_term, &mut pt).unwrap();
+
+        // The target carries the name override keyed by the monitor ref, so its
+        // exit-walk delivers `{Name, node()}` (verified end-to-end by the
+        // escript differential battery).
+        let target_proc = pt.get(&target_erl).unwrap();
+        assert_eq!(
+            target_proc.name_monitors_in.len(),
+            1,
+            "live-name monitor must record a name override on the target"
+        );
+        let recorded = target_proc.name_monitors_in.values().next().unwrap();
+        assert_eq!(*recorded, name_idx, "recorded name must be `live_name`");
     }
 
     #[test]
@@ -10694,27 +10916,50 @@ mod tests {
     }
 
     #[test]
-    fn link_to_exiting_pid_delivers_noproc_exit_signal_to_caller() {
-        // Same observable contract as link-to-unknown-pid: the BIF returns
-        // `true` and the caller receives a noproc exit signal. The gate
-        // now broadens `!contains` to `!is_alive` so Exiting matches the
-        // dead-target path.
+    fn link_to_exiting_pid_when_trapping_delivers_noproc_exit_signal() {
+        // An Exiting target observably matches the dead-target path (the
+        // `!is_alive` gate). For a TRAPPING caller, OTP creates the local link
+        // half and the failing send synthesises a `noproc` link-exit delivered
+        // as `{'EXIT', Pid, noproc}` -- so the BIF returns `true` and a signal
+        // is pending. (A non-trapping caller raises `noproc`; see the dead-pid
+        // and exiting-pid non-trap tests.)
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        pt.get_mut(&caller_erl).unwrap().flags.trap_exit = true;
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = make_exiting_pid(&mut pt);
+        let target_term = Term::pid(Pid::new(target_erl.clone()));
+
+        let result = bif_link_inner(&caller, target_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "link/1 must return true for an Exiting target when trapping"
+        );
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.has_pending_signals(),
+            "trapping caller must have a noproc exit signal pending"
+        );
+        assert!(
+            caller_proc.links.contains(&target_erl),
+            "the local link half must be active so the drain delivers the exit"
+        );
+    }
+
+    #[test]
+    fn link_to_exiting_pid_when_not_trapping_raises_noproc() {
+        // A non-trapping caller linking to an Exiting target raises `noproc`
+        // synchronously (OTP `res_no_proc`), identical to the dead-pid case.
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let target_erl = make_exiting_pid(&mut pt);
         let target_term = Term::pid(Pid::new(target_erl));
 
-        let result = bif_link_inner(&caller, target_term, &mut pt).unwrap();
-        assert!(
-            is_atom_named(&result, "true"),
-            "link/1 must return true for Exiting target"
-        );
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert!(
-            caller_proc.has_pending_signals(),
-            "caller must have a noproc exit signal pending after linking to Exiting target"
-        );
+        let err = bif_link_inner(&caller, target_term, &mut pt)
+            .expect_err("non-trapping link to Exiting target must raise noproc");
+        assert_eq!(err.class, dreamvm_error::Class::Error);
+        assert!(is_atom_named(&err.value, "noproc"));
     }
 
     #[test]
@@ -12153,6 +12398,35 @@ mod tests {
             matches!(err.class, dreamvm_error::Class::Error),
             "double-register must raise badarg"
         );
+        assert!(
+            is_atom_named(&err.value, "badarg"),
+            "reason term must stay the bare atom `badarg`"
+        );
+        // OTP attaches `cause => none` for a name that is already taken
+        // (`register.c:183` `fvalue = am_none`).
+        assert_error_info_cause(&err, "none");
+    }
+
+    /// Assert the `cause` atom in an exception's top-frame `error_info` map.
+    /// Used to verify OTP's EEP-54 `register/2` cause field.
+    fn assert_error_info_cause(exc: &Exception, expected: &str) {
+        let map = exc
+            .top_frame_error_info
+            .as_ref()
+            .expect("exception must carry a top-frame error_info map");
+        let ReprView::Map(sm) = map.view() else {
+            panic!("error_info must be a map");
+        };
+        let cause = sm
+            .as_slice()
+            .iter()
+            .find(|(k, _)| is_atom_named(k, "cause"))
+            .map(|(_, v)| v.clone())
+            .expect("error_info map must carry a `cause` key");
+        assert!(
+            is_atom_named(&cause, expected),
+            "expected cause => {expected}, got {cause:?}"
+        );
     }
 
     /// A pid that already has a name cannot be registered again.
@@ -12173,6 +12447,35 @@ mod tests {
             matches!(err.class, dreamvm_error::Class::Error),
             "registering an already-named pid must raise badarg"
         );
+        // OTP `register.c:217,227` sets `fvalue = am_registered_name`.
+        assert_error_info_cause(&err, "registered_name");
+    }
+
+    /// Registering a dead pid carries `cause => notalive`.
+    ///
+    /// OTP `register.c:213`: `c_p->fvalue = am_notalive` when `erts_pid2proc`
+    /// finds no live process for the id.
+    #[test]
+    fn register_dead_pid_carries_notalive_cause() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        // A synthetic pid that was never spawned is not in the table, so
+        // `register_name` returns `ProcessNotAlive` -- the same observable
+        // state as a reaped process.
+        let dead_erl = {
+            let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+            erly_symbols::Pid::new(node, 9999, 9999, 0)
+        };
+        let name = Term::atom_indexed(at.intern("ghost").unwrap());
+
+        let err =
+            bif_register_inner(&caller, name, Term::pid(Pid::new(dead_erl)), &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "registering a dead pid must raise badarg"
+        );
+        assert_error_info_cause(&err, "notalive");
     }
 
     /// Registering the atom `undefined` is rejected.

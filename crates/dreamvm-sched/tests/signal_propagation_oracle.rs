@@ -48,7 +48,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::{Atom, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -750,4 +750,119 @@ fn multiple_monitors_all_receive_down() {
         c_exited,
         "observer C must have received and matched the DOWN from B"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 11: a process with a pending lethal self-exit signal that RETURNS
+// NORMALLY (never reaches a receive) must still die with the lethal reason.
+//
+// OTP applies a self-targeted `exit/2` signal synchronously: a process body
+// like `fun() -> exit(self(), kill) end` dies `killed`, NOT `normal`, even
+// though the fun returns. DREAM previously only drained the signal queue at
+// receive/yield boundaries, so a self-exit at the tail of a process body was
+// silently lost and the process exited `normal` -- a real BEAM-compat bug for
+// any code relying on `exit(self(), Reason)` taking effect. The fix drains the
+// signal queue at the normal-termination boundary (`return_terminal`).
+//
+// This oracle pre-queues the self-kill signal the `exit(self(), kill)` BIF
+// would push (`reason: Kill, link_exit: false, normal_kills: true`), then runs
+// a process whose entry function returns immediately. The expected observation
+// is an ABNORMAL exit with reason `killed`, not a normal exit.
+//
+// OTP: `erts_proc_sig_send_exit` for an `op == EXIT` signal to self forces the
+// process exiting; the `kill -> killed` rewrite (`erl_proc_sig_queue.c:4767`)
+// applies because `op == ERTS_SIG_Q_OP_EXIT` and `link_exit == false`.
+// ---------------------------------------------------------------------------
+
+/// Build a `DreamModule` whose `run/0` returns the atom `ok` immediately --
+/// no receive, no yield. Models a process body that finishes promptly.
+fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    let mod_name = atom_table.intern("return_ok").expect("intern");
+    let func_name = atom_table.intern("run").expect("intern");
+    let ok_idx = atom_table.intern("ok").expect("intern");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Move {
+            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+#[test]
+fn self_exit_kill_at_tail_dies_killed_not_normal() {
+    use dreamvm_process::Signal;
+    use dreamvm_term::Pid as TermPid;
+
+    let mut sched = make_sched();
+    let (module, func_idx) = return_ok_module(sched.atom_table());
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Pre-queue the self-kill signal the `exit(self(), kill)` BIF emits: a
+    // direct (non-link) Exit with reason Kill and the self-exit normal_kills
+    // flag set. The process will run `run/0`, hit Return with an empty call
+    // stack, and `return_terminal` must drain this signal -> die `killed`.
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("spawned process exists")
+        .push_signal(Signal::Exit {
+            from: TermPid::new(pid.clone()),
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: true,
+            trace_token: None,
+        });
+
+    let result = drive_to_exit(&mut sched, &pid, 20);
+    match result {
+        RunResult::Exited(p, ExitReason::Abnormal(reason), _) if p == pid => {
+            assert!(
+                matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "killed"),
+                "self-exit(kill) at the tail must die with reason `killed`, got {reason:?}"
+            );
+        }
+        RunResult::Exception(p, InterpError::Exception(exc)) if p == pid => {
+            assert!(
+                matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "killed"),
+                "self-exit(kill) at the tail must die `killed`, got {:?}",
+                exc.value
+            );
+        }
+        RunResult::Exited(p, ExitReason::Normal, _) if p == pid => {
+            panic!(
+                "REGRESSION: process exited `normal` -- the pending self-kill \
+                 signal was dropped instead of drained at the return boundary"
+            );
+        }
+        other => panic!("unexpected run result: {other:?}"),
+    }
 }
