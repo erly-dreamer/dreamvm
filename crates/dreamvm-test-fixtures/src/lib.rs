@@ -1703,8 +1703,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "conv_bif_oracle",
         "cprof_driver",
-        "eprof_driver",
-        "fprof_driver",
         "cross_module_ho_fun_callee",
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",
@@ -1719,6 +1717,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // including it would cause registry_iter_is_deterministic_and_complete in
         // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
+        "eprof_driver",
         "error_handler_flag",
         "ets_basic_test",
         "ets_foldl_deep_acc_test",
@@ -1733,6 +1732,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "file_bif_test",
         "float_arith",
         "foldl_closure_env_test",
+        "fprof_driver",
         "fun_call_test",
         "fun_roundtrip_apply_test",
         "function_clause_test",
