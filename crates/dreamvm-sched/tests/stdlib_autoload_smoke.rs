@@ -484,6 +484,79 @@ fn base64_smoke() {
 }
 
 // ---------------------------------------------------------------------------
+
+/// `base64` + `binary` hex differential: drive the real OTP 29.0.1 `base64.beam`
+/// and `binary.beam` bytecode on DREAM and assert byte-for-byte against OTP
+/// golden values captured with `mise exec -- escript`.
+///
+/// Both modules are pure Erlang in OTP 29 (base64 was a NIF in older releases),
+/// so any divergence here is a *VM* (bytecode-execution) bug, not a wrapper bug.
+/// Each line in the program below is a golden-equality match; a divergence makes
+/// the inner pattern-match raise `badmatch`, surfacing as a non-`ok` outcome.
+///
+/// Coverage:
+/// - `base64:encode/1` over lengths 1..6 -- `=`/`==` padding placement,
+///   and the high-bit `<<255,254,253>>` (standard `+/` alphabet -> `//79`).
+/// - `base64:encode/2` -- `#{padding => false}` (no trailing `=`) and
+///   `#{mode => urlsafe}` (the `-_` alphabet: `__79`, `_7_v`).
+/// - `base64:decode/1,2` round-trip incl. urlsafe.
+/// - `base64:mime_decode/1` skipping non-alphabet bytes (`\n`, space).
+/// - `base64:encode_to_string/1`.
+/// - `base64:decode/1` error shape: bad alphabet char and bad length both
+///   raise `error:_` (OTP 26+ contract; verified against OTP 29).
+/// - `binary:encode_hex/1` (uppercase default), `/2` (`lowercase`/`uppercase`).
+/// - `binary:decode_hex/1` accepting both cases; odd-length and non-hex both
+///   raise `error:_`.
+///
+/// OTP 29.0.1 oracle (`base64:encode(<<"f">>)` -> `<<"Zg==">>`, etc.) captured
+/// 2026-06. This probe found NO base64/hex VM divergence -- DREAM reproduces OTP
+/// exactly. It guards against a future regression in the binary
+/// pattern-match/`bs_create_bin` opcodes those modules lean on.
+#[test]
+fn base64_and_binary_hex_match_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("b64hex");
+    compile(
+        &erlc,
+        &dir,
+        "b64hex_smoke",
+        "-module(b64hex_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             <<\"Zg==\">> = base64:encode(<<\"f\">>),\n\
+             <<\"Zm8=\">> = base64:encode(<<\"fo\">>),\n\
+             <<\"Zm9v\">> = base64:encode(<<\"foo\">>),\n\
+             <<\"Zm9vYg==\">> = base64:encode(<<\"foob\">>),\n\
+             <<\"Zm9vYmE=\">> = base64:encode(<<\"fooba\">>),\n\
+             <<\"Zm9vYmFy\">> = base64:encode(<<\"foobar\">>),\n\
+             <<\"//79\">> = base64:encode(<<255,254,253>>),\n\
+             <<\"Zg\">> = base64:encode(<<\"f\">>, #{padding => false}),\n\
+             <<\"__79\">> = base64:encode(<<255,254,253>>, #{mode => urlsafe}),\n\
+             <<\"_7_v\">> = base64:encode(<<255,191,239>>, #{mode => urlsafe}),\n\
+             <<255,254,253>> = base64:decode(<<\"//79\">>),\n\
+             <<255,254,253>> = base64:decode(<<\"__79\">>, #{mode => urlsafe}),\n\
+             <<\"foobar\">> = base64:mime_decode(<<\"Zm9v\\nYmFy\\n\">>),\n\
+             <<\"foobar\">> = base64:mime_decode(<<\"Zm 9v Ym Fy\">>),\n\
+             \"Zm9vYmFy\" = base64:encode_to_string(<<\"foobar\">>),\n\
+             ok = try base64:decode(<<\"Zm9!\">>), bad catch error:_ -> ok end,\n\
+             ok = try base64:decode(<<\"Zm9\">>), bad catch error:_ -> ok end,\n\
+             <<\"48656C6C6F\">> = binary:encode_hex(<<\"Hello\">>),\n\
+             <<\"48656c6c6f\">> = binary:encode_hex(<<\"Hello\">>, lowercase),\n\
+             <<\"48656C6C6F\">> = binary:encode_hex(<<\"Hello\">>, uppercase),\n\
+             <<\"Hello\">> = binary:decode_hex(<<\"48656C6C6F\">>),\n\
+             <<\"Hello\">> = binary:decode_hex(<<\"48656c6c6f\">>),\n\
+             ok = try binary:decode_hex(<<\"abc\">>), bad catch error:_ -> ok end,\n\
+             ok = try binary:decode_hex(<<\"zz\">>), bad catch error:_ -> ok end,\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "b64hex_smoke", &[], 5000);
+    assert_ok(outcome, "base64_and_binary_hex");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Part A: uri_string
 // ---------------------------------------------------------------------------
 

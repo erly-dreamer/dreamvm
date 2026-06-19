@@ -442,11 +442,31 @@ pub fn bif_zlib_unzip(data: Term) -> Result<Term, Exception> {
 ///
 /// Compress using gzip format.
 ///
+/// OTP gzip header OS byte: `3` ("assume Unix").
+///
+/// OTP's bundled zlib defaults `OS_CODE` to `3` when no platform macro matches
+/// (`erts/emulator/zlib/zutil.h:188`), and `zlib:gzip/1` / the streaming gzip
+/// path set no `gz_header`, so OTP always writes `03` at this offset. flate2's
+/// `GzEncoder` defaults the byte to `255` ("unknown"), which would make DREAM's
+/// gzip output diverge from OTP's by exactly one byte. Pin it to `3` for
+/// byte-identity.
+const OTP_GZIP_OS_BYTE: u8 = 3;
+
+/// Build a gzip encoder whose header byte-matches OTP's `zlib:gzip/1`.
+///
+/// Only the OS byte differs from flate2's default; the XFL byte (best→2,
+/// fast→4, default→0) and MTIME (`0`) already agree with OTP.
+fn otp_gz_encoder(level: Compression) -> GzEncoder<Vec<u8>> {
+    flate2::GzBuilder::new()
+        .operating_system(OTP_GZIP_OS_BYTE)
+        .write(Vec::new(), level)
+}
+
 /// OTP source: `erts/preloaded/src/zlib.erl` `gzip/1`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "gzip", arity = 1, cost = 20)]
 pub fn bif_zlib_gzip(data: Term) -> Result<Term, Exception> {
     let input = flatten_iodata(&data)?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = otp_gz_encoder(Compression::default());
     encoder.write_all(&input).map_err(|_| badarg())?;
     let out = encoder.finish().map_err(|_| badarg())?;
     Ok(binary_term(out))
@@ -1316,7 +1336,7 @@ fn compress_all_with_enc(
             Ok(out)
         }
         ZlibMode::Gzip => {
-            let mut gz = GzEncoder::new(Vec::new(), level);
+            let mut gz = otp_gz_encoder(level);
             gz.write_all(input).map_err(|_| badarg())?;
             gz.finish().map_err(|_| badarg())
         }
@@ -1532,6 +1552,97 @@ mod tests {
             ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
             _ => panic!("expected binary"),
         }
+    }
+
+    /// `zlib:gzip/1` must produce byte-for-byte the same output as OTP, header
+    /// included. The gzip header's OS byte (offset 9) is `3` (Unix) in OTP
+    /// because its bundled zlib defaults `OS_CODE` to `3`
+    /// (`erts/emulator/zlib/zutil.h:188`, "assume Unix") and `gzip/1` sets no
+    /// `gz_header` struct. flate2's `GzEncoder` defaults that byte to `255`
+    /// ("unknown"), so DREAM's gzip output diverged from OTP by exactly one
+    /// header byte until `gz_encoder` was switched to `operating_system(3)`.
+    ///
+    /// The XFL byte (offset 8) is `0` at default compression in both (best→2,
+    /// fast→4, default→0; OTP `deflate.c` and flate2 agree).
+    ///
+    /// OTP 29.0.1 oracle (`mise exec -- escript`, `zlib:gzip(Input)`), with a
+    /// space marking the OS byte:
+    /// - `<<>>` -> `1f8b08000000000000 03 03000000000000000000`
+    /// - `<<"a">>` -> `1f8b08000000000000 03 4b040043beb7e801000000`
+    /// - `<<"hello, world">>` ->
+    ///   `1f8b08000000000000 03 cb48cdc9c9d75128cf2fca4901003a72abff0c000000`
+    ///
+    /// This is a pure byte-identity differential: gunzip ignores the OS byte, so
+    /// round-trip tests never caught it. A DREAM-produced gzip file dropped into
+    /// a reproducible-build / content-addressed pipeline alongside an
+    /// OTP-produced one would mismatch on this byte.
+    #[test]
+    fn gzip_bytes_match_otp_header_and_body() {
+        let cases: [(&[u8], &str); 3] = [
+            (b"", "1f8b080000000000000303000000000000000000"),
+            (b"a", "1f8b080000000000000 34b040043beb7e801000000"),
+            (
+                b"hello, world",
+                "1f8b080000000000000 3cb48cdc9c9d75128cf2fca4901003a72abff0c000000",
+            ),
+        ];
+        for (input, golden_spaced) in cases {
+            // The spaces above only mark the OS-byte boundary for the reader;
+            // strip them before comparison.
+            let golden: String = golden_spaced
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let gz = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
+            let got = match gz.view() {
+                ReprView::Binary(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+                other => panic!("gzip returned non-binary: {other:?}"),
+            };
+            assert_eq!(
+                got, golden,
+                "zlib:gzip({input:?}) bytes diverge from OTP 29.0.1 (OS byte / body)"
+            );
+        }
+    }
+
+    /// The streaming gzip path (`deflateInit/6` with WindowBits = 16+15, then
+    /// `deflate/3` with `finish`) must also emit OTP's gzip header. Same OS-byte
+    /// concern as the one-shot `gzip/1` path -- both go through `gz_encoder`.
+    ///
+    /// OTP 29.0.1 oracle: `deflateInit(Z,default,deflated,31,8,default)` +
+    /// `deflate(Z,<<"hello, world">>,finish)` ==
+    ///   1f8b08000000000000 03 cb48cdc9c9d75128cf2fca4901003a72abff0c000000
+    /// (byte-identical to `gzip/1` at default level).
+    #[test]
+    fn streaming_gzip_bytes_match_otp_header() {
+        let golden = "1f8b08000000000000\
+                      03cb48cdc9c9d75128cf2fca4901003a72abff0c000000";
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_deflate_init_6_inner(
+            z.clone(),
+            atom_term("default"),
+            atom_term("deflated"),
+            int_term(31), // 16 + 15 -> gzip
+            int_term(8),
+            atom_term("default"),
+        )
+        .unwrap();
+        let out = bif_zlib_deflate_3_inner(
+            z.clone(),
+            Term::binary(b"hello, world".to_vec()),
+            atom_term("finish"),
+        )
+        .unwrap();
+        bif_zlib_deflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+        let got = match out.view() {
+            ReprView::Binary(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+            other => panic!("deflate returned non-binary: {other:?}"),
+        };
+        assert_eq!(
+            got, golden,
+            "streaming gzip bytes diverge from OTP 29.0.1 (OS byte)"
+        );
     }
 
     #[test]
