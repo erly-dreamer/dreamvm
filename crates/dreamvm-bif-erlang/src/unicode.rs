@@ -25,82 +25,386 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
-/// Walk `data` as chardata, append each decoded codepoint to `out`. The
-/// chardata grammar:
-///
-/// - `Nil` -- empty list, contributes nothing.
-/// - `Cons(head, tail)` -- both head and tail are themselves chardata. The
-///   tail may be a non-list "rest binary" terminator.
-/// - `Int(cp)` -- a single codepoint, validated against `0..=0x10FFFF`
-///   (excluding the surrogate range `0xD800..=0xDFFF`).
-/// - `Binary(bytes)` -- bytes interpreted as UTF-8 (the default encoding
-///   per `characters_to_list(Data) == characters_to_list(Data, unicode)`).
-///
-/// Returns `Ok(())` on a fully consumed input, `Err(...)` on a true type
-/// error (raises `error:badarg` at the caller), or a tuple-shaped failure
-/// for incomplete / invalid UTF-8 captured at the leaf binary.
-///
-/// The encoding axis (utf8 / latin1) is carried by the caller; this helper
-/// does not branch on it -- `characters_to_list(Data)` and
-/// `characters_to_list(Data, utf8)` both pin to UTF-8 decoding here.
-fn flatten_chardata_utf8(data: &Term, out: &mut Vec<i64>) -> Result<(), Exception> {
-    match data.view() {
-        ReprView::Nil => Ok(()),
-        ReprView::Cons(cell_h, cell_t) => {
-            flatten_chardata_utf8(cell_h, out)?;
-            flatten_chardata_utf8(cell_t, out)
+// ---------------------------------------------------------------------------
+// chardata conversion -- errors-as-values
+// ---------------------------------------------------------------------------
+//
+// OTP's `unicode:characters_to_binary/{1,2,3}` and `characters_to_list/{1,2}`
+// do NOT raise on malformed input: they return a 3-tuple
+// `{error, EncodedSoFar, Rest}` for an INVALID byte sequence mid-stream, or
+// `{incomplete, EncodedSoFar, IncompleteTail}` for a VALID-so-far multi-byte
+// sequence that was truncated at the very end of the input. A type error (a
+// non-chardata leaf like an atom or float) still raises `error:badarg`.
+//
+// This mirrors `erts/emulator/beam/erl_unicode.c`:
+//   - `do_build_utf8` -- the chardata walk + partition point.
+//   - `copy_utf8_bin` -- the per-binary UTF-8 decode + leftover carry.
+//   - `analyze_utf8` / `check_leftovers` -- the validity + incomplete tests.
+//   - `build_utf8_return` / `finalize_list_to_list` -- the tuple shapes.
+//
+// `EncodedSoFar` is a binary (for `characters_to_binary`) or a codepoint list
+// (for `characters_to_list`). `Rest` is the UNPROCESSED chardata structure
+// from the failure point onward -- a sub-binary when the failure is mid-binary,
+// or the remaining list when the failure is at a list element. Any partial
+// leftover bytes carried across a binary boundary are prepended to `Rest` as a
+// binary cons (`erl_unicode.c` `build_utf8_return`, the `num_leftovers > 0`
+// arm).
+
+/// Outcome of a chardata conversion: either fully consumed, or stopped at a
+/// failure point with the unprocessed remainder reconstructed as `Rest`.
+enum Conversion {
+    /// Every leaf consumed; `encoded` is the full codepoint stream.
+    Complete,
+    /// An invalid byte sequence (or out-of-range codepoint / type-mismatch
+    /// after a leftover) was hit mid-stream. `rest` is the unprocessed tail.
+    Error(Term),
+    /// A valid multi-byte sequence was truncated at the very end of the
+    /// input. `rest` is the truncated bytes (a binary).
+    Incomplete(Term),
+}
+
+/// Input encoding for the chardata walk. `Utf8` decodes binary leaves as
+/// UTF-8 byte sequences (carrying partial sequences across binary boundaries);
+/// `Latin1` decodes each binary byte 1-to-1 as a codepoint.
+#[derive(Clone, Copy, PartialEq)]
+enum InEnc {
+    Utf8,
+    Latin1,
+}
+
+/// Drives a chardata walk, accumulating decoded codepoints in `encoded` and
+/// the partial-UTF-8 carry in `leftover` (at most 3 bytes). Mirrors the state
+/// threaded through `do_build_utf8` / `copy_utf8_bin`.
+struct Walker {
+    encoded: Vec<i64>,
+    /// Pending UTF-8 prefix bytes from a previous binary leaf, awaiting their
+    /// continuation bytes from the next binary (`copy_utf8_bin`'s `leftover`).
+    leftover: Vec<u8>,
+}
+
+impl Walker {
+    fn new() -> Self {
+        Walker {
+            encoded: Vec::new(),
+            leftover: Vec::new(),
         }
-        ReprView::Int(cp) => {
-            validate_codepoint(cp)?;
-            out.push(cp);
-            Ok(())
-        }
-        ReprView::Binary(bytes) => {
-            decode_utf8_to_codepoints(bytes, out)?;
-            Ok(())
-        }
-        // Anything else (atom, tuple, pid, float, etc.) is a type error.
-        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
-/// Append the codepoints encoded in `bytes` (as UTF-8) to `out`. Stops at
-/// the first malformed byte sequence with an error (matching OTP's
-/// `{error, Encoded, Rest}` shape would require returning a rich result;
-/// for the boot-path consumers we surface as `error:badarg` because the
-/// callers do not pattern-match the rich form).
-///
-/// Phase-4 expediency: invalid UTF-8 in a chardata binary raises `badarg`
-/// rather than returning `{error, Encoded, Rest}`. The boot path never
-/// passes invalid UTF-8; if a Phase-5 consumer surfaces a `{error, ...}`
-/// match against this BIF, switch to the OTP rich-result shape then.
-fn decode_utf8_to_codepoints(bytes: &[u8], out: &mut Vec<i64>) -> Result<(), Exception> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => {
-            for ch in s.chars() {
-                out.push(ch as i64);
-            }
-            Ok(())
-        }
-        Err(_) => Err(Exception::badarg_no_interner()),
-    }
+/// Validate a bare codepoint (a list element). Returns `false` for the
+/// surrogate range and anything above the Unicode max -- those become an
+/// `{error, ...}` value, not a `badarg`.
+fn codepoint_in_range(cp: i64) -> bool {
+    (0..=0x10FFFF).contains(&cp) && !(0xD800..=0xDFFF).contains(&cp)
 }
 
-fn validate_codepoint(cp: i64) -> Result<(), Exception> {
-    if (0..=0x10FFFF).contains(&cp) && !(0xD800..=0xDFFF).contains(&cp) {
-        Ok(())
+/// `utf8_len`: how many bytes the sequence starting with `b` occupies, or 0 if
+/// `b` is not a valid lead byte. (`erl_unicode.c` `utf8_len`.)
+fn utf8_len(b: u8) -> usize {
+    if b & 0x80 == 0 {
+        1
+    } else if b & 0xE0 == 0xC0 {
+        2
+    } else if b & 0xF0 == 0xE0 {
+        3
+    } else if b & 0xF8 == 0xF0 {
+        4
     } else {
-        Err(Exception::badarg_no_interner())
+        0
     }
 }
 
-/// Build a proper-list `Term` from a vector of codepoints.
-fn codepoints_to_list(codepoints: Vec<i64>) -> Term {
-    let mut tail = Term::nil();
-    for cp in codepoints.into_iter().rev() {
-        tail = Term::cons(Term::int(cp), tail);
+/// `check_leftovers`: given a partial sequence held in `src`, decide whether it
+/// is still a *valid prefix* of a longer sequence (`true` -> `incomplete`) or
+/// already malformed (`false` -> `error`). Mirrors `erl_unicode.c`
+/// `check_leftovers` (which returns 0 for "could still complete").
+fn leftover_is_incomplete(src: &[u8]) -> bool {
+    if src.is_empty() {
+        return false;
     }
-    tail
+    let b = src[0];
+    if b & 0xE0 == 0xC0 {
+        true
+    } else if b & 0xF0 == 0xE0 {
+        src.len() < 2 || (src.len() < 3 && src[1] & 0xC0 == 0x80)
+    } else if b & 0xF8 == 0xF0 {
+        src.len() < 2
+            || (src.len() < 3 && src[1] & 0xC0 == 0x80)
+            || (src.len() < 4 && src[1] & 0xC0 == 0x80 && src[2] & 0xC0 == 0x80)
+    } else {
+        false
+    }
+}
+
+/// Build a proper-list `Term` from a slice of codepoints.
+fn codepoints_to_list(codepoints: &[i64]) -> Term {
+    codepoints
+        .iter()
+        .rev()
+        .fold(Term::nil(), |tail, &cp| Term::cons(Term::int(cp), tail))
+}
+
+/// Internal stop signal from the recursive chardata walk: the conversion hit a
+/// failure point. `is_error` distinguishes `{error,..}` (invalid) from
+/// `{incomplete,..}` (truncated-but-valid); `rest` is the unprocessed
+/// remainder reconstructed as chardata.
+struct Stop {
+    is_error: bool,
+    rest: Term,
+}
+
+/// Walk one chardata `term` (mirroring a single `do_build_utf8` descent),
+/// appending decoded codepoints into `w.encoded`.
+///
+/// Returns `Ok(())` when `term` is fully consumed, or `Err(Stop)` when a
+/// failure point is reached -- where `Stop::rest` is the unprocessed chardata
+/// from that point onward (a sub-binary mid-binary, or the remaining list at a
+/// list element), with any partial-UTF-8 leftover already prepended.
+fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
+    match term.view() {
+        ReprView::Nil => Ok(()),
+        ReprView::Binary(bytes) => walk_binary(term, bytes, enc, w),
+        ReprView::Int(cp) => {
+            // A leftover partial sequence followed by an integer is malformed:
+            // OTP `do_build_utf8` sets `*err = 1` (the `*num_leftovers` guard).
+            // The leftover stays set; `convert_chardata` prepends it to the rest.
+            if !w.leftover.is_empty() {
+                return Err(Stop {
+                    is_error: true,
+                    rest: term.clone(),
+                });
+            }
+            if codepoint_in_range(cp) {
+                w.encoded.push(cp);
+                Ok(())
+            } else {
+                Err(Stop {
+                    is_error: true,
+                    rest: term.clone(),
+                })
+            }
+        }
+        ReprView::Cons(head, tail) => {
+            // Process the head; on failure the remainder is `[head_rest | tail]`.
+            if let Err(s) = walk(head, enc, w) {
+                return Err(Stop {
+                    is_error: s.is_error,
+                    rest: Term::cons(s.rest, (*tail).clone()),
+                });
+            }
+            walk(tail, enc, w)
+        }
+        // Any other leaf (atom, float, tuple, pid, ...) is a hard type error.
+        _ => Err(Stop {
+            is_error: true,
+            rest: term.clone(),
+        }),
+    }
+}
+
+/// Decode a single binary leaf. For `Latin1` each byte is a codepoint. For
+/// `Utf8` this mirrors `copy_utf8_bin`: it first tries to complete any pending
+/// `leftover` prefix using the head of this binary, then decodes the rest,
+/// possibly leaving a new trailing `leftover`.
+///
+/// On an invalid sequence, returns `Err(Stop{error, rest})` where `rest` is the
+/// sub-binary from the error position (with any failed-completion leftover
+/// prepended). A trailing valid-but-truncated sequence becomes a `leftover` and
+/// returns `Ok(())` -- its `error`-vs-`incomplete` fate is decided by the
+/// caller once the whole input is consumed.
+fn walk_binary(term: &Term, bytes: &[u8], enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
+    if enc == InEnc::Latin1 {
+        // Latin-1: a leftover before a binary cannot occur (latin1 never sets
+        // one), and every byte maps 1-to-1 to a codepoint.
+        for &b in bytes {
+            w.encoded.push(b as i64);
+        }
+        return Ok(());
+    }
+
+    let mut i = 0usize;
+
+    // Complete a pending leftover prefix from the head of this binary.
+    if !w.leftover.is_empty() {
+        let need = utf8_len(w.leftover[0]);
+        // A 0-len `need` cannot happen: a leftover is only stored for a valid
+        // lead byte. `from_source` is how many continuation bytes we still want.
+        let from_source = need - w.leftover.len();
+        if bytes.len() < from_source {
+            // Still not enough; absorb the whole binary into the leftover.
+            w.leftover.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let mut combined = w.leftover.clone();
+        combined.extend_from_slice(&bytes[..from_source]);
+        match decode_one(&combined) {
+            DecodeOne::Char(cp, _) => {
+                w.encoded.push(cp);
+                w.leftover.clear();
+                i = from_source;
+            }
+            // The completed sequence is invalid: OTP reports `err_pos = source`
+            // (the START of this binary) and the whole binary is the rest. The
+            // leftover stays set so `convert_chardata` prepends it.
+            DecodeOne::Invalid | DecodeOne::NeedMore => {
+                return Err(Stop {
+                    is_error: true,
+                    rest: term.clone(),
+                });
+            }
+        }
+    }
+
+    // Decode the remaining bytes of this binary.
+    while i < bytes.len() {
+        match decode_one(&bytes[i..]) {
+            DecodeOne::Char(cp, len) => {
+                w.encoded.push(cp);
+                i += len;
+            }
+            DecodeOne::NeedMore => {
+                // A valid lead byte truncated at the binary's end: stash it as
+                // a leftover and carry on (it may complete from the next leaf).
+                w.leftover.extend_from_slice(&bytes[i..]);
+                return Ok(());
+            }
+            DecodeOne::Invalid => {
+                // The rest is the sub-binary from the error position.
+                return Err(Stop {
+                    is_error: true,
+                    rest: sub_binary(bytes, i),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build a `Term` binary from `bytes[from..]`.
+fn sub_binary(bytes: &[u8], from: usize) -> Term {
+    Term::binary(bytes[from..].to_vec())
+}
+
+/// Result of decoding the single UTF-8 sequence at the head of a byte slice.
+enum DecodeOne {
+    /// A valid codepoint of `len` bytes.
+    Char(i64, usize),
+    /// A valid lead byte but the slice is too short to hold the whole sequence.
+    NeedMore,
+    /// A malformed sequence (bad lead/continuation byte, overlong, surrogate,
+    /// or above the Unicode max).
+    Invalid,
+}
+
+/// Decode the UTF-8 sequence at the start of `src`, applying OTP's exact
+/// validity rules (`erl_unicode.c` `analyze_utf8` / `copy_utf8_bin`):
+/// rejects overlong forms, the surrogate range, and codepoints above U+10FFFF.
+fn decode_one(src: &[u8]) -> DecodeOne {
+    let b0 = src[0];
+    if b0 & 0x80 == 0 {
+        return DecodeOne::Char(b0 as i64, 1);
+    }
+    if b0 & 0xE0 == 0xC0 {
+        if src.len() < 2 {
+            return DecodeOne::NeedMore;
+        }
+        if src[1] & 0xC0 != 0x80 || b0 < 0xC2 {
+            return DecodeOne::Invalid;
+        }
+        let cp = (((b0 & 0x1F) as i64) << 6) | (src[1] & 0x3F) as i64;
+        return DecodeOne::Char(cp, 2);
+    }
+    if b0 & 0xF0 == 0xE0 {
+        if src.len() < 3 {
+            return DecodeOne::NeedMore;
+        }
+        if src[1] & 0xC0 != 0x80
+            || src[2] & 0xC0 != 0x80
+            || (b0 == 0xE0 && src[1] < 0xA0)
+            || (b0 & 0x0F == 0x0D && src[1] & 0x20 != 0)
+        {
+            return DecodeOne::Invalid;
+        }
+        let cp =
+            (((b0 & 0x0F) as i64) << 12) | (((src[1] & 0x3F) as i64) << 6) | (src[2] & 0x3F) as i64;
+        return DecodeOne::Char(cp, 3);
+    }
+    if b0 & 0xF8 == 0xF0 {
+        if src.len() < 4 {
+            return DecodeOne::NeedMore;
+        }
+        if src[1] & 0xC0 != 0x80
+            || src[2] & 0xC0 != 0x80
+            || src[3] & 0xC0 != 0x80
+            || (b0 == 0xF0 && src[1] < 0x90)
+            || (b0 & 0x07) > 0x04
+            || ((b0 & 0x07) == 0x04 && (src[1] & 0x3F) > 0x0F)
+        {
+            return DecodeOne::Invalid;
+        }
+        let cp = (((b0 & 0x07) as i64) << 18)
+            | (((src[1] & 0x3F) as i64) << 12)
+            | (((src[2] & 0x3F) as i64) << 6)
+            | (src[3] & 0x3F) as i64;
+        return DecodeOne::Char(cp, 4);
+    }
+    DecodeOne::Invalid
+}
+
+/// Run the chardata walk and finalize OTP's `error`/`incomplete` partition.
+///
+/// Returns the codepoint stream plus the [`Conversion`] outcome. A trailing
+/// `leftover` at the end of a fully-walked input is resolved here: a still-valid
+/// prefix becomes `Incomplete`, an already-malformed one becomes `Error`
+/// (mirroring `build_utf8_return`'s `check_leftovers` arm).
+fn convert_chardata(data: &Term, enc: InEnc) -> (Vec<i64>, Conversion) {
+    let mut w = Walker::new();
+    match walk(data, enc, &mut w) {
+        Err(stop) => {
+            // A partial-UTF-8 leftover still pending at an error point is
+            // prepended to the rest as `[leftover_bin, Rest]` -- OTP
+            // `build_utf8_return` / `finalize_list_to_list`, the
+            // `err && num_leftovers > 0` arm, which wraps the existing rest in
+            // an extra cons (`CONS(rest, NIL)`) before prepending the leftover.
+            let rest = if !w.leftover.is_empty() {
+                Term::cons(
+                    Term::binary(w.leftover.clone()),
+                    Term::cons(stop.rest, Term::nil()),
+                )
+            } else {
+                stop.rest
+            };
+            let conv = if stop.is_error {
+                Conversion::Error(rest)
+            } else {
+                Conversion::Incomplete(rest)
+            };
+            (w.encoded, conv)
+        }
+        Ok(()) => {
+            if w.leftover.is_empty() {
+                (w.encoded, Conversion::Complete)
+            } else {
+                let rest = Term::binary(w.leftover.clone());
+                let conv = if leftover_is_incomplete(&w.leftover) {
+                    Conversion::Incomplete(rest)
+                } else {
+                    Conversion::Error(rest)
+                };
+                (w.encoded, conv)
+            }
+        }
+    }
+}
+
+/// The `error`/`incomplete` reason atom for a result tuple.
+fn reason_atom(is_incomplete: bool) -> Term {
+    let name: &[u8] = if is_incomplete {
+        b"incomplete"
+    } else {
+        b"error"
+    };
+    Term::atom(erly_symbols::Atom::from_utf8(name).expect("reason atom"))
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +419,8 @@ fn codepoints_to_list(codepoints: Vec<i64>) -> Term {
 /// short-circuits the wrapper layer with a native conversion.
 ///
 /// On a type error (a non-chardata leaf like a tuple), raises
-/// `error:badarg`. On valid input, returns the flat codepoint list.
+/// `error:badarg`. Invalid / truncated input is returned as an
+/// `{error|incomplete, ListSoFar, Rest}` value, not an exception.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 1, cost = 1)]
 pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
     // The TOP-LEVEL chardata must be a list (or empty `[]`) or a unicode
@@ -126,9 +431,8 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let mut out = Vec::new();
-    flatten_chardata_utf8(&data, &mut out)?;
-    Ok(codepoints_to_list(out))
+    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8);
+    Ok(list_result(codepoints, conv))
 }
 
 // ---------------------------------------------------------------------------
@@ -154,16 +458,9 @@ pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exce
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let mut out = Vec::new();
-    match encoding.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut out)?,
-            "latin1" => flatten_chardata_latin1(&data, &mut out)?,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    Ok(codepoints_to_list(out))
+    let enc = parse_in_enc(&encoding)?;
+    let (codepoints, conv) = convert_chardata(&data, enc);
+    Ok(list_result(codepoints, conv))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,28 +477,21 @@ pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let mut out = Vec::new();
-    flatten_chardata_utf8(&data, &mut out)?;
-    Ok(codepoints_to_binary(&out))
+    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8);
+    Ok(utf8_binary_result(codepoints, conv))
 }
 
-/// `unicode:characters_to_binary/2` -- encoding-aware flatten to binary.
+/// `unicode:characters_to_binary/2` -- encoding-aware flatten to binary
+/// (UTF-8 output).
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
 pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term, Exception> {
     match data.view() {
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let mut out = Vec::new();
-    match in_encoding.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut out)?,
-            "latin1" => flatten_chardata_latin1(&data, &mut out)?,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    Ok(codepoints_to_binary(&out))
+    let enc = parse_in_enc(&in_encoding)?;
+    let (codepoints, conv) = convert_chardata(&data, enc);
+    Ok(utf8_binary_result(codepoints, conv))
 }
 
 // ---------------------------------------------------------------------------
@@ -260,69 +550,124 @@ pub fn bif_characters_to_binary_3(
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let mut codepoints = Vec::new();
-    match in_encoding.view() {
+    let in_enc = parse_in_enc(&in_encoding)?;
+    // Validate the out-encoding before doing any work (a bad out-encoding is a
+    // hard `badarg`, not an errors-as-values result).
+    let out_utf8 = match out_encoding.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut codepoints)?,
-            "latin1" => flatten_chardata_latin1(&data, &mut codepoints)?,
+            "unicode" | "utf8" => true,
+            "latin1" => false,
             _ => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
+    };
+    let (codepoints, conv) = convert_chardata(&data, in_enc);
+    if out_utf8 {
+        Ok(utf8_binary_result(codepoints, conv))
+    } else {
+        Ok(latin1_binary_result(codepoints, conv))
     }
-    match out_encoding.view() {
+}
+
+/// Encode a slice of codepoints to a UTF-8 byte vector. Codepoints out of the
+/// valid Unicode range are skipped (they cannot reach here -- the walk and the
+/// `/3` latin1-out path validate first).
+fn codepoints_to_utf8(codepoints: &[i64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(codepoints.len());
+    for &cp in codepoints {
+        if let Some(ch) = char::from_u32(cp as u32) {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
+/// Parse a `unicode:`-style input-encoding argument. Only the codepoint-stream
+/// aliases (`unicode` / `utf8`) and `latin1` are implemented; `{utf16,_}` /
+/// `{utf32,_}` are not yet supported and raise `badarg` (matching the prior
+/// behaviour -- no DREAM consumer exercises them on the boot path).
+fn parse_in_enc(encoding: &Term) -> Result<InEnc, Exception> {
+    match encoding.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "unicode" | "utf8" => Ok(codepoints_to_binary(&codepoints)),
-            "latin1" => {
-                let mut bytes = Vec::with_capacity(codepoints.len());
-                for &cp in &codepoints {
-                    if !(0..=0xFF).contains(&cp) {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    bytes.push(cp as u8);
-                }
-                Ok(Term::binary(bytes))
-            }
+            "unicode" | "utf8" => Ok(InEnc::Utf8),
+            "latin1" => Ok(InEnc::Latin1),
             _ => Err(Exception::badarg_no_interner()),
         },
         _ => Err(Exception::badarg_no_interner()),
     }
 }
 
-/// Encode a flat codepoint vector as a UTF-8 byte vector.
-fn codepoints_to_binary(codepoints: &[i64]) -> Term {
-    let mut out = Vec::with_capacity(codepoints.len());
-    for &cp in codepoints {
-        if let Some(ch) = char::from_u32(cp as u32) {
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            out.extend_from_slice(s.as_bytes());
-        }
+/// Build the `characters_to_list` result term from a completed conversion:
+/// the bare codepoint list on success, or `{error|incomplete, ListSoFar, Rest}`
+/// (`erl_unicode.c` `finalize_list_to_list`).
+fn list_result(codepoints: Vec<i64>, conv: Conversion) -> Term {
+    match conv {
+        Conversion::Complete => codepoints_to_list(&codepoints),
+        Conversion::Error(rest) => Term::tuple(vec![
+            reason_atom(false),
+            codepoints_to_list(&codepoints),
+            rest,
+        ]),
+        Conversion::Incomplete(rest) => Term::tuple(vec![
+            reason_atom(true),
+            codepoints_to_list(&codepoints),
+            rest,
+        ]),
     }
-    Term::binary(out)
 }
 
-/// Latin-1 variant of [`flatten_chardata_utf8`]: binary leaves decode
-/// byte-for-byte instead of as UTF-8 sequences (each byte's value IS the
-/// codepoint, since Latin-1 occupies U+0000..U+00FF).
-fn flatten_chardata_latin1(data: &Term, out: &mut Vec<i64>) -> Result<(), Exception> {
-    match data.view() {
-        ReprView::Nil => Ok(()),
-        ReprView::Cons(cell_h, cell_t) => {
-            flatten_chardata_latin1(cell_h, out)?;
-            flatten_chardata_latin1(cell_t, out)
+/// Build the `characters_to_binary` result term for a UTF-8 out-encoding:
+/// the bare UTF-8 binary on success, or `{error|incomplete, BinSoFar, Rest}`
+/// (`erl_unicode.c` `build_utf8_return`).
+fn utf8_binary_result(codepoints: Vec<i64>, conv: Conversion) -> Term {
+    match conv {
+        Conversion::Complete => Term::binary(codepoints_to_utf8(&codepoints)),
+        Conversion::Error(rest) => Term::tuple(vec![
+            reason_atom(false),
+            Term::binary(codepoints_to_utf8(&codepoints)),
+            rest,
+        ]),
+        Conversion::Incomplete(rest) => Term::tuple(vec![
+            reason_atom(true),
+            Term::binary(codepoints_to_utf8(&codepoints)),
+            rest,
+        ]),
+    }
+}
+
+/// Re-encode a completed conversion as a Latin-1 binary (`characters_to_binary`
+/// with `OutEncoding = latin1`). A codepoint above 255 cannot be represented
+/// and yields `{error, Latin1SoFar, [[Cp] | ...]}` -- OTP `unicode.erl`
+/// `characters_to_binary_int/3`'s `ml_map` over-limit clause, which wraps the
+/// offending codepoint as `[Cp]`.
+fn latin1_binary_result(codepoints: Vec<i64>, conv: Conversion) -> Term {
+    // Walk the codepoints; the first one > 255 is the latin1-encoding failure.
+    let mut bytes = Vec::with_capacity(codepoints.len());
+    for (idx, &cp) in codepoints.iter().enumerate() {
+        if (0..=0xFF).contains(&cp) {
+            bytes.push(cp as u8);
+            continue;
         }
-        ReprView::Int(cp) => {
-            validate_codepoint(cp)?;
-            out.push(cp);
-            Ok(())
+        // Over-limit: the rest is the offending codepoint (wrapped `[Cp]`)
+        // followed by the remaining codepoints, then any input-decode Rest.
+        let mut rest = match &conv {
+            Conversion::Error(r) | Conversion::Incomplete(r) => r.clone(),
+            Conversion::Complete => Term::nil(),
+        };
+        for &later in codepoints[idx + 1..].iter().rev() {
+            rest = Term::cons(Term::int(later), rest);
         }
-        ReprView::Binary(bytes) => {
-            for &b in bytes.iter() {
-                out.push(b as i64);
-            }
-            Ok(())
+        rest = Term::cons(Term::cons(Term::int(cp), Term::nil()), rest);
+        return Term::tuple(vec![reason_atom(false), Term::binary(bytes), rest]);
+    }
+    // Every codepoint fit in latin1; fold the input-decode outcome through.
+    match conv {
+        Conversion::Complete => Term::binary(bytes),
+        Conversion::Error(rest) => Term::tuple(vec![reason_atom(false), Term::binary(bytes), rest]),
+        Conversion::Incomplete(rest) => {
+            Term::tuple(vec![reason_atom(true), Term::binary(bytes), rest])
         }
-        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -353,10 +698,22 @@ mod tests {
         assert_eq!(r, list(&[0x68, 0xE9, 0x6C, 0x6C, 0x6F]));
     }
 
+    /// An invalid byte sequence in a binary is returned as `{error, [], Rest}`
+    /// (errors-as-values), NOT raised as `badarg`.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_list(<<255,254>>, utf8)`
+    /// -> `{error, [], <<255,254>>}`.
     #[test]
-    fn characters_to_list_1_invalid_utf8_binary_raises_badarg() {
-        let r = bif_characters_to_list_1_inner(Term::binary(vec![0xFF, 0xFE]));
-        assert!(r.is_err());
+    fn characters_to_list_1_invalid_utf8_binary_returns_error_tuple() {
+        let r = bif_characters_to_list_1_inner(Term::binary(vec![0xFF, 0xFE])).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![
+                atom("error"),
+                Term::nil(),
+                Term::binary(vec![0xFF, 0xFE]),
+            ])
+        );
     }
 
     #[test]
@@ -394,10 +751,18 @@ mod tests {
         assert!(r.is_err());
     }
 
+    /// A surrogate-range codepoint in a list is an `{error, ..}` value, not a
+    /// `badarg`.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_binary([16#D800], utf8)`
+    /// -> `{error, <<>>, [55296]}`. The list form yields `{error, [], [55296]}`.
     #[test]
-    fn characters_to_list_1_surrogate_codepoint_raises_badarg() {
-        let r = bif_characters_to_list_1_inner(list(&[0xD800]));
-        assert!(r.is_err());
+    fn characters_to_list_1_surrogate_codepoint_returns_error_tuple() {
+        let r = bif_characters_to_list_1_inner(list(&[0xD800])).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), Term::nil(), list(&[0xD800])])
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -485,5 +850,218 @@ mod tests {
             "expected true for byte 127, got {:?}",
             r
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // characters_to_binary / characters_to_list -- errors-as-values
+    //
+    // Every expected value below is the literal OTP 29.0.1 output, captured
+    // via `mise exec -- erl`. See `erl_unicode.c` `build_utf8_return` /
+    // `finalize_list_to_list` for the tuple shapes.
+    // -----------------------------------------------------------------------
+
+    fn bin(bytes: &[u8]) -> Term {
+        Term::binary(bytes.to_vec())
+    }
+
+    /// A valid UTF-8 string round-trips unchanged (no tuple wrapper).
+    ///
+    /// OTP: `unicode:characters_to_binary(<<"abc">>, utf8)` -> `<<"abc">>`.
+    #[test]
+    fn characters_to_binary_valid_is_identity() {
+        let r = bif_characters_to_binary_1_inner(bin(b"abc")).unwrap();
+        assert_eq!(r, bin(b"abc"));
+    }
+
+    /// An invalid byte sequence mid-binary -> `{error, EncodedSoFar, Rest}`.
+    ///
+    /// OTP: `unicode:characters_to_binary(<<255,254>>, utf8)`
+    /// -> `{error, <<>>, <<255,254>>}`.
+    #[test]
+    fn characters_to_binary_invalid_returns_error_value() {
+        let r = bif_characters_to_binary_2_inner(bin(&[255, 254]), atom("utf8")).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), bin(&[]), bin(&[255, 254])])
+        );
+    }
+
+    /// An invalid byte after valid prefix -> the error Rest starts at the bad
+    /// byte.
+    ///
+    /// OTP: `unicode:characters_to_binary(<<"x",255,"y">>, utf8)`
+    /// -> `{error, <<120>>, <<255,121>>}`.
+    #[test]
+    fn characters_to_binary_invalid_mid_stream() {
+        let r = bif_characters_to_binary_1_inner(bin(&[b'x', 255, b'y'])).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), bin(b"x"), bin(&[255, b'y'])])
+        );
+    }
+
+    /// A truncated multi-byte sequence at the very end -> `{incomplete, ..}`.
+    ///
+    /// OTP: `unicode:characters_to_binary(<<"abc",195>>, utf8)`
+    /// -> `{incomplete, <<"abc">>, <<195>>}`.
+    #[test]
+    fn characters_to_binary_truncated_tail_returns_incomplete() {
+        let r = bif_characters_to_binary_1_inner(bin(&[b'a', b'b', b'c', 195])).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("incomplete"), bin(b"abc"), bin(&[195])])
+        );
+    }
+
+    /// `characters_to_list` error: EncodedSoFar is a LIST, not a binary.
+    ///
+    /// OTP: `unicode:characters_to_list(<<"x",255,"y">>, utf8)`
+    /// -> `{error, "x", <<255,121>>}` i.e. `{error, [120], <<255,121>>}`.
+    #[test]
+    fn characters_to_list_error_encoded_is_list() {
+        let r = bif_characters_to_list_2_inner(bin(&[b'x', 255, b'y']), atom("utf8")).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), list(&[120]), bin(&[255, b'y'])])
+        );
+    }
+
+    /// `characters_to_list` incomplete: list-so-far + truncated tail binary.
+    ///
+    /// OTP: `unicode:characters_to_list(<<"abc",195>>, utf8)`
+    /// -> `{incomplete, "abc", <<195>>}`.
+    #[test]
+    fn characters_to_list_incomplete() {
+        let r =
+            bif_characters_to_list_2_inner(bin(&[b'a', b'b', b'c', 195]), atom("utf8")).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("incomplete"), list(&[97, 98, 99]), bin(&[195])])
+        );
+    }
+
+    /// A list with a valid codepoint then a bad trailing binary: EncodedSoFar
+    /// includes the encoded codepoint, Rest is the remaining list.
+    ///
+    /// OTP: `unicode:characters_to_binary([<<"ab">>, 16#FFFF, <<255>>], utf8)`
+    /// -> `{error, <<"ab",239,191,191>>, [<<255>>]}`.
+    #[test]
+    fn characters_to_binary_codepoint_then_bad_binary() {
+        let input = Term::cons(
+            bin(b"ab"),
+            Term::cons(Term::int(0xFFFF), Term::cons(bin(&[255]), Term::nil())),
+        );
+        let r = bif_characters_to_binary_1_inner(input).unwrap();
+        let rest = Term::cons(bin(&[255]), Term::nil());
+        assert_eq!(
+            r,
+            Term::tuple(vec![
+                atom("error"),
+                bin(&[b'a', b'b', 0xEF, 0xBF, 0xBF]),
+                rest,
+            ])
+        );
+    }
+
+    /// A partial sequence split across two binaries COMPLETES (leftover carry).
+    ///
+    /// OTP: `unicode:characters_to_binary([<<195>>, <<169>>], utf8)`
+    /// -> `<<195,169>>` (the codepoint U+00E9).
+    #[test]
+    fn characters_to_binary_partial_completes_across_binaries() {
+        let input = Term::cons(bin(&[195]), Term::cons(bin(&[169]), Term::nil()));
+        let r = bif_characters_to_binary_1_inner(input).unwrap();
+        assert_eq!(r, bin(&[195, 169]));
+    }
+
+    /// A leftover partial binary followed by a non-completing element -> error,
+    /// with the leftover prepended to the rest as `[leftover, Rest]`.
+    ///
+    /// OTP: `unicode:characters_to_list([<<"a">>, <<195>>, <<"b">>], utf8)`
+    /// -> `{error, [97], [<<195>>, [<<98>>]]}`.
+    #[test]
+    fn characters_to_list_leftover_prepended_on_error() {
+        let input = Term::cons(
+            bin(b"a"),
+            Term::cons(bin(&[195]), Term::cons(bin(b"b"), Term::nil())),
+        );
+        let r = bif_characters_to_list_2_inner(input, atom("utf8")).unwrap();
+        // Rest = [<<195>>, [<<98>>]] = cons(<<195>>, cons([<<98>>], []))
+        let inner = Term::cons(bin(b"b"), Term::nil());
+        let rest = Term::cons(bin(&[195]), Term::cons(inner, Term::nil()));
+        assert_eq!(r, Term::tuple(vec![atom("error"), list(&[97]), rest]));
+    }
+
+    /// An out-of-range codepoint in a list -> `{error, .., [Cp | Tail]}`.
+    ///
+    /// OTP: `unicode:characters_to_binary([16#110000], utf8)`
+    /// -> `{error, <<>>, [1114112]}`.
+    #[test]
+    fn characters_to_binary_oversized_codepoint() {
+        let r = bif_characters_to_binary_1_inner(list(&[0x110000])).unwrap();
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), bin(&[]), list(&[0x110000])])
+        );
+    }
+
+    /// latin1 input: a high byte decodes 1-to-1 (no UTF-8 validation), so a
+    /// raw Latin-1 binary is always valid.
+    ///
+    /// OTP: `unicode:characters_to_binary(<<255,254>>, latin1)`
+    /// -> `<<"ÿþ">>` i.e. `<<195,191,195,190>>` (UTF-8 of U+00FF, U+00FE).
+    #[test]
+    fn characters_to_binary_latin1_in_is_valid() {
+        let r = bif_characters_to_binary_2_inner(bin(&[255, 254]), atom("latin1")).unwrap();
+        assert_eq!(r, bin(&[195, 191, 195, 190]));
+    }
+
+    /// latin1 input to `characters_to_list` yields the byte values as
+    /// codepoints.
+    ///
+    /// OTP: `unicode:characters_to_list(<<255,254>>, latin1)` -> `[255, 254]`.
+    #[test]
+    fn characters_to_list_latin1_in() {
+        let r = bif_characters_to_list_2_inner(bin(&[255, 254]), atom("latin1")).unwrap();
+        assert_eq!(r, list(&[255, 254]));
+    }
+
+    /// `/3` with `latin1` out-encoding: an over-255 codepoint cannot be encoded
+    /// and yields `{error, Latin1SoFar, [[Cp] | Tail]}`.
+    ///
+    /// OTP: `unicode:characters_to_binary([104, 16#FF, 256, 105], unicode, latin1)`
+    /// -> `{error, <<104,255>>, [[256], 105]}`.
+    #[test]
+    fn characters_to_binary_3_latin1_out_over_limit() {
+        let r = bif_characters_to_binary_3_inner(
+            list(&[104, 0xFF, 256, 105]),
+            atom("unicode"),
+            atom("latin1"),
+        )
+        .unwrap();
+        let rest = Term::cons(
+            Term::cons(Term::int(256), Term::nil()),
+            Term::cons(Term::int(105), Term::nil()),
+        );
+        assert_eq!(r, Term::tuple(vec![atom("error"), bin(&[104, 255]), rest]));
+    }
+
+    /// `/3` latin1 in, utf8 out re-encodes the bytes as UTF-8.
+    ///
+    /// OTP: `unicode:characters_to_binary(<<104,255,105>>, latin1, utf8)`
+    /// -> `<<104,195,191,105>>`.
+    #[test]
+    fn characters_to_binary_3_latin1_in_utf8_out() {
+        let r =
+            bif_characters_to_binary_3_inner(bin(&[104, 255, 105]), atom("latin1"), atom("utf8"))
+                .unwrap();
+        assert_eq!(r, bin(&[104, 195, 191, 105]));
+    }
+
+    /// An empty binary converts to an empty binary, never a tuple.
+    #[test]
+    fn characters_to_binary_empty() {
+        let r = bif_characters_to_binary_1_inner(bin(&[])).unwrap();
+        assert_eq!(r, bin(&[]));
     }
 }

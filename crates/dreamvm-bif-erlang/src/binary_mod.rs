@@ -661,8 +661,10 @@ pub fn bif_binary_part_mod_3(subject: Term, start: Term, length: Term) -> Result
 // binary:replace/{3,4}
 // ---------------------------------------------------------------------------
 //
-// OTP source: `erts/emulator/beam/erl_bif_binary.c` `binary_replace_3/4`.
-// `{insert_replaced, Pos}` and fun-based replacement not supported (badarg).
+// OTP source: `lib/stdlib/src/binary.erl` `replace/4` (pure Erlang) over the
+// `binary:matches` NIF. `global`, `{scope, Part}`, and
+// `{insert_replaced, Pos | [Pos]}` are supported. Fun-based replacement is not
+// (badarg) -- no DREAM consumer exercises it.
 
 /// `binary:replace/3`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "replace", arity = 3, cost = 1)]
@@ -701,17 +703,23 @@ fn replace_inner(
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    let (global, scope) = parse_replace_opts(options)?;
+    let opts = parse_replace_opts(options)?;
+
+    // `{insert_replaced, _}` splits the replacement into fragments at the given
+    // (sorted) byte offsets; the matched subject bytes are spliced between them.
+    // OTP `binary.erl` `splitat` uses `binary:part`, so an offset outside
+    // `0..=byte_size(Replacement)` raises `badarg`.
+    let splits = split_replacement(&repl_bytes, &opts.insert)?;
 
     // `{scope, {Pos, Len}}` restricts matching to a sub-range of the subject
     // (OTP `binary:part` semantics, Len may be negative). Matches are found in
     // that window and offset back into the full subject; bytes outside it are
     // copied through unchanged.
-    let (lo, hi) = match scope {
+    let (lo, hi) = match opts.scope {
         Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
         None => (0, bytes.len()),
     };
-    let ms: Vec<(usize, usize)> = find_matches(&bytes[lo..hi], &arg, global)
+    let ms: Vec<(usize, usize)> = find_matches(&bytes[lo..hi], &arg, opts.global)
         .into_iter()
         .map(|(s, l)| (s + lo, l))
         .collect();
@@ -723,28 +731,80 @@ fn replace_inner(
     let mut last = 0usize;
     for (s, l) in &ms {
         out.extend_from_slice(&bytes[last..*s]);
-        out.extend_from_slice(&repl_bytes);
+        // Effective replacement = the split fragments joined by the matched
+        // subject bytes (OTP `lists:join(M, Splits)`). With no insertion this
+        // is exactly the replacement verbatim.
+        let matched = &bytes[*s..s + l];
+        for (i, frag) in splits.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(matched);
+            }
+            out.extend_from_slice(frag);
+        }
         last = s + l;
     }
     out.extend_from_slice(&bytes[last..]);
     Ok(Term::binary(out))
 }
 
-/// Parse `binary:replace/4` options. Returns `(global, scope)` where `scope` is
-/// the raw `{Pos, Len}` of a `{scope, {Pos, Len}}` option (resolved against the
-/// subject size by [`resolve_scope`]). Unknown options are `badarg`.
-fn parse_replace_opts(options: &Term) -> Result<(bool, Option<(i64, i64)>), Exception> {
-    let mut global = false;
-    let mut scope: Option<(i64, i64)> = None;
+/// Split `replacement` at the `insert_replaced` byte offsets, returning the
+/// fragments to be joined by the matched subject bytes. Mirrors OTP
+/// `binary.erl` `splitat(Replacement, 0, lists:sort(Positions))`.
+///
+/// An empty `positions` yields a single fragment (the whole replacement), so
+/// the join interposes nothing -- the replacement is used verbatim. A position
+/// outside `0..=len` (including negative) raises `badarg`, matching the
+/// `binary:part` call OTP makes.
+fn split_replacement(replacement: &[u8], positions: &[i64]) -> Result<Vec<Vec<u8>>, Exception> {
+    if positions.is_empty() {
+        return Ok(vec![replacement.to_vec()]);
+    }
+    let mut sorted: Vec<i64> = positions.to_vec();
+    sorted.sort_unstable();
+    // Validate range; offsets index into the replacement (0..=len inclusive).
+    let len = replacement.len() as i64;
+    let mut fragments: Vec<Vec<u8>> = Vec::with_capacity(sorted.len() + 1);
+    let mut prev = 0i64;
+    for &pos in &sorted {
+        if pos < prev || pos > len {
+            return Err(Exception::badarg_no_interner());
+        }
+        fragments.push(replacement[prev as usize..pos as usize].to_vec());
+        prev = pos;
+    }
+    fragments.push(replacement[prev as usize..].to_vec());
+    Ok(fragments)
+}
+
+/// Parsed `binary:replace/4` options.
+struct ReplaceOpts {
+    global: bool,
+    /// Raw `{Pos, Len}` of a `{scope, {Pos, Len}}` option (resolved against the
+    /// subject size by [`resolve_scope`]).
+    scope: Option<(i64, i64)>,
+    /// `{insert_replaced, Pos | [Pos]}` byte offsets into the replacement at
+    /// which the matched subject bytes are spliced. Empty means no insertion
+    /// (the replacement is used verbatim). `None` distinguishes "option absent"
+    /// from `{insert_replaced, []}`, though both behave identically.
+    insert: Vec<i64>,
+}
+
+/// Parse `binary:replace/4` options. Unknown options are `badarg`.
+fn parse_replace_opts(options: &Term) -> Result<ReplaceOpts, Exception> {
+    let mut opts = ReplaceOpts {
+        global: false,
+        scope: None,
+        insert: Vec::new(),
+    };
     let mut cur = options.clone();
     loop {
         match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok((global, scope)),
+            ReprOwned::Nil => return Ok(opts),
             ReprOwned::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
                 match head.view() {
                     ReprView::Atom(a) => match a.atom().as_str() {
-                        "global" => global = true,
+                        "global" => opts.global = true,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
                     // {scope, {Pos, Len}}: restrict the match window.
@@ -762,7 +822,16 @@ fn parse_replace_opts(options: &Term) -> Result<(bool, Option<(i64, i64)>), Exce
                         else {
                             return Err(Exception::badarg_no_interner());
                         };
-                        scope = Some((pos, len));
+                        opts.scope = Some((pos, len));
+                    }
+                    // {insert_replaced, Pos | [Pos]}: a single non-negative
+                    // integer, or a list of them. OTP `binary.erl` normalises a
+                    // bare integer `Y` to the singleton split `[Y]`.
+                    ReprView::Tuple(elems)
+                        if elems.len() == 2
+                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "insert_replaced") =>
+                    {
+                        opts.insert = parse_insert_positions(&elems[1])?;
                     }
                     ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
                     _ => return Err(Exception::badarg_no_interner()),
@@ -771,6 +840,35 @@ fn parse_replace_opts(options: &Term) -> Result<(bool, Option<(i64, i64)>), Exce
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
+    }
+}
+
+/// Parse the `Pos | [Pos]` payload of `{insert_replaced, _}`. A bare
+/// non-negative integer becomes a single-element vector; a proper list of
+/// non-negative integers is taken as-is. Anything else (atom, negative,
+/// improper list, ...) is `badarg`.
+fn parse_insert_positions(term: &Term) -> Result<Vec<i64>, Exception> {
+    match term.view() {
+        ReprView::Int(p) => Ok(vec![p]),
+        ReprView::Nil => Ok(Vec::new()),
+        ReprView::Cons(_, _) => {
+            let mut positions = Vec::new();
+            let mut cur = term.clone();
+            loop {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => return Ok(positions),
+                    ReprOwned::Cons(head, tail) => {
+                        match head.view() {
+                            ReprView::Int(p) => positions.push(p),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                        cur = tail;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -1396,6 +1494,170 @@ mod tests {
     fn replace_3_non_binary_replacement_is_badarg() {
         let result = bif_binary_replace_3_inner(bin(b"hello"), bin(b"l"), Term::int(42));
         assert!(result.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:replace/4 with {insert_replaced, Pos | [Pos]}
+    //
+    // Expected values captured from OTP 29.0.1 (`mise exec -- erl`). See
+    // `lib/stdlib/src/binary.erl` `replace/4` -- the `Y when is_integer(Y)`
+    // (single split) and `Li when is_list(Li)` (`splitat` + `lists:join`) arms.
+    // -----------------------------------------------------------------------
+
+    /// `{insert_replaced, Pos}` builds an option list `[Opt | ...]`.
+    fn insert_opt(payload: Term, global: bool) -> Term {
+        let opt = Term::tuple(vec![atom_named("insert_replaced"), payload]);
+        let tail = if global {
+            Term::cons(atom_named("global"), Term::nil())
+        } else {
+            Term::nil()
+        };
+        Term::cons(opt, tail)
+    }
+
+    /// Single position splices the matched bytes into the replacement.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"[&]">>, [{insert_replaced, 1}])`
+    /// -> `<<"a[b&]c">>` (the `&` is a literal byte, not special).
+    #[test]
+    fn replace_insert_replaced_single_pos() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"[&]"),
+            insert_opt(Term::int(1), false),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"a[b&]c"));
+    }
+
+    /// `global` + `{insert_replaced, 1}` over multiple matches.
+    ///
+    /// OTP: `binary:replace(<<"aXbXc">>, <<"X">>, <<"-&-">>, [global,{insert_replaced,1}])`
+    /// -> `<<"a-X&-b-X&-c">>`.
+    #[test]
+    fn replace_insert_replaced_global() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"aXbXc"),
+            bin(b"X"),
+            bin(b"-&-"),
+            insert_opt(Term::int(1), true),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"a-X&-b-X&-c"));
+    }
+
+    /// A list of positions splices the matched bytes at each (sorted) offset.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XY">>, [{insert_replaced, [0,2]}])`
+    /// -> `<<"abXYbc">>`.
+    #[test]
+    fn replace_insert_replaced_pos_list() {
+        let positions = Term::cons(Term::int(0), Term::cons(Term::int(2), Term::nil()));
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XY"),
+            insert_opt(positions, false),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"abXYbc"));
+    }
+
+    /// An unsorted position list is sorted before splicing.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XYZ">>, [{insert_replaced, [2,0]}])`
+    /// -> `<<"abXYbZc">>`.
+    #[test]
+    fn replace_insert_replaced_unsorted_pos_list() {
+        let positions = Term::cons(Term::int(2), Term::cons(Term::int(0), Term::nil()));
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XYZ"),
+            insert_opt(positions, false),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"abXYbZc"));
+    }
+
+    /// A position equal to the replacement length appends the matched bytes.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XY">>, [{insert_replaced, 2}])`
+    /// -> `<<"aXYbc">>`.
+    #[test]
+    fn replace_insert_replaced_pos_at_end() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XY"),
+            insert_opt(Term::int(2), false),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"aXYbc"));
+    }
+
+    /// A position beyond the replacement length is `badarg`.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XY">>, [{insert_replaced, 5}])`
+    /// raises `badarg`.
+    #[test]
+    fn replace_insert_replaced_out_of_range_is_badarg() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XY"),
+            insert_opt(Term::int(5), false),
+        );
+        assert!(r.is_err());
+    }
+
+    /// A negative position is `badarg`.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XY">>, [{insert_replaced, -1}])`
+    /// raises `badarg`.
+    #[test]
+    fn replace_insert_replaced_negative_is_badarg() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XY"),
+            insert_opt(Term::int(-1), false),
+        );
+        assert!(r.is_err());
+    }
+
+    /// `{insert_replaced, []}` is equivalent to no insertion.
+    ///
+    /// OTP: `binary:replace(<<"abc">>, <<"b">>, <<"XY">>, [{insert_replaced, []}])`
+    /// -> `<<"aXYc">>`.
+    #[test]
+    fn replace_insert_replaced_empty_list_is_verbatim() {
+        let r = bif_binary_replace_4_inner(
+            bin(b"abc"),
+            bin(b"b"),
+            bin(b"XY"),
+            insert_opt(Term::nil(), false),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"aXYc"));
+    }
+
+    /// Multi-pattern + `{insert_replaced, 1}`.
+    ///
+    /// OTP: `binary:replace(<<"abXc">>, [<<"b">>,<<"X">>], <<"[&]">>, [global,{insert_replaced,1}])`
+    /// -> `<<"a[b&][X&]c">>`.
+    #[test]
+    fn replace_insert_replaced_multi_pattern() {
+        let pat_list = list_of_bins(&[b"b", b"X"]);
+        let r = bif_binary_replace_4_inner(
+            bin(b"abXc"),
+            pat_list,
+            bin(b"[&]"),
+            insert_opt(Term::int(1), true),
+        )
+        .unwrap();
+        assert_eq!(r, bin(b"a[b&][X&]c"));
     }
 
     // -----------------------------------------------------------------------
