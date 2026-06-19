@@ -79,7 +79,8 @@ use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term}
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
-    MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry, TraceSessionHandle,
+    CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry, TraceSessionHandle,
+    monotonic_micros,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -122,6 +123,25 @@ fn call_count_session_delta(delta: i64) {
     } else {
         let _ =
             vm.sessions_with_call_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub((-delta) as u64))
+                });
+    }
+}
+
+/// Notify that a session's `call_time_enabled` set just became non-empty
+/// (delta=+1) or empty (delta=-1).
+///
+/// Writes through to the current VM's `sessions_with_call_time` counter. The
+/// `call_time` analogue of [`call_count_session_delta`].
+fn call_time_session_delta(delta: i64) {
+    let vm = trace_vm();
+    if delta > 0 {
+        vm.sessions_with_call_time
+            .fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        let _ =
+            vm.sessions_with_call_time
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some(v.saturating_sub((-delta) as u64))
                 });
@@ -812,16 +832,25 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
     }
 }
 
+/// The breakpoint-flag verdict from `trace_pattern/3`'s third argument.
+///
+/// `call_time` (the `:eprof` substrate) joins `call_count` (`:cprof`) as a
+/// recognised per-MFA breakpoint flag; `call_memory` and the rest are still
+/// accepted-and-ignored. OTP source: `erts/emulator/beam/erl_bif_trace.c::
+/// erts_trace_flags` (`ERTS_TPFLG_CALL_COUNT` / `ERTS_TPFLG_CALL_TIME`).
+#[derive(Debug, Clone, Copy, Default)]
+struct PatternFlags {
+    /// `call_count` present (cprof).
+    call_count: bool,
+    /// `call_time` present (eprof).
+    call_time: bool,
+    /// `reset` present (re-arm + zero the accumulator).
+    reset: bool,
+}
+
 /// Parse the flag list for `trace_pattern/3`'s third argument.
-///
-/// Returns `(call_count_flag)`. Currently only `call_count` is extracted;
-/// other flags (e.g. `call_time`, `call_memory`) are accepted and ignored.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_trace_flags` for
-/// the full flag set; `ERTS_TPFLG_CALL_COUNT` is the `call_count` bit.
-fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
-    let mut call_count = false;
-    let mut reset = false;
+fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
+    let mut out = PatternFlags::default();
     let mut cur = flag_list;
     loop {
         match cur.view() {
@@ -830,9 +859,10 @@ fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
                 let (head, tail) = (cell_h, cell_t);
                 if let ReprView::Atom(a) = head.view() {
                     match a.atom().as_str() {
-                        "call_count" => call_count = true,
-                        "reset" => reset = true,
-                        _ => {} // call_time, call_memory, etc. -- accepted/ignored
+                        "call_count" => out.call_count = true,
+                        "call_time" => out.call_time = true,
+                        "reset" => out.reset = true,
+                        _ => {} // call_memory, etc. -- accepted/ignored
                     }
                 }
                 cur = tail;
@@ -840,7 +870,7 @@ fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
             _ => break,
         }
     }
-    (call_count, reset)
+    out
 }
 
 /// `session_id` identifies which per-session registry to update.
@@ -868,7 +898,10 @@ fn apply_trace_pattern_body(
         return Ok(Term::int(0));
     }
 
-    let (call_count_flag, reset_flag) = parse_pattern_flag_list(flag_list);
+    let pflags = parse_pattern_flag_list(flag_list);
+    let call_count_flag = pflags.call_count;
+    let call_time_flag = pflags.call_time;
+    let reset_flag = pflags.reset;
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
@@ -896,27 +929,46 @@ fn apply_trace_pattern_body(
         },
     };
 
-    // Maintain the SESSIONS_WITH_PATTERNS fast-path counter.
+    // A breakpoint-only pattern (`[call_count]` / `[call_time]`) installs ONLY
+    // the counting/timing breakpoint -- it does NOT install a `global`/`local`
+    // call-MESSAGE trace pattern. OTP confirms this: after
+    // `trace_pattern(MFA, true, [call_time])`, `trace_info(MFA, traced)` is
+    // `{traced, false}` (vs `{traced, global}` for `[]` and `{traced, local}`
+    // for `[local]`). So such a pattern must NOT enter `reg.patterns` (the
+    // call-message table) -- otherwise a process with the `call` flag set (which
+    // eprof sets on its rootset) would spuriously emit `{trace, _, call, MFA}`
+    // messages to its tracer for every call, even though OTP emits none. eprof's
+    // gen_server has no `handle_info` clause for `call` messages, so a spurious
+    // emit crashes it with a `function_clause` -- the exact symptom this guards.
     //
-    // We only need the 0->1 (session gains its first active pattern) and
-    // 1->0 (session loses its last active pattern) transitions.  Active
-    // means non-Disable (i.e. Enable or MatchSpec).
-    //
-    // Snapshot the "had active" state BEFORE the insert, then insert, then
-    // check the "has active" state AFTER.
-    let had_active = reg
-        .patterns
-        .values()
-        .any(|v| !matches!(v, MatchSpecValue::Disable));
-    reg.patterns.insert(key.clone(), msv.clone());
-    let has_active = reg
-        .patterns
-        .values()
-        .any(|v| !matches!(v, MatchSpecValue::Disable));
-    match (had_active, has_active) {
-        (false, true) => session_pattern_count_delta(1),
-        (true, false) => session_pattern_count_delta(-1),
-        _ => {}
+    // OTP source: `erl_bif_trace.c::erts_bif_trace_pattern_helper` routes
+    // `call_count`/`call_time`/`call_memory` to `erts_set_{count,time,mem}_
+    // trace_pattern` (breakpoint install) -- distinct from the `global`/`local`
+    // call-trace pattern set (`erts_set_trace_pattern` match-spec path).
+    let breakpoint_only = call_count_flag || call_time_flag;
+    if !breakpoint_only {
+        // Maintain the SESSIONS_WITH_PATTERNS fast-path counter.
+        //
+        // We only need the 0->1 (session gains its first active pattern) and
+        // 1->0 (session loses its last active pattern) transitions.  Active
+        // means non-Disable (i.e. Enable or MatchSpec).
+        //
+        // Snapshot the "had active" state BEFORE the insert, then insert, then
+        // check the "has active" state AFTER.
+        let had_active = reg
+            .patterns
+            .values()
+            .any(|v| !matches!(v, MatchSpecValue::Disable));
+        reg.patterns.insert(key.clone(), msv.clone());
+        let has_active = reg
+            .patterns
+            .values()
+            .any(|v| !matches!(v, MatchSpecValue::Disable));
+        match (had_active, has_active) {
+            (false, true) => session_pattern_count_delta(1),
+            (true, false) => session_pattern_count_delta(-1),
+            _ => {}
+        }
     }
 
     // call_count tracking: enable, disable, or reset.
@@ -977,6 +1029,64 @@ fn apply_trace_pattern_body(
     match (had_call_count, has_call_count) {
         (false, true) => call_count_session_delta(1),
         (true, false) => call_count_session_delta(-1),
+        _ => {}
+    }
+
+    // call_time tracking: enable, disable, pause, or reset. The `call_time`
+    // analogue of the call_count state machine above (`:eprof` substrate).
+    //
+    // OTP semantics (`erl_bif_trace.c`):
+    //   trace_pattern(MFA, MatchSpec, [call_time]) -- enable timing.
+    //   trace_pattern(MFA, false,     [call_time]) -- disable + clear.
+    //   trace_pattern(MFA, restart,   [call_time]) -- zero accumulators, re-enable.
+    //   trace_pattern(MFA, pause,     [call_time]) -- stop timing; keep readable.
+    //
+    // eprof installs `[call_time]` on the `{'_','_','_'}` wildcard, runs the
+    // workload, then `pause`s and reads each MFA back with
+    // `trace_info(Mfa, call_time)` (`tools/src/eprof.erl:482,628`). The pause-
+    // preserves / false-clears contract is exactly what cprof relies on for
+    // call_count.
+    let is_restart =
+        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
+    let had_call_time = !reg.call_time_enabled.is_empty();
+    if call_time_flag {
+        match &msv {
+            MatchSpecValue::Disable if is_pause => {
+                // pause + call_time: stop timing, keep the accumulator readable.
+                reg.call_time_enabled.remove(&key);
+                reg.call_time_paused.insert(key.clone());
+                // accumulator intentionally retained.
+            }
+            MatchSpecValue::Disable => {
+                // false + call_time: disable and clear.
+                reg.call_time_enabled.remove(&key);
+                reg.call_time_paused.remove(&key);
+                reg.call_times.remove(&key);
+            }
+            MatchSpecValue::Enable => {
+                if reset_flag || is_restart {
+                    // restart + call_time: zero accumulator and re-enable.
+                    reg.call_times.remove(&key);
+                }
+                reg.call_time_paused.remove(&key);
+                reg.call_time_enabled.insert(key.clone());
+            }
+            MatchSpecValue::MatchSpec(_) => {
+                // A real match-spec with call_time: enable timing.
+                reg.call_time_paused.remove(&key);
+                reg.call_time_enabled.insert(key.clone());
+            }
+        }
+    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
+        // trace_pattern(MFA, false, []) also clears call_time state.
+        reg.call_time_enabled.remove(&key);
+        reg.call_time_paused.remove(&key);
+        reg.call_times.remove(&key);
+    }
+    let has_call_time = !reg.call_time_enabled.is_empty();
+    match (had_call_time, has_call_time) {
+        (false, true) => call_time_session_delta(1),
+        (true, false) => call_time_session_delta(-1),
         _ => {}
     }
 
@@ -1267,7 +1377,67 @@ fn trace_info_mfa_item_with_key(
                 _ => atom_named("false"),
             }
         }
-        "traced" | "call_time" | "call_memory" => atom_named("false"),
+        "call_time" => {
+            // Return the per-pid call-time accumulators for the given MFA.
+            //
+            // OTP semantics (`trace_info({M,F,A}, call_time)`, verified against
+            // escript on OTP 29.0.1):
+            //   - `{call_time, [{Pid, Count, Sec, USec}, ...]}` when timing is
+            //     enabled for this MFA and at least one call was recorded.
+            //   - `{call_time, []}` when timing is enabled but no calls have
+            //     been recorded yet (e.g. just after `restart`, or a matched
+            //     function never entered during the profiling window).
+            //   - `{call_time, false}` when timing is NOT enabled for this MFA.
+            //
+            // `eprof.erl::collect_bpdf` (`tools/src/eprof.erl:667-681`) branches
+            // on exactly the `[]` / `Data` / `false` trichotomy.
+            //
+            // A concrete MFA is "timed" if its exact key OR any covering
+            // wildcard key (the `{'_','_','_'}` eprof installs) is in
+            // `call_time_enabled` or `call_time_paused` (a paused breakpoint is
+            // still readable -- eprof pauses BEFORE collecting). The accumulator
+            // always lives on the concrete key (see `call_time_enter`).
+            //
+            // OTP source: `erl_bif_trace.c::trace_info_func` case `am_call_time`
+            // -> `erts_build_timem_info` (`beam_bp.c`) builds the per-pid list.
+            let covering = covering_call_count_keys(key);
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            match map.get(session_id) {
+                Some(reg)
+                    if covering.iter().any(|k| {
+                        reg.call_time_enabled.contains(k) || reg.call_time_paused.contains(k)
+                    }) =>
+                {
+                    match reg.call_times.get(key) {
+                        Some(per_pid) if !per_pid.is_empty() => {
+                            let elems: Vec<Term> = per_pid
+                                .iter()
+                                .map(|(pid, acc)| {
+                                    let sec = acc.time_us / 1_000_000;
+                                    let usec = acc.time_us % 1_000_000;
+                                    Term::tuple(vec![
+                                        Term::pid(DreamPid::new(pid.clone())),
+                                        Term::int(acc.count as i64),
+                                        Term::int(sec as i64),
+                                        Term::int(usec as i64),
+                                    ])
+                                })
+                                .collect();
+                            // Build the proper list from the per-pid tuples.
+                            elems
+                                .into_iter()
+                                .rev()
+                                .fold(Term::nil(), |tail, e| Term::cons(e, tail))
+                        }
+                        // Enabled (or paused) but no recorded calls -> [].
+                        _ => Term::nil(),
+                    }
+                }
+                _ => atom_named("false"),
+            }
+        }
+        "traced" | "call_memory" => atom_named("false"),
         "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
         _ => atom_undefined(),
     };
@@ -1769,6 +1939,125 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// call_time -- per-MFA, per-pid call timing (:eprof substrate)
+// ---------------------------------------------------------------------------
+
+/// Whether any session has `call_time` tracking active right now.
+///
+/// The `call_time` analogue of [`any_call_count_active`]. The interpreter's
+/// call-enter and `return_to` hooks read this (one relaxed atomic load through
+/// the slot-scoped `trace_vm()` Arc) to skip all per-pid cursor bookkeeping
+/// when no eprof-style session is profiling.
+#[inline]
+pub fn any_call_time_active() -> bool {
+    trace_vm().sessions_with_call_time.load(Ordering::Relaxed) != 0
+}
+
+/// Flush the per-pid timing cursor for `reg` at time `now`: charge the elapsed
+/// `now - entered` into the currently-active MFA's accumulator. Shared by
+/// `call_time_enter` (flush previous before advancing) and `call_time_return`
+/// (flush then clear). Returns nothing; leaves the cursor in place.
+fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now: u64) {
+    if let Some(frame) = reg.call_time_cursors.get(pid).cloned() {
+        let elapsed = now.saturating_sub(frame.entered_us);
+        if let Some(acc) = reg
+            .call_times
+            .get_mut(&frame.mfa)
+            .and_then(|m| m.get_mut(pid))
+        {
+            acc.time_us = acc.time_us.saturating_add(elapsed);
+        }
+    }
+}
+
+/// Record a call-enter for `(pid, module, function, arity)` under any session
+/// that has `call_time` tracking covering that MFA.
+///
+/// This is the `call_time` analogue of [`maybe_increment_call_count`]: it bumps
+/// the per-pid call COUNT (the OTP-exact column eprof reports) and advances the
+/// per-pid single-slot timing cursor so the wall time from this entry until the
+/// *next* instrumented call in this pid is charged to this MFA.
+///
+/// **Timing model:** OTP keeps a per-process cursor
+/// (`process_breakpoint_trace_t`) of the currently-running instrumented MFA
+/// plus its entry timestamp; on each call-enter the previously-active MFA's
+/// elapsed time is flushed and the cursor advances. DREAM mirrors that enter-
+/// side flush with a single per-pid slot (no return-restore, to stay out of the
+/// interpreter's tail-call machinery). The COUNT is matched against OTP exactly;
+/// the microseconds are wall-volatile (asserted present, never by value).
+///
+/// **Fast-path:** returns immediately when no session has `call_time` active.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc`.
+pub fn call_time_enter(pid: &ErlPid, module: &str, function: &str, arity: u32) {
+    if !any_call_time_active() {
+        return;
+    }
+    let now = monotonic_micros();
+    let concrete = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    let keys = covering_call_count_keys(&concrete);
+
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if reg.call_time_enabled.is_empty() {
+            continue;
+        }
+        if !keys.iter().any(|k| reg.call_time_enabled.contains(k)) {
+            // This MFA is not covered by this session's call_time patterns.
+            continue;
+        }
+        // Flush the previously-active MFA's elapsed time before advancing the
+        // cursor to this callee. OTP: `sitem.accumulator = accum - pbt->accumulator`.
+        call_time_flush_cursor(reg, pid, now);
+        // Bump this callee's per-pid count.
+        let acc = reg
+            .call_times
+            .entry(concrete.clone())
+            .or_default()
+            .entry(pid.clone())
+            .or_default();
+        acc.count = acc.count.saturating_add(1);
+        // Advance the cursor to this MFA at `now`.
+        reg.call_time_cursors.insert(
+            pid.clone(),
+            CallTimeFrame {
+                mfa: concrete.clone(),
+                entered_us: now,
+            },
+        );
+    }
+}
+
+/// Record a return for `pid` under any session that has `call_time` tracking:
+/// flush the currently-active MFA's elapsed time and clear the per-pid cursor
+/// so the next instrumented call starts fresh.
+///
+/// Best-effort companion to [`call_time_enter`]; not required for COUNT
+/// correctness (counts come from enter alone). Fired from the interpreter's
+/// `return_to`/exit seam to bound the open interval.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return`.
+pub fn call_time_return(pid: &ErlPid) {
+    if !any_call_time_active() {
+        return;
+    }
+    let now = monotonic_micros();
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if reg.call_time_cursors.contains_key(pid) {
+            call_time_flush_cursor(reg, pid, now);
+            reg.call_time_cursors.remove(pid);
+        }
+    }
+}
+
 /// Emit `{trace, Tracee, call, {M, F, Args}}` to every session that is
 /// tracing `tracee` and has an active pattern for this MFA.
 ///
@@ -1867,15 +2156,31 @@ pub fn emit_call_event_ms_silent(
     force_suppress: bool,
     eval_ms: &dyn Fn(&Term, &Term) -> CallTraceDecision,
 ) -> CallTraceDecision {
-    // Compute arity from args_list length once; reused per-session.
-    let arity = {
-        let mut n = 0u32;
-        let mut cur = &args_list;
-        while let ReprView::Cons(_cell_h, cell_t) = cur.view() {
-            n += 1;
-            cur = cell_t;
+    // The arity used for the per-MFA pattern lookup.
+    //
+    // `args_list` is EITHER the real argument list (the default `call` form)
+    // OR a bare arity integer (when the tracee has `F_TRACE_ARITY_ONLY` set --
+    // OTP sends `{M,F,Arity}` not `{M,F,Args}`; fprof always sets `arity`).
+    // Counting Cons cells gives the arity for the list form; for the int form
+    // the integer IS the arity. Deriving arity by walking the term yields 0 for
+    // the int form, which would miss a concrete-arity pattern (e.g. `classify/1`)
+    // and fall through to the `DISABLE_SENTINEL` -> spuriously SUPPRESS every
+    // call event under `arity` tracing. Read the int directly to fix that.
+    //
+    // OTP: `erts_call_trace` does the pattern match against the real arity
+    // regardless of `F_TRACE_ARITY_ONLY`; the flag only changes the BUILT mfa
+    // tuple (`erl_trace.c` `arity` vs `args`).
+    let arity = match args_list.view() {
+        ReprView::Int(n) if n >= 0 => n as u32,
+        _ => {
+            let mut n = 0u32;
+            let mut cur = &args_list;
+            while let ReprView::Cons(_cell_h, cell_t) = cur.view() {
+                n += 1;
+                cur = cell_t;
+            }
+            n
         }
-        n
     };
 
     // Collect (tracer, decision) pairs for the sessions that should fire.
@@ -1913,9 +2218,32 @@ pub fn emit_call_event_ms_silent(
             // Look up the pattern for this MFA in this session (probe order:
             // exact -> arity-wildcard -> func-wildcard -> catch-all).
             let decision = match registry_mfa_pattern(reg, module, function, arity) {
-                // No patterns at all on this session: TRACE_CALLS flag alone
-                // means "trace all calls" unconditionally (OTP semantics).
-                None => CallTraceDecision::emit(),
+                // No call-MESSAGE pattern covers this MFA on this session.
+                //
+                // Two sub-cases:
+                //   (a) the session is a breakpoint-only profiling session
+                //       (`call_count`/`call_time` patterns, e.g. eprof/cprof):
+                //       the `call` flag drives the breakpoint accounting, NOT a
+                //       call-MESSAGE. OTP emits no `{trace,_,call,_}` here
+                //       (`trace_info(MFA, traced)` is `{traced,false}` for a
+                //       `[call_time]`/`[call_count]` pattern). eprof relies on
+                //       this -- its gen_server has no `call`-message clause, so
+                //       a spurious emit crashes it. Suppress.
+                //   (b) the session has no patterns of any kind: DREAM's
+                //       documented trace-all simplification -- the TRACE_CALLS
+                //       flag alone traces every call (the dbg/recon path).
+                None => {
+                    if !reg.call_count_enabled.is_empty()
+                        || !reg.call_count_paused.is_empty()
+                        || !reg.call_time_enabled.is_empty()
+                        || !reg.call_time_paused.is_empty()
+                    {
+                        // (a) breakpoint-only session: no call message.
+                        continue;
+                    }
+                    // (b) flag alone, no patterns: trace all calls.
+                    CallTraceDecision::emit()
+                }
                 // An explicit pattern matched.
                 Some(MatchSpecValue::Disable) => continue,
                 Some(MatchSpecValue::Enable) => CallTraceDecision::emit(),
@@ -2586,6 +2914,23 @@ mod tests {
         Term::cons(a, list1(b))
     }
 
+    /// Flatten a proper Erlang list term into a `Vec<Term>` of its elements.
+    fn list_to_vec(t: &Term) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, tail) => {
+                    out.push(h.clone());
+                    cur = tail.clone();
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// RAII guard that installs a fresh `VmRegistries` for the current test
     /// thread and clears it on drop.
     ///
@@ -3202,6 +3547,243 @@ mod tests {
             "false must clear the counter -> false; got {:?}",
             tuple_value(&cleared)
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // call_time tests (:eprof substrate)
+    // ---------------------------------------------------------------------------
+
+    fn call_time_list() -> Term {
+        list1(atom("call_time"))
+    }
+
+    /// A locally-rooted test pid (`nonode@nohost`, the unit-test node).
+    fn test_pid(id: u32) -> ErlPid {
+        let node = Atom::from_utf8(b"nonode@nohost").unwrap();
+        ErlPid::new(node, id, 0, 0)
+    }
+
+    /// `trace_info(Mfa, call_time)` on an enabled-but-uncalled MFA is the empty
+    /// list (`[]`), distinct from `false` (not enabled).
+    ///
+    /// OTP: a matched function with no recorded samples reads back as
+    /// `{call_time, []}` (verified against escript on OTP 29.0.1); only a
+    /// not-traced function reads `{call_time, false}`. `eprof.erl:668` /
+    /// `:678` branch on exactly this `[]` vs `false` distinction.
+    #[test]
+    fn call_time_enabled_uncalled_is_empty_list() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ct_mod_empty", "f", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+
+        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&info).view(), ReprView::Nil),
+            "enabled-but-uncalled call_time must be [], got {:?}",
+            tuple_value(&info)
+        );
+    }
+
+    /// `trace_info(Mfa, call_time)` on a not-traced MFA is `false`.
+    #[test]
+    fn call_time_not_enabled_is_false() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ct_mod_off", "f", 1);
+        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&info).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "not-enabled call_time must be false, got {:?}",
+            tuple_value(&info)
+        );
+    }
+
+    /// The accumulator records the per-pid CALL COUNT exactly (the
+    /// OTP-deterministic column eprof reports). Three enter/exit cycles in one
+    /// pid -> `[{Pid, 3, _Sec, _USec}]`.
+    ///
+    /// OTP: `beam_bp.c::erts_build_timem_info` emits `{Pid, Count, Sec, USec}`;
+    /// `Count` is `+1` per call-enter (`erts_trace_call_acc`).
+    #[test]
+    fn call_time_records_count_per_pid() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ct_mod_count", "go", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+
+        let pid = test_pid(10);
+        for _ in 0..3 {
+            call_time_enter(&pid, "ct_mod_count", "go", 0);
+            call_time_return(&pid);
+        }
+
+        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        let list = tuple_value(&info);
+        // [{Pid, 3, Sec, USec}]
+        let entries = list_to_vec(&list);
+        assert_eq!(entries.len(), 1, "exactly one pid bucket, got {entries:?}");
+        if let ReprView::Tuple(t) = entries[0].view() {
+            assert_eq!(t.len(), 4, "bucket must be a 4-tuple {{Pid,N,S,US}}");
+            assert!(
+                matches!(t[1].view(), ReprView::Int(3)),
+                "count must be 3, got {:?}",
+                t[1]
+            );
+            // Sec and USec are present integers (value is wall-volatile).
+            assert!(matches!(t[2].view(), ReprView::Int(_)), "Sec must be int");
+            assert!(matches!(t[3].view(), ReprView::Int(_)), "USec must be int");
+        } else {
+            panic!("bucket must be a tuple, got {:?}", entries[0]);
+        }
+    }
+
+    /// Counts accumulate per-pid: two distinct pids calling the same MFA yield
+    /// two buckets, each with its own count.
+    #[test]
+    fn call_time_buckets_per_pid() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ct_mod_multi", "go", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+
+        let p1 = test_pid(1);
+        let p2 = test_pid(2);
+        for _ in 0..2 {
+            call_time_enter(&p1, "ct_mod_multi", "go", 1);
+            call_time_return(&p1);
+        }
+        for _ in 0..5 {
+            call_time_enter(&p2, "ct_mod_multi", "go", 1);
+            call_time_return(&p2);
+        }
+
+        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        let entries = list_to_vec(&tuple_value(&info));
+        assert_eq!(entries.len(), 2, "two pid buckets, got {entries:?}");
+        let mut counts: Vec<i64> = entries
+            .iter()
+            .filter_map(|e| match e.view() {
+                ReprView::Tuple(t) if t.len() == 4 => match t[1].view() {
+                    ReprView::Int(n) => Some(n),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![2, 5], "per-pid counts must be 2 and 5");
+    }
+
+    /// A wildcard call_time pattern (`{'_','_','_'}` -- what eprof installs via
+    /// `set_pattern_trace`) is observable per-concrete-MFA, mirroring the
+    /// call_count wildcard contract.
+    #[test]
+    fn call_time_wildcard_observable_per_mfa() {
+        let _vm = VmGuard::new();
+        apply_trace_pattern_body(
+            &mfa_tuple("_", "_", -1), // {'_','_','_'} wildcard
+            &atom("true"),
+            &call_time_list(),
+            SESSION_DEFAULT,
+        )
+        .ok();
+        // The wildcard MFA-spec uses atoms '_'; build it explicitly.
+        let wild = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
+        apply_trace_pattern_body(&wild, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+
+        let pid = test_pid(7);
+        call_time_enter(&pid, "ct_wild", "go", 1);
+        call_time_return(&pid);
+        call_time_enter(&pid, "ct_wild", "helper", 2);
+        call_time_return(&pid);
+        call_time_enter(&pid, "ct_wild", "helper", 2);
+        call_time_return(&pid);
+
+        let go = trace_info_body(
+            None,
+            &mfa_tuple("ct_wild", "go", 1),
+            &atom("call_time"),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        let go_entries = list_to_vec(&tuple_value(&go));
+        assert_eq!(go_entries.len(), 1);
+        assert!(
+            matches!(go_entries[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(1)))
+        );
+
+        let helper = trace_info_body(
+            None,
+            &mfa_tuple("ct_wild", "helper", 2),
+            &atom("call_time"),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        let helper_entries = list_to_vec(&tuple_value(&helper));
+        assert_eq!(helper_entries.len(), 1);
+        assert!(
+            matches!(helper_entries[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(2)))
+        );
+    }
+
+    /// `pause` preserves the accumulator as readable (eprof reads back AFTER
+    /// pausing); `false` clears it; `restart` zeroes it. Mirrors the call_count
+    /// pause/false/restart contract.
+    #[test]
+    fn call_time_pause_preserves_false_clears_restart_zeroes() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ct_pause", "go", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+
+        let pid = test_pid(3);
+        for _ in 0..4 {
+            call_time_enter(&pid, "ct_pause", "go", 0);
+            call_time_return(&pid);
+        }
+
+        // pause: counting stops, count of 4 stays readable.
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_time_list(), SESSION_DEFAULT).unwrap();
+        // Inert while paused.
+        call_time_enter(&pid, "ct_pause", "go", 0);
+        call_time_return(&pid);
+
+        let paused = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        let pe = list_to_vec(&tuple_value(&paused));
+        assert_eq!(pe.len(), 1, "paused accumulator must still be readable");
+        assert!(
+            matches!(pe[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(4))),
+            "paused count must read 4, got {:?}",
+            pe[0]
+        );
+
+        // restart: re-enable + zero the accumulator -> [].
+        apply_trace_pattern_body(&mfa, &atom("restart"), &call_time_list(), SESSION_DEFAULT)
+            .unwrap();
+        let restarted = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&restarted).view(), ReprView::Nil),
+            "restart must zero the accumulator -> [], got {:?}",
+            tuple_value(&restarted)
+        );
+
+        // false: clear the breakpoint and accumulator -> false.
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_time_list(), SESSION_DEFAULT).unwrap();
+        let cleared = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "false must clear -> false, got {:?}",
+            tuple_value(&cleared)
+        );
+    }
+
+    /// `any_call_time_active()` tracks the `sessions_with_call_time` counter:
+    /// false on a fresh VM, true after enabling, false again after clearing.
+    #[test]
+    fn call_time_active_probe_tracks_enable_disable() {
+        let _vm = VmGuard::new();
+        assert!(!any_call_time_active(), "fresh VM has no call_time session");
+        let mfa = mfa_tuple("ct_probe", "f", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+        assert!(any_call_time_active(), "enabled -> active");
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_time_list(), SESSION_DEFAULT).unwrap();
+        assert!(!any_call_time_active(), "cleared -> inactive");
     }
 
     // ---------------------------------------------------------------------------

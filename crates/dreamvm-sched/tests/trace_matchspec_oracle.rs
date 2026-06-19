@@ -132,6 +132,10 @@ fn install_pattern(sched: &Scheduler, ms_term: Term) {
 /// Run `trace_matchspec:run_classify/0` with TRACE_CALLS + the given pattern,
 /// returning the ordered trace messages delivered to the tracer.
 fn run_scenario(ms_term: Term) -> Vec<Term> {
+    run_scenario_with_flags(ms_term, dreamvm_trace::flags::TRACE_CALLS)
+}
+
+fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     let (mut sched, module) = build_sched();
 
     // A tracer process that simply parks: spawn an entry that immediately
@@ -151,13 +155,13 @@ fn run_scenario(ms_term: Term) -> Vec<Term> {
         SpawnOpts::default(),
     );
 
-    // Set TRACE_CALLS + tracer on the tracee before its first slot.
+    // Set the trace flags + tracer on the tracee before its first slot.
     {
         let proc = sched
             .process_table_mut()
             .get_mut(&tracee_pid)
             .expect("tracee exists");
-        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+        proc.flags.trace_flags |= flags;
         proc.flags.tracer = Some(tracer_pid.clone());
     }
     // Register the tracee in the default session's tracees map so the session
@@ -166,10 +170,8 @@ fn run_scenario(ms_term: Term) -> Vec<Term> {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
         let reg = map.get_or_default_mut(0);
-        reg.tracees.insert(
-            tracee_pid.clone(),
-            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
-        );
+        reg.tracees
+            .insert(tracee_pid.clone(), (flags, tracer_pid.clone()));
     }
 
     // Drive until the tracee exits.
@@ -415,6 +417,24 @@ fn ms_caller() -> Term {
     list(vec![tuple(vec![head, guard, body])])
 }
 
+fn ms_fprof_cp() -> Term {
+    // [{'_', [], [{message, {{cp, {caller}}}}]}]
+    // fprof's EXACT trace match-spec (`fprof.erl:2125`): the `{message, X}`
+    // action sets the call event's 5th element to `X`. Here `X` is the
+    // match-spec tuple CONSTRUCTOR `{{cp, {caller}}}` -- the OUTER double brace
+    // is the constructor escape (OTP: "tuples are written {{ ... }}"), so it
+    // builds the 2-tuple `{cp, CallerMFA}` where the inner `{caller}` resolves
+    // to the caller's MFA at eval time. fprof rebuilds the call graph from this
+    // `{cp, CP}` annotation + `return_to` events.
+    let head = atom("_");
+    let guard = Term::nil();
+    // The message value `{{cp, {caller}}}`: a 1-tuple (the constructor escape)
+    // wrapping `{cp, {caller}}`; the inner `{caller}` stays a 1-tuple form.
+    let cp_construct = tuple(vec![tuple(vec![atom("cp"), tuple(vec![atom("caller")])])]);
+    let body = list(vec![tuple(vec![atom("message"), cp_construct])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
 fn ms_process_dump() -> Term {
     // [{'_', [], [{message, {process_dump}}]}]
     // The `{process_dump}` action (O4e) yields a text-backtrace binary.
@@ -502,6 +522,118 @@ fn oracle_caller_action_appends_caller_mfa() {
     for (i, &arg) in [5i64, 0, -3].iter().enumerate() {
         let appended = call_appended(&msgs[i], arg);
         assert_caller_mfa(&appended, "trace_matchspec", "run_classify", 0);
+    }
+}
+
+/// fprof's trace-layer contract: the `{message, {{cp, {caller}}}}` match-spec
+/// combined with the `[call, return_to, arity]` flags produces the exact event
+/// stream fprof rebuilds its call graph from. This is the DREAM half of the
+/// trace-layer features fprof depends on (the full
+/// `fprof:apply`/`profile`/`analyse` pipeline additionally needs port + file
+/// I/O, which is out of the trace layer's scope -- see
+/// `dreamvm/tests/fprof_differential_probe.rs`).
+///
+/// OTP 29.0.1 oracle (probed live, separate tracer + `[call,return_to,arity]`):
+/// ```text
+/// {trace,P,call,{M,classify,1},{cp,{M,run_classify,0}}}
+/// {trace,P,return_to,{M,run_classify,0}}
+/// ```
+/// repeated for each of the three `classify/1` calls -- 3 call + 3 return_to.
+/// The `arity` flag makes element 4 of the call event `{M,F,Arity}` (not args),
+/// and element 5 is the `{cp, CallerMFA}` annotation.
+///
+/// OTP source: `fprof.erl:2125` (the match-spec) + `erl_trace.c::erts_trace_
+/// return_to` (`return_to` delivery) + `erl_db_util.c:2879` (`{caller}`).
+#[test]
+fn oracle_fprof_cp_annotation_and_return_to() {
+    use dreamvm_trace::flags::{TRACE_ARITY_ONLY, TRACE_CALLS, TRACE_RETURN_TO};
+
+    let msgs = run_scenario_with_flags(
+        ms_fprof_cp(),
+        TRACE_CALLS | TRACE_RETURN_TO | TRACE_ARITY_ONLY,
+    );
+
+    // Partition into call events (5-tuples) and return_to events (4-tuples).
+    let mut calls = Vec::new();
+    let mut return_tos = Vec::new();
+    for m in &msgs {
+        let ReprView::Tuple(elems) = m.view() else {
+            panic!("trace event must be a tuple; got {m:?}");
+        };
+        match elems.get(2).and_then(|e| match e.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+            _ => None,
+        }) {
+            Some(s) if s == "call" => calls.push(m.clone()),
+            Some(s) if s == "return_to" => return_tos.push(m.clone()),
+            other => panic!("unexpected trace event kind {other:?} in {m:?}"),
+        }
+    }
+
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected 3 `call` events (classify/1 called 3x); got {msgs:?}"
+    );
+    assert_eq!(
+        return_tos.len(),
+        3,
+        "expected 3 `return_to` events (one per traced call returning to \
+         run_classify/0); got {msgs:?}"
+    );
+
+    // Every call event is {trace, Pid, call, {M,classify,1}, {cp, {M,run_classify,0}}}.
+    for call in &calls {
+        let ReprView::Tuple(elems) = call.view() else {
+            unreachable!()
+        };
+        assert_eq!(
+            elems.len(),
+            5,
+            "fprof call event must be a 5-tuple: {call:?}"
+        );
+        assert_atom(&elems[0], "trace");
+        assert_is_pid(&elems[1]);
+        assert_atom(&elems[2], "call");
+        // element 4: {M, classify, 1} -- the `arity` flag yields the arity, not args.
+        let ReprView::Tuple(mfa) = elems[3].view() else {
+            panic!("call MFA must be a tuple; got {:?}", elems[3]);
+        };
+        assert_eq!(mfa.len(), 3, "call MFA must be {{M,F,A}}: {:?}", elems[3]);
+        assert_atom(&mfa[0], "trace_matchspec");
+        assert_atom(&mfa[1], "classify");
+        assert!(
+            matches!(mfa[2].view(), ReprView::Int(1)),
+            "arity flag: MFA element must be the arity 1, not args; got {:?}",
+            mfa[2]
+        );
+        // element 5: {cp, {trace_matchspec, run_classify, 0}}.
+        let ReprView::Tuple(cp) = elems[4].view() else {
+            panic!(
+                "call event element 5 must be the {{cp,_}} tuple; got {:?}",
+                elems[4]
+            );
+        };
+        assert_eq!(
+            cp.len(),
+            2,
+            "cp annotation must be {{cp, MFA}}: {:?}",
+            elems[4]
+        );
+        assert_atom(&cp[0], "cp");
+        assert_caller_mfa(&cp[1], "trace_matchspec", "run_classify", 0);
+    }
+
+    // Every return_to event is {trace, Pid, return_to, {M, run_classify, 0}}.
+    for rt in &return_tos {
+        let ReprView::Tuple(elems) = rt.view() else {
+            unreachable!()
+        };
+        assert_eq!(elems.len(), 4, "return_to event must be a 4-tuple: {rt:?}");
+        assert_atom(&elems[0], "trace");
+        assert_is_pid(&elems[1]);
+        assert_atom(&elems[2], "return_to");
+        assert_caller_mfa(&elems[3], "trace_matchspec", "run_classify", 0);
     }
 }
 

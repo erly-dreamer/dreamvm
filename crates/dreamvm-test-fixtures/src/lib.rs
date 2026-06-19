@@ -85,6 +85,18 @@ static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 // the cprof:analyse/1 structure for a deterministic call-count differential
 // against C BEAM. Source: sources/cprof_driver.erl.
 static CPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cprof_driver.beam");
+// eprof differential driver: runs the OTP `eprof` profiler (call_time
+// breakpoints via erlang:trace_pattern(_, true, [call_time]) +
+// erlang:trace_info(_, call_time)) over its own go/1 + helper/1 and returns the
+// deterministic per-pid CALL COUNTS for a differential against C BEAM (time is
+// volatile and dropped). Source: sources/eprof_driver.erl.
+static EPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/eprof_driver.beam");
+// fprof differential driver: runs the OTP `fprof` profiler (call + return_to
+// tracing with the {message,{{cp,{caller}}}} local match-spec) over its own
+// go/1 + helper/1 and returns the deterministic per-MFA CALL COUNTS parsed from
+// the fprof:analyse call-graph report (time is volatile and dropped). Source:
+// sources/fprof_driver.erl.
+static FPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/fprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
@@ -1253,6 +1265,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "arith" => ARITH_BEAM,
         "compare" => COMPARE_BEAM,
         "cprof_driver" => CPROF_DRIVER_BEAM,
+        "eprof_driver" => EPROF_DRIVER_BEAM,
+        "fprof_driver" => FPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
@@ -1685,6 +1699,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "conv_bif_oracle",
         "cprof_driver",
+        "eprof_driver",
+        "fprof_driver",
         "cross_module_ho_fun_callee",
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",

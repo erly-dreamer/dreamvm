@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T17:32:14Z"
-git_commit   = "981092dfdceb5c139329739b19ac13b76286017b"
+generated_at = "2026-06-19T18:21:34Z"
+git_commit   = "d55eed5d99a6b2359006d27b2c936d5bf61bf2f2"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -54,6 +54,7 @@ dets_probe = "0961c5e8f8cd9bd358bbdbc0c9e933df9ee7acc588338f643e0d2ee4a5894f57"
 dist_exit_link_drv = "820bb1f65f3a13dd3d156ac5d21c49612371671da06da164850c65a3e2b17e6e"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
+eprof_driver = "3ac54b311d65440551eea4a5e98649900d8baa222edd8da02a371bfceeb35e0e"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 ets_foldl_deep_acc_test = "892992593f3fb20a56d6a1e200eb20e2c483f1f68fc217216cacdc785bbf45e2"
@@ -69,6 +70,7 @@ file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae83885
 file_diff_oracle = "a8e76d9b2043262ae6c3c89610b78b1e04a21bcf53f9713b953ab040e4f59591"
 float_arith = "4cb9239cbd888dc4af013fde84e7ca3abbfed4149f134bb6762b6d4932f24202"
 foldl_closure_env_test = "2d69e5fc541ab00622ce9499ed1b71a67190716afeca7408feace1f734abbc75"
+fprof_driver = "b65ef20fec588c9fdb8fc08fa5ca13c73f20bdf170350656381a0810b47a9d05"
 fun_call_test = "e8e8ec9bb56d3960c1ce61096f1c599efd3f551f129e6f7d545941fc616af85c"
 fun_roundtrip_apply_test = "9d2a68e42de411e382c523ff408e15d2d4dc7adfb9e6799d8e014dcec4b312f5"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"

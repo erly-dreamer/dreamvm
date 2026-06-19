@@ -39,6 +39,45 @@ pub enum MatchSpecValue {
     MatchSpec(Term),
 }
 
+/// A per-pid call-time accumulator: how many times the MFA was entered in that
+/// pid, and the (exclusive) microseconds spent inside it.
+///
+/// OTP analog: a `bp_pid_timem_bucket_t` (`{pid, count, accumulator}`) in the
+/// per-function `bp_pid_timem_hash` (`beam_bp.c`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallTimeAcc {
+    /// Number of times this MFA was entered in this pid (the OTP-exact column).
+    pub count: u64,
+    /// Exclusive microseconds spent inside this MFA in this pid (wall-volatile).
+    pub time_us: u64,
+}
+
+/// One frame of the per-pid call-time cursor stack: the instrumented MFA that
+/// is currently executing and the monotonic-microsecond timestamp at which it
+/// was entered (or last resumed after a nested instrumented call returned).
+///
+/// OTP analog: the `(ci, accumulator)` pair on `process_breakpoint_trace_t`.
+#[derive(Debug, Clone)]
+pub struct CallTimeFrame {
+    /// The concrete MFA key whose accumulator this frame charges on exit.
+    pub mfa: MfaKey,
+    /// Monotonic-microsecond timestamp of the most recent (re-)entry.
+    pub entered_us: u64,
+}
+
+/// Monotonic time in microseconds, backed by a process-wide `Instant` epoch.
+///
+/// Used by the call-time accumulator for enter/exit timestamping. Strictly
+/// non-decreasing, so `now - entered` never underflows. The absolute origin is
+/// arbitrary (first-use); only deltas are meaningful, exactly as OTP's
+/// `get_mtime` monotonic source is used in `erts_trace_call_acc`.
+pub fn monotonic_micros() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
 /// A key into the trace pattern table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MfaKey {
@@ -107,6 +146,65 @@ pub struct TraceRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_trace.c:call_count_get_and_reset`.
     pub call_counts: HashMap<MfaKey, u64>,
+    /// MFAs for which call-time tracking is enabled (`:eprof` substrate).
+    ///
+    /// Set by `trace_pattern(MFA, MatchSpec, [call_time])`. The `call_time`
+    /// analogue of [`Self::call_count_enabled`]: where `call_count` records
+    /// only a per-MFA hit count, `call_time` additionally accumulates the
+    /// (exclusive) wall time spent inside the function, broken out per pid.
+    ///
+    /// OTP: `ERTS_BPF_TIME_TRACE | ERTS_BPF_TIME_TRACE_ACTIVE` set by
+    /// `erts_set_time_trace_bif` (`beam_bp.c`); the per-function `BpDataTime`
+    /// word holds the accumulator. `eprof:set_pattern_trace/2`
+    /// (`tools/src/eprof.erl:628`) installs `[call_time]` on the
+    /// `{'_','_','_'}` wildcard.
+    pub call_time_enabled: HashSet<MfaKey>,
+    /// MFAs whose call-time breakpoint is installed but *paused*.
+    ///
+    /// Set by `trace_pattern(MFA, pause, [call_time])`. `eprof` pauses the
+    /// pattern on `profile_stop` and *then* reads the accumulators back via
+    /// `trace_info(Mfa, call_time)` (`tools/src/eprof.erl:482-485`), so a
+    /// paused breakpoint must keep its per-pid accumulators readable while no
+    /// longer accumulating new samples -- exactly the `call_count` pause
+    /// contract. `false` clears the accumulator; `restart` zeroes it.
+    ///
+    /// OTP: `pause` clears `ERTS_BPF_TIME_TRACE_ACTIVE` but keeps
+    /// `ERTS_BPF_TIME_TRACE` (`beam_bp.c`), so the count list survives.
+    pub call_time_paused: HashSet<MfaKey>,
+    /// Per-MFA, per-pid call-time accumulators.
+    ///
+    /// `call_times[mfa][pid] = (count, time_us)` -- the per-pid call count and
+    /// the (exclusive) microseconds spent inside that MFA. Read back by
+    /// `trace_info(Mfa, call_time)` as `[{Pid, Count, Sec, USec}]` where
+    /// `Sec = time_us / 1_000_000` and `USec = time_us rem 1_000_000`.
+    ///
+    /// `count` is the deterministic, OTP-exact column (eprof reports it);
+    /// `time_us` is wall-volatile (asserted present, never by value).
+    ///
+    /// OTP source: `erts/emulator/beam/beam_bp.c::erts_build_timem_info` builds
+    /// `TUPLE4(pid, count, sec, usec)` per bucket from the `bp_pid_timem_hash`.
+    pub call_times: HashMap<MfaKey, HashMap<ErlPid, CallTimeAcc>>,
+    /// Per-pid call-time cursor: the instrumented MFA currently executing in
+    /// that pid plus when it was entered (microseconds, monotonic).
+    ///
+    /// Mirrors the enter-side of OTP's per-process `process_breakpoint_trace_t`
+    /// (`pbt`, the `ERTS_PROC_GET_CALL_TIME` slot): on each call-enter the
+    /// *previously*-active instrumented MFA's elapsed time (`now - entered`) is
+    /// flushed into its accumulator, then the cursor advances to the new callee
+    /// at `now`. A single slot per pid (not a stack), so this charges each
+    /// instrumented MFA the wall time from its entry until the *next*
+    /// instrumented call in the same pid -- bounded, leak-free, and requires no
+    /// return-pairing (which would entangle the interpreter's tail-call
+    /// machinery). The per-pid CALL COUNT is exact regardless; the microseconds
+    /// are wall-volatile (asserted present, never by value, per the eprof
+    /// differential discipline).
+    ///
+    /// OTP keeps the slot in process-local PSD and additionally restores the
+    /// caller on `return_to` for *exclusive* (self) time; DREAM keeps the slot
+    /// in the registry keyed by pid and drops the return-restore refinement.
+    ///
+    /// OTP source: `erts_trace_call_acc` (`beam_bp.c`).
+    pub call_time_cursors: HashMap<ErlPid, CallTimeFrame>,
     /// Per-process tracee membership for this session.
     ///
     /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that

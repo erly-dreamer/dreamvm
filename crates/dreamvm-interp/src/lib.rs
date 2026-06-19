@@ -9128,6 +9128,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `caller_y_top` here gives DREAM the same semantic as OTP's CP unwind.
                 self.process.y_top = frame.caller_y_top;
 
+                // call_time: flush the per-pid timing cursor on return so the
+                // currently-open instrumented interval is bounded. Gated on the
+                // VM-level call_time counter (one relaxed atomic load) so a
+                // non-profiled return pays nothing. Counts are NOT affected by
+                // this (they accrue at call-enter); this only closes the time
+                // interval. OTP: `erts_call_trace_return` (`beam_bp.c`).
+                if dreamvm_bif_erlang::trace::any_call_time_active() {
+                    dreamvm_bif_erlang::trace::call_time_return(self.process.pid.inner());
+                }
+
                 // O1: emit `return_from` when this frame was armed by a
                 // `{return_trace}` / `{exception_trace}` match-spec action on
                 // the call. OTP: `erts_trace_return` (`erl_trace.c:1062`) fires
@@ -9519,14 +9529,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // breakpoint dispatch only runs when the code's breakpoint bit is set;
         // DREAM has no per-code-pointer bit, so it gates on the VM counter.
         let mut return_trace_mark = None;
-        if dreamvm_bif_erlang::trace::any_call_count_active() || self.process.trace_flags != 0 {
-            use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+        if dreamvm_bif_erlang::trace::any_call_count_active()
+            || dreamvm_bif_erlang::trace::any_call_time_active()
+            || self.process.trace_flags != 0
+        {
+            use dreamvm_bif_erlang::trace::{call_time_enter, maybe_increment_call_count};
             let mod_name = self.cur_module.name.atom().as_str().to_string();
             let callee = self.cur_module.function_at_ip(target_ip);
             if let Some(fi) = callee {
                 let func_name = fi.name.atom().as_str().to_string();
                 let callee_arity = fi.arity;
                 maybe_increment_call_count(&mod_name, &func_name, callee_arity);
+                call_time_enter(
+                    self.process.pid.inner(),
+                    &mod_name,
+                    &func_name,
+                    callee_arity,
+                );
                 if self.process.trace_flags != 0
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
@@ -12625,8 +12644,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Chain B (f): call_count + call trace event (unconditional count
             // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
             {
-                use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+                use dreamvm_bif_erlang::trace::{call_time_enter, maybe_increment_call_count};
                 maybe_increment_call_count(module_name, func_name, dest_arity);
+                call_time_enter(self.process.pid.inner(), module_name, func_name, dest_arity);
             }
             if self.process.trace_flags != 0
                 && let Some(ctx) = self.proc_ctx.as_deref_mut()
@@ -13167,8 +13187,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // unconditionally (OTP beam_bp.c model);
                             // emit_call_event gated on TRACE_CALLS.
                             {
-                                use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+                                use dreamvm_bif_erlang::trace::{
+                                    call_time_enter, maybe_increment_call_count,
+                                };
                                 maybe_increment_call_count(module_name, func_name, dest_arity);
+                                call_time_enter(
+                                    self.process.pid.inner(),
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                );
                             }
                             // Match-spec decision for the
                             // call about to be made; arms
