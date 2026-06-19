@@ -3610,6 +3610,32 @@ fn charlist_from_str(s: &str) -> Term {
 ///
 /// ## OTP source
 ///
+/// `true` if `t` is a `#file_descriptor{module = prim_file}` record: a 3-tuple
+/// `{file_descriptor, prim_file, _}`.
+///
+/// OTP's `file.erl` guards positioned I/O on `is_record(Fd, file_descriptor)`
+/// (a raw fd) vs `is_pid(Fd)` (the io-server device), then dispatches
+/// `Module:pread/pwrite` where `Module` is the fd's record module. DREAM's
+/// `prim_file` BIF only serves the `prim_file`-module fd: a binary raw open
+/// yields `{file_descriptor, prim_file, Resource}`, but a *list*-mode raw open
+/// yields `{file_descriptor, raw_file_io_list, {file_descriptor, prim_file, _}}`
+/// (the list wrapper that `binary_to_list`-converts the inner read). Handing the
+/// outer `raw_file_io_list` tuple to `prim_file:pread` wrongly yielded
+/// `{error, badarg}`; only the `prim_file` case may be intercepted -- every
+/// other module (and the pid / io-server case) falls through to interpreted
+/// `file.erl`, which dispatches `Module:pread` to unwrap the inner fd.
+/// OTP source: `lib/kernel/src/raw_file_io_list.erl` `pread/3` (`binary_to_list`
+/// of `?CALL_FD(PrivateFd, pread, ...)`).
+fn is_prim_file_descriptor_term(t: &Term) -> bool {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "file_descriptor")
+                && matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "prim_file")
+        }
+        _ => false,
+    }
+}
+
 /// `lib/kernel/src/file.erl:2272-2283` -- `consult/1` + `consult_stream/1`.
 fn dispatch_file_consult(
     filename_arg: &Term,
@@ -10157,6 +10183,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("pread", 2) | ("pread", 3) => Some("pread"),
             _ => None,
         };
+        // Only the raw-mode fd (`#file_descriptor{module = prim_file}`) is served
+        // by the `prim_file` BIF.  A non-raw open returns the io-server device
+        // *pid*; `file.erl` routes `pread`/`pwrite` on a pid through
+        // `file_request(Pid, {pread|pwrite, ...})` to that device, which DREAM
+        // serves via the `erly-file-host-core` streaming device.  Intercepting a
+        // pid here and handing it to `prim_file:pread/pwrite` wrongly yielded
+        // `{error, badarg}` (the BIF rejects the non-fd term).  Match OTP's
+        // `file.erl` clause split: only intercept the `#file_descriptor{}` case
+        // and fall through to interpreted `file.erl` for the pid case.
+        // OTP source: `lib/kernel/src/file.erl` `pread/3` / `pwrite/3` clauses.
+        let async_prim_name = async_prim_name.filter(|_| is_prim_file_descriptor_term(&args[0]));
         if let Some(prim_fn) = async_prim_name {
             // Delegate to `prim_file:fn/arity` via the BIF table.
             // The fd arg (args[0]) is already a `{file_descriptor, prim_file, Resource}`
@@ -19206,6 +19243,48 @@ mod tests {
     /// Build a fresh atom table for tests.
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    // -----------------------------------------------------------------------
+    // is_prim_file_descriptor_term -- the predicate gating the file:pread /
+    // file:pwrite intercept. Only a `{file_descriptor, prim_file, _}` fd may be
+    // handed to the `prim_file` BIF; a pid (io-server device) or a
+    // `raw_file_io_list` wrapper must fall through to interpreted `file.erl`.
+    // -----------------------------------------------------------------------
+
+    fn atom_t(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+    }
+
+    #[test]
+    fn prim_file_descriptor_only_matches_prim_file_module() {
+        // `{file_descriptor, prim_file, Resource}` -> intercept.
+        let prim_fd = Term::tuple(vec![
+            atom_t("file_descriptor"),
+            atom_t("prim_file"),
+            atom_t("resource_placeholder"),
+        ]);
+        assert!(is_prim_file_descriptor_term(&prim_fd));
+
+        // `{file_descriptor, raw_file_io_list, Inner}` -> do NOT intercept; OTP
+        // dispatches `raw_file_io_list:pread` which binary_to_list-converts.
+        let list_fd = Term::tuple(vec![
+            atom_t("file_descriptor"),
+            atom_t("raw_file_io_list"),
+            prim_fd.clone(),
+        ]);
+        assert!(!is_prim_file_descriptor_term(&list_fd));
+
+        // A pid (io-server device) is not a record at all -> fall through.
+        // Use an atom stand-in for "not a tuple"; a real pid is equally rejected
+        // by the tuple-shape guard.
+        assert!(!is_prim_file_descriptor_term(&atom_t("some_pid")));
+
+        // Wrong tag / wrong arity are rejected.
+        let wrong_tag = Term::tuple(vec![atom_t("not_a_fd"), atom_t("prim_file"), atom_t("x")]);
+        assert!(!is_prim_file_descriptor_term(&wrong_tag));
+        let two_tuple = Term::tuple(vec![atom_t("file_descriptor"), atom_t("prim_file")]);
+        assert!(!is_prim_file_descriptor_term(&two_tuple));
     }
 
     // -----------------------------------------------------------------------

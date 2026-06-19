@@ -138,19 +138,30 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
 /// Parse an OTP `Location` into a `rustix::fs::SeekFrom`.
 ///
 /// OTP shapes (`prim_file.erl:306-325`):
-/// - `{bof, Offset}` or `bof` -> `SeekFrom::Start(Offset)` (Offset >= 0).
+/// - `{bof, Offset}` or `bof` -> `SeekFrom::Start(Offset)`.
 /// - `{cur, Offset}` or `cur` -> `SeekFrom::Current(Offset)`.
 /// - `{eof, Offset}` or `eof` -> `SeekFrom::End(Offset)`.
 /// - bare integer N -> `SeekFrom::Start(N)` (equiv to `{bof, N}`).
+///
+/// A *negative* absolute offset (`{bof, -1}`, bare `-5`) is **not** a `badarg`:
+/// OTP forwards the signed offset straight to `lseek(fd, N, SEEK_SET)`, which
+/// returns `EINVAL`, surfaced as `{error, einval}` (`prim_file.erl:325` ->
+/// `seek_nif/3` -> `prim_file_nif.c:782` `enif_get_int64` -> `unix_prim_file.c:508`
+/// `efile_seek`). We mirror that by casting the signed offset to `u64` and
+/// handing it to `SeekFrom::Start`: rustix casts it back to `i64` ("Silently
+/// cast; we'll get `EINVAL` if the value is negative") so the kernel produces
+/// the same `EINVAL`. Rejecting it here with `badarg` instead crashed the
+/// io-server -- the caller observed `{error, terminated}`.
 fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
     match loc.view() {
         // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`).
         // The offset may exceed the i61 immediate range (boxed bignum); OTP
         // accepts a large integer offset (ADR 0013), so go through the
         // bignum-aware extractor rather than matching only ReprView::Int.
+        // A negative N flows through as a wrapped `u64` -> EINVAL at lseek.
         ReprView::Int(_) | ReprView::BigInt(_) => {
-            let n = crate::unsigned_offset_arg(loc).ok_or_else(Exception::badarg_no_interner)?;
-            Ok(rustix::fs::SeekFrom::Start(n))
+            let n = crate::signed_offset_arg(loc).ok_or_else(Exception::badarg_no_interner)?;
+            Ok(rustix::fs::SeekFrom::Start(n as u64))
         }
         // {bof, N} or {cur, N} or {eof, N}
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -161,7 +172,9 @@ fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
             let offset =
                 crate::signed_offset_arg(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
             match mark {
-                "bof" if offset >= 0 => Ok(rustix::fs::SeekFrom::Start(offset as u64)),
+                // A negative `bof` offset is forwarded to lseek (-> EINVAL),
+                // matching OTP -- not rejected here as badarg.
+                "bof" => Ok(rustix::fs::SeekFrom::Start(offset as u64)),
                 "cur" => Ok(rustix::fs::SeekFrom::Current(offset)),
                 "eof" => Ok(rustix::fs::SeekFrom::End(offset)),
                 _ => Err(Exception::badarg_no_interner()),
@@ -498,17 +511,39 @@ mod tests {
     }
 
     #[test]
-    fn position_negative_bof_is_badarg() {
-        // parse_location is sync -- no runtime needed; badarg before I/O.
+    fn position_negative_bof_is_einval_not_badarg() {
+        // OTP forwards a negative absolute offset to `lseek(fd, N, SEEK_SET)`,
+        // which returns EINVAL -> `{error, einval}`; it is NOT a `badarg` at the
+        // Erlang layer (`prim_file.erl:325` -> `seek_nif/3` ->
+        // `unix_prim_file.c:508` `efile_seek`). Probed on OTP 29.0.1:
+        // `file:position(Fd, {bof, -1})` -> `{error, einval}`.
+        let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
         let loc = Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"bof").expect("atom")),
             Term::from(-1i64),
         ]);
-        assert!(
-            position(&fd, &loc).is_err(),
-            "negative bof offset must be badarg"
-        );
+        let result = unwrap_bif(position(&fd, &loc).expect("position ok"));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(term_tag(&elems[0]), "error", "{result:?}");
+            assert_eq!(term_tag(&elems[1]), "einval", "{result:?}");
+        } else {
+            panic!("expected {{error, einval}} tuple, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn position_bare_negative_offset_is_einval_not_badarg() {
+        // bare `-5` == `{bof, -5}` -> EINVAL at lseek, same as `{bof, -5}`.
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        let result = unwrap_bif(position(&fd, &Term::from(-5i64)).expect("position ok"));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(term_tag(&elems[0]), "error", "{result:?}");
+            assert_eq!(term_tag(&elems[1]), "einval", "{result:?}");
+        } else {
+            panic!("expected {{error, einval}} tuple, got {result:?}");
+        }
     }
 
     #[test]

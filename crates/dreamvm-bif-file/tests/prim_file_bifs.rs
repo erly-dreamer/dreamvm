@@ -1287,7 +1287,7 @@ fn prim_file_del_dir_removes_empty_directory() {
 }
 
 #[test]
-fn prim_file_del_dir_nonempty_is_enotempty() {
+fn prim_file_del_dir_nonempty_is_eexist() {
     let dir = TempDir::new().unwrap();
     // The TempDir itself is non-empty (we can add a file to be explicit).
     write_fixture(&dir, "occupant.txt", b"x");
@@ -1297,8 +1297,11 @@ fn prim_file_del_dir_nonempty_is_enotempty() {
         (bif.func)(&[binary_term(dir.path().to_str().unwrap().as_bytes())]).expect("BIF body ok"),
     );
 
-    // POSIX ENOTEMPTY: directory still has entries.
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotempty")]));
+    // OTP `efile_del_dir` remaps the raw `rmdir(2)` ENOTEMPTY to EEXIST:
+    // `file:del_dir/1` over a non-empty directory returns `{error, eexist}`,
+    // never `enotempty` (verified vs OTP 29.0.1; `unix_prim_file.c:efile_del_dir`
+    // `if(saved_errno == ENOTEMPTY) saved_errno = EEXIST;`).
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
 }
 
 // ---------------------------------------------------------------------------
