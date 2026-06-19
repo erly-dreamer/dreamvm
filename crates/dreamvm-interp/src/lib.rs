@@ -1643,9 +1643,14 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// (e.g. `supervisor:check_startspec` calls `lists:all(Fun, ...)` from a
     /// process whose entry module was `proc_lib`).
     ///
-    /// `None` for processes that never receive a `ProcessBifCtx` (e.g.
-    /// dispatch tests without a scheduler). In that case `apply_fun` falls
-    /// back to `process.module` -- correct for same-module closures.
+    /// On the scheduler path this is populated from the slot's
+    /// `ProcessBifCtx` at `dispatch_loop` entry. On the single-process
+    /// convenience path it is seeded by [`call_function_with_modules`] (the
+    /// `Vm::call` entry passes the loaded modules); the table-less
+    /// [`call_function_with_policy`] leaves it `None`. When it is `None`,
+    /// `apply_fun` falls back to `process.module` -- correct only for
+    /// same-module closures, so a cross-module closure apply without a table
+    /// raises `undef`.
     ///
     /// OTP: the C BEAM uses absolute code pointers so closure resolution is
     /// implicit; the closure's `ErlFunEntry` already points at the right
@@ -17798,11 +17803,60 @@ pub fn call_function(
 /// Policy-generic companion to [`call_function`]. Used by v0.2+ pools
 /// (`dreamvm-sched`'s `Pool<P>`) to invoke functions without going through the
 /// `LatencyPolicy`-fixed convenience entry.
+///
+/// No cross-module resolution context is seeded, so a body that calls or
+/// applies into another loaded module cannot resolve it (a cross-module closure
+/// apply raises `undef`). Use [`call_function_with_modules`] when the body may
+/// reach beyond `module`.
 pub fn call_function_with_policy<P: SchedulingPolicy>(
     module: &DreamModule,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<Term, InterpError> {
+    call_function_inner::<P>(module, function, args, bif_table, None)
+}
+
+/// Run a function by name and arity with a cross-module resolution table.
+///
+/// Same single-process, no-scheduler convenience entry as
+/// [`call_function_with_policy`], but seeds `process.module_table` with
+/// `module_table` so the body can resolve + apply CROSS-MODULE closures and make
+/// cross-module calls -- e.g. `lists:foldr(fun(X, A) -> ... end, 0, L)` where the
+/// closure is defined in the caller's module. Without this, the bare `Vm::call`
+/// path runs the body with no module table and such an apply raises `undef`.
+///
+/// This is the single-process analogue of `Scheduler::register_module`: the
+/// scheduler's `Dispatcher::new` prologue copies the slot's module-table
+/// snapshot into the running process; here the caller supplies the same table
+/// directly. The scheduler hot path is untouched -- it never calls this entry.
+///
+/// `module_table` maps a module's name `AtomIndex` to its loaded
+/// [`DreamModule`]; it should include `module` itself so a same-module closure
+/// apply keeps resolving when a table is present.
+pub fn call_function_with_modules<P: SchedulingPolicy>(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+) -> Result<Term, InterpError> {
+    call_function_inner::<P>(module, function, args, bif_table, Some(module_table))
+}
+
+/// Shared body for the single-process call entries.
+///
+/// `module_table` is the optional cross-module resolution context: `None`
+/// reproduces the legacy [`call_function_with_policy`] behaviour (home-module
+/// resolution only); `Some(table)` seeds `process.module_table` so cross-module
+/// closure apply / cross-module calls resolve, mirroring the scheduler's
+/// `Dispatcher::new` prologue.
+fn call_function_inner<P: SchedulingPolicy>(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    module_table: Option<Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
 ) -> Result<Term, InterpError> {
     let arity = args.len() as u32;
 
@@ -17823,6 +17877,11 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     let mut process = ProcessImpl::<P>::new(pid);
     process.set_args(args);
     process.ip = entry_ip;
+    // Seed the cross-module resolution table so closure apply + cross-module
+    // calls can find the target module's bytecode. `Dispatcher::new` only
+    // populates `module_table` from a `ProcessBifCtx` (the scheduler path);
+    // this entry has no ctx, so set it directly here.
+    process.module_table = module_table;
 
     // `preemptible = false`: single-call convenience with no scheduler.
     dispatch_loop::<P>(&mut process, module, bif_table, None, false)

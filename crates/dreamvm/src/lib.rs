@@ -569,16 +569,52 @@ impl Vm {
 
         let arity = args.len() as u32;
 
-        dreamvm_interp::call_function(dream_module, function_idx, args, &self.bif_table).map_err(
-            |e| match e {
-                dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
-                    module: module.to_string(),
-                    function: function.to_string(),
-                    arity,
-                },
-                other => VmError::CallError(other),
-            },
+        // Seed the cross-module resolution table so the called body can resolve
+        // + apply CROSS-MODULE closures and make cross-module calls (e.g.
+        // `lists:foldr(fun(X, A) -> ... end, 0, L)` where the closure is defined
+        // in the caller's module). Without this `dreamvm_interp::call_function`
+        // ran with an empty `module_table` and a cross-module closure apply
+        // raised `undef` -- the bug the ssh-kexinit lane filed. This mirrors
+        // `run_scheduled`'s `register_module` loop (the scheduler path); the
+        // table is built lazily here so the scheduler hot path is untouched.
+        let module_table = self.build_module_table();
+
+        dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
+            dream_module,
+            function_idx,
+            args,
+            &self.bif_table,
+            module_table,
         )
+        .map_err(|e| match e {
+            dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            },
+            other => VmError::CallError(other),
+        })
+    }
+
+    /// Build the cross-module resolution table for the single-process
+    /// [`Vm::call`] path.
+    ///
+    /// Maps each loaded module's name `AtomIndex` to an `Arc<DreamModule>`,
+    /// matching the table the scheduler builds via `register_module` in
+    /// [`Vm::run_scheduled`]. The `DreamModule` is stored by value in the
+    /// registry, so each module is cloned into a fresh `Arc` here -- the same
+    /// clone `run_scheduled` performs. Built lazily per `call` (no shared
+    /// cached table), so the scheduler hot path is not touched.
+    fn build_module_table(
+        &self,
+    ) -> std::sync::Arc<HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>>> {
+        let table: HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>> = self
+            .modules
+            .by_name
+            .iter()
+            .map(|(name, (_, dream_mod))| (name.clone(), std::sync::Arc::new(dream_mod.clone())))
+            .collect();
+        std::sync::Arc::new(table)
     }
 
     /// Spawn an entry process and drive the multi-process scheduler to completion.
