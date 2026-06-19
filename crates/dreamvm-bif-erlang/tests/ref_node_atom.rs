@@ -23,7 +23,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
 use dreamvm_error::BifReturn;
 use dreamvm_process::{PidGenerator, ProcessTable, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
 use erly_symbols::Atom;
 
@@ -89,7 +89,13 @@ fn make_ref_carries_live_node_after_dist_up() {
 fn timer_ref_default_node_is_nonode() {
     let dest = Term::int(0); // placeholder; timer wheel doesn't validate dest type
     let mut w = TimerWheel::new();
-    let r = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
+    let r = w.start(
+        0,
+        1000,
+        OffHeapTerm::detach(&dest),
+        OffHeapTerm::detach(&dest),
+        DeliveryKind::Bare,
+    );
     assert_eq!(
         r.node().as_str(),
         "nonode@nohost",
@@ -103,7 +109,13 @@ fn timer_ref_with_node_carries_live_atom() {
     let live = atom("timernode@host");
     let dest = Term::int(0);
     let mut w = TimerWheel::with_node(live);
-    let r = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
+    let r = w.start(
+        0,
+        1000,
+        OffHeapTerm::detach(&dest),
+        OffHeapTerm::detach(&dest),
+        DeliveryKind::Bare,
+    );
     assert_eq!(
         r.node().as_str(),
         "timernode@host",
@@ -117,14 +129,26 @@ fn timer_ref_set_node_updates_future_refs() {
     let dest = Term::int(0);
     let mut w = TimerWheel::new();
     // Mint one ref with the default nonode@nohost.
-    let r_before = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
+    let r_before = w.start(
+        0,
+        1000,
+        OffHeapTerm::detach(&dest),
+        OffHeapTerm::detach(&dest),
+        DeliveryKind::Bare,
+    );
     assert_eq!(r_before.node().as_str(), "nonode@nohost");
 
     // Update the node atom.
     w.set_node(atom("updated@host"));
 
     // A newly-minted ref carries the updated atom.
-    let r_after = w.start(0, 1000, dest.clone(), dest.clone(), DeliveryKind::Bare);
+    let r_after = w.start(
+        0,
+        1000,
+        OffHeapTerm::detach(&dest),
+        OffHeapTerm::detach(&dest),
+        DeliveryKind::Bare,
+    );
     assert_eq!(
         r_after.node().as_str(),
         "updated@host",

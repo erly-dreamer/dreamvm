@@ -53,7 +53,7 @@ use std::sync::RwLock;
 
 use num_bigint::BigInt as NumBigInt;
 
-use dreamvm_term::{Arena, Pid, ReprView, ReprViewMut, Term};
+use dreamvm_term::{Arena, OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::error::EtsError;
@@ -376,24 +376,28 @@ impl Default for TableOptions {
 // (`detach` / `set_tuple_element`) stay `pub(crate)`, so an external holder can
 // only `Deref` a `Stored` to `&Term`, never build or mutate one that bypasses
 // the off-heap detach.
+///
+/// Thin wrapper over the shared [`dreamvm_term::OffHeapTerm`] primitive (the same
+/// detach the persistent_term store and the timer wheel use); `Stored` exists as
+/// a distinct type so the ETS-specific constructors stay `pub(crate)` while the
+/// `Deref` read surface is shared.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Stored(Term);
+pub struct Stored(OffHeapTerm);
 
 impl Stored {
     /// Detach `obj` into the table-owned off-heap arena and wrap it. The ONLY
-    /// constructor: every term entering table storage passes through this
-    /// `copy_into(Arena::off_heap())` (byte-identical to `clone` under flip-OFF).
+    /// constructor: every term entering table storage passes through
+    /// [`OffHeapTerm::detach`] (`copy_into(Arena::off_heap())`, byte-identical to
+    /// `clone` under flip-OFF).
     #[inline]
     pub(crate) fn detach(obj: &Term) -> Stored {
-        let off = obj.copy_into(&mut Arena::off_heap());
-        off.debug_assert_off_heap("ets:Stored::detach");
-        Stored(off)
+        Stored(OffHeapTerm::detach(obj))
     }
 
     /// Borrow the inner off-heap term (reads: copy-out, key extraction, etc.).
     #[inline]
     pub(crate) fn as_term(&self) -> &Term {
-        &self.0
+        self.0.as_term()
     }
 
     /// Replace tuple element `pos` (1-based) with `val`, DETACHING `val` first so
@@ -401,11 +405,7 @@ impl Stored {
     /// (`update_element` / `update_counter`); there is no `&mut Term` escape.
     #[inline]
     pub(crate) fn set_tuple_element(&mut self, pos: usize, val: &Term) {
-        let detached = val.copy_into(&mut Arena::off_heap());
-        detached.debug_assert_off_heap("ets:Stored::set_tuple_element");
-        if let ReprViewMut::Tuple(elems) = self.0.view_mut() {
-            elems[pos - 1] = detached;
-        }
+        self.0.set_tuple_element(pos, val);
     }
 }
 
@@ -413,7 +413,7 @@ impl std::ops::Deref for Stored {
     type Target = Term;
     #[inline]
     fn deref(&self) -> &Term {
-        &self.0
+        self.0.as_term()
     }
 }
 
@@ -422,7 +422,7 @@ impl std::ops::Deref for Stored {
 impl PartialEq<Term> for Stored {
     #[inline]
     fn eq(&self, other: &Term) -> bool {
-        &self.0 == other
+        self.0.as_term() == other
     }
 }
 

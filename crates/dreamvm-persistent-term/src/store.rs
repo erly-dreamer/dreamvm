@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use dreamvm_term::{Arena, ReprView, Term};
+use dreamvm_term::{Arena, OffHeapTerm, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Term heap-word estimator
@@ -174,44 +174,17 @@ pub enum PutNewOutcome {
 /// A persistent_term value guaranteed off-heap (table-owned `Box`-RAII cells,
 /// not any process's collectable young `Region`).
 ///
-/// The compile-time half of the store's ownership-boundary guard, mirroring
-/// `dreamvm-ets::Stored`: the store holds `HashMap<Term, OffHeap>`, and an
-/// `OffHeap` can ONLY be built by [`OffHeap::detach`] (`copy_into(off_heap)`),
-/// so a value cannot be stored by a sharing `clone` that would dangle after the
+/// The compile-time half of the store's ownership-boundary guard. The store
+/// holds `HashMap<Term, OffHeap>`, and an `OffHeap` can ONLY be built by
+/// [`OffHeapTerm::detach`] (`copy_into(off_heap)` + the debug tripwire), so a
+/// value cannot be stored by a sharing `clone` that would dangle after the
 /// putting process GCs. `Deref<Target = Term>` keeps read sites unchanged.
-#[derive(Debug, Clone, PartialEq)]
-struct OffHeap(Term);
-
-impl OffHeap {
-    /// Detach `t` into the table-owned off-heap arena. The only constructor.
-    #[inline]
-    fn detach(t: &Term) -> OffHeap {
-        let off = t.copy_into(&mut Arena::off_heap());
-        off.debug_assert_off_heap("persistent_term store");
-        OffHeap(off)
-    }
-
-    /// Unwrap to the inner off-heap term (e.g. `put`'s returned previous value).
-    #[inline]
-    fn into_term(self) -> Term {
-        self.0
-    }
-}
-
-impl std::ops::Deref for OffHeap {
-    type Target = Term;
-    #[inline]
-    fn deref(&self) -> &Term {
-        &self.0
-    }
-}
-
-impl PartialEq<Term> for OffHeap {
-    #[inline]
-    fn eq(&self, other: &Term) -> bool {
-        &self.0 == other
-    }
-}
+///
+/// This is the shared [`dreamvm_term::OffHeapTerm`] primitive (the same detach
+/// ETS and the timer wheel use); the store has no value-specific behaviour
+/// beyond `detach` / `into_term` / `Deref` / `PartialEq<Term>`, so it is a plain
+/// alias rather than a wrapper.
+type OffHeap = OffHeapTerm;
 
 /// Per-VM persistent-term store.
 ///

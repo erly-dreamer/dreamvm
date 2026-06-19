@@ -3733,10 +3733,13 @@ impl ProcessTable {
         };
         // The receive-after timer carries no payload; `Term::nil()` is a
         // placeholder the `ReceiveTimeout` branch of `expire_timers` ignores.
+        // The wheel takes `OffHeapTerm` (the compile-enforced off-heap boundary);
+        // both terms here are immediates so the detach is a word-copy, but the
+        // wrap is what the type requires.
         let timer_ref = self.timers.start_abs(
             deadline,
-            pid_term,
-            Term::nil(),
+            dreamvm_term::OffHeapTerm::detach(&pid_term),
+            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
             dreamvm_timer::DeliveryKind::ReceiveTimeout,
         );
         if let Some(proc) = self.processes.get_mut(pid) {

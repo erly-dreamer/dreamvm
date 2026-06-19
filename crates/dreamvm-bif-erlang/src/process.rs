@@ -143,7 +143,7 @@ use dreamvm_process::{
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{Arena, Pid, Port, Ref, ReprOwned, ReprView, Term};
+use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -5266,50 +5266,6 @@ fn validate_timer_dest(dest: &Term, table: &ProcessTable) -> Result<(), Exceptio
     }
 }
 
-/// Detach a timer's `Dest`/`Msg` off the running process's collectable arena
-/// before the wheel stores them (C4 copying-collector escape, design section 3).
-///
-/// `erlang:start_timer/{3,4}` and `erlang:send_after/{3,4}` install `Dest` and
-/// `Msg` into the node-wide `TimerWheel`, which outlives the calling process's
-/// slot and is NOT a GC root. Under the flip the message's cons spine is
-/// arena-resident in the caller's young `Region`; the caller's next
-/// slot-boundary minor GC bulk-reclaims those cells, so a timer that fires on a
-/// later slot would read freed memory (the producer-side reclaim UAF the inets
-/// httpc round-trip exercises: httpc arms request/keepalive timers carrying
-/// list-shaped messages). Copy them into the heap-independent off-heap form so
-/// they survive detached from any process arena -- the same cross-boundary
-/// discipline message-send (`push_with_token`), ETS, persistent_term, and
-/// spawn-args already follow.
-///
-/// OTP: `erl_hl_timer.c::setup_bif_timer` copies the message into the timer's
-/// own heap fragment (`create_tmo_msg` / `copy_struct`), independent of the
-/// process heap, so a process GC never relocates or frees a pending timer's
-/// message. This is that copy, applied at the BIF boundary.
-///
-/// Flip-OFF: `copy_into(off_heap())` is `clone()` (the `Box`-RAII path), so the
-/// shipped default build is byte-identical -- the function is a behaviour-
-/// preserving move there.
-#[inline]
-fn detach_timer_terms(dest: Term, msg: Term) -> (Term, Term) {
-    #[cfg(feature = "unsafe-arena")]
-    {
-        let dest_off = dest.copy_into(&mut Arena::off_heap());
-        let msg_off = msg.copy_into(&mut Arena::off_heap());
-        // Same store-site tripwire the monitor-tag (process.rs:3052) and
-        // dist-spawn-args (process.rs:6369) detaches carry: in a debug/test build
-        // this panics loudly AT the timer boundary if either term still shares a
-        // collectable young-Region cell (a forgotten `copy_into(off_heap())`),
-        // instead of dangling as an ASan-only UAF when the timer later fires.
-        dest_off.debug_assert_off_heap("erlang:start_timer dest");
-        msg_off.debug_assert_off_heap("erlang:start_timer msg");
-        (dest_off, msg_off)
-    }
-    #[cfg(not(feature = "unsafe-arena"))]
-    {
-        (dest, msg)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:start_timer/3 and /4
 // ---------------------------------------------------------------------------
@@ -5362,9 +5318,10 @@ fn bif_start_timer_3(
     validate_timer_dest(&dest, table)?;
     // Register the timer relative to the shared monotonic clock. The wheel
     // stores `dest` as-is; name resolution happens at fire time (OTP-faithful).
-    // Detach Dest/Msg off-heap first (the wheel is non-root storage that
-    // outlives this slot's GC; see `detach_timer_terms`).
-    let (dest, msg) = detach_timer_terms(dest, msg);
+    // The wheel takes `OffHeapTerm`, so the detach is unskippable here: see
+    // `OffHeapTerm` -- the wheel is node-wide non-root storage that outlives this
+    // slot's GC, so a raw arena `Term` would dangle after the caller's next GC.
+    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
     let now = dreamvm_timer::now_ms();
     let r = table.timers_mut().start(
         now,
@@ -5406,8 +5363,8 @@ fn bif_start_timer_4(
     validate_timer_dest(&dest, table)?;
 
     // Detach Dest/Msg off-heap before the wheel stores them (non-root storage
-    // outliving this slot's GC; see `detach_timer_terms`).
-    let (dest, msg) = detach_timer_terms(dest, msg);
+    // outliving this slot's GC; `OffHeapTerm` makes the detach unskippable).
+    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
     let now = dreamvm_timer::now_ms();
     let r = if abs_opt {
         // {abs, true}: Time is an absolute monotonic-ms deadline. DREAM's
@@ -5478,9 +5435,9 @@ fn bif_send_after_3(
     };
     // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
     validate_timer_dest(&dest, table)?;
-    // Detach Dest/Msg off-heap before the wheel stores them (see
-    // `detach_timer_terms`).
-    let (dest, msg) = detach_timer_terms(dest, msg);
+    // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
+    // the detach unskippable -- the wheel cannot take a raw arena `Term`).
+    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
     let now = dreamvm_timer::now_ms();
     let r = table
         .timers_mut()
@@ -5511,9 +5468,9 @@ fn bif_send_after_4(
     let abs_opt = is_abs_true(&opts)?;
     // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
     validate_timer_dest(&dest, table)?;
-    // Detach Dest/Msg off-heap before the wheel stores them (see
-    // `detach_timer_terms`).
-    let (dest, msg) = detach_timer_terms(dest, msg);
+    // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
+    // the detach unskippable -- the wheel cannot take a raw arena `Term`).
+    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
     let now = dreamvm_timer::now_ms();
     let r = if abs_opt {
         let deadline = match time.view() {
@@ -12585,8 +12542,8 @@ mod tests {
             wheel
                 .start_abs(
                     0,
-                    dest_pid_term(),
-                    Term::from(0i64),
+                    OffHeapTerm::detach(&dest_pid_term()),
+                    OffHeapTerm::detach(&Term::from(0i64)),
                     dreamvm_timer::DeliveryKind::Bare,
                 )
                 .clone()
@@ -14767,20 +14724,21 @@ mod tests {
         assert_eq!(queued.arity, 1, "[CoordPid] has arity 1");
     }
 
-    /// `detach_timer_terms` produces an independent (`=:=`) copy of the timer's
-    /// Dest/Msg. Under the C4 copying collector the timer wheel is non-root
-    /// storage that outlives the arming process's slot-boundary GC, so the
-    /// stored terms MUST be heap-independent (off-heap) -- a process GC that
-    /// bulk-reclaims the arming process's young `Region` would otherwise leave
-    /// the pending timer's Dest/Msg pointing at freed cells (the producer-side
-    /// reclaim UAF design section 3 governs). This asserts the detach copy is
-    /// value-equal and survives dropping the originals.
+    /// The timer detach (now `OffHeapTerm::detach`, the type the wheel takes)
+    /// produces an independent (`=:=`) copy of the timer's Dest/Msg. Under the C4
+    /// copying collector the timer wheel is non-root storage that outlives the
+    /// arming process's slot-boundary GC, so the stored terms MUST be
+    /// heap-independent (off-heap) -- a process GC that bulk-reclaims the arming
+    /// process's young `Region` would otherwise leave the pending timer's
+    /// Dest/Msg pointing at freed cells (the producer-side reclaim UAF design
+    /// section 3 governs). This asserts the detach copy is value-equal and
+    /// survives dropping the originals.
     ///
     /// Flip-OFF this is `clone`; the assertion holds in both builds (the move
     /// path is value-preserving), so it documents intent without gating on the
     /// feature.
     #[test]
-    fn detach_timer_terms_yields_independent_copy() {
+    fn timer_detach_yields_independent_copy() {
         let at = Arc::new(AtomTable::default());
         // A registered-name (atom) Dest -- the same detach path as a pid Dest,
         // without needing a ProcessTable to mint a pid.
@@ -14794,7 +14752,10 @@ mod tests {
         let dest_expect = dest.clone();
         let msg_expect = msg.clone();
 
-        let (d2, m2) = detach_timer_terms(dest, msg);
+        // Exactly what the `start_timer` / `send_after` BIFs do at the wheel
+        // boundary now that `TimerWheel::start` takes `OffHeapTerm`.
+        let d2 = OffHeapTerm::detach(&dest).into_term();
+        let m2 = OffHeapTerm::detach(&msg).into_term();
 
         // The copies are value-equal to the originals.
         assert_eq!(d2, dest_expect, "detached Dest must be =:= the original");

@@ -2604,8 +2604,8 @@ mod tests {
         let timer_ref = sched.process_table_mut().timers_mut().start(
             now,
             0,
-            Term::pid(Pid::new(target_pid.clone())),
-            Term::from(99i64),
+            dreamvm_term::OffHeapTerm::detach(&Term::pid(Pid::new(target_pid.clone()))),
+            dreamvm_term::OffHeapTerm::detach(&Term::from(99i64)),
             dreamvm_timer::DeliveryKind::Wrapped,
         );
 

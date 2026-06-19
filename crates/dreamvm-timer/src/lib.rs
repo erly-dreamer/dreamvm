@@ -58,7 +58,7 @@
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::{Atom, Ref as ErlRef};
 
 use std::sync::OnceLock;
@@ -96,13 +96,26 @@ pub enum DeliveryKind {
 /// does not resolve names -- name resolution belongs to the process table and
 /// happens at *fire* time (matching OTP `erl_hl_timer.c:1168` which calls
 /// `erts_whereis_name_to_id` when the timer expires, not when it is set).
+///
+/// Both terms are [`OffHeapTerm`]: the wheel is node-wide non-root storage that
+/// outlives the arming process's slot, so a raw process-arena `Term` stored here
+/// would dangle after that process's next minor GC (the producer-side reclaim
+/// UAF the inets httpc round-trip exercises). Taking `OffHeapTerm` makes the
+/// `copy_into(off_heap())` detach UNSKIPPABLE at compile time -- the wheel can no
+/// longer be handed a collectable cell. The detach is the BIF caller's job
+/// (`OffHeapTerm::detach` at the `start_timer` / `send_after` boundary); the
+/// wheel just stores the already-detached value and hands it back on expiry.
+///
+/// OTP analogue: `erl_hl_timer.c::create_tmo_msg` copies the message into the
+/// timer's own heap fragment, independent of the process heap.
 #[derive(Debug, Clone)]
 pub struct TimerEntry {
     /// Destination (pid `Term` or registered-name atom `Term`) that receives
-    /// the message on expiry.
-    pub dest: Term,
-    /// User payload (`Msg`).
-    pub msg: Term,
+    /// the message on expiry, detached off-heap so it survives the arming
+    /// process's GC.
+    pub dest: OffHeapTerm,
+    /// User payload (`Msg`), detached off-heap.
+    pub msg: OffHeapTerm,
     /// Absolute deadline in monotonic milliseconds.
     pub deadline: u64,
     /// How to deliver the message on expiry.
@@ -261,8 +274,8 @@ impl TimerWheel {
         &mut self,
         now: u64,
         delay_ms: u64,
-        dest: Term,
-        msg: Term,
+        dest: OffHeapTerm,
+        msg: OffHeapTerm,
         kind: DeliveryKind,
     ) -> ErlRef {
         let deadline = now.saturating_add(delay_ms);
@@ -277,8 +290,8 @@ impl TimerWheel {
     pub fn start_abs(
         &mut self,
         deadline: u64,
-        dest: Term,
-        msg: Term,
+        dest: OffHeapTerm,
+        msg: OffHeapTerm,
         kind: DeliveryKind,
     ) -> ErlRef {
         let r = self.fresh_timer_ref();
@@ -343,7 +356,16 @@ impl TimerWheel {
             let Reverse(slot) = self.heap.pop().expect("peek succeeded");
             // Skip tombstones: refs cancelled (or otherwise removed) since push.
             if let Some(entry) = self.entries.remove(&slot.timer_ref) {
-                fired.push((entry.dest, entry.msg, slot.timer_ref, entry.kind));
+                // Hand the stored values back as raw `Term`s: the caller
+                // (process table) builds the message and copies it into the
+                // *target* process's live arena, so the off-heap wrapper has done
+                // its job (surviving the arming process's GC) and is unwrapped here.
+                fired.push((
+                    entry.dest.into_term(),
+                    entry.msg.into_term(),
+                    slot.timer_ref,
+                    entry.kind,
+                ));
             }
         }
         fired
@@ -431,14 +453,27 @@ mod tests {
         Term::int(n)
     }
 
-    /// Convenience: start a wrapped (start_timer-style) timer.
+    /// Convenience: start a wrapped (start_timer-style) timer. Detaches the
+    /// dest/msg off-heap the way the BIF call site does.
     fn start_wrapped(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
-        w.start(now, delay, dest, msg, DeliveryKind::Wrapped)
+        w.start(
+            now,
+            delay,
+            OffHeapTerm::detach(&dest),
+            OffHeapTerm::detach(&msg),
+            DeliveryKind::Wrapped,
+        )
     }
 
     /// Convenience: start a bare (send_after-style) timer.
     fn start_bare(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
-        w.start(now, delay, dest, msg, DeliveryKind::Bare)
+        w.start(
+            now,
+            delay,
+            OffHeapTerm::detach(&dest),
+            OffHeapTerm::detach(&msg),
+            DeliveryKind::Bare,
+        )
     }
 
     #[test]
@@ -525,7 +560,13 @@ mod tests {
         // Mint a ref that was never registered with this wheel, simulating an
         // unknown ref. Use a separate wheel to get a ref without registering.
         let mut other = TimerWheel::new();
-        let r = other.start(0, 0, pid(99), int_msg(0), DeliveryKind::Bare);
+        let r = other.start(
+            0,
+            0,
+            OffHeapTerm::detach(&pid(99)),
+            OffHeapTerm::detach(&int_msg(0)),
+            DeliveryKind::Bare,
+        );
         assert_eq!(w.read(&r, 0), None);
         assert_eq!(w.cancel(&r, 0), None);
     }
@@ -559,7 +600,12 @@ mod tests {
         // resume (rather than deliver) the target. The payload is unused for
         // this kind; `Repr::Nil` is the placeholder the table ignores.
         let mut w = TimerWheel::new();
-        let r = w.start_abs(100, pid(1), Term::nil(), DeliveryKind::ReceiveTimeout);
+        let r = w.start_abs(
+            100,
+            OffHeapTerm::detach(&pid(1)),
+            OffHeapTerm::detach(&Term::nil()),
+            DeliveryKind::ReceiveTimeout,
+        );
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1, "receive-after timer must fire at deadline");
         let (_dest, _msg, fired_ref, kind) = &fired[0];
@@ -582,7 +628,12 @@ mod tests {
     #[test]
     fn start_abs_uses_absolute_deadline() {
         let mut w = TimerWheel::new();
-        let _r = w.start_abs(1_500, pid(1), int_msg(0), DeliveryKind::Wrapped);
+        let _r = w.start_abs(
+            1_500,
+            OffHeapTerm::detach(&pid(1)),
+            OffHeapTerm::detach(&int_msg(0)),
+            DeliveryKind::Wrapped,
+        );
         assert!(w.expire(1_499).is_empty());
         assert_eq!(w.expire(1_500).len(), 1);
     }
