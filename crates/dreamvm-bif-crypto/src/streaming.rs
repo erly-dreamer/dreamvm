@@ -58,6 +58,7 @@ use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
+use md4::Md4;
 use md5::Md5;
 use ripemd::Ripemd160;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
@@ -102,8 +103,12 @@ impl RingSha1Ctx {
 ///
 /// An enum avoids the need for unsafe transmute when re-boxing a cloned
 /// `Box<dyn DynDigest>` back to `Box<dyn DynDigest + Send + Sync>`. This is
-/// the 16-variant fixed-length algorithm set (14 from v0.4 + blake2b/blake2s
-/// added in v0.6).
+/// the 17-variant fixed-length algorithm set (14 from v0.4 + blake2b/blake2s
+/// added in v0.6 + md4). Every variant must also be reachable from
+/// `crypto:hash_init/1` and advertised by `crypto:supports(hashs)` -- a
+/// digest in the one-shot set that the streaming path cannot start is an
+/// observable OTP divergence (OTP's `hash_init` accepts every
+/// `hash_algorithm()`, including `md4`).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum HashStateInner {
@@ -121,6 +126,7 @@ pub(crate) enum HashStateInner {
     Ripemd160(Ripemd160),
     Sm3(Sm3),
     Md5(Md5),
+    Md4(Md4),
     Blake2b512(Blake2b512),
     Blake2s256(Blake2s256),
 }
@@ -142,6 +148,7 @@ impl HashStateInner {
             Self::Ripemd160(h) => Digest::update(h, data),
             Self::Sm3(h) => Digest::update(h, data),
             Self::Md5(h) => Digest::update(h, data),
+            Self::Md4(h) => Digest::update(h, data),
             Self::Blake2b512(h) => Digest::update(h, data),
             Self::Blake2s256(h) => Digest::update(h, data),
         }
@@ -163,6 +170,7 @@ impl HashStateInner {
             Self::Ripemd160(h) => Digest::finalize(h).to_vec(),
             Self::Sm3(h) => Digest::finalize(h).to_vec(),
             Self::Md5(h) => Digest::finalize(h).to_vec(),
+            Self::Md4(h) => Digest::finalize(h).to_vec(),
             Self::Blake2b512(h) => Digest::finalize(h).to_vec(),
             Self::Blake2s256(h) => Digest::finalize(h).to_vec(),
         }
@@ -422,6 +430,15 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
             }
             "md5" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Md5(Md5::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            // md4 is a `compatibility_only_hash()` in OTP but `hash_init/1`
+            // still accepts it (OTP source: hash_init_nif handles every
+            // `hash_algorithm()`). It is in DREAM's one-shot `crypto:hash/2`
+            // set and advertised by `crypto:supports(hashs)`, so streaming it
+            // must work too; previously this fell through to `notsup`.
+            "md4" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Md4(Md4::new()));
                 Ok(Term::resource(arc.into_resource_ref()))
             }
             "blake2b" => {

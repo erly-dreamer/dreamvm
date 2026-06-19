@@ -315,7 +315,6 @@ fn cmac_aes256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
 /// Bytes are RFC 8439-defined and identical to OpenSSL's Poly1305.
 fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
     use poly1305::universal_hash::KeyInit;
-    use poly1305::universal_hash::UniversalHash;
 
     let key_bytes = flatten_iodata(&key)?;
     let data_bytes = flatten_iodata(&data)?;
@@ -325,8 +324,21 @@ fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
     }
 
     let key_arr: &[u8; 32] = key_bytes.as_slice().try_into().unwrap();
-    let mut mac = Poly1305::new(key_arr.into());
-    UniversalHash::update_padded(&mut mac, &data_bytes);
-    let result = mac.finalize();
+    let mac = Poly1305::new(key_arr.into());
+    // RFC 8439 Poly1305 marks every message block with a `1` bit *above* the
+    // block bytes: a full 16-byte block is processed as the 17-byte number
+    // `2^128 + block`, and a final partial block of `n` bytes as `2^(8n) +
+    // block`. That length-marking `1` bit is what `compute_unpadded` appends.
+    // OTP's `crypto:mac(poly1305, ...)` (EVP_MAC "POLY1305") implements exactly
+    // this.
+    //
+    // `UniversalHash::update_padded` only ZERO-pads the trailing partial block
+    // to 16 bytes -- it omits the `1` marker after the message bytes -- so it
+    // agrees with RFC 8439 only when the input length is a multiple of 16 and
+    // produces a WRONG MAC for any message with a partial final block (any
+    // non-block-aligned length). Use `compute_unpadded`, the standard
+    // standalone-Poly1305 path. The ChaCha20-Poly1305 AEAD path is unaffected:
+    // it runs through the `chacha20poly1305` crate, not this code.
+    let result = mac.compute_unpadded(&data_bytes);
     Ok(Term::binary(result.as_slice().to_vec()))
 }
