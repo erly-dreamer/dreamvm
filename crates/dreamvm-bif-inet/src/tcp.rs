@@ -1332,7 +1332,12 @@ fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
 
 /// Convert a parsed HTTP line into the Erlang term `gen_tcp:recv` returns
 /// (the inner term that `{ok, _}` wraps). `binary` selects http vs http_bin.
-fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
+///
+/// `pub(crate)` so the active-mode reader (`resource::drain_active_frames`)
+/// builds the same `{http_request,...}` payload the passive `recv` path does --
+/// active `{http, S, Payload}` and passive `{ok, Payload}` carry an identical
+/// `Payload`.
+pub(crate) fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
     match parsed {
         HttpParsed::Request {
             method,
@@ -7530,5 +7535,228 @@ mod tests {
             bif_sockname_1_inner(foreign).is_err(),
             "sockname on a foreign resource must raise"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Active-mode framing (item 1). A socket in `{active, _}` mode must deliver
+    // the SAME framed payloads as a passive `recv` under the same `{packet, _}`
+    // mode, just pushed as `{tcp, S, Frame}` / `{http, S, Parsed}` messages.
+    // The expected payload bytes are the OTP 29.0.1 differential captures.
+    // -----------------------------------------------------------------------
+
+    /// Set `{packet, Mode}` then arm `{active, true}` on a real accepted socket,
+    /// have the peer send `bytes`, and return the drained deliveries for the
+    /// worker owner. Mirrors `active_once_real_socket_delivers_one_then_passive`.
+    fn active_framed_deliveries(
+        packet_opt: Term,
+        owner_id: u32,
+        bytes: &[u8],
+    ) -> Vec<socket_delivery::PendingDelivery> {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let worker = pid_term(owner_id);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+
+        // Set the packet mode FIRST, then arm active:true -- matching the real
+        // setopts flow (ranch/cowboy set packet+active on the accepted socket).
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
+        let so = bif_setopts_2_inner(server.clone(), list(vec![packet_opt, active_opt]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
+
+        t_send_2(client.clone(), binary(bytes)).expect("send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let ReprView::Pid(w) = worker.view() else {
+            panic!("worker is a pid");
+        };
+        let w_inner = w.inner().clone();
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| d.owner.inner() == &w_inner)
+            .collect();
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+        deliveries
+    }
+
+    /// Pull the binary bytes out of a `Framed { http: false }` delivery payload.
+    fn framed_bin(d: &socket_delivery::PendingDelivery) -> Vec<u8> {
+        match &d.message {
+            socket_delivery::SocketMessage::Framed {
+                payload,
+                http: false,
+            } => match payload.view() {
+                ReprView::Binary(b) => b.to_vec(),
+                other => panic!("framed payload must be a binary, got {other:?}"),
+            },
+            other => panic!("expected a non-http Framed delivery, got {other:?}"),
+        }
+    }
+
+    /// `{packet, 2}` active: the 2-byte length prefix is stripped, each payload
+    /// delivered as a separate `{tcp, S, <<payload>>}`. OTP passive capture for
+    /// `<<0,3,"abc",0,2,"xy">>` => `["abc","xy"]`.
+    #[test]
+    fn active_packet2_strips_prefix_per_frame() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), int(2)]);
+        let d = active_framed_deliveries(packet, 5101, &[0, 3, b'a', b'b', b'c', 0, 2, b'x', b'y']);
+        assert_eq!(d.len(), 2, "two length-prefixed frames");
+        assert_eq!(framed_bin(&d[0]), b"abc");
+        assert_eq!(framed_bin(&d[1]), b"xy");
+    }
+
+    /// `{packet, line}` active: one line per `{tcp, S, <<line>>}`, delimiter
+    /// included. OTP capture: `<<"hello\nworld\n">>` => `["hello\n","world\n"]`.
+    #[test]
+    fn active_line_delivers_each_line() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("line")]);
+        let d = active_framed_deliveries(packet, 5102, b"hello\nworld\n");
+        assert_eq!(d.len(), 2);
+        assert_eq!(framed_bin(&d[0]), b"hello\n");
+        assert_eq!(framed_bin(&d[1]), b"world\n");
+    }
+
+    /// `{packet, sunrm}` active: whole record incl 4-byte header, no coalescing.
+    /// OTP capture: header 0x80000002 + "AB", header 0x80000003 + "CDE".
+    #[test]
+    fn active_sunrm_delivers_whole_records() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("sunrm")]);
+        let bytes = vec![0x80, 0, 0, 2, b'A', b'B', 0x80, 0, 0, 3, b'C', b'D', b'E'];
+        let d = active_framed_deliveries(packet, 5103, &bytes);
+        assert_eq!(d.len(), 2);
+        assert_eq!(framed_bin(&d[0]), vec![0x80, 0, 0, 2, b'A', b'B']);
+        assert_eq!(framed_bin(&d[1]), vec![0x80, 0, 0, 3, b'C', b'D', b'E']);
+    }
+
+    /// `{packet, tpkt}` active: whole packet incl 4-byte header. OTP capture:
+    /// `03 00 00 08 "PKT1"`, `03 00 00 06 "XY"`.
+    #[test]
+    fn active_tpkt_delivers_whole_packets() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("tpkt")]);
+        let bytes = vec![3, 0, 0, 8, b'P', b'K', b'T', b'1', 3, 0, 0, 6, b'X', b'Y'];
+        let d = active_framed_deliveries(packet, 5104, &bytes);
+        assert_eq!(d.len(), 2);
+        assert_eq!(framed_bin(&d[0]), vec![3, 0, 0, 8, b'P', b'K', b'T', b'1']);
+        assert_eq!(framed_bin(&d[1]), vec![3, 0, 0, 6, b'X', b'Y']);
+    }
+
+    /// `{packet, fcgi}` active: header + content, padding stripped. OTP capture
+    /// for clen=7 "CONTENT", pad=3 => `<<header(8), "CONTENT">>` (no padding).
+    #[test]
+    fn active_fcgi_strips_padding() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("fcgi")]);
+        let mut bytes = vec![1, 1, 0, 1, 0, 7, 3, 0];
+        bytes.extend_from_slice(b"CONTENT");
+        bytes.extend_from_slice(&[0, 0, 0]);
+        let d = active_framed_deliveries(packet, 5105, &bytes);
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            framed_bin(&d[0]),
+            vec![
+                1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O', b'N', b'T', b'E', b'N', b'T'
+            ]
+        );
+    }
+
+    /// `{packet, http}` active: each line is parsed and delivered as
+    /// `{http, S, Parsed}` (NOT `{tcp, ...}`), the SAME parsed tuples a passive
+    /// `recv` returns. OTP capture (active): `{http,S,{http_request,'GET',...}}`,
+    /// `{http,S,{http_header,...}}`, `{http,S,http_eoh}`.
+    #[test]
+    fn active_http_delivers_parsed_tuples() {
+        let _g = active_lock();
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("http")]);
+        let req = b"GET /x HTTP/1.1\r\nHost: h\r\n\r\n";
+        let d = active_framed_deliveries(packet, 5106, req);
+        // request line, one header, end-of-headers.
+        assert_eq!(d.len(), 3, "request + header + eoh");
+        // Every HTTP delivery wraps as `http: true` (=> {http, S, Parsed}); the
+        // payload equals what `http_parsed_to_term` builds for the passive path.
+        for del in &d {
+            assert!(
+                matches!(
+                    &del.message,
+                    socket_delivery::SocketMessage::Framed { http: true, .. }
+                ),
+                "http active must be wrapped {{http, S, _}}: {:?}",
+                del.message
+            );
+        }
+        // First payload is `{http_request, 'GET', {abs_path, "/x"}, {1,1}}`.
+        let socket_delivery::SocketMessage::Framed { payload, .. } = &d[0].message else {
+            panic!("framed");
+        };
+        let ReprView::Tuple(t) = payload.view() else {
+            panic!("request payload is a tuple, got {payload:?}");
+        };
+        assert!(
+            matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_request"),
+            "first http payload must be an http_request tuple"
+        );
+        // The end-of-headers payload is the bare atom `http_eoh`.
+        let socket_delivery::SocketMessage::Framed { payload, .. } = &d[2].message else {
+            panic!("framed");
+        };
+        assert!(
+            matches!(payload.view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"),
+            "last http payload must be http_eoh, got {payload:?}"
+        );
+    }
+
+    /// Active framing shares the leftover buffer across reads: a frame split
+    /// across two peer writes is still delivered as one frame. `{packet, 4}`
+    /// with the length prefix in the first write and the payload in the second.
+    #[test]
+    fn active_packet4_frame_split_across_reads() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+        let worker = pid_term(5107);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+        let packet = Term::tuple(vec![atom_term("packet"), int(4)]);
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
+        bif_setopts_2_inner(server.clone(), list(vec![packet, active_opt])).expect("setopts");
+
+        // Write the 4-byte length (5) first, then the payload, in two sends.
+        t_send_2(client.clone(), binary(&[0, 0, 0, 5])).expect("send len");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(60)).await });
+        t_send_2(client.clone(), binary(b"abcde")).expect("send body");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+        let ReprView::Pid(w) = worker.view() else {
+            panic!("pid");
+        };
+        let w_inner = w.inner().clone();
+        let d: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|x| x.owner.inner() == &w_inner)
+            .collect();
+        assert_eq!(d.len(), 1, "one frame reassembled across two reads");
+        assert_eq!(framed_bin(&d[0]), b"abcde");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
     }
 }

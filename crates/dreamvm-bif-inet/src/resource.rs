@@ -103,7 +103,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
-use dreamvm_term::Pid;
+use dreamvm_term::{Pid, Term};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex as TokioMutex;
@@ -328,6 +328,19 @@ pub(crate) struct SocketInner {
     /// `SocketInner` clone outside the `Resource::with_value` boundary and must
     /// read-modify-write the state across recv calls.
     pub(crate) http_state: Arc<std::sync::atomic::AtomicU8>,
+    /// Live `{packet, _}` framing mode for the active-mode reader task.
+    ///
+    /// The reader task (`spawn_socket_reader`) frames each delivered packet the
+    /// same way passive `recv` does, so active and passive return byte-identical
+    /// payloads. A socket can switch packet modes mid-stream (`setopts({packet,
+    /// _})`), so the reader must consult the *current* mode per frame rather than
+    /// a snapshot taken at arm time. The authoritative copy is
+    /// `SocketState::soft_opts.packet` (behind a `std::sync::Mutex`); this is the
+    /// shared mirror the reader reads, kept in lock-step by `setopts` (which
+    /// writes both). It lives in `SocketInner` (not `SocketState`) for the same
+    /// reason as `recv_buf`/`http_state`: the reader only holds a `SocketInner`
+    /// clone, taken outside the `Resource::with_value` boundary.
+    pub(crate) packet_mode: Arc<std::sync::Mutex<PacketMode>>,
 }
 
 /// Packet-framing mode for the `packet` inet option.
@@ -512,6 +525,8 @@ impl SocketState {
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
                 // Start expecting a start-line (OTP statep == 0).
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                // Default raw, mirroring SoftOpts::default().packet.
+                packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -608,8 +623,20 @@ impl SocketState {
     }
 
     /// Apply a mutation to the stored soft inet-driver options.
+    ///
+    /// Mirrors the resulting `packet` mode into the shared
+    /// [`SocketInner::packet_mode`] so the active-mode reader task observes a
+    /// mid-stream `setopts({packet, _})` on its next frame. The two copies are
+    /// kept in lock-step here (the single write point), so the reader never sees
+    /// a stale framing mode.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
-        f(&mut self.soft_opts.lock().expect("soft_opts mutex poisoned"));
+        let mut opts = self.soft_opts.lock().expect("soft_opts mutex poisoned");
+        f(&mut opts);
+        *self
+            .inner
+            .packet_mode
+            .lock()
+            .expect("packet_mode mutex poisoned") = opts.packet.clone();
     }
 
     /// Return the current `exit_on_close` value.
@@ -719,7 +746,12 @@ pub fn spawn_socket_reader(
                     break;
                 }
                 Ok(n) => {
-                    if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
+                    // Frame the freshly-read bytes the same way passive `recv`
+                    // does, so the active-mode message payload is byte-identical
+                    // to the passive result. The current packet mode is read
+                    // live (a mid-stream `setopts({packet, _})` takes effect on
+                    // the next frame).
+                    if !drain_active_frames(&inner, &buf[..n], &tx) {
                         break; // receiver dropped: socket deregistered.
                     }
                 }
@@ -732,6 +764,119 @@ pub fn spawn_socket_reader(
         }
         // `read_half` drops here; this closes the read side of the fd.
     });
+}
+
+/// Frame `new_bytes` (just read by the active-mode reader) under the socket's
+/// *current* packet mode and push one [`SocketMessage`] per complete frame.
+///
+/// Returns `false` if a `tx.send` failed (the delivery channel was dropped,
+/// i.e. the socket was deregistered), telling the reader loop to exit; `true`
+/// otherwise.
+///
+/// The framing mirrors the passive `recv` path exactly:
+///
+/// - **raw** (`{packet, 0 | raw}`): the bytes pass through as a single
+///   `Data(bytes)` -- byte-identical to the pre-framing reader (and to a raw
+///   passive `recv(S, 0)`). The shared `recv_buf` is bypassed for raw so a
+///   never-framed socket pays nothing.
+/// - **length / line** (`1`/`2`/`4`/`line`/`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`):
+///   accumulate into the shared `recv_buf` and emit each complete frame as a
+///   `Framed { payload: <<bin>>, http: false }` -- `message_term` wraps it as
+///   `{tcp, S, Frame}`, the same payload a passive `recv` returns.
+/// - **http / http_bin**: tokenise lines out of `recv_buf`, parse each against
+///   the shared `http_state`, build the `{http_request,...}` etc. tuple, and
+///   emit `Framed { payload: <tuple>, http: true }` -- delivered as
+///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`, `inet_drv.c:2925`).
+///
+/// The leftover bytes (partial trailing frame) stay in `recv_buf`, so the next
+/// read continues the same frame -- and a switch to/from passive `recv` sees the
+/// identical buffer (both paths share `SocketInner::recv_buf`).
+///
+/// OTP: `tcp_deliver` frames each complete packet out of the driver's
+/// accumulation buffer in active mode exactly as the passive path does
+/// (`erts/emulator/drivers/common/inet_drv.c`).
+fn drain_active_frames(
+    inner: &SocketInner,
+    new_bytes: &[u8],
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+) -> bool {
+    use dreamvm_resources::socket_delivery::SocketMessage;
+
+    let packet = inner
+        .packet_mode
+        .lock()
+        .expect("packet_mode mutex poisoned")
+        .clone();
+    let frame_mode = FrameMode::from_packet_mode(&packet);
+
+    // Raw / unframed: deliver the bytes as-is, one Data message (the historical
+    // reader behaviour). Bypass recv_buf so a raw socket carries no leftover.
+    let Some(mode) = frame_mode else {
+        return tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok();
+    };
+
+    // Framed: accumulate into the shared leftover buffer, then emit every
+    // complete frame. In active mode the reader owns the read half exclusively,
+    // so no passive `recv` (the only other `recv_buf` user) runs concurrently;
+    // `try_lock` therefore always succeeds. It returns immediately (no `.await`),
+    // and we hold the guard only across synchronous `Vec` work, so the reactor
+    // thread never blocks.
+    let mut leftover = match inner.recv_buf.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            // Should not happen (reader-exclusive in active mode), but never
+            // block the reactor: fall back to delivering the raw bytes so data
+            // is not lost. This path is unreachable in practice.
+            return tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok();
+        }
+    };
+    leftover.extend_from_slice(new_bytes);
+
+    match mode {
+        FrameMode::Http { binary } => {
+            use crate::http_parser::{HttpState, parse_line};
+            use std::sync::atomic::Ordering;
+            while let Some(line) = try_extract_line(&mut leftover) {
+                let state = match inner.http_state.load(Ordering::Relaxed) {
+                    0 => HttpState::StartLine,
+                    _ => HttpState::Header,
+                };
+                let (parsed, next) = parse_line(&line, state);
+                inner.http_state.store(
+                    match next {
+                        HttpState::StartLine => 0,
+                        HttpState::Header => 1,
+                    },
+                    Ordering::Relaxed,
+                );
+                let payload = crate::tcp::http_parsed_to_term(&parsed, binary);
+                if tx
+                    .send(SocketMessage::Framed {
+                        payload,
+                        http: true,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        other => {
+            while let Some(frame) = try_extract_frame(&mut leftover, &other) {
+                if tx
+                    .send(SocketMessage::Framed {
+                        payload: Term::binary(frame),
+                        http: false,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    }
 }
 
 /// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
@@ -881,6 +1026,35 @@ pub(crate) enum FrameMode {
     /// (strings rendered as binaries) and `false` for `http` (charlists).
     /// `TCP_PB_HTTP` / `TCP_PB_HTTP_BIN`.
     Http { binary: bool },
+    /// `{packet, sunrm}` -- Sun RPC record marking (`TCP_PB_RM`). A 4-byte
+    /// big-endian header whose top bit is a last-fragment marker and whose low
+    /// 31 bits are the record length: `plen = get_int32 & 0x7fffffff`. The frame
+    /// returned is the **whole record including the 4-byte header** -- OTP's
+    /// `packet_get_body` leaves `TCP_PB_RM` "as is" (`packet_parser.h:152`), and
+    /// the fragment marker bit is never coalesced (each record is one frame).
+    /// `packet_parser.c:286`.
+    Sunrm,
+    /// `{packet, tpkt}` -- ISO 8073 / RFC 1006 (`TCP_PB_TPKT`). A 4-byte header
+    /// `03 00 LenHi LenLo` where `Len` (big-endian, bytes 2..4) is the total
+    /// packet length **including** the 4-byte header. The whole packet (header +
+    /// body) is returned. `packet_parser.c:451`.
+    Tpkt,
+    /// `{packet, asn1}` -- BER/DER TLV (`TCP_PB_ASN1`). Reads the tag (short or
+    /// long `0x1f` form) and the definite-length encoding (short or long form)
+    /// to find the total TLV length; the whole TLV (tag + length + content) is
+    /// returned. `packet_parser.c:324`.
+    Asn1,
+    /// `{packet, cdr}` -- CORBA GIOP (`TCP_PB_CDR`). A 12-byte GIOP header
+    /// (`GIOP` magic + major + minor + flags + message_type + 4-byte
+    /// message_size) where flags bit 0 selects the byte order of `message_size`.
+    /// The whole message (12-byte header + body) is returned. `packet_parser.c:365`.
+    Cdr,
+    /// `{packet, fcgi}` -- FastCGI record (`TCP_PB_FCGI`). An 8-byte header
+    /// (version, type, requestId(2), contentLength(2), paddingLength, reserved).
+    /// The frame returned is the 8-byte header + `contentLength` bytes; the
+    /// trailing `paddingLength` bytes are stripped (OTP's `packet_get_body`
+    /// subtracts `paddingLength`, `packet_parser.h:158`). `packet_parser.c:379`.
+    Fcgi,
 }
 
 impl FrameMode {
@@ -907,6 +1081,11 @@ impl FrameMode {
             PacketMode::Named(s) if s == "http_bin" || s == "httph_bin" => {
                 Some(FrameMode::Http { binary: true })
             }
+            PacketMode::Named(s) if s == "sunrm" => Some(FrameMode::Sunrm),
+            PacketMode::Named(s) if s == "tpkt" => Some(FrameMode::Tpkt),
+            PacketMode::Named(s) if s == "asn1" => Some(FrameMode::Asn1),
+            PacketMode::Named(s) if s == "cdr" => Some(FrameMode::Cdr),
+            PacketMode::Named(s) if s == "fcgi" => Some(FrameMode::Fcgi),
             PacketMode::Named(s) if s == "raw" => None,
             PacketMode::Named(_) => None,
         }
@@ -946,7 +1125,169 @@ fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode) -> Option<Vec<u8>> {
             let frame: Vec<u8> = buf.drain(..len).collect();
             Some(frame)
         }
+        FrameMode::Sunrm => try_extract_sunrm(buf),
+        FrameMode::Tpkt => try_extract_tpkt(buf),
+        FrameMode::Asn1 => try_extract_asn1(buf),
+        FrameMode::Cdr => try_extract_cdr(buf),
+        FrameMode::Fcgi => try_extract_fcgi(buf),
     }
+}
+
+/// Read a 4-byte big-endian integer from `buf[off..off+4]`.
+fn be32(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Split off a complete frame of `total` bytes from the front of `buf`, or
+/// `None` if fewer than `total` bytes are buffered. The whole frame (header
+/// included) is returned -- the "return as is" default of OTP's
+/// `packet_get_body` (`packet_parser.h:161`).
+fn take_total(buf: &mut Vec<u8>, total: usize) -> Option<Vec<u8>> {
+    if buf.len() < total {
+        return None;
+    }
+    Some(buf.drain(..total).collect())
+}
+
+/// `{packet, sunrm}` (`TCP_PB_RM`): 4-byte big-endian header, top bit a
+/// last-fragment marker, low 31 bits the record length. Frame = 4-byte header +
+/// `plen` payload bytes, returned whole. OTP `packet_parser.c:286`.
+fn try_extract_sunrm(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    const HLEN: usize = 4;
+    if buf.len() < HLEN {
+        return None;
+    }
+    let plen = (be32(buf, 0) & 0x7fff_ffff) as usize;
+    take_total(buf, HLEN + plen)
+}
+
+/// `{packet, tpkt}` (`TCP_PB_TPKT`): header `03 00 LenHi LenLo`; `Len` (bytes
+/// 2..4, big-endian) is the total length *including* the 4-byte header. OTP
+/// rejects a header whose version byte is not `3` (`packet_parser.c:451`); on a
+/// bad version we return `None` (await more bytes) rather than erroring -- the
+/// caller's EOF/short-read path surfaces `{error, closed}`, and a malformed
+/// stream never yields a frame.
+fn try_extract_tpkt(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    const HLEN: usize = 4;
+    if buf.len() < HLEN {
+        return None;
+    }
+    if buf[0] != 3 {
+        // Bad TPKT version: OTP errors. Refuse to frame (no progress).
+        return None;
+    }
+    let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if total < HLEN {
+        return None;
+    }
+    take_total(buf, total)
+}
+
+/// `{packet, asn1}` (`TCP_PB_ASN1`): BER/DER TLV. Decode the tag (short, or long
+/// `0x1f` form with continuation bytes) and the definite-length encoding (short
+/// form `0x00..0x7f`, or long form `0x8N` with N length bytes). Returns the
+/// whole TLV (tag + length + content). OTP `packet_parser.c:324`.
+fn try_extract_asn1(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    // Need at least a tag byte and a length byte.
+    if buf.len() < 2 {
+        return None;
+    }
+    let mut idx = 0usize; // cursor over the header (tag + length bytes)
+    // Tag: long form if the low 5 bits are all set (0x1f).
+    if buf[idx] & 0x1f == 0x1f {
+        idx += 1;
+        // Skip continuation bytes (high bit set).
+        while idx < buf.len() && buf[idx] & 0x80 == 0x80 {
+            idx += 1;
+        }
+        // One more tag byte (the final low-bit-clear octet) must be present,
+        // plus a following length byte.
+        if idx + 1 >= buf.len() {
+            return None;
+        }
+        idx += 1; // consume the final tag octet
+    } else {
+        idx += 1; // single-byte tag
+    }
+    // `idx` now points at the length field; one length byte must be present.
+    if idx >= buf.len() {
+        return None;
+    }
+    let len_byte = buf[idx];
+    let plen: usize;
+    if len_byte & 0x80 == 0x80 {
+        // Long length form: low 7 bits = number of subsequent length bytes.
+        let num = (len_byte & 0x7f) as usize;
+        idx += 1;
+        if num > 4 {
+            // OTP errors on >4 length bytes; refuse to frame.
+            return None;
+        }
+        if idx + num > buf.len() {
+            return None;
+        }
+        let mut v: usize = 0;
+        for &b in &buf[idx..idx + num] {
+            v = (v << 8) | b as usize;
+        }
+        plen = v;
+        idx += num;
+    } else {
+        // Short length form: the byte IS the length.
+        plen = len_byte as usize;
+        idx += 1;
+    }
+    take_total(buf, idx + plen)
+}
+
+/// `{packet, cdr}` (`TCP_PB_CDR`): 12-byte GIOP header. `message_size` (bytes
+/// 8..12) is read in big- or little-endian per flags bit 0 (byte 6). The whole
+/// message (12-byte header + `message_size` body) is returned. OTP
+/// `packet_parser.c:365`.
+fn try_extract_cdr(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    const HLEN: usize = 12;
+    if buf.len() < HLEN {
+        return None;
+    }
+    if &buf[0..4] != b"GIOP" {
+        // Bad magic: OTP errors. Refuse to frame.
+        return None;
+    }
+    let flags = buf[6];
+    let size_bytes = [buf[8], buf[9], buf[10], buf[11]];
+    let plen = if flags & 0x01 == 0x01 {
+        u32::from_le_bytes(size_bytes)
+    } else {
+        u32::from_be_bytes(size_bytes)
+    } as usize;
+    take_total(buf, HLEN + plen)
+}
+
+/// `{packet, fcgi}` (`TCP_PB_FCGI`): 8-byte record header. The total record is
+/// header + `contentLength` (bytes 4..6, big-endian) + `paddingLength` (byte 6),
+/// but the delivered frame STRIPS the trailing padding (OTP's `packet_get_body`
+/// subtracts `paddingLength`, `packet_parser.h:158`): the frame returned is the
+/// 8-byte header + `contentLength` content bytes. OTP `packet_parser.c:379`.
+fn try_extract_fcgi(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    const HLEN: usize = 8;
+    if buf.len() < HLEN {
+        return None;
+    }
+    if buf[0] != 1 {
+        // Bad FastCGI version (must be FCGI_VERSION_1). OTP errors; refuse.
+        return None;
+    }
+    let content_len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let padding_len = buf[6] as usize;
+    let total = HLEN + content_len + padding_len;
+    if buf.len() < total {
+        return None;
+    }
+    // Drain the whole record off the buffer (header + content + padding), but
+    // return only header + content (padding stripped from the payload).
+    let mut frame: Vec<u8> = buf.drain(..total).collect();
+    frame.truncate(HLEN + content_len);
+    Some(frame)
 }
 
 /// Receive one framed packet under a `{packet, line | 1 | 2 | 4}` mode.
@@ -1273,10 +1614,29 @@ mod tests {
     fn from_packet_mode_maps_only_framed_modes() {
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(0)).is_none());
         assert!(FrameMode::from_packet_mode(&PacketMode::Named("raw".into())).is_none());
-        // asn1 / cdr remain unframed (raw passthrough).
-        assert!(FrameMode::from_packet_mode(&PacketMode::Named("asn1".into())).is_none());
         // Unsupported prefix widths (e.g. 3) are not framed.
         assert!(FrameMode::from_packet_mode(&PacketMode::Size(3)).is_none());
+        // The length-prefixed binary framings now map to their FrameMode.
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("sunrm".into())),
+            Some(FrameMode::Sunrm)
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("tpkt".into())),
+            Some(FrameMode::Tpkt)
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("asn1".into())),
+            Some(FrameMode::Asn1)
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("cdr".into())),
+            Some(FrameMode::Cdr)
+        ));
+        assert!(matches!(
+            FrameMode::from_packet_mode(&PacketMode::Named("fcgi".into())),
+            Some(FrameMode::Fcgi)
+        ));
         assert!(matches!(
             FrameMode::from_packet_mode(&PacketMode::Named("line".into())),
             Some(FrameMode::Line)
@@ -1294,5 +1654,143 @@ mod tests {
             FrameMode::from_packet_mode(&PacketMode::Named("http_bin".into())),
             Some(FrameMode::Http { binary: true })
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Length-prefixed framing decoders (item 2). The expected frame bytes are
+    // captured from OTP 29.0.1 `gen_tcp:recv` (the differential oracle); see
+    // the probe escript in the PR notes. Each decoder must return the WHOLE
+    // frame the equivalent passive `recv` returns, byte-for-byte.
+    // -----------------------------------------------------------------------
+
+    /// `{packet, sunrm}`: 4-byte BE header (top bit = last-fragment marker,
+    /// low 31 bits = length). The delivered frame INCLUDES the 4-byte header
+    /// ("return as is"); the marker bit is not coalesced (each record is one
+    /// frame). OTP capture: `<<"800000024142">>` for header 0x80000002 + "AB".
+    #[test]
+    fn sunrm_includes_header_and_does_not_coalesce() {
+        // Record 1: marker SET, len 2, "AB". Record 2: marker CLEAR, len 3, "CDE".
+        let mut buf = vec![0x80, 0, 0, 2, b'A', b'B', 0x00, 0, 0, 3, b'C', b'D', b'E'];
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Sunrm).expect("first record");
+        assert_eq!(f1, vec![0x80, 0, 0, 2, b'A', b'B']);
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Sunrm).expect("second record");
+        // Marker-clear record is STILL delivered as its own frame (OTP does not
+        // coalesce fragments at the framing layer).
+        assert_eq!(f2, vec![0x00, 0, 0, 3, b'C', b'D', b'E']);
+        assert!(buf.is_empty());
+    }
+
+    /// `{packet, sunrm}`: an incomplete record (header present, body short)
+    /// yields `None` and leaves the buffer untouched.
+    #[test]
+    fn sunrm_incomplete_is_none() {
+        let mut buf = vec![0x80, 0, 0, 4, b'a', b'b'];
+        assert!(try_extract_frame(&mut buf, &FrameMode::Sunrm).is_none());
+        assert_eq!(buf, vec![0x80, 0, 0, 4, b'a', b'b']);
+    }
+
+    /// `{packet, tpkt}`: header `03 00 LenHi LenLo`, Len includes the header.
+    /// The whole packet (header + body) is returned. OTP capture:
+    /// `<<"03000008504B5431">>` = `03 00 00 08` + "PKT1".
+    #[test]
+    fn tpkt_returns_whole_packet_including_header() {
+        // Packet 1: total len 8 = header(4) + "PKT1". Packet 2: total 6 + "XY".
+        let mut buf = vec![3, 0, 0, 8, b'P', b'K', b'T', b'1', 3, 0, 0, 6, b'X', b'Y'];
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Tpkt).expect("packet 1");
+        assert_eq!(f1, vec![3, 0, 0, 8, b'P', b'K', b'T', b'1']);
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Tpkt).expect("packet 2");
+        assert_eq!(f2, vec![3, 0, 0, 6, b'X', b'Y']);
+        assert!(buf.is_empty());
+    }
+
+    /// `{packet, asn1}`: short-form length TLV. OTP capture: `<<"3003010203">>`
+    /// = tag 0x30, length 0x03, content 01 02 03 -- whole TLV returned.
+    #[test]
+    fn asn1_short_form_returns_whole_tlv() {
+        let mut buf = vec![0x30, 0x03, 1, 2, 3, /* trailing */ 0x99];
+        let f = try_extract_frame(&mut buf, &FrameMode::Asn1).expect("tlv");
+        assert_eq!(f, vec![0x30, 0x03, 1, 2, 3]);
+        assert_eq!(buf, vec![0x99]);
+    }
+
+    /// `{packet, asn1}`: long-form length (0x81 NN). OTP capture begins
+    /// `3081 80 07..` = tag 0x30, length-of-length 1 byte (0x81), length 0x80
+    /// (128), 128 content bytes -- total 131 bytes.
+    #[test]
+    fn asn1_long_form_length() {
+        let mut buf = vec![0x30, 0x81, 128];
+        buf.extend(std::iter::repeat_n(7u8, 128));
+        let total = buf.len();
+        let f = try_extract_frame(&mut buf, &FrameMode::Asn1).expect("long-form tlv");
+        assert_eq!(f.len(), total);
+        assert_eq!(&f[0..3], &[0x30, 0x81, 128]);
+        assert!(buf.is_empty());
+    }
+
+    /// `{packet, asn1}`: incomplete content is `None`, buffer untouched.
+    #[test]
+    fn asn1_incomplete_is_none() {
+        let mut buf = vec![0x30, 0x05, 1, 2]; // claims 5, only 2 present
+        assert!(try_extract_frame(&mut buf, &FrameMode::Asn1).is_none());
+        assert_eq!(buf, vec![0x30, 0x05, 1, 2]);
+    }
+
+    /// `{packet, cdr}`: 12-byte GIOP header + body. OTP capture:
+    /// `<<"47494F50010000000000000847494F50424F4459">>` =
+    /// "GIOP" + 01 00 00 00 + message_size 0x00000008 (big-endian, flags 0) +
+    /// "GIOPBODY" (8 bytes). Whole message returned.
+    #[test]
+    fn cdr_returns_header_plus_body_big_endian() {
+        let mut buf = b"GIOP".to_vec();
+        buf.extend_from_slice(&[1, 0, 0, 0]); // major, minor, flags(BE), msgtype
+        buf.extend_from_slice(&[0, 0, 0, 8]); // message_size = 8, big-endian
+        buf.extend_from_slice(b"GIOPBODY"); // 8-byte body
+        let total = buf.len();
+        let f = try_extract_frame(&mut buf, &FrameMode::Cdr).expect("giop message");
+        assert_eq!(f.len(), total);
+        assert_eq!(&f[0..4], b"GIOP");
+        assert_eq!(&f[12..], b"GIOPBODY");
+        assert!(buf.is_empty());
+    }
+
+    /// `{packet, cdr}`: little-endian message_size (flags bit 0 set).
+    #[test]
+    fn cdr_little_endian_message_size() {
+        let mut buf = b"GIOP".to_vec();
+        buf.extend_from_slice(&[1, 2, 0x01, 0]); // flags=0x01 -> little-endian
+        buf.extend_from_slice(&[8, 0, 0, 0]); // message_size = 8, little-endian
+        buf.extend_from_slice(b"LEBODY12");
+        let f = try_extract_frame(&mut buf, &FrameMode::Cdr).expect("le giop");
+        assert_eq!(f.len(), 12 + 8);
+    }
+
+    /// `{packet, fcgi}`: 8-byte header + content, padding STRIPPED. OTP capture:
+    /// `<<"0101000100070300434F4E54454E54">>` = header(8) + "CONTENT"(7); the
+    /// header declares contentLength 7, paddingLength 3, but the 3 padding bytes
+    /// are NOT in the delivered frame.
+    #[test]
+    fn fcgi_strips_padding_keeps_header_and_content() {
+        let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0]; // ver,type,reqId,clen=7,pad=3,reserved
+        buf.extend_from_slice(b"CONTENT"); // 7 content bytes
+        buf.extend_from_slice(&[0, 0, 0]); // 3 padding bytes (stripped on delivery)
+        let f = try_extract_frame(&mut buf, &FrameMode::Fcgi).expect("fcgi record");
+        // 8-byte header + 7 content bytes, padding gone.
+        assert_eq!(
+            f,
+            vec![
+                1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O', b'N', b'T', b'E', b'N', b'T'
+            ]
+        );
+        // The whole record (incl padding) was consumed off the buffer.
+        assert!(buf.is_empty());
+    }
+
+    /// `{packet, fcgi}`: incomplete record (content+padding not fully arrived)
+    /// yields `None` and leaves the buffer untouched.
+    #[test]
+    fn fcgi_incomplete_is_none() {
+        let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O']; // only 2 of 7+3
+        assert!(try_extract_frame(&mut buf, &FrameMode::Fcgi).is_none());
+        assert_eq!(buf.len(), 10);
     }
 }

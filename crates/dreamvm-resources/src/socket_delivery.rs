@@ -104,6 +104,30 @@ use dreamvm_term::{Pid, Term};
 pub enum SocketMessage {
     /// Inbound bytes arrived from the peer (TCP / SSL).
     Data(Vec<u8>),
+    /// A pre-built payload term produced by the socket BIF crate's framing
+    /// machine (active-mode `{packet, _}` delivery). Unlike [`Self::Data`]
+    /// (which `message_term` wraps as a binary), the framing has already been
+    /// applied -- the carried [`Term`] is the exact payload the equivalent
+    /// passive `recv` would return.
+    ///
+    /// The reader task lives in `dreamvm-bif-inet`, which owns the HTTP parser
+    /// and the length-prefix decoders; it frames the read bytes and builds the
+    /// payload term there so the active-mode message is byte-identical to the
+    /// passive `recv` result. `dreamvm-resources` only carries the term through.
+    ///
+    /// `http` selects the wrapping atom in [`message_term`]: `true` delivers
+    /// `{http, Socket, Payload}` (OTP `http_request_inetdrv` /
+    /// `http_response_inetdrv` active-mode shape, `inet_drv.c:2925`); `false`
+    /// delivers the transport's data atom (`{tcp, Socket, Payload}`), used by
+    /// the length-prefixed framings (`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`/`line`/
+    /// `1`/`2`/`4`) whose payload is a binary just like a raw data message.
+    Framed {
+        /// The already-framed payload term (binary for length/line modes, the
+        /// `{http_request,...}` etc. tuple for `http`/`http_bin`).
+        payload: Term,
+        /// `true` to wrap as `{http, S, Payload}`; `false` for `{tcp, S, Payload}`.
+        http: bool,
+    },
     /// The peer closed the connection (read returned EOF).
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
@@ -404,6 +428,20 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
+                    framed @ SocketMessage::Framed { .. } => {
+                        // A framed payload is one data message: it spends one
+                        // active-mode credit exactly like a raw `Data`, matching
+                        // OTP `inet_drv.c:1554` (one credit per delivered packet,
+                        // framed or not).
+                        let emit_passive = s.active.consume_one();
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.clone(),
+                            kind: s.kind,
+                            message: framed,
+                            emit_passive,
+                        });
+                    }
                     SocketMessage::Datagram { from, data } => {
                         // UDP datagrams use the same active-mode budget as TCP
                         // data. Each datagram is one active-mode credit,
@@ -607,6 +645,26 @@ where
             delivery.socket_term.clone(),
             Term::binary(bytes.clone()),
         ]),
+        SocketMessage::Framed { payload, http } => {
+            // The framing crate already built the payload term. Choose the
+            // wrapping atom: `{http, S, Payload}` for HTTP modes (OTP
+            // `http_request_inetdrv`, `inet_drv.c:2925`; SSL uses `https`),
+            // else the transport's data atom (`{tcp, S, Payload}`) for the
+            // length/line framings whose payload is a binary.
+            let wrap_atom = if *http {
+                match delivery.kind {
+                    SocketKind::Ssl => "https",
+                    _ => "http",
+                }
+            } else {
+                data_atom
+            };
+            Term::tuple(vec![
+                atom(wrap_atom),
+                delivery.socket_term.clone(),
+                payload.clone(),
+            ])
+        }
         SocketMessage::Datagram { from, data } => {
             // OTP: `{udp, Socket, IP, Port, Data}`
             // `lib/kernel/src/gen_udp.erl` active-mode message shape.
