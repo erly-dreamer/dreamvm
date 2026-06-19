@@ -699,11 +699,20 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   /`io_lib.erl` (`io:module_info()` reports
   `source "/buildroot/otp/lib/stdlib/src/io.erl"`), which SHADOW the
   DREAM BIFs. `io:format` then sends `{io_request, From, Ref, {put_chars,
-  unicode, io_lib, format, [F,A]}}` to the eval process's group leader
-  (`group_leader() =:= whereis(user)`, the `dreamvm_user_io` server,
-  `crates/dreamvm-sched/sources/dreamvm_user_io.erl`). Tracing confirmed
-  neither `format_and_write` NOR `put_chars_to` fires for daemon
-  `io:format` -- the write is entirely in the GL render chain.
+  unicode, io_lib, format, [F,A]}}` to the eval process's group leader.
+  Tracing confirmed neither `format_and_write` NOR `put_chars_to` fires
+  for daemon `io:format` -- the write is entirely in the GL render chain.
+  **GL IDENTITY CORRECTION (traced 2026-06-19): the GL is OTP's own
+  `user_drv`/`group` server, NOT `dreamvm_user_io`.**
+  `process_info(group_leader(), initial_call)` reports
+  `{proc_lib,init_p,5}` (an OTP kernel server), and `whereis(user)` is the
+  same proc_lib pid -- so when the full OTP stdlib+kernel are on the path,
+  OTP's `group`/`user_drv` come up and SUPERSEDE the headless
+  `dreamvm_user_io` fallback (which is only the GL in a bare no-kernel
+  boot). A fix attempt in `dreamvm_user_io.erl` (recode to device
+  encoding) was implemented + fixture-regenerated + tested and had ZERO
+  effect on the daemon -- proving that path is dead for the drop-in
+  scenario -- so it was reverted.
   **Precise narrowing of the BUG (all byte-confirmed vs OTP 29.0.1, eval
   proc reports `{encoding,latin1}`):**
   - `io:put_chars(standard_io,[233])` -> `0xE9` (correct latin1, via
@@ -719,27 +728,28 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   payload to a BINARY for local io servers:
   `unicode:characters_to_binary(Chars, Enc)`. For `io:format` the request
   encoding is `unicode`, so `[233]` becomes the UTF-8 binary `<<195,169>>`
-  before it ever reaches the io server. `dreamvm_user_io` then handles
-  `{put_chars,_Enc,<<195,169>>}` by `write_chars/2 -> io:put_chars(Device,
-  <<195,169>>)`, and DREAM's `collect_iolist` passes binary bytes through
-  verbatim (correct iolist semantics) -> `0xC3 0xA9` hits stdout. Direct
-  `io:put_chars(_, [233])` uses request encoding `latin1`, so io.erl emits
-  `<<233>>` -> `0xE9` (correct). The io server NEVER applies its device
-  encoding: it must DECODE the incoming chardata per the REQUEST encoding
-  to codepoints, then ENCODE to the DEVICE encoding (latin1 default,
-  `\x{HEX}` escape for >255) before writing. **FIX (DREAM-side, clear):**
-  in `dreamvm_user_io.erl`, replace the raw `write_chars -> io:put_chars`
-  with an encode step that honours `{Request-Encoding, Device-Encoding}`
-  (the server already tracks `{encoding,latin1}` in its `Opts`); requires
-  regenerating the `dreamvm_user_io.beam` fixture (provenance-checked).
-  Could alternatively live in DREAM's `put_chars` BIF if it learns the
-  device encoding, but the io_server is the OTP-faithful home. NOT
-  erly-io-host-core / `SupervisedIoHost` (the daemon does not use those --
-  earlier wrong hypothesis). Data is correct everywhere; only the output
-  byte-encoding differs. Low frequency (non-ASCII console output); not a
-  boot/usability blocker. **Scope note:** affects ALL `io:format` output
-  with codepoints >127, including `~p`/`~w` of a binary/string shown in
-  string form (e.g. `io:format("~p",[<<16#DEADBEEF:32>>])`).
+  before it ever reaches the io server. The OTP `user_drv`/`group` GL then
+  forwards that UTF-8 binary down to its driver, and the bytes reach the
+  host as UTF-8. Direct `io:put_chars(_, [233])` uses request encoding
+  `latin1`, so io.erl emits `<<233>>` -> `0xE9` (correct). **WHERE THE FIX
+  ACTUALLY LIVES (still open):** the write path is OTP `io.erl` -> OTP
+  `group`/`user_drv` (the real GL) -> its driver -> DREAM's port/driver
+  write to host fd 1. The latin1-vs-UTF-8 decision is made inside OTP
+  `user_drv` based on the terminal encoding DREAM presents to it; the fix
+  is in how DREAM's port/driver layer presents the device (or down-codes
+  user_drv's output), NOT in `dreamvm_user_io` (dead path), NOT in the
+  DREAM `io_format`/`put_chars` BIFs (shadowed by OTP io.erl), NOT in
+  erly-io-host-core / `SupervisedIoHost`. **CAVEAT:** the differential
+  compares C BEAM `erl -noshell` (latin1, `0xE9`) against DREAM's DAEMON
+  io setup (UTF-8) -- these may not be the same io-server configuration,
+  so part of the divergence may be DREAM's daemon bringing up OTP
+  `user_drv` where C BEAM `-noshell` uses a simpler latin1 server. Confirm
+  the GL/encoding setup matches before fixing. Data is correct everywhere;
+  only the output byte-encoding differs. Low frequency (non-ASCII console
+  output); not a boot/usability blocker. **Scope note:** affects ALL
+  `io:format` output with codepoints >127, including `~p`/`~w` of a
+  binary/string shown in string form
+  (e.g. `io:format("~p",[<<16#DEADBEEF:32>>])`).
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
