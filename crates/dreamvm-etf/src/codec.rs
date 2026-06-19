@@ -1071,6 +1071,83 @@ mod tests {
         assert_eq!(decoded, term, "Port round-trip via term_to_binary");
     }
 
+    /// Pid terms round-trip through `term_to_binary` / `binary_to_term` and
+    /// emit NEW_PID_EXT (tag 88) byte-for-byte as OTP 29.0.1 does.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` enc_term PID path
+    /// (`case PID_DEF: *ep++ = NEW_PID_EXT; ... enc_atom(sysname);
+    /// put_int32(num); put_int32(ser); put_int32(creation)`). The
+    /// `DFLAG_V4_NC`/big-creation modern shape is NEW_PID_EXT with a
+    /// 4-byte creation; the legacy PID_EXT (103) is decode-only.
+    ///
+    /// Golden bytes are the OTP-29.0.1 differential. `self()` on
+    /// `nonode@nohost` is `<0.10.0>` (id=10, serial=0, creation=0); its
+    /// `term_to_binary` is exactly:
+    /// `[131, 88, 119,13,"nonode@nohost", 0,0,0,10, 0,0,0,0, 0,0,0,0]`.
+    /// Probed via `mise exec -- escript` against the pinned OTP
+    /// (`term_to_binary(self())`).
+    /// NEW_PID_EXT layout: tag(1) + node atom + u32-BE id + u32-BE serial
+    /// + u32-BE creation.
+    #[test]
+    fn round_trip_pid() {
+        use dreamvm_term::Pid as DreamPid;
+        use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+        let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
+        // <0.10.0>: id=10, serial=0, creation=0.
+        let term = Term::pid(DreamPid::new(ErlPid::new(node, 10, 0, 0)));
+        let bytes = term_to_binary(&term).unwrap();
+        let mut expected: Vec<u8> = vec![131, 88, 119, 13];
+        expected.extend_from_slice(b"nonode@nohost");
+        expected.extend_from_slice(&10u32.to_be_bytes()); // id = 10
+        expected.extend_from_slice(&0u32.to_be_bytes()); // serial = 0
+        expected.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
+        assert_eq!(bytes, expected, "NEW_PID_EXT bytes must match OTP exactly");
+        let decoded = binary_to_term(&bytes).unwrap();
+        assert_eq!(decoded, term, "Pid round-trip via term_to_binary");
+    }
+
+    /// Reference terms round-trip and emit NEWER_REFERENCE_EXT (tag 90)
+    /// byte-for-byte as OTP 29.0.1 does.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` enc_term REF path
+    /// (`*ep++ = NEWER_REFERENCE_EXT; put_int16(ref_no_numbers);
+    /// enc_atom(sysname); put_int32(creation); for each: put_int32(num)`).
+    /// Modern refs carry 3 id words; legacy NEW_REFERENCE_EXT (114) and
+    /// REFERENCE_EXT (101) are decode-only.
+    ///
+    /// Golden bytes mirror the OTP-29.0.1 differential for a 3-word ref on
+    /// `nonode@nohost` (creation=0). `make_ref()` ids are random, so the id
+    /// words below are a fixed witness; the *layout* is what OTP fixes:
+    /// `[131, 90, 0,3, 119,13,"nonode@nohost", 0,0,0,0(creation),
+    ///   <3 * u32-BE id words>]`.
+    /// Layout confirmed via `mise exec -- escript`
+    /// (`term_to_binary(make_ref())` yields tag 90, len 0,3, the node atom,
+    /// a 4-byte creation, then three 4-byte id words).
+    /// NEWER_REFERENCE_EXT layout: tag(1) + u16-BE id-word count + node atom
+    /// + u32-BE creation + (count * u32-BE id words).
+    #[test]
+    fn round_trip_reference() {
+        use dreamvm_term::Ref as DreamRef;
+        use erly_symbols::{Atom as ErlAtom, Ref as ErlRef};
+        let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
+        let ids: [u32; 3] = [0x0000_A20A, 0xCBF0_0007, 0xD45D_70FD];
+        let erl_ref = ErlRef::new(node, 0, &ids).unwrap();
+        let term = Term::reference(DreamRef::new(erl_ref));
+        let bytes = term_to_binary(&term).unwrap();
+        let mut expected: Vec<u8> = vec![131, 90, 0, 3, 119, 13];
+        expected.extend_from_slice(b"nonode@nohost");
+        expected.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
+        for id in ids {
+            expected.extend_from_slice(&id.to_be_bytes());
+        }
+        assert_eq!(
+            bytes, expected,
+            "NEWER_REFERENCE_EXT bytes must match OTP exactly"
+        );
+        let decoded = binary_to_term(&bytes).unwrap();
+        assert_eq!(decoded, term, "Reference round-trip via term_to_binary");
+    }
+
     /// External `fun M:F/A` round-trips through the full codec, emitting
     /// EXPORT_EXT (tag 113).
     ///
