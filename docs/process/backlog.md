@@ -729,24 +729,36 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `unicode:characters_to_binary(Chars, Enc)`. For `io:format` the request
   encoding is `unicode`, so `[233]` becomes the UTF-8 binary `<<195,169>>`
   before it ever reaches the io server. The OTP `user_drv`/`group` GL then
-  forwards that UTF-8 binary down to its driver, and the bytes reach the
-  host as UTF-8. Direct `io:put_chars(_, [233])` uses request encoding
-  `latin1`, so io.erl emits `<<233>>` -> `0xE9` (correct). **WHERE THE FIX
-  ACTUALLY LIVES (still open):** the write path is OTP `io.erl` -> OTP
-  `group`/`user_drv` (the real GL) -> its driver -> DREAM's port/driver
-  write to host fd 1. The latin1-vs-UTF-8 decision is made inside OTP
-  `user_drv` based on the terminal encoding DREAM presents to it; the fix
-  is in how DREAM's port/driver layer presents the device (or down-codes
-  user_drv's output), NOT in `dreamvm_user_io` (dead path), NOT in the
-  DREAM `io_format`/`put_chars` BIFs (shadowed by OTP io.erl), NOT in
-  erly-io-host-core / `SupervisedIoHost`. **CAVEAT:** the differential
-  compares C BEAM `erl -noshell` (latin1, `0xE9`) against DREAM's DAEMON
-  io setup (UTF-8) -- these may not be the same io-server configuration,
-  so part of the divergence may be DREAM's daemon bringing up OTP
-  `user_drv` where C BEAM `-noshell` uses a simpler latin1 server. Confirm
-  the GL/encoding setup matches before fixing. Data is correct everywhere;
-  only the output byte-encoding differs. Low frequency (non-ASCII console
-  output); not a boot/usability blocker. **Scope note:** affects ALL
+  forwards that UTF-8 binary down to its driver. Direct `io:put_chars(_,
+  [233])` uses request encoding `latin1`, so io.erl emits `<<233>>` ->
+  `0xE9` (correct). **FULL WRITE PATH TRACED (2026-06-19, decisive):** the
+  bytes reach the host via DREAM's `prim_tty:write_nif/2`
+  (`dreamvm-bif-erlang/src/prim_tty.rs`) -- a trace shows it is called with
+  the already-UTF-8 bytes `[c3 a9]`. So `write_nif` is correct (writes what
+  it is handed); OTP `user_drv` chose UTF-8 UPSTREAM by taking the
+  prim_tty (tty) writer path. **The discriminator is NOT what we expected:
+  ruled out** -- `prim_tty:isatty(stdout)` returns `false` in BOTH DREAM
+  and C BEAM (`-noshell` piped), and `prim_tty:tty_encoding/1` returns
+  `utf8` in BOTH (matches OTP `prim_tty_nif.c::tty_encoding_nif`, which is
+  unconditional `utf8` off-Windows). So with identical `isatty`/
+  `tty_encoding`, C BEAM `-noshell` uses the DUMB latin1 group writer while
+  DREAM routes through the prim_tty/`write_nif` writer. **ROOT CAUSE: a
+  daemon-boot / `user_drv`-mode-selection difference** -- DREAM's daemon
+  brings up the interactive prim_tty-based `user_drv` even for `-noshell`/
+  non-tty output, where C BEAM `-noshell` brings up the dumb `group`
+  writer (latin1). **FIX LIVES IN the daemon boot / user_drv mode
+  selection** (`dreamvm-cli/src/daemon_cmd.rs` boot wiring +
+  `dreamvm-sched` boot_executor): for `-noshell`/`-noinput`/non-tty stdout,
+  select the dumb latin1 group writer (matching C BEAM), reserving the
+  prim_tty/utf8 path for a real interactive tty (`isatty=true`), where it
+  is CORRECT and matches C BEAM. NOT in `dreamvm_user_io` (dead path), NOT
+  in the DREAM `io_format`/`put_chars` BIFs (shadowed by OTP io.erl), NOT
+  in `prim_tty:write_nif` (writes correctly), NOT in erly. **Note:** for a
+  real interactive terminal both VMs use prim_tty/utf8 and MATCH -- the
+  divergence only manifests for `-noshell`/piped output, so it is narrower
+  than first thought. Data is correct everywhere; only the `-noshell`
+  output byte-encoding differs. Low frequency (non-ASCII `-noshell`
+  console output); not a boot/usability blocker. **Scope note:** affects ALL
   `io:format` output with codepoints >127, including `~p`/`~w` of a
   binary/string shown in string form
   (e.g. `io:format("~p",[<<16#DEADBEEF:32>>])`).
