@@ -36,19 +36,23 @@
 //!
 //! ## `erlang:is_builtin/3`
 //!
-//! OTP `bif.c` `is_builtin_3`: returns `true` iff `erlang:is_builtin(M, F,
-//! A)` names a BIF registered in the emulator. DREAM consults `BIF_REGISTRY`
-//! and `PROCESS_BIF_REGISTRY` via [`is_builtin_by_idx`][super::process::
-//! is_builtin_by_idx]. Used by `erl_eval`, `dialyzer`, and OTP's test
-//! framework; not on the hot path.
+//! OTP `bif.c` `is_builtin_3` delegates to `beam_common.c`
+//! `erts_is_builtin`: returns `true` iff `M:F/A` is a BIF *implemented in
+//! the emulator* (an export with a real `bif_number`, i.e. a `bif.tab`
+//! entry), plus the three instruction-implemented special cases
+//! (`erlang:apply/2,3`, `erlang:yield/0`). This is a strictly smaller set
+//! than DREAM's `BIF_REGISTRY`, which also holds functions C BEAM
+//! implements in Erlang (e.g. `erlang:binary_to_integer/1`,
+//! `unicode:characters_to_binary/1`, `lists:reverse/1`). DREAM therefore
+//! consults the canonical [`canonical_bifs`][super::canonical_bifs] set, not
+//! its Rust-BIF registry. Used by `erl_eval`, `dialyzer`, `xref`, and OTP's
+//! test framework; not on the hot path.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
-
-use crate::process::is_builtin_by_idx;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -588,7 +592,19 @@ pub fn bif_erlang_is_builtin_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let found = is_builtin_by_idx(&mod_idx, &fun_idx, ar);
+    // `is_builtin/3` asks "is this an emulator BIF?", which is a strictly
+    // smaller set than "does DREAM serve this from BIF_REGISTRY?". DREAM
+    // implements many stdlib functions natively (e.g.
+    // erlang:binary_to_integer/1, unicode:characters_to_binary/1,
+    // lists:reverse/1) that C BEAM implements in Erlang; those are NOT
+    // builtins for is_builtin/3. Consult the canonical OTP C-BIF set
+    // (bif.tab + special cases) rather than DREAM's Rust-BIF registry. See
+    // `canonical_bifs` and OTP `beam_common.c::erts_is_builtin`.
+    let found = crate::canonical_bifs::is_canonical_bif(
+        mod_idx.atom().as_str(),
+        fun_idx.atom().as_str(),
+        ar,
+    );
     let atom = if found {
         erly_symbols::Atom::from_utf8(b"true").expect("true")
     } else {
