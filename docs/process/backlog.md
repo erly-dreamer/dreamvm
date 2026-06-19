@@ -742,99 +742,23 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   DREAM-side attempt referenced that erly API before it existed and was
   dropped; do the erly side first, then DREAM consumes it (erly-first
   per `docs/stewardship/erly-boundary.md`).
-- **`~ts`/`~tp` device-encoding down-coding on the io_server path
-  (erly-first).** `io:format("~ts", [[233]])` to standard_io must emit
-  the latin1 byte `0xE9` (and escape codepoints >255 as `\x{HEX}`),
-  because standard_io's default encoding is `latin1` in the `-noshell`
-  path -- exactly what `io:getopts(standard_io)` already reports
-  (`{encoding,latin1}`, byte-confirmed identical between DREAM and C BEAM
-  on OTP 29.0.1). C BEAM down-codes; DREAM emits UTF-8 (`0xC3 0xA9`).
-  **PARTIAL (DREAM-side, narrow): `dreamvm-bif-erlang`'s
-  `io_format::format_and_write` reads the caller's `io_opts` encoding and
-  applies `encode_for_device` (latin1 down-code + `\x{HEX}` escape, UTF-8
-  for `unicode`) on the `Device::Stdout`/`Stderr`/`PrimFileFd` local
-  path** (commit "apply standard_io device encoding on the local
-  io:format path"). **IMPORTANT scope correction (traced 2026-06-19):
-  this fix is NOT on the real drop-in path.** When the OTP stdlib is on
-  the code path (the normal `dream erl`/compat scenario), `io:format`,
-  `io:put_chars`, and `io_lib:format` resolve to OTP's own `io.erl`
-  /`io_lib.erl` (`io:module_info()` reports
-  `source "/buildroot/otp/lib/stdlib/src/io.erl"`), which SHADOW the
-  DREAM BIFs. `io:format` then sends `{io_request, From, Ref, {put_chars,
-  unicode, io_lib, format, [F,A]}}` to the eval process's group leader.
-  Tracing confirmed neither `format_and_write` NOR `put_chars_to` fires
-  for daemon `io:format` -- the write is entirely in the GL render chain.
-  **GL IDENTITY CORRECTION (traced 2026-06-19): the GL is OTP's own
-  `user_drv`/`group` server, NOT `dreamvm_user_io`.**
-  `process_info(group_leader(), initial_call)` reports
-  `{proc_lib,init_p,5}` (an OTP kernel server), and `whereis(user)` is the
-  same proc_lib pid -- so when the full OTP stdlib+kernel are on the path,
-  OTP's `group`/`user_drv` come up and SUPERSEDE the headless
-  `dreamvm_user_io` fallback (which is only the GL in a bare no-kernel
-  boot). A fix attempt in `dreamvm_user_io.erl` (recode to device
-  encoding) was implemented + fixture-regenerated + tested and had ZERO
-  effect on the daemon -- proving that path is dead for the drop-in
-  scenario -- so it was reverted.
-  **Precise narrowing of the BUG (all byte-confirmed vs OTP 29.0.1, eval
-  proc reports `{encoding,latin1}`):**
-  - `io:put_chars(standard_io,[233])` -> `0xE9` (correct latin1, via
-    DREAM `collect_iolist`).
-  - `io:put_chars(standard_io, io_lib:format("~ts",[[233]]))` -> `0xE9`
-    (correct -- io_lib renders codepoint `[233]`, put_chars down-codes).
-  - `io:format("~ts",[[233]])` AND `io:format("~s",[[233]])` -> `0xC3
-    0xA9` (WRONG, UTF-8); `io:format("~ts",[[8364]])` -> `0xE2 0x82 0xAC`
-    (WRONG -- UTF-8 of the codepoint, not OTP's `\x{20AC}` escape).
-  **ROOT CAUSE (fully traced 2026-06-19):** OTP `io.erl::io_request/2`
-  (`lib/stdlib/src/io.erl` ~line 1656, "Convert to binary data if the I/O
-  server is guaranteed to be new") rewrites a codepoint-LIST put_chars
-  payload to a BINARY for local io servers:
-  `unicode:characters_to_binary(Chars, Enc)`. For `io:format` the request
-  encoding is `unicode`, so `[233]` becomes the UTF-8 binary `<<195,169>>`
-  before it ever reaches the io server. The OTP `user_drv`/`group` GL then
-  forwards that UTF-8 binary down to its driver. Direct `io:put_chars(_,
-  [233])` uses request encoding `latin1`, so io.erl emits `<<233>>` ->
-  `0xE9` (correct). **FULL WRITE PATH TRACED (2026-06-19, decisive):** the
-  bytes reach the host via DREAM's `prim_tty:write_nif/2`
-  (`dreamvm-bif-erlang/src/prim_tty.rs`) -- a trace shows it is called with
-  the already-UTF-8 bytes `[c3 a9]`. So `write_nif` is correct (writes what
-  it is handed); OTP `user_drv` chose UTF-8 UPSTREAM by taking the
-  prim_tty (tty) writer path. **The discriminator is NOT what we expected:
-  ruled out** -- `prim_tty:isatty(stdout)` returns `false` in BOTH DREAM
-  and C BEAM (`-noshell` piped), and `prim_tty:tty_encoding/1` returns
-  `utf8` in BOTH (matches OTP `prim_tty_nif.c::tty_encoding_nif`, which is
-  unconditional `utf8` off-Windows). So with identical `isatty`/
-  `tty_encoding`, C BEAM `-noshell` uses the DUMB latin1 group writer while
-  DREAM routes through the prim_tty/`write_nif` writer. **ROOT CAUSE: a
-  daemon-boot / `user_drv`-mode-selection difference** -- DREAM's daemon
-  brings up the interactive prim_tty-based `user_drv` even for `-noshell`/
-  non-tty output, where C BEAM `-noshell` brings up the dumb `group`
-  writer (latin1). **FIX LIVES IN the daemon boot / user_drv mode
-  selection** (`dreamvm-cli/src/daemon_cmd.rs` boot wiring +
-  `dreamvm-sched` boot_executor): for `-noshell`/`-noinput`/non-tty stdout,
-  select the dumb latin1 group writer (matching C BEAM), reserving the
-  prim_tty/utf8 path for a real interactive tty (`isatty=true`), where it
-  is CORRECT and matches C BEAM. NOT in `dreamvm_user_io` (dead path), NOT
-  in the DREAM `io_format`/`put_chars` BIFs (shadowed by OTP io.erl), NOT
-  in `prim_tty:write_nif` (writes correctly), NOT in erly. **Further ruled
-  out (deeper trace): every individual `prim_tty` NIF DREAM exposes already
-  MATCHES C BEAM** -- `setlocale/1` returns `primitive` (defers to
-  `prim_tty.erl`'s own `LANG`/`LC_CTYPE` inspection), `tty_init/2` returns
-  `ok` for `cooked`/`disabled` on a non-tty (matching `prim_tty_nif.c:1091`),
-  `isatty`+`tty_encoding` already shown equal. So the last divergence is NOT
-  a single mismatched NIF value; it is the prim_tty/`user_drv` encoding
-  NEGOTIATION for the non-tty/cooked path (OTP forces latin1 when not a real
-  tty even under a UTF-8 locale -- C BEAM `-noshell` writes `0xE9` despite
-  `LANG=en_US.UTF-8`). The clean structural fix (don't run OTP `user_drv`
-  for `-noshell`; use the dumb latin1 path / `dreamvm_user_io` as GL) is
-  preferable to chasing the OTP-internal negotiation. **Note:** for a
-  real interactive terminal both VMs use prim_tty/utf8 and MATCH -- the
-  divergence only manifests for `-noshell`/piped output, so it is narrower
-  than first thought. Data is correct everywhere; only the `-noshell`
-  output byte-encoding differs. Low frequency (non-ASCII `-noshell`
-  console output); not a boot/usability blocker. **Scope note:** affects ALL
-  `io:format` output with codepoints >127, including `~p`/`~w` of a
-  binary/string shown in string form
-  (e.g. `io:format("~p",[<<16#DEADBEEF:32>>])`).
+- **`~ts`/`~tp` non-ASCII output residuals (the `-noshell` standard_io
+  latin1 down-code SHIPPED).** Under `-noshell`/non-tty piped output DREAM
+  now down-codes `io:format("~ts",...)` to latin1 byte-for-byte like C BEAM:
+  the root cause was `dream erl` hardcoding `args.shell = true`, which made
+  OTP `user_sup` start the interactive UTF-8 `user_drv` instead of the dumb
+  latin1 `user`. Fixed by computing `shell` from the flags
+  (`erl_shim_wants_shell`) so `-noshell` routes to the dumb `dreamvm_user_io`
+  server, which now down-codes per OTP `prim_tty:char_to_latin1/2`
+  (threshold `>= 512` -> `\x{HEX}` escape, else low-byte truncate; 233->`e9`,
+  300->`2c`, 8364->`\x{20AC}`). Differential-pinned (`dream_noshell_encoding_diff`).
+  Remaining residuals: (a) **`dream escript` still emits UTF-8 for `~ts`** --
+  escript output bypasses the io_server via the `dreamvm-bif-erlang` BIF
+  intercept (a different write path than the daemon io_server), so the
+  latin1 down-code does not reach it; pre-existing, a separate follow-on in
+  that intercept. (b) the `+pc unicode` `~p` printable-range (erly-first,
+  `erly-io-lib`). For a real interactive tty both VMs use prim_tty/utf8 and
+  already MATCH -- the residuals are non-ASCII piped/escript output only.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
@@ -845,9 +769,9 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   default is affected. Low priority CLI default-codepath polish.
 
 The collection/data-structure stdlib surface is OTP-faithful; the
-remaining residuals are the two erly-first io-encoding follow-ups above
-(`+pc unicode` `~p` printable-range, and `~ts`/`~tp` latin1 device
-down-coding on the io_server path).
+remaining io-encoding residuals are above (the `dream escript` `~ts` UTF-8
+follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
+`-noshell` standard_io latin1 down-code shipped.
 
 ## Network / TLS
 
