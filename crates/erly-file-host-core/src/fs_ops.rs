@@ -76,10 +76,24 @@ pub fn read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
 
 /// List the entries in directory `path` as raw OS name bytes.
 ///
-/// Returns the file names (not full paths) as raw byte sequences, one per
-/// entry. The caller is responsible for deciding what to do with entries
-/// whose bytes are not valid UTF-8 (skip for `list_dir`, include as binary
-/// for `list_dir_all`).
+/// This is the *shared* raw lister behind both `{list_dir, _}` and
+/// `{list_dir_all, _}`. It returns every entry's file name (not full path) as
+/// a raw byte sequence with no UTF-8 filtering applied -- that classification
+/// is the encoding layer's job, not this function's. The two requests differ
+/// only in how the encoder treats an undecodable name:
+///
+/// - `{list_dir, _}` -> `encoding::encode_list_dir_ok`, which **skips**
+///   entries whose bytes are not valid UTF-8 (matching OTP
+///   `prim_file:list_dir_1(_, SkipInvalid=true)` -> `list_dir_convert`
+///   under the default `+fnu` UTF-8 filename heuristic).
+/// - `{list_dir_all, _}` -> `encoding::encode_list_dir_all_ok`, which
+///   **keeps** undecodable entries as a `Term::Binary` of the raw bytes
+///   (matching `prim_file:list_dir_1(_, SkipInvalid=false)`).
+///
+/// Keeping the raw bytes here (rather than skipping early) is what lets the
+/// single lister feed both shapes; the `+fnu` skip is therefore an
+/// encoding-layer concern, end-to-end-tested in `tests/host_tests.rs`
+/// (`list_dir_skips_non_utf8_names` / `list_dir_all_includes_non_utf8_names_as_binary`).
 ///
 /// On Unix the raw bytes come from `OsStrExt::as_bytes` on each entry's
 /// `file_name()`; no encoding loss. On non-Unix targets,
@@ -556,6 +570,37 @@ mod tests {
         assert_eq!(
             links_from_nlink(u64::from(u32::MAX) + 1).unwrap_err(),
             PosixError::Eoverflow
+        );
+    }
+
+    /// `fs_ops::list_dir` is the shared raw lister: it returns *every* entry's
+    /// name as raw bytes, including names that are not valid UTF-8. The skip
+    /// (`list_dir`) vs keep-as-binary (`list_dir_all`) decision is the encoding
+    /// layer's job, not this function's. This pins that contract -- the
+    /// per-request `+fnu` behaviour is end-to-end-tested in
+    /// `tests/host_tests.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn list_dir_returns_raw_bytes_for_decodable_and_undecodable_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("valid.txt"), b"x").expect("write valid");
+        // An undecodable name: raw bytes 0xFF 0xFE are not valid UTF-8.
+        let bad = OsStr::from_bytes(&[0xFF, 0xFE]);
+        std::fs::File::create(dir.path().join(bad)).expect("create undecodable");
+
+        let mut names = list_dir(dir.path()).expect("list_dir");
+        names.sort();
+
+        // Both entries are present and carried as their exact raw bytes -- no
+        // filtering at this layer.
+        // Byte-sorted: "valid.txt" (0x76...) precedes the 0xFF-prefixed name.
+        assert_eq!(
+            names,
+            vec![b"valid.txt".to_vec(), vec![0xFFu8, 0xFE]],
+            "list_dir must return every entry's raw bytes, undecodable included"
         );
     }
 
