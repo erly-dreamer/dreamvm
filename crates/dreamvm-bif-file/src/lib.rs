@@ -81,6 +81,7 @@
 
 #![forbid(unsafe_code)]
 
+mod advise_allocate;
 mod copy;
 mod dispatch;
 mod encoding;

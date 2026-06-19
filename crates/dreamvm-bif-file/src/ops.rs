@@ -1180,6 +1180,36 @@ pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:advise/4
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:advise/4`.
+///
+/// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:274`.
+pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 4 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::advise_allocate::advise(&args[0], &args[1], &args[2], &args[3])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:allocate/3
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:allocate/3`.
+///
+/// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:282`.
+pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::advise_allocate::allocate(&args[0], &args[1], &args[2])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:read_line/1
 // ---------------------------------------------------------------------------
 
