@@ -26,11 +26,25 @@
 //!    `filtermap/2`, `zipwith/3`, `zipwith3/4`) ARE implemented here in
 //!    [`higher_order`] and registered in `HO_BIF_REGISTRY` /
 //!    `HoBifTable`. They invoke the user-supplied `Fun` via
-//!    `BifProcess::apply_fun`. These have no pure-Erlang fallback path
-//!    that DREAM can defer to, so the crate owns them. The sync
-//!    `apply_fun` path is a known limitation (a callback that parks on a
-//!    receive trips the `apply_fun` fault); the trap-resume conversion
-//!    is tracked as deferred substrate work.
+//!    `BifProcess::setup_closure_entry`, which lays the closure out as a
+//!    preemptible dispatch step and returns `BifReturn::ApplyFunCall {
+//!    cont }`. Each item's result re-enters the matching `resume_*` hook
+//!    ([`higher_order::resume_lists_filtermap`], `resume_lists_sort`, ...),
+//!    which sets up the next item the same way -- so a `.beam` callback
+//!    that PARKS on a `receive` parks the process, a message resumes it,
+//!    and the HO BIF continues across every item. The interp-side
+//!    substrate (`ApplyFunContinuation` + `setup_closure_entry` +
+//!    `handle_sentinel_with_pending_apply_fun`) carries this; `ets:foldl/foldr`
+//!    and the maps combiners ride the same path. Proven by the real-fixture
+//!    receive-park tests `dreamvm/tests/ho_bif_preempt.rs` and
+//!    `dreamvm/tests/ets_foldl_receive_park.rs`.
+//!
+//!    The synchronous `apply_fun` fallback now applies only to callbacks
+//!    `setup_closure_entry` cannot lay out -- an external `fun M:F/A` whose
+//!    MFA is a native BIF (runs inline, non-blocking, cannot park) or whose
+//!    target module is unloadable / missing the export (the sync path raises
+//!    the OTP-faithful `badfun` / `undef`). A `.beam` fun that can park no
+//!    longer trips the `apply_fun` fault.
 //!
 //! ## Layer
 //!

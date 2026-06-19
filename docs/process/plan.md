@@ -333,11 +333,16 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   ownership flip (the RAII-cons -> GC-owned young-heap flag-day). The
   remaining Term-rep work (N4 bignum/float guard, N5 magic refs,
   native-record) serializes around it (ADR 0013 / the N3 playbook).
-- **`apply_fun` external-fun trap path** still falls back to
-  synchronous in the multi-item `ets:foldl/foldr` case. Single-item
-  works via the `BifReturn::ApplyFunCall` substrate; multi-item
-  needs the iteration state to survive a trap+resume. Required for
-  `telemetry:*` intercept removal.
+- **`apply_fun` external-fun trap path -- DONE.** Multi-item
+  `ets:foldl/foldr` (and the native lists/maps HO BIFs) now trap+resume
+  across every item: `ApplyFunContinuation::EtsFold` carries the
+  iteration state, `resume_ets_fold` re-`setup_closure_entry`s the next
+  item, and a `.beam` callback that parks on a `receive` parks+resumes
+  per item. Proven by `dreamvm/tests/ets_foldl_receive_park.rs`
+  (5 items, 5 park+resume cycles) and `ho_bif_preempt.rs`. The sync
+  fallback remains only for callbacks `setup_closure_entry` cannot lay
+  out (native-BIF MFAs run inline / unloadable modules), which cannot
+  park anyway.
 - **Multi-scheduler residuals.** Cross-table process migration
   mid-flight is NOT wired (the `Stealer` seam is in place; the
   migration-FIFO-flush loom harness is owed), and the per-seam loom
