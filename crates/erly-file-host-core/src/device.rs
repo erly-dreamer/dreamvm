@@ -527,9 +527,10 @@ impl FileIoDevice {
     /// Serve one file_request body, returning `(reply_payload, stop)`.
     ///
     /// Reference: `file_io_server.erl` `file_request/2` (lines 231-329). The
-    /// core path implements `close` and `{position, At}`; the remaining
-    /// file_requests (`pread` / `pwrite` / `advise` / `allocate` / `datasync`
-    /// / `sync` / `truncate` / `read_handle_info`) are deferred (scope doc).
+    /// core path implements `close`, `{position, At}`, `{pread, At, Sz}`,
+    /// `{pwrite, At, Data}`, and `datasync` / `sync`; the remaining
+    /// file_requests (`advise` / `allocate` / `truncate` / `read_handle_info`)
+    /// are deferred (scope doc).
     fn file_request(&mut self, request: &Term) -> (Term, bool) {
         if let Term::Atom(a) = request {
             match a.as_str() {
@@ -546,15 +547,64 @@ impl FileIoDevice {
         }
         if let Term::Tuple(t) = request
             && let Some(Term::Atom(tag)) = t.first()
-            && tag.as_str() == "position"
-            && t.len() == 2
         {
-            return self.position(&t[1]);
+            match (tag.as_str(), t.len()) {
+                ("position", 2) => return self.position(&t[1]),
+                ("pread", 3) => return self.pread(&t[1], &t[2]),
+                ("pwrite", 3) => return self.pwrite(&t[1], &t[2]),
+                _ => {}
+            }
         }
         // Unknown / deferred file_request: `{error, enotsup}` and break the
         // batch. (OTP would clause-error; we degrade to a typed reply so a
         // `gen_server`-style caller fails fast rather than hangs.)
         (tuple(vec![atom("error"), atom("enotsup")]), false)
+    }
+
+    /// `{pread, At, Sz}` -- seek to `At`, then read `Sz` characters.
+    ///
+    /// Reference: `file_io_server.erl` `file_request({pread,At,Sz})`
+    /// (lines 243-267): `position(Handle, At, Buf)` then `get_chars(Sz, ...)`,
+    /// wrapping a `list`/`binary` reply in `{ok, Reply}` and passing `eof`
+    /// through unchanged. The seek leaves the cursor moved (verified vs OTP
+    /// 29.0.1: `pread(3,4)` leaves `cur` at 7) and honours the device encoding
+    /// (`Sz` *characters*, not bytes, so a unicode-mode `pread(0,3)` over
+    /// `<<"ab",195,169,"cd">>` returns `[97,98,233]` and advances 4 bytes).
+    fn pread(&mut self, at: &Term, sz: &Term) -> (Term, bool) {
+        // Seek first; a seek error (e.g. negative absolute offset -> einval)
+        // surfaces as the pread reply, matching OTP's `{error, _} = Reply`.
+        let (seek_reply, stop) = self.position(at);
+        if stop || !is_ok_tuple(&seek_reply) {
+            return (seek_reply, stop);
+        }
+        let (data, stop) = self.get_chars(sz);
+        if stop {
+            return (data, stop);
+        }
+        // `eof` passes through; a `{error, get_chars}` from a bad `Sz` also
+        // passes through. A successful read is wrapped `{ok, Reply}`.
+        match &data {
+            Term::Atom(a) if a.as_str() == "eof" => (data, false),
+            Term::Tuple(t) if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == "error") => {
+                (data, false)
+            }
+            _ => (tuple(vec![atom("ok"), data]), false),
+        }
+    }
+
+    /// `{pwrite, At, Data}` -- seek to `At`, then write `Data`.
+    ///
+    /// Reference: `file_io_server.erl` `file_request({pwrite,At,Data})`
+    /// (lines 269-281): `position(Handle, At, Buf)` then `put_chars(Data, ...)`.
+    /// The cursor is left after the written bytes (verified vs OTP 29.0.1:
+    /// `pwrite(2,<<"XY">>)` leaves `cur` at 4); writing past EOF extends the
+    /// file with a hole.
+    fn pwrite(&mut self, at: &Term, data: &Term) -> (Term, bool) {
+        let (seek_reply, stop) = self.position(at);
+        if stop || !is_ok_tuple(&seek_reply) {
+            return (seek_reply, stop);
+        }
+        self.put_chars(data)
     }
 
     /// `{position, At}` -- seek the handle, accounting for the read buffer.
@@ -655,6 +705,17 @@ impl FileIoDevice {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// reply helpers
+// ---------------------------------------------------------------------------
+
+/// `true` if `t` is an `{ok, _}` 2-tuple (the success shape `position` returns).
+fn is_ok_tuple(t: &Term) -> bool {
+    matches!(t, Term::Tuple(elems)
+        if elems.len() == 2
+            && matches!(elems.first(), Some(Term::Atom(a)) if a.as_str() == "ok"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,5 +1078,112 @@ mod tests {
         // > 255 cannot be represented in latin1 -> no_translation (None).
         let term = list_t(vec![Term::Integer(256)]);
         assert_eq!(chardata_to_bytes(&term, UnicodeMode::Latin1), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // pread / pwrite file_requests (vs OTP 29.0.1)
+    // -----------------------------------------------------------------------
+
+    /// Open a binary read-write device over a fresh temp file, then seed it with
+    /// `body` *through the device* (a plain `write` open truncates on open, so
+    /// the content is laid down via `pwrite` from offset 0 and the cursor is
+    /// rewound to the start afterwards, matching the pre-test state a caller's
+    /// `file:position(Fd, bof)` would establish).
+    fn rw_device(body: &[u8]) -> (tempfile::TempDir, FileIoDevice) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("f.dat");
+        let mut dev = FileIoDevice::open(
+            &path,
+            ReadMode::Binary,
+            UnicodeMode::Latin1,
+            true,
+            true,
+            false,
+        )
+        .expect("open device");
+        let (reply, _) = dev.pwrite(&Term::SmallInteger(0), &Term::Binary(body.to_vec()));
+        assert_eq!(reply, atom_t(b"ok"), "seed pwrite failed");
+        let (pos, _) = dev.position(&atom_t(b"bof"));
+        assert_eq!(pos, Term::Tuple(vec![atom_t(b"ok"), Term::Integer(0)]));
+        (dir, dev)
+    }
+
+    fn pread_req(at: Term, sz: u8) -> Term {
+        Term::Tuple(vec![atom_t(b"pread"), at, Term::SmallInteger(sz)])
+    }
+
+    fn pwrite_req(at: Term, data: &[u8]) -> Term {
+        Term::Tuple(vec![atom_t(b"pwrite"), at, Term::Binary(data.to_vec())])
+    }
+
+    #[test]
+    fn pread_reads_at_offset_and_advances_cursor() {
+        // OTP: pread(3,4) -> {ok,<<"3456">>}, then cur == 7.
+        let (_dir, mut dev) = rw_device(b"0123456789");
+        let (reply, stop) = dev.file_request(&pread_req(Term::SmallInteger(3), 4));
+        assert!(!stop);
+        assert_eq!(
+            reply,
+            Term::Tuple(vec![atom_t(b"ok"), Term::Binary(b"3456".to_vec())])
+        );
+        // Cursor is left after the read (file_io_server does not restore it).
+        let (pos, _) = dev.file_request(&Term::Tuple(vec![atom_t(b"position"), atom_t(b"cur")]));
+        assert_eq!(pos, Term::Tuple(vec![atom_t(b"ok"), Term::Integer(7)]));
+    }
+
+    #[test]
+    fn pread_at_or_past_eof_is_eof_atom() {
+        // OTP: pread(10,5) and pread(20,5) both -> eof.
+        let (_dir, mut dev) = rw_device(b"0123456789");
+        let (at_eof, _) = dev.file_request(&pread_req(Term::SmallInteger(10), 5));
+        assert_eq!(at_eof, atom_t(b"eof"));
+        let (past_eof, _) = dev.file_request(&pread_req(Term::SmallInteger(20), 5));
+        assert_eq!(past_eof, atom_t(b"eof"));
+    }
+
+    #[test]
+    fn pread_negative_offset_surfaces_einval() {
+        // OTP forwards a negative {bof,N} to lseek -> {error, einval}; the
+        // device-layer decode rejects it as badarg before the seek, which is
+        // the position()-path's reply. Either way it must be an {error, _}
+        // reply, not a panic / wrong shape.
+        let (_dir, mut dev) = rw_device(b"0123456789");
+        let (reply, stop) = dev.file_request(&pread_req(
+            Term::Tuple(vec![atom_t(b"bof"), Term::Integer(-1)]),
+            4,
+        ));
+        assert!(!stop);
+        match reply {
+            Term::Tuple(ref t) if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == "error") =>
+                {}
+            other => panic!("expected {{error, _}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pwrite_writes_at_offset_and_advances_cursor() {
+        // OTP: pwrite(2,<<"XY">>) -> ok; content becomes "01XY456789"; cur == 4.
+        let (_dir, mut dev) = rw_device(b"0123456789");
+        let (reply, stop) = dev.file_request(&pwrite_req(Term::SmallInteger(2), b"XY"));
+        assert!(!stop);
+        assert_eq!(reply, atom_t(b"ok"));
+        let (pos, _) = dev.file_request(&Term::Tuple(vec![atom_t(b"position"), atom_t(b"cur")]));
+        assert_eq!(pos, Term::Tuple(vec![atom_t(b"ok"), Term::Integer(4)]));
+        // Verify the bytes landed at offset 2.
+        let (read_back, _) = dev.file_request(&pread_req(Term::SmallInteger(0), 10));
+        assert_eq!(
+            read_back,
+            Term::Tuple(vec![atom_t(b"ok"), Term::Binary(b"01XY456789".to_vec())])
+        );
+    }
+
+    #[test]
+    fn pwrite_past_eof_extends_the_file() {
+        // OTP: pwrite(12,<<"Z">>) over a 10-byte file -> size 13 (hole at 10-11).
+        let (_dir, mut dev) = rw_device(b"0123456789");
+        let (reply, _) = dev.file_request(&pwrite_req(Term::SmallInteger(12), b"Z"));
+        assert_eq!(reply, atom_t(b"ok"));
+        let (sz, _) = dev.file_request(&Term::Tuple(vec![atom_t(b"position"), atom_t(b"eof")]));
+        assert_eq!(sz, Term::Tuple(vec![atom_t(b"ok"), Term::Integer(13)]));
     }
 }

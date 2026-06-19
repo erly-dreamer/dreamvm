@@ -243,7 +243,9 @@ back to the substrate.
 - `{requests, [Req]}` -> a batch, short-circuiting on the first failure.
 
 **file_request protocol served:** `close` (stop the device), `{position, At}`
-(seek, buffer-aware), `datasync` / `sync`.
+(seek, buffer-aware), `{pread, At, Sz}` / `{pwrite, At, Data}` (seek-then-
+read/write, cursor left moved, OTP `file_io_server.erl` semantics), `datasync`
+/ `sync`.
 
 The read modes (`list` -> charlist, `binary` -> binary) and the latin1 / utf8
 encodings are honoured; utf16 / utf32 and the remaining io/file_requests are
@@ -339,10 +341,10 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   - `{get_until, ...}` / `getopts`-driven custom scanners beyond `get_line` /
     `get_chars` -- `{error, {request, _}}` (`file_io_server.erl:405-408`).
     Trigger: a consumer using `io:fread`-style custom scan over a file device.
-  - `pread` / `pwrite` / `advise` / `allocate` / `truncate` /
-    `read_handle_info` file_requests -- `{error, enotsup}`. Trigger: a consumer
-    needing positioned / sparse-file device I/O. (`close`, `position`,
-    `datasync`/`sync` are served.)
+  - `advise` / `allocate` / `truncate` / `read_handle_info` file_requests --
+    `{error, enotsup}`. Trigger: a consumer needing sparse-file / advisory
+    device I/O. (`close`, `position`, `pread`, `pwrite`, `datasync`/`sync` are
+    served.)
   - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) -- carried
     as `BadEncoding` -> `{error, badarg}` at open, and `{error, badarg}` from
     `setopts`. latin1 + utf8 are served. Trigger: a consumer opening a device

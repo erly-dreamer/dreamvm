@@ -173,9 +173,39 @@ pub fn make_dir(path: &Path) -> Result<(), PosixError> {
 
 /// Remove an empty directory at `path`.
 ///
-/// Reference: `prim_file:del_dir/1` -> `prim_file_nif.c:efile_rmdir`.
+/// Reference: `prim_file:del_dir/1` -> `unix_prim_file.c:efile_del_dir`.
+///
+/// OTP's `efile_del_dir` does not surface the raw `rmdir(2)` errno verbatim:
+/// it maps `ENOTEMPTY -> EEXIST` (a historical BEAM quirk -- `file:del_dir/1`
+/// on a non-empty directory returns `{error, eexist}`, not `enotempty`), and
+/// then, if the path is the current working directory (same inode + device as
+/// `.`), it returns `EINVAL` instead. We mirror both remaps so the posix atom
+/// matches C BEAM exactly. (`unix_prim_file.c:1004-1031`.)
 pub fn del_dir(path: &Path) -> Result<(), PosixError> {
-    std::fs::remove_dir(path).map_err(|e| io_error_to_posix(&e))
+    let Err(e) = std::fs::remove_dir(path) else {
+        return Ok(());
+    };
+    let mut posix = io_error_to_posix(&e);
+    // ENOTEMPTY -> EEXIST.
+    if posix.to_atom_str() == "enotempty" {
+        posix = PosixError::Eexist;
+    }
+    // EEXIST and the path is the cwd -> EINVAL.
+    if posix == PosixError::Eexist && is_cwd(path) {
+        posix = PosixError::Einval;
+    }
+    Err(posix)
+}
+
+/// `true` if `path` resolves to the current working directory, by comparing the
+/// `(device, inode)` identity of `path` and `.` -- the test OTP's
+/// `efile_del_dir` performs before downgrading `EEXIST` to `EINVAL`.
+fn is_cwd(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(path), std::fs::metadata(".")) {
+        (Ok(p), Ok(cwd)) => p.dev() == cwd.dev() && p.ino() == cwd.ino(),
+        _ => false,
+    }
 }
 
 /// Remove the file at `path`.
@@ -187,9 +217,25 @@ pub fn delete(path: &Path) -> Result<(), PosixError> {
 
 /// Rename / move `from` to `to`.
 ///
-/// Reference: `prim_file:rename/2` -> `prim_file_nif.c:efile_rename`.
+/// Reference: `prim_file:rename/2` -> `unix_prim_file.c:efile_rename`.
+///
+/// Like `del_dir`, OTP's `efile_rename` remaps `ENOTEMPTY -> EEXIST` (renaming
+/// onto a non-empty target directory returns `{error, eexist}`, not
+/// `enotempty`) and renaming `/` to `EINVAL` (an Alpha/Linux errno quirk). We
+/// mirror both so the posix atom matches C BEAM. (`unix_prim_file.c` lines
+/// `efile_rename`.)
 pub fn rename(from: &Path, to: &Path) -> Result<(), PosixError> {
-    std::fs::rename(from, to).map_err(|e| io_error_to_posix(&e))
+    let Err(e) = std::fs::rename(from, to) else {
+        return Ok(());
+    };
+    let posix = io_error_to_posix(&e);
+    if posix.to_atom_str() == "enotempty" {
+        return Err(PosixError::Eexist);
+    }
+    if from == Path::new("/") {
+        return Err(PosixError::Einval);
+    }
+    Err(posix)
 }
 
 /// Create a symbolic link `new` pointing to `existing`.
@@ -619,5 +665,60 @@ mod tests {
             clamp_to_otp_filetime(EFILE_MAX_FILETIME),
             EFILE_MAX_FILETIME
         );
+    }
+
+    #[test]
+    fn del_dir_on_nonempty_is_eexist_not_enotempty() {
+        // OTP `efile_del_dir` maps ENOTEMPTY -> EEXIST: `file:del_dir/1` over a
+        // non-empty directory returns `{error, eexist}`, never `enotempty`.
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("nonempty");
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::write(dir.join("child"), b"x").expect("seed child");
+
+        assert_eq!(del_dir(&dir), Err(PosixError::Eexist));
+    }
+
+    #[test]
+    fn del_dir_on_empty_succeeds() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("empty");
+        std::fs::create_dir(&dir).expect("mkdir");
+        assert_eq!(del_dir(&dir), Ok(()));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn del_dir_on_missing_is_enoent() {
+        // The ENOTEMPTY remap must not disturb other errnos.
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("does_not_exist");
+        assert_eq!(del_dir(&missing), Err(PosixError::Enoent));
+    }
+
+    #[test]
+    fn rename_onto_nonempty_dir_is_eexist_not_enotempty() {
+        // OTP `efile_rename` maps ENOTEMPTY -> EEXIST: renaming a directory onto
+        // a non-empty target returns `{error, eexist}`, never `enotempty`.
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir(&src).expect("mkdir src");
+        std::fs::write(src.join("a"), b"1").expect("seed src");
+        std::fs::create_dir(&dst).expect("mkdir dst");
+        std::fs::write(dst.join("b"), b"2").expect("seed dst");
+
+        assert_eq!(rename(&src, &dst), Err(PosixError::Eexist));
+    }
+
+    #[test]
+    fn rename_succeeds_for_simple_move() {
+        // The ENOTEMPTY remap must not disturb the success path.
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("from.txt");
+        let dst = root.path().join("to.txt");
+        std::fs::write(&src, b"x").expect("seed");
+        assert_eq!(rename(&src, &dst), Ok(()));
+        assert!(dst.exists() && !src.exists());
     }
 }
