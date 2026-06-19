@@ -135,6 +135,21 @@ pure Erlang guards in `inet.erl` and run correctly as DREAM bytecode (verified
 differentially incl. the `function_clause` raise on a bad
 `ipv4_mapped_ipv6_address` arg) -- no BIF intercept needed.
 
+**Known gap -- `inet_gethost_native` resolver port under `lookup=[native]`**
+(surfaced by the SFTP probe lane; orthogonal to SFTP, owner is `dreamvm-port`).
+DREAM intercepts the *result-producing* resolver BIFs above, but it does NOT run
+the `inet_gethost_native` external port program that OTP's default
+`lookup=[native]` config drives. Any code path that reaches the native resolver
+(e.g. `ssh:connect/4` -> `inet:gethostbyname/1`, even when the target is a
+literal IP) crashes `inet_gethost_native_sup` with
+`{{badmatch,error},[{inet_gethost_native,do_open_port,2,...}]}` ->
+`{could_not_start_server,inet_gethost_native}`. The hermetic workaround is
+`inet_db:set_lookup([file])` (the `file` resolver needs no port and is honoured
+identically by OTP), which the `dream_sftp_differential` test uses. The proper
+fix -- an in-VM `inet_gethost` port driver (or routing `inet:gethostbyname/1`
+through the native intercept the way `gethostbyaddr/1` already is) -- belongs in
+`dreamvm-port` / `resolve.rs` and is filed in `backlog.md`.
+
 **Forward-resolution duplicate nuance**: tokio requests a single socktype, so
 it collapses the per-socktype duplicates OTP's hint-less `getaddrinfo`
 enumeration returns -- `getaddrs("localhost", inet)` yields `[{127,0,0,1}]` here
@@ -167,6 +182,42 @@ Pure value transforms (no socket, no I/O) -- OTP's `inet_parse` family:
 moment a host component was present -- a live BEAM-compat divergence (C BEAM
 produced the URI; DREAM crashed). Closed via the `uri_string_differential`
 interp oracle fixture. OTP source: `lib/kernel/src/inet_parse.erl`.
+
+**Non-address argument contract** (fixed in the SFTP probe lane). OTP accepts
+only a `string()` (a charlist) here -- a **binary is NOT accepted**, it is
+rejected like a tuple/atom/integer. For any non-address argument the outcome is
+determined by the argument's **shape** and is **not uniform** across the six
+BIFs (full 6 x 9 matrix verified against live OTP 29.0.1):
+
+```
+shape \ BIF      strict  addr  v6strict  v4    v6    v4strict
+non-list*        einval  einval einval   func  func  func
+improper list    func    func   einval   func  func  func
+proper-bad-list  einval  einval einval   einval einval einval
+```
+
+(* non-list = binary / tuple / atom / integer.) The split traces to
+`inet_parse`: `strict_address/1` and `address/1` have a catch-all
+`f(_) -> {error,einval}` (non-list -> einval) but their list recursion raises
+`function_clause` on an improper tail; `ipv6strict_address/1` wraps in
+`try ... catch error:badarg -> {error,einval}` and its `binary:split` tolerates
+the improper tail, so it is einval for every non-string shape; the bare
+`ipv4_address/1` / `ipv6_address/1` / `ipv4strict_address/1` have no catch-all
+(non-list / improper -> `function_clause`) but a proper list runs the grammar and
+fails to `{error,einval}` via the inner `error:badarg` catch.
+
+Previously all six raised `error:badarg` for every non-string shape AND wrongly
+*accepted* binaries. The `badarg` broke `ssh:daemon_info/1`: it calls
+`inet:parse_strict_address(Addr)` with `Addr` the daemon listen-address *tuple*
+`{0,0,0,0}` from the `#address{}`, expecting `{error,einval}` (so the surrounding
+`case` keeps the tuple); DREAM's `badarg` propagated out and crashed
+`daemon_info`, blocking the SFTP daemon path. Closed in `address.rs` (a
+`classify_arg` shape classifier feeds `catchall_reject` / `bare_reject`; each BIF
+maps its rejected shapes to the OTP-correct outcome) with the
+`non_address_argument_matches_otp_per_function_and_shape` differential unit test
+(the full matrix). OTP source: `inet_parse:strict_address/1` / `address/1` /
+`ipv4_address/1` / `ipv6_address/1` / `ipv4strict_address/1` /
+`ipv6strict_address/1`.
 
 ### Deferred / known gaps
 

@@ -950,6 +950,43 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   no-scheduler convenience entry not having an `Arc<DreamModule>` table to resolve
   the closure's defining module. Fix is more invasive (Vm stores `DreamModule`
   by value, would need an Arc-table) -- separate ticket, hot-path-sensitive.
+- **SFTP -- DREAM<->DREAM transfers end-to-end + byte-identical to OTP
+  (2026-06-19).** Building on the completed ssh handshake above, the full SFTP
+  stack works: `ssh:daemon` with `ssh_sftpd:subsystem_spec` (the SFTP server),
+  `ssh_sftp:start_channel` (the client), and the `ssh_xfer` `SSH_FXP_*` protocol
+  over the ssh channel, all over loopback in one DREAM VM. Differentially
+  verified vs OTP 29.0.1 across the full surface -- `write_file`/`read_file`,
+  `read_file_info` (the `#file_info{}` over SFTP), `make_dir`/`list_dir`
+  (`SSH_FXP_NAME`), handle-based `open`/`write`/`read`/`position`/`close`,
+  `rename`, `delete`, `del_dir`, the error cases (`no_such_file`, `failure`,
+  `file_already_exists`), and a 256 KiB multi-packet transfer (md5-exact). Gate:
+  `crates/dreamvm-cli/tests/dream_sftp_differential.rs` (deterministic, hermetic,
+  self-skips without mise OTP). Two blockers were cleared en route -- one LANDED,
+  one FILED below:
+  - **LANDED: `inet:parse_strict_address/1` (+ the five sibling parsers) returned
+    `error:badarg` on every non-`string()` argument and wrongly accepted
+    binaries.** OTP's contract is shape-determined and NOT uniform: a non-list
+    (binary/tuple/atom/int) -> `{error,einval}` (strict/address/ipv6strict) or
+    `error:function_clause` (ipv4/ipv6/ipv4strict); an improper list ->
+    function_clause (einval for ipv6strict); a proper non-byte list -> einval
+    everywhere. The `badarg` crashed `ssh:daemon_info/1` (it calls
+    `inet:parse_strict_address({0,0,0,0})` on the daemon listen-address tuple and
+    expects einval). Fixed in `dreamvm-bif-inet` `address.rs` (a `classify_arg`
+    shape classifier) with the full 6x9 `non_address_argument_matches_otp_per_
+    function_and_shape` differential unit test; see the crate scope doc.
+- **`inet_gethost_native` resolver port missing (FILED, owner `dreamvm-port`;
+  found 2026-06-19, SFTP probe).** DREAM intercepts the result-producing resolver
+  BIFs (`getaddr`/`gethostbyaddr`/`gethostname`) natively but does NOT run the
+  `inet_gethost_native` external port program that OTP's default `lookup=[native]`
+  drives. Any path that reaches the native forward resolver -- including
+  `ssh:connect/4` -> `inet:gethostbyname/1` even for a literal IP -- crashes
+  `inet_gethost_native_sup` (`{{badmatch,error},[{inet_gethost_native,
+  do_open_port,2,...}]}` -> `{could_not_start_server,inet_gethost_native}`). Hermetic
+  workaround: `inet_db:set_lookup([file])` (the SFTP differential test uses it).
+  Proper fix: an in-VM `inet_gethost` port driver, OR route
+  `inet:gethostbyname/1` through the native intercept the way `gethostbyaddr/1`
+  already is (`resolve.rs`). Orthogonal to SFTP; common to any ssh-client /
+  hostname-resolving consumer.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
