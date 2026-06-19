@@ -467,16 +467,6 @@ remaining work items.
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
     of scope for single-tenant resilience; note only.
-  - **`erpc:multicall([Up, Down], M, F, A)` hangs when `Down` was never
-    connected** (carved out as `KNOWN_DIVERGENT_NOCONN_MC` in the same test).
-    The single-node `erpc:call(Down, ...)` noconnection path is correct
-    (delivers `{spawn_reply, _, error, noconnection}` -> `error:{erpc,
-    noconnection}`), but the `multicall` COLLECTION receive never gets a
-    per-node `noconnection` result for the never-connected node, so the
-    collection `receive` blocks forever (OTP -> `[{ok, _}, {error, {erpc,
-    noconnection}}]`). Owning crate: `dreamvm-distribution` / the erpc
-    multicall collection path -- the unreachable-node spawn_request must
-    synthesize the per-node noconnection result the collection awaits.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)

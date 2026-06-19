@@ -6626,24 +6626,83 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
     }
 }
 
-/// Deliver `{spawn_reply, Ref, error, noconnection}` to a process waiting for
-/// a remote spawn reply that will never arrive (peer is not connected).
+/// Deliver `{Tag, Ref, error, noconnection}` to a process waiting for a remote
+/// spawn reply that will never arrive (the target node has no live connection
+/// and could not be connected -- e.g. it was never connected / is unreachable).
+///
+/// This is the local synthesis of OTP's `send_error` path in
+/// `erts_internal_dist_spawn_request_4` (`dist.c:6195` `noconnection:` ->
+/// `send_error:`): when `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED`
+/// the emulator delivers a LOCAL spawn-reply error to the requester via
+/// `erts_send_local_spawn_reply(..., tag, ref, am_noconnection, am_undefined)`
+/// (`erl_process.c:13146`, which builds `TUPLE4(tag, ref, am_error, result)`),
+/// gated by `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. Crucially it uses
+/// the request's `tag` (the `{reply_tag, T}` value, default `spawn_reply`), NOT
+/// a hard-coded `spawn_reply` atom, and NO origin monitor / DOWN is created on
+/// this path (the monitor is only created in the `CONNECTED`/`PENDING` arm).
+///
+/// The bug this closes: `erpc:multicall([Up, Down], M, F, A)` to a
+/// never-connected `Down` issues `spawn_request(Down, ..., [{reply, error_only},
+/// {reply_tag, T}, {monitor, [{tag, T}]}])` and its collection `receive` matches
+/// `{T, ReqId, error, Reason}` (the custom `reply_tag` `T`, a per-call ref).
+/// Synthesising a literal `{spawn_reply, ...}` here never matched that receive,
+/// so the collection blocked forever. The single-node `erpc:call(Down, ...)`
+/// path matched because IT uses the default `spawn_reply` tag.
+///
+/// Mirrors the initiator-side reply-state consumption in `dreamvm-sched`'s
+/// inbound `DistEvent::SpawnReply` handler (`run_loop/drain.rs`): look up +
+/// REMOVE the `dist_spawn_reply_state` keyed by the spawn ref, honour `no_emsg`
+/// (suppress the error reply under `success_only` / `no`), and use the recorded
+/// `reply_tag`. Absent state -> OTP defaults (tag `spawn_reply`, error reply
+/// enabled). Abandoned requests (`spawn_request_abandon/1`) never reach here --
+/// the abandon BIF removes the pending request before the flush.
 fn deliver_noconnection_spawn_reply(
     to: erly_symbols::Pid,
     request_ref: erly_symbols::Ref,
     scheduler: &mut Scheduler,
 ) {
+    use dreamvm_term::{Ref as DreamRef, Term};
+
+    // Consume the initiator-side reply state (reply tag + reply-mode flags),
+    // keyed by the spawn ref -- the same `remove` the inbound SpawnReply handler
+    // performs once the request resolves. The noconnection synthesis IS that
+    // resolution, so the state must not linger.
+    let reply_state = scheduler
+        .process_table_mut()
+        .dist_spawn_reply_state
+        .remove(&request_ref);
+
+    // OTP `send_error` is gated by `!(monitor_oflags & SPAWN_NO_EMSG)`: a
+    // `success_only` / `no` reply mode suppresses the error reply entirely. With
+    // no recorded state the default is "deliver" (a bare `spawn_request` / the
+    // default `spawn_reply` tag).
+    if reply_state.as_ref().map(|s| s.no_emsg).unwrap_or(false) {
+        return;
+    }
+
     let atom_table = scheduler.arc_atom_table();
-    let (Ok(spawn_reply_idx), Ok(error_idx), Ok(noconn_idx)) = (
-        atom_table.intern("spawn_reply"),
+    let (Ok(error_idx), Ok(noconn_idx)) = (
         atom_table.intern("error"),
         atom_table.intern("noconnection"),
     ) else {
         return;
     };
-    use dreamvm_term::{Ref as DreamRef, Term};
+
+    // Use the recorded custom `reply_tag` (e.g. the erpc multicall per-call ref
+    // `T`); fall back to the default `spawn_reply` atom when no state was
+    // recorded (a plain `spawn_request` with the default reply config).
+    let reply_tag = match reply_state.map(|s| s.reply_tag) {
+        Some(t) => t,
+        None => {
+            let Ok(spawn_reply_idx) = atom_table.intern("spawn_reply") else {
+                return;
+            };
+            Term::atom_indexed(spawn_reply_idx)
+        }
+    };
+
     let msg = Term::tuple(vec![
-        Term::atom_indexed(spawn_reply_idx),
+        reply_tag,
         Term::reference(DreamRef::new(request_ref)),
         Term::atom_indexed(error_idx),
         Term::atom_indexed(noconn_idx),
@@ -7427,6 +7486,207 @@ mod tests {
         assert_eq!(
             got, expected,
             "seed must install {{efile, undefined}} (OTP set_loader_config value)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // `deliver_noconnection_spawn_reply`: the unreachable-node spawn_request
+    // synthesis (`erpc:multicall([Up, Down], M, F, A)` hang fix).
+    //
+    // When a queued `spawn_request` targets a never-connected / unreachable
+    // node, the daemon synthesises the LOCAL spawn-reply error OTP's
+    // `erts_internal_dist_spawn_request_4` `send_error:` path delivers
+    // (`dist.c:6204` -> `erts_send_local_spawn_reply(..., tag, ref,
+    // am_noconnection, am_undefined)`). The reply MUST use the request's
+    // `reply_tag` (the `{reply_tag, T}` value) -- NOT a hard-coded
+    // `spawn_reply` atom -- and MUST honour `SPAWN_NO_EMSG`. Synthesising a
+    // literal `{spawn_reply, ...}` made `erpc:multicall`'s collection
+    // `receive {T, ReqId, error, Reason}` (matching the per-call ref tag `T`)
+    // block forever.
+    // -----------------------------------------------------------------------
+
+    /// A throwaway `erly_symbols::Ref` for tests (local node, given low word).
+    fn test_ref(n: u32) -> erly_symbols::Ref {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
+        erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+    }
+
+    fn new_test_scheduler() -> Scheduler {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::BifTable;
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    /// The FAILING-FIRST regression for the `erpc:multicall` noconnection hang:
+    /// a `spawn_request` whose recorded `reply_state` carries a CUSTOM
+    /// `reply_tag` (a per-call ref `T`, exactly the erpc multicall shape) must
+    /// synthesise `{T, Ref, error, noconnection}`, using `T` as the message
+    /// tag. Before the fix this delivered `{spawn_reply, Ref, error,
+    /// noconnection}` and the collection receive matching `{T, ReqId, ...}`
+    /// never fired -- the hang.
+    #[test]
+    fn noconnection_spawn_reply_uses_custom_reply_tag() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_term::{Ref as DreamRef, ReprView, Term};
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+
+        let spawn_ref = test_ref(7);
+        // The custom reply tag `T` -- a distinct ref, as erpc multicall uses.
+        let custom_tag_ref = test_ref(42);
+        let custom_tag = Term::reference(DreamRef::new(custom_tag_ref.clone()));
+
+        // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
+        // erpc multicall config: NO_SMSG set (suppress success), the error reply
+        // (which the noconnection synthesis IS) still delivered, custom tag `T`.
+        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: custom_tag.clone(),
+                no_smsg: true,
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: Some(custom_tag.clone()),
+            },
+        );
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        // Exactly one message landed: `{T, SpawnRef, error, noconnection}`.
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "exactly one noconnection spawn-reply must be delivered (the multicall \
+             collection receive blocks forever without it)"
+        );
+
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("expected a 4-tuple spawn reply, got {:?}", msgs[0]);
+        };
+        assert_eq!(elems.len(), 4, "spawn reply is a 4-tuple");
+
+        // Element 0 MUST be the custom reply tag `T` (a reference), NOT the
+        // literal `spawn_reply` atom. This is the load-bearing assertion: it
+        // fails on the pre-fix hard-coded `spawn_reply`.
+        match elems[0].view() {
+            ReprView::Ref(r) => assert_eq!(
+                r.inner(),
+                &custom_tag_ref,
+                "reply tag must be the recorded custom reply_tag T"
+            ),
+            other => panic!(
+                "reply tag must be the custom reference T, got {other:?} \
+                 (a literal `spawn_reply` atom is the pre-fix bug)"
+            ),
+        }
+        // Element 1: the spawn ref.
+        match elems[1].view() {
+            ReprView::Ref(r) => {
+                assert_eq!(r.inner(), &spawn_ref, "element 1 is the spawn ref")
+            }
+            other => panic!("element 1 must be the spawn ref, got {other:?}"),
+        }
+        // Element 2 == `error`, element 3 == `noconnection`.
+        assert!(
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+            "element 2 must be the `error` atom"
+        );
+        assert!(
+            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
+            "element 3 must be the `noconnection` atom"
+        );
+
+        // The reply state must be CONSUMED (the noconnection synthesis resolves
+        // the request, the same as the inbound SpawnReply handler's `remove`).
+        assert!(
+            !scheduler
+                .process_table()
+                .dist_spawn_reply_state
+                .contains_key(&spawn_ref),
+            "the reply state must be removed once the request resolves"
+        );
+    }
+
+    /// With NO recorded reply state (a bare `spawn_request` / default reply
+    /// config), the synthesis falls back to the default `spawn_reply` tag --
+    /// the shape the single-node `erpc:call(Down, ...)` path (and any plain
+    /// `spawn_request`) matches.
+    #[test]
+    fn noconnection_spawn_reply_defaults_to_spawn_reply_tag() {
+        use dreamvm_term::ReprView;
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let spawn_ref = test_ref(11);
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(msgs.len(), 1, "one default spawn-reply must be delivered");
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("expected a 4-tuple spawn reply");
+        };
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply"),
+            "absent reply state -> default `spawn_reply` tag"
+        );
+        assert!(
+            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
+            "element 3 is `noconnection`"
+        );
+    }
+
+    /// `SPAWN_NO_EMSG` (`{reply, success_only}` / `{reply, no}`) suppresses the
+    /// error reply entirely -- OTP `send_error:` is gated on
+    /// `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. No message must land.
+    #[test]
+    fn noconnection_spawn_reply_honours_no_emsg_suppression() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_term::{Ref as DreamRef, Term};
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let spawn_ref = test_ref(13);
+        let tag = Term::reference(DreamRef::new(test_ref(99)));
+
+        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: tag,
+                no_smsg: false,
+                no_emsg: true, // success_only: suppress the error reply
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        assert!(
+            proc.mailbox.is_empty(),
+            "SPAWN_NO_EMSG must suppress the noconnection error reply entirely"
+        );
+        // The state is still consumed (the request resolved, just silently).
+        assert!(
+            !scheduler
+                .process_table()
+                .dist_spawn_reply_state
+                .contains_key(&spawn_ref),
+            "reply state consumed even when the reply is suppressed"
         );
     }
 

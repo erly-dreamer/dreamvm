@@ -61,18 +61,22 @@
 //! `erpc_mc_{ok,error,exit,throw}` probes match C BEAM and are part of the
 //! STRICT diff again.
 //!
-//! # Known divergence (durably captured, filed; carved out of the diff)
+//! # noconnection multicall: now MATCHES C BEAM (the unreachable-node fix)
 //!
-//! One probe family still diverges and is EXCLUDED from the strict diff with a
-//! documented reason + backlog reference (the test asserts DREAM's CURRENT
-//! divergent output so it flips loudly the moment it is fixed):
+//! `erpc:multicall([Up, Down], M, F, A)` where `Down` was never connected USED
+//! to HANG -- the per-node `noconnection` result the collection receive expects
+//! was never produced. FIXED: the unreachable-node spawn_request now synthesises
+//! a local `{Tag, Ref, error, noconnection}` reply using the request's custom
+//! `reply_tag` (OTP `erts_internal_dist_spawn_request_4` `send_error:` path), so
+//! the `erpc:multicall` collection completes and returns
+//! `[{ok, pong}, {error, {erpc, noconnection}}]`. `erpc_multicall_noconn` is now
+//! in the STRICT diff (`KNOWN_DIVERGENT_NOCONN_MC` is empty); it regresses
+//! loudly if the synthesis breaks.
 //!
-//!   * [`KNOWN_DIVERGENT_NOCONN_MC`] -- `erpc:multicall([Up, Down], M, F, A)`
-//!     where `Down` was never connected HANGS (the per-node `noconnection` result
-//!     the collection receive expects is never produced for the never-connected
-//!     node). The single-node `erpc:call(Down, ...)` noconnection path is correct
-//!     (`erpc_call_noconn` passes); only the multicall collection variant hangs.
-//!     Owning crate: `dreamvm-distribution` / the erpc multicall collection path.
+//! # No remaining carved-out divergences
+//!
+//! Both previously-divergent families (remote-fun apply, noconnection multicall)
+//! are fixed and back in the strict diff.
 //!
 //! # Gating / self-skip
 //!
@@ -108,11 +112,15 @@ const REMOTE_FUN_PROBES: &[&str] = &[
     "erpc_mc_throw",
 ];
 
-/// Probe key whose `erpc:multicall` collection HANGS when one target node was
-/// never connected (the never-connected node's per-node `noconnection` result is
-/// never produced). Filed: erpc multicall noconnection collection --
-/// `dreamvm-distribution`.
-const KNOWN_DIVERGENT_NOCONN_MC: &[&str] = &["erpc_multicall_noconn"];
+/// Previously: the probe key whose `erpc:multicall` collection HANGED when one
+/// target node was never connected. FIXED -- the unreachable-node spawn_request
+/// now synthesises `{Tag, Ref, error, noconnection}` using the request's custom
+/// `reply_tag` (OTP `erts_internal_dist_spawn_request_4` `send_error:` ->
+/// `erts_send_local_spawn_reply(..., tag, ...)`), so the collection
+/// `receive {T, ReqId, error, Reason}` completes and `erpc:multicall` returns
+/// `[{ok, pong}, {error, {erpc, noconnection}}]` matching C BEAM. The probe is
+/// now in the STRICT diff (this set is empty); it flips loudly if it regresses.
+const KNOWN_DIVERGENT_NOCONN_MC: &[&str] = &[];
 
 const DRIVER_SOURCE: &str = r#"%% Differential driver for the full rpc + erpc surface. Compiled at test time
 %% (NOT a committed fixture). Loaded on BOTH nodes of a 2-node cluster; the
